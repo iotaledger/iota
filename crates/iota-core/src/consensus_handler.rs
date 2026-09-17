@@ -2967,6 +2967,7 @@ mod tests {
             None,
             ConsensusAdapterMetrics::new_test(),
             50,
+            100,
         ));
         let mut adapter_wait = adapter
             .submit(
@@ -3337,6 +3338,7 @@ mod tests {
             None,
             ConsensusAdapterMetrics::new_test(),
             50,
+            100,
         ));
         let adapter_wait = adapter
             .submit(
@@ -4200,6 +4202,7 @@ mod tests {
             None,
             ConsensusAdapterMetrics::new_test(),
             50,
+            100,
         ));
         let retry_waiter = adapter
             .submit(consensus_tx, None, &epoch_store_a)

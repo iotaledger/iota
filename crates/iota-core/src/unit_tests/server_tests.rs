@@ -2533,6 +2533,7 @@ async fn oversized_capability_notification_refused_without_holding_submit_permit
         None,
         ConsensusAdapterMetrics::new_test(),
         50,
+        100,
     ));
     let validator_service = ValidatorService::new_for_tests(
         state.clone(),

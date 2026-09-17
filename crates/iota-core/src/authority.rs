@@ -157,7 +157,7 @@ use crate::{
     authority_client::NetworkAuthorityClient,
     checkpoints::{CheckpointBuilderError, CheckpointBuilderResult, CheckpointStore},
     congestion_tracker::CongestionTracker,
-    consensus_adapter::{ConsensusAdapter, InflightSlot},
+    consensus_adapter::{ConsensusAdapter, ConsensusOverloadReason, InflightSlot},
     epoch::committee_store::CommitteeStore,
     epoch_buckets::PrunedBuckets,
     epoch_end_db_snapshot::{EpochEndDbSnapshotHandle, HandOver},
@@ -175,7 +175,7 @@ use crate::{
     metrics::{LatencyObserver, RateTracker},
     module_cache_metrics::ResolverMetrics,
     overload_monitor::{
-        AuthorityOverloadInfo, compute_graduated_load_shedding_percentage,
+        AuthorityOverloadInfo, compute_graduated_load_shedding_percentage_with_saturation,
         overload_monitor_accept_tx,
     },
     post_consensus_input_reader::{
@@ -2071,9 +2071,10 @@ impl AuthorityState {
             .tap_err(|_| {
                 self.update_overload_metrics("execution_pending");
             })?;
-        consensus_adapter.check_consensus_overload().tap_err(|_| {
-            self.update_overload_metrics("consensus");
-        })?;
+        if let Some(reason) = consensus_adapter.check_consensus_limits_reason() {
+            self.update_overload_metrics(reason.metric_label());
+            return Err(IotaError::TooManyTransactionsPendingConsensus);
+        }
 
         let pending_tx_count = self
             .get_cache_commit()
@@ -2121,15 +2122,14 @@ impl AuthorityState {
         let slot = consensus_adapter.reserve_inflight_slot();
 
         // Graduated shedding: 0% to 100% as the consensus queue fills from the
-        // soft to the hard limit.
+        // soft to the hard limit. No `tap_err` here: the graduated check
+        // labels its own rejections with which part of the curve rejected the
+        // transaction.
         self.check_consensus_queue_graduated_limits(
             consensus_adapter,
             tx,
             slot.queue_length_before() as usize,
-        )
-        .tap_err(|_| {
-            self.update_overload_metrics("consensus");
-        })?;
+        )?;
 
         // Graduated shedding at 100% already rejects everything at or above
         // `max_pending_transactions`, judged by the queue before this slot.
@@ -2138,7 +2138,9 @@ impl AuthorityState {
         // had room, so only the `submit_semaphore` permits are checked: a
         // separate concurrency limit that graduated shedding does not cover.
         consensus_adapter.check_submit_permits().tap_err(|_| {
-            self.update_overload_metrics("consensus");
+            self.update_overload_metrics(
+                ConsensusOverloadReason::SemaphoreNoPermits.metric_label(),
+            );
         })?;
 
         self.attestation_semaphore.check_overload().tap_err(|_| {
@@ -2182,10 +2184,11 @@ impl AuthorityState {
         tx: &SenderSignedTransaction,
         queue_length: usize,
     ) -> IotaResult {
-        let shedding_pct = compute_graduated_load_shedding_percentage(
+        let shedding_pct = compute_graduated_load_shedding_percentage_with_saturation(
             queue_length,
             consensus_adapter.max_pending_transactions(),
             consensus_adapter.graduated_load_shedding_soft_limit_pct(),
+            consensus_adapter.graduated_load_shedding_saturation_pct(),
         );
 
         self.metrics
@@ -2196,15 +2199,32 @@ impl AuthorityState {
             return Ok(());
         }
 
-        // At/above the hard limit, rejection is unconditional (not
-        // probabilistic), so the seed-rotation retry hint of
-        // `ValidatorOverloadedRetryAfter` doesn't apply - return the
-        // capacity-bound error instead.
-        if shedding_pct >= 100 {
+        // At or above the hard limit the queue is genuinely full, so the
+        // seed-rotation retry hint of `ValidatorOverloadedRetryAfter` does not
+        // apply - return the capacity-bound error instead. Note this is a
+        // stricter condition than `shedding_pct >= 100`: with a saturation
+        // point below 100% the curve reaches full rejection while the queue
+        // still has room.
+        if queue_length >= consensus_adapter.max_pending_transactions() {
+            self.update_overload_metrics("consensus_graduated_reactive");
             return Err(IotaError::TooManyTransactionsPendingConsensus);
         }
 
-        overload_monitor_accept_tx(shedding_pct, tx.digest())
+        let result = overload_monitor_accept_tx(shedding_pct, tx.digest());
+        if result.is_err() {
+            if shedding_pct >= 100 {
+                // Between the saturation point and the hard limit: the curve
+                // rejects everything, but the queue has not filled up. This
+                // band only exists when `saturation_pct` is below 100.
+                self.update_overload_metrics("consensus_graduated_saturated");
+            } else {
+                // Probabilistic rejection on the ramp between the soft limit
+                // and the saturation point.
+                self.update_overload_metrics("consensus_graduated_preventive");
+            }
+        }
+
+        result
     }
 
     fn check_authority_overload(&self, tx: &SenderSignedTransaction) -> IotaResult {
