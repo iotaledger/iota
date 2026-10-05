@@ -95,6 +95,7 @@ async fn test_submit_single_tx_produces_an_attested_user_transaction() {
         ConsensusAdapterMetrics::new_test(),
         50,
         100,
+        true,
     ));
 
     let epoch_store = authority_state.load_epoch_store_one_call_per_task();
@@ -201,6 +202,7 @@ async fn test_submit_single_tx_attest_failure_rejected_without_reaching_consensu
         ConsensusAdapterMetrics::new_test(),
         50,
         100,
+        true,
     ));
 
     let epoch_store = authority_state.load_epoch_store_one_call_per_task();
@@ -292,6 +294,7 @@ async fn test_submit_single_tx_rejects_an_attested_transaction_too_large_for_con
         ConsensusAdapterMetrics::new_test(),
         50,
         100,
+        true,
     ));
 
     let epoch_store = authority_state.load_epoch_store_one_call_per_task();
@@ -440,6 +443,7 @@ async fn test_submit_single_tx_counts_a_transaction_in_the_consensus_queue_from_
         ConsensusAdapterMetrics::new_test(),
         50,
         100,
+        true,
     ));
 
     let epoch_store = authority_state.load_epoch_store_one_call_per_task();
@@ -618,6 +622,7 @@ impl TestValidator {
             ConsensusAdapterMetrics::new_test(),
             50,
             100,
+            true,
         ));
         let epoch_store = Arc::clone(&state.load_epoch_store_one_call_per_task());
 
@@ -1650,6 +1655,7 @@ async fn test_submit_single_tx_reports_an_unknown_dependency_after_the_other_che
         ConsensusAdapterMetrics::new_test(),
         50,
         100,
+        true,
     ));
 
     let epoch_store = authority_state.load_epoch_store_one_call_per_task();
@@ -1941,6 +1947,7 @@ impl ClaimSubmitter {
             ConsensusAdapterMetrics::new_test(),
             50,
             100,
+            true,
         ));
         let epoch_store = authority_state.epoch_store_for_testing().clone();
         assert_eq!(

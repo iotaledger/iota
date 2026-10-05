@@ -11121,6 +11121,7 @@ async fn test_consensus_queue_graduated_load_shedding() {
         ConsensusAdapterMetrics::new_test(),
         soft_limit_pct,
         100,
+        true,
     ));
 
     let recipient = Address::random();
@@ -11223,6 +11224,7 @@ async fn consensus_queue_slot_is_counted_before_the_check_and_released_on_reject
         ConsensusAdapterMetrics::new_test(),
         soft_limit_pct,
         100,
+        true,
     ));
 
     let rgp = authority_state.reference_gas_price_for_testing().unwrap();
@@ -11329,6 +11331,7 @@ async fn consensus_queue_slot_needs_a_free_submit_permit() {
         ConsensusAdapterMetrics::new_test(),
         50,
         100,
+        true,
     ));
     let tx = make_transfer_object_transaction(
         gas_object1.object_ref(),
@@ -11377,6 +11380,7 @@ async fn concurrent_admissions_fill_exactly_the_places_left_in_the_consensus_que
         ConsensusAdapterMetrics::new_test(),
         soft_limit_pct,
         100,
+        true,
     ));
     let tx = make_transfer_object_transaction(
         gas_object1.object_ref(),
@@ -11494,6 +11498,7 @@ async fn overload_check_refuses_while_every_attestation_dry_run_is_taken() {
         ConsensusAdapterMetrics::new_test(),
         50,
         100,
+        true,
     ));
     let rgp = authority_state.reference_gas_price_for_testing().unwrap();
     let tx = make_transfer_object_transaction(
