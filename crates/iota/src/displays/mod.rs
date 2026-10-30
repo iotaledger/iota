@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod dev_inspect;
+mod dry_run;
 mod dry_run_tx_block;
 mod executed_transaction;
 mod gas_cost_summary;
@@ -11,6 +12,7 @@ mod status;
 mod summary;
 
 pub use dev_inspect::DevInspectOutput;
+pub use dry_run::DryRunDisplay;
 pub use dry_run_tx_block::DryRunOutput;
 
 pub struct Pretty<'a, T>(pub &'a T);
