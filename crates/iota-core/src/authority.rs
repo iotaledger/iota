@@ -2107,7 +2107,9 @@ impl AuthorityState {
     /// [`AttestationSemaphore::check_overload()`] against the limit on
     /// attestation dry runs. Returns the slot, to be passed to
     /// [`ConsensusAdapter::submit_with_slot()`]; on an error, the slot is
-    /// released.
+    /// released. The outcome of the first two checks, the consensus queue
+    /// checks, is recorded with
+    /// [`ConsensusAdapter::record_admission_outcome()`].
     ///
     /// # Errors
     ///
@@ -2124,28 +2126,30 @@ impl AuthorityState {
         tx: &SenderSignedTransaction,
     ) -> IotaResult<InflightSlot> {
         let slot = consensus_adapter.reserve_inflight_slot();
+        let queue_length = slot.queue_length_before() as usize;
 
         // Graduated shedding: 0% to 100% as the consensus queue fills from the
         // soft to the hard limit. No `tap_err` here: the graduated check
         // labels its own rejections with which part of the curve rejected the
         // transaction.
-        self.check_consensus_queue_graduated_limits(
-            consensus_adapter,
-            tx,
-            slot.queue_length_before() as usize,
-        )?;
-
-        // Graduated shedding at 100% already rejects everything at or above
-        // `max_pending_transactions`, judged by the queue before this slot.
-        // `check_consensus_overload()` would count the queue as it is now,
-        // including slots taken after this one, and reject transactions that
-        // had room, so only the `submit_semaphore` permits are checked: a
-        // separate concurrency limit that graduated shedding does not cover.
-        consensus_adapter.check_submit_permits().tap_err(|_| {
-            self.update_overload_metrics(
-                ConsensusOverloadReason::SemaphoreNoPermits.metric_label(),
-            );
-        })?;
+        let queue_checks = self
+            .check_consensus_queue_graduated_limits(consensus_adapter, tx, queue_length)
+            .and_then(|()| {
+                // Graduated shedding at 100% already rejects everything at or
+                // above `max_pending_transactions`, judged by the queue before
+                // this slot. `check_consensus_overload()` would count the queue
+                // as it is now, including slots taken after this one, and
+                // reject transactions that had room, so only the
+                // `submit_semaphore` permits are checked: a separate
+                // concurrency limit that graduated shedding does not cover.
+                consensus_adapter.check_submit_permits().tap_err(|_| {
+                    self.update_overload_metrics(
+                        ConsensusOverloadReason::SemaphoreNoPermits.metric_label(),
+                    );
+                })
+            });
+        consensus_adapter.record_admission_outcome(queue_length, queue_checks.is_ok());
+        queue_checks?;
 
         self.attestation_semaphore.check_overload().tap_err(|_| {
             self.update_overload_metrics("attestation");
