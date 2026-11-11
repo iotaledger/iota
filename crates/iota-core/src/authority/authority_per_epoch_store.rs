@@ -7989,6 +7989,25 @@ impl AuthorityPerEpochStore {
             .load_stored_object_debts_for_testing(for_randomness, object_ids)
     }
 
+    /// The execution-worker debt row in the epoch tables, with the round
+    /// that recorded it. Debt of commits still in the quarantine is not
+    /// there.
+    #[cfg(test)]
+    pub(crate) fn stored_worker_debt_for_testing(
+        &self,
+    ) -> IotaResult<
+        Option<(
+            CommitRound,
+            crate::authority::shared_object_congestion_tracker::WorkerDebtSlots,
+        )>,
+    > {
+        Ok(self
+            .tables()?
+            .congestion_control_worker_debt
+            .get(&SINGLETON_KEY)?
+            .map(CongestionWorkerDebt::into_v1))
+    }
+
     #[cfg(test)]
     pub(crate) fn insert_dropped_digests_for_testing(
         &self,
