@@ -388,10 +388,7 @@ mod stake_aggregator_insert_tests {
         // Two-validator committee: first sorted authority has ~7000 weight
         // (> QUORUM_THRESHOLD ~6667), second has ~3000 weight.
         let key_pairs = random_committee_key_pairs_of_size(2);
-        let mut names: Vec<AuthorityName> = key_pairs
-            .iter()
-            .map(|kp| AuthorityName::from(&kp.verifying_key()))
-            .collect();
+        let mut names: Vec<AuthorityName> = key_pairs.iter().map(AuthorityName::from).collect();
         names.sort();
 
         let voting_rights: BTreeMap<AuthorityName, u64> = names
@@ -407,7 +404,7 @@ mod stake_aggregator_insert_tests {
         let find_kp = |name: &AuthorityName| {
             key_pairs
                 .iter()
-                .find(|kp| &AuthorityName::from(&kp.verifying_key()) == name)
+                .find(|kp| &AuthorityName::from(*kp) == name)
                 .unwrap()
         };
         let (auth0, key0) = (names[0], find_kp(&names[0]));
