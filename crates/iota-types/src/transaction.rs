@@ -16,6 +16,7 @@ use std::{
 use anyhow::bail;
 use fastcrypto::{encoding::Base64, hash::HashFunction};
 use iota_protocol_config::ProtocolConfig;
+use iota_sdk_crypto::Signer;
 use iota_sdk_move_types::iota_framework::public_key::PublicKey as MovePublicKey;
 use iota_sdk_types::{
     AccountClaimKind, Address, Argument, CanceledTransaction, CertificateDigest, Command,
@@ -2917,7 +2918,7 @@ impl VerifiedSignedTransaction {
         epoch: EpochId,
         transaction: VerifiedTransaction,
         authority: AuthorityName,
-        secret: &dyn iota_sdk_crypto::Signer<AuthoritySignature>,
+        secret: &dyn Signer<AuthoritySignature>,
     ) -> Self {
         Self::new_from_verified(SignedTransaction::new(
             epoch,
