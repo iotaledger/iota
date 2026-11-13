@@ -739,8 +739,16 @@ async fn snapshot_restore_builds_index_stores() -> Result<(), anyhow::Error> {
     let reopened =
         RpcIndexesStore::new_without_init(tmp_dir.join(RPC_INDEXES_DIR), None, index_groups);
     let restored_owned_ids: HashSet<ObjectId> = reopened
-        .get_owner_objects(owner, None, 10, None, usize::MAX, &restored_perpetual_db)?
-        .0
+        .get_owner_objects(
+            owner,
+            None,
+            None,
+            10,
+            None,
+            usize::MAX,
+            &restored_perpetual_db,
+        )?
+        .objects
         .into_iter()
         .map(|(object, _)| object.id())
         .collect();
@@ -3223,8 +3231,8 @@ fn owner_index_rows(
         .iter()
         .map(|owner| {
             let ids = store
-                .get_owner_objects(*owner, None, 1000, None, usize::MAX, &restored.db)?
-                .0
+                .get_owner_objects(*owner, None, None, 1000, None, usize::MAX, &restored.db)?
+                .objects
                 .into_iter()
                 .map(|(object, _)| object.id())
                 .collect();
