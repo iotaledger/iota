@@ -25,9 +25,9 @@ use iota_types::{
     error::IotaError,
     traffic_control::{
         AccessRuleList, AccessRules, BlockReason, BlockedClient, BlockedClients, ClientGasBalance,
-        ClientIdSource, DEFAULT_DENY_WARNING, DefaultAction, PolicyConfig, PolicyType,
-        SimulationGasBalances, SimulationGasLimitStatus, TrafficControlReconfigParams,
-        TrafficControlStatus, Weight,
+        ClientIdSource, DEFAULT_DENY_WARNING, DefaultAction, FORWARDED_CLIENT_IP_HEADER,
+        PolicyConfig, PolicyType, SimulationGasBalances, SimulationGasLimitStatus,
+        TrafficControlReconfigParams, TrafficControlStatus, Weight,
     },
 };
 use ipnet::IpNet;
@@ -288,6 +288,23 @@ impl TrafficController {
         config.access_rules = self.client_access.access_rules();
         config.simulation_gas_limit = self.simulation_gas.settings();
         config
+    }
+
+    /// The client of a request that `client` sent with `headers`: the user
+    /// that a forwarder names in one [`FORWARDED_CLIENT_IP_HEADER`] header,
+    /// and `client` for any other request. Check and tally the request to the
+    /// client this returns.
+    pub fn forwarded_client(
+        &self,
+        client: Option<IpAddr>,
+        headers: &http::HeaderMap,
+    ) -> Option<IpAddr> {
+        let forwarded: Vec<&[u8]> = headers
+            .get_all(FORWARDED_CLIENT_IP_HEADER)
+            .iter()
+            .map(http::HeaderValue::as_bytes)
+            .collect();
+        self.client_access.forwarded_client(client, &forwarded)
     }
 
     /// The access rules in force, each in its canonical form.
@@ -750,6 +767,7 @@ pub fn canonical_access_rules(rules: &AccessRules) -> Result<AccessRules, String
         allow: canonical(&rules.allow)?,
         deny: canonical(&rules.deny)?,
         default: rules.default,
+        forwarders: canonical(&rules.forwarders)?,
     })
 }
 
@@ -2342,6 +2360,7 @@ mod tests {
                 allow: vec!["198.51.100.0/24".to_string()],
                 deny: vec![],
                 default: DefaultAction::Deny,
+                forwarders: vec![],
             }
         );
         assert_eq!(
@@ -3091,6 +3110,7 @@ mod tests {
                 allow: vec!["10.0.0.0/24".to_string()],
                 deny: vec![CLIENT.to_string()],
                 default: DefaultAction::Limit,
+                forwarders: vec![],
             },
             ..policy_config(false, PolicyKind::Spam)
         });
@@ -3678,6 +3698,7 @@ mod tests {
                 "::ffff:198.51.100.0/120".to_string(),
             ],
             default: DefaultAction::Deny,
+            forwarders: vec!["::ffff:10.0.0.0/120".to_string()],
         };
         let controller = TrafficController::init_for_test(PolicyConfig {
             access_rules: rules.clone(),
@@ -3686,6 +3707,7 @@ mod tests {
         let canonical = canonical_access_rules(&rules).unwrap();
         assert_eq!(canonical, controller.access_rules());
         assert_eq!(canonical.allow, ["203.0.113.7/32", "10.0.0.0/8"]);
+        assert_eq!(canonical.forwarders, ["10.0.0.0/24"]);
         let error = canonical_access_rules(&AccessRules {
             deny: vec!["10.0.0.300".to_string()],
             ..Default::default()
