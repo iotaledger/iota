@@ -149,13 +149,21 @@ pub async fn simulate_transactions(
     let mut transaction_results = Vec::with_capacity(request.transactions.len());
     for item in &request.transactions {
         let item_tally = tally_handle.map(TallyHandle::start_item_tally);
-        let result =
-            match simulate_single_transaction(reader, executor, config, item, &read_mask).await {
-                Ok(tx) => SimulateTransactionResult::default().with_simulated_transaction(tx),
-                Err(error) => {
-                    SimulateTransactionResult::default().with_error(error.into_status_proto())
-                }
-            };
+        let result = match simulate_single_transaction(
+            reader,
+            executor,
+            tally_handle,
+            config,
+            item,
+            &read_mask,
+        )
+        .await
+        {
+            Ok(tx) => SimulateTransactionResult::default().with_simulated_transaction(tx),
+            Err(error) => {
+                SimulateTransactionResult::default().with_error(error.into_status_proto())
+            }
+        };
         // Each item is invisible to the transport-level traffic control: tally
         // each one as it ends, so that a batch is charged per item, its per-item
         // errors feed the error policy, and the items that ran count also when
@@ -179,6 +187,7 @@ pub async fn simulate_transactions(
 async fn simulate_single_transaction(
     reader: &Arc<GrpcReader>,
     executor: &Arc<dyn TransactionExecutor>,
+    tally_handle: Option<&TallyHandle>,
     config: &iota_config::node::GrpcApiConfig,
     item: &SimulateTransactionItem,
     read_mask: &FieldMaskTree,
@@ -216,7 +225,7 @@ async fn simulate_single_transaction(
         mock_gas_id,
         suggested_gas_price,
         gas_data,
-    } = run_simulation(executor, transaction_data.clone(), vm_checks).await?;
+    } = run_simulation(executor, tally_handle, transaction_data.clone(), vm_checks).await?;
 
     // Build the response
     let mut response = SimulatedTransaction::default();
