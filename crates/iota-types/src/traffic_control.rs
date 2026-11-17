@@ -450,6 +450,14 @@ pub enum DefaultAction {
 /// `198.51.100.7/24`, stops the node too, because it can mean the network or
 /// the address.
 ///
+/// `forwarders` names the services, such as GraphQL and the indexer, that
+/// call a fullnode for their own users and name each user in the
+/// [`FORWARDED_CLIENT_IP_HEADER`] header. The fullnode then takes that user as
+/// the client of the request, for the rules and every policy, and does not
+/// count the forwarder. The header is ignored from any other client, and a
+/// forwarder's request without exactly one such header holding an IP address
+/// is the forwarder's own. Validators do not apply `forwarders`.
+///
 /// ```yaml
 /// access-rules:
 ///   rules:
@@ -458,6 +466,8 @@ pub enum DefaultAction {
 ///     - action: deny
 ///       network: "192.0.2.0/24"
 ///   default: limit
+///   forwarders:
+///     - 10.0.0.5
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -466,7 +476,13 @@ pub struct AccessRules {
     pub rules: Vec<AccessRule>,
     #[serde(default)]
     pub default: DefaultAction,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwarders: Vec<String>,
 }
+
+/// The header in which a forwarder (see [`AccessRules`]) names the user it
+/// calls the node for, as an IP address.
+pub const FORWARDED_CLIENT_IP_HEADER: &str = "x-iota-client-ip";
 
 impl AccessRules {
     /// Whether these rules do the same as no `access-rules` in the config.
