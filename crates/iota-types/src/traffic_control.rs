@@ -202,17 +202,18 @@ pub enum PolicyType {
     TestPanicOnInvocation,
 }
 
-/// The gas each client may spend on simulations, the gRPC
-/// `SimulateTransactions` and `ViewFunctionCalls`, which run transactions for
-/// free. Each client has a gas balance that refills by `gas-per-sec` up to
-/// `burst-gas`. A simulation reserves the computation limit of one transaction
-/// (`max_gas_computation_bucket` of the protocol in force). It is refused
-/// while the balance of its client is below that amount. The client's other
-/// requests are still served. Both values are in gas units and must be above
-/// 0. `burst-gas` must be at least the computation limit of one transaction.
-/// If it is lower at node start or after an epoch change, the node uses the
-/// limit as `burst-gas` and logs an error. The admin API refuses a lower
-/// `burst-gas`.
+/// The gas each client may spend on simulations, which run transactions for
+/// free: gRPC `SimulateTransactions` and `ViewFunctionCalls`, and JSON-RPC
+/// `iota_dryRunTransactionBlock`, `iota_devInspectTransactionBlock` and
+/// `iota_view`. Each client has a gas balance that refills by `gas-per-sec` up
+/// to `burst-gas`. A simulation reserves the computation limit of one
+/// transaction (`max_gas_computation_bucket` of the protocol in force). It is
+/// refused while the balance of its client is below that amount. The client's
+/// other requests are still served. Both values are in gas units and must be
+/// above 0. `burst-gas` must be at least the computation limit of one
+/// transaction. If it is lower at node start or after an epoch change, the
+/// node uses the limit as `burst-gas` and logs an error. The admin API refuses
+/// a lower `burst-gas`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct SimulationGasLimitConfig {
