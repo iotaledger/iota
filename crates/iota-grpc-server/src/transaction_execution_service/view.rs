@@ -83,6 +83,7 @@ pub async fn view_function_calls(
         let result = match view_function_call(
             reader,
             executor,
+            tally_handle,
             build_client,
             config,
             item,
@@ -121,6 +122,7 @@ pub async fn view_function_calls(
 async fn view_function_call(
     reader: &Arc<GrpcReader>,
     executor: &Arc<dyn TransactionExecutor>,
+    tally_handle: Option<&TallyHandle>,
     build_client: &NodeTransactionBuilderLedgerClient,
     config: &iota_config::node::GrpcApiConfig,
     item: &ViewFunctionCallItem,
@@ -151,8 +153,13 @@ async fn view_function_call(
     };
 
     // Dev-inspect the transaction
-    let simulation =
-        super::run_simulation(executor, transaction.into(), VmChecks::Disabled).await?;
+    let simulation = super::run_simulation(
+        executor,
+        tally_handle,
+        transaction.into(),
+        VmChecks::Disabled,
+    )
+    .await?;
 
     // Build the response
     let mut response = ViewFunctionCallResult::default();
