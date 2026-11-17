@@ -141,20 +141,38 @@ impl grpc_tx_service::transaction_execution_service_server::TransactionExecution
 // === Shared helpers for execute, simulate and view ===
 
 /// Simulates `transaction` on the blocking thread pool, in the current span.
+/// Refused with `RESOURCE_EXHAUSTED` while the client of `tally_handle` is over
+/// its simulation gas limit. The refusal does not count as a client error.
 /// When the returned future is dropped, a simulation that waits for a thread
-/// of the pool does not start. A running simulation runs to its end.
+/// of the pool does not start, and gives its reservation back. A running
+/// simulation runs to its end.
 async fn run_simulation(
     executor: &Arc<dyn TransactionExecutor>,
+    tally_handle: Option<&TallyHandle>,
     transaction: iota_sdk_types::Transaction,
     checks: VmChecks,
 ) -> Result<SimulateTransactionResult, RpcError> {
+    let reservation = tally_handle
+        .map(TallyHandle::reserve_simulation_gas)
+        .transpose()
+        .map_err(|refusal| RpcError::new(tonic::Code::ResourceExhausted, refusal.to_string()))?
+        .flatten();
     let executor = executor.clone();
     // A thread of the pool does not inherit the span of the request.
     let span = tracing::Span::current();
     // Off the serving threads, as a simulation can run long enough to stall the
     // requests that share a serving thread with it.
     let simulation_task = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
-        span.in_scope(|| executor.simulate_transaction(transaction, checks))
+        let simulation = span.in_scope(|| executor.simulate_transaction(transaction, checks));
+        // A simulation that returns an error did not execute, so it gets its
+        // whole reservation back when the reservation is dropped.
+        if let (Some(reservation), Ok(simulation)) = (reservation, &simulation) {
+            reservation.settle(
+                simulation.effects.gas_cost_summary().computation_cost,
+                simulation.gas_data.price,
+            );
+        }
+        simulation
     }));
     simulation_task
         .await

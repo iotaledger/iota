@@ -35,7 +35,10 @@ use std::{
     task::{Context, Poll},
 };
 
-use iota_traffic_controller::{CheckedClient, ClientIpStatus, TrafficController, get_client_ip};
+use iota_traffic_controller::{
+    CheckedClient, ClientIpStatus, SimulationGasRefusal, SimulationGasReservation,
+    TrafficController, get_client_ip,
+};
 use iota_types::traffic_control::{ClientIdSource, Weight};
 use tonic::{Code, Status, transport::server::TcpConnectInfo};
 use tower::{Layer, Service};
@@ -226,6 +229,14 @@ impl TallyHandle {
         ItemTallyGuard(DropGuard::new(self, |tally_handle| {
             tally_handle.tally_item(Code::Ok);
         }))
+    }
+
+    /// Reserves gas for one simulation of this request's client, as
+    /// [`CheckedClient::reserve_simulation_gas`] does.
+    pub fn reserve_simulation_gas(
+        &self,
+    ) -> Result<Option<SimulationGasReservation>, SimulationGasRefusal> {
+        self.0.checked_client.reserve_simulation_gas()
     }
 
     fn tally(&self, code: Code) {
