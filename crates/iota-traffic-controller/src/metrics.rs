@@ -23,6 +23,7 @@ pub struct TrafficControllerMetrics {
     pub deny_rule_requests: IntCounter,
     pub blocklist_requests: IntCounter,
     pub default_deny_requests: IntCounter,
+    pub forwarded_requests: IntCounter,
     pub simulation_gas_charged: IntCounter,
     pub simulation_gas_refusals: IntCounter,
     pub num_dry_run_simulation_gas_refusals: IntCounter,
@@ -123,6 +124,13 @@ impl TrafficControllerMetrics {
             default_deny_requests: register_int_counter_with_registry!(
                 "traffic_control_default_deny_requests",
                 "Number of requests that the default action deny refused",
+                registry
+            )
+            .unwrap(),
+            forwarded_requests: register_int_counter_with_registry!(
+                "traffic_control_forwarded_requests",
+                "Number of requests from a forwarder that the node took as requests of the user \
+                    the forwarder named",
                 registry
             )
             .unwrap(),
