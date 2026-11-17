@@ -12,6 +12,7 @@ use iota_json_rpc_api::{
 };
 use iota_json_rpc_types::IotaObjectResponseError;
 use iota_names::error::IotaNamesError;
+use iota_traffic_controller::SimulationGasRefusal;
 use iota_types::{
     error::{IotaError, UserInputError},
     quorum_driver_types::QuorumDriverError,
@@ -82,6 +83,12 @@ pub enum Error {
 
     #[error(transparent)]
     IotaNames(#[from] IotaNamesError),
+
+    /// The client is over its simulation gas limit. Refused with the
+    /// `ServerIsBusy` code (-32009) of JSON-RPC, so that the client retries
+    /// later.
+    #[error(transparent)]
+    SimulationGasLimitReached(#[from] SimulationGasRefusal),
 }
 
 impl From<IotaError> for Error {
@@ -121,6 +128,11 @@ impl From<Error> for RpcError {
                     None,
                 )),
             },
+            Error::SimulationGasLimitReached(refusal) => RpcError::Call(ErrorObject::owned::<()>(
+                ErrorCode::ServerIsBusy.code(),
+                refusal.to_string(),
+                None,
+            )),
             Error::IotaRpcInput(err) => RpcError::Call(ErrorObject::owned::<()>(
                 ErrorCode::InvalidParams.code(),
                 err.to_string(),
