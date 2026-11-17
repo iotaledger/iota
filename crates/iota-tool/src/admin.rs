@@ -965,13 +965,15 @@ fn default_action(action: DefaultAction) -> String {
 
 fn print_rules(rules: &AccessRules, output: &mut Output<'_>) -> Result<()> {
     let mut table = Table::new();
-    table.set_header(["#", "Action", "Network"]);
-    for (position, rule) in rules.rules.iter().enumerate() {
-        table.add_row([
-            (position + 1).to_string(),
-            rule.action.to_string(),
-            rule.network.clone(),
-        ]);
+    table.set_header(["List", "Rule"]);
+    for (list, rules) in [
+        ("allow", &rules.allow),
+        ("deny", &rules.deny),
+        ("forwarders", &rules.forwarders),
+    ] {
+        for rule in rules {
+            table.add_row([list, rule]);
+        }
     }
     writeln!(output.out, "{table}")?;
     writeln!(
@@ -1703,7 +1705,9 @@ mod tests {
 
     #[tokio::test]
     async fn listings_print_as_tables_or_json() {
-        let node = start_admin_server(blocking_policy()).await;
+        let mut policy_config = policy();
+        policy_config.access_rules.forwarders = vec!["10.0.0.5".to_string()];
+        let node = start_admin_server(policy_config).await;
         for client in ["203.0.113.9", "203.0.113.10", "203.0.113.11"] {
             node.block_by_breach(client);
         }
@@ -1736,16 +1740,12 @@ mod tests {
             .await
             .unwrap()
             .out;
-        let row = out
-            .lines()
-            .find(|line| line.contains("198.51.100.0/24"))
-            .unwrap_or_else(|| panic!("no row of the rule: {out}"));
-        let cells = row
-            .split(['|', '│'])
-            .map(str::trim)
-            .filter(|cell| !cell.is_empty())
-            .collect::<Vec<_>>();
-        assert_eq!(cells, ["1", "allow", "198.51.100.0/24"], "{out}");
+        assert!(out.contains("198.51.100.0/24"), "{out}");
+        assert!(
+            out.lines()
+                .any(|line| line.contains("forwarders") && line.contains("10.0.0.5")),
+            "{out}"
+        );
         assert!(out.ends_with("Default action: limit\n"), "{out}");
     }
 
