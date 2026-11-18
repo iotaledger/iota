@@ -27,6 +27,7 @@ pub struct CheckpointMetrics {
     pub commits_per_checkpoint: Histogram,
     pub remote_checkpoint_forks: IntCounter,
     pub split_brain_checkpoint_forks: IntCounter,
+    pub conflicting_checkpoint_signatures: IntCounterVec,
     pub last_created_checkpoint_age: Histogram,
     pub last_certified_checkpoint_age: Histogram,
 }
@@ -146,6 +147,13 @@ impl CheckpointMetrics {
                 "Number of checkpoints that have resulted in a split brain",
                 registry;
                 MetricLevel::Info,
+            )
+            .unwrap(),
+            conflicting_checkpoint_signatures: register_int_counter_vec_with_registry!(
+                "conflicting_checkpoint_signatures",
+                "Number of checkpoint signatures ignored because their validator already signed another summary of that checkpoint that differs from the local one",
+                &["signer"],
+                registry
             )
             .unwrap(),
         };
