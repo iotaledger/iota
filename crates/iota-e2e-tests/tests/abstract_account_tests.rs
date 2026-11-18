@@ -2918,6 +2918,9 @@ async fn test_abstract_account_shared_object_congestion_cancellation_pcool_flow(
         config.set_max_congestion_limit_overshoot_per_commit_for_testing(0);
         config.set_max_deferral_rounds_for_congestion_control_for_testing(0);
         config.set_congestion_control_gas_price_feedback_mechanism_for_testing(true);
+        // The execution workers share the limit of 1, which no gas budget
+        // fits, so they would cancel every transaction of the setup too.
+        config.disable_max_concurrent_execution_workers_for_testing();
         config
     });
     telemetry_subscribers::init_for_testing();
