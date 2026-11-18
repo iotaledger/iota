@@ -63,11 +63,12 @@ impl TestRunner {
         .await
     }
 
-    /// [`Self::new`] without per-object congestion control, so a commit
-    /// schedules its transactions in consensus order.
+    /// [`Self::new`] without per-object and execution-worker congestion
+    /// control, so a commit schedules its transactions in consensus order.
     pub async fn new_without_congestion_control(base_package_name: &str) -> Self {
         let mut protocol_config =
             ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+        protocol_config.disable_max_concurrent_execution_workers_for_testing();
         protocol_config.set_per_object_congestion_control_mode_for_testing(
             PerObjectCongestionControlMode::None,
         );
