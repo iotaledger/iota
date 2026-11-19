@@ -2032,6 +2032,12 @@ fn real_class(verdict: &SavedPostConsensusDecision) -> VerdictClass {
     if verdict.decision == PostConsensusDecision::Kept {
         return VerdictClass::Kept;
     }
+    // The histories declare far fewer input objects than a commit may
+    // validate, and the oracle does not model the limit.
+    assert!(
+        verdict.decision != PostConsensusDecision::DroppedOverInputLimit,
+        "a generated history reached the limit on input objects per commit"
+    );
     match verdict.error() {
         IotaError::ObjectLockConflict { .. }
             if verdict.decision == PostConsensusDecision::Dropped =>
