@@ -6165,6 +6165,7 @@ dependencies = [
  "object_store 0.14.2",
  "prometheus-filtered",
  "rand 0.10.3",
+ "rstest",
  "rustls",
  "serde",
  "serde_json",
