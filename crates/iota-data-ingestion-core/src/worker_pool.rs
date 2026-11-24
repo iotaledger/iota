@@ -297,7 +297,6 @@ impl<W: Worker + 'static> WorkerPool<W> {
 
     /// Runs the worker pool for a backfill that starts at `starting_checkpoint`. Progress
     /// reports are indices in ingestion order, see [`BackfillWatermark`].
-    #[expect(dead_code, reason = "used by the backfill executor in the next PR")]
     pub(crate) async fn run_in_backfill_mode(
         mut self,
         starting_checkpoint: CheckpointSequenceNumber,
