@@ -55,7 +55,7 @@ use crate::{
 /// Creating a `SmartAccount` with a key attached adds the row of its key field.
 #[tokio::test]
 pub async fn key_of_a_new_smart_account_is_indexed() -> Result<(), IndexerError> {
-    let sim = TestSim::new(OperationalLevel::default(), "ingestion_smart_account_keys");
+    let mut sim = TestSim::new(OperationalLevel::default(), "ingestion_smart_account_keys");
     let key = ed25519_key(1);
     let effects = sim.execute_signed(create_account_tx(
         &sim.chain_identifier(),
@@ -80,7 +80,7 @@ pub async fn key_of_a_new_smart_account_is_indexed() -> Result<(), IndexerError>
 /// A key field attached to an object that is not a `SmartAccount` gets no row.
 #[tokio::test]
 pub async fn key_under_another_object_is_not_indexed() -> Result<(), IndexerError> {
-    let sim = TestSim::new(
+    let mut sim = TestSim::new(
         OperationalLevel::default(),
         "ingestion_smart_account_keys_other_parent",
     );
@@ -172,7 +172,7 @@ pub async fn key_changes_are_indexed_when_executed_through_the_indexer() -> Resu
 #[tokio::test]
 pub async fn key_of_an_optimistic_transaction_is_left_to_the_optimistic_path()
 -> Result<(), IndexerError> {
-    let sim = TestSim::new(
+    let mut sim = TestSim::new(
         OperationalLevel::default(),
         "ingestion_smart_account_keys_optimistic_claim",
     );
