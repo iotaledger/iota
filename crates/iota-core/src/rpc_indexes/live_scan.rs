@@ -397,52 +397,70 @@ impl crate::par_index_live_object_set::LiveObjectIndexer for RpcIndexesPartition
     }
 }
 
-/// Seeds the `display` table from the live `Display<T>` objects, for a gRPC
-/// store that predates the table and so cannot replay the events that fill it.
+/// Seeds the gRPC tables that a store built before them lacks, from the live
+/// object set: `display` from the live `Display<T>` objects, and
+/// `account_key` from the live key fields of `SmartAccount`s. Only the tables
+/// it was created for are filled, so one pass serves any of them.
 ///
 /// Unlike [`LiveObjectSetIndexer`] it touches no other table and does not
-/// bulk-ingest: the display rows are few, so [`Self::finish`] writes them
-/// straight to the table.
-pub(super) struct DisplayBackfill {
-    display_metadata: DisplayMetadata,
+/// bulk-ingest: the rows are few, so [`Self::finish`] writes them straight to
+/// the tables.
+pub(super) struct LiveSetBackfill {
+    display_metadata: Option<DisplayMetadata>,
+    account_keys: Option<Mutex<AccountKeys>>,
 }
 
-impl DisplayBackfill {
-    pub(super) fn new() -> Self {
+impl LiveSetBackfill {
+    /// A backfill of `display` if `display` is set, and of `account_key` if
+    /// `account_key` is set.
+    pub(super) fn new(display: bool, account_key: bool) -> Self {
         Self {
-            display_metadata: Mutex::new(HashMap::new()),
+            display_metadata: display.then(|| Mutex::new(HashMap::new())),
+            account_keys: account_key.then(Mutex::default),
         }
     }
 
-    /// Writes the gathered display templates to the table.
+    /// Writes the gathered rows to their tables.
     pub(super) fn finish(self, tables: &IndexStoreTables) -> Result<(), StorageError> {
-        write_display_metadata(tables, self.display_metadata)?;
+        if let Some(display_metadata) = self.display_metadata {
+            write_display_metadata(tables, display_metadata)?;
+        }
+        if let Some(account_keys) = self.account_keys {
+            write_account_keys(tables, account_keys)?;
+        }
         Ok(())
     }
 }
 
-impl crate::par_index_live_object_set::ParMakeLiveObjectIndexer for DisplayBackfill {
+impl crate::par_index_live_object_set::ParMakeLiveObjectIndexer for LiveSetBackfill {
     type ObjectIndexer<'a>
-        = DisplayBackfillPartition<'a>
+        = LiveSetBackfillPartition<'a>
     where
         Self: 'a;
 
     fn make_live_object_indexer(&self) -> Self::ObjectIndexer<'_> {
-        DisplayBackfillPartition {
-            display_metadata: &self.display_metadata,
+        LiveSetBackfillPartition {
+            display_metadata: self.display_metadata.as_ref(),
+            account_keys: self.account_keys.as_ref(),
         }
     }
 }
 
-/// Collects the display templates of one partition of the live object set.
-pub(super) struct DisplayBackfillPartition<'a> {
-    display_metadata: &'a DisplayMetadata,
+/// Collects the rows of one partition of the live object set.
+pub(super) struct LiveSetBackfillPartition<'a> {
+    display_metadata: Option<&'a DisplayMetadata>,
+    account_keys: Option<&'a Mutex<AccountKeys>>,
 }
 
-impl crate::par_index_live_object_set::LiveObjectIndexer for DisplayBackfillPartition<'_> {
+impl crate::par_index_live_object_set::LiveObjectIndexer for LiveSetBackfillPartition<'_> {
     fn index_object(&mut self, object: &Object) -> Result<(), StorageError> {
-        if let Some((key, info)) = try_create_display_index_info_from_object(object) {
-            merge_display_into(&mut self.display_metadata.lock(), key, info);
+        if let Some(display_metadata) = self.display_metadata {
+            if let Some((key, info)) = try_create_display_index_info_from_object(object) {
+                merge_display_into(&mut display_metadata.lock(), key, info);
+            }
+        }
+        if let Some(account_keys) = self.account_keys {
+            account_keys.lock().record(object);
         }
         Ok(())
     }

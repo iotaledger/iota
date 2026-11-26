@@ -2967,7 +2967,7 @@ async fn test_display_backfill_seeds_an_existing_store_from_the_live_set() {
     assert_eq!(store.get_display_fields(&displayed_type).unwrap(), None);
 
     store
-        .backfill_display_from_live_set(
+        .backfill_from_live_set(
             &authority_state.database_for_testing(),
             &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         )
@@ -3049,7 +3049,7 @@ async fn test_display_backfill_keeps_a_current_event_row() {
     store.tables.display_backfilled.remove(&()).unwrap();
 
     store
-        .backfill_display_from_live_set(
+        .backfill_from_live_set(
             &authority_state.database_for_testing(),
             &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         )
@@ -3126,7 +3126,7 @@ async fn test_display_backfill_keeps_a_row_from_a_different_object() {
     store.tables.display_backfilled.remove(&()).unwrap();
 
     store
-        .backfill_display_from_live_set(
+        .backfill_from_live_set(
             &authority_state.database_for_testing(),
             &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         )
@@ -3202,7 +3202,7 @@ async fn test_display_backfill_advances_the_same_object_to_a_newer_version() {
     store.tables.display_backfilled.remove(&()).unwrap();
 
     store
-        .backfill_display_from_live_set(
+        .backfill_from_live_set(
             &authority_state.database_for_testing(),
             &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         )
@@ -3315,7 +3315,7 @@ async fn test_display_backfill_marks_an_empty_store_without_scanning() {
     store.tables.watermark.remove(&()).unwrap();
 
     store
-        .backfill_display_from_live_set(
+        .backfill_from_live_set(
             &authority_state.database_for_testing(),
             &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         )
@@ -5611,4 +5611,175 @@ async fn test_live_scan_seeds_account_keys() {
             "a store seeded by the live scan must not run the catch-up scan"
         );
     }
+}
+
+/// Opens a gRPC store over an authority store whose genesis holds `objects`,
+/// built by the live object scan, as a node's first start does.
+async fn open_store_over_live_objects(
+    dir: &std::path::Path,
+    objects: &[Object],
+) -> (
+    std::sync::Arc<crate::authority::AuthorityState>,
+    std::sync::Arc<RpcIndexesStore>,
+) {
+    let authority_state = crate::authority::test_authority_builder::TestAuthorityBuilder::new()
+        .insert_genesis_checkpoint()
+        .build()
+        .await;
+    authority_state.insert_genesis_objects(objects);
+    let checkpoint_store = &authority_state.checkpoint_store;
+    let genesis_checkpoint = checkpoint_store
+        .get_checkpoint_by_sequence_number(0)
+        .unwrap()
+        .unwrap();
+    checkpoint_store
+        .update_highest_executed_checkpoint(&genesis_checkpoint)
+        .unwrap();
+    let store = RpcIndexesStore::new(
+        dir.join("index"),
+        None,
+        &Registry::default(),
+        BTreeSet::from([IndexGroup::Grpc]),
+        Some(128),
+        None,
+        &authority_state.database_for_testing(),
+        checkpoint_store,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    store.wait_for_history_backfill_for_testing().await;
+    (authority_state, store)
+}
+
+/// A live `SmartAccount`, the key field that attaches `key` to it, and the
+/// `account_key` row the two give.
+fn live_smart_account_with_key(
+    key: &MovePublicKey,
+) -> (Object, Object, super::schema::AccountKeyIndexKey) {
+    let owner = iota_types::base_types::dbg_addr(1);
+    let account = typed_object_for_testing(smart_account_type(), Owner::Address(owner));
+    let field = account_key_field_object(
+        account.id(),
+        ObjectId::random(),
+        Version::MIN_VALID_INCL,
+        key,
+    );
+    let row = super::schema::AccountKeyIndexKey {
+        key_id: account_key_id(key),
+        account_id: account.id(),
+    };
+    (account, field, row)
+}
+
+/// A gRPC store that predates the `account_key` table seeds it once from the
+/// live key fields, without a full re-index, and records that it has.
+#[tokio::test]
+async fn test_catch_up_scan_seeds_account_keys_of_an_existing_store() {
+    use rand::SeedableRng;
+
+    let dir = iota_common::tempdir();
+    let key = ed25519_move_public_key(&mut rand::rngs::StdRng::seed_from_u64(6));
+    let (account, field, row) = live_smart_account_with_key(&key);
+    let (authority_state, store) =
+        open_store_over_live_objects(dir.path(), &[account.clone(), field]).await;
+
+    // Put the store back to how one built before the table looked: the table
+    // empty and unmarked, but everything else already indexed.
+    store.tables.account_key.remove(&row).unwrap();
+    store.tables.account_key_backfilled.remove(&()).unwrap();
+    assert_eq!(accounts_of_key(&store, &key, None), vec![]);
+
+    store
+        .backfill_from_live_set(
+            &authority_state.database_for_testing(),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(accounts_of_key(&store, &key, None), vec![account.id()]);
+    assert_eq!(
+        store.tables.account_key_backfilled.get(&()).unwrap(),
+        Some(0),
+        "the catch-up must mark the store as seeded, so it does not run again"
+    );
+}
+
+/// A store that has not indexed anything yet needs no catch-up scan: both
+/// tables are marked seeded, and neither is filled from the live set.
+#[tokio::test]
+async fn test_catch_up_scan_marks_an_empty_store_without_scanning() {
+    use rand::SeedableRng;
+
+    let dir = iota_common::tempdir();
+    let key = ed25519_move_public_key(&mut rand::rngs::StdRng::seed_from_u64(7));
+    let (account, field, row) = live_smart_account_with_key(&key);
+    let (authority_state, store) =
+        open_store_over_live_objects(dir.path(), &[account, field]).await;
+
+    store.tables.account_key.remove(&row).unwrap();
+    store.tables.account_key_backfilled.remove(&()).unwrap();
+    store.tables.display_backfilled.remove(&()).unwrap();
+    store.tables.watermark.remove(&()).unwrap();
+
+    store
+        .backfill_from_live_set(
+            &authority_state.database_for_testing(),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.tables.account_key_backfilled.get(&()).unwrap(),
+        Some(0)
+    );
+    assert_eq!(store.tables.display_backfilled.get(&()).unwrap(), Some(0));
+    assert_eq!(
+        accounts_of_key(&store, &key, None),
+        vec![],
+        "the backfill must not scan the live object set for an empty store"
+    );
+}
+
+/// The catch-up scan fills only the tables that are not marked seeded yet.
+#[tokio::test]
+async fn test_catch_up_scan_fills_only_the_unmarked_tables() {
+    use rand::SeedableRng;
+
+    let dir = iota_common::tempdir();
+    let key = ed25519_move_public_key(&mut rand::rngs::StdRng::seed_from_u64(8));
+    let (account, field, row) = live_smart_account_with_key(&key);
+    let displayed_type: StructTag = "0x2::hero::Hero".parse().unwrap();
+    let display = display_object(&displayed_type, &[("name", "{name}")], 1);
+    let (authority_state, store) =
+        open_store_over_live_objects(dir.path(), &[account, field, display]).await;
+
+    // Only `display` is unmarked; `account_key` is marked but empty, so a scan
+    // that also filled it would show.
+    store.tables.account_key.remove(&row).unwrap();
+    store
+        .tables
+        .display
+        .remove(&super::schema::DisplayIndexKey {
+            object_type: displayed_type.clone(),
+        })
+        .unwrap();
+    store.tables.display_backfilled.remove(&()).unwrap();
+
+    store
+        .backfill_from_live_set(
+            &authority_state.database_for_testing(),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.get_display_fields(&displayed_type).unwrap(),
+        Some(vec![("name".to_string(), "{name}".to_string())])
+    );
+    assert_eq!(store.tables.display_backfilled.get(&()).unwrap(), Some(0));
+    assert_eq!(accounts_of_key(&store, &key, None), vec![]);
 }
