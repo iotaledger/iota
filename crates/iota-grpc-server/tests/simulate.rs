@@ -51,11 +51,12 @@ use iota_types::{
 use tonic::{Code, transport::Channel};
 use tracing_subscriber::{Registry, registry::LookupSpan};
 
-/// A `TransactionExecutor` that records the thread each simulation runs on
-/// and the names of the spans open around it. A simulation fails, or with
-/// `computation_cost` set succeeds at that cost and a gas price of 1.
+/// A `TransactionExecutor` that records the thread each simulation runs on and
+/// the names of the spans open around it. A simulation fails, or with
+/// `computation_cost` set succeeds at that cost and `gas_price`.
 struct SimulationExecutor {
     computation_cost: Option<u64>,
+    gas_price: u64,
     threads: Mutex<Vec<ThreadId>>,
     span_names: Mutex<Vec<Vec<&'static str>>>,
 }
@@ -64,14 +65,16 @@ impl SimulationExecutor {
     fn new() -> Self {
         Self {
             computation_cost: None,
+            gas_price: 1,
             threads: Mutex::default(),
             span_names: Mutex::default(),
         }
     }
 
-    fn costing(computation_cost: u64) -> Self {
+    fn costing(computation_cost: u64, gas_price: u64) -> Self {
         Self {
             computation_cost: Some(computation_cost),
+            gas_price,
             ..Self::new()
         }
     }
@@ -118,7 +121,7 @@ impl TransactionExecutor for SimulationExecutor {
             gas_data: GasPayment {
                 objects: vec![],
                 owner: Address::ZERO,
-                price: 1,
+                price: self.gas_price,
                 budget: computation_cost,
             },
         })
@@ -528,9 +531,9 @@ fn a_queued_view_function_call_whose_request_ended_does_not_start() {
 /// are still served.
 #[tokio::test]
 async fn simulations_over_the_gas_limit_are_refused() {
-    // Each simulation reserves 1_000 and costs 600, so after two of them 800
-    // of the 2_000 are left.
-    let executor = Arc::new(SimulationExecutor::costing(600));
+    // Each simulation reserves 1_000 and is charged 4_000 / 10 = 400 of it,
+    // so after three of them 800 of the 2_000 are left.
+    let executor = Arc::new(SimulationExecutor::costing(4_000, 10));
     let (handle, mut client) = connect_with(
         executor,
         Some(SimulationGasLimitConfig {
@@ -541,8 +544,9 @@ async fn simulations_over_the_gas_limit_are_refused() {
     .await;
 
     assert_eq!(
-        simulate(&mut client, 4).await.unwrap(),
+        simulate(&mut client, 5).await.unwrap(),
         [
+            Code::Ok,
             Code::Ok,
             Code::Ok,
             Code::ResourceExhausted,
