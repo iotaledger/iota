@@ -10,9 +10,10 @@ use std::{
     collections::{BTreeSet, HashMap, hash_map::Entry},
     hash::Hasher,
     ops::Bound,
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
+use fastcrypto::hash::HashFunction;
 use iota_sdk_move_types::iota_framework::{
     display::{Display, VersionUpdated},
     vec_map::VecMap,
@@ -22,12 +23,15 @@ use iota_sdk_types::{
     TransactionEffects, TransactionEvents, TransactionEventsDigest, TypeTag, Version,
 };
 use iota_types::{
+    account_abstraction::builtin_authenticator_functions::PublicKeyFieldName,
     base_types::TxSequenceNumber,
     committee::EpochId,
+    crypto::DefaultHash,
     effects::{TransactionEffectsAPI, TransactionEffectsExt},
     error::IotaResult,
     messages_checkpoint::CheckpointSequenceNumber,
     move_package::MovePackageExt,
+    move_public_key::MovePublicKey,
     object::Object,
     storage::{DynamicFieldKey, OwnedObjectCursor, PackageVersionInfo, PackageVersionKey},
     transaction::{TransactionAPI, TransactionEnvelope},
@@ -36,6 +40,7 @@ use move_core_types::{
     account_address::AccountAddress, identifier::Identifier, language_storage::ModuleId,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tracing::error;
 use typed_store::{
     DBMapUtils, TypedStoreError,
     database::Database,
@@ -496,6 +501,82 @@ pub(super) fn is_dynamic_field(object: &Object) -> bool {
         .is_some_and(|move_object| move_object.struct_tag().is_dynamic_field())
 }
 
+/// Key of the `account_key` table: a public key and a `SmartAccount` it is
+/// attached to.
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub(crate) struct AccountKeyIndexKey {
+    /// The key's [`account_key_id`].
+    pub(crate) key_id: [u8; 32],
+    /// The account the key is attached to.
+    pub(crate) account_id: ObjectId,
+}
+
+/// The id the `account_key` table keys a public key on: the Blake2b-256 hash
+/// of the scheme flag followed by the raw key bytes. For MultiSig the raw
+/// bytes are the BCS-encoded committee.
+///
+/// This is not the key's address: an Ed25519 address hashes the key without
+/// the flag.
+pub(crate) fn account_key_id(key: &MovePublicKey) -> [u8; 32] {
+    let mut hasher = DefaultHash::default();
+    hasher.update([key.scheme_flag()]);
+    hasher.update(key.raw_bytes());
+    hasher.finalize().digest
+}
+
+/// `0x2::dynamic_field::Field<PublicKeyFieldName, PublicKey>`, the field that
+/// holds the public key of an account's built-in authenticator.
+static ACCOUNT_KEY_FIELD_TYPE: LazyLock<StructTag> =
+    LazyLock::new(|| StructTag::new_dynamic_field(PublicKeyFieldName::tag(), MovePublicKey::tag()));
+
+/// The `account_key` row of `object`, when it is the field that holds the
+/// public key of an account's built-in authenticator.
+///
+/// The row does not check the type of the account; see [`is_smart_account`].
+pub(super) fn try_create_account_key(object: &Object) -> Option<AccountKeyIndexKey> {
+    let Owner::Object(account_id) = object.owner else {
+        return None;
+    };
+    let move_object = object.data.as_opt_struct()?;
+    if move_object.struct_tag() != &*ACCOUNT_KEY_FIELD_TYPE {
+        return None;
+    }
+    let (_, _, key): (ObjectId, PublicKeyFieldName, MovePublicKey) =
+        match bcs::from_bytes(move_object.contents()) {
+            Ok(field) => field,
+            Err(e) => {
+                error!(
+                    object_id = %object.id(),
+                    "cannot decode the public key field of an account: {e}"
+                );
+                return None;
+            }
+        };
+    Some(AccountKeyIndexKey {
+        key_id: account_key_id(&key),
+        account_id,
+    })
+}
+
+/// Whether `object` is a `0x2::smart_account::SmartAccount`, the only account
+/// type whose keys the `account_key` table holds.
+///
+/// A key is attached to a `SmartAccount` only with a signature by that key, so
+/// nobody can make another key's lookup list their account. Any other object
+/// can attach any key.
+pub(super) fn is_smart_account(object: &Object) -> bool {
+    use iota_sdk_types::Identifier;
+    const SMART_ACCOUNT_MODULE_NAME: Identifier = Identifier::from_static("smart_account");
+    const SMART_ACCOUNT_STRUCT_NAME: Identifier = Identifier::from_static("SmartAccount");
+    object.data.as_opt_struct().is_some_and(|move_object| {
+        let struct_tag = move_object.struct_tag();
+        struct_tag.address() == Address::FRAMEWORK
+            && struct_tag.module() == &SMART_ACCOUNT_MODULE_NAME
+            && struct_tag.name() == &SMART_ACCOUNT_STRUCT_NAME
+            && struct_tag.type_params().is_empty()
+    })
+}
+
 /// The coin metadata row `object` contributes, when it is a `CoinMetadata<T>`,
 /// a `TreasuryCap<T>` or a `CoinManager<T>`.
 pub(super) fn try_create_coin_index_info(object: &Object) -> Option<(CoinIndexKey, CoinIndexInfo)> {
@@ -916,4 +997,20 @@ pub struct IndexStoreTables {
     /// or resumed: the scan is idempotent, so an interrupted run re-runs in
     /// full on the next open.
     pub(super) display_backfilled: DBMap<(), CheckpointSequenceNumber>,
+
+    /// The `SmartAccount`s each built-in authenticator public key is attached
+    /// to, keyed by the key's [`account_key_id`] and the account's id.
+    /// gRPC-only.
+    ///
+    /// Kept current from the key fields each indexed checkpoint writes or
+    /// removes, and seeded from the live key fields: by the live object scan
+    /// of a rebuild or restore, and, on a store that predates this table, by
+    /// the one-time scan `account_key_backfilled` guards.
+    pub(super) account_key: DBMap<AccountKeyIndexKey, ()>,
+
+    /// The checkpoint whose live object set seeded the `account_key` table.
+    ///
+    /// Absent until `account_key` has been populated from the live key
+    /// fields, like `display_backfilled` for the `display` table.
+    pub(super) account_key_backfilled: DBMap<(), CheckpointSequenceNumber>,
 }

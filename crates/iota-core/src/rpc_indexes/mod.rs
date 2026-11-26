@@ -69,8 +69,9 @@ use self::{
         CURRENT_DB_VERSION, CoinIndexInfo, CoinIndexKey, DisplayIndexInfo, DisplayIndexKey,
         HISTORY_BUCKET_DIR, HISTORY_CF_PREFIX, HistoryBucket, IndexStoreTables,
         IndexStoreTablesReadOnly, MetadataInfo, OwnerIndexKey, history_cf_epoch, history_cf_name,
-        is_dynamic_field, merge_coin_into, merge_display_into, transaction_index_data,
-        try_create_coin_index_info, try_create_display_index_info, try_create_package_version_info,
+        is_dynamic_field, is_smart_account, merge_coin_into, merge_display_into,
+        transaction_index_data, try_create_account_key, try_create_coin_index_info,
+        try_create_display_index_info, try_create_package_version_info,
         try_create_regulated_coin_info,
     },
 };
@@ -463,6 +464,7 @@ impl IndexStoreTables {
             // The live object scan of this build seeded `display`, so the
             // one-time catch-up scan at startup has nothing left to do.
             self.display_backfilled.insert(&(), &highest_executed)?;
+            self.account_key_backfilled.insert(&(), &highest_executed)?;
         }
         Ok(())
     }
@@ -505,6 +507,11 @@ impl IndexStoreTables {
                             &self.dynamic_field,
                             [DynamicFieldKey::new(object_id, removed_object.id())],
                         )?;
+                        if index_grpc {
+                            if let Some(key) = try_create_account_key(removed_object) {
+                                batch.delete_batch(&self.account_key, [key])?;
+                            }
+                        }
                     }
                     Owner::Shared(_) | Owner::Immutable => {}
                     _ => {
@@ -533,6 +540,13 @@ impl IndexStoreTables {
                                     [DynamicFieldKey::new(object_id, old_object.id())],
                                 )?;
                             }
+                            // The key is part of the row, so a rotation
+                            // replaces the row even under the same owner.
+                            if index_grpc {
+                                if let Some(key) = try_create_account_key(old_object) {
+                                    batch.delete_batch(&self.account_key, [key])?;
+                                }
+                            }
                         }
                         Owner::Shared(_) | Owner::Immutable => {}
                         _ => unimplemented!(
@@ -558,6 +572,20 @@ impl IndexStoreTables {
                                 &self.dynamic_field,
                                 [(DynamicFieldKey::new(parent, object.id()), ())],
                             )?;
+                        }
+                        if index_grpc {
+                            if let Some(key) = try_create_account_key(object) {
+                                // Attaching or rotating a key takes the
+                                // account's `&mut UID`, so the account is among
+                                // this transaction's outputs.
+                                if tx
+                                    .output_objects
+                                    .iter()
+                                    .any(|output| output.id() == parent && is_smart_account(output))
+                                {
+                                    batch.insert_batch(&self.account_key, [(key, ())])?;
+                                }
+                            }
                         }
                     }
                     Owner::Shared(_) | Owner::Immutable => {}
@@ -1290,6 +1318,8 @@ impl RpcIndexesStore {
             package_version: map(&db, "package_version", &db_options.rw_options)?,
             display: map(&db, "display", &db_options.rw_options)?,
             display_backfilled: map(&db, "display_backfilled", &db_options.rw_options)?,
+            account_key: map(&db, "account_key", &db_options.rw_options)?,
+            account_key_backfilled: map(&db, "account_key_backfilled", &db_options.rw_options)?,
         };
 
         let mut history = BTreeMap::new();

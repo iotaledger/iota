@@ -10,13 +10,13 @@
 //! partition is done.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use iota_sdk_types::Owner;
+use iota_sdk_types::{ObjectId, Owner};
 use iota_types::{
     messages_checkpoint::CheckpointSequenceNumber,
     object::Object,
@@ -37,9 +37,10 @@ use typed_store::{
 use super::{
     RpcIndexesStore,
     schema::{
-        CURRENT_DB_VERSION, CoinIndexInfo, CoinIndexKey, DisplayIndexInfo, DisplayIndexKey,
-        IndexGroup, IndexStoreTables, MetadataInfo, OwnerIndexInfo, OwnerIndexKey,
-        is_dynamic_field, merge_coin_into, merge_display_into, try_create_coin_index_info,
+        AccountKeyIndexKey, CURRENT_DB_VERSION, CoinIndexInfo, CoinIndexKey, DisplayIndexInfo,
+        DisplayIndexKey, IndexGroup, IndexStoreTables, MetadataInfo, OwnerIndexInfo, OwnerIndexKey,
+        is_dynamic_field, is_smart_account, merge_coin_into, merge_display_into,
+        try_create_account_key, try_create_coin_index_info,
         try_create_display_index_info_from_object, try_create_package_version_info,
         try_create_regulated_coin_info,
     },
@@ -55,6 +56,28 @@ type CoinMetadata = Mutex<HashMap<CoinIndexKey, CoinIndexInfo>>;
 /// written once every partition has been indexed.
 type DisplayMetadata = Mutex<HashMap<DisplayIndexKey, DisplayIndexInfo>>;
 
+/// The `account_key` rows of the live key fields seen so far, and the ids of
+/// the live `SmartAccount`s seen so far. A key field and its account can land
+/// in different partitions, so the rows are written once every partition has
+/// been indexed, keeping only those whose account is a `SmartAccount`.
+#[derive(Default)]
+pub(super) struct AccountKeys {
+    rows: Vec<AccountKeyIndexKey>,
+    smart_accounts: HashSet<ObjectId>,
+}
+
+impl AccountKeys {
+    /// Records `object` if it is a key field or a `SmartAccount`.
+    fn record(&mut self, object: &Object) {
+        if let Some(key) = try_create_account_key(object) {
+            self.rows.push(key);
+        }
+        if is_smart_account(object) {
+            self.smart_accounts.insert(object.id());
+        }
+    }
+}
+
 /// Indexes the live object set into the tables of `groups`, one indexer per
 /// scan partition. [`Self::finish`] ingests the rows once every partition is
 /// done.
@@ -63,6 +86,7 @@ pub(super) struct LiveObjectSetIndexer<'a> {
     groups: &'a BTreeSet<IndexGroup>,
     coin_metadata: CoinMetadata,
     display_metadata: DisplayMetadata,
+    account_keys: Mutex<AccountKeys>,
     sst_files: SstFiles,
 }
 
@@ -77,16 +101,18 @@ impl<'a> LiveObjectSetIndexer<'a> {
             groups,
             coin_metadata: Mutex::new(HashMap::new()),
             display_metadata: Mutex::new(HashMap::new()),
+            account_keys: Mutex::default(),
             sst_files,
         }
     }
 
     /// Ingests the partitions' SST files and writes the coin and display
-    /// metadata gathered across them.
+    /// metadata and the account keys gathered across them.
     pub(super) fn finish(self) -> Result<(), StorageError> {
         self.sst_files.ingest(self.tables)?;
         write_coin_metadata(self.tables, self.coin_metadata)?;
         write_display_metadata(self.tables, self.display_metadata)?;
+        write_account_keys(self.tables, self.account_keys)?;
         Ok(())
     }
 }
@@ -102,6 +128,7 @@ impl crate::par_index_live_object_set::ParMakeLiveObjectIndexer for LiveObjectSe
             self.groups,
             &self.coin_metadata,
             &self.display_metadata,
+            &self.account_keys,
             &self.sst_files,
         )
     }
@@ -271,6 +298,7 @@ pub struct RpcIndexesPartitionIndexer<'a> {
     groups: &'a BTreeSet<IndexGroup>,
     coin_metadata: &'a CoinMetadata,
     display_metadata: &'a DisplayMetadata,
+    account_keys: &'a Mutex<AccountKeys>,
     files: &'a SstFiles,
     buffers: SstBuffers,
 }
@@ -280,12 +308,14 @@ impl<'a> RpcIndexesPartitionIndexer<'a> {
         groups: &'a BTreeSet<IndexGroup>,
         coin_metadata: &'a CoinMetadata,
         display_metadata: &'a DisplayMetadata,
+        account_keys: &'a Mutex<AccountKeys>,
         files: &'a SstFiles,
     ) -> Self {
         Self {
             groups,
             coin_metadata,
             display_metadata,
+            account_keys,
             files,
             buffers: files.take_buffers(),
         }
@@ -333,6 +363,7 @@ impl<'a> RpcIndexesPartitionIndexer<'a> {
             if let Some((key, info)) = try_create_display_index_info_from_object(object) {
                 merge_display_into(&mut self.display_metadata.lock(), key, info);
             }
+            self.account_keys.lock().record(object);
         }
 
         if self.buffers.size_in_bytes() >= self.files.buffer_limit {
@@ -456,6 +487,24 @@ fn write_display_metadata(
     tables.display.multi_insert(rows)
 }
 
+/// Writes the account keys gathered across a stream's partitions whose account
+/// is a `SmartAccount`. Must run before the markers are written, so the flush
+/// that makes the build durable covers these rows.
+fn write_account_keys(
+    tables: &IndexStoreTables,
+    account_keys: Mutex<AccountKeys>,
+) -> Result<(), TypedStoreError> {
+    let AccountKeys {
+        rows,
+        smart_accounts,
+    } = account_keys.into_inner();
+    tables.account_key.multi_insert(
+        rows.into_iter()
+            .filter(|key| smart_accounts.contains(&key.account_id))
+            .map(|key| (key, ())),
+    )
+}
+
 /// The RPC index tables opened for a formal-snapshot restore.
 ///
 /// Feed the live objects, in any order, through [`Self::partition_indexer`],
@@ -466,6 +515,7 @@ pub struct RpcIndexesRestorer {
     groups: BTreeSet<IndexGroup>,
     coin_metadata: CoinMetadata,
     display_metadata: DisplayMetadata,
+    account_keys: Mutex<AccountKeys>,
     sst_files: SstFiles,
     partitions_at_once: NonZeroUsize,
 }
@@ -497,6 +547,7 @@ impl RpcIndexesRestorer {
             groups,
             coin_metadata: Mutex::new(HashMap::new()),
             display_metadata: Mutex::new(HashMap::new()),
+            account_keys: Mutex::default(),
             sst_files,
             partitions_at_once,
         })
@@ -518,6 +569,7 @@ impl RpcIndexesRestorer {
             &self.groups,
             &self.coin_metadata,
             &self.display_metadata,
+            &self.account_keys,
             &self.sst_files,
         )
     }
@@ -537,12 +589,14 @@ impl RpcIndexesRestorer {
             tables,
             coin_metadata,
             display_metadata,
+            account_keys,
             sst_files,
             ..
         } = self;
         sst_files.ingest(&tables)?;
         write_coin_metadata(&tables, coin_metadata)?;
         write_display_metadata(&tables, display_metadata)?;
+        write_account_keys(&tables, account_keys)?;
         tables.adopt_bulk_ingestion(Some(restore_checkpoint))?;
 
         let weak_db = tables.meta.db.close_handle();

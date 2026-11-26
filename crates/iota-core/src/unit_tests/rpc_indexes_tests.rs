@@ -12,11 +12,13 @@ use iota_sdk_types::{
     TransactionDigest, TypeTag, Version,
 };
 use iota_types::{
+    account_abstraction::builtin_authenticator_functions::PublicKeyFieldName,
     base_types::ObjectInfo,
     effects::TransactionEffectsAPI,
     error::{IotaError, IotaResult},
     full_checkpoint_content::CheckpointData,
     messages_checkpoint::CheckpointContentsExt,
+    move_public_key::MovePublicKey,
     object::{MoveStructExt, Object},
     storage::{
         DynamicFieldKey, ObjectStore, OwnedObjectCursor, PackageVersionInfo, PackageVersionKey,
@@ -31,7 +33,8 @@ use super::{
     jsonrpc_api::CachingLayoutResolver,
     live_scan::RpcIndexesRestorer,
     schema::{
-        CoinIndexInfo, CoinIndexKey, OwnerIndexInfo, OwnerIndexKey, OwnerTypeFilter, owner_bounds,
+        CoinIndexInfo, CoinIndexKey, OwnerIndexInfo, OwnerIndexKey, OwnerTypeFilter,
+        account_key_id, owner_bounds,
     },
 };
 use crate::{checkpoints::CheckpointStore, test_utils::executed_checkpoint};
@@ -5218,4 +5221,394 @@ async fn test_a_json_rpc_store_finds_coin_objects_in_the_coin_table() {
         )),
         None
     );
+}
+
+/// A random Ed25519 public key, as a Move `PublicKey`.
+fn ed25519_move_public_key(rng: &mut rand::rngs::StdRng) -> MovePublicKey {
+    use iota_sdk_crypto::{ed25519::Ed25519PrivateKey, simple::SimpleKeypair};
+
+    MovePublicKey::from(&SimpleKeypair::from(Ed25519PrivateKey::random_with(rng)))
+}
+
+/// A `Field<PublicKeyFieldName, PublicKey>` object holding `key`, attached to
+/// `account`.
+fn account_key_field_object(
+    account: ObjectId,
+    field_id: ObjectId,
+    version: Version,
+    key: &MovePublicKey,
+) -> Object {
+    let mut contents = field_id.into_bytes().to_vec();
+    contents.extend(bcs::to_bytes(&PublicKeyFieldName::default()).unwrap());
+    contents.extend(bcs::to_bytes(key).unwrap());
+    Object::new_move(
+        MoveStruct::new_from_execution_with_limit(
+            StructTag::new_dynamic_field(PublicKeyFieldName::tag(), MovePublicKey::tag()),
+            version,
+            contents,
+            512,
+        )
+        .unwrap(),
+        Owner::Object(account),
+        TransactionDigest::ZERO,
+    )
+}
+
+fn smart_account_type() -> StructTag {
+    "0x2::smart_account::SmartAccount".parse().unwrap()
+}
+
+/// Replaces the object with the id of `object_idx` in the input objects
+/// (`inputs`) or the output objects of `checkpoint`'s transactions with
+/// `make(object)`, keeping its id and version.
+fn replace_object(
+    checkpoint: &mut CheckpointData,
+    object_idx: u64,
+    inputs: bool,
+    make: impl Fn(&Object) -> Object,
+) {
+    let object_id = TestCheckpointDataBuilder::derive_object_id(object_idx);
+    let mut replaced = false;
+    for tx in &mut checkpoint.transactions {
+        let objects = if inputs {
+            &mut tx.input_objects
+        } else {
+            &mut tx.output_objects
+        };
+        for object in objects.iter_mut().filter(|object| object.id() == object_id) {
+            *object = make(object);
+            replaced = true;
+        }
+    }
+    assert!(replaced, "the checkpoint has no object {object_idx}");
+}
+
+/// Makes `object` a `SmartAccount`, keeping its id, version and owner.
+fn as_smart_account(object: &Object) -> Object {
+    as_typed_object(object, smart_account_type())
+}
+
+/// Makes `object` an object of `object_type`, keeping its id, version and owner.
+fn as_typed_object(object: &Object, object_type: StructTag) -> Object {
+    Object::new_move(
+        MoveStruct::new_from_execution_with_limit(
+            object_type,
+            object.version(),
+            object.id().into_bytes().to_vec(),
+            256,
+        )
+        .unwrap(),
+        object.owner,
+        object.previous_transaction,
+    )
+}
+
+/// Makes `object` the key field of `account` holding `key`, keeping its id and
+/// version.
+fn as_key_field(object: &Object, account: ObjectId, key: &MovePublicKey) -> Object {
+    account_key_field_object(account, object.id(), object.version(), key)
+}
+
+/// The accounts `key` is attached to, in the order the index lists them.
+fn accounts_of_key(
+    index_store: &RpcIndexesStore,
+    key: &MovePublicKey,
+    cursor: Option<ObjectId>,
+) -> Vec<ObjectId> {
+    index_store
+        .account_key_iter(key, cursor)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Builds the next checkpoint: one transaction that creates account
+/// `account_idx` of `account_type` and its key field `field_idx` holding `key`.
+fn checkpoint_attaching_key(
+    builder: TestCheckpointDataBuilder,
+    account_idx: u64,
+    account_type: StructTag,
+    field_idx: u64,
+    key: &MovePublicKey,
+) -> (TestCheckpointDataBuilder, CheckpointData) {
+    let account = TestCheckpointDataBuilder::derive_object_id(account_idx);
+    let mut builder = builder
+        .start_transaction(0)
+        .create_owned_object(account_idx)
+        .create_owned_object(field_idx)
+        .finish_transaction();
+    let mut checkpoint = builder.build_checkpoint();
+    replace_object(&mut checkpoint, account_idx, false, |object| {
+        as_typed_object(object, account_type.clone())
+    });
+    replace_object(&mut checkpoint, field_idx, false, |object| {
+        as_key_field(object, account, key)
+    });
+    (builder, checkpoint)
+}
+
+/// Attaching, rotating and detaching the key of a `SmartAccount` insert,
+/// replace and delete its row.
+#[tokio::test]
+async fn test_account_key_follows_attach_rotate_detach() {
+    use rand::SeedableRng;
+
+    let dir = iota_common::tempdir();
+    let index_store = open_index_store(dir.path().to_path_buf());
+    let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+    let key = ed25519_move_public_key(&mut rng);
+    let rotated_key = ed25519_move_public_key(&mut rng);
+    let account = TestCheckpointDataBuilder::derive_object_id(0);
+
+    // Attach.
+    let (builder, checkpoint) = checkpoint_attaching_key(
+        TestCheckpointDataBuilder::new(0),
+        0,
+        smart_account_type(),
+        1,
+        &key,
+    );
+    index_checkpoint_for_testing(&index_store, &checkpoint);
+    assert_eq!(accounts_of_key(&index_store, &key, None), vec![account]);
+
+    // Rotate: the account and its key field are both written.
+    let mut builder = builder
+        .start_transaction(0)
+        .mutate_owned_object(0)
+        .mutate_owned_object(1)
+        .finish_transaction();
+    let mut checkpoint = builder.build_checkpoint();
+    replace_object(&mut checkpoint, 0, true, as_smart_account);
+    replace_object(&mut checkpoint, 0, false, as_smart_account);
+    replace_object(&mut checkpoint, 1, true, |object| {
+        as_key_field(object, account, &key)
+    });
+    replace_object(&mut checkpoint, 1, false, |object| {
+        as_key_field(object, account, &rotated_key)
+    });
+    index_checkpoint_for_testing(&index_store, &checkpoint);
+    assert_eq!(accounts_of_key(&index_store, &key, None), vec![]);
+    assert_eq!(
+        accounts_of_key(&index_store, &rotated_key, None),
+        vec![account]
+    );
+
+    // Detach.
+    let mut builder = builder
+        .start_transaction(0)
+        .mutate_owned_object(0)
+        .delete_object(1)
+        .finish_transaction();
+    let mut checkpoint = builder.build_checkpoint();
+    replace_object(&mut checkpoint, 0, true, as_smart_account);
+    replace_object(&mut checkpoint, 0, false, as_smart_account);
+    replace_object(&mut checkpoint, 1, true, |object| {
+        as_key_field(object, account, &rotated_key)
+    });
+    index_checkpoint_for_testing(&index_store, &checkpoint);
+    assert_eq!(accounts_of_key(&index_store, &key, None), vec![]);
+    assert_eq!(accounts_of_key(&index_store, &rotated_key, None), vec![]);
+}
+
+/// A key field under an object that is not a `SmartAccount` gets no row, and
+/// its later detach leaves the table unchanged.
+#[tokio::test]
+async fn test_key_field_under_other_parent_is_not_indexed() {
+    use rand::SeedableRng;
+
+    let dir = iota_common::tempdir();
+    let index_store = open_index_store(dir.path().to_path_buf());
+    let mut rng = rand::rngs::StdRng::seed_from_u64(2);
+    let key = ed25519_move_public_key(&mut rng);
+    let account = TestCheckpointDataBuilder::derive_object_id(0);
+    let other_type: StructTag = "0x42::custom::Account".parse().unwrap();
+
+    let (builder, checkpoint) = checkpoint_attaching_key(
+        TestCheckpointDataBuilder::new(0),
+        0,
+        other_type.clone(),
+        1,
+        &key,
+    );
+    index_checkpoint_for_testing(&index_store, &checkpoint);
+    assert_eq!(accounts_of_key(&index_store, &key, None), vec![]);
+
+    let mut builder = builder
+        .start_transaction(0)
+        .mutate_owned_object(0)
+        .delete_object(1)
+        .finish_transaction();
+    let mut checkpoint = builder.build_checkpoint();
+    replace_object(&mut checkpoint, 0, true, |object| {
+        as_typed_object(object, other_type.clone())
+    });
+    replace_object(&mut checkpoint, 0, false, |object| {
+        as_typed_object(object, other_type.clone())
+    });
+    replace_object(&mut checkpoint, 1, true, |object| {
+        as_key_field(object, account, &key)
+    });
+    index_checkpoint_for_testing(&index_store, &checkpoint);
+    assert_eq!(accounts_of_key(&index_store, &key, None), vec![]);
+}
+
+/// One key on two accounts lists both, in object-id order, and a page resumes
+/// after the cursor.
+#[tokio::test]
+async fn test_one_key_lists_every_account_from_the_cursor() {
+    use rand::SeedableRng;
+
+    let dir = iota_common::tempdir();
+    let index_store = open_index_store(dir.path().to_path_buf());
+    let mut rng = rand::rngs::StdRng::seed_from_u64(3);
+    let key = ed25519_move_public_key(&mut rng);
+
+    let (builder, checkpoint) = checkpoint_attaching_key(
+        TestCheckpointDataBuilder::new(0),
+        0,
+        smart_account_type(),
+        1,
+        &key,
+    );
+    index_checkpoint_for_testing(&index_store, &checkpoint);
+    let (_, checkpoint) = checkpoint_attaching_key(builder, 2, smart_account_type(), 3, &key);
+    index_checkpoint_for_testing(&index_store, &checkpoint);
+
+    let mut accounts = vec![
+        TestCheckpointDataBuilder::derive_object_id(0),
+        TestCheckpointDataBuilder::derive_object_id(2),
+    ];
+    accounts.sort();
+    assert_eq!(accounts_of_key(&index_store, &key, None), accounts);
+    assert_eq!(
+        accounts_of_key(&index_store, &key, Some(accounts[0])),
+        vec![accounts[1]]
+    );
+}
+
+/// `account_key_id` hashes the scheme flag with the key bytes, so it differs
+/// from an Ed25519 address and equals a Secp256k1 one.
+#[test]
+fn test_account_key_id_hashes_the_flag_and_the_key() {
+    use fastcrypto::encoding::{Encoding, Hex};
+    use iota_sdk_crypto::{secp256k1::Secp256k1PrivateKey, simple::SimpleKeypair};
+    use iota_sdk_types::SignatureScheme;
+    use rand::SeedableRng;
+
+    let ed25519 = MovePublicKey::new(
+        SignatureScheme::Ed25519,
+        Hex::decode("cc62332e34bb2d5cd69f60efbb2a36cb916c7eb458301ea36636c4dbb012bd88").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        Hex::encode(account_key_id(&ed25519)),
+        "43541042c153e0e498a08a8db868f1614c9366694fa730bd8a07fc5d7c931f0d"
+    );
+    assert_ne!(
+        account_key_id(&ed25519),
+        ed25519.address().unwrap().into_bytes()
+    );
+
+    let mut rng = rand::rngs::StdRng::seed_from_u64(4);
+    let secp256k1 = MovePublicKey::from(&SimpleKeypair::from(Secp256k1PrivateKey::random_with(
+        &mut rng,
+    )));
+    assert_eq!(
+        account_key_id(&secp256k1),
+        secp256k1.address().unwrap().into_bytes()
+    );
+}
+
+/// A rebuild and a restore seed the `account_key` rows of `SmartAccount`s from
+/// the live object set, also when the key field and its account land in
+/// different partitions, and skip a key field under another type.
+#[tokio::test]
+async fn test_live_scan_seeds_account_keys() {
+    use rand::SeedableRng;
+
+    let dir = iota_common::tempdir();
+    let mut rng = rand::rngs::StdRng::seed_from_u64(5);
+    let key = ed25519_move_public_key(&mut rng);
+    let owner = iota_types::base_types::dbg_addr(1);
+    let smart_account = typed_object_for_testing(smart_account_type(), Owner::Address(owner));
+    let other_account = typed_object_for_testing(
+        "0x42::custom::Account".parse().unwrap(),
+        Owner::Address(owner),
+    );
+    let smart_account_field = account_key_field_object(
+        smart_account.id(),
+        ObjectId::random(),
+        Version::MIN_VALID_INCL,
+        &key,
+    );
+    let other_account_field = account_key_field_object(
+        other_account.id(),
+        ObjectId::random(),
+        Version::MIN_VALID_INCL,
+        &key,
+    );
+    // The fields come before their accounts, each in a partition of its own.
+    let objects = [
+        smart_account_field,
+        other_account_field,
+        smart_account.clone(),
+        other_account,
+    ];
+    let groups = BTreeSet::from([IndexGroup::JsonRpc, IndexGroup::Grpc]);
+
+    let restored_dir = dir.path().join("restored");
+    let restorer =
+        RpcIndexesRestorer::open(restored_dir.clone(), groups.clone(), NonZeroUsize::MIN).unwrap();
+    for object in &objects {
+        let mut partition = restorer.partition_indexer();
+        partition.index_object(object).unwrap();
+        partition.finish().unwrap();
+    }
+    restorer.finalize(0).await.unwrap();
+    let restored = open_index_store(restored_dir);
+
+    let authority_state = crate::authority::test_authority_builder::TestAuthorityBuilder::new()
+        .insert_genesis_checkpoint()
+        .build()
+        .await;
+    authority_state.insert_genesis_objects(&objects);
+    let checkpoint_store = &authority_state.checkpoint_store;
+    let genesis_checkpoint = checkpoint_store
+        .get_checkpoint_by_sequence_number(0)
+        .unwrap()
+        .unwrap();
+    checkpoint_store
+        .update_highest_executed_checkpoint(&genesis_checkpoint)
+        .unwrap();
+    let rebuilt = RpcIndexesStore::new(
+        dir.path().join("rebuilt"),
+        None,
+        &Registry::default(),
+        groups,
+        Some(128),
+        None,
+        &authority_state.database_for_testing(),
+        checkpoint_store,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    rebuilt.wait_for_history_backfill_for_testing().await;
+
+    for store in [&restored, &*rebuilt] {
+        assert_eq!(
+            accounts_of_key(store, &key, None),
+            vec![smart_account.id()],
+            "only the SmartAccount's key must be seeded"
+        );
+        assert!(
+            store
+                .tables
+                .account_key_backfilled
+                .get(&())
+                .unwrap()
+                .is_some(),
+            "a store seeded by the live scan must not run the catch-up scan"
+        );
+    }
 }
