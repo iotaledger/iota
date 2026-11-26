@@ -80,6 +80,12 @@ pub struct CheckedClient {
 }
 
 impl CheckedClient {
+    /// The IP address that the check matched and that the tallies charge, or
+    /// `None` when the node could not resolve one.
+    pub fn ip(&self) -> Option<IpAddr> {
+        self.ip
+    }
+
     /// Whether an allow rule serves the client.
     pub fn is_allowed(&self) -> bool {
         self.allowed
@@ -290,21 +296,28 @@ impl TrafficController {
         config
     }
 
-    /// The client of a request that `client` sent with `headers`: the user
-    /// that a forwarder names in one [`FORWARDED_CLIENT_IP_HEADER`] header,
-    /// and `client` for any other request. Check and tally the request to the
-    /// client this returns.
-    pub fn forwarded_client(
+    /// Whether to serve a request that `client` sent with `headers`, with dry
+    /// run considered. Returns the client to tally the request through, or
+    /// [`ClientRefused`]. When a forwarder names a user in one
+    /// [`FORWARDED_CLIENT_IP_HEADER`] header, a deny rule or a block of the
+    /// forwarder refuses the request, unless an allow rule decides for the
+    /// forwarder. Otherwise the user is checked as [`Self::check`] checks a
+    /// client, and is the client returned. Any other request is `client`'s
+    /// own, checked as [`Self::check`] does.
+    pub fn resolve_forwarded_client_and_check(
         &self,
         client: Option<IpAddr>,
         headers: &http::HeaderMap,
-    ) -> Option<IpAddr> {
+    ) -> Result<CheckedClient, ClientRefused> {
         let forwarded: Vec<&[u8]> = headers
             .get_all(FORWARDED_CLIENT_IP_HEADER)
             .iter()
             .map(http::HeaderValue::as_bytes)
             .collect();
-        self.client_access.forwarded_client(client, &forwarded)
+        let (client, access) = self
+            .client_access
+            .resolve_forwarded_client_and_check(client, &forwarded);
+        self.checked_client(client, access)
     }
 
     /// The access rules in force, each in its canonical form.
@@ -656,12 +669,21 @@ impl TrafficController {
         proxied_client: &Option<IpAddr>,
     ) -> Result<CheckedClient, ClientRefused> {
         let access = self.client_access.check(client, proxied_client);
+        self.checked_client(*client, access)
+    }
+
+    /// `client` with the decision `access`, or [`ClientRefused`].
+    fn checked_client(
+        &self,
+        client: Option<IpAddr>,
+        access: ClientAccess,
+    ) -> Result<CheckedClient, ClientRefused> {
         if !access.is_served() {
             return Err(ClientRefused);
         }
         Ok(CheckedClient {
             traffic_controller: self.clone(),
-            ip: *client,
+            ip: client,
             allowed: access == ClientAccess::Allowed,
         })
     }
