@@ -389,6 +389,22 @@ async fn simulate(
         .collect())
 }
 
+/// The error message of a simulation of one transaction that the server
+/// refuses.
+async fn refusal_message(client: &mut TransactionExecutionServiceClient<Channel>) -> String {
+    let response = client
+        .simulate_transactions(simulate_request(1))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(simulate_transaction_result::Result::Error(error)) =
+        &response.transaction_results[0].result
+    else {
+        panic!("the simulation is refused");
+    };
+    error.message.clone()
+}
+
 /// A reader that holds a package with one `#[view]` function, and the full
 /// name of that function.
 fn reader_with_view_function() -> (MockGrpcStateReader, String) {
@@ -709,22 +725,10 @@ async fn simulations_over_the_gas_limit_are_refused() {
             Code::ResourceExhausted
         ]
     );
-    let response = client
-        .simulate_transactions(simulate_request(1))
-        .await
-        .unwrap()
-        .into_inner();
-    let Some(simulate_transaction_result::Result::Error(error)) =
-        &response.transaction_results[0].result
-    else {
-        panic!("the simulation is refused");
-    };
+    let message = refusal_message(&mut client).await;
     assert!(
-        error
-            .message
-            .starts_with("simulation gas limit reached, retry in "),
-        "{}",
-        error.message
+        message.starts_with("simulation gas limit reached, retry in "),
+        "{message}"
     );
 
     // The error policy blocks the client on its first client error, so the
