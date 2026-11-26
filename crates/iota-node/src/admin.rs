@@ -20,8 +20,9 @@ use iota_types::{
     crypto::{RandomnessPartialSignature, RandomnessSignature},
     error::{IotaError, IotaResult},
     traffic_control::{
-        AccessRuleAction, AccessRuleAdded, DEFAULT_DENY_WARNING, DefaultAction,
-        TrafficControlReconfigParams,
+        AccessRuleChangeQuery, AccessRuleList, BlockReason, BlocklistQuery, DEFAULT_DENY_WARNING,
+        DefaultAction, ManualBlockQuery, SimulationGasBalancesQuery, TrafficControlReconfigParams,
+        UnblockQuery,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -808,12 +809,12 @@ fn traffic_control_access_rules_response(state: &AuthorityState) -> Response {
     json_response(state.traffic_control_access_rules())
 }
 
-/// The query of `POST` and `DELETE /traffic-control/access-rules`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AccessRuleChangeQuery {
-    action: AccessRuleAction,
-    network: String,
+/// The name of `list` in the admin API.
+fn list_name(list: AccessRuleList) -> &'static str {
+    match list {
+        AccessRuleList::Allow => "allow",
+        AccessRuleList::Deny => "deny",
+    }
 }
 
 async fn add_traffic_control_access_rule(
@@ -886,13 +887,6 @@ fn remove_traffic_control_access_rule_response(
     )
 }
 
-/// The query of `GET /traffic-control/blocklist`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BlocklistQuery {
-    limit: Option<usize>,
-}
-
 async fn traffic_control_blocklist(
     State(state): State<Arc<AuthorityState>>,
     Query(query): Query<BlocklistQuery>,
@@ -908,11 +902,43 @@ fn traffic_control_blocklist_response(
     json_response(state.traffic_control_blocklist(limit.unwrap_or(DEFAULT_BLOCKLIST_LIMIT)))
 }
 
-/// The query of `DELETE /traffic-control/blocklist`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UnblockQuery {
-    client: String,
+async fn block_traffic_control_client(
+    State(state): State<Arc<AuthorityState>>,
+    Query(query): Query<ManualBlockQuery>,
+) -> (StatusCode, String) {
+    block_traffic_control_client_response(&state, query)
+}
+
+fn block_traffic_control_client_response(
+    state: &AuthorityState,
+    ManualBlockQuery { client, ttl_sec }: ManualBlockQuery,
+) -> (StatusCode, String) {
+    change_response(
+        state
+            .block_traffic_control_client(&client, ttl_sec)
+            .map(|block| {
+                let dry_run_note = if state.traffic_control_dry_run().unwrap_or(false) {
+                    " Dry run is on, so the node still serves it."
+                } else {
+                    ""
+                };
+                let new_block_is_in_force =
+                    block.reason == BlockReason::Manual && block.seconds_left <= ttl_sec;
+                if new_block_is_in_force {
+                    info!(client =% block.client, ttl_sec, "Traffic control client blocked");
+                    format!(
+                        "Blocked {} for {} seconds.{dry_run_note}",
+                        block.client, block.seconds_left
+                    )
+                } else {
+                    format!(
+                        "{} keeps the longer block in force: {} seconds left, with the reason \
+                         {}.{dry_run_note}",
+                        block.client, block.seconds_left, block.reason
+                    )
+                }
+            }),
+    )
 }
 
 async fn unblock_traffic_control_client(
@@ -941,13 +967,6 @@ fn unblock_traffic_control_client_response(
                 })
             }),
     )
-}
-
-/// The query of `GET /traffic-control/simulation-gas-balances`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SimulationGasBalancesQuery {
-    top: Option<usize>,
 }
 
 async fn traffic_control_simulation_gas_balances(
