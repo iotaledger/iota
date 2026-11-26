@@ -15,8 +15,9 @@ use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use comfy_table::Table;
 use iota_types::traffic_control::{
-    AccessRuleList, AccessRules, BlockedClients, DefaultAction, PolicyConfig,
-    SimulationGasBalances, TrafficControlReconfigParams, TrafficControlStatus,
+    AccessRuleChangeQuery, AccessRuleList, AccessRules, BlockedClients, BlocklistQuery,
+    DefaultAction, ManualBlockQuery, PolicyConfig, SimulationGasBalances,
+    SimulationGasBalancesQuery, TrafficControlReconfigParams, TrafficControlStatus, UnblockQuery,
 };
 use reqwest::{Method, StatusCode, Url};
 use serde::{Serialize, de::DeserializeOwned};
@@ -282,7 +283,7 @@ impl TrafficControlCommand {
             }
             Self::Blocklist { limit } => {
                 let blocklist: BlockedClients = client
-                    .get("/traffic-control/blocklist", &given("limit", limit))
+                    .get("/traffic-control/blocklist", &BlocklistQuery { limit })
                     .await?;
                 print_blocklist(&blocklist, output)?;
             }
@@ -294,7 +295,10 @@ impl TrafficControlCommand {
                     .change(
                         Method::POST,
                         "/traffic-control/blocklist",
-                        &[("client", blocked), ("ttl_sec", ttl.to_string())],
+                        &ManualBlockQuery {
+                            client: blocked,
+                            ttl_sec: ttl,
+                        },
                     )
                     .await?;
                 print_answer(&answer, output)?;
@@ -304,7 +308,7 @@ impl TrafficControlCommand {
                     .change(
                         Method::DELETE,
                         "/traffic-control/blocklist",
-                        &[("client", unblocked)],
+                        &UnblockQuery { client: unblocked },
                     )
                     .await?;
                 print_answer(&answer, output)?;
@@ -313,7 +317,7 @@ impl TrafficControlCommand {
                 let balances: SimulationGasBalances = client
                     .get(
                         "/traffic-control/simulation-gas-balances",
-                        &given("top", top),
+                        &SimulationGasBalancesQuery { top },
                     )
                     .await?;
                 print_gas_balances(&balances, output)?;
@@ -338,11 +342,6 @@ impl TrafficControlCommand {
     }
 }
 
-/// The query that names `value`, or none.
-fn given(name: &'static str, value: Option<usize>) -> Vec<(&'static str, usize)> {
-    value.map(|value| (name, value)).into_iter().collect()
-}
-
 /// Adds the rule of `change` with `POST`, or removes it with `DELETE`.
 async fn change_rule(
     client: &AdminClient,
@@ -350,15 +349,14 @@ async fn change_rule(
     change: RuleChange,
     output: &mut Output<'_>,
 ) -> Result<()> {
-    let list = match AccessRuleList::from(change.list) {
-        AccessRuleList::Allow => "allow",
-        AccessRuleList::Deny => "deny",
-    };
     let answer = client
         .change(
             method,
             "/traffic-control/access-rules",
-            &[("list", list.to_string()), ("client", change.client)],
+            &AccessRuleChangeQuery {
+                list: change.list.into(),
+                client: change.client,
+            },
         )
         .await?;
     print_answer(&answer, output)?;
