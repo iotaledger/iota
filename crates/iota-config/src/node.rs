@@ -226,7 +226,12 @@ pub struct NodeConfig {
     /// over the gRPC API (simulations and view function calls) and JSON-RPC
     /// (dry runs, dev inspects and view function calls) together. A simulation
     /// requested while that many run is refused, and the client can retry it.
-    /// Defaults to the number of CPUs the node can use.
+    /// A simulation keeps its place until it ends, also when the client stops
+    /// waiting for it. Simulations run on the blocking threads of the serving
+    /// runtime, of which there are at most 512: above that value, a simulation
+    /// waits for a free thread instead of being refused. Has no effect on a
+    /// validator, which serves neither API. Defaults to the number of CPUs the
+    /// node can use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_simulations: Option<NonZeroUsize>,
 
