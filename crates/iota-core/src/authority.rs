@@ -3147,6 +3147,9 @@ impl AuthorityState {
         self.simulate_transaction_in_epoch(&epoch_store, transaction, checks)
     }
 
+    /// Takes a permit to run one simulation, or returns `None` when the node
+    /// already runs as many simulations as `max-concurrent-simulations`
+    /// allows. Hold the permit until the simulation ends.
     pub fn try_acquire_simulation_permit(&self) -> Option<OwnedSemaphorePermit> {
         self.simulation_permits.clone().try_acquire_owned().ok()
     }
