@@ -20,8 +20,9 @@ use iota_types::{
     crypto::{RandomnessPartialSignature, RandomnessSignature},
     error::{IotaError, IotaResult},
     traffic_control::{
-        AccessRuleList, BlockReason, DEFAULT_DENY_WARNING, DefaultAction,
-        TrafficControlReconfigParams,
+        AccessRuleChangeQuery, AccessRuleList, BlockReason, BlocklistQuery, DEFAULT_DENY_WARNING,
+        DefaultAction, ManualBlockQuery, SimulationGasBalancesQuery, TrafficControlReconfigParams,
+        UnblockQuery,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -812,14 +813,6 @@ fn traffic_control_access_rules_response(state: &AuthorityState) -> Response {
     json_response(state.traffic_control_access_rules())
 }
 
-/// The query of `POST` and `DELETE /traffic-control/access-rules`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AccessRuleChangeQuery {
-    list: AccessRuleList,
-    client: String,
-}
-
 /// The name of `list` in the admin API.
 fn list_name(list: AccessRuleList) -> &'static str {
     match list {
@@ -892,13 +885,6 @@ fn remove_traffic_control_access_rule_response(
     )
 }
 
-/// The query of `GET /traffic-control/blocklist`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BlocklistQuery {
-    limit: Option<usize>,
-}
-
 async fn traffic_control_blocklist(
     State(state): State<Arc<AuthorityState>>,
     Query(query): Query<BlocklistQuery>,
@@ -912,14 +898,6 @@ fn traffic_control_blocklist_response(
 ) -> Response {
     const DEFAULT_BLOCKLIST_LIMIT: usize = 200;
     json_response(state.traffic_control_blocklist(limit.unwrap_or(DEFAULT_BLOCKLIST_LIMIT)))
-}
-
-/// The query of `POST /traffic-control/blocklist`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ManualBlockQuery {
-    client: String,
-    ttl_sec: u64,
 }
 
 async fn block_traffic_control_client(
@@ -961,13 +939,6 @@ fn block_traffic_control_client_response(
     )
 }
 
-/// The query of `DELETE /traffic-control/blocklist`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UnblockQuery {
-    client: String,
-}
-
 async fn unblock_traffic_control_client(
     State(state): State<Arc<AuthorityState>>,
     Query(query): Query<UnblockQuery>,
@@ -994,13 +965,6 @@ fn unblock_traffic_control_client_response(
                 })
             }),
     )
-}
-
-/// The query of `GET /traffic-control/simulation-gas-balances`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SimulationGasBalancesQuery {
-    top: Option<usize>,
 }
 
 async fn traffic_control_simulation_gas_balances(
