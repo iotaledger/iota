@@ -253,6 +253,10 @@ impl TransactionExecutor for UnreachableExecutor {
         unreachable!("test requests must fail validation before simulation")
     }
 
+    fn try_acquire_simulation_permit(&self) -> Option<Box<dyn Send + Sync>> {
+        unreachable!("test requests must fail validation before simulation")
+    }
+
     async fn wait_for_checkpoint_inclusion(
         &self,
         _digests: &[TransactionDigest],
@@ -286,6 +290,10 @@ impl TransactionExecutor for PendingExecutor {
         _transaction: Transaction,
         _checks: VmChecks,
     ) -> Result<SimulateTransactionResult, IotaError> {
+        unreachable!("test requests only execute transactions")
+    }
+
+    fn try_acquire_simulation_permit(&self) -> Option<Box<dyn Send + Sync>> {
         unreachable!("test requests only execute transactions")
     }
 

@@ -40,9 +40,7 @@ pub trait TransactionExecutor: Send + Sync {
     /// simulations as it allows, in which case the caller refuses the
     /// simulation. Executors that do not limit simulations always return a
     /// value.
-    fn try_acquire_simulation_permit(&self) -> Option<Box<dyn Send + Sync>> {
-        Some(Box::new(()))
-    }
+    fn try_acquire_simulation_permit(&self) -> Option<Box<dyn Send + Sync>>;
 
     /// Wait until the given transactions are in a checkpoint and the RPC
     /// indexes include that checkpoint.
