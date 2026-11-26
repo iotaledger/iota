@@ -2272,6 +2272,37 @@ mod tests {
         assert!(orchestrator.subscribe_to_effects_queue().is_none());
     }
 
+    /// The orchestrator runs the simulations of the gRPC API, so its permits
+    /// must come from the node's cap, which JSON-RPC simulations share.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn orchestrator_simulations_count_against_the_node_simulation_cap() {
+        use iota_types::transaction_executor::TransactionExecutor;
+
+        let (state, orchestrator, _tempdir, _reconfig_tx) =
+            build_orchestrator_with_pcool(true).await;
+
+        let held_by_node =
+            std::iter::from_fn(|| state.try_acquire_simulation_permit()).collect::<Vec<_>>();
+        assert!(
+            orchestrator.try_acquire_simulation_permit().is_none(),
+            "the orchestrator allowed a simulation over the node's cap"
+        );
+
+        let cap = held_by_node.len();
+        drop(held_by_node);
+        let _held_by_orchestrator = (0..cap)
+            .map(|_| {
+                orchestrator
+                    .try_acquire_simulation_permit()
+                    .expect("the node runs no other simulation")
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            state.try_acquire_simulation_permit().is_none(),
+            "the node's cap did not count the orchestrator's simulations"
+        );
+    }
+
     /// Validator rejections must map to `RejectedByValidators`, not
     /// `InvalidTransaction`: the verdicts can be validator-local, so clients
     /// must be able to tell them apart from a locally proven invalid
