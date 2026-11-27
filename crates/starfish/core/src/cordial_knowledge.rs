@@ -2395,8 +2395,16 @@ mod tests {
         assert!(selected_peers(&cordial_knowledge, author).contains(&fastest_peer));
     }
 
+    /// A new useful peer replaces the slowest selected peer only if it is
+    /// faster.
+    #[rstest]
+    #[case::faster(10, [1, 2, 4])]
+    #[case::slower(1_000, [1, 2, 3])]
     #[tokio::test]
-    async fn test_faster_useful_peer_replaces_slowest_selected_peer() {
+    async fn test_useful_peer_replaces_slowest_selected_peer_only_if_faster(
+        #[case] new_peer_latency_ms: u64,
+        #[case] selected: [u8; 3],
+    ) {
         let (mut cordial_knowledge, _connection_knowledges) =
             cordial_knowledge_for_test(8, |parameters| {
                 parameters.enable_bounded_header_advertisement = true;
@@ -2423,52 +2431,21 @@ mod tests {
             [1, 2, 3].map(AuthorityIndex::new_for_test)
         );
 
-        let faster_peer = AuthorityIndex::new_for_test(4);
         context
             .peer_responsiveness
-            .record_streaming_header_deliveries(faster_peer, 10, [(author, 1, 0)]);
+            .record_streaming_header_deliveries(
+                AuthorityIndex::new_for_test(4),
+                new_peer_latency_ms,
+                [(author, 1, 0)],
+            );
         cordial_knowledge.latest_own_block_round = 11;
         report_missing(&mut cordial_knowledge, 4, 7);
         refresh_requests(&mut cordial_knowledge);
 
-        let selected = selected_peers(&cordial_knowledge, author);
-        assert!(selected.contains(&faster_peer));
-        assert!(!selected.contains(&AuthorityIndex::new_for_test(3)));
-    }
-
-    #[tokio::test]
-    async fn test_slower_useful_peer_does_not_replace_selected_peer() {
-        let (mut cordial_knowledge, _connection_knowledges) =
-            cordial_knowledge_for_test(8, |parameters| {
-                parameters.enable_bounded_header_advertisement = true;
-                parameters.enable_peer_responsiveness_ranking = true;
-            });
-        let context = cordial_knowledge.context.clone();
-        let author = AuthorityIndex::new_for_test(7);
-        for (peer, latency_ms) in [(1, 10), (2, 20), (3, 30), (4, 100)] {
-            context
-                .peer_responsiveness
-                .record_streaming_header_deliveries(
-                    AuthorityIndex::new_for_test(peer),
-                    latency_ms,
-                    [(author, 1, 0)],
-                );
-        }
-        cordial_knowledge.latest_own_block_round = 10;
-        for peer in 1..=3 {
-            report_missing(&mut cordial_knowledge, peer, 7);
-        }
-        refresh_requests(&mut cordial_knowledge);
-        let selected = selected_peers(&cordial_knowledge, author);
-
-        cordial_knowledge.latest_own_block_round = 51;
-        for peer in &selected {
-            report_missing(&mut cordial_knowledge, peer.value() as u8, 7);
-        }
-        report_missing(&mut cordial_knowledge, 4, 7);
-        refresh_requests(&mut cordial_knowledge);
-
-        assert_eq!(selected_peers(&cordial_knowledge, author), selected);
+        assert_eq!(
+            selected_peers(&cordial_knowledge, author),
+            selected.map(AuthorityIndex::new_for_test)
+        );
     }
 
     /// Test that cordial knowledge correctly tracks blocks from a byzantine
