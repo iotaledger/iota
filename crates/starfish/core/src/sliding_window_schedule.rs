@@ -166,6 +166,7 @@ impl SlidingWindowSchedule {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
 
     use super::*;
     use crate::test_dag_builder::DagBuilder;
@@ -180,70 +181,32 @@ mod tests {
             .collect()
     }
 
+    /// Commit `i` is scored once commit `i + 3` is fed, so 6 fed commits score
+    /// commits 1 to 3.
+    #[rstest]
+    #[case::warm_up(10, 3, CommitRange::default(), 0)]
+    #[case::window_not_full(10, 6, CommitRange::new(1..=3), 3)]
+    #[case::oldest_evicted(2, 6, CommitRange::new(2..=3), 2)]
     #[tokio::test]
-    async fn test_warmup_no_scoring_before_three_commits() {
-        let context = Arc::new(Context::new_for_test(4).0);
-        let mut schedule = SlidingWindowSchedule::new(context.clone(), 10);
-        let subdags = build_full_commits(context, 2);
-        for s in &subdags {
-            schedule.add_commit(s.clone());
-        }
-        assert_eq!(schedule.total_scores_per_authority, vec![0u64; 4]);
-        assert_eq!(schedule.scores_entries.len(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_eviction_subtracts_from_aggregate() {
-        // Small window so we can saturate it within a small DAG.
-        let window_size: u32 = 2;
+    async fn test_reputation_scores_reports_window_aggregate_and_range(
+        #[case] window_size: u32,
+        #[case] num_commits: u32,
+        #[case] expected_range: CommitRange,
+        #[case] scored_commits: u64,
+    ) {
         let context = Arc::new(Context::new_for_test(4).0);
         let mut schedule = SlidingWindowSchedule::new(context.clone(), window_size);
-        // 6 commits → 3 scored (commits 1..=3 scored as c_minus_3 in iterations 4..=6).
-        let subdags = build_full_commits(context.clone(), 6);
-        for s in &subdags {
-            schedule.add_commit(s.clone());
-        }
-        // Window holds at most 2 entries; 3 were added so 1 was evicted.
-        assert_eq!(schedule.scores_entries.len(), window_size as usize);
-
-        // In a fully-connected DAG each scored commit contributes
-        // committee.total_stake() to every authority — doubled, since every
-        // vote is a strong vote. The aggregate equals `window_size *
-        // per_commit` because earlier contributions were subtracted on
-        // eviction.
-        let per_commit = context.committee.total_stake() * 2;
-        let expected = per_commit * (window_size as u64);
-        assert_eq!(
-            schedule.total_scores_per_authority,
-            vec![expected; context.committee.size()]
-        );
-    }
-
-    #[tokio::test]
-    async fn test_reputation_scores_reports_window_aggregate_and_range() {
-        let context = Arc::new(Context::new_for_test(4).0);
-        let mut schedule = SlidingWindowSchedule::new(context.clone(), 10);
-
-        // Before anything is scored: all-zero scores over the empty range.
-        let empty = schedule.reputation_scores();
-        assert_eq!(
-            empty.scores_per_authority,
-            vec![0u64; context.committee.size()]
-        );
-        assert_eq!(empty.commit_range, CommitRange::default());
-
-        // 6 commits → commits 1..=3 scored (as c_minus_3 in iterations 4..=6).
-        let subdags = build_full_commits(context.clone(), 6);
-        for s in &subdags {
-            schedule.add_commit(s.clone());
+        for subdag in build_full_commits(context.clone(), num_commits) {
+            schedule.add_commit(subdag);
         }
         let scores = schedule.reputation_scores();
-        assert_eq!(scores.commit_range, (1..=3).into());
-        // Every vote is a strong vote, which scores double.
+        assert_eq!(scores.commit_range, expected_range);
+        // In a fully connected DAG every scored commit adds the committee's
+        // total stake to every authority, doubled since every vote is strong.
         let per_commit = context.committee.total_stake() * 2;
         assert_eq!(
             scores.scores_per_authority,
-            vec![per_commit * 3; context.committee.size()]
+            vec![per_commit * scored_commits; context.committee.size()]
         );
     }
 
