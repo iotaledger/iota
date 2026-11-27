@@ -156,7 +156,7 @@ async fn run_simulation(
     let reservation = tally_handle
         .map(TallyHandle::reserve_simulation_gas)
         .transpose()
-        .map_err(|refusal| RpcError::new(tonic::Code::ResourceExhausted, refusal.to_string()))?
+        .map_err(RpcError::from)?
         .flatten();
     let executor = executor.clone();
     let simulation_task = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
