@@ -270,8 +270,8 @@ async fn connect_with_reader(
 }
 
 /// Like [`connect`], with a traffic controller that blocks a client on its
-/// first client error, the given simulation gas limit and a computation cap
-/// of [`MAX_COMPUTATION`].
+/// first client error, the given simulation gas limit and a computation
+/// limit of [`MAX_COMPUTATION`] for one transaction.
 async fn connect_with(
     executor: Arc<SimulationExecutor>,
     simulation_gas_limit: Option<SimulationGasLimitConfig>,
@@ -306,7 +306,7 @@ async fn connect_client(handle: &GrpcServerHandle) -> TransactionExecutionServic
     TransactionExecutionServiceClient::new(channel)
 }
 
-/// The computation cap of one transaction in these tests, in gas units.
+/// The computation limit of one transaction in these tests, in gas units.
 const MAX_COMPUTATION: u64 = 1_000;
 
 /// The status codes of the items of a simulation batch.
