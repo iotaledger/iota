@@ -1459,18 +1459,17 @@ mod tests {
         assert!(txs_after >= txs_before * 4,);
     }
 
-    /// Run the commit pipeline through a restart. With `optimistic` true, L5
-    /// is committed Optimistically (full-committee strong-voters); with false,
-    /// L5 is committed standardly. Returns L5's ref, L5's acks, the refs in
-    /// L5's commit, and the refs across all post-restart commits.
-    async fn run_recovery_scenario(
-        optimistic: bool,
-    ) -> (
-        BlockRef,
-        Vec<BlockRef>,
-        Vec<TransactionRef>,
-        Vec<TransactionRef>,
-    ) {
+    /// When L5 is committed Optimistically, its ref + acks land in commit 5
+    /// (early); recovery seeding then suppresses re-commit post-restart. When
+    /// L5 is committed standardly, its ref + acks are NOT in commit 5 and
+    /// appear only later, when natural 2f+1 acks accumulate across
+    /// post-restart commits.
+    #[rstest]
+    #[case::standard(false)]
+    #[case::optimistic(true)]
+    #[tokio::test]
+    async fn test_optimistic_vs_standard_recovery_timing(#[case] optimistic: bool) {
+        telemetry_subscribers::init_for_testing();
         let num_authorities = 4;
 
         let protocol_config = iota_protocol_config::ProtocolConfig::get_for_max_version_UNSAFE();
@@ -1580,75 +1579,23 @@ mod tests {
             .flat_map(|c| c.committed_transaction_refs.iter().cloned())
             .collect();
 
-        (l5_ref, l5_acks, pre_refs, post_refs)
-    }
-
-    /// When L5 is committed Optimistically, its ref + acks land in commit 5
-    /// (early); recovery seeding then suppresses re-commit post-restart. When
-    /// L5 is committed standardly, its ref + acks are NOT in commit 5 and
-    /// appear only later, when natural 2f+1 acks accumulate across
-    /// post-restart commits.
-    #[tokio::test]
-    async fn test_optimistic_vs_standard_recovery_timing() {
-        telemetry_subscribers::init_for_testing();
-
-        let (l5_ref_optimistic, l5_acks_optimistic, pre_optimistic, post_optimistic) =
-            run_recovery_scenario(true).await;
-        let (l5_ref_standard, l5_acks_standard, pre_standard, post_standard) =
-            run_recovery_scenario(false).await;
-
-        assert!(!l5_acks_optimistic.is_empty(), "leader should have acks");
-        assert!(!l5_acks_standard.is_empty(), "leader should have acks");
+        assert!(!l5_acks.is_empty(), "leader should have acks");
 
         let contains = |refs: &[TransactionRef], target: &BlockRef| -> bool {
             refs.iter()
                 .any(|r| r.round == target.round && r.author == target.author)
         };
 
-        // Optimistic: L5's ref + every ack land in L5's commit (early), and
-        // recovery seeding suppresses re-commit post-restart.
-        assert!(
-            contains(&pre_optimistic, &l5_ref_optimistic),
-            "Optimistic: L5's commit should include L5_ref"
-        );
-        for ack in &l5_acks_optimistic {
-            assert!(
-                contains(&pre_optimistic, ack),
-                "Optimistic: L5's commit should include L5_ack {ack:?}"
+        for target in std::iter::once(&l5_ref).chain(&l5_acks) {
+            assert_eq!(
+                contains(&pre_refs, target),
+                optimistic,
+                "whether L5's commit includes {target:?}"
             );
-        }
-        assert!(
-            !contains(&post_optimistic, &l5_ref_optimistic),
-            "Optimistic: post-restart commits must NOT re-include L5_ref"
-        );
-        for ack in &l5_acks_optimistic {
-            assert!(
-                !contains(&post_optimistic, ack),
-                "Optimistic: post-restart commits must NOT re-include L5_ack {ack:?}"
-            );
-        }
-
-        // Standard: L5's ref + acks are NOT in L5's commit (no Optimistic
-        // pre-credit); they appear only in some later commit when 2f+1 acks
-        // accumulate naturally.
-        assert!(
-            !contains(&pre_standard, &l5_ref_standard),
-            "Standard: L5's commit must NOT include L5_ref"
-        );
-        for ack in &l5_acks_standard {
-            assert!(
-                !contains(&pre_standard, ack),
-                "Standard: L5's commit must NOT include L5_ack {ack:?}"
-            );
-        }
-        assert!(
-            contains(&post_standard, &l5_ref_standard),
-            "Standard: post-restart commits SHOULD include L5_ref once natural acks accumulate"
-        );
-        for ack in &l5_acks_standard {
-            assert!(
-                contains(&post_standard, ack),
-                "Standard: post-restart commits SHOULD include L5_ack {ack:?} once natural acks accumulate"
+            assert_eq!(
+                contains(&post_refs, target),
+                !optimistic,
+                "whether post-restart commits include {target:?}"
             );
         }
     }
