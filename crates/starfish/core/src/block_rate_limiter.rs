@@ -51,55 +51,33 @@ impl BlockRateLimiter {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
+    use rstest::rstest;
     use starfish_config::Parameters;
 
     use crate::block_rate_limiter::BlockRateLimiter;
 
-    /// Drive the tests from the default consensus parameters rather than magic
-    /// numbers, so they track the production config (interval and burst).
-    fn interval_ms_and_burst() -> (u64, u64) {
+    /// Returns a limiter built from the default consensus parameters, its
+    /// interval in ms and its burst. `burst` replaces the default burst.
+    fn limiter(burst: Option<u64>) -> (BlockRateLimiter, u64, u64) {
         let params = Parameters::default();
-        (
-            params.min_block_delay.as_millis() as u64,
-            params.block_rate_burst(),
-        )
+        let burst = burst.unwrap_or(params.block_rate_burst());
+        let limiter = BlockRateLimiter::new(params.min_block_delay, burst);
+        (limiter, params.min_block_delay.as_millis() as u64, burst)
     }
 
-    fn limiter() -> BlockRateLimiter {
-        let params = Parameters::default();
-        BlockRateLimiter::new(params.min_block_delay, params.block_rate_burst())
-    }
-
-    #[test]
-    fn burst_after_idle_then_reject() {
-        let (interval_ms, burst) = interval_ms_and_burst();
-        let mut l = limiter();
-        let now = 1_000_000;
+    #[rstest]
+    #[case::default_burst(None)]
+    #[case::burst_one(Some(1))]
+    fn burst_then_one_block_per_interval(#[case] burst: Option<u64>) {
+        let (mut l, interval_ms, burst) = limiter(burst);
+        let mut now = 1_000_000;
         // Exactly `burst` back-to-back proposals conform, the next does not.
         for _ in 0..burst {
             assert!(l.is_conforming(now));
             l.record(now);
         }
         assert!(!l.is_conforming(now));
-        // Budget for one more block regenerates after one interval.
-        assert!(!l.is_conforming(now + interval_ms - 1));
-        assert!(l.is_conforming(now + interval_ms));
-    }
-
-    #[test]
-    fn sustained_rate_is_one_per_interval() {
-        let (interval_ms, burst) = interval_ms_and_burst();
-        let mut l = limiter();
-        let start = 1_000_000;
-        // Drain the burst budget.
-        for _ in 0..burst {
-            l.record(start);
-        }
-        // Under continuous attempts, conforming instants are spaced exactly
-        // one interval apart.
-        let mut now = start;
+        // After that, conforming instants are spaced exactly one interval apart.
         for _ in 0..10 {
             assert!(!l.is_conforming(now + interval_ms - 1));
             now += interval_ms;
@@ -109,22 +87,8 @@ mod tests {
     }
 
     #[test]
-    fn burst_one_degenerates_to_fixed_delay() {
-        let (interval_ms, _) = interval_ms_and_burst();
-        let mut l = BlockRateLimiter::new(Duration::from_millis(interval_ms), 1);
-        let now = 1_000_000;
-        assert!(l.is_conforming(now));
-        l.record(now);
-        // Identical to the old rule: blocked until exactly one interval elapses.
-        assert!(!l.is_conforming(now));
-        assert!(!l.is_conforming(now + interval_ms - 1));
-        assert!(l.is_conforming(now + interval_ms));
-    }
-
-    #[test]
     fn forced_overdraft_is_capped() {
-        let (interval_ms, burst) = interval_ms_and_burst();
-        let mut l = limiter();
+        let (mut l, interval_ms, burst) = limiter(None);
         let now = 1_000_000;
         // Forced proposals record without a conformance check; the cap keeps
         // the next non-forced eligibility within one interval of the last.
@@ -137,8 +101,7 @@ mod tests {
 
     #[test]
     fn seeding_by_replay_restores_budget_spent() {
-        let (interval_ms, burst) = interval_ms_and_burst();
-        let mut l = limiter();
+        let (mut l, interval_ms, burst) = limiter(None);
         let now = 1_000_000;
         // Replaying k recent block timestamps leaves budget for `burst - k`
         // more (no time elapses here, so no budget regenerates in between).
@@ -152,7 +115,7 @@ mod tests {
         }
         assert!(!l.is_conforming(now));
         // Timestamps older than the whole window leave the budget full.
-        let mut l = limiter();
+        let (mut l, ..) = limiter(None);
         l.record(now - burst * interval_ms);
         for _ in 0..burst {
             assert!(l.is_conforming(now));
