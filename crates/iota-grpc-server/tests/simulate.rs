@@ -3,7 +3,8 @@
 
 //! Tests that the gRPC server runs simulations off the threads that serve
 //! requests, and that it does not start a queued simulation whose request
-//! ended.
+//! ended. Also tests the simulation gas limit: a client over it is refused
+//! with a retry time, and a simulation gets back the gas it did not use.
 
 // Not under the simulator: it runs blocking tasks on its one thread and cannot
 // build a runtime of its own, and these tests need both.
