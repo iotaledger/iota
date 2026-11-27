@@ -223,6 +223,7 @@ mod tests {
     use std::sync::Arc;
 
     use parking_lot::RwLock;
+    use rstest::rstest;
 
     use super::*;
     use crate::{
@@ -528,27 +529,61 @@ mod tests {
         }
     }
 
-    /// Tests the happy path where a single sub-dag is successfully committed.
+    /// Commits whose transactions are all present are output once each, in
+    /// index order. Each element of `calls` holds the commit indexes passed to
+    /// one call and the indexes that call outputs.
+    #[rstest]
+    #[case::single(vec![(vec![1], vec![1])])]
+    #[case::in_order(vec![(vec![1, 2], vec![1, 2])])]
+    #[case::reversed(vec![(vec![2, 1], vec![1, 2]), (vec![], vec![])])]
+    #[case::reversed_across_calls(vec![(vec![2], vec![]), (vec![1], vec![1, 2])])]
+    #[case::duplicate(vec![(vec![1, 1], vec![1])])]
+    #[case::no_commits(vec![(vec![], vec![])])]
     #[tokio::test]
-    async fn test_happy_path_commit() {
-        let setup = Arc::new(TestSetup::new(3));
+    async fn test_solid_subdags_output_in_index_order(
+        #[case] calls: Vec<(Vec<CommitIndex>, Vec<CommitIndex>)>,
+    ) {
+        let setup = Arc::new(TestSetup::new(2));
         let mut commit_solidifier = CommitSolidifier::new(setup.dag_state.clone());
+        let mut expected_pending = BTreeSet::new();
+        let mut expected_last_index = 0;
 
-        let subdag = SubDagBuilder::new(setup, 1)
-            .leader(3, 0)
-            .with_blocks(vec![
-                BlockSpec::all_from_round(0),
-                BlockSpec::all_from_round(1),
-                BlockSpec::all_from_round(2),
-            ])
-            .with_committed_refs_from_round(1)
-            .build();
+        for (passed, expected_output) in calls {
+            // Commit `index` holds the transactions of round `index`.
+            let subdags: Vec<_> = passed
+                .iter()
+                .map(|&index| {
+                    SubDagBuilder::new(setup.clone(), index)
+                        .with_committed_refs_from_round(index)
+                        .build()
+                })
+                .collect();
+            let (committed, missing) = commit_solidifier.try_get_solid_sub_dags(&subdags);
+            assert!(missing.is_empty());
+            let output: Vec<_> = committed
+                .iter()
+                .map(|subdag| subdag.commit_ref.index)
+                .collect();
+            assert_eq!(output, expected_output);
 
-        let (committed, missing) = commit_solidifier.try_get_solid_sub_dags(&[subdag]);
-        assert_eq!(committed.len(), 1);
-        assert!(missing.is_empty());
-        assert_eq!(commit_solidifier.last_solid_committed_index, 1);
-        assert!(commit_solidifier.pending_subdags.is_empty());
+            expected_pending.extend(passed);
+            for index in &output {
+                expected_pending.remove(index);
+            }
+            expected_last_index = output.last().copied().unwrap_or(expected_last_index);
+            assert_eq!(
+                commit_solidifier
+                    .pending_subdags
+                    .keys()
+                    .copied()
+                    .collect::<BTreeSet<_>>(),
+                expected_pending
+            );
+            assert_eq!(
+                commit_solidifier.last_solid_committed_index,
+                expected_last_index
+            );
+        }
     }
 
     #[tokio::test]
@@ -652,143 +687,6 @@ mod tests {
         assert!(missing.is_empty());
         assert!(commit_solidifier.pending_subdags.is_empty());
         assert_eq!(commit_solidifier.last_solid_committed_index, 1);
-    }
-
-    #[tokio::test]
-    async fn test_multiple_subdags_in_order() {
-        let setup = Arc::new(TestSetup::new(4));
-        let mut commit_solidifier = CommitSolidifier::new(setup.dag_state.clone());
-
-        let subdag1 = SubDagBuilder::new(setup.clone(), 1)
-            .leader(3, 0)
-            .with_blocks(vec![
-                BlockSpec::all_from_round(0),
-                BlockSpec::all_from_round(1),
-                BlockSpec::all_from_round(2),
-            ])
-            .with_committed_refs_from_round(1)
-            .build();
-
-        let subdag2 = SubDagBuilder::new(setup, 2)
-            .leader(4, 0)
-            .with_blocks(vec![BlockSpec::skip_first_from_round(3)])
-            .with_committed_refs_from_round(2)
-            .build();
-
-        let (committed, missing) = commit_solidifier.try_get_solid_sub_dags(&[subdag1, subdag2]);
-        assert_eq!(committed.len(), 2);
-        assert!(missing.is_empty());
-        assert!(commit_solidifier.pending_subdags.is_empty());
-        assert_eq!(commit_solidifier.last_solid_committed_index, 2);
-    }
-
-    #[tokio::test]
-    async fn test_out_of_order_subdags() {
-        let setup = Arc::new(TestSetup::new(4));
-        let mut commit_solidifier = CommitSolidifier::new(setup.dag_state.clone());
-
-        let subdag1 = SubDagBuilder::new(setup.clone(), 1)
-            .leader(3, 0)
-            .with_blocks(vec![
-                BlockSpec::all_from_round(0),
-                BlockSpec::all_from_round(1),
-                BlockSpec::all_from_round(2),
-            ])
-            .with_committed_refs_from_round(1)
-            .build();
-
-        let subdag2 = SubDagBuilder::new(setup, 2)
-            .leader(4, 0)
-            .with_blocks(vec![BlockSpec::skip_first_from_round(3)])
-            .with_committed_refs_from_round(2)
-            .build();
-
-        // Submit out of order
-        let (committed, missing) = commit_solidifier.try_get_solid_sub_dags(&[subdag2, subdag1]);
-        assert_eq!(committed.len(), 2);
-        assert!(missing.is_empty());
-        assert!(commit_solidifier.pending_subdags.is_empty());
-        assert_eq!(commit_solidifier.last_solid_committed_index, 2);
-
-        // The second call should be no-op
-        let (committed, missing) = commit_solidifier.try_get_solid_sub_dags(&[]);
-        assert!(committed.is_empty());
-        assert!(missing.is_empty());
-        assert!(commit_solidifier.pending_subdags.is_empty());
-        assert_eq!(commit_solidifier.last_solid_committed_index, 2);
-    }
-
-    #[tokio::test]
-    async fn test_empty_subdag_commit() {
-        let setup = Arc::new(TestSetup::new(2));
-        let mut commit_solidifier = CommitSolidifier::new(setup.dag_state.clone());
-
-        let (committed, missing) = commit_solidifier.try_get_solid_sub_dags(&[]);
-        assert!(committed.is_empty());
-        assert!(missing.is_empty());
-        assert!(commit_solidifier.pending_subdags.is_empty());
-        assert_eq!(commit_solidifier.last_solid_committed_index, 0);
-    }
-
-    #[tokio::test]
-    async fn test_duplicate_subdag_commit() {
-        let setup = Arc::new(TestSetup::new(3));
-        let mut commit_solidifier = CommitSolidifier::new(setup.dag_state.clone());
-
-        let subdag1 = SubDagBuilder::new(setup, 1)
-            .leader(3, 0)
-            .with_blocks(vec![
-                BlockSpec::all_from_round(0),
-                BlockSpec::all_from_round(1),
-                BlockSpec::all_from_round(2),
-            ])
-            .with_committed_refs_from_round(1)
-            .build();
-
-        let (committed, missing) =
-            commit_solidifier.try_get_solid_sub_dags(&[subdag1.clone(), subdag1]);
-        assert_eq!(committed.len(), 1);
-        assert!(missing.is_empty());
-        assert!(commit_solidifier.pending_subdags.is_empty());
-        assert_eq!(commit_solidifier.last_solid_committed_index, 1);
-    }
-
-    #[tokio::test]
-    async fn test_out_of_order_commit_calls() {
-        let setup = Arc::new(TestSetup::new(4));
-        let mut commit_solidifier = CommitSolidifier::new(setup.dag_state.clone());
-
-        let subdag1 = SubDagBuilder::new(setup.clone(), 1)
-            .leader(3, 0)
-            .with_blocks(vec![
-                BlockSpec::all_from_round(0),
-                BlockSpec::all_from_round(1),
-                BlockSpec::all_from_round(2),
-            ])
-            .with_committed_refs_from_round(1)
-            .build();
-
-        let subdag2 = SubDagBuilder::new(setup, 2)
-            .leader(4, 0)
-            .with_blocks(vec![BlockSpec::skip_first_from_round(3)])
-            .with_committed_refs_from_round(2)
-            .build();
-
-        // First submit subdag2 (index 2)
-        let (committed, missing) =
-            commit_solidifier.try_get_solid_sub_dags(std::slice::from_ref(&subdag2));
-        assert!(committed.is_empty());
-        assert!(missing.is_empty());
-        assert!(commit_solidifier.pending_subdags.contains_key(&2));
-        assert_eq!(commit_solidifier.last_solid_committed_index, 0);
-
-        // Then submit subdag1 (index 1) - should commit both
-        let (committed, missing) =
-            commit_solidifier.try_get_solid_sub_dags(std::slice::from_ref(&subdag1));
-        assert_eq!(committed.len(), 2);
-        assert!(missing.is_empty());
-        assert!(commit_solidifier.pending_subdags.is_empty());
-        assert_eq!(commit_solidifier.last_solid_committed_index, 2);
     }
 
     #[tokio::test]
