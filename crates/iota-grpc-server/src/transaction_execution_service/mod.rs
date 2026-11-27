@@ -153,11 +153,10 @@ async fn run_simulation(
     transaction: iota_sdk_types::Transaction,
     checks: VmChecks,
 ) -> Result<SimulateTransactionResult, RpcError> {
-    let reservation = tally_handle
-        .map(TallyHandle::reserve_simulation_gas)
-        .transpose()
-        .map_err(RpcError::from)?
-        .flatten();
+    let reservation = match tally_handle {
+        Some(tally_handle) => tally_handle.reserve_simulation_gas()?,
+        None => None,
+    };
     let executor = executor.clone();
     let simulation_task = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
         let simulation = executor.simulate_transaction(transaction, checks);
