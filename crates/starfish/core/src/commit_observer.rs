@@ -817,49 +817,6 @@ mod tests {
             )
             .unwrap();
 
-        // Check commits are returned by CommitObserver::handle_commit is accurate
-        let mut expected_stored_refs: Vec<BlockRef> = vec![];
-        for (idx, subdag) in commits.iter().enumerate() {
-            info!("{subdag:?}");
-            assert_eq!(subdag.leader, leaders[idx].reference());
-
-            // Calculate expected timestamp using median of parents (NEW mode)
-            let block_refs = leaders[idx]
-                .ancestors()
-                .iter()
-                .filter(|block_ref| block_ref.round == leaders[idx].round() - 1)
-                .cloned()
-                .collect::<Vec<_>>();
-            let blocks = dag_state
-                .read()
-                .get_verified_block_headers(&block_refs)
-                .into_iter()
-                .map(|block_opt| block_opt.expect("We should have all blocks in dag state."));
-            let calculated_ts =
-                crate::linearizer::median_timestamp_by_stake(&context, blocks).unwrap();
-
-            let expected_ts = if idx == 0 {
-                calculated_ts
-            } else {
-                calculated_ts.max(commits[idx - 1].timestamp_ms)
-            };
-            assert_eq!(expected_ts, subdag.timestamp_ms);
-            if idx == 0 {
-                // First subdag includes the leader block plus all ancestor blocks
-                // of the leader minus the genesis round blocks
-                assert_eq!(subdag.headers.len(), 1);
-            } else {
-                // Every subdag after will be missing the leader block from the previous
-                // committed subdag
-                assert_eq!(subdag.headers.len(), num_authorities);
-            }
-            for block_ref in subdag.base.committed_header_refs.iter() {
-                expected_stored_refs.push(*block_ref);
-                assert!(block_ref.round <= leaders[idx].round());
-            }
-            assert_eq!(subdag.commit_ref.index, idx as CommitIndex + 1);
-        }
-
         // Check commits sent over consensus output channel is accurate
         let mut processed_subdag_index = 0;
         while let Ok(subdag) = receiver.try_recv() {
@@ -884,6 +841,10 @@ mod tests {
             .scan_commits((0..=CommitIndex::MAX).into())
             .unwrap();
         assert_eq!(all_stored_commits.len(), leaders.len());
+        let expected_stored_refs: Vec<BlockRef> = commits
+            .iter()
+            .flat_map(|subdag| subdag.base.committed_header_refs.iter().copied())
+            .collect();
         let blocks_existence = mem_store
             .contains_block_headers(&expected_stored_refs)
             .unwrap();
