@@ -441,19 +441,28 @@ mod test {
         );
     }
 
+    /// `lacking` holds the (voter, author) pairs whose data the voter gets
+    /// late.
+    #[rstest]
+    // Each ref alone leaves 3 of 4 stake; both together leave 2.
+    #[case::lacked_by_different_voters(&[(1, 2), (2, 3)], true)]
+    // Voter 1 lacks both refs, so keeping both still leaves 3 of 4 stake.
+    #[case::lacked_by_one_voter(&[(1, 2), (1, 3)], false)]
     #[tokio::test]
-    async fn leader_keeps_one_of_two_refs_lacked_by_different_voters() {
+    async fn leader_keeps_refs_while_voters_holding_all_kept_weigh_a_quorum(
+        #[case] lacking: &[(u8, u8)],
+        #[case] defers_late_digest: bool,
+    ) {
         let context = adaptive_ack_context();
         let mut stats = AcknowledgmentStats::new(4);
+        for &(voter, author) in lacking {
+            stats.set_acknowledgment_depth(voter.into(), author.into(), 4);
+        }
+        // The tie goes by digest, not by author.
         let late_digest = BlockRef::new(9, 2.into(), BlockHeaderDigest::MAX);
-        stats.set_acknowledgment_depth(1.into(), 2.into(), 4);
-        stats.set_acknowledgment_depth(2.into(), 3.into(), 4);
-        // Each ref alone leaves 3 of 4 stake; both together leave 2. The tie
-        // goes by digest, not by author.
-        assert_eq!(
-            deferred_at_round_10(&stats, &context, vec![late_digest, block_ref(9, 3)]),
-            BTreeSet::from([late_digest])
-        );
+        let deferred = deferred_at_round_10(&stats, &context, vec![late_digest, block_ref(9, 3)]);
+        assert_eq!(deferred.contains(&late_digest), defers_late_digest);
+        assert!(!deferred.contains(&block_ref(9, 3)));
     }
 
     #[tokio::test]
@@ -467,18 +476,6 @@ mod test {
         stats.set_acknowledgment_depth(1.into(), 2.into(), 4);
         stats.set_acknowledgment_depth(3.into(), 2.into(), 4);
         assert!(deferred_at_round_10(&stats, &context, vec![block_ref(9, 2)]).is_empty());
-    }
-
-    #[tokio::test]
-    async fn leader_counts_a_voter_lacking_several_refs_once() {
-        let context = adaptive_ack_context();
-        let mut stats = AcknowledgmentStats::new(4);
-        stats.set_acknowledgment_depth(1.into(), 2.into(), 4);
-        stats.set_acknowledgment_depth(1.into(), 3.into(), 4);
-        assert!(
-            deferred_at_round_10(&stats, &context, vec![block_ref(9, 2), block_ref(9, 3)])
-                .is_empty()
-        );
     }
 
     #[tokio::test]
