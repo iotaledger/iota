@@ -2166,13 +2166,22 @@ mod tests {
         }
     }
 
-    /// At most MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER useful peers are asked
-    /// for one author.
+    /// With the bound, at most MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER useful
+    /// peers are selected and asked for one author; without it, every
+    /// referencing peer is asked.
+    #[rstest]
+    #[case::bounded(true, 3, 3, 5)]
+    #[case::unbounded(false, 0, 8, 0)]
     #[tokio::test]
-    async fn test_at_most_three_peers_are_asked_for_one_author() {
+    async fn test_peers_asked_for_one_author(
+        #[case] bounded: bool,
+        #[case] selected_count: usize,
+        #[case] asked_count: usize,
+        #[case] unselected_count: i64,
+    ) {
         let (mut cordial_knowledge, _connection_knowledges) =
             cordial_knowledge_for_test(10, |parameters| {
-                parameters.enable_bounded_header_advertisement = true
+                parameters.enable_bounded_header_advertisement = bounded
             });
         cordial_knowledge.latest_own_block_round = 10;
         let author = AuthorityIndex::new_for_test(9);
@@ -2183,10 +2192,7 @@ mod tests {
         let batch = refresh_requests(&mut cordial_knowledge);
 
         let missing_author = cordial_knowledge.missing_authors[author].as_ref().unwrap();
-        assert_eq!(
-            missing_author.selected_peers.len(),
-            MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER
-        );
+        assert_eq!(missing_author.selected_peers.len(), selected_count);
         assert!(
             missing_author
                 .selected_peers
@@ -2195,37 +2201,17 @@ mod tests {
         );
         assert_eq!(
             selected_peers_gauge(&cordial_knowledge, author),
-            MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER as i64
+            asked_count as i64
         );
-        assert_eq!(unselected_useful_peers_gauge(&cordial_knowledge, author), 5);
+        assert_eq!(
+            unselected_useful_peers_gauge(&cordial_knowledge, author),
+            unselected_count
+        );
         let asked = batch
             .iter()
             .filter(|msgs| asked_authors(msgs).is_some_and(|set| set.contains(&author)))
             .count();
-        assert_eq!(asked, MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER);
-    }
-
-    /// Without the bound every referencing peer is asked, as before.
-    #[tokio::test]
-    async fn test_every_referencing_peer_is_asked_when_unbounded() {
-        let (mut cordial_knowledge, _connection_knowledges) =
-            cordial_knowledge_for_test(10, |_| {});
-        cordial_knowledge.latest_own_block_round = 10;
-        let author = AuthorityIndex::new_for_test(9);
-
-        for peer in 1..9 {
-            report_missing(&mut cordial_knowledge, peer, 9);
-        }
-        let batch = refresh_requests(&mut cordial_knowledge);
-
-        assert!(selected_peers(&cordial_knowledge, author).is_empty());
-        assert_eq!(selected_peers_gauge(&cordial_knowledge, author), 8);
-        assert_eq!(unselected_useful_peers_gauge(&cordial_knowledge, author), 0);
-        let asked = batch
-            .iter()
-            .filter(|msgs| asked_authors(msgs).is_some_and(|set| set.contains(&author)))
-            .count();
-        assert_eq!(asked, 8);
+        assert_eq!(asked, asked_count);
     }
 
     /// Only peers that supplied or referenced an author's headers are selected.
