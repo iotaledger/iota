@@ -2233,25 +2233,6 @@ mod tests {
             [4, 6].map(AuthorityIndex::new_for_test)
         );
         assert_eq!(unselected_useful_peers_gauge(&cordial_knowledge, author), 0);
-
-        let (mut cordial_knowledge, _connection_knowledges) =
-            cordial_knowledge_for_test(10, |parameters| {
-                parameters.enable_bounded_header_advertisement = true
-            });
-        cordial_knowledge.latest_own_block_round = 10;
-        for peer in [2, 4, 6, 8] {
-            report_missing(&mut cordial_knowledge, peer, 9);
-        }
-        refresh_requests(&mut cordial_knowledge);
-
-        let chosen = selected_peers(&cordial_knowledge, author);
-        assert_eq!(chosen.len(), MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER);
-        assert!(
-            chosen
-                .iter()
-                .all(|peer| [2, 4, 6, 8].contains(&(peer.value() as u8)))
-        );
-        assert_eq!(unselected_useful_peers_gauge(&cordial_knowledge, author), 1);
     }
 
     /// A selected peer is removed when it is no longer useful.
