@@ -375,6 +375,7 @@ mod test {
     use async_trait::async_trait;
     use bytes::Bytes;
     use futures::stream;
+    use rstest::rstest;
     use starfish_config::Parameters;
 
     use super::*;
@@ -640,19 +641,49 @@ mod test {
         f.subscriber.stop();
     }
 
+    /// A reset resubscribes from the peer's latest header, but the cursor never
+    /// drops below the GC round: blocks at or below it can no longer be
+    /// sequenced, so replaying them is wasted work.
+    #[rstest]
+    #[case::no_commit(None, 11, vec![0, 11])]
+    #[case::commit_at_round_30(Some(30), 25, vec![20, 25])]
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn subscriber_resets_stream_with_latest_cursor() {
-        let f = fixture(test_context(4), TestService::new(), StreamMode::Pending);
+    async fn subscriber_resets_stream_with_latest_cursor_not_below_gc_round(
+        #[case] last_commit_leader_round: Option<Round>,
+        #[case] header_round: Round,
+        #[case] expected_rounds: Vec<Round>,
+    ) {
+        let (mut context, _keys) = Context::new_for_test(4);
+        // A commit led at round 30 with gc_depth 5 puts the GC round at 20.
+        context.protocol_config.set_gc_depth_for_testing(5);
+        let f = fixture(Arc::new(context), TestService::new(), StreamMode::Pending);
+        if let Some(round) = last_commit_leader_round {
+            f.dag_state
+                .write()
+                .set_last_commit(TrustedCommit::new_for_test(
+                    1,
+                    CommitDigest::MIN,
+                    f.context.clock.timestamp_utc_ms(),
+                    BlockRef::new(
+                        round,
+                        AuthorityIndex::new_for_test(0),
+                        BlockHeaderDigest::MIN,
+                    ),
+                    vec![],
+                    vec![],
+                ));
+        }
         f.subscriber.subscribe(f.peer);
         wait_for_subscription_attempts(&f.network_client, 1).await;
 
-        f.dag_state
-            .write()
-            .accept_block_headers(vec![header_for(f.peer, 11)], DataSource::BlockBundleStream);
+        f.dag_state.write().accept_block_headers(
+            vec![header_for(f.peer, header_round)],
+            DataSource::BlockBundleStream,
+        );
         f.reset_sender.send_replace(());
-
         wait_for_subscription_attempts(&f.network_client, 2).await;
-        assert_eq!(f.network_client.last_received_rounds(), vec![0, 11]);
+
+        assert_eq!(f.network_client.last_received_rounds(), expected_rounds);
         f.subscriber.stop();
     }
 
@@ -726,38 +757,6 @@ mod test {
             1,
             "buffered bundles should be discarded by the reset"
         );
-        f.subscriber.stop();
-    }
-
-    /// The subscription cursor never drops below the GC round: blocks at or
-    /// below it can no longer be sequenced, so replaying them is wasted work.
-    /// Above the GC round the peer's own latest header still wins.
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn subscriber_does_not_resume_below_gc_round() {
-        let (mut context, _keys) = Context::new_for_test(4);
-        context.protocol_config.set_gc_depth_for_testing(5);
-        let f = fixture(Arc::new(context), TestService::new(), StreamMode::Pending);
-        // A commit led at round 30 with gc_depth 5 puts the GC round at 20.
-        f.dag_state
-            .write()
-            .set_last_commit(TrustedCommit::new_for_test(
-                1,
-                CommitDigest::MIN,
-                f.context.clock.timestamp_utc_ms(),
-                BlockRef::new(30, AuthorityIndex::new_for_test(0), BlockHeaderDigest::MIN),
-                vec![],
-                vec![],
-            ));
-        f.subscriber.subscribe(f.peer);
-        wait_for_subscription_attempts(&f.network_client, 1).await;
-
-        f.dag_state
-            .write()
-            .accept_block_headers(vec![header_for(f.peer, 25)], DataSource::BlockBundleStream);
-        f.reset_sender.send_replace(());
-        wait_for_subscription_attempts(&f.network_client, 2).await;
-
-        assert_eq!(f.network_client.last_received_rounds(), vec![20, 25]);
         f.subscriber.stop();
     }
 
