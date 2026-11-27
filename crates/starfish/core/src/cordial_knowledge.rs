@@ -1945,7 +1945,8 @@ mod tests {
     }
 
     /// An accepted header renews the request even when it prevents the
-    /// referencing block from reporting a missing ancestor.
+    /// referencing block from reporting a missing ancestor. The request is
+    /// stamped with the local round, not the round of the peer's block.
     #[tokio::test]
     async fn test_accepted_header_keeps_peer_asked() {
         let peer = AuthorityIndex::new_for_test(1);
@@ -2139,31 +2140,6 @@ mod tests {
 
         assert_eq!(asked_authors(&batch[1]), Some(BTreeSet::new()));
         assert_eq!(asked_authors(&batch[2]), Some(BTreeSet::from([author])));
-    }
-
-    /// Rounds recorded for a missing author come from the local clock, not from
-    /// the round of the peer's block that reported it.
-    #[tokio::test]
-    async fn test_rounds_are_stamped_from_the_local_clock() {
-        let (mut cordial_knowledge, _connection_knowledges) = cordial_knowledge_for_test(5, |_| {});
-        cordial_knowledge.latest_own_block_round = 42;
-        let author = AuthorityIndex::new_for_test(4);
-
-        report_missing(&mut cordial_knowledge, 1, 4);
-
-        let missing_author = cordial_knowledge.missing_authors[author].as_ref().unwrap();
-        assert_eq!(missing_author.last_useful_round, 42);
-        assert_eq!(
-            missing_author.useful_peers[&AuthorityIndex::new_for_test(1)],
-            42
-        );
-        let batch = refresh_requests(&mut cordial_knowledge);
-        match &batch[1][..] {
-            [ConnectionKnowledgeMessage::SetUsefulHeadersFromPeer(set)] => {
-                assert_eq!(set[&author], 42);
-            }
-            other => panic!("unexpected messages: {other:?}"),
-        }
     }
 
     /// With the bound, at most MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER useful
