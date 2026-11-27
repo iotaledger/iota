@@ -755,6 +755,7 @@ impl CommitObserver {
 mod tests {
     use iota_metrics::monitored_mpsc::{UnboundedReceiver, unbounded_channel};
     use parking_lot::RwLock;
+    use rstest::rstest;
 
     use super::*;
     use crate::{
@@ -889,8 +890,13 @@ mod tests {
         assert!(blocks_existence.iter().all(|exists| *exists));
     }
 
+    /// The consumer processed only the first `last_processed` of the sent
+    /// commits, so after a restart exactly the commits after it are resent.
+    #[rstest]
+    #[case::some_unprocessed(2)]
+    #[case::all_processed(10)]
     #[tokio::test]
-    async fn test_recover_and_send_commits() {
+    async fn test_recover_and_send_commits(#[case] last_processed: CommitIndex) {
         telemetry_subscribers::init_for_testing();
         let num_authorities = 4;
         let context = Arc::new(Context::new_for_test(num_authorities).0);
@@ -930,65 +936,18 @@ mod tests {
             .map(Option::unwrap)
             .collect::<Vec<_>>();
 
-        // Commit the first batch of leaders (2) and "receive" the subdags as the
-        // consumer of the consensus output channel.
-        let expected_last_processed_index: usize = 2;
-        let (mut created_commits, _missing_transactions_refs) = observer
+        let (created_commits, _missing_transactions_refs) = observer
             .handle_committed_leaders(
-                with_standard_metastate(
-                    leaders
-                        .clone()
-                        .into_iter()
-                        .take(expected_last_processed_index)
-                        .collect::<Vec<_>>(),
-                ),
+                with_standard_metastate(leaders),
                 CommittedSubDagSource::Consensus,
             )
             .unwrap();
 
         // Check commits sent over consensus output channel is accurate
+        let expected_last_sent_index = num_rounds as usize;
         let mut processed_subdag_index = 0;
         while let Ok(subdag) = receiver.try_recv() {
             info!("Processed subdag with index {}", subdag.commit_ref.index);
-            assert_eq!(subdag.base, created_commits[processed_subdag_index].base);
-            assert_eq!(subdag.reputation_scores_desc, vec![]);
-            processed_subdag_index = subdag.commit_ref.index as usize;
-            if processed_subdag_index == expected_last_processed_index {
-                break;
-            }
-        }
-        assert_eq!(processed_subdag_index, expected_last_processed_index);
-
-        verify_channel_empty(&mut receiver);
-
-        // Check last stored commit is correct
-        let last_commit = mem_store.read_last_commit().unwrap().unwrap();
-        assert_eq!(
-            last_commit.index(),
-            expected_last_processed_index as CommitIndex
-        );
-
-        // Handle next batch of leaders (1), these will be sent by consensus but not
-        // "processed" by consensus output channel. Simulating something happened on
-        // the consumer side where the commits were not persisted.
-        created_commits.append(
-            &mut observer
-                .handle_committed_leaders(
-                    with_standard_metastate(
-                        leaders
-                            .into_iter()
-                            .skip(expected_last_processed_index)
-                            .collect::<Vec<_>>(),
-                    ),
-                    CommittedSubDagSource::Consensus,
-                )
-                .unwrap()
-                .0,
-        );
-
-        let expected_last_sent_index = num_rounds as usize;
-        while let Ok(subdag) = receiver.try_recv() {
-            info!("{subdag} was sent but not processed by consumer");
             assert_eq!(subdag.base, created_commits[processed_subdag_index].base);
             assert_eq!(subdag.reputation_scores_desc, vec![]);
             processed_subdag_index = subdag.commit_ref.index as usize;
@@ -1006,11 +965,11 @@ mod tests {
         let last_commit = mem_store.read_last_commit().unwrap().unwrap();
         assert_eq!(last_commit.index(), expected_last_sent_index as CommitIndex);
 
-        // Re-create commit observer starting from index 2 which represents the
-        // last processed index from the consumer over consensus output channel
+        // Re-create commit observer starting from the last index processed by the
+        // consumer over consensus output channel
         let _observer = CommitObserver::new(
             context,
-            CommitConsumer::new(sender, expected_last_processed_index as CommitIndex),
+            CommitConsumer::new(sender, last_processed),
             dag_state,
             mem_store,
             leader_schedule,
@@ -1018,8 +977,8 @@ mod tests {
         .await;
 
         // Check commits sent over consensus output channel is accurate starting
-        // from last processed index of 2 and finishing at last sent index of 3.
-        processed_subdag_index = expected_last_processed_index;
+        // after the last processed index and finishing at the last sent index.
+        processed_subdag_index = last_processed as usize;
         while let Ok(subdag) = receiver.try_recv() {
             info!("Processed {subdag} on resubmission");
             let expected_base = &created_commits[processed_subdag_index].base;
@@ -1039,95 +998,6 @@ mod tests {
         }
         assert_eq!(processed_subdag_index, expected_last_sent_index);
 
-        verify_channel_empty(&mut receiver);
-    }
-
-    #[tokio::test]
-    async fn test_send_no_missing_commits() {
-        telemetry_subscribers::init_for_testing();
-        let num_authorities = 4;
-        let context = Arc::new(Context::new_for_test(num_authorities).0);
-        let mem_store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(
-            context.clone(),
-            mem_store.clone(),
-        )));
-        let last_processed_commit_index = 0;
-        let (sender, mut receiver) = unbounded_channel("consensus_output");
-
-        let leader_schedule = Arc::new(LeaderSchedule::from_store(
-            context.clone(),
-            dag_state.clone(),
-        ));
-
-        let mut observer = CommitObserver::new(
-            context.clone(),
-            CommitConsumer::new(sender.clone(), last_processed_commit_index),
-            dag_state.clone(),
-            mem_store.clone(),
-            leader_schedule.clone(),
-        )
-        .await;
-
-        // Populate fully connected test blocks for round 0 ~ 10, authorities 0 ~ 3.
-        let num_rounds = 10;
-        let mut builder = DagBuilder::new(context.clone());
-        builder
-            .layers(1..=num_rounds)
-            .build()
-            .persist_layers(dag_state.clone());
-
-        let leaders = builder
-            .leader_blocks(1..=num_rounds)
-            .into_iter()
-            .map(Option::unwrap)
-            .collect::<Vec<_>>();
-
-        // Commit all of the leaders and "receive" the subdags as the consumer of
-        // the consensus output channel.
-        let expected_last_processed_index: usize = 10;
-        let (created_commits, _missing_transactions_refs) = observer
-            .handle_committed_leaders(
-                with_standard_metastate(leaders),
-                CommittedSubDagSource::Consensus,
-            )
-            .unwrap();
-
-        // Check commits sent over consensus output channel is accurate
-        let mut processed_subdag_index = 0;
-        while let Ok(subdag) = receiver.try_recv() {
-            info!("Processed subdag with index {}", subdag.commit_ref.index);
-            assert_eq!(subdag.base, created_commits[processed_subdag_index].base);
-            assert_eq!(subdag.reputation_scores_desc, vec![]);
-            processed_subdag_index = subdag.commit_ref.index as usize;
-            if processed_subdag_index == expected_last_processed_index {
-                break;
-            }
-        }
-        assert_eq!(processed_subdag_index, expected_last_processed_index);
-
-        verify_channel_empty(&mut receiver);
-
-        // Check last stored commit is correct
-        let last_commit = mem_store.read_last_commit().unwrap().unwrap();
-        assert_eq!(
-            last_commit.index(),
-            expected_last_processed_index as CommitIndex
-        );
-
-        // Re-create commit observer starting from index 3 which represents the
-        // last processed index from the consumer over consensus output channel
-        let _observer = CommitObserver::new(
-            context,
-            CommitConsumer::new(sender, expected_last_processed_index as CommitIndex),
-            dag_state,
-            mem_store,
-            leader_schedule,
-        )
-        .await;
-
-        // No commits should be resubmitted as consensus store's last commit index
-        // is equal to last processed index by consumer
         verify_channel_empty(&mut receiver);
     }
 
