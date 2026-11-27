@@ -285,6 +285,7 @@ pub(crate) fn start_grpc_server(
 #[cfg(test)]
 mod tests {
     use dag_visualizer_proto::dag_visualizer::dag_event::Event;
+    use rstest::rstest;
     use starfish_config::AuthorityIndex;
 
     use super::*;
@@ -324,38 +325,37 @@ mod tests {
         }
     }
 
-    #[test]
-    fn convert_leader_committed_to_proto() {
-        let event = DagVisualizerEvent::LeaderCommitted(test_block_ref(7, 1));
-
-        let proto = convert_event_to_proto(event);
-        match proto.event.unwrap() {
-            Event::LeaderDecided(l) => {
-                assert_eq!(l.wave, wave_for_round(7));
-                assert_eq!(l.leader_round, 7);
-                assert_eq!(l.leader_authority, 1);
-                assert_eq!(l.status, LeaderStatus::Committed as i32);
-            }
-            _ => panic!("Expected LeaderDecided"),
-        }
-    }
-
-    #[test]
-    fn convert_leader_skipped_to_proto() {
-        let slot = Slot {
+    #[rstest]
+    #[case::committed(
+        DagVisualizerEvent::LeaderCommitted(test_block_ref(7, 1)),
+        1,
+        LeaderStatus::Committed,
+        BlockHeaderDigest::MIN.as_ref().to_vec()
+    )]
+    #[case::skipped(
+        DagVisualizerEvent::LeaderSkipped(Slot {
             round: 7,
             authority: AuthorityIndex::new_for_test(2),
-        };
-        let event = DagVisualizerEvent::LeaderSkipped(slot);
-
+        }),
+        2,
+        LeaderStatus::Skipped,
+        vec![]
+    )]
+    fn convert_leader_decided_to_proto(
+        #[case] event: DagVisualizerEvent,
+        #[case] authority: u32,
+        #[case] status: LeaderStatus,
+        #[case] digest: Vec<u8>,
+    ) {
         let proto = convert_event_to_proto(event);
         match proto.event.unwrap() {
             Event::LeaderDecided(l) => {
-                assert_eq!(l.wave, wave_for_round(7));
+                // WAVE_LENGTH is 3, so round 7 is in wave 2.
+                assert_eq!(l.wave, 2);
                 assert_eq!(l.leader_round, 7);
-                assert_eq!(l.leader_authority, 2);
-                assert_eq!(l.status, LeaderStatus::Skipped as i32);
-                assert!(l.block_digest.is_empty());
+                assert_eq!(l.leader_authority, authority);
+                assert_eq!(l.status, status as i32);
+                assert_eq!(l.block_digest, digest);
             }
             _ => panic!("Expected LeaderDecided"),
         }
