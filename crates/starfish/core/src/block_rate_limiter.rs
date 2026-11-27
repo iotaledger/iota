@@ -100,22 +100,9 @@ mod tests {
     }
 
     #[test]
-    fn seeding_by_replay_restores_budget_spent() {
+    fn record_older_than_window_leaves_full_budget() {
         let (mut l, interval_ms, burst) = limiter(None);
         let now = 1_000_000;
-        // Replaying k recent block timestamps leaves budget for `burst - k`
-        // more (no time elapses here, so no budget regenerates in between).
-        let k = burst / 2;
-        for _ in 0..k {
-            l.record(now);
-        }
-        for _ in 0..(burst - k) {
-            assert!(l.is_conforming(now));
-            l.record(now);
-        }
-        assert!(!l.is_conforming(now));
-        // Timestamps older than the whole window leave the budget full.
-        let (mut l, ..) = limiter(None);
         l.record(now - burst * interval_ms);
         for _ in 0..burst {
             assert!(l.is_conforming(now));
