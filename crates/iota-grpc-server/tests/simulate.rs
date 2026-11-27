@@ -4,7 +4,8 @@
 //! Tests that the gRPC server runs simulations off the threads that serve
 //! requests, that it does not start a queued simulation whose request ended,
 //! and that a simulation batch cut short still counts its items for traffic
-//! control.
+//! control. Also tests the simulation gas limit: a client over it is refused
+//! with a retry time, and a simulation gets back the gas it did not use.
 
 mod common;
 
