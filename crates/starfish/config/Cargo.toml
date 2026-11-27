@@ -25,4 +25,5 @@ iota-sdk-types = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 insta.workspace = true
+rstest.workspace = true
 serde_yaml.workspace = true
