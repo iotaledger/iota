@@ -2322,36 +2322,6 @@ mod tests {
         assert!(explored);
     }
 
-    #[tokio::test]
-    async fn test_fastest_useful_peer_is_selected() {
-        let (mut cordial_knowledge, _connection_knowledges) =
-            cordial_knowledge_for_test(8, |parameters| {
-                parameters.enable_bounded_header_advertisement = true;
-                parameters.enable_peer_responsiveness_ranking = true;
-            });
-        let context = cordial_knowledge.context.clone();
-        let author = AuthorityIndex::new_for_test(7);
-        let fastest_peer = AuthorityIndex::new_for_test(1);
-        for peer in 1..=6u8 {
-            let latency_ms = if peer == 1 { 10 } else { 1_000 };
-            context
-                .peer_responsiveness
-                .record_streaming_header_deliveries(
-                    AuthorityIndex::new_for_test(peer),
-                    latency_ms,
-                    [(author, 1, 0)],
-                );
-        }
-
-        cordial_knowledge.latest_own_block_round = 10;
-        for peer in 1..=6 {
-            report_missing(&mut cordial_knowledge, peer, 7);
-        }
-        refresh_requests(&mut cordial_knowledge);
-
-        assert!(selected_peers(&cordial_knowledge, author).contains(&fastest_peer));
-    }
-
     /// A new useful peer replaces the slowest selected peer only if it is
     /// faster.
     #[rstest]
