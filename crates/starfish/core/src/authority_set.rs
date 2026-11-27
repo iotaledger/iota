@@ -133,30 +133,19 @@ mod tests {
 
     #[test]
     fn test_across_buckets() {
+        let indices = [255, 64, 0, 128, 63, 127, 3, 200];
         let mut set = AuthoritySet::new();
-        set.insert(AuthorityIndex::new_for_test(0));
-        set.insert(AuthorityIndex::new_for_test(63));
-        set.insert(AuthorityIndex::new_for_test(64));
-        set.insert(AuthorityIndex::new_for_test(127));
-        set.insert(AuthorityIndex::new_for_test(128));
-        set.insert(AuthorityIndex::new_for_test(255));
+        for i in indices {
+            set.insert(AuthorityIndex::new_for_test(i));
+        }
 
-        assert_eq!(set.len(), 6);
-        assert!(set.contains(AuthorityIndex::new_for_test(0)));
-        assert!(set.contains(AuthorityIndex::new_for_test(255)));
+        assert_eq!(set.len(), indices.len());
+        for i in indices {
+            assert!(set.contains(AuthorityIndex::new_for_test(i)));
+        }
         assert!(!set.contains(AuthorityIndex::new_for_test(1)));
-    }
-
-    #[test]
-    fn test_iter_order() {
-        let mut set = AuthoritySet::new();
-        set.insert(AuthorityIndex::new_for_test(200));
-        set.insert(AuthorityIndex::new_for_test(3));
-        set.insert(AuthorityIndex::new_for_test(100));
-        set.insert(AuthorityIndex::new_for_test(65));
-
-        let indices: Vec<_> = set.iter().map(|i| i.value()).collect();
-        assert_eq!(indices, vec![3, 65, 100, 200]);
+        let values: Vec<_> = set.iter().map(|i| i.value()).collect();
+        assert_eq!(values, vec![0, 3, 63, 64, 127, 128, 200, 255]);
     }
 
     #[test]
