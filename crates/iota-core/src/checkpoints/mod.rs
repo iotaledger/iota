@@ -2474,6 +2474,7 @@ impl CheckpointBuilder {
                         max_refuted_units_squared,
                     );
                 }
+                self.report_advance_epoch_scores(&scores);
 
                 let (system_state_obj, system_epoch_info_event) = self
                     .augment_epoch_last_checkpoint(
@@ -2654,6 +2655,25 @@ impl CheckpointBuilder {
             .and_then(|data| data.attestation_totals().cloned())
             .unwrap_or_default()
             .with_records(attestations)
+    }
+
+    /// Sets `advance_epoch_scores` to `scores`, which hold the score of each
+    /// member of this epoch's committee, by authority index.
+    fn report_advance_epoch_scores(&self, scores: &[u64]) {
+        // The gauge still holds the scores of the epoch change before this
+        // one, also for validators that have left the committee since.
+        self.metrics.advance_epoch_scores.reset();
+        for (authority_index, &score) in (0u32..).zip(scores) {
+            let hostname = self
+                .epoch_store
+                .hostname_by_authority_index(authority_index);
+            if let Some(hostname) = hostname {
+                self.metrics
+                    .advance_epoch_scores
+                    .with_label_values(&[hostname])
+                    .set(i64::try_from(score).unwrap_or(i64::MAX));
+            }
+        }
     }
 
     fn get_epoch_total_gas_cost(

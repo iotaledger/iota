@@ -515,6 +515,122 @@ async fn cancelled_attested_transaction_counts_for_its_attestor() {
     );
 }
 
+/// The hostname of the attestor at index 0, which every attestation of these
+/// tests names.
+fn attestor_hostname(env: &AbstractAccountTestEnv) -> String {
+    let epoch_store = env.authority.epoch_store_for_testing();
+    let attestor = epoch_store.committee().authority_by_index(0).unwrap();
+    let hostnames = epoch_store
+        .epoch_start_state()
+        .get_authority_names_to_hostnames();
+
+    hostnames[attestor].clone()
+}
+
+/// The number of verdicts of the kind `verdict` counted for the attestor of
+/// these tests.
+fn counted_verdicts(env: &AbstractAccountTestEnv, verdict: &str) -> u64 {
+    env.authority
+        .metrics
+        .attestation_verdicts_total
+        .with_label_values(&[attestor_hostname(env).as_str(), verdict])
+        .get()
+}
+
+/// The units of refuted verdicts counted for the attestor of these tests.
+fn counted_refuted_units(env: &AbstractAccountTestEnv) -> u64 {
+    env.authority
+        .metrics
+        .attestation_refuted_units
+        .with_label_values(&[attestor_hostname(env).as_str()])
+        .get()
+}
+
+/// A valid attestation is counted as a `valid` verdict under its attestor's
+/// hostname, and adds no refuted units.
+#[tokio::test]
+async fn valid_attestation_counts_for_its_attestor() {
+    let _guard = attestation_config(None);
+
+    let mut env = AbstractAccountTestEnv::new().await;
+    let tx = env.account_transaction();
+    let attestation = env.attest(&tx);
+    let valid_before = counted_verdicts(&env, "valid");
+    let effects = env.submit(tx, Some(attestation)).await;
+
+    assert_record(&env, &effects, AttestationVerdict::Valid);
+    assert_eq!(counted_verdicts(&env, "valid"), valid_before + 1);
+    assert_eq!(counted_verdicts(&env, "refuted"), 0);
+    assert_eq!(counted_refuted_units(&env), 0);
+}
+
+/// A refuted attestation is counted as a `refuted` verdict under its
+/// attestor's hostname, with the units of its record.
+#[tokio::test]
+async fn refuted_attestation_counts_for_its_attestor_with_its_units() {
+    let _guard = attestation_config(None);
+
+    let mut env = AbstractAccountTestEnv::new().await;
+
+    // Signed with a key the account has never held, so authentication fails
+    // at the one version the attestor recorded, the account's current one.
+    let (_, unrelated_key): (_, AccountPrivateKey) = get_key_pair();
+    let tx = env.account_transaction_signed_with(&unrelated_key);
+    let attestation = env.attest_with_account_version(env.account_ref().version());
+    let effects = env.submit(tx, Some(attestation)).await;
+
+    let units = assert_refuted(&env, &effects);
+    assert_eq!(counted_verdicts(&env, "refuted"), 1);
+    assert_eq!(counted_refuted_units(&env), units);
+}
+
+/// A node executing from a checkpoint counts the certified record of a
+/// transaction, and nothing for a transaction without one.
+#[tokio::test]
+async fn certified_record_counts_for_its_attestor() {
+    let _guard = attestation_config(None);
+
+    let mut env = AbstractAccountTestEnv::new().await;
+    let (_, unrelated_key): (_, AccountPrivateKey) = get_key_pair();
+
+    let record = AttestationRecord {
+        attestor: 0,
+        verdict: AttestationVerdict::Refuted { units: 7 },
+    };
+    let tx = env.account_transaction_signed_with(&unrelated_key);
+    let attestation = env.attest_with_account_version(env.account_ref().version());
+    let effects = env
+        .submit_with_source(
+            tx,
+            Some(attestation),
+            Some(AttestationSource::Certified(Some(record))),
+        )
+        .await;
+
+    assert_eq!(
+        env.attestation_record(effects.transaction_digest()),
+        Some(record)
+    );
+    assert_eq!(counted_verdicts(&env, "refuted"), 1);
+    assert_eq!(counted_refuted_units(&env), 7);
+
+    let valid_before = counted_verdicts(&env, "valid");
+    let tx = env.account_transaction_signed_with(&unrelated_key);
+    let attestation = env.attest_with_account_version(env.account_ref().version());
+    let effects = env
+        .submit_with_source(
+            tx,
+            Some(attestation),
+            Some(AttestationSource::Certified(None)),
+        )
+        .await;
+
+    assert_eq!(env.attestation_record(effects.transaction_digest()), None);
+    assert_eq!(counted_verdicts(&env, "valid"), valid_before);
+    assert_eq!(counted_verdicts(&env, "refuted"), 1);
+    assert_eq!(counted_refuted_units(&env), 7);
+}
+
 /// A node executing from a checkpoint has no record for a valid attestation,
 /// and its answer for no record is that the gas owner pays; the engine never
 /// asks about a cancellation, so nobody pays there either.
