@@ -41,6 +41,7 @@ use crate::{
     error::RpcError,
     merge::Merge,
     traffic_control::TallyHandle,
+    transaction_execution_service::run_simulation,
     types::GrpcReader,
     utils::{quote_filter_input, shorten_parse_error},
     validation::validate_read_mask,
@@ -154,7 +155,7 @@ async fn view_function_call(
     };
 
     // Dev-inspect the transaction
-    let simulation = super::run_simulation(
+    let simulation = run_simulation(
         executor,
         tally_handle,
         transaction.into(),
