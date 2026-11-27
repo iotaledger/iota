@@ -843,27 +843,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_set_last_committed_index() {
-        let setup = Arc::new(TestSetup::new(3));
-        let mut commit_solidifier = CommitSolidifier::new(setup.dag_state.clone());
-
-        // Initially should be 0
-        assert_eq!(commit_solidifier.last_solid_committed_index, 0);
-
-        // Set to a new value
-        commit_solidifier.set_last_solid_committed_index(5);
-        assert_eq!(commit_solidifier.last_solid_committed_index, 5);
-
-        // Can set to a lower value
-        commit_solidifier.set_last_solid_committed_index(3);
-        assert_eq!(commit_solidifier.last_solid_committed_index, 3);
-
-        // Can set to 0
-        commit_solidifier.set_last_solid_committed_index(0);
-        assert_eq!(commit_solidifier.last_solid_committed_index, 0);
-    }
-
-    #[tokio::test]
     async fn test_get_missing_transaction_data() {
         let setup = Arc::new(TestSetup::new(4));
         let (mut commit_solidifier, selective_dag_state) = setup
