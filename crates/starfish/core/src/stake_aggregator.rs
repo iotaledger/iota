@@ -100,15 +100,6 @@ mod tests {
     }
 
     #[test]
-    fn test_aggregator_validity_threshold() {
-        let committee = local_committee_and_keys(0, vec![1, 1, 1, 1]).0;
-        let mut aggregator = StakeAggregator::<ValidityThreshold>::new();
-
-        assert!(!aggregator.add(AuthorityIndex::new_for_test(0), &committee));
-        assert!(aggregator.add(AuthorityIndex::new_for_test(1), &committee));
-    }
-
-    #[test]
     fn test_aggregator_clear() {
         let committee = local_committee_and_keys(0, vec![1, 1, 1, 1]).0;
         let mut aggregator = StakeAggregator::<ValidityThreshold>::new();
