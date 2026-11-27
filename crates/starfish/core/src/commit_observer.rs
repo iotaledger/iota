@@ -1328,142 +1328,14 @@ mod tests {
         }
     }
 
-    /// Test consensus node recovery and linearizer state recovery across
-    /// restarts.
-    /// 1. Create blocks and commit some leaders
-    /// 2. Restart node (clears traversed_headers_tracker)
-    /// 3. During recovery, verify that traversed headers are recorded
-    /// 4. Verify that new blocks can still successfully acknowledge and commit transactions from
-    ///    blocks that existed before restart
-    #[tokio::test]
-    async fn test_recovery_restores_persistent_state_across_restart() {
-        telemetry_subscribers::init_for_testing();
-        let num_authorities = 4;
-        let protocol_config = iota_protocol_config::ProtocolConfig::get_for_max_version_UNSAFE();
-
-        let (committee, _keypairs) =
-            starfish_config::local_committee_and_keys(0, vec![1; num_authorities]);
-        let metrics = crate::metrics::test_metrics();
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let clock = Arc::new(crate::context::Clock::default());
-        let context = Arc::new(Context::new(
-            0,
-            starfish_config::AuthorityIndex::new_for_test(0),
-            committee,
-            starfish_config::Parameters {
-                db_path: temp_dir.keep(),
-                commit_recovery_batch_size: 3,
-                ..Default::default()
-            },
-            protocol_config,
-            metrics,
-            clock,
-        ));
-
-        let mem_store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(
-            context.clone(),
-            mem_store.clone(),
-        )));
-
-        let (sender, mut receiver) = unbounded_channel("consensus_output");
-        let leader_schedule = Arc::new(LeaderSchedule::from_store(
-            context.clone(),
-            dag_state.clone(),
-        ));
-
-        // Phase 1: Normal operation before restart
-        let mut observer = CommitObserver::new(
-            context.clone(),
-            CommitConsumer::new(sender.clone(), 0),
-            dag_state.clone(),
-            mem_store.clone(),
-            leader_schedule.clone(),
-        )
-        .await;
-
-        let mut builder = DagBuilder::new(context.clone());
-        builder
-            .layers(1..=6)
-            .build()
-            .persist_layers(dag_state.clone());
-
-        let all_leaders = builder
-            .leader_blocks(1..=6)
-            .into_iter()
-            .map(Option::unwrap)
-            .collect::<Vec<_>>();
-
-        // Commit first 3 leaders (rounds 1-3)
-        // Each leader in the first 3 rounds has transactions from previous rounds
-        let (_, _) = observer
-            .handle_committed_leaders(
-                with_standard_metastate(all_leaders[0..3].to_vec()),
-                CommittedSubDagSource::Consensus,
-            )
-            .unwrap();
-
-        // Count transactions: with 4 authorities and standard DAG, each commit includes
-        // transactions from blocks 2 rounds back. For commits 1-3, expect transactions.
-        let mut txs_before = 0;
-        while let Ok(subdag) = receiver.try_recv() {
-            txs_before += subdag.transactions.len();
-        }
-        assert!(
-            txs_before > 0,
-            "Should have committed transactions before restart"
-        );
-
-        // Simulate restart:
-        // Create new observer starting from 0 to trigger recovery
-        // This mimics what happens when the node restarts
-        let mut observer_after_restart = CommitObserver::new(
-            context,
-            CommitConsumer::new(sender, 0),
-            dag_state.clone(),
-            mem_store,
-            leader_schedule,
-        )
-        .await;
-
-        // Drain recovery commits
-        while let Ok(_subdag) = receiver.try_recv() {}
-
-        // Create new blocks (rounds 7-8) that will acknowledge blocks from before
-        // restart
-        builder.layers(7..=8).build().persist_layers(dag_state);
-
-        let new_leaders = builder
-            .leader_blocks(7..=8)
-            .into_iter()
-            .map(Option::unwrap)
-            .collect::<Vec<_>>();
-
-        // Process new blocks - they acknowledge transactions from rounds 5-6
-        // plus transactions from recovered blocks (rounds 1-3)
-        let (_commits_after, _) = observer_after_restart
-            .handle_committed_leaders(
-                with_standard_metastate(new_leaders),
-                CommittedSubDagSource::Consensus,
-            )
-            .unwrap();
-
-        // Count transactions from new commits: new leaders in rounds 7-8 will process
-        // acknowledgments from all previous rounds including recovered state
-        let mut txs_after = 0;
-        while let Ok(subdag) = receiver.try_recv() {
-            txs_after += subdag.transactions.len();
-        }
-
-        // Verify that txs_after significantly exceeds txs_before
-        assert!(txs_after >= txs_before * 4,);
-    }
-
     /// When L5 is committed Optimistically, its ref + acks land in commit 5
     /// (early); recovery seeding then suppresses re-commit post-restart. When
     /// L5 is committed standardly, its ref + acks are NOT in commit 5 and
     /// appear only later, when natural 2f+1 acks accumulate across
-    /// post-restart commits.
+    /// post-restart commits; L5 and the blocks it acknowledges were traversed
+    /// before the restart, so this needs recovery to restore the traversed
+    /// headers. Either way, the post-restart commits are sent with all their
+    /// transactions.
     #[rstest]
     #[case::standard(false)]
     #[case::optimistic(true)]
@@ -1578,6 +1450,19 @@ mod tests {
             .iter()
             .flat_map(|c| c.committed_transaction_refs.iter().cloned())
             .collect();
+        let sent_refs: Vec<TransactionRef> = std::iter::from_fn(|| receiver.try_recv().ok())
+            .flat_map(|subdag| {
+                subdag
+                    .transactions
+                    .iter()
+                    .map(|transactions| transactions.transaction_ref())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            sent_refs, post_refs,
+            "post-restart commits should be sent with all their transactions"
+        );
 
         assert!(!l5_acks.is_empty(), "leader should have acks");
 
