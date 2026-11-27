@@ -1756,25 +1756,16 @@ mod tests {
         );
     }
 
-    /// Runs one recompute and returns the per-connection messages it prepared.
-    fn recompute(cordial_knowledge: &mut CordialKnowledge) -> Vec<Vec<ConnectionKnowledgeMessage>> {
-        let mut batch: Vec<Vec<ConnectionKnowledgeMessage>> =
-            (0..cordial_knowledge.context.committee.size())
-                .map(|_| Vec::new())
-                .collect();
-        cordial_knowledge.append_useful_headers_from_peer_msgs(&mut batch);
-        batch
-    }
-
-    /// Refreshes the shard requests once and returns the per-connection
-    /// messages it prepared.
-    fn refresh_shard_requests(
+    /// Refreshes the header and shard requests once, as a newer own block does,
+    /// and returns the per-connection messages it prepared.
+    fn refresh_requests(
         cordial_knowledge: &mut CordialKnowledge,
     ) -> Vec<Vec<ConnectionKnowledgeMessage>> {
         let mut batch: Vec<Vec<ConnectionKnowledgeMessage>> =
             (0..cordial_knowledge.context.committee.size())
                 .map(|_| Vec::new())
                 .collect();
+        cordial_knowledge.append_useful_headers_from_peer_msgs(&mut batch);
         cordial_knowledge.append_useful_shards_from_peer_msgs(&mut batch);
         batch
     }
@@ -1869,7 +1860,7 @@ mod tests {
         }
         cordial_knowledge.handle_useful_shards_from(BTreeMap::from([(author, 10)]));
 
-        let batch = refresh_shard_requests(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         for msgs in &batch[1..=3] {
             assert_eq!(asked_shard_authors(msgs), Some(BTreeSet::from([author])));
@@ -1904,7 +1895,7 @@ mod tests {
         }
         cordial_knowledge.handle_useful_shards_from(BTreeMap::from([(author, 10)]));
 
-        let batch = refresh_shard_requests(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         assert!(batch.iter().all(Vec::is_empty));
         let metrics = &cordial_knowledge.context.metrics.node_metrics;
@@ -1918,7 +1909,7 @@ mod tests {
         cordial_knowledge.latest_own_block_round = 10;
         cordial_knowledge.handle_useful_shards_from(BTreeMap::from([(author, 10)]));
 
-        let batch = refresh_shard_requests(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         for msgs in &batch[1..=6] {
             assert_eq!(asked_shard_authors(msgs), Some(BTreeSet::from([author])));
@@ -1944,10 +1935,10 @@ mod tests {
                 );
         }
         cordial_knowledge.handle_useful_shards_from(BTreeMap::from([(author, 10)]));
-        refresh_shard_requests(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
 
         cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS + 1;
-        let batch = refresh_shard_requests(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         for msgs in &batch[1..=3] {
             assert_eq!(asked_shard_authors(msgs), Some(BTreeSet::new()));
@@ -1976,7 +1967,7 @@ mod tests {
         report_missing(&mut cordial_knowledge, 4, 5);
         assert!(connection_knowledges.iter().all(asks_nothing));
 
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         assert_eq!(asked_authors(&batch[1]), Some(BTreeSet::from([author])));
         assert_eq!(asked_authors(&batch[4]), Some(BTreeSet::from([author])));
@@ -2021,7 +2012,7 @@ mod tests {
             peer.value() as u8,
             author.value() as u8,
         );
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
 
         cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS;
         let accepted = VerifiedBlockHeader::new_for_test(
@@ -2049,7 +2040,7 @@ mod tests {
         }
 
         cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS + 1;
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
         assert_eq!(asked_authors(&batch[peer]), Some(BTreeSet::from([author])));
     }
 
@@ -2103,7 +2094,7 @@ mod tests {
             cordial_knowledge.last_useful_shards_from_peer_round[author],
             Some(10)
         );
-        let batch = refresh_shard_requests(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
         assert_eq!(
             asked_shard_authors(&batch[peer]),
             Some(BTreeSet::from([author]))
@@ -2127,7 +2118,7 @@ mod tests {
         assert!(cordial_knowledge.missing_authors[own_index].is_none());
         let missing_author = cordial_knowledge.missing_authors[author].as_ref().unwrap();
         assert!(!missing_author.useful_peers.contains_key(&author));
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
         assert!(batch.iter().all(|msgs| msgs.is_empty()));
     }
 
@@ -2141,7 +2132,7 @@ mod tests {
 
         report_missing(&mut cordial_knowledge, 1, 5);
         report_missing(&mut cordial_knowledge, 2, 5);
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
         for (index, msgs) in batch.into_iter().enumerate() {
             connection_knowledges[index]
                 .write()
@@ -2151,7 +2142,7 @@ mod tests {
         assert_eq!(selected_peers_gauge(&cordial_knowledge, author), 2);
 
         cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS + 1;
-        let mut batch = recompute(&mut cordial_knowledge);
+        let mut batch = refresh_requests(&mut cordial_knowledge);
 
         assert!(cordial_knowledge.missing_authors[author].is_none());
         assert_eq!(selected_peers_gauge(&cordial_knowledge, author), 0);
@@ -2165,8 +2156,8 @@ mod tests {
             assert!(asks_nothing(&connection_knowledges[index]));
         }
 
-        // Nothing left to clear, so a further recompute says nothing.
-        let batch = recompute(&mut cordial_knowledge);
+        // Nothing left to clear, so a further refresh says nothing.
+        let batch = refresh_requests(&mut cordial_knowledge);
         assert!(batch.iter().all(|msgs| msgs.is_empty()));
     }
 
@@ -2181,10 +2172,10 @@ mod tests {
         report_missing(&mut cordial_knowledge, 1, 5);
         cordial_knowledge.latest_own_block_round = 30;
         report_missing(&mut cordial_knowledge, 2, 5);
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
 
         cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS + 1;
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         assert_eq!(asked_authors(&batch[1]), Some(BTreeSet::new()));
         assert_eq!(asked_authors(&batch[2]), Some(BTreeSet::from([author])));
@@ -2206,7 +2197,7 @@ mod tests {
             missing_author.useful_peers[&AuthorityIndex::new_for_test(1)],
             42
         );
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
         match &batch[1][..] {
             [ConnectionKnowledgeMessage::SetUsefulHeadersFromPeer(set)] => {
                 assert_eq!(set[&author], 42);
@@ -2229,7 +2220,7 @@ mod tests {
         for peer in 1..9 {
             report_missing(&mut cordial_knowledge, peer, 9);
         }
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         let missing_author = cordial_knowledge.missing_authors[author].as_ref().unwrap();
         assert_eq!(
@@ -2265,7 +2256,7 @@ mod tests {
         for peer in 1..9 {
             report_missing(&mut cordial_knowledge, peer, 9);
         }
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         assert!(selected_peers(&cordial_knowledge, author).is_empty());
         assert_eq!(selected_peers_gauge(&cordial_knowledge, author), 8);
@@ -2289,7 +2280,7 @@ mod tests {
 
         report_missing(&mut cordial_knowledge, 4, 9);
         report_missing(&mut cordial_knowledge, 6, 9);
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
 
         assert_eq!(
             selected_peers(&cordial_knowledge, author),
@@ -2305,7 +2296,7 @@ mod tests {
         for peer in [2, 4, 6, 8] {
             report_missing(&mut cordial_knowledge, peer, 9);
         }
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
 
         let chosen = selected_peers(&cordial_knowledge, author);
         assert_eq!(chosen.len(), MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER);
@@ -2330,7 +2321,7 @@ mod tests {
         report_missing(&mut cordial_knowledge, 1, 5);
         report_missing(&mut cordial_knowledge, 2, 5);
         report_missing(&mut cordial_knowledge, 3, 5);
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
         assert_eq!(
             selected_peers(&cordial_knowledge, author),
             [1, 2, 3].map(AuthorityIndex::new_for_test)
@@ -2341,7 +2332,7 @@ mod tests {
         report_missing(&mut cordial_knowledge, 3, 5);
         report_missing(&mut cordial_knowledge, 4, 5);
         cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS + 1;
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
 
         assert_eq!(
             selected_peers(&cordial_knowledge, author),
@@ -2362,7 +2353,7 @@ mod tests {
         for peer in 1..=4 {
             report_missing(&mut cordial_knowledge, peer, 7);
         }
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
         let chosen = selected_peers(&cordial_knowledge, author);
 
         for round in 11..=20 {
@@ -2370,7 +2361,7 @@ mod tests {
             for peer in 1..=4 {
                 report_missing(&mut cordial_knowledge, peer, 7);
             }
-            let batch = recompute(&mut cordial_knowledge);
+            let batch = refresh_requests(&mut cordial_knowledge);
             assert_eq!(selected_peers(&cordial_knowledge, author), chosen);
             for peer in &chosen {
                 assert_eq!(
@@ -2401,7 +2392,7 @@ mod tests {
             report_missing(&mut cordial_knowledge, peer, 7);
         }
         cordial_knowledge.latest_own_block_round = 10;
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
         let initial = selected_peers(&cordial_knowledge, author);
         assert_eq!(initial, [1, 2, 3].map(AuthorityIndex::new_for_test));
 
@@ -2411,7 +2402,7 @@ mod tests {
             for peer in 1..=4 {
                 report_missing(&mut cordial_knowledge, peer, 7);
             }
-            recompute(&mut cordial_knowledge);
+            refresh_requests(&mut cordial_knowledge);
             let selected = selected_peers(&cordial_knowledge, author);
             if selected != initial {
                 assert_eq!(selected.len(), MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER);
@@ -2453,7 +2444,7 @@ mod tests {
         for peer in 1..=6 {
             report_missing(&mut cordial_knowledge, peer, 7);
         }
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
 
         assert!(selected_peers(&cordial_knowledge, author).contains(&fastest_peer));
     }
@@ -2480,7 +2471,7 @@ mod tests {
         for peer in 1..=3 {
             report_missing(&mut cordial_knowledge, peer, 7);
         }
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
         assert_eq!(
             selected_peers(&cordial_knowledge, author),
             [1, 2, 3].map(AuthorityIndex::new_for_test)
@@ -2492,7 +2483,7 @@ mod tests {
             .record_streaming_header_deliveries(faster_peer, 10, [(author, 1, 0)]);
         cordial_knowledge.latest_own_block_round = 11;
         report_missing(&mut cordial_knowledge, 4, 7);
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
 
         let selected = selected_peers(&cordial_knowledge, author);
         assert!(selected.contains(&faster_peer));
@@ -2521,7 +2512,7 @@ mod tests {
         for peer in 1..=3 {
             report_missing(&mut cordial_knowledge, peer, 7);
         }
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
         let selected = selected_peers(&cordial_knowledge, author);
 
         cordial_knowledge.latest_own_block_round = 51;
@@ -2529,7 +2520,7 @@ mod tests {
             report_missing(&mut cordial_knowledge, peer.value() as u8, 7);
         }
         report_missing(&mut cordial_knowledge, 4, 7);
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
 
         assert_eq!(selected_peers(&cordial_knowledge, author), selected);
     }
