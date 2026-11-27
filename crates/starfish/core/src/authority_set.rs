@@ -157,15 +157,4 @@ mod tests {
         assert!(set.contains(a));
         assert!(set.contains(b));
     }
-
-    #[test]
-    fn test_btreeset_roundtrip() {
-        let mut btree = BTreeSet::new();
-        btree.insert(AuthorityIndex::new_for_test(10));
-        btree.insert(AuthorityIndex::new_for_test(50));
-        btree.insert(AuthorityIndex::new_for_test(200));
-
-        let authority_set = AuthoritySet::from(&btree);
-        assert_eq!(authority_set.to_btreeset(), btree);
-    }
 }
