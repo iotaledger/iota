@@ -23,9 +23,11 @@ use iota_types::{
     base_types::EpochId,
     digests::ChainIdentifier,
     messages_checkpoint::{CheckpointSequenceNumber, VerifiedCheckpoint},
+    move_public_key::MovePublicKey,
     storage::{
-        CoinInfo, DynamicFieldIteratorItem, EpochInfoV2, ObjectStore, OwnedObjectCursor,
-        OwnedObjectIteratorItem, PackageVersionIteratorItem, ReadStore, error::Result,
+        AccountKeyIteratorItem, CoinInfo, DynamicFieldIteratorItem, EpochInfoV2, ObjectStore,
+        OwnedObjectCursor, OwnedObjectIteratorItem, PackageVersionIteratorItem, ReadStore,
+        error::Result,
     },
 };
 
@@ -119,6 +121,18 @@ pub trait GrpcIndexes: Send + Sync {
 
     /// Get unified coin info.
     fn get_coin_info(&self, coin_type: &StructTag) -> Result<Option<CoinInfo>>;
+
+    /// Iterate over the `SmartAccount`s `public_key` is attached to, in object
+    /// id order.
+    ///
+    /// The `cursor` is **exclusive**. A row says the key was attached when the
+    /// index last saw the account; load the account to check that it still
+    /// holds the key.
+    fn account_key_iter(
+        &self,
+        public_key: &MovePublicKey,
+        cursor: Option<ObjectId>,
+    ) -> Result<Box<dyn Iterator<Item = AccountKeyIteratorItem> + '_>>;
 
     /// Iterate over all versions of a package by its original package ID.
     ///

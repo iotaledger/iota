@@ -148,6 +148,17 @@ impl iota_node_storage::GrpcIndexes for RpcIndexesStore {
         Ok(Box::new(iter))
     }
 
+    fn account_key_iter(
+        &self,
+        public_key: &MovePublicKey,
+        cursor: Option<ObjectId>,
+    ) -> iota_types::storage::error::Result<
+        Box<dyn Iterator<Item = iota_types::storage::AccountKeyIteratorItem> + '_>,
+    > {
+        let iter = RpcIndexesStore::account_key_iter(self, public_key, cursor)?;
+        Ok(Box::new(iter))
+    }
+
     fn get_coin_info(
         &self,
         coin_type: &StructTag,

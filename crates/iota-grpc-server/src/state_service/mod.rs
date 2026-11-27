@@ -4,6 +4,7 @@
 mod get_coin_info;
 mod list_dynamic_fields;
 mod list_owned_objects;
+mod list_smart_accounts_by_key;
 
 use std::sync::Arc;
 
@@ -54,6 +55,25 @@ impl grpc_state_service::state_service_server::StateService for StateGrpcService
     > {
         let metrics = RequestMetrics::from_extensions(request.extensions());
         let response = list_owned_objects::list_owned_objects(
+            self.reader.clone(),
+            self.config.max_json_move_value_size,
+            &metrics,
+            request.into_inner(),
+        )
+        .map(Response::new)
+        .map_err(tonic::Status::from)?;
+        Ok(append_info_headers!(response, self.reader.clone()))
+    }
+
+    async fn list_smart_accounts_by_key(
+        &self,
+        request: tonic::Request<grpc_state_service::ListSmartAccountsByKeyRequest>,
+    ) -> std::result::Result<
+        tonic::Response<grpc_state_service::ListSmartAccountsByKeyResponse>,
+        tonic::Status,
+    > {
+        let metrics = RequestMetrics::from_extensions(request.extensions());
+        let response = list_smart_accounts_by_key::list_smart_accounts_by_key(
             self.reader.clone(),
             self.config.max_json_move_value_size,
             &metrics,
