@@ -273,7 +273,7 @@ async fn connect_with_reader(
 /// Like [`connect`], with a traffic controller that blocks a client on its
 /// first client error, the given simulation gas limit and a computation
 /// limit of [`MAX_COMPUTATION`] for one transaction.
-async fn connect_with(
+async fn start_server_with_gas_limit_and_connect(
     executor: Arc<SimulationExecutor>,
     simulation_gas_limit: Option<SimulationGasLimitConfig>,
 ) -> (GrpcServerHandle, TransactionExecutionServiceClient<Channel>) {
@@ -560,7 +560,7 @@ async fn simulations_over_the_gas_limit_are_refused() {
     // Each simulation reserves 1_000 and is charged 4_000 / 10 = 400 of it,
     // so after three of them 800 of the 2_000 are left.
     let executor = Arc::new(SimulationExecutor::costing(4_000, 10));
-    let (handle, mut client) = connect_with(
+    let (handle, mut client) = start_server_with_gas_limit_and_connect(
         executor,
         Some(SimulationGasLimitConfig {
             gas_per_sec: 1,
@@ -618,7 +618,7 @@ async fn simulations_over_the_gas_limit_are_refused() {
 #[tokio::test]
 async fn a_failed_simulation_gives_its_gas_back() {
     let executor = Arc::new(SimulationExecutor::new());
-    let (_handle, mut client) = connect_with(
+    let (_handle, mut client) = start_server_with_gas_limit_and_connect(
         executor,
         Some(SimulationGasLimitConfig {
             gas_per_sec: 1,
