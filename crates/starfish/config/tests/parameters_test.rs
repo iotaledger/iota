@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use rstest::rstest;
 use starfish_config::{
-    COMMITS_PER_FETCH_CEILING, HEADERS_PER_FETCH_CEILING, MAX_HEADERS_OR_SHARDS_PER_BUNDLE,
-    Parameters, TRANSACTIONS_PER_FETCH_CEILING,
+    AdmissionParameters, COMMITS_PER_FETCH_CEILING, HEADERS_PER_FETCH_CEILING,
+    MAX_HEADERS_OR_SHARDS_PER_BUNDLE, Parameters, TRANSACTIONS_PER_FETCH_CEILING, TonicParameters,
 };
 
 #[test]
@@ -17,10 +17,11 @@ fn parameters_snapshot_matches() {
     insta::assert_yaml_snapshot!("parameters", parameters)
 }
 
-#[test]
-fn operator_config_overrides_defaults() {
-    let parameters: starfish_config::Parameters = serde_yaml::from_str(
-        r#"
+/// Unspecified fields keep their defaults, per field rather than per block.
+#[rstest]
+// A cap set to `0` disables admission for that group.
+#[case::set_fields_override_defaults(
+    r#"
 tonic:
   max_concurrent_streams: 128
   max_request_message_size: 4194304
@@ -29,76 +30,41 @@ tonic:
     max_subscriptions_per_peer: 0
 enable_block_stream_reset_on_fast_sync_exit: false
 "#,
-    )
-    .unwrap();
-    let defaults = starfish_config::Parameters::default();
-
-    assert_eq!(parameters.tonic.max_concurrent_streams, 128);
-    assert_eq!(parameters.tonic.max_request_message_size, 4 << 20);
-    assert_eq!(parameters.tonic.admission.max_header_fetches_per_peer, 5);
-    // A cap set to `0` disables admission for that group.
-    assert_eq!(parameters.tonic.admission.max_subscriptions_per_peer, 0);
-    assert!(!parameters.enable_block_stream_reset_on_fast_sync_exit);
-    // Unspecified fields keep their defaults, per field rather than per block.
-    assert_eq!(
-        parameters.tonic.admission.max_transaction_fetches_per_peer,
-        defaults.tonic.admission.max_transaction_fetches_per_peer
-    );
-    assert_eq!(
-        parameters.tonic.request_timeout,
-        defaults.tonic.request_timeout
-    );
-    assert_eq!(
-        parameters.tonic.keepalive_interval,
-        defaults.tonic.keepalive_interval
-    );
-}
-
-#[test]
-fn partial_tonic_config_falls_back_to_defaults() {
-    let parameters: starfish_config::Parameters = serde_yaml::from_str(
-        r#"
+    Parameters {
+        tonic: TonicParameters {
+            max_concurrent_streams: 128,
+            max_request_message_size: 4 << 20,
+            admission: AdmissionParameters {
+                max_header_fetches_per_peer: 5,
+                max_subscriptions_per_peer: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        enable_block_stream_reset_on_fast_sync_exit: false,
+        ..Default::default()
+    }
+)]
+#[case::empty_admission_block(
+    r#"
 tonic:
   keepalive_interval:
     secs: 5
     nanos: 0
   admission: {}
 "#,
-    )
-    .unwrap();
-    let defaults = starfish_config::Parameters::default();
-
+    Parameters::default()
+)]
+fn operator_config_keeps_defaults_for_omitted_fields(
+    #[case] yaml: &str,
+    #[case] expected: Parameters,
+) {
+    let parameters: Parameters = serde_yaml::from_str(yaml).unwrap();
+    // The parameter types do not implement `PartialEq`, so compare their
+    // serialized forms.
     assert_eq!(
-        parameters.tonic.max_concurrent_streams,
-        defaults.tonic.max_concurrent_streams
-    );
-    assert_eq!(
-        parameters.tonic.request_timeout,
-        defaults.tonic.request_timeout
-    );
-    assert_eq!(
-        parameters.tonic.max_request_message_size,
-        defaults.tonic.max_request_message_size
-    );
-    assert_eq!(
-        parameters.tonic.admission.max_subscriptions_per_peer,
-        defaults.tonic.admission.max_subscriptions_per_peer
-    );
-    assert_eq!(
-        parameters.tonic.admission.max_header_fetches_per_peer,
-        defaults.tonic.admission.max_header_fetches_per_peer
-    );
-    assert_eq!(
-        parameters.tonic.admission.max_transaction_fetches_per_peer,
-        defaults.tonic.admission.max_transaction_fetches_per_peer
-    );
-    assert_eq!(
-        parameters.tonic.admission.max_commit_fetches_per_peer,
-        defaults.tonic.admission.max_commit_fetches_per_peer
-    );
-    assert_eq!(
-        parameters.tonic.subscribe_request_timeout,
-        defaults.tonic.subscribe_request_timeout
+        serde_yaml::to_value(&parameters).unwrap(),
+        serde_yaml::to_value(&expected).unwrap()
     );
 }
 
