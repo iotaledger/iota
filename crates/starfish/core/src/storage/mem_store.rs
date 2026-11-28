@@ -15,7 +15,7 @@ use super::{Store, WriteBatch, collect_transactions_within_budget, transaction_s
 use crate::{
     block_header::{
         BlockHeaderAPI as _, BlockHeaderDigest, BlockRef, CommitmentVerifiedTransactions, Round,
-        TransactionsCommitment, VerifiedBlockHeader,
+        Slot, TransactionsCommitment, VerifiedBlockHeader,
     },
     commit::{
         CommitAPI as _, CommitDigest, CommitIndex, CommitInfo, CommitRange, CommitRef,
@@ -233,6 +233,19 @@ impl Store for MemStore {
             })
             .collect();
         Ok(serialized_headers)
+    }
+
+    fn scan_block_references_at_slot(&self, slot: Slot) -> ConsensusResult<Vec<BlockRef>> {
+        Ok(self
+            .inner
+            .read()
+            .digests_by_authorities
+            .range((
+                Included((slot.authority, slot.round, BlockHeaderDigest::MIN)),
+                Included((slot.authority, slot.round, BlockHeaderDigest::MAX)),
+            ))
+            .map(|&(author, round, digest)| BlockRef::new(round, author, digest))
+            .collect())
     }
 
     fn scan_block_references_by_author(
