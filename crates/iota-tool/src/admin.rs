@@ -220,22 +220,23 @@ impl AdminCommand {
     }
 
     async fn run(self, output: &mut Output<'_>, confirm: AskOperator<'_>) -> Result<()> {
-        let client = AdminClient::new(&self.admin_url)?;
+        let admin_api = AdminClient::new(&self.admin_url)?;
         let AdminSubcommand::TrafficControl(command) = self.command;
-        command.run(&client, output, confirm).await
+        command.run(&admin_api, output, confirm).await
     }
 }
 
 impl TrafficControlCommand {
     async fn run(
         self,
-        client: &AdminClient,
+        admin_api: &AdminClient,
         output: &mut Output<'_>,
         confirm: AskOperator<'_>,
     ) -> Result<()> {
         match self {
             Self::Status => {
-                let status: TrafficControlStatus = client.get(TRAFFIC_CONTROL_ROUTE, &()).await?;
+                let status: TrafficControlStatus =
+                    admin_api.get(TRAFFIC_CONTROL_ROUTE, &()).await?;
                 print_status(&status, output)?;
             }
             Self::Set(args) => {
@@ -258,12 +259,12 @@ impl TrafficControlCommand {
                 }
                 // The answer holds the warning for the default action deny, and
                 // says how long the change lasts.
-                let answer = client
+                let answer = admin_api
                     .change(Method::POST, TRAFFIC_CONTROL_ROUTE, &params)
                     .await?;
                 write!(output.notes, "{answer}")?;
                 let status: TrafficControlStatus =
-                    client.get(TRAFFIC_CONTROL_ROUTE, &()).await.context(
+                    admin_api.get(TRAFFIC_CONTROL_ROUTE, &()).await.context(
                         "the node accepted the request, but reading the settings in force \
                          failed; a node of an older version may have ignored the settings it \
                          does not know",
@@ -272,50 +273,48 @@ impl TrafficControlCommand {
                 writeln!(output.notes, "{SAVE_HINT}")?;
             }
             Self::AccessRules(AccessRulesCommand::List) => {
-                let rules: AccessRules =
-                    client.get(TRAFFIC_CONTROL_ACCESS_RULES_ROUTE, &()).await?;
+                let rules: AccessRules = admin_api
+                    .get(TRAFFIC_CONTROL_ACCESS_RULES_ROUTE, &())
+                    .await?;
                 print_rules(&rules, output)?;
             }
             Self::AccessRules(AccessRulesCommand::Add(change)) => {
-                change_rule(client, Method::POST, change, output).await?;
+                change_rule(admin_api, Method::POST, change, output).await?;
             }
             Self::AccessRules(AccessRulesCommand::Remove(change)) => {
-                change_rule(client, Method::DELETE, change, output).await?;
+                change_rule(admin_api, Method::DELETE, change, output).await?;
             }
             Self::Blocklist { limit } => {
-                let blocklist: BlockedClients = client
+                let blocklist: BlockedClients = admin_api
                     .get(TRAFFIC_CONTROL_BLOCKLIST_ROUTE, &BlocklistQuery { limit })
                     .await?;
                 print_blocklist(&blocklist, output)?;
             }
-            Self::Block {
-                client: blocked,
-                ttl,
-            } => {
-                let answer = client
+            Self::Block { client, ttl } => {
+                let answer = admin_api
                     .change(
                         Method::POST,
                         TRAFFIC_CONTROL_BLOCKLIST_ROUTE,
                         &ManualBlockQuery {
-                            client: blocked,
+                            client,
                             ttl_sec: ttl,
                         },
                     )
                     .await?;
                 print_answer(&answer, output)?;
             }
-            Self::Unblock { client: unblocked } => {
-                let answer = client
+            Self::Unblock { client } => {
+                let answer = admin_api
                     .change(
                         Method::DELETE,
                         TRAFFIC_CONTROL_BLOCKLIST_ROUTE,
-                        &UnblockQuery { client: unblocked },
+                        &UnblockQuery { client },
                     )
                     .await?;
                 print_answer(&answer, output)?;
             }
             Self::SimulationGasBalances { top } => {
-                let balances: SimulationGasBalances = client
+                let balances: SimulationGasBalances = admin_api
                     .get(
                         TRAFFIC_CONTROL_SIMULATION_GAS_BALANCES_ROUTE,
                         &SimulationGasBalancesQuery { top },
@@ -329,7 +328,7 @@ impl TrafficControlCommand {
                 yes,
             } => {
                 let policy = parse_policy_config_without_loss(
-                    client.get(TRAFFIC_CONTROL_CONFIG_ROUTE, &()).await?,
+                    admin_api.get(TRAFFIC_CONTROL_CONFIG_ROUTE, &()).await?,
                 )?;
                 save(
                     &config,
@@ -347,12 +346,12 @@ impl TrafficControlCommand {
 
 /// Adds the rule of `change` with `POST`, or removes it with `DELETE`.
 async fn change_rule(
-    client: &AdminClient,
+    admin_api: &AdminClient,
     method: Method,
     change: RuleChange,
     output: &mut Output<'_>,
 ) -> Result<()> {
-    let answer = client
+    let answer = admin_api
         .change(
             method,
             TRAFFIC_CONTROL_ACCESS_RULES_ROUTE,
