@@ -39,7 +39,8 @@ use iota_types::{
     quorum_driver_types::ExecuteTransactionRequestType,
     traffic_control::{
         AccessRules, DefaultAction, FreqThresholdConfig, PolicyConfig, PolicyType,
-        SimulationGasLimitConfig, TrafficControlReconfigParams, TrafficControlStatus, Weight,
+        SimulationGasLimitConfig, TRAFFIC_CONTROL_ROUTE, TrafficControlReconfigParams,
+        TrafficControlStatus, Weight,
     },
     transaction::{SenderSignedTransactionAPI, TransactionEnvelope},
 };
@@ -747,7 +748,7 @@ async fn test_admin_server_serves_the_traffic_control_routes() -> Result<(), any
 
     let (status_code, body) = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if let Ok(answer) = send_http_get(address, "/traffic-control").await {
+            if let Ok(answer) = send_http_get(address, TRAFFIC_CONTROL_ROUTE).await {
                 break answer;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
