@@ -310,9 +310,9 @@ impl TrafficController {
 
     /// Whether to serve a request that `client` sent with `headers`, with dry
     /// run considered. Returns the client to tally the request through, or
-    /// [`ClientRefused`]. When a forwarder names a user in one
-    /// [`FORWARDED_CLIENT_IP_HEADER`] header, a deny rule or a block of the
-    /// forwarder refuses the request, unless an allow rule decides for the
+    /// [`ClientRefused`]. A forwarder can name a user in one
+    /// [`FORWARDED_CLIENT_IP_HEADER`] header. A deny rule or a block of the
+    /// forwarder then refuses the request, unless an allow rule decides for the
     /// forwarder. Otherwise the user is checked as [`Self::check`] checks a
     /// client, and is the client returned. Any other request is `client`'s
     /// own, checked as [`Self::check`] does.
