@@ -94,7 +94,7 @@ pub const DEFAULT_DENY_WARNING: &str = "Outside dry run, the default action deny
 
 /// The query of the admin API routes `POST` and `DELETE
 /// /traffic-control/access-rules`.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessRuleChangeQuery {
     pub list: AccessRuleList,
@@ -102,14 +102,14 @@ pub struct AccessRuleChangeQuery {
 }
 
 /// The query of the admin API route `GET /traffic-control/blocklist`.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlocklistQuery {
     pub limit: Option<usize>,
 }
 
 /// The query of the admin API route `POST /traffic-control/blocklist`.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManualBlockQuery {
     pub client: String,
@@ -117,7 +117,7 @@ pub struct ManualBlockQuery {
 }
 
 /// The query of the admin API route `DELETE /traffic-control/blocklist`.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnblockQuery {
     pub client: String,
@@ -125,7 +125,7 @@ pub struct UnblockQuery {
 
 /// The query of the admin API route `GET
 /// /traffic-control/simulation-gas-balances`.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SimulationGasBalancesQuery {
     pub top: Option<usize>,
