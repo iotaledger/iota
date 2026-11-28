@@ -68,13 +68,6 @@ impl<L> JsonRpcService<L> {
     }
 }
 
-/// Request extension with the IP address of the client of a request: the one
-/// traffic control charges, or the address of the connection when traffic
-/// control resolves none. A server that calls a fullnode for its users, such
-/// as the indexer, names this client to the fullnode.
-#[derive(Clone, Copy, Debug)]
-pub struct RequestClientIp(pub IpAddr);
-
 /// Reserves gas for one simulation of the request's client. Refused while the
 /// client is over its simulation gas limit. `None` when the request has no gas
 /// limit: traffic control is off, no simulation gas limit is set, an allow
@@ -137,6 +130,12 @@ pub(crate) fn ok_response(body: String) -> Response {
     const JSON: &str = "application/json; charset=utf-8";
     from_template(hyper::StatusCode::OK, body, JSON)
 }
+
+/// Request extension with the IP address of the client of a request: the
+/// client that traffic control checks and charges, or the address of the
+/// connection when traffic control resolves none.
+#[derive(Clone, Copy, Debug)]
+pub struct RequestClientIp(pub IpAddr);
 
 pub async fn json_rpc_handler<L: Logger>(
     ConnectInfo(client_addr): ConnectInfo<SocketAddr>,
