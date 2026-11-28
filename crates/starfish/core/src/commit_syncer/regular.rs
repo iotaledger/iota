@@ -296,30 +296,30 @@ impl<C: NetworkClient> RegularCommitSyncer<C> {
                 .insert((commit_start..=commit_end).into(), certified_commits);
         }
         // Try to process as many fetched blocks as possible.
-        while let Some((fetched_commit_range, _commits)) = self.fetched_ranges.first_key_value() {
+        while let Some(entry) = self.fetched_ranges.first_entry() {
             // Only pop fetched_ranges if there is no gap with blocks already synced.
             // Note: start, end and synced_commit_index are all inclusive.
-            let (fetched_commit_range, commits) =
-                if fetched_commit_range.start() <= self.synced_commit_index + 1 {
-                    self.fetched_ranges.pop_first().unwrap()
-                } else {
-                    // Found gap between earliest fetched block and latest synced block,
-                    // so not sending additional blocks to Core.
-                    metrics
-                        .commit_sync_gap_on_processing
-                        .with_label_values(&[sync_label])
-                        .inc();
-                    break;
-                };
+            if entry.key().start() > self.synced_commit_index + 1 {
+                // Found gap between earliest fetched block and latest synced block,
+                // so not sending additional blocks to Core.
+                metrics
+                    .commit_sync_gap_on_processing
+                    .with_label_values(&[sync_label])
+                    .inc();
+                break;
+            }
+            let (
+                fetched_commit_range,
+                CertifiedCommits {
+                    commits,
+                    block_headers,
+                    transactions,
+                },
+            ) = entry.remove_entry();
             // Avoid sending to Core a whole batch of already synced blocks.
             if fetched_commit_range.end() <= self.synced_commit_index {
                 continue;
             }
-            let CertifiedCommits {
-                commits,
-                block_headers,
-                transactions,
-            } = commits;
 
             debug!(
                 "[{}] Fetched certified block headers for commit range {:?}: {}",
