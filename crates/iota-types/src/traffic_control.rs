@@ -407,8 +407,8 @@ pub enum DefaultAction {
 /// 1. The rules: of the `allow` and `deny` rules that match the client, the rule with the longest
 ///    prefix decides. With an `allow` rule the node serves the client, and no policy counts or
 ///    blocks it. With a `deny` rule the node refuses the client.
-/// 2. The blocklist: when no rule matches, the node refuses a client that a policy blocked, until
-///    the block expires.
+/// 2. The blocklist: when no rule matches, the node refuses a client that a policy or an operator
+///    blocked, until the block expires.
 /// 3. `default`: what the node does with every other client.
 ///
 /// A rule is an IP address, or a network in CIDR notation such as
