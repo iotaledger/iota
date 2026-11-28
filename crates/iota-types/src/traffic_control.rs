@@ -711,6 +711,19 @@ mod tests {
         );
     }
 
+    /// The names that the operator docs use for the trusted forwarders.
+    #[test]
+    fn forwarders_load_from_their_config_names() {
+        let config: super::PolicyConfig = serde_json::from_str(
+            r#"{"access-rules": {"forwarders": ["10.0.0.5", "2001:db8::/64"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.access_rules.forwarders,
+            ["10.0.0.5", "2001:db8::/64"]
+        );
+    }
+
     /// Unlike any other key of `policy-config`, an unknown key of
     /// `access-rules` stops the node: a misspelled `rules` would drop every rule.
     #[test]
@@ -910,7 +923,8 @@ mod tests {
                 "allow-list": null,
                 "access-rules": {
                     "rules": [{"action": "allow", "network": "10.0.0.1"}],
-                    "default": "limit"
+                    "default": "limit",
+                    "forwarders": ["10.0.0.2"]
                 },
                 "ipv6-prefix-len": 64,
                 "simulation-gas-limit": {"gas-per-sec": 1000000, "burst-gas": 20000000}
@@ -924,6 +938,7 @@ mod tests {
                 network: "10.0.0.1".to_string(),
             }]
         );
+        assert_eq!(config.access_rules.forwarders, ["10.0.0.2"]);
         assert_eq!(config.ipv6_prefix_len, 64);
         assert_eq!(
             config.simulation_gas_limit,
