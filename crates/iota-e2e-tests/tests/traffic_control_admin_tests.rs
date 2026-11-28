@@ -12,7 +12,9 @@ use std::{
 };
 
 use iota_config::local_ip_utils::get_available_port;
-use iota_types::traffic_control::{DefaultAction, PolicyConfig, TrafficControlStatus};
+use iota_types::traffic_control::{
+    DefaultAction, PolicyConfig, TRAFFIC_CONTROL_ROUTE, TrafficControlStatus,
+};
 use test_cluster::TestClusterBuilder;
 
 /// The admin server of a node serves the traffic-control routes next to its
@@ -36,7 +38,7 @@ async fn test_admin_server_serves_the_traffic_control_routes() -> Result<(), any
 
     let (status_code, body) = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if let Ok(answer) = send_http_get(address, "/traffic-control").await {
+            if let Ok(answer) = send_http_get(address, TRAFFIC_CONTROL_ROUTE).await {
                 break answer;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
