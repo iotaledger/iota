@@ -999,6 +999,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn set_passes_each_setting_to_the_node() {
+        let node = start_admin_server(policy()).await;
+        run(
+            &node.url,
+            &[
+                "traffic-control",
+                "set",
+                "--spam-threshold",
+                "501",
+                "--error-threshold",
+                "51",
+                "--dry-run",
+                "true",
+                "--connection-blocklist-ttl-sec",
+                "61",
+                "--proxy-blocklist-ttl-sec",
+                "62",
+                "--default-action",
+                "deny",
+                "--yes",
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            node.status(),
+            TrafficControlStatus {
+                error_threshold: Some(51),
+                spam_threshold: Some(501),
+                dry_run: true,
+                connection_blocklist_ttl_sec: 61,
+                proxy_blocklist_ttl_sec: 62,
+                default_action: DefaultAction::Deny,
+                allow_rules: 1,
+                deny_rules: 0,
+                blocked_clients: 0,
+                simulation_gas_limit: None,
+            }
+        );
+
+        // The test node is a validator, which refuses the simulation gas
+        // settings, so the request shows how set passes them.
+        let error = run(
+            &node.url,
+            &[
+                "traffic-control",
+                "set",
+                "--simulation-gas-per-sec",
+                "1000001",
+                "--simulation-burst-gas",
+                "20000001",
+            ],
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            error.starts_with("the node answered 400 Bad Request: "),
+            "{error}"
+        );
+        assert!(error.contains("validators serve no simulations"), "{error}");
+        assert_eq!(
+            node.requests().last().unwrap(),
+            "POST /traffic-control?simulation_gas_per_sec=1000001&simulation_burst_gas=20000001"
+        );
+        assert_eq!(node.status().simulation_gas_limit, None);
+    }
+
+    #[tokio::test]
     async fn set_takes_at_least_one_setting() {
         let node = start_admin_server(policy()).await;
         assert!(run(&node.url, &["traffic-control", "set"]).await.is_err());
