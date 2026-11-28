@@ -767,6 +767,19 @@ mod tests {
         assert_eq!(config.simulation_gas_limit, None);
     }
 
+    /// The names that the operator docs use for the trusted forwarders.
+    #[test]
+    fn forwarders_load_from_their_config_names() {
+        let config: super::PolicyConfig = serde_json::from_str(
+            r#"{"access-rules": {"forwarders": ["10.0.0.5", "2001:db8::/64"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.access_rules.forwarders,
+            ["10.0.0.5", "2001:db8::/64"]
+        );
+    }
+
     #[test]
     fn an_unknown_simulation_gas_limit_key_fails_to_load_and_names_it() {
         let error = serde_json::from_str::<super::SimulationGasLimitConfig>(
@@ -879,13 +892,19 @@ mod tests {
                 "spam-sample-rate": 0.2,
                 "dry-run": false,
                 "allow-list": null,
-                "access-rules": {"allow": ["10.0.0.1"], "deny": [], "default": "limit"},
+                "access-rules": {
+                    "allow": ["10.0.0.1"],
+                    "deny": [],
+                    "default": "limit",
+                    "forwarders": ["10.0.0.2"]
+                },
                 "ipv6-prefix-len": 64,
                 "simulation-gas-limit": {"gas-per-sec": 1000000, "burst-gas": 20000000}
             }"#,
         )
         .unwrap();
         assert_eq!(config.access_rules.allow, ["10.0.0.1"]);
+        assert_eq!(config.access_rules.forwarders, ["10.0.0.2"]);
         assert_eq!(config.ipv6_prefix_len, 64);
         assert_eq!(
             config.simulation_gas_limit,
