@@ -713,4 +713,53 @@ mod tests {
         drop(held);
         assert!(limiter.balances.lock().peek(&CLIENT).is_none());
     }
+
+    /// Threads reserve and settle for four clients at the same time, each
+    /// client with a charge of its own. The clock does not move, so each
+    /// balance ends at `burst-gas` less its own charges only.
+    #[test]
+    fn concurrent_clients_do_not_change_each_others_balances() {
+        const THREADS: usize = 8;
+        const ITERATIONS: u64 = 1_000;
+        const BURST: u64 = 1_000_000;
+        let clients = [
+            CLIENT,
+            Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
+            Some(IpAddr::V6(std::net::Ipv6Addr::new(
+                0x2001, 0xdb8, 0, 0, 0, 0, 0, 1,
+            ))),
+            None,
+        ];
+        let charge_of = |index: usize| index as u64 + 1;
+        let limiter = limiter(1, BURST);
+        let now = Instant::now();
+        let barrier = Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (limiter, barrier, clients) = (&limiter, &barrier, &clients);
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..ITERATIONS {
+                        for offset in 0..clients.len() {
+                            let index = (thread + offset) % clients.len();
+                            let reserved = limiter
+                                .reserve(clients[index], ENFORCED, now)
+                                .expect("at most 8 reservations of a client are held at once")
+                                .expect("the limit is on");
+                            limiter.settle(clients[index], reserved, charge_of(index), now);
+                        }
+                    }
+                });
+            }
+        });
+        let settles_per_client = THREADS as u64 * ITERATIONS;
+        let balances = limiter.balances.lock();
+        for (index, client) in clients.iter().enumerate() {
+            assert_eq!(
+                balances.peek(client).map(|b| b.gas),
+                Some(BURST - charge_of(index) * settles_per_client),
+                "{client:?}"
+            );
+        }
+    }
 }
