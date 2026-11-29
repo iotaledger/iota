@@ -630,4 +630,87 @@ mod tests {
             );
         }
     }
+
+    /// Threads reserve and settle for one client at the same time, with a
+    /// charge of 0, a partial charge, or the whole reservation. The clock
+    /// does not move, so the balance ends at `burst-gas` less the sum of the
+    /// charges.
+    #[test]
+    fn concurrent_settles_lose_and_create_no_gas() {
+        const THREADS: u64 = 8;
+        const ITERATIONS: u64 = 3_000;
+        const PARTIAL_CHARGE: u64 = 37;
+        const BURST: u64 = 10_000_000;
+        let limiter = limiter(1, BURST);
+        let now = Instant::now();
+        let charged_in_total = AtomicU64::new(0);
+        let barrier = Barrier::new(THREADS as usize);
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (limiter, charged_in_total, barrier) = (&limiter, &charged_in_total, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    for iteration in 0..ITERATIONS {
+                        let reserved = limiter
+                            .reserve(CLIENT, ENFORCED, now)
+                            .expect("at most 8 reservations are held at once")
+                            .expect("the limit is on");
+                        let charged = match (thread + iteration) % 3 {
+                            0 => 0,
+                            1 => PARTIAL_CHARGE,
+                            _ => reserved,
+                        };
+                        limiter.settle(CLIENT, reserved, charged, now);
+                        charged_in_total.fetch_add(charged, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        let charged_in_total = charged_in_total.load(Ordering::Relaxed);
+        assert!(charged_in_total > 0);
+        assert_eq!(
+            limiter.balances.lock().peek(&CLIENT).map(|b| b.gas),
+            Some(BURST - charged_in_total)
+        );
+    }
+
+    /// Threads take reservations for one client and settle them for nothing
+    /// or drop them unsettled. The burst leaves no spare reservation, so a
+    /// lost refund makes a later reservation fail. At the end the balance is
+    /// full again, so it has no entry.
+    #[test]
+    fn reservations_settled_for_nothing_or_dropped_leave_a_full_balance() {
+        const THREADS: u64 = 8;
+        const ITERATIONS: u64 = 2_000;
+        // One reservation for each thread, and one that the test holds.
+        let limiter = Arc::new(limiter(1, (THREADS + 1) * MAX_COMPUTATION));
+        let reserve = |limiter: &Arc<SimulationGasLimiter>| {
+            let reserved = limiter
+                .reserve(CLIENT, ENFORCED, Instant::now())
+                .expect("every reservation came back")
+                .expect("the limit is on");
+            SimulationGasReservation::new(limiter.clone(), CLIENT, reserved)
+        };
+        let held = reserve(&limiter);
+        assert!(limiter.balances.lock().peek(&CLIENT).is_some());
+        let barrier = Barrier::new(THREADS as usize);
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (limiter, barrier) = (&limiter, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    for iteration in 0..ITERATIONS {
+                        let reservation = reserve(limiter);
+                        if (thread + iteration) % 2 == 0 {
+                            reservation.settle(0, 1);
+                        } else {
+                            drop(reservation);
+                        }
+                    }
+                });
+            }
+        });
+        drop(held);
+        assert!(limiter.balances.lock().peek(&CLIENT).is_none());
+    }
 }
