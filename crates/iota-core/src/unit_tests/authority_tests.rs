@@ -1207,19 +1207,22 @@ async fn test_dry_run_on_validator() {
     assert!(response.is_err());
 }
 
-/// An authority whose simulation gas limit has room for four reservations of
-/// the computation limit of one transaction in the protocol in force.
-async fn build_authority_with_a_simulation_gas_limit() -> Arc<AuthorityState> {
+/// The computation limit of one transaction in the protocol of the test
+/// authorities.
+fn computation_limit() -> u64 {
+    ProtocolConfig::get_for_max_version_UNSAFE().max_gas_computation_bucket()
+}
+
+/// An authority whose simulation gas limit has a balance of `burst_gas`.
+async fn build_authority_with_simulation_burst_gas(burst_gas: u64) -> Arc<AuthorityState> {
     use iota_types::traffic_control::{PolicyConfig, SimulationGasLimitConfig};
 
-    let computation_limit =
-        ProtocolConfig::get_for_max_version_UNSAFE().max_gas_computation_bucket();
     TestAuthorityBuilder::new()
         .insert_genesis_checkpoint()
         .with_policy_config(PolicyConfig {
             simulation_gas_limit: Some(SimulationGasLimitConfig {
                 gas_per_sec: 1,
-                burst_gas: 4 * computation_limit,
+                burst_gas,
             }),
             dry_run: false,
             ..Default::default()
@@ -1256,7 +1259,7 @@ fn count_held_simulation_gas_reservations(state: &AuthorityState, last_octet: u8
 
 #[tokio::test]
 async fn a_test_epoch_change_gives_the_simulation_gas_limit_the_new_computation_limit() {
-    let state = build_authority_with_a_simulation_gas_limit().await;
+    let state = build_authority_with_simulation_burst_gas(4 * computation_limit()).await;
     assert_eq!(count_held_simulation_gas_reservations(&state, 1), 4);
 
     let mut next_protocol_config = state.epoch_store_for_testing().protocol_config().clone();
@@ -1276,7 +1279,7 @@ async fn an_epoch_change_gives_the_simulation_gas_limit_the_new_computation_limi
 
     use crate::global_state_hasher::GlobalStateHasher;
 
-    let state = build_authority_with_a_simulation_gas_limit().await;
+    let state = build_authority_with_simulation_burst_gas(4 * computation_limit()).await;
     assert_eq!(count_held_simulation_gas_reservations(&state, 1), 4);
 
     let epoch_store = state.epoch_store_for_testing().clone();
@@ -1333,6 +1336,66 @@ async fn an_epoch_change_gives_the_simulation_gas_limit_the_new_computation_limi
         .await
         .expect("the epoch changes");
 
+    assert_eq!(count_held_simulation_gas_reservations(&state, 2), 2);
+}
+
+/// The simulation `burst-gas` in force that the admin API reports.
+fn simulation_burst_gas_in_force(state: &AuthorityState) -> Option<u64> {
+    state
+        .traffic_controller
+        .as_ref()
+        .expect("the policy config is set")
+        .get_current_state()
+        .simulation_burst_gas
+}
+
+/// A node whose `burst-gas` is below the computation limit of one
+/// transaction starts, and uses the limit as `burst-gas`.
+#[tokio::test]
+async fn a_burst_below_the_computation_limit_is_raised_to_it_at_start() {
+    let state = build_authority_with_simulation_burst_gas(computation_limit() - 1).await;
+    assert_eq!(
+        simulation_burst_gas_in_force(&state),
+        Some(computation_limit())
+    );
+    assert_eq!(count_held_simulation_gas_reservations(&state, 1), 1);
+}
+
+#[tokio::test]
+async fn a_burst_equal_to_the_computation_limit_is_kept_at_start() {
+    let state = build_authority_with_simulation_burst_gas(computation_limit()).await;
+    assert_eq!(
+        simulation_burst_gas_in_force(&state),
+        Some(computation_limit())
+    );
+    assert_eq!(count_held_simulation_gas_reservations(&state, 1), 1);
+}
+
+/// An epoch change that raises the computation limit above `burst-gas`
+/// raises the `burst-gas` in force to it. A later epoch change that lowers
+/// the limit again brings the configured `burst-gas` back.
+#[tokio::test]
+async fn an_epoch_change_above_burst_gas_raises_the_burst_gas_in_force() {
+    let state = build_authority_with_simulation_burst_gas(2 * computation_limit()).await;
+    let mut next_protocol_config = state.epoch_store_for_testing().protocol_config().clone();
+    next_protocol_config.set_max_gas_computation_bucket_for_testing(3 * computation_limit());
+    state
+        .reconfigure_for_testing_with_protocol_config(next_protocol_config.clone())
+        .await;
+    assert_eq!(
+        simulation_burst_gas_in_force(&state),
+        Some(3 * computation_limit())
+    );
+    assert_eq!(count_held_simulation_gas_reservations(&state, 1), 1);
+
+    next_protocol_config.set_max_gas_computation_bucket_for_testing(computation_limit());
+    state
+        .reconfigure_for_testing_with_protocol_config(next_protocol_config)
+        .await;
+    assert_eq!(
+        simulation_burst_gas_in_force(&state),
+        Some(2 * computation_limit())
+    );
     assert_eq!(count_held_simulation_gas_reservations(&state, 2), 2);
 }
 
