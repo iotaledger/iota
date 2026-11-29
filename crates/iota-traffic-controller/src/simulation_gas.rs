@@ -178,6 +178,10 @@ impl SimulationGasLimiter {
         self.settings.load().as_deref().cloned()
     }
 
+    /// Sets the reservation size, the computation limit of one transaction.
+    /// Takes no lock: a reservation reads the size after it takes the lock
+    /// of the balances, so the new size applies to each reservation that
+    /// reads it after this call.
     pub(crate) fn set_max_computation(&self, gas: u64) {
         self.max_computation.store(gas, Ordering::Relaxed);
     }
@@ -185,13 +189,15 @@ impl SimulationGasLimiter {
     /// Reserves gas for one simulation of `client`, and returns how much, or
     /// `None` when simulations have no gas limit. The reservation is the
     /// computation limit of one transaction, or `burst-gas` if that is lower.
-    /// A full balance always passes.
+    /// A full balance always passes. Reads the settings and the size after it
+    /// takes the lock of the balances, so it uses the values of one moment.
     pub(crate) fn reserve(
         &self,
         client: Option<IpAddr>,
         dry_run: bool,
         now: Instant,
     ) -> Result<Option<u64>, SimulationGasRefusal> {
+        let mut balances = self.balances.lock();
         let Some(settings) = self.settings.load_full() else {
             return Ok(None);
         };
@@ -199,7 +205,6 @@ impl SimulationGasLimiter {
             .max_computation
             .load(Ordering::Relaxed)
             .min(settings.burst_gas);
-        let mut balances = self.balances.lock();
         let balance = balances.get_or_insert_mut(client, || GasBalance {
             gas: settings.burst_gas,
             refilled_at: now,
@@ -222,13 +227,15 @@ impl SimulationGasLimiter {
     }
 
     /// Charges `client` for a simulation that reserved `reserved` gas and
-    /// used `charged`, and gives back the difference.
+    /// used `charged`, and gives back the difference. Reads the settings
+    /// after it takes the lock of the balances, so it uses the values of one
+    /// moment.
     fn settle(&self, client: Option<IpAddr>, reserved: u64, charged: u64, now: Instant) {
         self.metrics.simulation_gas_charged.inc_by(charged);
+        let mut balances = self.balances.lock();
         let Some(settings) = self.settings.load_full() else {
             return;
         };
-        let mut balances = self.balances.lock();
         let Some(balance) = balances.get_mut(&client) else {
             // The client got a full balance back meanwhile, or was evicted and
             // starts again with a full balance. Charge what the reservation
@@ -282,7 +289,9 @@ impl SimulationGasLimiter {
     }
 
     /// Applies the values that are given. Balances are kept, and cut to a
-    /// lower `burst-gas` at their next refill. The values must pass
+    /// lower `burst-gas` at their next refill. Stores the new settings while
+    /// it holds the lock of the balances, so each reservation and settle uses
+    /// either the old or the new settings throughout. The values must pass
     /// [`Self::validate_reconfigure`].
     ///
     /// # Panics
@@ -292,8 +301,8 @@ impl SimulationGasLimiter {
         if gas_per_sec.is_none() && burst_gas.is_none() {
             return;
         }
-        // Held so that two changes at once do not overwrite each other, and the
-        // gauges show the last one.
+        // Also held so that two changes at once do not overwrite each other,
+        // and the gauges show the last one.
         let _balances = self.balances.lock();
         let current = self.settings();
         let settings = SimulationGasLimitConfig {
@@ -880,6 +889,84 @@ mod tests {
         assert_eq!(
             limiter.reserve(CLIENT, ENFORCED, now),
             Ok(Some(MAX_COMPUTATION))
+        );
+    }
+
+    /// Starts `operation` on a thread while the test holds the lock of the
+    /// balances, so that the operation waits for it. Then makes `change`,
+    /// as `reconfigure` does while it holds that lock, and lets the
+    /// operation go on.
+    fn run_while_the_settings_change<T: Send>(
+        limiter: &SimulationGasLimiter,
+        operation: impl FnOnce() -> T + Send,
+        change: impl FnOnce(),
+    ) -> T {
+        let balances = limiter.balances.lock();
+        std::thread::scope(|scope| {
+            let operation = scope.spawn(operation);
+            // Time for the operation to start and wait for the lock.
+            std::thread::sleep(Duration::from_millis(200));
+            change();
+            drop(balances);
+            operation.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn a_reservation_that_waits_during_a_lower_burst_uses_the_lower_burst() {
+        let limiter = limiter(1, 1_000);
+        let now = Instant::now();
+        let reserved = run_while_the_settings_change(
+            &limiter,
+            || limiter.reserve(CLIENT, ENFORCED, now),
+            || {
+                limiter
+                    .settings
+                    .store(Some(Arc::new(SimulationGasLimitConfig {
+                        gas_per_sec: 1,
+                        burst_gas: 50,
+                    })))
+            },
+        );
+        let gas = limiter.balances.lock().peek(&CLIENT).map(|b| b.gas);
+        assert_eq!((reserved, gas), (Ok(Some(50)), Some(0)));
+    }
+
+    #[test]
+    fn a_reservation_that_waits_during_a_smaller_size_uses_the_smaller_size() {
+        let limiter = limiter(1, 1_000);
+        let now = Instant::now();
+        let reserved = run_while_the_settings_change(
+            &limiter,
+            || limiter.reserve(CLIENT, ENFORCED, now),
+            || limiter.set_max_computation(40),
+        );
+        assert_eq!(reserved, Ok(Some(40)));
+    }
+
+    #[test]
+    fn a_settle_that_waits_during_a_higher_burst_keeps_the_low_balance() {
+        let limiter = limiter(1, MAX_COMPUTATION);
+        let now = Instant::now();
+        assert_eq!(
+            limiter.reserve(CLIENT, ENFORCED, now),
+            Ok(Some(MAX_COMPUTATION))
+        );
+        run_while_the_settings_change(
+            &limiter,
+            || limiter.settle(CLIENT, MAX_COMPUTATION, 0, now),
+            || {
+                limiter
+                    .settings
+                    .store(Some(Arc::new(SimulationGasLimitConfig {
+                        gas_per_sec: 1,
+                        burst_gas: 1_000,
+                    })))
+            },
+        );
+        assert_eq!(
+            limiter.balances.lock().peek(&CLIENT).map(|b| b.gas),
+            Some(MAX_COMPUTATION)
         );
     }
 }
