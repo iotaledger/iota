@@ -29,8 +29,9 @@ use iota_node_transaction_builder::NodeTransactionBuilderLedgerClient;
 use iota_sdk_types::TransactionDigest;
 use iota_types::{
     effects::TransactionEffectsAPI,
+    error::IotaError,
     quorum_driver_types::{ExecuteTransactionRequestV1, ExecuteTransactionResponseV1},
-    transaction_executor::TransactionExecutor,
+    transaction_executor::{SimulateTransactionResult, TransactionExecutor, VmChecks},
 };
 use tonic::{Request, Response};
 pub(crate) use transaction::CommandOutputsReadSource;
@@ -161,6 +162,34 @@ impl grpc_tx_service::transaction_execution_service_server::TransactionExecution
 }
 
 // === Shared helpers for execute and simulate ===
+
+/// Simulates `transaction` on the blocking thread pool, as a simulation can
+/// run long enough to stall the requests that share a serving thread with it.
+async fn run_simulation(
+    executor: &Arc<dyn TransactionExecutor>,
+    transaction: iota_sdk_types::Transaction,
+    checks: VmChecks,
+) -> Result<SimulateTransactionResult, RpcError> {
+    let executor = executor.clone();
+    tokio::task::spawn_blocking(move || executor.simulate_transaction(transaction, checks))
+        .await
+        .map_err(|e| {
+            RpcError::new(
+                tonic::Code::Internal,
+                format!("transaction simulation task failed: {e}"),
+            )
+        })?
+        .map_err(|e| {
+            RpcError::new(
+                if matches!(e, IotaError::UserInput { .. }) {
+                    tonic::Code::InvalidArgument
+                } else {
+                    tonic::Code::Internal
+                },
+                format!("transaction simulation failed: {e}"),
+            )
+        })
+}
 
 /// Validate that a batch is non-empty and within the size limit.
 fn validate_batch_size(items_len: usize, max_batch: usize) -> Result<(), RpcError> {
