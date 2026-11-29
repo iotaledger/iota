@@ -344,7 +344,10 @@ fn charged_gas(computation_cost: u64, gas_price: u64, max_computation: u64) -> u
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::{
+        net::Ipv4Addr,
+        sync::{Barrier, atomic::AtomicUsize},
+    };
 
     use super::*;
 
@@ -583,5 +586,48 @@ mod tests {
     #[test]
     fn a_zero_price_charges_the_computation_limit() {
         assert_eq!(charged_gas(1000, 0, 5_000_000), 5_000_000);
+    }
+
+    /// The `n`-th client of `10.0.0.0/8`, for tests that need many clients.
+    fn nth_client(n: u32) -> Option<IpAddr> {
+        Some(IpAddr::V4(Ipv4Addr::from(0x0A00_0000 + n)))
+    }
+
+    /// Many threads reserve for one client at the same time. Its balance
+    /// covers exactly `SLOTS` reservations, so exactly that many pass, in
+    /// every round.
+    #[test]
+    fn reservations_that_many_threads_take_at_once_stop_at_the_balance() {
+        const THREADS: usize = 16;
+        const SLOTS: u64 = 5;
+        const ROUNDS: u32 = 200;
+        let limiter = limiter(1, SLOTS * MAX_COMPUTATION);
+        let now = Instant::now();
+        for round in 0..ROUNDS {
+            let client = nth_client(round);
+            let barrier = Barrier::new(THREADS);
+            let passed = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..THREADS {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        if let Ok(reserved) = limiter.reserve(client, ENFORCED, now) {
+                            assert_eq!(reserved, Some(MAX_COMPUTATION));
+                            passed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+            });
+            assert_eq!(
+                passed.load(Ordering::Relaxed),
+                SLOTS as usize,
+                "round {round}"
+            );
+            assert_eq!(
+                limiter.balances.lock().peek(&client).map(|b| b.gas),
+                Some(0),
+                "round {round}"
+            );
+        }
     }
 }
