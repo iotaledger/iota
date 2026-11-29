@@ -1302,6 +1302,59 @@ mod tests {
         assert_eq!(state.simulation_burst_gas, Some(20));
     }
 
+    /// A `burst-gas` below the computation limit of one transaction is
+    /// refused, when the limit is turned on and when it is on; a refused
+    /// request applies none of its values. A `burst-gas` equal to the limit
+    /// is valid.
+    #[tokio::test]
+    async fn the_admin_api_refuses_a_burst_below_the_computation_limit() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            spam_policy_type: freq_threshold(100),
+            dry_run: false,
+            ..Default::default()
+        });
+        controller.set_max_simulation_computation(100);
+        let burst_gas_of = |request| {
+            let result = controller.admin_reconfigure(request);
+            let state = controller.get_current_state();
+            (result, state.spam_threshold, state.simulation_burst_gas)
+        };
+
+        let refused = burst_gas_of(TrafficControlReconfigParams {
+            spam_threshold: Some(10),
+            simulation_gas_per_sec: Some(1),
+            simulation_burst_gas: Some(99),
+            ..Default::default()
+        });
+        assert!(
+            matches!(&refused.0, Err(IotaError::InvalidAdminRequest(message))
+                if message.contains("at least the computation limit of one transaction")),
+            "{:?}",
+            refused.0
+        );
+        assert_eq!((refused.1, refused.2), (Some(100), None));
+
+        let accepted = burst_gas_of(TrafficControlReconfigParams {
+            simulation_gas_per_sec: Some(1),
+            simulation_burst_gas: Some(100),
+            ..Default::default()
+        });
+        assert!(accepted.0.is_ok(), "{:?}", accepted.0);
+        assert_eq!(accepted.2, Some(100));
+
+        let refused = burst_gas_of(TrafficControlReconfigParams {
+            spam_threshold: Some(10),
+            simulation_burst_gas: Some(99),
+            ..Default::default()
+        });
+        assert!(
+            matches!(refused.0, Err(IotaError::InvalidAdminRequest(_))),
+            "{:?}",
+            refused.0
+        );
+        assert_eq!((refused.1, refused.2), (Some(100), Some(100)));
+    }
+
     fn denying_by_default() -> TrafficController {
         TrafficController::init_for_test(PolicyConfig {
             access_rules: AccessRules {
