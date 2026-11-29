@@ -205,11 +205,13 @@ impl TrafficController {
     }
 
     /// The settings in force. A threshold is `None` for a policy that does
-    /// not rate limit.
+    /// not rate limit. The simulation `burst-gas` is the one in force: the
+    /// computation limit of one transaction when the configured value is
+    /// lower.
     pub fn get_current_state(&self) -> TrafficControlReconfigParams {
         let (connection_blocklist_ttl_sec, proxy_blocklist_ttl_sec) =
             self.client_access.blocklist_ttls_sec();
-        let simulation_gas = self.simulation_gas.settings();
+        let simulation_gas = self.simulation_gas.settings_in_force();
         TrafficControlReconfigParams {
             error_threshold: self.policies.error.client_threshold(),
             spam_threshold: self.policies.spam.client_threshold(),
@@ -222,10 +224,12 @@ impl TrafficController {
     }
 
     /// Sets the computation limit of one transaction,
-    /// `max_gas_computation_bucket` of the protocol in force, in gas units. A
-    /// simulation reserves this much of its client's gas balance, or
-    /// `burst-gas` if that is lower, and is charged at most this much. Until
-    /// it is set, a simulation reserves the whole `burst-gas`.
+    /// `max_gas_computation_bucket` of the protocol in force, in gas units.
+    /// The node calls it at start and at each epoch change. A simulation
+    /// reserves this much of its client's gas balance, and is charged at most
+    /// this much. A configured `burst-gas` below the limit is raised to it,
+    /// and an error is logged once for this call. Until it is set, a
+    /// simulation reserves the whole `burst-gas`.
     pub fn set_max_simulation_computation(&self, gas: u64) {
         self.simulation_gas.set_max_computation(gas);
     }
@@ -623,7 +627,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::{block_log::tests::capture_plain, client_access::MAX_BLOCKLIST_TTL_SEC};
+    use crate::{
+        block_log::tests::{CapturedLog, capture_plain},
+        client_access::MAX_BLOCKLIST_TTL_SEC,
+    };
 
     const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
 
@@ -1372,6 +1379,95 @@ mod tests {
             refused.0
         );
         assert_eq!((refused.1, refused.2), (Some(100), Some(100)));
+    }
+
+    /// A controller with a simulation gas limit of 1 gas per second and
+    /// `burst_gas`, whose computation limit of one transaction is not set.
+    fn gas_limited_with_burst_gas(burst_gas: u64) -> TrafficController {
+        TrafficController::init_for_test(PolicyConfig {
+            simulation_gas_limit: Some(SimulationGasLimitConfig {
+                gas_per_sec: 1,
+                burst_gas,
+            }),
+            dry_run: false,
+            ..Default::default()
+        })
+    }
+
+    /// The error lines in `log` that name both values.
+    fn burst_gas_errors(log: &CapturedLog, burst_gas: u64, computation_limit: u64) -> usize {
+        log.lines()
+            .iter()
+            .filter(|line| line.contains("ERROR") && line.contains("burst-gas"))
+            .inspect(|line| {
+                assert!(line.contains(&format!("({burst_gas})")), "{line}");
+                assert!(line.contains(&format!("({computation_limit})")), "{line}");
+            })
+            .count()
+    }
+
+    /// The node sets the computation limit of one transaction at start and
+    /// at each epoch change. A limit above `burst-gas` becomes the
+    /// `burst-gas` in force: the status and the gauge show it, a full
+    /// balance passes, and a simulation that costs the whole limit is
+    /// charged all of it. The error is logged once, not once per request.
+    #[tokio::test]
+    async fn a_computation_limit_above_burst_gas_becomes_the_burst_gas_in_force() {
+        let controller = gas_limited_with_burst_gas(150);
+        let log = capture_plain(|| {
+            controller.set_max_simulation_computation(500);
+            for _ in 0..3 {
+                drop(controller.reserve_simulation_gas(Some(CLIENT), ClientAccess::Limited));
+            }
+        });
+        assert_eq!(burst_gas_errors(&log, 150, 500), 1, "{:?}", log.lines());
+        assert_eq!(
+            controller.get_current_state().simulation_burst_gas,
+            Some(500)
+        );
+        assert_eq!(controller.metrics.simulation_burst_gas.get(), 500);
+
+        let reservation = controller
+            .reserve_simulation_gas(Some(CLIENT), ClientAccess::Limited)
+            .expect("a full balance passes")
+            .expect("the limit is on");
+        // The whole limit, 500 gas units at a price of 1000.
+        reservation.settle(500_000, 1000);
+        let refusal = controller
+            .reserve_simulation_gas(Some(CLIENT), ClientAccess::Limited)
+            .expect_err("the simulation was charged all of the limit");
+        // 500 gas is missing at 1 gas per second, less a stall of up to 5 s.
+        let retry_after_secs = refusal.retry_after().as_secs();
+        assert!(
+            (495..=500).contains(&retry_after_secs),
+            "{retry_after_secs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_computation_limit_equal_to_burst_gas_logs_no_error() {
+        let controller = gas_limited_with_burst_gas(150);
+        let log = capture_plain(|| controller.set_max_simulation_computation(150));
+        assert_eq!(burst_gas_errors(&log, 150, 150), 0, "{:?}", log.lines());
+        assert_eq!(
+            controller.get_current_state().simulation_burst_gas,
+            Some(150)
+        );
+    }
+
+    /// After an epoch change lowers the limit below `burst-gas` again, the
+    /// configured `burst-gas` applies again, and no error is logged.
+    #[tokio::test]
+    async fn a_computation_limit_lowered_below_burst_gas_again_restores_the_burst_gas() {
+        let controller = gas_limited_with_burst_gas(150);
+        controller.set_max_simulation_computation(500);
+        let log = capture_plain(|| controller.set_max_simulation_computation(100));
+        assert_eq!(burst_gas_errors(&log, 150, 100), 0, "{:?}", log.lines());
+        assert_eq!(
+            controller.get_current_state().simulation_burst_gas,
+            Some(150)
+        );
+        assert_eq!(controller.metrics.simulation_burst_gas.get(), 150);
     }
 
     fn denying_by_default() -> TrafficController {

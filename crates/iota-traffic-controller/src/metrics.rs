@@ -178,7 +178,8 @@ impl TrafficControllerMetrics {
             .unwrap(),
             simulation_burst_gas: register_int_gauge_with_registry!(
                 "traffic_control_simulation_burst_gas",
-                "The largest simulation gas balance of a client, 0 without a limit",
+                "The largest simulation gas balance of a client, at least the computation \
+                    limit of one transaction, 0 without a limit",
                 registry
             )
             .unwrap(),

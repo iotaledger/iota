@@ -75,7 +75,9 @@ pub struct TrafficControlReconfigParams {
     /// takes this and `simulation_burst_gas` together.
     pub simulation_gas_per_sec: Option<u64>,
     /// Sets `burst-gas` of the simulation gas limit. Refused when it is below
-    /// the computation limit of one transaction in force.
+    /// the computation limit of one transaction in force. In an answer, the
+    /// `burst-gas` in force: the computation limit of one transaction when
+    /// the configured value is lower.
     pub simulation_burst_gas: Option<u64>,
 }
 
@@ -274,10 +276,13 @@ pub enum PolicyType {
 /// `SimulateTransactions` and `ViewFunctionCalls`, which run transactions for
 /// free. Each client has a gas balance that refills by `gas-per-sec` up to
 /// `burst-gas`. A simulation reserves the computation limit of one transaction
-/// (`max_gas_computation_bucket` of the protocol), or the whole `burst-gas` if
-/// that is lower. It is refused while the balance of its client is below that
-/// amount. The client's other requests are still served. Both values are in
-/// gas units and must be above 0.
+/// (`max_gas_computation_bucket` of the protocol in force). It is refused
+/// while the balance of its client is below that amount. The client's other
+/// requests are still served. Both values are in gas units and must be above
+/// 0. `burst-gas` must be at least the computation limit of one transaction.
+/// If it is lower at node start or after an epoch change, the node uses the
+/// limit as `burst-gas` and logs an error. The admin API refuses a lower
+/// `burst-gas`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct SimulationGasLimitConfig {
