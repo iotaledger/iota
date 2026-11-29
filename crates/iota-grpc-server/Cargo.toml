@@ -67,5 +67,6 @@ tonic = { workspace = true, features = ["tls-ring"] }
 # internal dependencies
 iota-grpc-client.workspace = true
 iota-metrics = { workspace = true, features = ["test-utils"] }
+iota-move-build.workspace = true
 iota-test-transaction-builder.workspace = true
 typed-store-error.workspace = true
