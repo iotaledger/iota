@@ -762,4 +762,82 @@ mod tests {
             );
         }
     }
+
+    /// Threads reserve and settle for four clients while another thread
+    /// changes `burst-gas`, `gas-per-sec` and the reservation size many
+    /// times. Nothing panics, and after a lower `burst-gas` the next refill
+    /// cuts every balance to it.
+    #[test]
+    fn runtime_changes_while_threads_reserve_and_settle_leave_balances_within_the_burst() {
+        const WORKERS: usize = 6;
+        const ITERATIONS: u32 = 3_000;
+        const FINAL_BURST: u64 = 50;
+        let clients = [nth_client(0), nth_client(1), nth_client(2), nth_client(3)];
+        let limiter = limiter(1, 1_000);
+        let barrier = Barrier::new(WORKERS + 1);
+        let working = AtomicUsize::new(WORKERS);
+        let changes = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for worker in 0..WORKERS {
+                let (limiter, barrier, clients, working) = (&limiter, &barrier, &clients, &working);
+                scope.spawn(move || {
+                    // Counts the worker out also when it panics, so that the
+                    // changes stop.
+                    struct CountedOut<'a>(&'a AtomicUsize);
+                    impl Drop for CountedOut<'_> {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                    let _counted_out = CountedOut(working);
+                    barrier.wait();
+                    for iteration in 0..ITERATIONS {
+                        let client = clients[(worker + iteration as usize) % clients.len()];
+                        if let Ok(Some(reserved)) =
+                            limiter.reserve(client, ENFORCED, Instant::now())
+                        {
+                            limiter.settle(client, reserved, reserved / 2, Instant::now());
+                        }
+                    }
+                });
+            }
+            let (limiter, barrier, working, changes) = (&limiter, &barrier, &working, &changes);
+            scope.spawn(move || {
+                barrier.wait();
+                // Changes until the workers end, so that all their work meets
+                // changes.
+                while working.load(Ordering::Relaxed) > 0 {
+                    let change = changes.fetch_add(1, Ordering::Relaxed) % 3;
+                    limiter
+                        .reconfigure(Some([1, 1_000, 10][change]), Some([1_000, 50, 300][change]));
+                    limiter.set_max_computation([100, 40, 1_000][change]);
+                }
+            });
+        });
+        assert!(changes.load(Ordering::Relaxed) > 0);
+
+        // Each client gets a balance above the final burst: a refill much
+        // later fills it, and a reservation that is held takes from it.
+        limiter.reconfigure(Some(1), Some(1_000));
+        limiter.set_max_computation(MAX_COMPUTATION);
+        let later = Instant::now() + Duration::from_secs(10_000);
+        for client in clients {
+            assert_eq!(
+                limiter.reserve(client, ENFORCED, later),
+                Ok(Some(MAX_COMPUTATION))
+            );
+            let gas = limiter.balances.lock().peek(&client).map(|b| b.gas);
+            assert_eq!(gas, Some(1_000 - MAX_COMPUTATION), "{client:?}");
+        }
+        limiter.reconfigure(None, Some(FINAL_BURST));
+        for client in clients {
+            let reserved = limiter.reserve(client, ENFORCED, later);
+            let gas = limiter.balances.lock().peek(&client).map(|b| b.gas);
+            assert_eq!(
+                (reserved, gas),
+                (Ok(Some(FINAL_BURST)), Some(0)),
+                "{client:?}"
+            );
+        }
+    }
 }
