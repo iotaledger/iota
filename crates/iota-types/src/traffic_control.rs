@@ -71,7 +71,8 @@ pub struct TrafficControlReconfigParams {
     /// Sets `gas-per-sec` of the simulation gas limit. Turning the limit on
     /// takes this and `simulation_burst_gas` together.
     pub simulation_gas_per_sec: Option<u64>,
-    /// Sets `burst-gas` of the simulation gas limit.
+    /// Sets `burst-gas` of the simulation gas limit. Refused when it is below
+    /// the computation limit of one transaction in force.
     pub simulation_burst_gas: Option<u64>,
 }
 
