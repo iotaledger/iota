@@ -3,9 +3,10 @@
 
 //! The gas limit of simulations. Each client has a gas balance that refills by
 //! `gas-per-sec` up to `burst-gas`. When a simulation starts, it reserves the
-//! computation limit of one transaction, or `burst-gas` if that is lower. When
-//! it ends, it gives back what it did not use. So simulations that a client
-//! runs at the same time cannot pass the limit together.
+//! computation limit of one transaction. When it ends, it gives back what it
+//! did not use. So simulations that a client runs at the same time cannot pass
+//! the limit together. A `burst-gas` below the computation limit is raised to
+//! it, and the node logs an error.
 
 use std::{
     net::IpAddr,
@@ -22,6 +23,7 @@ use iota_common::fatal;
 use iota_types::traffic_control::SimulationGasLimitConfig;
 use lru::LruCache;
 use parking_lot::Mutex;
+use tracing::error;
 
 use crate::{metrics::TrafficControllerMetrics, policies::MAX_TRACKED_CLIENTS};
 
@@ -178,23 +180,49 @@ impl SimulationGasLimiter {
         }
     }
 
+    /// The configured settings.
     pub(crate) fn settings(&self) -> Option<SimulationGasLimitConfig> {
         self.settings.load().as_deref().cloned()
     }
 
+    /// The settings that apply: the configured ones, with `burst-gas`
+    /// raised to the computation limit of one transaction if it is lower.
+    pub(crate) fn settings_in_force(&self) -> Option<SimulationGasLimitConfig> {
+        let _balances = self.balances.lock();
+        let configured = self.settings.load_full()?;
+        Some(apply_computation_limit(&configured, self.max_computation()).0)
+    }
+
     /// Sets the reservation size, the computation limit of one transaction.
-    /// Takes no lock: a reservation reads the size after it takes the lock
-    /// of the balances, so the new size applies to each reservation that
-    /// reads it after this call.
+    /// The node calls it at start and at each epoch change. Takes the lock of
+    /// the balances, so each reservation uses either the old or the new size
+    /// throughout. When the limit is above the configured `burst-gas`, the
+    /// limit is the `burst-gas` in force, and an error is logged once for
+    /// this call.
     pub(crate) fn set_max_computation(&self, gas: u64) {
+        let _balances = self.balances.lock();
         self.max_computation.store(gas, Ordering::Relaxed);
+        let configured = self.settings();
+        if let Some(configured) = configured.as_ref().filter(|c| c.burst_gas < gas) {
+            error!(
+                "The simulation gas limit burst-gas ({}) is below the computation limit of one \
+                 transaction ({gas}), max_gas_computation_bucket of the protocol. Simulations use \
+                 {gas} as burst-gas. Set burst-gas in policy-config.simulation-gas-limit to at \
+                 least {gas}.",
+                configured.burst_gas
+            );
+        }
+        let in_force = configured.map(|configured| apply_computation_limit(&configured, gas).0);
+        set_metrics(in_force.as_ref(), &self.metrics);
     }
 
     /// Reserves gas for one simulation of `client`, and returns how much, or
     /// `None` when simulations have no gas limit. The reservation is the
-    /// computation limit of one transaction, or `burst-gas` if that is lower.
-    /// A full balance always passes. Reads the settings and the size after it
-    /// takes the lock of the balances, so it uses the values of one moment.
+    /// computation limit of one transaction, and the `burst-gas` in force is
+    /// at least that limit, so a full balance always passes. Until the limit
+    /// is set, the reservation is the whole `burst-gas`. Reads the settings
+    /// and the size after it takes the lock of the balances, so it uses the
+    /// values of one moment.
     pub(crate) fn reserve(
         &self,
         client: Option<IpAddr>,
@@ -202,13 +230,10 @@ impl SimulationGasLimiter {
         now: Instant,
     ) -> Result<Option<u64>, SimulationGasRefusal> {
         let mut balances = self.balances.lock();
-        let Some(settings) = self.settings.load_full() else {
+        let Some(configured) = self.settings.load_full() else {
             return Ok(None);
         };
-        let reservation = self
-            .max_computation
-            .load(Ordering::Relaxed)
-            .min(settings.burst_gas);
+        let (settings, reservation) = apply_computation_limit(&configured, self.max_computation());
         let balance = balances.get_or_insert_mut(client, || GasBalance {
             gas: settings.burst_gas,
             refilled_at: now,
@@ -237,9 +262,10 @@ impl SimulationGasLimiter {
     fn settle(&self, client: Option<IpAddr>, reserved: u64, charged: u64, now: Instant) {
         self.metrics.simulation_gas_charged.inc_by(charged);
         let mut balances = self.balances.lock();
-        let Some(settings) = self.settings.load_full() else {
+        let Some(configured) = self.settings.load_full() else {
             return;
         };
+        let (settings, _) = apply_computation_limit(&configured, self.max_computation());
         let Some(balance) = balances.get_mut(&client) else {
             // The client got a full balance back meanwhile, or was evicted and
             // starts again with a full balance. Charge what the reservation
@@ -329,9 +355,27 @@ impl SimulationGasLimiter {
                 .or(current.as_ref().map(|current| current.burst_gas))
                 .expect("validated: the limit is on, or both values are given"),
         };
-        set_metrics(Some(&settings), &self.metrics);
+        let in_force = apply_computation_limit(&settings, self.max_computation()).0;
+        set_metrics(Some(&in_force), &self.metrics);
         self.settings.store(Some(Arc::new(settings)));
     }
+}
+
+/// `configured` with `burst-gas` raised to `max_computation`, the computation
+/// limit of one transaction, if it is lower, and the reservation size: that
+/// limit, or the whole `burst-gas` until the limit is set.
+fn apply_computation_limit(
+    configured: &SimulationGasLimitConfig,
+    max_computation: u64,
+) -> (SimulationGasLimitConfig, u64) {
+    if max_computation == COMPUTATION_LIMIT_NOT_SET {
+        return (configured.clone(), configured.burst_gas);
+    }
+    let in_force = SimulationGasLimitConfig {
+        gas_per_sec: configured.gas_per_sec,
+        burst_gas: configured.burst_gas.max(max_computation),
+    };
+    (in_force, max_computation)
 }
 
 /// Rejects a value of 0.
@@ -531,11 +575,21 @@ mod tests {
     }
 
     #[test]
-    fn a_burst_below_the_computation_limit_still_serves_a_full_balance() {
+    fn a_burst_below_the_computation_limit_is_raised_to_it() {
         let limiter = limiter(1, 40);
+        let now = Instant::now();
         assert_eq!(
-            limiter.reserve(CLIENT, ENFORCED, Instant::now()),
-            Ok(Some(40))
+            limiter.settings_in_force().map(|s| s.burst_gas),
+            Some(MAX_COMPUTATION)
+        );
+        assert_eq!(
+            limiter.reserve(CLIENT, ENFORCED, now),
+            Ok(Some(MAX_COMPUTATION))
+        );
+        limiter.settle(CLIENT, MAX_COMPUTATION, MAX_COMPUTATION, now);
+        assert_eq!(
+            limiter.balances.lock().peek(&CLIENT).map(|b| b.gas),
+            Some(0)
         );
     }
 
@@ -796,7 +850,7 @@ mod tests {
     fn runtime_changes_while_threads_reserve_and_settle_leave_balances_within_the_burst() {
         const WORKERS: usize = 6;
         const ITERATIONS: u32 = 3_000;
-        const FINAL_BURST: u64 = 50;
+        const FINAL_BURST: u64 = 150;
         let clients = [nth_client(0), nth_client(1), nth_client(2), nth_client(3)];
         let limiter = limiter(1, 1_000);
         let barrier = Barrier::new(WORKERS + 1);
@@ -860,7 +914,10 @@ mod tests {
             let gas = limiter.balances.lock().peek(&client).map(|b| b.gas);
             assert_eq!(
                 (reserved, gas),
-                (Ok(Some(FINAL_BURST)), Some(0)),
+                (
+                    Ok(Some(MAX_COMPUTATION)),
+                    Some(FINAL_BURST - MAX_COMPUTATION)
+                ),
                 "{client:?}"
             );
         }
@@ -940,12 +997,12 @@ mod tests {
                     .settings
                     .store(Some(Arc::new(SimulationGasLimitConfig {
                         gas_per_sec: 1,
-                        burst_gas: 50,
+                        burst_gas: 150,
                     })))
             },
         );
         let gas = limiter.balances.lock().peek(&CLIENT).map(|b| b.gas);
-        assert_eq!((reserved, gas), (Ok(Some(50)), Some(0)));
+        assert_eq!((reserved, gas), (Ok(Some(MAX_COMPUTATION)), Some(50)));
     }
 
     #[test]
@@ -955,7 +1012,8 @@ mod tests {
         let reserved = run_while_the_settings_change(
             &limiter,
             || limiter.reserve(CLIENT, ENFORCED, now),
-            || limiter.set_max_computation(40),
+            // What `set_max_computation` does while it holds that lock.
+            || limiter.max_computation.store(40, Ordering::Relaxed),
         );
         assert_eq!(reserved, Ok(Some(40)));
     }
