@@ -12,6 +12,7 @@ mod common;
 
 use std::{
     collections::BTreeMap,
+    path::Path,
     sync::{Arc, Mutex},
     thread::ThreadId,
     time::Duration,
@@ -25,15 +26,19 @@ use iota_grpc_types::{
         bcs::BcsData,
         transaction::Transaction as ProtoTransaction,
         transaction_execution_service::{
-            SimulateTransactionItem, SimulateTransactionsRequest, simulate_transaction_result,
+            SimulateTransactionItem, SimulateTransactionsRequest, ViewFunctionCallItem,
+            ViewFunctionCallsRequest, simulate_transaction_result,
             transaction_execution_service_client::TransactionExecutionServiceClient,
+            view_function_call_result,
         },
     },
 };
-use iota_sdk_types::{Transaction, TransactionDigest};
+use iota_move_build::BuildConfig;
+use iota_sdk_types::{MovePackage, Transaction, TransactionDigest};
 use iota_types::{
     error::IotaError,
     messages_checkpoint::CheckpointSequenceNumber,
+    object::Object,
     quorum_driver_types::{
         ExecuteTransactionRequestV1, ExecuteTransactionResponseV1, QuorumDriverError,
     },
@@ -87,13 +92,21 @@ impl TransactionExecutor for SimulationExecutor {
     }
 }
 
-/// Starts a server and connects to it. The server runs while the handle is
-/// held.
+/// [`connect_with_reader`] with a reader that holds nothing.
 async fn connect(
     executor: Arc<SimulationExecutor>,
 ) -> (GrpcServerHandle, TransactionExecutionServiceClient<Channel>) {
+    connect_with_reader(executor, MockGrpcStateReader::default()).await
+}
+
+/// Starts a server that reads the ledger from `reader`, and connects to it.
+/// The server runs while the handle is held.
+async fn connect_with_reader(
+    executor: Arc<SimulationExecutor>,
+    reader: MockGrpcStateReader,
+) -> (GrpcServerHandle, TransactionExecutionServiceClient<Channel>) {
     let (handle, _reader) = start_test_server_with(
-        Arc::new(MockGrpcStateReader::default()),
+        Arc::new(reader),
         Some(executor),
         None,
         None,
@@ -141,6 +154,26 @@ async fn simulate(
         .collect())
 }
 
+/// A reader that holds a package with one `#[view]` function, and the full
+/// name of that function.
+fn reader_with_view_function() -> (MockGrpcStateReader, String) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/view_function");
+    let modules = BuildConfig::new_for_testing()
+        .build(&path)
+        .unwrap()
+        .into_modules();
+    let package = Object::new_package_for_testing(
+        &modules,
+        TransactionDigest::GENESIS_MARKER,
+        std::iter::empty::<MovePackage>(),
+    )
+    .unwrap();
+    let function = format!("{}::answer::answer", package.id());
+    let mut reader = MockGrpcStateReader::default();
+    reader.objects.insert(package.id(), package);
+    (reader, function)
+}
+
 /// On a runtime with a single thread, a simulation that ran on the thread
 /// serving the request would stall every other request until it ended.
 #[tokio::test(flavor = "current_thread")]
@@ -158,5 +191,37 @@ async fn a_simulation_does_not_run_on_the_thread_serving_requests() {
     assert!(
         threads.iter().all(|thread| *thread != serving_thread),
         "a simulation ran on the thread serving requests"
+    );
+}
+
+/// As above, for a view function call, which runs as a simulation too.
+#[tokio::test(flavor = "current_thread")]
+async fn a_view_function_call_does_not_run_on_the_thread_serving_requests() {
+    let executor = Arc::new(SimulationExecutor::new());
+    let (reader, function) = reader_with_view_function();
+    let (_handle, mut client) = connect_with_reader(executor.clone(), reader).await;
+
+    let request = ViewFunctionCallsRequest::default().with_view_function_calls(vec![
+        ViewFunctionCallItem::default().with_fq_function_name(function),
+    ]);
+    let codes = client
+        .view_function_calls(request)
+        .await
+        .unwrap()
+        .into_inner()
+        .call_results
+        .into_iter()
+        .map(|result| match result.result {
+            Some(view_function_call_result::Result::Error(error)) => Code::from(error.code),
+            _ => Code::Ok,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(codes, [Code::Internal]);
+    let serving_thread = std::thread::current().id();
+    let threads = executor.threads.lock().unwrap().clone();
+    assert_eq!(threads.len(), 1);
+    assert_ne!(
+        threads[0], serving_thread,
+        "a view function call ran on the thread serving requests"
     );
 }

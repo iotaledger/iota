@@ -6587,6 +6587,7 @@ dependencies = [
  "iota-json",
  "iota-json-rpc-types",
  "iota-metrics",
+ "iota-move-build",
  "iota-network-stack",
  "iota-node-storage",
  "iota-node-transaction-builder",
