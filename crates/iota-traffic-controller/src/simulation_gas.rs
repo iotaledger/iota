@@ -840,4 +840,46 @@ mod tests {
             );
         }
     }
+
+    /// Pins the current behaviour, which is an open question: a drained
+    /// client that the cache of balances evicts starts again with a full
+    /// balance, and the reservation it held settles without a charge.
+    /// Other clients reserve from many threads at once to fill the cache.
+    #[test]
+    fn an_evicted_drained_client_starts_again_with_a_full_balance() {
+        const THREADS: usize = 8;
+        let limiter = limiter(1, MAX_COMPUTATION);
+        let now = Instant::now();
+        assert_eq!(
+            limiter.reserve(CLIENT, ENFORCED, now),
+            Ok(Some(MAX_COMPUTATION))
+        );
+        assert!(limiter.reserve(CLIENT, ENFORCED, now).is_err());
+
+        let barrier = Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (limiter, barrier) = (&limiter, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    for n in (thread..MAX_TRACKED_CLIENTS).step_by(THREADS) {
+                        let other_client = nth_client(1_000_000 + n as u32);
+                        assert_eq!(
+                            limiter.reserve(other_client, ENFORCED, now),
+                            Ok(Some(MAX_COMPUTATION))
+                        );
+                    }
+                });
+            }
+        });
+        assert_eq!(limiter.balances.lock().len(), MAX_TRACKED_CLIENTS);
+        assert!(limiter.balances.lock().peek(&CLIENT).is_none());
+
+        limiter.settle(CLIENT, MAX_COMPUTATION, 30, now);
+        assert!(limiter.balances.lock().peek(&CLIENT).is_none());
+        assert_eq!(
+            limiter.reserve(CLIENT, ENFORCED, now),
+            Ok(Some(MAX_COMPUTATION))
+        );
+    }
 }
