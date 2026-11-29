@@ -25,6 +25,10 @@ use parking_lot::Mutex;
 
 use crate::{metrics::TrafficControllerMetrics, policies::MAX_TRACKED_CLIENTS};
 
+/// The reservation size until the computation limit of one transaction is
+/// set: a reservation is then the whole `burst-gas`.
+const COMPUTATION_LIMIT_NOT_SET: u64 = u64::MAX;
+
 /// The gas balance of a client that has not got all of its `burst-gas`.
 struct GasBalance {
     gas: u64,
@@ -166,7 +170,7 @@ impl SimulationGasLimiter {
         set_metrics(config, &metrics);
         Self {
             settings: ArcSwapOption::from_pointee(config.cloned()),
-            max_computation: AtomicU64::new(u64::MAX),
+            max_computation: AtomicU64::new(COMPUTATION_LIMIT_NOT_SET),
             balances: Mutex::new(LruCache::new(
                 NonZeroUsize::new(MAX_TRACKED_CLIENTS).expect("capacity is non-zero"),
             )),
@@ -271,13 +275,25 @@ impl SimulationGasLimiter {
         self.max_computation.load(Ordering::Relaxed)
     }
 
-    /// Rejects the values that [`Self::reconfigure`] must not apply.
+    /// Rejects the values that [`Self::reconfigure`] must not apply: a value
+    /// of 0, a `burst-gas` below the computation limit of one transaction in
+    /// force, and turning the limit on without both values.
     pub(crate) fn validate_reconfigure(
         &self,
         gas_per_sec: Option<u64>,
         burst_gas: Option<u64>,
     ) -> Result<(), String> {
         reject_zero_values(gas_per_sec, burst_gas)?;
+        let max_computation = self.max_computation();
+        if let Some(burst_gas) = burst_gas.filter(|&burst_gas| {
+            max_computation != COMPUTATION_LIMIT_NOT_SET && burst_gas < max_computation
+        }) {
+            return Err(format!(
+                "the simulation gas limit burst-gas ({burst_gas}) must be at least the \
+                 computation limit of one transaction ({max_computation}), \
+                 max_gas_computation_bucket of the protocol"
+            ));
+        }
         let turning_on = self.settings.load().is_none();
         if turning_on && gas_per_sec.is_some() != burst_gas.is_some() {
             return Err(
