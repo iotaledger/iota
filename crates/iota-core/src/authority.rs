@@ -1828,7 +1828,9 @@ impl AuthorityState {
     /// [`AuthorityState::reserve_consensus_queue_slot()`] instead, which
     /// counts the transaction in the consensus queue and then checks only
     /// the queue and the limit on attestation dry runs, since
-    /// execution-based overload is handled after consensus.
+    /// execution-based overload is handled after consensus. With validator
+    /// attestation, it also runs
+    /// [`AuthorityState::check_authority_overload_for_attestation()`].
     pub(crate) fn check_system_overload(
         &self,
         consensus_adapter: &Arc<ConsensusAdapter>,
@@ -1991,6 +1993,26 @@ impl AuthorityState {
             .local_load_shedding_percentage
             .load(Ordering::Relaxed);
         overload_monitor_accept_tx(load_shedding_percentage, tx.digest())
+    }
+
+    /// Sheds `tx` at this validator's local load shedding percentage, by its
+    /// digest, when `check_system_overload_at_signing` is set.
+    ///
+    /// # Errors
+    ///
+    /// [`IotaError::ValidatorOverloadedRetryAfter`], so that the client
+    /// submits through another validator.
+    pub(crate) fn check_authority_overload_for_attestation(
+        &self,
+        tx: &SenderSignedTransaction,
+    ) -> IotaResult {
+        if !self.check_system_overload_at_signing() {
+            return Ok(());
+        }
+
+        self.check_authority_overload(tx).tap_err(|_| {
+            self.update_overload_metrics("execution_queue");
+        })
     }
 
     fn update_overload_metrics(&self, source: &str) {
