@@ -117,8 +117,11 @@ impl TransactionExecutor for SimulationExecutor {
     }
 }
 
-/// A `TransactionExecutor` whose simulations panic.
-struct PanickingExecutor;
+/// A `TransactionExecutor` whose simulations panic. It allows `permits`
+/// simulations at once.
+struct PanickingExecutor {
+    permits: Arc<Semaphore>,
+}
 
 #[async_trait::async_trait]
 impl TransactionExecutor for PanickingExecutor {
@@ -137,6 +140,14 @@ impl TransactionExecutor for PanickingExecutor {
         _checks: VmChecks,
     ) -> Result<SimulateTransactionResult, IotaError> {
         panic!("test simulations panic")
+    }
+
+    fn try_acquire_simulation_permit(&self) -> Option<Box<dyn Send + Sync>> {
+        self.permits
+            .clone()
+            .try_acquire_owned()
+            .ok()
+            .map(|permit| Box::new(permit) as Box<dyn Send + Sync>)
     }
 
     async fn wait_for_checkpoint_inclusion(
@@ -255,11 +266,15 @@ async fn a_simulation_does_not_run_on_the_thread_serving_requests() {
     );
 }
 
-/// A simulation that panics fails its own item with `INTERNAL`, and the
-/// server goes on to serve the other items and the next request.
+/// A simulation that panics fails its own item with `INTERNAL` and gives its
+/// permit back, and the server goes on to serve the other items and the next
+/// request.
 #[tokio::test(flavor = "current_thread")]
 async fn a_panicking_simulation_fails_its_item_and_the_server_keeps_serving() {
-    let (_handle, mut client) = connect(Arc::new(PanickingExecutor)).await;
+    let executor = Arc::new(PanickingExecutor {
+        permits: Arc::new(Semaphore::new(1)),
+    });
+    let (_handle, mut client) = connect(executor.clone()).await;
 
     for n in [2, 1] {
         let results = client
@@ -283,6 +298,7 @@ async fn a_panicking_simulation_fails_its_item_and_the_server_keeps_serving() {
             );
         }
     }
+    assert_eq!(executor.permits.available_permits(), 1);
 }
 
 /// As above, for a view function call, which runs as a simulation too.
