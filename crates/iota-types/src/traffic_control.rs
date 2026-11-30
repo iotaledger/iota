@@ -368,7 +368,8 @@ pub struct PolicyConfig {
     #[serde(default, skip_serializing_if = "AccessRules::is_default")]
     pub access_rules: AccessRules,
     /// The gas each client may spend on simulations. Absent, simulations have
-    /// no gas limit.
+    /// no gas limit. A validator serves no simulations, so a validator config
+    /// that sets it fails to load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulation_gas_limit: Option<SimulationGasLimitConfig>,
     /// How many leading bits of an IPv6 address identify a client, from 32 to
