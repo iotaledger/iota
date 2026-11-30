@@ -213,22 +213,25 @@ pub enum DefaultAction {
     Deny,
 }
 
-/// The access rules of a node, checked in this order, where the first match
-/// decides:
+/// The access rules of a node. The node decides for a client in this order:
 ///
-/// 1. `allow`: the node serves the client, and no policy counts or blocks it.
-/// 2. `deny`: the node refuses the client.
-/// 3. The blocklist: the node refuses a client that a policy blocked, until the block expires.
-/// 4. `default`: what the node does with every other client.
+/// 1. The rules: of the `allow` and `deny` rules that match the client, the rule with the longest
+///    prefix decides. With an `allow` rule the node serves the client, and no policy counts or
+///    blocks it. With a `deny` rule the node refuses the client.
+/// 2. The blocklist: when no rule matches, the node refuses a client that a policy blocked, until
+///    the block expires.
+/// 3. `default`: what the node does with every other client.
 ///
 /// A rule is an IP address, or a network in CIDR notation such as
-/// `198.51.100.0/24`, and matches the full address of the client that connects
-/// to the node, or of the client that `client-id-source` names. An IPv4 client
-/// is matched by its IPv4 address, also when it connects as an IPv4-mapped
-/// IPv6 address, so IPv4 rules match it, and IPv6 rules do not, other than an
-/// IPv4-mapped rule of `/96` or longer, which is read as the IPv4 rule. Under
-/// dry run the node serves the clients that steps 2 to 4 refuse, and counts
-/// them.
+/// `198.51.100.0/24`. It matches the full address of the client that connects
+/// to the node, or of the client that `client-id-source` names. The node
+/// matches an IPv4 client by its IPv4 address, also when the client connects
+/// as an IPv4-mapped IPv6 address. IPv4 rules match such a client, and IPv6
+/// rules do not. The one exception is an IPv4-mapped rule of `/96` or longer,
+/// which the node reads as the IPv4 rule. A network cannot be in both lists:
+/// the node does not start with such a config. Under dry run the node serves
+/// the clients that a deny rule, the blocklist or the default `deny` refuse,
+/// and counts them.
 ///
 /// ```yaml
 /// access-rules:
