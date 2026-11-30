@@ -600,11 +600,10 @@ def generate_compose_file(
     include_faucet: bool = False,
     # Everything the current analyses read from validator logs is at info or
     # error (score vectors, epoch-start config, canary markers); metrics come
-    # from Prometheus. The old debug profile
+    # from Prometheus. The debug profile
     # ("info,iota_core=debug,iota_network=debug,iota_node=debug,jsonrpsee=error")
-    # produced ~2 GB/validator per 3 h arm and contributed to the 2026-07-28
-    # disk-saturation incident — pass it here only for a run that needs
-    # per-commit debug lines.
+    # writes ~2 GB per validator per 3 h run — pass it here only for a run that
+    # needs per-commit debug lines.
     rust_log: str = "info,jsonrpsee=error",
     faucet_image: str = "iota-tools",
     header: str = "Auto-generated; do not edit manually.",
@@ -1395,8 +1394,7 @@ def save_validator_logs(
     """Snapshot validator logs. Final saves (``latest=False``, the timestamped
     archives) always dump the full log. Periodic ``-latest`` saves append only
     the lines since the previous save for the same *prefix* — a full re-dump
-    of every validator each minute saturates the disk on long runs (the
-    2026-07-28 loaded-run checkpoint-watchdog incident)."""
+    of every validator each minute saturates the disk on long runs."""
     for i in range(1, num + 1):
         suffix = "-latest" if latest else ""
         dest = log_dir / f"{prefix}-validator-{i}{suffix}.log"
