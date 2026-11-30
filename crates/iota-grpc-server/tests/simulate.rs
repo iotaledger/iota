@@ -2,19 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Tests that the gRPC server runs simulations off the threads that serve
-//! requests.
+//! requests, and refuses a simulation while the executor runs as many as it
+//! allows.
 
 mod common;
 
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     thread::ThreadId,
     time::Duration,
 };
 
-use common::{MockGrpcStateReader, create_test_transaction, start_test_server_with};
+use common::{
+    MockGrpcStateReader, create_test_transaction, start_test_server_with_traffic_controller,
+};
 use iota_grpc_server::GrpcServerHandle;
 use iota_grpc_types::{
     field::FieldMaskUtil,
@@ -31,6 +34,7 @@ use iota_grpc_types::{
 };
 use iota_move_build::BuildConfig;
 use iota_sdk_types::{MovePackage, Transaction, TransactionDigest};
+use iota_traffic_controller::TrafficController;
 use iota_types::{
     error::IotaError,
     messages_checkpoint::CheckpointSequenceNumber,
@@ -38,20 +42,31 @@ use iota_types::{
     quorum_driver_types::{
         ExecuteTransactionRequestV1, ExecuteTransactionResponseV1, QuorumDriverError,
     },
+    traffic_control::{ClientIdSource, PolicyConfig, PolicyType, Weight},
     transaction_executor::{SimulateTransactionResult, TransactionExecutor, VmChecks},
 };
+use tokio::sync::{Notify, Semaphore};
 use tonic::{Code, transport::Channel};
 
 /// A `TransactionExecutor` that records the thread each simulation runs on,
-/// and fails the simulation.
+/// and fails the simulation. It allows `permits` simulations at once.
 struct SimulationExecutor {
+    permits: Arc<Semaphore>,
     threads: Mutex<Vec<ThreadId>>,
+    /// Notified when a simulation starts.
+    started: Notify,
+    /// When set, the next simulation waits until the sender sends or is
+    /// dropped.
+    gate: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 impl SimulationExecutor {
-    fn new() -> Self {
+    fn new(permits: usize) -> Self {
         Self {
+            permits: Arc::new(Semaphore::new(permits)),
             threads: Mutex::default(),
+            started: Notify::new(),
+            gate: Mutex::default(),
         }
     }
 }
@@ -76,7 +91,21 @@ impl TransactionExecutor for SimulationExecutor {
             .lock()
             .unwrap()
             .push(std::thread::current().id());
+        self.started.notify_one();
+        let gate = self.gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            // Either a send or a dropped sender opens the gate.
+            let _ = gate.recv();
+        }
         Err(IotaError::Unknown("test simulations fail".to_string()))
+    }
+
+    fn try_acquire_simulation_permit(&self) -> Option<Box<dyn Send + Sync>> {
+        self.permits
+            .clone()
+            .try_acquire_owned()
+            .ok()
+            .map(|permit| Box::new(permit) as Box<dyn Send + Sync>)
     }
 
     async fn wait_for_checkpoint_inclusion(
@@ -88,8 +117,11 @@ impl TransactionExecutor for SimulationExecutor {
     }
 }
 
-/// A `TransactionExecutor` whose simulations panic.
-struct PanickingExecutor;
+/// A `TransactionExecutor` whose simulations panic. It allows `permits`
+/// simulations at once.
+struct PanickingExecutor {
+    permits: Arc<Semaphore>,
+}
 
 #[async_trait::async_trait]
 impl TransactionExecutor for PanickingExecutor {
@@ -110,6 +142,14 @@ impl TransactionExecutor for PanickingExecutor {
         panic!("test simulations panic")
     }
 
+    fn try_acquire_simulation_permit(&self) -> Option<Box<dyn Send + Sync>> {
+        self.permits
+            .clone()
+            .try_acquire_owned()
+            .ok()
+            .map(|permit| Box::new(permit) as Box<dyn Send + Sync>)
+    }
+
     async fn wait_for_checkpoint_inclusion(
         &self,
         _digests: &[TransactionDigest],
@@ -126,20 +166,25 @@ async fn connect(
     connect_with_reader(executor, MockGrpcStateReader::default()).await
 }
 
-/// Starts a server that reads the ledger from `reader`, and connects to it.
+/// Starts a server that reads the ledger from `reader` and whose traffic
+/// controller blocks a client on its first client error, and connects to it.
 /// The server runs while the handle is held.
 async fn connect_with_reader(
     executor: Arc<dyn TransactionExecutor>,
     reader: MockGrpcStateReader,
 ) -> (GrpcServerHandle, TransactionExecutionServiceClient<Channel>) {
-    let (handle, _reader) = start_test_server_with(
+    let traffic_controller = Arc::new(TrafficController::init_for_test(PolicyConfig {
+        connection_blocklist_ttl_sec: 120,
+        error_policy_type: PolicyType::TestNConnIP(1),
+        spam_sample_rate: Weight::one(),
+        dry_run: false,
+        ..Default::default()
+    }));
+    let (handle, _reader) = start_test_server_with_traffic_controller(
         Arc::new(reader),
+        traffic_controller,
         Some(executor),
-        None,
-        None,
-        None,
-        None,
-        |_| {},
+        ClientIdSource::SocketAddr,
     )
     .await;
     let channel = Channel::from_shared(format!("http://{}", handle.address()))
@@ -205,7 +250,7 @@ fn reader_with_view_function() -> (MockGrpcStateReader, String) {
 /// serving the request would stall every other request until it ended.
 #[tokio::test(flavor = "current_thread")]
 async fn a_simulation_does_not_run_on_the_thread_serving_requests() {
-    let executor = Arc::new(SimulationExecutor::new());
+    let executor = Arc::new(SimulationExecutor::new(2));
     let (_handle, mut client) = connect(executor.clone()).await;
 
     assert_eq!(
@@ -221,11 +266,15 @@ async fn a_simulation_does_not_run_on_the_thread_serving_requests() {
     );
 }
 
-/// A simulation that panics fails its own item with `INTERNAL`, and the
-/// server goes on to serve the other items and the next request.
+/// A simulation that panics fails its own item with `INTERNAL` and gives its
+/// permit back, and the server goes on to serve the other items and the next
+/// request.
 #[tokio::test(flavor = "current_thread")]
 async fn a_panicking_simulation_fails_its_item_and_the_server_keeps_serving() {
-    let (_handle, mut client) = connect(Arc::new(PanickingExecutor)).await;
+    let executor = Arc::new(PanickingExecutor {
+        permits: Arc::new(Semaphore::new(1)),
+    });
+    let (_handle, mut client) = connect(executor.clone()).await;
 
     for n in [2, 1] {
         let results = client
@@ -249,12 +298,13 @@ async fn a_panicking_simulation_fails_its_item_and_the_server_keeps_serving() {
             );
         }
     }
+    assert_eq!(executor.permits.available_permits(), 1);
 }
 
 /// As above, for a view function call, which runs as a simulation too.
 #[tokio::test(flavor = "current_thread")]
 async fn a_view_function_call_does_not_run_on_the_thread_serving_requests() {
-    let executor = Arc::new(SimulationExecutor::new());
+    let executor = Arc::new(SimulationExecutor::new(1));
     let (reader, function) = reader_with_view_function();
     let (_handle, mut client) = connect_with_reader(executor.clone(), reader).await;
 
@@ -281,4 +331,44 @@ async fn a_view_function_call_does_not_run_on_the_thread_serving_requests() {
         threads[0], serving_thread,
         "a view function call ran on the thread serving requests"
     );
+}
+
+#[tokio::test]
+async fn a_simulation_without_a_permit_is_refused_without_an_error_weight() {
+    let executor = Arc::new(SimulationExecutor::new(0));
+    let (_handle, mut client) = connect(executor.clone()).await;
+
+    assert_eq!(
+        simulate(&mut client, 2).await.unwrap(),
+        [Code::ResourceExhausted, Code::ResourceExhausted]
+    );
+    assert!(executor.threads.lock().unwrap().is_empty());
+    // The error policy blocks the client on its first client error, so the
+    // refusals above must not have counted as one.
+    assert_eq!(
+        simulate(&mut client, 1).await.unwrap(),
+        [Code::ResourceExhausted]
+    );
+}
+
+#[tokio::test]
+async fn a_simulation_is_refused_while_another_runs_and_served_after_it_ends() {
+    let executor = Arc::new(SimulationExecutor::new(1));
+    let (open_gate, gate) = mpsc::channel();
+    *executor.gate.lock().unwrap() = Some(gate);
+    let (_handle, mut client) = connect(executor.clone()).await;
+
+    let first = tokio::spawn({
+        let mut client = client.clone();
+        async move { simulate(&mut client, 1).await }
+    });
+    executor.started.notified().await;
+    assert_eq!(
+        simulate(&mut client, 1).await.unwrap(),
+        [Code::ResourceExhausted]
+    );
+
+    open_gate.send(()).unwrap();
+    assert_eq!(first.await.unwrap().unwrap(), [Code::Internal]);
+    assert_eq!(simulate(&mut client, 1).await.unwrap(), [Code::Internal]);
 }

@@ -130,6 +130,10 @@ impl TransactionExecutorTrait for TransactionExecutor {
         self.simulacrum.simulate_transaction(transaction, checks)
     }
 
+    fn try_acquire_simulation_permit(&self) -> Option<Box<dyn Send + Sync>> {
+        Some(Box::new(()))
+    }
+
     /// Wait for the given transactions to be included in a checkpoint.
     ///
     /// Returns a mapping from transaction digest to
