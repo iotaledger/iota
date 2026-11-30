@@ -1400,19 +1400,22 @@ def save_validator_logs(
         dest = log_dir / f"{prefix}-validator-{i}{suffix}.log"
         cmd = ["docker", "logs", f"validator-{i}"]
         mode = "w"
+        key = f"{prefix}-{i}"
+        # Capture before reading: lines that race the read are re-fetched
+        # next time (an overlapping line is better than a lost one).
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         if latest:
-            key = f"{prefix}-{i}"
             since = _LAST_LOG_SAVE.get(key)
-            # Capture before reading: lines that race the read are re-fetched
-            # next time (an overlapping line is better than a lost one).
-            _LAST_LOG_SAVE[key] = datetime.now(timezone.utc).strftime(
-                "%Y-%m-%dT%H:%M:%S.%fZ"
-            )
             if since is not None:
                 cmd = ["docker", "logs", "--since", since, f"validator-{i}"]
                 mode = "a"
         with dest.open(mode) as fh:
-            subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT, check=False)
+            result = subprocess.run(
+                cmd, stdout=fh, stderr=subprocess.STDOUT, check=False
+            )
+        # A failed read keeps the old instant, so the next save re-reads the gap.
+        if latest and result.returncode == 0:
+            _LAST_LOG_SAVE[key] = now
 
 
 def compose_down(compose_file: str, env_file: str | None, network_dir: Path) -> None:
@@ -1469,6 +1472,19 @@ if __name__ == "__main__":
                         (log_dir / "experiment-20260605-120000-validator-2.log")
                         .exists()
                     )
+
+        def test_failed_log_read_keeps_previous_since(self) -> None:
+            with mock.patch.object(subprocess, "run") as run_mock:
+                with tempfile.TemporaryDirectory() as tmp:
+                    log_dir = Path(tmp)
+                    run_mock.return_value = subprocess.CompletedProcess([], 0)
+                    save_validator_logs(log_dir, 1, prefix="gap")
+                    first_since = _LAST_LOG_SAVE["gap-1"]
+                    run_mock.return_value = subprocess.CompletedProcess([], 1)
+                    save_validator_logs(log_dir, 1, prefix="gap")
+                    save_validator_logs(log_dir, 1, prefix="gap")
+                    cmd = run_mock.call_args.args[0]
+                    self.assertEqual(cmd[cmd.index("--since") + 1], first_since)
 
         def test_requested_iota_spammer_must_exist(self) -> None:
             with tempfile.TemporaryDirectory() as tmp:
