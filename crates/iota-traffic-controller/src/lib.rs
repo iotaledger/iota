@@ -1216,6 +1216,25 @@ mod tests {
         }
     }
 
+    /// A client that no allow rule serves is limited through its checked
+    /// client: it is refused while a reservation holds its whole balance.
+    #[tokio::test]
+    async fn a_checked_client_without_an_allow_rule_is_refused_over_its_balance() {
+        let controller = gas_limited(false, vec![]);
+        let checked_client = controller
+            .check(&Some(CLIENT), &None)
+            .expect("the traffic controller serves the client");
+        assert!(!checked_client.is_allowed());
+        let _held = checked_client
+            .reserve_simulation_gas()
+            .unwrap()
+            .expect("the limit is on");
+        assert!(
+            checked_client.reserve_simulation_gas().is_err(),
+            "the reservation holds the whole balance"
+        );
+    }
+
     /// The addresses of one IPv6 prefix of `ipv6-prefix-len` bits share one
     /// balance.
     #[tokio::test]
