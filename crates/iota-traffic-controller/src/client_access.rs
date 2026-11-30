@@ -601,18 +601,21 @@ impl ClientAccessManager {
     ///
     /// If an access rule is neither an IP address nor a CIDR network, if it
     /// has host bits set, if a network is both an allow rule and a deny rule,
-    /// if a blocklist TTL exceeds [`MAX_BLOCKLIST_TTL_SEC`], or if the IPv6
-    /// prefix length is not between [`MIN_IPV6_PREFIX_LEN`] and 128.
+    /// if a forwarder is a network of prefix length 0, if a blocklist TTL
+    /// exceeds [`MAX_BLOCKLIST_TTL_SEC`], or if the IPv6 prefix length is not
+    /// between [`MIN_IPV6_PREFIX_LEN`] and 128.
     pub(crate) fn new(
         policy_config: &PolicyConfig,
         metrics: Arc<TrafficControllerMetrics>,
     ) -> Self {
         metrics.dry_run_enabled.set(policy_config.dry_run as i64);
-        let parse = |list: &str, rules: &[String]| {
+        let parse = |list: &str,
+                     rules: &[String],
+                     parse_rule: fn(&str) -> Result<IpNet, String>| {
             rules
                 .iter()
                 .map(|rule| {
-                    parse_access_rule(rule).unwrap_or_else(|err| {
+                    parse_rule(rule).unwrap_or_else(|err| {
                         fatal!(
                             "Invalid traffic control config: access rule {rule:?} in access-rules.{list}: {err}"
                         )
@@ -622,10 +625,10 @@ impl ClientAccessManager {
         };
         let access_rules = &policy_config.access_rules;
         let rules = RuleSet {
-            allow: parse("allow", &access_rules.allow),
-            deny: parse("deny", &access_rules.deny),
+            allow: parse("allow", &access_rules.allow, parse_access_rule),
+            deny: parse("deny", &access_rules.deny, parse_access_rule),
             default: access_rules.default,
-            forwarders: parse("forwarders", &access_rules.forwarders),
+            forwarders: parse("forwarders", &access_rules.forwarders, parse_forwarder),
             dry_run: policy_config.dry_run,
         };
         if let Some(network) = rules.network_in_both_lists() {
@@ -1036,6 +1039,21 @@ impl ClientAccessManager {
             }
         }
     }
+}
+
+/// Parses a forwarder as [`parse_access_rule`] parses an access rule. Refuses a
+/// network of prefix length 0, since it matches every client, and every client
+/// could then name any user.
+fn parse_forwarder(rule: &str) -> Result<IpNet, String> {
+    let network = parse_access_rule(rule)?;
+    if network.prefix_len() == 0 {
+        return Err(
+            "a network of prefix length 0 matches every client, so every client could name \
+             any user"
+                .to_string(),
+        );
+    }
+    Ok(network)
 }
 
 /// Parses an access rule: an IP address, or a network in CIDR notation. The
@@ -2114,6 +2132,27 @@ mod tests {
     #[should_panic(expected = "access rule \"not-an-address\" in access-rules.forwarders")]
     async fn an_invalid_forwarder_stops_the_node() {
         manager(with_forwarders(&["not-an-address"]));
+    }
+
+    /// `::ffff:0:0/96` is the IPv4-mapped form of `0.0.0.0/0`.
+    #[tokio::test]
+    async fn a_forwarder_that_matches_every_client_stops_the_node() {
+        for rule in ["0.0.0.0/0", "::/0", "::ffff:0:0/96"] {
+            let panic = std::panic::catch_unwind(|| manager(with_forwarders(&[rule])))
+                .err()
+                .unwrap_or_else(|| panic!("the forwarder {rule} did not stop the node"));
+            let message = panic.downcast_ref::<String>().unwrap();
+            assert!(
+                message.contains(&format!(
+                    "access rule \"{rule}\" in access-rules.forwarders: a network of prefix \
+                     length 0 matches every client"
+                )),
+                "{message}"
+            );
+        }
+        for rule in ["0.0.0.0/1", "::/1", "::ffff:0:0/97"] {
+            manager(with_forwarders(&[rule]));
+        }
     }
 
     #[tokio::test]
