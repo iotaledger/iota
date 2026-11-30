@@ -82,7 +82,7 @@ pub async fn start(
         &pg_indexer_store,
         verified_epoch_info,
         snapshot_chain_id,
-        restore_store.into_smart_account_ids(),
+        restore_store.into_key_field_ids(),
     )
     .await?;
 

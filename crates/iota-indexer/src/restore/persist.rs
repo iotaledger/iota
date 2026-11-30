@@ -15,11 +15,13 @@ use diesel::{
 use downcast::Any;
 use fastcrypto::hash::{HashFunction, Sha3_256};
 use iota_core::authority::authority_store_tables::LiveObject as SnapshotObject;
-use iota_sdk_types::{MoveStruct, ObjectId};
+use iota_sdk_types::{MoveStruct, ObjectId, TypeTag};
 use iota_snapshot::{FileMetadata, VerifiedEpochInfo, reader::LiveObjectIter, restore::Restore};
 use iota_storage::SHA3_BYTES;
 use iota_types::{
-    digests::ChainIdentifier, iota_system_state::IotaSystemStateTrait, object::Object,
+    account_abstraction::builtin_authenticator_functions::PublicKeyFieldName,
+    digests::ChainIdentifier, dynamic_field::derive_dynamic_field_id,
+    iota_system_state::IotaSystemStateTrait, object::Object,
 };
 use itertools::Itertools;
 use strum::IntoEnumIterator;
@@ -74,64 +76,63 @@ impl ObjectDerivedData {
 }
 
 /// What one snapshot partition adds to `smart_account_keys`.
-///
-/// A key field and its parent can be in different partitions, so every key
-/// field is written as a row right away, and the rows whose parent is not a
-/// `SmartAccount` are deleted once every partition is inserted.
-#[derive(Default)]
-struct PartitionSmartAccountKeys {
-    /// A row for every key field in the partition, whoever its parent is.
-    key_field_rows: Vec<StoredSmartAccountKey>,
-    /// The id of every `SmartAccount` in the partition. Rows whose
-    /// `account_id` is in no partition's list are deleted at the end.
-    smart_account_ids: Vec<ObjectId>,
-}
+type PartitionSmartAccountKeys = (Vec<StoredSmartAccountKey>, Vec<ObjectId>);
 
-impl PartitionSmartAccountKeys {
-    fn from_objects<'a>(
-        objects: impl IntoIterator<Item = &'a Object>,
-    ) -> Result<Self, IndexerError> {
-        let key_field_tag = public_key_field_tag();
-        let smart_account_tag = smart_account_tag();
-        let mut partition = Self::default();
-        for object in objects {
-            let Some(tag) = object.data.as_opt_struct().map(MoveStruct::struct_tag) else {
-                continue;
-            };
-            if *tag == smart_account_tag {
-                partition.smart_account_ids.push(object.id());
-            } else if *tag == key_field_tag {
-                partition
-                    .key_field_rows
-                    .push(StoredSmartAccountKey::from_key_field(object)?);
-            }
+/// Returns, for one snapshot partition, a row for every key field, whoever
+/// its parent is, and the id of the key field of every `SmartAccount`.
+///
+/// A key field and its parent can live in different partitions, so the
+/// restore writes every row up front and, once all partitions are inserted,
+/// deletes the rows whose `object_id` is not the key field of a `SmartAccount`.
+fn smart_account_keys_of_partition<'a>(
+    objects: impl IntoIterator<Item = &'a Object>,
+) -> Result<PartitionSmartAccountKeys, IndexerError> {
+    let key_field_tag = public_key_field_tag();
+    let smart_account_tag = smart_account_tag();
+    let name_tag = TypeTag::from(PublicKeyFieldName::tag());
+    let name_bytes = PublicKeyFieldName::default().to_bcs_bytes();
+    let mut rows = Vec::new();
+    let mut key_field_ids = Vec::new();
+    for object in objects {
+        let Some(tag) = object.data.as_opt_struct().map(MoveStruct::struct_tag) else {
+            continue;
+        };
+        if *tag == smart_account_tag {
+            key_field_ids.push(derive_dynamic_field_id(
+                object.id(),
+                &name_tag,
+                &name_bytes,
+            )?);
+        } else if *tag == key_field_tag {
+            rows.push(StoredSmartAccountKey::from_key_field(object)?);
         }
-        Ok(partition)
     }
+    Ok((rows, key_field_ids))
 }
 
 /// Inserts the snapshot partitions through `store`.
 ///
 /// Every key field is written to `smart_account_keys` with its partition, and
-/// the `SmartAccount` ids are collected across partitions, so the rows of
-/// other parents can be deleted once every partition is inserted.
+/// the key field ids of the `SmartAccount`s are collected across partitions,
+/// so the rows of other parents can be deleted once every partition is
+/// inserted.
 pub(crate) struct RestoreStore<'a> {
     store: &'a PgIndexerStore,
-    smart_account_ids: Mutex<HashSet<ObjectId>>,
+    key_field_ids: Mutex<HashSet<ObjectId>>,
 }
 
 impl<'a> RestoreStore<'a> {
     pub(crate) fn new(store: &'a PgIndexerStore) -> Self {
         Self {
             store,
-            smart_account_ids: Mutex::default(),
+            key_field_ids: Mutex::default(),
         }
     }
 
-    /// Returns the ids of the `SmartAccount`s of the snapshot. Shall be
-    /// called after every partition was inserted.
-    pub(crate) fn into_smart_account_ids(self) -> Vec<ObjectId> {
-        self.smart_account_ids.into_inner().into_iter().collect()
+    /// Returns the key field ids of the `SmartAccount`s of the snapshot.
+    /// Shall be called after every partition was inserted.
+    pub(crate) fn into_key_field_ids(self) -> Vec<ObjectId> {
+        self.key_field_ids.into_inner().into_iter().collect()
     }
 }
 
@@ -142,38 +143,30 @@ impl Restore for RestoreStore<'_> {
         bytes: Bytes,
         expected_checksum: &[u8; SHA3_BYTES],
     ) -> anyhow::Result<()> {
-        let PartitionSmartAccountKeys {
-            key_field_rows,
-            smart_account_ids,
-        } = self
+        let (rows, key_field_ids) = self
             .store
             .insert_partition(file_metadata, bytes, expected_checksum)
             .await?;
-        if !key_field_rows.is_empty() {
+        if !rows.is_empty() {
             self.store
-                .execute_in_blocking_worker(move |this| {
-                    this.persist_smart_account_keys_chunk(key_field_rows)
-                })
+                .execute_in_blocking_worker(move |this| this.persist_smart_account_keys_chunk(rows))
                 .await?;
         }
-        self.smart_account_ids
-            .lock()
-            .await
-            .extend(smart_account_ids);
+        self.key_field_ids.lock().await.extend(key_field_ids);
         Ok(())
     }
 }
 
 impl PgIndexerStore {
-    /// Inserts one snapshot partition and returns what it adds to
-    /// `smart_account_keys`.
+    /// Inserts one snapshot partition and returns its `smart_account_keys`
+    /// rows and the key field ids of its `SmartAccount`s.
     async fn insert_partition(
         &self,
         file_metadata: FileMetadata,
         bytes: Bytes,
         expected_checksum: &[u8; SHA3_BYTES],
     ) -> anyhow::Result<PartitionSmartAccountKeys> {
-        let mut derived_data = ObjectDerivedData::default();
+        let mut derived_data: ObjectDerivedData = ObjectDerivedData::default();
         let partition = LiveObjectIter::new(&file_metadata, bytes)?.scan(
             &mut derived_data,
             |derived_data, snapshot_object| {
@@ -199,9 +192,8 @@ impl PgIndexerStore {
                 file_metadata.part_num
             );
         }
-        let smart_account_keys = PartitionSmartAccountKeys::from_objects(
-            chunks.iter().flatten().map(LiveObject::object),
-        )?;
+        let smart_account_keys =
+            smart_account_keys_of_partition(chunks.iter().flatten().map(LiveObject::object))?;
 
         let (live_chunks, checkpointed_chunks): (Vec<_>, Vec<_>) = chunks
             .into_iter()
@@ -315,13 +307,13 @@ async fn populate_chain_id(store: &PgIndexerStore, chain_id: ChainIdentifier) ->
         .await
 }
 
-/// Deletes from `smart_account_keys` the rows whose `account_id` is not a
-/// `SmartAccount`.
+/// Deletes from `smart_account_keys` the rows whose `object_id` is not in
+/// `key_field_ids`, the key fields of the `SmartAccount`s.
 async fn delete_keys_of_other_parents(
     store: &PgIndexerStore,
-    smart_account_ids: Vec<ObjectId>,
+    key_field_ids: Vec<ObjectId>,
 ) -> IndexerResult<()> {
-    let ids = smart_account_ids
+    let ids = key_field_ids
         .iter()
         .map(|id| id.as_bytes().to_vec())
         .collect::<Vec<_>>();
@@ -333,7 +325,7 @@ async fn delete_keys_of_other_parents(
                 |conn| {
                     diesel::sql_query(
                         "DELETE FROM smart_account_keys
-                        WHERE account_id NOT IN (SELECT UNNEST($1::BYTEA[]))",
+                        WHERE object_id NOT IN (SELECT UNNEST($1::BYTEA[]))",
                     )
                     .bind::<Array<Bytea>, _>(&ids)
                     .execute(conn)
@@ -431,7 +423,7 @@ pub(crate) async fn populate_remaining_tables(
     store: &PgIndexerStore,
     verified_epoch_info: VerifiedEpochInfo,
     snapshot_chain_id: ChainIdentifier,
-    smart_account_ids: Vec<ObjectId>,
+    key_field_ids: Vec<ObjectId>,
 ) -> IndexerResult<()> {
     let snapshot_epoch_boundary = verified_epoch_info.snapshot_entry();
     let sync_watermark = IndexedCheckpoint::from_iota_checkpoint(
@@ -449,7 +441,7 @@ pub(crate) async fn populate_remaining_tables(
         populate_chain_id(store, snapshot_chain_id),
         store.persist_checkpoints(vec![sync_watermark]),
         restore_partitions(store, next_epoch, next_epoch_start_tx),
-        delete_keys_of_other_parents(store, smart_account_ids),
+        delete_keys_of_other_parents(store, key_field_ids),
     )?;
     tokio::try_join!(
         populate_protocol_and_feature_flags(store, snapshot_chain_id),
@@ -536,9 +528,19 @@ mod tests {
         )
     }
 
-    /// The key fields 0x1a of a `SmartAccount` 0xf3 and 0x2c of a `Holder`
-    /// 0xe0 in a first partition, and the two parents in a later one. Returns
-    /// both partitions and the row of the key field of the `SmartAccount`.
+    /// The key field id of the object `parent_id`, as the chain derives it.
+    fn key_field_id(parent_id: ObjectId) -> ObjectId {
+        derive_dynamic_field_id(
+            parent_id,
+            &TypeTag::from(PublicKeyFieldName::tag()),
+            &PublicKeyFieldName::default().to_bcs_bytes(),
+        )
+        .unwrap()
+    }
+
+    /// The key fields of a `SmartAccount` 0xf3 and of a `Holder` 0xe0 in a
+    /// first partition, and the two parents in a later one. Returns what each
+    /// partition yields and the row of the key field of the `SmartAccount`.
     fn keys_and_parents_in_two_partitions()
     -> ([PartitionSmartAccountKeys; 2], StoredSmartAccountKey) {
         let holder_type = StructTag::new(
@@ -547,28 +549,29 @@ mod tests {
             Identifier::from_static("Holder"),
             vec![],
         );
-        let account_key = key_field(id("0x1a"), id("0xf3"));
-        let holder_key = key_field(id("0x2c"), id("0xe0"));
+        let account_key = key_field(key_field_id(id("0xf3")), id("0xf3"));
+        let holder_key = key_field(key_field_id(id("0xe0")), id("0xe0"));
         let account = parent(smart_account_tag(), id("0xf3"));
         let holder = parent(holder_type, id("0xe0"));
 
-        let first = PartitionSmartAccountKeys::from_objects([&account_key, &holder_key]).unwrap();
-        let second = PartitionSmartAccountKeys::from_objects([&holder, &account]).unwrap();
+        let first = smart_account_keys_of_partition([&account_key, &holder_key]).unwrap();
+        let second = smart_account_keys_of_partition([&holder, &account]).unwrap();
         let expected = StoredSmartAccountKey::from_key_field(&account_key).unwrap();
         ([first, second], expected)
     }
 
     /// The key fields arrive in one partition and their parents in a later
-    /// one. Every key field gets a row, and only the `SmartAccount` yields its
-    /// id.
+    /// one. Every key field gets a row, and only the `SmartAccount` yields the
+    /// id of its key field.
     #[test]
-    fn every_key_field_gets_a_row_and_only_accounts_yield_their_id() {
-        let ([first, second], expected) = keys_and_parents_in_two_partitions();
-        assert_eq!(first.key_field_rows.len(), 2);
-        assert!(first.key_field_rows.contains(&expected));
-        assert!(first.smart_account_ids.is_empty());
-        assert!(second.key_field_rows.is_empty());
-        assert_eq!(second.smart_account_ids, vec![id("0xf3")]);
+    fn every_key_field_gets_a_row_and_only_accounts_yield_a_key_field_id() {
+        let ([(first_rows, first_ids), (second_rows, second_ids)], expected) =
+            keys_and_parents_in_two_partitions();
+        assert_eq!(first_rows.len(), 2);
+        assert!(first_rows.contains(&expected));
+        assert!(first_ids.is_empty());
+        assert!(second_rows.is_empty());
+        assert_eq!(second_ids, vec![key_field_id(id("0xf3"))]);
     }
 
     /// After every partition wrote its key fields, the rows of the key fields
@@ -588,17 +591,15 @@ mod tests {
         TestDatabase::new(url).reset_db();
         let ([first, second], expected) = keys_and_parents_in_two_partitions();
 
-        let mut smart_account_ids = Vec::new();
-        for partition in [first, second] {
+        let mut key_field_ids = Vec::new();
+        for (rows, ids) in [first, second] {
             store
-                .execute_in_blocking_worker(move |this| {
-                    this.persist_smart_account_keys_chunk(partition.key_field_rows)
-                })
+                .execute_in_blocking_worker(move |this| this.persist_smart_account_keys_chunk(rows))
                 .await
                 .unwrap();
-            smart_account_ids.extend(partition.smart_account_ids);
+            key_field_ids.extend(ids);
         }
-        delete_keys_of_other_parents(&store, smart_account_ids)
+        delete_keys_of_other_parents(&store, key_field_ids)
             .await
             .unwrap();
 
