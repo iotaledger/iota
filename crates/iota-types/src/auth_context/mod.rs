@@ -77,7 +77,10 @@ pub struct AuthContext {
     /// The BCS-serialized `Transaction` bytes.
     tx_data_bytes: Vec<u8>,
     /// The signing digest of the transaction, computed from `tx_data_bytes`
-    /// by the first call to [`Self::tx_signing_digest`].
+    /// by the first call to [`Self::tx_signing_digest`]. It is not
+    /// serialized, but it counts in `==`: a context whose digest was computed
+    /// differs from the same context whose digest was not.
+    #[serde(skip)]
     tx_signing_digest: Option<SigningDigest>,
 }
 
@@ -424,6 +427,16 @@ mod tests {
     fn auth_context_to_bcs_bytes_is_deterministic() {
         let ctx = AuthContext::new_for_testing();
         assert_eq!(ctx.to_bcs_bytes(), ctx.to_bcs_bytes());
+    }
+
+    #[test]
+    fn auth_context_to_bcs_bytes_leaves_out_tx_signing_digest() {
+        let mut ctx = AuthContext::new_for_testing();
+        let bytes_before = ctx.to_bcs_bytes();
+
+        ctx.tx_signing_digest();
+
+        assert_eq!(ctx.to_bcs_bytes(), bytes_before);
     }
 
     #[test]
