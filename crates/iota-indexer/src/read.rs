@@ -44,7 +44,7 @@ use iota_sdk_types::{
 use iota_transaction_builder::DataReader;
 use iota_types::{
     balance::Supply,
-    base_types::VersionNumber,
+    base_types::{ObjectIdParseError, VersionNumber},
     coin::TreasuryCap,
     coin_manager::CoinManager,
     committee::EpochId,
@@ -94,7 +94,7 @@ use crate::{
     schema::{
         address_metrics, addresses, chain_identifier, checkpoints, display, epochs, events,
         objects, objects_version, optimistic_transactions, packages, pruner_cp_watermark,
-        transactions, tx_global_order,
+        smart_account_keys, transactions, tx_global_order,
     },
     store::{diesel_macro::*, package_resolver::IndexerStorePackageResolver},
     types::{IndexerResult, OwnerType},
@@ -2312,6 +2312,43 @@ impl IndexerReader {
             this.get_dynamic_fields_raw(parent_object_id, cursor, limit)
         })
         .await
+    }
+
+    pub async fn get_smart_accounts_in_blocking_task(
+        &self,
+        key_id: Vec<u8>,
+        cursor: Option<ObjectId>,
+        limit: usize,
+    ) -> Result<Vec<ObjectId>, IndexerError> {
+        self.spawn_blocking(move |this| this.get_smart_accounts(key_id, cursor, limit))
+            .await
+    }
+
+    fn get_smart_accounts(
+        &self,
+        key_id: Vec<u8>,
+        cursor: Option<ObjectId>,
+        limit: usize,
+    ) -> Result<Vec<ObjectId>, IndexerError> {
+        let account_ids: Vec<Vec<u8>> = read_only_blocking!(&self.pool, |conn| {
+            let mut query = smart_account_keys::table
+                .filter(smart_account_keys::key_id.eq(key_id))
+                .select(smart_account_keys::account_id)
+                .order(smart_account_keys::account_id.asc())
+                .limit(limit as i64)
+                .into_boxed();
+            if let Some(cursor) = cursor {
+                query = query.filter(smart_account_keys::account_id.gt(cursor.as_bytes().to_vec()));
+            }
+            query.load::<Vec<u8>>(conn)
+        })?;
+        account_ids
+            .into_iter()
+            .map(|id| {
+                ObjectId::from_bytes(id)
+                    .map_err(|_| IndexerError::ObjectIdParse(ObjectIdParseError::TryFromSlice))
+            })
+            .collect()
     }
 
     fn get_dynamic_fields_raw(

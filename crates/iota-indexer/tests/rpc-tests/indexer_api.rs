@@ -21,12 +21,15 @@ use iota_json_rpc_types::{
 };
 use iota_sdk_crypto::simple::SimpleKeypair;
 use iota_sdk_types::{
-    Address, Command, Identifier, ObjectId, StructTag, Transaction, TransactionDigest, TypeTag,
+    Address, Command, Digest, Identifier, ObjectId, ObjectReference, StructTag, Transaction,
+    TransactionDigest, TypeTag,
 };
 use iota_test_transaction_builder::{TestTransactionBuilder, split_coin_equal_tx};
 use iota_types::{
     crypto::{AccountPrivateKey, get_key_pair},
     dynamic_field::DynamicFieldName,
+    effects::TransactionEffectsAPI,
+    move_package::derive_package_metadata_id,
     programmable_transaction_builder::ProgrammableTransactionBuilder,
     quorum_driver_types::ExecuteTransactionRequestType,
     transaction::{CallArg, TransactionAPI},
@@ -36,6 +39,11 @@ use itertools::Itertools;
 use jsonrpsee::{core::ClientError, http_client::HttpClient, types::error::INVALID_PARAMS_CODE};
 use move_core_types::annotated_value::MoveValue;
 use rstest::rstest;
+use test_cluster::smart_account::{
+    CUSTOM_AUTHENTICATOR_FUNCTION, CUSTOM_AUTHENTICATOR_MODULE, chain_identifier,
+    create_account_tx, created_account, custom_authenticator_package_path, ed25519_key, key_id,
+    rotate_public_key, rotate_to_custom_authenticator,
+};
 
 use crate::{
     coin_api::execute_move_call,
@@ -2228,5 +2236,179 @@ fn get_owned_objects_matches_struct_type_exactly() {
                 .await
                 .is_empty()
         );
+    })
+}
+
+/// Returns the `key_id` of `key` in the form `getSmartAccounts` takes it.
+fn key_digest(key: &SimpleKeypair) -> Digest {
+    Digest::new(key_id(&key.public_key()))
+}
+
+/// Creates a `SmartAccount` with `key` attached, sent by a fresh funded
+/// address, and waits for the indexer to index it.
+async fn create_account(setup: &ApiTestSetup, key: &SimpleKeypair) -> ObjectReference {
+    let ApiTestSetup {
+        cluster,
+        store,
+        client,
+        ..
+    } = setup;
+    let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
+    let rgp = cluster.get_reference_gas_price().await;
+    let gas = cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), sender)
+        .await;
+    let tx = create_account_tx(&chain_identifier(cluster), sender, gas, rgp, key);
+    let effects = cluster
+        .execute_transaction(to_sender_signed_transaction(tx, &sender_key))
+        .await;
+    indexer_wait_for_transaction(*effects.transaction_digest(), store, client).await;
+    created_account(&effects)
+}
+
+/// Publishes the test package with an authenticator that is not the built-in
+/// one, sent by a fresh funded address, waits for the indexer to index it, and
+/// returns the package id.
+async fn publish_custom_authenticator(setup: &ApiTestSetup) -> ObjectId {
+    let ApiTestSetup {
+        cluster,
+        store,
+        client,
+        ..
+    } = setup;
+    let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
+    let rgp = cluster.get_reference_gas_price().await;
+    let gas = cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), sender)
+        .await;
+    let publish = TestTransactionBuilder::new(sender, gas, rgp)
+        .publish(custom_authenticator_package_path())
+        .build();
+    let effects = cluster
+        .execute_transaction(to_sender_signed_transaction(publish, &sender_key))
+        .await;
+    indexer_wait_for_transaction(*effects.transaction_digest(), store, client).await;
+    // The publish also creates the package metadata, so the package is the
+    // created object whose metadata is created too.
+    let created = effects
+        .created()
+        .iter()
+        .map(|created| created.reference().object_id)
+        .collect::<Vec<_>>();
+    created
+        .iter()
+        .copied()
+        .find(|id| created.contains(&derive_package_metadata_id(*id)))
+        .expect("the transaction publishes a package")
+}
+
+/// Two accounts with the same key are paged by id, one per page.
+#[test]
+fn get_smart_accounts_pages_by_account_id() -> Result<(), anyhow::Error> {
+    let setup = ApiTestSetup::get_or_init();
+    let ApiTestSetup {
+        runtime, client, ..
+    } = setup;
+
+    runtime.block_on(async move {
+        let key = ed25519_key(10);
+        let mut accounts = [
+            create_account(setup, &key).await.object_id,
+            create_account(setup, &key).await.object_id,
+        ];
+        accounts.sort();
+        let [first, second] = accounts;
+
+        let page = client
+            .get_smart_accounts(key_digest(&key), None, Some(1))
+            .await?;
+        assert_eq!(page.data, vec![first]);
+        assert_eq!(page.next_cursor, Some(first));
+        assert!(page.has_next_page);
+
+        let page = client
+            .get_smart_accounts(key_digest(&key), page.next_cursor, None)
+            .await?;
+        assert_eq!(page.data, vec![second]);
+        assert_eq!(page.next_cursor, Some(second));
+        assert!(!page.has_next_page);
+        Ok(())
+    })
+}
+
+/// Rotating the key moves the account from the old key to the new one.
+#[test]
+fn get_smart_accounts_follows_a_key_rotation() -> Result<(), anyhow::Error> {
+    let setup = ApiTestSetup::get_or_init();
+    let ApiTestSetup {
+        runtime,
+        cluster,
+        store,
+        client,
+    } = setup;
+
+    runtime.block_on(async move {
+        let key = ed25519_key(11);
+        let new_key = ed25519_key(12);
+        let account = create_account(setup, &key).await;
+        let page = client
+            .get_smart_accounts(key_digest(&new_key), None, None)
+            .await?;
+        assert_eq!(page.data, vec![]);
+
+        let effects =
+            rotate_public_key(cluster, &chain_identifier(cluster), account, &key, &new_key).await;
+        indexer_wait_for_transaction(*effects.transaction_digest(), store, client).await;
+
+        let page = client
+            .get_smart_accounts(key_digest(&key), None, None)
+            .await?;
+        assert_eq!(page.data, vec![]);
+        let page = client
+            .get_smart_accounts(key_digest(&new_key), None, None)
+            .await?;
+        assert_eq!(page.data, vec![account.object_id]);
+        Ok(())
+    })
+}
+
+/// Switching the account to a custom authenticator detaches its key.
+#[test]
+fn get_smart_accounts_omits_a_detached_key() -> Result<(), anyhow::Error> {
+    let setup = ApiTestSetup::get_or_init();
+    let ApiTestSetup {
+        runtime,
+        cluster,
+        store,
+        client,
+    } = setup;
+
+    runtime.block_on(async move {
+        let key = ed25519_key(13);
+        let account = create_account(setup, &key).await;
+        let page = client
+            .get_smart_accounts(key_digest(&key), None, None)
+            .await?;
+        assert_eq!(page.data, vec![account.object_id]);
+
+        let package_id = publish_custom_authenticator(setup).await;
+        let effects = rotate_to_custom_authenticator(
+            cluster,
+            account,
+            &key,
+            package_id,
+            CUSTOM_AUTHENTICATOR_MODULE,
+            CUSTOM_AUTHENTICATOR_FUNCTION,
+        )
+        .await;
+        indexer_wait_for_transaction(*effects.transaction_digest(), store, client).await;
+
+        let page = client
+            .get_smart_accounts(key_digest(&key), None, None)
+            .await?;
+        assert_eq!(page.data, vec![]);
+        assert_eq!(page.next_cursor, None);
+        assert!(!page.has_next_page);
+        Ok(())
     })
 }
