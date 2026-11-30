@@ -458,7 +458,8 @@ pub enum DefaultAction {
 /// request, for the rules and every policy, and does not count the forwarder.
 /// The header is ignored from any other client. A forwarder's request without
 /// exactly one such header holding an IP address is the forwarder's own.
-/// Validators do not apply `forwarders`.
+/// Validators do not apply `forwarders`, and a validator does not start with
+/// them set.
 ///
 /// ```yaml
 /// access-rules:

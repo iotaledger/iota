@@ -938,8 +938,9 @@ impl NodeConfig {
     /// start and ignore part of the config.
     pub fn validate(&self) -> Result<()> {
         // The settings a validator must not carry: it never starts the gRPC
-        // server, it serves no simulations, and snapshot publication is a
-        // fullnode role.
+        // server, it serves no simulations, snapshot publication is a fullnode
+        // role, and only the APIs of a fullnode take the user that a forwarder
+        // names.
         if self.is_validator() {
             if self.enable_grpc_api {
                 anyhow::bail!(
@@ -966,6 +967,16 @@ impl NodeConfig {
                     "`state-snapshot-write-config.object-store-config` is set, but snapshot \
                      upload is only supported on fullnodes; remove the setting or move the \
                      upload to a fullnode"
+                );
+            }
+            if self
+                .policy_config
+                .as_ref()
+                .is_some_and(|policy_config| !policy_config.access_rules.forwarders.is_empty())
+            {
+                anyhow::bail!(
+                    "`policy-config.access-rules.forwarders` is set, but validators do not apply \
+                     forwarders; remove the setting or move the forwarders to a fullnode"
                 );
             }
         }
@@ -2191,6 +2202,21 @@ mod tests {
         // The same config is valid for a fullnode.
         config.consensus_config = None;
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_forwarders_on_a_validator() {
+        let mut config = template_config();
+        config
+            .policy_config
+            .get_or_insert_with(PolicyConfig::default)
+            .access_rules
+            .forwarders = vec!["10.0.0.5".to_string()];
+        config.validate().unwrap();
+
+        config.consensus_config = Some(consensus_config());
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("validators do not apply forwarders"), "{err}");
     }
 
     #[test]
