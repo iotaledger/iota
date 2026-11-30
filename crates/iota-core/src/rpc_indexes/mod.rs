@@ -178,6 +178,11 @@ pub struct RpcIndexesStore {
     /// The index watermark when the store was opened. Checkpoints up to it
     /// are in the store already, and executing them again stages nothing.
     indexed_at_open: Option<CheckpointSequenceNumber>,
+    /// Whether `display` holds every checkpoint indexed so far, so each
+    /// checkpoint indexed from now on advances `display_backfilled` with it.
+    display_current: AtomicBool,
+    /// As `display_current`, for `account_key` and `account_key_backfilled`.
+    account_key_current: AtomicBool,
     /// The coin rows of the staged updates not yet written, with the
     /// checkpoint that staged each. A coin type's metadata objects can be
     /// created in different checkpoints, so a checkpoint's row is merged onto
@@ -213,6 +218,20 @@ pub(crate) fn highest_checkpoint_with_committed_outputs(
             return Ok(Some(highest));
         }
         highest = next;
+    }
+}
+
+/// Whether a table whose marker reads `marker` holds every checkpoint up to
+/// the index `watermark`. A store that has indexed nothing has nothing to
+/// miss. A marker below the watermark means a binary that does not maintain
+/// the table indexed the checkpoints after it.
+fn is_current(
+    marker: Option<CheckpointSequenceNumber>,
+    watermark: Option<CheckpointSequenceNumber>,
+) -> bool {
+    match watermark {
+        None => true,
+        Some(watermark) => marker.is_some_and(|marker| marker >= watermark),
     }
 }
 
@@ -438,7 +457,7 @@ impl IndexStoreTables {
         // The history tables are filled later, by `backfill_history`.
         let indexer = LiveObjectSetIndexer::new(self, groups, sst_files);
         par_index_live_object_set(authority_store, &indexer, cancelled)?;
-        indexer.finish(authority_store)?;
+        indexer.finish(authority_store, cancelled)?;
 
         info!("Finished initializing RPC indexes");
 
@@ -894,17 +913,17 @@ impl RpcIndexesStore {
         Ok(store)
     }
 
-    /// Seeds the gRPC tables a store built before them lacks, `display` and
-    /// `account_key`, from the live object set, in one pass. A node can no
-    /// longer fill them from the checkpoints it has pruned, and this recovers
-    /// them without a full re-index.
+    /// Seeds `display` and `account_key` from the live object set when they
+    /// miss checkpoints up to the index watermark, in one pass: on a store
+    /// built before the tables, and on one a binary that does not maintain
+    /// them indexed checkpoints in. A node can no longer fill them from the
+    /// checkpoints it has pruned, and this recovers them without a full
+    /// re-index.
     ///
-    /// A no-op unless the store serves gRPC and one of the tables has not been
-    /// seeded yet. Runs once per table:
-    /// [`adopt_bulk_ingestion`](IndexStoreTables::adopt_bulk_ingestion) marks
-    /// a freshly built store, and this marks each table it fills when it
-    /// finishes, both with the checkpoint the scan reflects. The scan is
-    /// idempotent, so an interrupted run re-runs in full on the next open.
+    /// A no-op unless the store serves gRPC and one of the tables misses
+    /// checkpoints. `account_key` is cleared before it is filled, and each
+    /// table it fills is marked with the watermark once filled, so an
+    /// interrupted run re-runs in full on the next open.
     async fn backfill_from_live_set(
         self: &Arc<Self>,
         authority_store: &Arc<AuthorityStore>,
@@ -913,52 +932,33 @@ impl RpcIndexesStore {
         if !self.maintains_display() {
             return Ok(());
         }
-        let fill_display = self
-            .tables
-            .display_backfilled
-            .get(&())
-            .map_err(StorageError::custom)?
-            .is_none();
-        let fill_account_key = self
-            .tables
-            .account_key_backfilled
-            .get(&())
-            .map_err(StorageError::custom)?
-            .is_none();
-        if !fill_display && !fill_account_key {
-            return Ok(());
-        }
-        let mark_seeded =
-            move |tables: &IndexStoreTables, checkpoint| -> Result<(), StorageError> {
-                if fill_display {
-                    tables
-                        .display_backfilled
-                        .insert(&(), &checkpoint)
-                        .map_err(StorageError::custom)?;
-                }
-                if fill_account_key {
-                    tables
-                        .account_key_backfilled
-                        .insert(&(), &checkpoint)
-                        .map_err(StorageError::custom)?;
-                }
-                Ok(())
-            };
         let Some(watermark) = self
             .tables
             .watermark
             .get(&())
             .map_err(StorageError::custom)?
         else {
-            // Nothing indexed yet, so there is no history to recover: the
-            // checkpoint path fills both tables from the first checkpoint this
-            // store indexes onward, with no gap. Mark them seeded now, or a
-            // store that only ever fills them incrementally — never through a
-            // live-set rebuild or bulk ingestion, which seed the markers
-            // themselves — would scan the whole live object set on a later
-            // open to rebuild tables that are already complete.
-            return mark_seeded(&self.tables, 0);
+            // Nothing indexed yet: the checkpoint path fills both tables from
+            // the first checkpoint this store indexes onward, with no gap.
+            return Ok(());
         };
+        let fill_display = !is_current(
+            self.tables
+                .display_backfilled
+                .get(&())
+                .map_err(StorageError::custom)?,
+            Some(watermark),
+        );
+        let fill_account_key = !is_current(
+            self.tables
+                .account_key_backfilled
+                .get(&())
+                .map_err(StorageError::custom)?,
+            Some(watermark),
+        );
+        if !fill_display && !fill_account_key {
+            return Ok(());
+        }
 
         info!(
             fill_display,
@@ -968,13 +968,38 @@ impl RpcIndexesStore {
         let authority_store = authority_store.clone();
         let cancelled = cancelled.clone();
         match tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
+            // The rows of keys rotated or detached since the table was last
+            // current would otherwise stay. `display` is not cleared: the
+            // checkpoint path never removes its rows, so a type whose
+            // `Display<T>` has since been wrapped keeps its row, which the
+            // live objects could not restore.
+            if fill_account_key {
+                store.tables.account_key.schedule_delete_all()?;
+            }
             let backfill = LiveSetBackfill::new(&store.tables, fill_display, fill_account_key);
             par_index_live_object_set(&authority_store, &backfill, &cancelled)?;
+            backfill.finish(&*authority_store, &cancelled)?;
             // The rows go in before the markers, and a write is durable before
-            // the next, so an interrupted run leaves the markers absent and
-            // re-runs rather than reporting a half-filled table as seeded.
-            backfill.finish(&*authority_store)?;
-            mark_seeded(&store.tables, watermark)
+            // the next, so an interrupted run leaves the markers behind the
+            // watermark and re-runs rather than reporting a half-filled table
+            // as current.
+            if fill_display {
+                store
+                    .tables
+                    .display_backfilled
+                    .insert(&(), &watermark)
+                    .map_err(StorageError::custom)?;
+            }
+            if fill_account_key {
+                store
+                    .tables
+                    .account_key_backfilled
+                    .insert(&(), &watermark)
+                    .map_err(StorageError::custom)?;
+            }
+            store.display_current.store(true, Ordering::Relaxed);
+            store.account_key_current.store(true, Ordering::Relaxed);
+            Ok(())
         })
         .await
         .expect("gRPC index backfill task failed")
@@ -1230,6 +1255,9 @@ impl RpcIndexesStore {
         let metrics = RpcIndexesMetrics::new(registry);
         let jsonrpc_metrics = JsonRpcMetrics::new(registry);
         let indexed_at_open = tables.watermark.get(&())?;
+        let display_current = is_current(tables.display_backfilled.get(&())?, indexed_at_open);
+        let account_key_current =
+            is_current(tables.account_key_backfilled.get(&())?, indexed_at_open);
 
         Ok(Self {
             tables,
@@ -1245,6 +1273,8 @@ impl RpcIndexesStore {
             cancelled,
             epochs_to_retain,
             indexed_at_open,
+            display_current: display_current.into(),
+            account_key_current: account_key_current.into(),
             staged_coin_rows: Mutex::new(HashMap::new()),
         })
     }
@@ -1521,6 +1551,12 @@ impl RpcIndexesStore {
         self.stage_coin_rows(checkpoint_seq, coin_rows, &mut batch)?;
         if self.maintains_display() {
             self.index_displays(&indexed, &mut batch)?;
+            if self.display_current.load(Ordering::Relaxed) {
+                batch.insert_batch(&self.tables.display_backfilled, [((), checkpoint_seq)])?;
+            }
+            if self.account_key_current.load(Ordering::Relaxed) {
+                batch.insert_batch(&self.tables.account_key_backfilled, [((), checkpoint_seq)])?;
+            }
         }
         batch.insert_batch(&self.tables.watermark, [((), checkpoint_seq)])?;
 

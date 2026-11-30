@@ -3308,9 +3308,8 @@ async fn test_display_backfill_skips_an_unpublished_display() {
 
 /// A store that has not indexed anything yet — no watermark — needs no catch-up
 /// scan: the checkpoint path fills `display` and `account_key` from its first
-/// checkpoint onward, with no gap. The backfill marks them seeded without
-/// scanning, so a later open does not rebuild the live object set for tables
-/// that are already complete.
+/// checkpoint onward, with no gap, so the backfill neither scans nor marks
+/// them.
 #[tokio::test]
 async fn test_catch_up_scan_marks_an_empty_store_without_scanning() {
     use rand::SeedableRng;
@@ -3371,16 +3370,8 @@ async fn test_catch_up_scan_marks_an_empty_store_without_scanning() {
         .await
         .unwrap();
 
-    assert_eq!(
-        store.tables.display_backfilled.get(&()).unwrap(),
-        Some(0),
-        "an empty store must be marked seeded so a later open does not scan"
-    );
-    assert_eq!(
-        store.tables.account_key_backfilled.get(&()).unwrap(),
-        Some(0),
-        "an empty store must be marked seeded so a later open does not scan"
-    );
+    assert_eq!(store.tables.display_backfilled.get(&()).unwrap(), None);
+    assert_eq!(store.tables.account_key_backfilled.get(&()).unwrap(), None);
     assert_eq!(
         store.get_display_fields(&displayed_type).unwrap(),
         None,
@@ -5508,6 +5499,11 @@ async fn test_account_key_follows_attach_rotate_detach() {
     index_checkpoint_for_testing(&index_store, &checkpoint);
     assert_eq!(accounts_of_key(&index_store, &key, None), vec![]);
     assert_eq!(accounts_of_key(&index_store, &rotated_key, None), vec![]);
+    assert_eq!(
+        index_store.tables.account_key_backfilled.get(&()).unwrap(),
+        Some(2),
+        "each indexed checkpoint must advance the marker of a current table"
+    );
 }
 
 /// A key field under an object that is not a `SmartAccount` gets no row, and
@@ -5776,7 +5772,9 @@ fn live_smart_account_with_key(
     (account, field, row)
 }
 
-/// The catch-up scan fills only the tables that are not marked seeded yet.
+/// The catch-up scan fills only the tables whose marker is behind the
+/// watermark. It clears `account_key` before filling it, and keeps the
+/// `display` rows of types with no live `Display<T>`.
 #[tokio::test]
 async fn test_catch_up_scan_fills_only_the_unmarked_tables() {
     use rand::SeedableRng;
@@ -5815,4 +5813,59 @@ async fn test_catch_up_scan_fills_only_the_unmarked_tables() {
     );
     assert_eq!(store.tables.display_backfilled.get(&()).unwrap(), Some(0));
     assert_eq!(accounts_of_key(&store, &key, None), vec![]);
+
+    // A binary that does not maintain the tables indexed checkpoint 1: the
+    // watermark moved past both markers, and the row of a key it detached
+    // stayed. A type whose `Display<T>` is no longer live keeps its row.
+    // Both tables are seeded again.
+    let detached_key = ed25519_move_public_key(&mut rand::rngs::StdRng::seed_from_u64(9));
+    let detached_row = super::schema::AccountKeyIndexKey {
+        key_id: account_key_id(&detached_key),
+        account_id: row.account_id,
+    };
+    store.tables.account_key.insert(&detached_row, &()).unwrap();
+    let wrapped_type: StructTag = "0x2::hero::Villain".parse().unwrap();
+    let wrapped_display = store
+        .tables
+        .display
+        .get(&super::schema::DisplayIndexKey {
+            object_type: displayed_type.clone(),
+        })
+        .unwrap()
+        .unwrap();
+    store
+        .tables
+        .display
+        .insert(
+            &super::schema::DisplayIndexKey {
+                object_type: wrapped_type.clone(),
+            },
+            &wrapped_display,
+        )
+        .unwrap();
+    store.tables.watermark.insert(&(), &1).unwrap();
+
+    store
+        .backfill_from_live_set(
+            &authority_state.database_for_testing(),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(accounts_of_key(&store, &key, None), vec![row.account_id]);
+    assert_eq!(accounts_of_key(&store, &detached_key, None), vec![]);
+    assert_eq!(
+        store.get_display_fields(&displayed_type).unwrap(),
+        Some(vec![("name".to_string(), "{name}".to_string())])
+    );
+    assert_eq!(
+        store.get_display_fields(&wrapped_type).unwrap(),
+        Some(vec![("name".to_string(), "{name}".to_string())])
+    );
+    assert_eq!(store.tables.display_backfilled.get(&()).unwrap(), Some(1));
+    assert_eq!(
+        store.tables.account_key_backfilled.get(&()).unwrap(),
+        Some(1)
+    );
 }

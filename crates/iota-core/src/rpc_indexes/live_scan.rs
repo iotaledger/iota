@@ -13,7 +13,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use iota_sdk_types::Owner;
@@ -46,6 +46,7 @@ use super::{
         try_create_regulated_coin_info,
     },
 };
+use crate::index_rebuild_cancellation::RebuildCancelled;
 
 /// The coin metadata of the objects seen so far. A coin type's metadata,
 /// treasury and regulated metadata objects may land in different partitions,
@@ -90,12 +91,17 @@ impl<'a> LiveObjectSetIndexer<'a> {
     /// Ingests the partitions' SST files, writes the coin and display metadata
     /// gathered across them, and removes the `account_key` rows whose account
     /// is not a `SmartAccount` in `live_objects`, the live object set that was
-    /// scanned.
-    pub(super) fn finish(self, live_objects: &dyn ObjectStore) -> Result<(), StorageError> {
+    /// scanned. Setting `cancelled` makes it fail early with a cancellation
+    /// error.
+    pub(super) fn finish(
+        self,
+        live_objects: &dyn ObjectStore,
+        cancelled: &AtomicBool,
+    ) -> Result<(), StorageError> {
         self.sst_files.ingest(self.tables)?;
         write_coin_metadata(self.tables, self.coin_metadata)?;
         write_display_metadata(self.tables, self.display_metadata)?;
-        remove_account_keys_of_other_objects(self.tables, live_objects)?;
+        remove_account_keys_of_other_objects(self.tables, live_objects, cancelled)?;
         Ok(())
     }
 }
@@ -416,13 +422,18 @@ impl<'a> LiveSetBackfill<'a> {
 
     /// Writes the gathered display templates, and removes the `account_key`
     /// rows whose account is not a `SmartAccount` in `live_objects`, the live
-    /// object set that was scanned.
-    pub(super) fn finish(self, live_objects: &dyn ObjectStore) -> Result<(), StorageError> {
+    /// object set that was scanned. Setting `cancelled` makes it fail early
+    /// with a cancellation error.
+    pub(super) fn finish(
+        self,
+        live_objects: &dyn ObjectStore,
+        cancelled: &AtomicBool,
+    ) -> Result<(), StorageError> {
         if let Some(display_metadata) = self.display_metadata {
             write_display_metadata(self.tables, display_metadata)?;
         }
         if self.fill_account_key {
-            remove_account_keys_of_other_objects(self.tables, live_objects)?;
+            remove_account_keys_of_other_objects(self.tables, live_objects, cancelled)?;
         }
         Ok(())
     }
@@ -523,13 +534,20 @@ fn write_display_metadata(
 /// `live_objects`. The live object scans write a row for every public key
 /// field, whatever its parent, since a field and its parent can be indexed in
 /// any order. Must run before the markers are written, so the flush that makes
-/// the build durable covers the removals.
+/// the build durable covers the removals. Setting `cancelled` makes it fail
+/// early with a cancellation error.
 fn remove_account_keys_of_other_objects(
     tables: &IndexStoreTables,
     live_objects: &dyn ObjectStore,
+    cancelled: &AtomicBool,
 ) -> Result<(), StorageError> {
     let mut other_rows = Vec::new();
     for row in tables.account_key.safe_iter() {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(RebuildCancelled::error(
+                "the removal of the account keys of other objects was cancelled",
+            ));
+        }
         let (key, ()) = row?;
         let parent_is_smart_account = live_objects
             .try_get_object(&key.account_id)?
@@ -635,7 +653,8 @@ impl RpcIndexesRestorer {
         sst_files.ingest(&tables)?;
         write_coin_metadata(&tables, coin_metadata)?;
         write_display_metadata(&tables, display_metadata)?;
-        remove_account_keys_of_other_objects(&tables, live_objects)?;
+        // A restore offers no way to cancel it part way.
+        remove_account_keys_of_other_objects(&tables, live_objects, &AtomicBool::new(false))?;
         tables.adopt_bulk_ingestion(Some(restore_checkpoint))?;
 
         let weak_db = tables.meta.db.close_handle();

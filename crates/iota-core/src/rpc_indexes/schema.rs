@@ -987,17 +987,19 @@ pub struct IndexStoreTables {
     /// Kept current from the `DisplayVersionUpdatedEvent`s of each indexed
     /// checkpoint, and seeded for the checkpoints a node no longer holds from
     /// the live `Display<T>` objects: by the live object scan of a rebuild or
-    /// restore, and, on a store that predates this table, by the one-time scan
-    /// `display_backfilled` guards.
+    /// restore, and, when `display_backfilled` is behind `watermark`, by a
+    /// scan at startup.
     pub(super) display: DBMap<DisplayIndexKey, DisplayIndexInfo>,
 
-    /// The checkpoint whose live object set seeded the `display` table.
+    /// The checkpoint up to which the `display` table is current.
     ///
-    /// Absent until `display` has been populated from the live `Display<T>`
-    /// objects, so an index store that predates the table runs that scan once at
-    /// startup and never again. Unlike `history_watermark` it is not lowered
-    /// or resumed: the scan is idempotent, so an interrupted run re-runs in
-    /// full on the next open.
+    /// Set by the live object scan that seeds the table, and advanced with
+    /// each checkpoint indexed after it. A value below `watermark`, or none on
+    /// a store that has indexed a checkpoint, means checkpoints were indexed
+    /// without the table: by a binary that predates it or does not maintain
+    /// it. The next open then seeds the table again from the live object
+    /// set. Unlike `history_watermark` it is not lowered or
+    /// resumed: an interrupted scan re-runs in full on the next open.
     pub(super) display_backfilled: DBMap<(), CheckpointSequenceNumber>,
 
     /// The `SmartAccount`s each built-in authenticator public key is attached
@@ -1006,13 +1008,12 @@ pub struct IndexStoreTables {
     ///
     /// Kept current from the key fields each indexed checkpoint writes or
     /// removes, and seeded from the live key fields: by the live object scan
-    /// of a rebuild or restore, and, on a store that predates this table, by
-    /// the one-time scan `account_key_backfilled` guards.
+    /// of a rebuild or restore, and, when `account_key_backfilled` is behind
+    /// `watermark`, by a scan at startup.
     pub(super) account_key: DBMap<AccountKeyIndexKey, ()>,
 
-    /// The checkpoint whose live object set seeded the `account_key` table.
-    ///
-    /// Absent until `account_key` has been populated from the live key
-    /// fields, like `display_backfilled` for the `display` table.
+    /// The checkpoint up to which the `account_key` table is current, like
+    /// `display_backfilled` for the `display` table, except that the table is
+    /// cleared before it is seeded again.
     pub(super) account_key_backfilled: DBMap<(), CheckpointSequenceNumber>,
 }
