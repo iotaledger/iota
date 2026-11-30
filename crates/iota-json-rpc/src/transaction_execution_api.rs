@@ -722,3 +722,236 @@ impl PackageStore for TransactionExecutionApi {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::HashMap,
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        sync::{Arc, Mutex, mpsc},
+        time::Duration,
+    };
+
+    use axum::{body::Body, extract::ConnectInfo, http::Request, routing::post};
+    use fastcrypto::encoding::Base64;
+    use iota_core::{
+        authority::test_authority_builder::TestAuthorityBuilder,
+        authority_aggregator::AuthorityAggregatorBuilder,
+        transaction_orchestrator::TransactionOrchestrator,
+    };
+    use iota_json_rpc_api::JsonRpcMetrics;
+    use iota_sdk_types::{
+        Address, GasPayment, ProgrammableTransaction, Transaction, TransactionExpiration,
+        TransactionKind, TransactionV1,
+    };
+    use iota_swarm_config::network_config_builder::ConfigBuilder;
+    use iota_traffic_controller::TrafficController;
+    use iota_transaction_builder::TransactionBuilder;
+    use iota_types::{
+        error::IotaError,
+        iota_system_state::IotaSystemState,
+        traffic_control::{ClientIdSource, PolicyConfig, SimulationGasLimitConfig},
+    };
+    use jsonrpsee::Extensions;
+    use prometheus_filtered::Registry;
+    use tokio::sync::{Notify, broadcast};
+    use tower::ServiceExt;
+
+    use super::TransactionExecutionApi;
+    use crate::{
+        IotaRpcModule,
+        authority_state::{MockStateRead, StateReadError},
+        axum_router::{JsonRpcService, json_rpc_handler},
+        routing_layer::RpcRouter,
+        transaction_builder_api::AuthorityStateDataReader,
+    };
+
+    const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
+    /// The computation limit of one transaction, and the whole gas balance of
+    /// the client, so that one simulation reserves all of it.
+    const COMPUTATION_LIMIT: u64 = 1_000_000;
+
+    /// A JSON-RPC router that serves the transaction execution API of a
+    /// fullnode whose simulations each notify `started`, wait until the sender
+    /// of the receiver put into `gate` sends or is dropped, and then fail. Its
+    /// traffic controller has a gas balance for one simulation of the client.
+    struct GatedSimulationApi {
+        router: axum::Router,
+        traffic_controller: Arc<TrafficController>,
+        started: Arc<Notify>,
+        gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+        _orchestrator_dir: tempfile::TempDir,
+        _reconfig: broadcast::Sender<IotaSystemState>,
+    }
+
+    async fn start_gated_simulation_api() -> GatedSimulationApi {
+        let network_config = ConfigBuilder::new_with_temp_dir().build();
+        let authority_state = TestAuthorityBuilder::new()
+            .with_network_config(&network_config, 0)
+            .build()
+            .await;
+        // The API needs an orchestrator, which the simulations do not use.
+        let (aggregator, _) = AuthorityAggregatorBuilder::from_genesis(&network_config.genesis)
+            .build_network_clients();
+        let (reconfig, reconfig_receiver) = broadcast::channel(1);
+        let orchestrator_dir = tempfile::tempdir().unwrap();
+        let orchestrator = TransactionOrchestrator::new_with_auth_aggregator(
+            Arc::new(aggregator),
+            authority_state.clone(),
+            reconfig_receiver,
+            orchestrator_dir.path(),
+            &Registry::new(),
+            None,
+        );
+
+        let started = Arc::new(Notify::new());
+        let gate = Arc::new(Mutex::new(None::<mpsc::Receiver<()>>));
+        let mut state = MockStateRead::new();
+        let epoch_store = Arc::clone(&authority_state.load_epoch_store_one_call_per_task());
+        state
+            .expect_load_epoch_store_one_call_per_task()
+            .returning(move || epoch_store.clone().into());
+        state.expect_simulate_transaction_in_epoch().returning({
+            let started = started.clone();
+            let gate = gate.clone();
+            move |_, _, _| {
+                started.notify_one();
+                let gate = gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    // Either a send or a dropped sender opens the gate.
+                    let _ = gate.recv();
+                }
+                Err(StateReadError::from(IotaError::Unknown(
+                    "test simulations fail".to_string(),
+                )))
+            }
+        });
+        let api = TransactionExecutionApi {
+            state: Arc::new(state),
+            transaction_orchestrator: Arc::new(orchestrator),
+            metrics: Arc::new(JsonRpcMetrics::new(&Registry::new())),
+            transaction_builder: TransactionBuilder::new(Arc::new(AuthorityStateDataReader::new(
+                authority_state,
+            ))),
+        };
+
+        let policy_config = PolicyConfig {
+            client_id_source: ClientIdSource::SocketAddr,
+            simulation_gas_limit: Some(SimulationGasLimitConfig {
+                gas_per_sec: 1,
+                burst_gas: COMPUTATION_LIMIT,
+            }),
+            dry_run: false,
+            ..Default::default()
+        };
+        let traffic_controller = Arc::new(TrafficController::init_for_test(policy_config.clone()));
+        traffic_controller.set_max_simulation_computation(COMPUTATION_LIMIT);
+        let service = JsonRpcService::new(
+            api.rpc().into(),
+            RpcRouter::new(HashMap::new(), false),
+            (),
+            Some(traffic_controller.clone()),
+            Some(policy_config),
+            Extensions::new(),
+        );
+        GatedSimulationApi {
+            router: axum::Router::new()
+                .route("/", post(json_rpc_handler::<()>))
+                .with_state(service),
+            traffic_controller,
+            started,
+            gate,
+            _orchestrator_dir: orchestrator_dir,
+            _reconfig: reconfig,
+        }
+    }
+
+    fn json_rpc_request(method: &str, params: serde_json::Value) -> Request<Body> {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        });
+        Request::post("/")
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(CLIENT))
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    /// Whether the client can reserve gas for one more simulation. The
+    /// reservation is given back at once.
+    fn client_can_reserve_simulation_gas(traffic_controller: &TrafficController) -> bool {
+        traffic_controller
+            .check(&Some(CLIENT.ip()), &None)
+            .expect("no rule refuses the client")
+            .reserve_simulation_gas()
+            .is_ok()
+    }
+
+    /// A simulation whose request is dropped keeps the gas it reserved until
+    /// the simulation ends, and then gives it back. Dry runs and dev inspects
+    /// each reserve the gas; a view call runs as a dev inspect.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_simulation_request_keeps_its_gas_until_the_simulation_ends() {
+        let api = start_gated_simulation_api().await;
+        let kind = TransactionKind::new_programmable(ProgrammableTransaction {
+            inputs: vec![],
+            commands: vec![],
+        });
+        let transaction = Transaction::V1(TransactionV1 {
+            kind: kind.clone(),
+            sender: Address::ZERO,
+            gas_payment: GasPayment {
+                objects: vec![],
+                owner: Address::ZERO,
+                price: 0,
+                budget: 0,
+            },
+            expiration: TransactionExpiration::None,
+        });
+        let requests = [
+            (
+                "iota_dryRunTransactionBlock",
+                serde_json::json!([Base64::from_bytes(&bcs::to_bytes(&transaction).unwrap())]),
+            ),
+            (
+                "iota_devInspectTransactionBlock",
+                serde_json::json!([
+                    Address::ZERO,
+                    Base64::from_bytes(&bcs::to_bytes(&kind).unwrap())
+                ]),
+            ),
+        ];
+
+        for (method, params) in requests {
+            assert!(
+                client_can_reserve_simulation_gas(&api.traffic_controller),
+                "{method}: the balance is full before the request"
+            );
+            let (open_gate, gate) = mpsc::channel();
+            *api.gate.lock().unwrap() = Some(gate);
+            let request =
+                tokio::spawn(api.router.clone().oneshot(json_rpc_request(method, params)));
+            api.started.notified().await;
+            request.abort();
+            assert!(request.await.unwrap_err().is_cancelled(), "{method}");
+            assert!(
+                !client_can_reserve_simulation_gas(&api.traffic_controller),
+                "the dropped {method} gave its gas back before its simulation ended"
+            );
+
+            open_gate.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !client_can_reserve_simulation_gas(&api.traffic_controller) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("the dropped {method} kept its gas after its simulation ended")
+            });
+        }
+    }
+}
