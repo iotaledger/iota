@@ -27,6 +27,7 @@ use crate::{
     move_public_key::{
         MovePublicKey, verify_builtin_authenticator_signature, verify_personal_message_signature,
     },
+    signature::{AuthenticatorTrait, VerifyParams},
     transaction::{CallArg, TEST_ONLY_GAS_UNIT_FOR_TRANSFER, TransactionAPI},
 };
 
@@ -574,6 +575,21 @@ fn verify_builtin_authenticator_signature_error_unsupported_sig_type() {
         verifier.verify().unwrap_err(),
         IotaError::InvalidSignature { error }
             if error.contains("Unsupported signature type")
+    ));
+}
+
+#[test]
+fn verify_signing_digest_error_move_authenticator() {
+    let authenticator = UserSignature::MoveAuthenticator(make_authenticator(vec![], vec![]));
+    let verify_params =
+        VerifyParams::from_protocol_config(&ProtocolConfig::get_for_max_version_UNSAFE());
+
+    assert!(matches!(
+        authenticator
+            .verify_signing_digest(&[0; 32], Address::ZERO, &verify_params)
+            .unwrap_err(),
+        IotaError::InvalidSignature { error }
+            if error.contains("A MoveAuthenticator has no signature")
     ));
 }
 

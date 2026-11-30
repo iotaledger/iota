@@ -56,18 +56,14 @@ pub trait AuthenticatorTrait {
     /// Like [`Self::verify_claims`], for the message whose signing digest is
     /// `digest`.
     ///
-    /// Returns an error unless the authenticator checks a signature of the
-    /// signing digest.
+    /// An authenticator that has no signature of the digest to check returns
+    /// an error.
     fn verify_signing_digest(
         &self,
-        _digest: &SigningDigest,
-        _author: Address,
-        _aux_verify_data: &VerifyParams,
-    ) -> IotaResult {
-        Err(IotaError::InvalidSignature {
-            error: "The authenticator does not check a signature of a signing digest".into(),
-        })
-    }
+        digest: &SigningDigest,
+        author: Address,
+        aux_verify_data: &VerifyParams,
+    ) -> IotaResult;
 }
 
 impl AuthenticatorTrait for UserSignature {
