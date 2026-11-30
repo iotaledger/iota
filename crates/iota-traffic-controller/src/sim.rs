@@ -16,7 +16,7 @@ use rand::RngExt;
 use tokio::time;
 use tracing::error;
 
-use crate::{ClientAccess, TrafficController, policies::TrafficTally};
+use crate::TrafficController;
 
 #[derive(Debug, Clone, Default)]
 pub struct TrafficSimMetrics {
@@ -114,19 +114,10 @@ impl TrafficSim {
 
         while start.elapsed() < duration {
             let client = Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, task_num)));
-            let access = controller.check(&client, &None);
-            if access.is_served() {
+            if let Ok(checked_client) = controller.check(&client, &None) {
                 currently_blocked = false;
-                if access != ClientAccess::Allowed {
-                    controller.tally(TrafficTally::new(
-                        client,
-                        // TODO add proxy IP for testing
-                        None,
-                        // TODO add weight adjustments
-                        None,
-                        Weight::one(),
-                    ));
-                }
+                // TODO add weight adjustments
+                checked_client.tally(Weight::one(), None);
             } else {
                 if !currently_blocked {
                     currently_blocked = true;

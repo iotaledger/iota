@@ -25,7 +25,7 @@ impl ValidatorPeer for ValidatorService {
         &self,
         request: tonic::Request<GetCheckpointRequest>,
     ) -> Result<tonic::Response<GetCheckpointResponse>, tonic::Status> {
-        let (req, client_and_access) = self.pre_handle(request).await?;
-        self.post_handle_unary(client_and_access, self.get_checkpoint_impl(req).await)
+        let (req, checked_client) = self.pre_handle(request).await?;
+        self.post_handle_unary(checked_client, self.get_checkpoint_impl(req).await)
     }
 }
