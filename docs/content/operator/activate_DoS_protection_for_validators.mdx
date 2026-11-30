@@ -135,7 +135,7 @@ Both values must be above 0, and `burst-gas` must be at least the computation li
 
 The policies count an IPv6 client by its `ipv6-prefix-len` prefix, and so does the gas limit: the addresses of one prefix share one balance. Clients whose IP the node cannot resolve share one balance. Clients that an allow rule serves have no gas limit. A GraphQL server or an indexer simulates through the fullnode's gRPC API, so all of its users share the balance of its IP. Do not give either one an allow rule for that reason: simulation through it would then have no limit. In dry run mode the node serves a simulation over the limit, and counts it in `traffic_control_num_dry_run_simulation_gas_refusals`.
 
-The admin API changes the values at runtime. It can turn the limit on for a node whose `policy-config` has no `simulation-gas-limit`, given both values, but it cannot turn the limit off. It refuses a `burst-gas` below the computation limit of one transaction in force:
+The admin API changes the values at runtime. It can turn the limit on for a node whose `policy-config` has no `simulation-gas-limit`, given both values, but it cannot turn the limit off. It refuses a `burst-gas` below the computation limit of one transaction in force. On a validator it refuses both values:
 
 ```bash
 curl -X POST 'http://127.0.0.1:1337/traffic-control?simulation_gas_per_sec=1000000&simulation_burst_gas=20000000'
