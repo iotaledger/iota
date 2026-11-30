@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashSet};
 use iota_protocol_config::ProtocolConfig;
 use iota_sdk_types::{
     Address, MoveAuthenticator, MoveAuthenticatorV1, ObjectDigest, ObjectId, ObjectReference,
-    SharedObjectReference, TypeTag, Version, crypto::IntentMessage,
+    SharedObjectReference, SigningDigest, TypeTag, Version, crypto::IntentMessage,
 };
 use serde::Serialize;
 
@@ -396,6 +396,20 @@ impl AuthenticatorTrait for MoveAuthenticator {
             ),
         }
     }
+
+    fn verify_signing_digest(
+        &self,
+        digest: &SigningDigest,
+        author: Address,
+        aux_verify_data: &VerifyParams,
+    ) -> IotaResult {
+        match self {
+            Self::V1(v1) => v1.verify_signing_digest(digest, author, aux_verify_data),
+            _ => unimplemented!(
+                "a new MoveAuthenticator enum variant was added and needs to be handled"
+            ),
+        }
+    }
 }
 
 impl AuthenticatorTrait for MoveAuthenticatorV1 {
@@ -417,5 +431,19 @@ impl AuthenticatorTrait for MoveAuthenticatorV1 {
         };
 
         Ok(())
+    }
+
+    // A Move authenticator carries no signature: its checks run later, in the
+    // account's Move function, and none of them is a check of the digest.
+    fn verify_signing_digest(
+        &self,
+        _digest: &SigningDigest,
+        _author: Address,
+        _aux_verify_data: &VerifyParams,
+    ) -> IotaResult {
+        Err(IotaError::InvalidSignature {
+            error: "A MoveAuthenticator has no signature to check against a signing digest"
+                .to_string(),
+        })
     }
 }
