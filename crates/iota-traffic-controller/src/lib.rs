@@ -43,8 +43,8 @@ struct Policies {
 /// What [`TrafficController::check`] decided for a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClientAccess {
-    /// An allow rule matches the client: serve the request, and do not tally
-    /// it, so that no policy counts or blocks the client.
+    /// An allow rule decides for the client: serve the request, and do not
+    /// tally it, so that no policy counts or blocks the client.
     Allowed,
     /// Serve the request, and tally it.
     Limited,
@@ -96,8 +96,9 @@ impl TrafficController {
     /// # Panics
     ///
     /// If an access rule is neither an IP address nor a CIDR network, if a
-    /// blocklist TTL exceeds the maximum, if `ipv6-prefix-len` is out of
-    /// range, or if a `freq-threshold` policy has a `burst-secs` of 0.
+    /// network is both an allow rule and a deny rule, if a blocklist TTL
+    /// exceeds the maximum, if `ipv6-prefix-len` is out of range, or if a
+    /// `freq-threshold` policy has a `burst-secs` of 0.
     pub fn init(policy_config: PolicyConfig, metrics: Arc<TrafficControllerMetrics>) -> Self {
         let client_access = Arc::new(ClientAccessManager::new(&policy_config, metrics.clone()));
         let policies = Policies {
@@ -150,11 +151,12 @@ impl TrafficController {
     /// # Errors
     ///
     /// [`IotaError::InvalidAdminRequest`] if `rule` is neither an IP address
-    /// nor a CIDR network.
+    /// nor a CIDR network, or if the other list holds the same network. A
+    /// rejected rule changes nothing.
     pub fn add_access_rule(&self, list: AccessRuleList, rule: &str) -> Result<bool, IotaError> {
-        let rule = parse_access_rule(rule)
-            .map_err(|err| IotaError::InvalidAdminRequest(format!("{rule:?}: {err}")))?;
-        Ok(self.client_access.add_rule(list, rule))
+        let invalid = |err| IotaError::InvalidAdminRequest(format!("{rule:?}: {err}"));
+        let network = parse_access_rule(rule).map_err(invalid)?;
+        self.client_access.add_rule(list, network).map_err(invalid)
     }
 
     /// Removes an access rule from `list`, and returns whether the list held
@@ -1032,5 +1034,51 @@ mod tests {
             controller.add_access_rule(AccessRuleList::Deny, "10.0.0.0/40"),
             Err(IotaError::InvalidAdminRequest(_))
         ));
+    }
+
+    /// A network cannot be both allowed and denied, however the request
+    /// writes it, and a rejected request changes no rule.
+    #[tokio::test]
+    async fn the_admin_api_rejects_a_network_that_the_other_list_holds() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            access_rules: AccessRules {
+                allow: vec!["10.0.0.0/24".to_string()],
+                deny: vec!["192.0.2.7".to_string()],
+                ..Default::default()
+            },
+            dry_run: false,
+            ..Default::default()
+        });
+        for (list, rule, held) in [
+            (AccessRuleList::Deny, "10.0.0.0/24", "10.0.0.0/24"),
+            (AccessRuleList::Deny, "10.0.0.9/24", "10.0.0.0/24"),
+            (AccessRuleList::Allow, "192.0.2.7/32", "192.0.2.7/32"),
+            (AccessRuleList::Allow, "::ffff:192.0.2.7", "192.0.2.7/32"),
+        ] {
+            let Err(IotaError::InvalidAdminRequest(message)) =
+                controller.add_access_rule(list, rule)
+            else {
+                panic!("{list:?} {rule} must be rejected");
+            };
+            assert!(message.contains(held), "{message}");
+        }
+        assert_eq!(
+            controller.check(&Some(CLIENT), &None),
+            ClientAccess::Allowed
+        );
+        assert_eq!(
+            controller.check(&Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))), &None),
+            ClientAccess::Refused
+        );
+        assert_eq!(controller.metrics.allow_rules.get(), 1);
+        assert_eq!(controller.metrics.deny_rules.get(), 1);
+
+        // A network inside a network of the other list is not the same
+        // network.
+        assert!(
+            controller
+                .add_access_rule(AccessRuleList::Deny, "10.0.0.7")
+                .unwrap()
+        );
     }
 }

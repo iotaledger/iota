@@ -253,7 +253,7 @@ impl Blocklist {
 /// The access rules in force, swapped as one unit so that a check never sees
 /// half of a change. Every rule is canonical: an IPv4 network written as an
 /// IPv4-mapped IPv6 network is held as the IPv4 network, and host bits are
-/// cleared.
+/// cleared. No network is in both lists.
 #[derive(Clone)]
 struct RuleSet {
     allow: Vec<IpNet>,
@@ -262,6 +262,39 @@ struct RuleSet {
 }
 
 impl RuleSet {
+    /// Which list holds the access rule that decides for `client`: of the
+    /// rules that match the client, the one with the longest prefix. `None`
+    /// when no rule matches, as for a client the node could not resolve. No
+    /// network is in both lists, so two matching rules never have the same
+    /// prefix length.
+    fn list_of_deciding_rule(&self, client: &Option<IpAddr>) -> Option<AccessRuleList> {
+        let client = client.as_ref()?.to_canonical();
+        let longest_matching_prefix = |rules: &[IpNet]| {
+            rules
+                .iter()
+                .filter(|rule| rule.contains(&client))
+                .map(IpNet::prefix_len)
+                .max()
+        };
+        match (
+            longest_matching_prefix(&self.allow),
+            longest_matching_prefix(&self.deny),
+        ) {
+            (None, None) => None,
+            (Some(_), None) => Some(AccessRuleList::Allow),
+            (Some(allow), Some(deny)) if allow > deny => Some(AccessRuleList::Allow),
+            (_, Some(_)) => Some(AccessRuleList::Deny),
+        }
+    }
+
+    /// A network that both lists hold, if any.
+    fn network_in_both_lists(&self) -> Option<IpNet> {
+        self.allow
+            .iter()
+            .find(|rule| self.deny.contains(rule))
+            .copied()
+    }
+
     fn list_mut(&mut self, list: AccessRuleList) -> &mut Vec<IpNet> {
         match list {
             AccessRuleList::Allow => &mut self.allow,
@@ -300,8 +333,9 @@ impl ClientAccessManager {
     /// # Panics
     ///
     /// If an access rule is neither an IP address nor a CIDR network, if a
-    /// blocklist TTL exceeds [`MAX_BLOCKLIST_TTL_SEC`], or if the IPv6 prefix
-    /// length is not between [`MIN_IPV6_PREFIX_LEN`] and 128.
+    /// network is both an allow rule and a deny rule, if a blocklist TTL
+    /// exceeds [`MAX_BLOCKLIST_TTL_SEC`], or if the IPv6 prefix length is not
+    /// between [`MIN_IPV6_PREFIX_LEN`] and 128.
     pub(crate) fn new(
         policy_config: &PolicyConfig,
         metrics: Arc<TrafficControllerMetrics>,
@@ -323,6 +357,11 @@ impl ClientAccessManager {
             deny: parse(&access_rules.deny),
             default: access_rules.default,
         };
+        if let Some(network) = rules.network_in_both_lists() {
+            fatal!(
+                "Invalid traffic control config: {network} is both an allow rule and a deny rule"
+            );
+        }
         warn_about_rules(&rules, policy_config);
         set_rule_metrics(&rules, &metrics);
         Self {
@@ -335,8 +374,10 @@ impl ClientAccessManager {
     }
 
     /// Whether to serve a request from `client`, with dry run considered. The
-    /// rules match `client` only. A request whose client IP the node could not
-    /// resolve matches no rule, so the default action decides it.
+    /// access rules match `client` only, and the matching rule with the
+    /// longest prefix decides. When no rule matches, the blocklist and then
+    /// the default action decide. A request whose client IP the node could not
+    /// resolve matches no rule.
     pub(crate) fn check(
         &self,
         client: &Option<IpAddr>,
@@ -346,22 +387,15 @@ impl ClientAccessManager {
             self.metrics.unresolved_client_requests.inc();
         }
         let rules = self.rules.load();
-        let client_address = client.map(|client| client.to_canonical());
-        let matches = |list: &[IpNet]| {
-            client_address.is_some_and(|client| list.iter().any(|rule| rule.contains(&client)))
-        };
-        if matches(&rules.allow) {
-            self.metrics.allow_rule_requests.inc();
-            return ClientAccess::Allowed;
-        }
-        let refusal = if matches(&rules.deny) {
-            Refusal::DenyRule
-        } else if self.blocklist.blocks(client, proxied_client) {
-            Refusal::Blocklist
-        } else if rules.default == DefaultAction::Deny {
-            Refusal::Default
-        } else {
-            return ClientAccess::Limited;
+        let refusal = match rules.list_of_deciding_rule(client) {
+            Some(AccessRuleList::Allow) => {
+                self.metrics.allow_rule_requests.inc();
+                return ClientAccess::Allowed;
+            }
+            Some(AccessRuleList::Deny) => Refusal::DenyRule,
+            None if self.blocklist.blocks(client, proxied_client) => Refusal::Blocklist,
+            None if rules.default == DefaultAction::Deny => Refusal::Default,
+            None => return ClientAccess::Limited,
         };
         if self.dry_run() {
             debug!("Dry run mode: Blocked request from client {:?}", client);
@@ -382,15 +416,26 @@ impl ClientAccessManager {
     }
 
     /// Adds `rule` to `list`, and returns whether it was not there already.
-    /// The next check applies it.
-    pub(crate) fn add_rule(&self, list: AccessRuleList, rule: IpNet) -> bool {
+    /// The next check applies it. Rejects a rule that the other list holds,
+    /// and then changes nothing.
+    pub(crate) fn add_rule(&self, list: AccessRuleList, rule: IpNet) -> Result<bool, String> {
         self.update_rules(|rules| {
+            let (other_rules, other_rule) = match list {
+                AccessRuleList::Allow => (&rules.deny, "a deny rule"),
+                AccessRuleList::Deny => (&rules.allow, "an allow rule"),
+            };
+            if other_rules.contains(&rule) {
+                return Err(format!(
+                    "{rule} is {other_rule} already, and a network cannot be both an allow rule \
+                     and a deny rule"
+                ));
+            }
             let rules = rules.list_mut(list);
             let added = !rules.contains(&rule);
             if added {
                 rules.push(rule);
             }
-            added
+            Ok(added)
         })
     }
 
@@ -405,15 +450,15 @@ impl ClientAccessManager {
         })
     }
 
-    /// Applies `update` to a copy of the rules in force and puts the copy in
-    /// force.
-    fn update_rules(&self, update: impl FnOnce(&mut RuleSet) -> bool) -> bool {
+    /// Applies `update` to a copy of the rules in force, puts the copy in
+    /// force, and returns what `update` returns.
+    fn update_rules<T>(&self, update: impl FnOnce(&mut RuleSet) -> T) -> T {
         let _update = self.rules_update.lock();
         let mut rules = RuleSet::clone(&self.rules.load());
-        let changed = update(&mut rules);
+        let outcome = update(&mut rules);
         set_rule_metrics(&rules, &self.metrics);
         self.rules.store(Arc::new(rules));
-        changed
+        outcome
     }
 
     /// Refuses each client that a policy reports as breaching it. The
@@ -898,7 +943,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_allow_rule_wins_over_a_deny_rule_for_the_same_address() {
+    async fn an_allowed_address_inside_a_denied_network_is_served() {
         let manager = manager(with_rules(
             &["10.0.0.1"],
             &["10.0.0.0/8"],
@@ -906,6 +951,49 @@ mod tests {
         ));
         assert_eq!(manager.check(&Some(CLIENT), &None), ClientAccess::Allowed);
         assert_eq!(manager.check(&ip("10.0.0.2"), &None), ClientAccess::Refused);
+    }
+
+    #[tokio::test]
+    async fn a_denied_address_inside_an_allowed_network_is_refused() {
+        let manager = manager(with_rules(
+            &["198.51.100.0/24"],
+            &["198.51.100.7"],
+            DefaultAction::Limit,
+        ));
+        assert_eq!(
+            manager.check(&ip("198.51.100.7"), &None),
+            ClientAccess::Refused
+        );
+        assert_eq!(manager.metrics.deny_rule_requests.get(), 1);
+        assert_eq!(
+            manager.check(&ip("198.51.100.8"), &None),
+            ClientAccess::Allowed
+        );
+    }
+
+    /// Rules nested three deep, in IPv4 and in IPv6: the matching rule with
+    /// the longest prefix decides, whichever list holds it.
+    #[tokio::test]
+    async fn the_matching_rule_with_the_longest_prefix_decides() {
+        let manager = manager(with_rules(
+            &["10.0.0.0/16", "10.0.1.7", "2001:db8::/32"],
+            &["10.0.1.0/24", "2001:db8:1::/48"],
+            DefaultAction::Limit,
+        ));
+        for (client, access) in [
+            ("10.0.2.1", ClientAccess::Allowed),
+            ("10.0.1.1", ClientAccess::Refused),
+            ("::ffff:10.0.1.1", ClientAccess::Refused),
+            ("10.0.1.7", ClientAccess::Allowed),
+            ("::ffff:10.0.1.7", ClientAccess::Allowed),
+            ("2001:db8:2::1", ClientAccess::Allowed),
+            ("2001:db8:1::1", ClientAccess::Refused),
+            ("10.1.0.1", ClientAccess::Limited),
+        ] {
+            assert_eq!(manager.check(&ip(client), &None), access, "{client}");
+        }
+        assert_eq!(manager.metrics.allow_rule_requests.get(), 4);
+        assert_eq!(manager.metrics.deny_rule_requests.get(), 3);
     }
 
     #[tokio::test]
@@ -1073,15 +1161,19 @@ mod tests {
         let manager = manager(base_policy_config(false, 120));
         assert_eq!(manager.metrics.default_deny.get(), 0);
         let rule = parse_access_rule("10.0.0.0/24").unwrap();
-        assert!(manager.add_rule(AccessRuleList::Deny, rule));
-        assert!(!manager.add_rule(AccessRuleList::Deny, rule));
+        assert!(manager.add_rule(AccessRuleList::Deny, rule).unwrap());
+        assert!(!manager.add_rule(AccessRuleList::Deny, rule).unwrap());
         assert_eq!(manager.check(&Some(CLIENT), &None), ClientAccess::Refused);
         assert_eq!(manager.metrics.deny_rules.get(), 1);
 
-        assert!(manager.add_rule(
-            AccessRuleList::Allow,
-            parse_access_rule("10.0.0.1").unwrap()
-        ));
+        assert!(
+            manager
+                .add_rule(
+                    AccessRuleList::Allow,
+                    parse_access_rule("10.0.0.1").unwrap()
+                )
+                .unwrap()
+        );
         assert_eq!(manager.check(&Some(CLIENT), &None), ClientAccess::Allowed);
         assert_eq!(manager.metrics.allow_rules.get(), 1);
 
@@ -1113,6 +1205,30 @@ mod tests {
     #[should_panic(expected = "access rule \"10.0.0.300\"")]
     async fn an_invalid_rule_stops_the_node() {
         manager(with_rules(&["10.0.0.300"], &[], DefaultAction::Limit));
+    }
+
+    #[tokio::test]
+    #[should_panic(
+        expected = "Invalid traffic control config: 10.0.0.1/32 is both an allow rule and a deny rule"
+    )]
+    async fn an_address_in_both_lists_stops_the_node() {
+        manager(with_rules(
+            &["10.0.0.1"],
+            &["10.0.0.1/32"],
+            DefaultAction::Limit,
+        ));
+    }
+
+    #[tokio::test]
+    #[should_panic(
+        expected = "Invalid traffic control config: 10.0.0.0/24 is both an allow rule and a deny rule"
+    )]
+    async fn a_network_in_both_lists_stops_the_node_however_it_is_written() {
+        manager(with_rules(
+            &["192.0.2.0/24", "::ffff:10.0.0.0/120"],
+            &["10.0.0.7/24"],
+            DefaultAction::Limit,
+        ));
     }
 
     #[test]
