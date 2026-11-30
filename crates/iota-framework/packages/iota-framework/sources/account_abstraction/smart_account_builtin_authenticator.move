@@ -157,6 +157,11 @@ public fun rotate_to_builtin_authenticator_v1(
 /// To rotate from one custom authenticator to another, use
 /// `smart_account::rotate_auth_function_ref_v1`.
 ///
+/// A transaction signed with the previous key fails once the rotation has executed. On a network
+/// with validator attestation, the account still pays the gas of such a transaction if a
+/// validator admitted it before executing the rotation, for at most
+/// `attestation_freshness_window_commits` commits after the rotation and not past the epoch's end.
+///
 /// Emits a `builtin_authenticator_functions::PublicKeyDetached` event and an
 /// `account::AuthenticatorFunctionRefV1Rotated` event on success.
 ///
@@ -187,6 +192,11 @@ public fun rotate_to_custom_authenticator_v1(
 ///
 /// `key_proof` is the proof of the new key's holder (see the module documentation), for this
 /// existing account. It is in the flag-prefixed wire format of the key's scheme.
+///
+/// A transaction signed with the previous key fails once the rotation has executed. On a network
+/// with validator attestation, the account still pays the gas of such a transaction if a
+/// validator admitted it before executing the rotation, for at most
+/// `attestation_freshness_window_commits` commits after the rotation and not past the epoch's end.
 ///
 /// Emits a `builtin_authenticator_functions::PublicKeyRotated` event on success.
 ///
