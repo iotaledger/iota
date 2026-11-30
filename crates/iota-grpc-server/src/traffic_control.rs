@@ -21,11 +21,10 @@
 //! still skips its default per-request tally.
 //!
 //! [check]: iota_traffic_controller::TrafficController::check
-//! [tally]: iota_traffic_controller::TrafficController::tally
+//! [tally]: iota_traffic_controller::CheckedClient::tally
 
 use std::{
     future::Future,
-    net::IpAddr,
     pin::Pin,
     sync::{
         Arc,
@@ -34,9 +33,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use iota_traffic_controller::{
-    ClientAccess, ClientIpStatus, TrafficController, get_client_ip, policies::TrafficTally,
-};
+use iota_traffic_controller::{CheckedClient, ClientIpStatus, TrafficController, get_client_ip};
 use iota_types::traffic_control::{ClientIdSource, Weight};
 use tonic::{Code, Status, transport::server::TcpConnectInfo};
 use tower::{Layer, Service};
@@ -121,13 +118,13 @@ where
         let mut inner = std::mem::replace(&mut self.inner, cloned);
 
         Box::pin(async move {
-            let access = traffic_controller.check(&client, &None);
-            if !access.is_served() {
-                return Ok(Status::resource_exhausted("Too many requests").into_http());
-            }
+            let checked_client = match traffic_controller.check(&client, &None) {
+                Ok(checked_client) => checked_client,
+                Err(_) => return Ok(Status::resource_exhausted("Too many requests").into_http()),
+            };
 
             // Created after the check, so a refused request is not charged.
-            let tally_handle = TallyHandle::new(traffic_controller, client, access);
+            let tally_handle = TallyHandle::new(checked_client);
             let mut req = req;
             req.extensions_mut().insert(tally_handle.clone());
 
@@ -161,32 +158,23 @@ where
 pub struct TallyHandle(Arc<TallyState>);
 
 struct TallyState {
-    traffic_controller: Arc<TrafficController>,
-    client: Option<IpAddr>,
-    /// What the traffic controller decided for the request.
-    access: ClientAccess,
+    checked_client: CheckedClient,
     per_item_accounted: AtomicBool,
     tallied: AtomicBool,
 }
 
 impl Drop for TallyState {
     fn drop(&mut self) {
-        if !*self.tallied.get_mut() && self.access != ClientAccess::Allowed {
-            tally(&self.traffic_controller, self.client, Code::Ok);
+        if !*self.tallied.get_mut() {
+            tally(&self.checked_client, Code::Ok);
         }
     }
 }
 
 impl TallyHandle {
-    pub(crate) fn new(
-        traffic_controller: Arc<TrafficController>,
-        client: Option<IpAddr>,
-        access: ClientAccess,
-    ) -> Self {
+    pub(crate) fn new(checked_client: CheckedClient) -> Self {
         Self(Arc::new(TallyState {
-            traffic_controller,
-            client,
-            access,
+            checked_client,
             per_item_accounted: AtomicBool::new(false),
             tallied: AtomicBool::new(false),
         }))
@@ -229,24 +217,18 @@ impl TallyHandle {
 
     fn tally(&self, code: Code) {
         self.0.tallied.store(true, Ordering::Relaxed);
-        if self.0.access != ClientAccess::Allowed {
-            tally(&self.0.traffic_controller, self.0.client, code);
-        }
+        tally(&self.0.checked_client, code);
     }
 }
 
-fn tally(traffic_controller: &TrafficController, client: Option<IpAddr>, code: Code) {
+/// Tallies one request of `checked_client` that ended with `code`.
+fn tally(checked_client: &CheckedClient, code: Code) {
     let error_info = if matches!(code, Code::Ok) {
         None
     } else {
         Some((normalize(code), format!("{code:?}")))
     };
-    traffic_controller.tally(TrafficTally {
-        direct: client,
-        through_fullnode: None,
-        error_info,
-        spam_weight: Weight::one(),
-    });
+    checked_client.tally(Weight::one(), error_info);
 }
 
 /// Map a gRPC status code to a tally weight.
@@ -324,10 +306,7 @@ mod tests {
                     .unwrap();
             }
             // Charged at least `threshold` times.
-            if !traffic_controller
-                .check(&Some(CLIENT.ip()), &None)
-                .is_served()
-            {
+            if traffic_controller.check(&Some(CLIENT.ip()), &None).is_err() {
                 charges = threshold;
             }
         }

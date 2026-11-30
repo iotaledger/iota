@@ -18,8 +18,7 @@ use std::{
 
 use iota_network::tonic;
 use iota_traffic_controller::{
-    ClientAccess, ClientIpStatus, TrafficController, forwarded_hop_depth, get_client_ip,
-    policies::TrafficTally,
+    CheckedClient, ClientIpStatus, TrafficController, forwarded_hop_depth, get_client_ip,
 };
 use iota_types::{
     error::*,
@@ -128,18 +127,19 @@ impl ValidatorService {
     }
 
     /// Refuses the request when the traffic controller does. Otherwise returns
-    /// `client` with what the traffic controller decided for it, which the
-    /// tally of the request needs.
-    fn check_traffic(&self, client: Option<IpAddr>) -> Result<ClientAndAccess, tonic::Status> {
+    /// the client to tally the request through, or `None` when traffic control
+    /// is off.
+    fn check_traffic(
+        &self,
+        client: Option<IpAddr>,
+    ) -> Result<Option<CheckedClient>, tonic::Status> {
         let Some(traffic_controller) = &self.traffic_controller else {
-            return Ok((client, ClientAccess::Limited));
+            return Ok(None);
         };
-        match traffic_controller.check(&client, &None) {
-            ClientAccess::Refused => {
-                Err(tonic::Status::from_error(IotaError::TooManyRequests.into()))
-            }
-            access => Ok((client, access)),
-        }
+        let checked_client = traffic_controller
+            .check(&client, &None)
+            .map_err(|_| tonic::Status::from_error(IotaError::TooManyRequests.into()))?;
+        Ok(Some(checked_client))
     }
 
     fn extract_client_ip<ProtoReq>(
@@ -154,7 +154,7 @@ impl ValidatorService {
 
     fn tally_traffic<T>(
         &self,
-        client_and_access: ClientAndAccess,
+        checked_client: Option<CheckedClient>,
         response: Result<(T, Weight), tonic::Status>,
     ) -> Result<T, tonic::Status> {
         let (spam_weight, error, unwrapped): (Weight, Option<IotaError>, Result<T, tonic::Status>) =
@@ -166,12 +166,7 @@ impl ValidatorService {
                     Err(status),
                 ),
             };
-        record_tally(
-            self.traffic_controller.as_ref(),
-            client_and_access,
-            spam_weight,
-            error,
-        );
+        record_tally(checked_client.as_ref(), spam_weight, error);
         unwrapped
     }
 
@@ -182,39 +177,34 @@ impl ValidatorService {
     async fn pre_handle<ProtoReq, DomainReq>(
         &self,
         request: tonic::Request<ProtoReq>,
-    ) -> Result<(DomainReq, ClientAndAccess), tonic::Status>
+    ) -> Result<(DomainReq, Option<CheckedClient>), tonic::Status>
     where
         ProtoReq: TryInto<DomainReq>,
         ProtoReq::Error: std::fmt::Display,
     {
-        let client_and_access = self.check_traffic(self.extract_client_ip(&request)?)?;
+        let checked_client = self.check_traffic(self.extract_client_ip(&request)?)?;
         // TODO(#11095): move deserialization off the critical path (spawn_blocking).
         let domain_req = request.into_inner().try_into().map_err(|e| {
             // A request that does not convert still costs the node work, so it
             // charges the spam policy like any other request.
-            record_tally(
-                self.traffic_controller.as_ref(),
-                client_and_access,
-                Weight::one(),
-                None,
-            );
+            record_tally(checked_client.as_ref(), Weight::one(), None);
             tonic::Status::internal(format!("request conversion failed: {e}"))
         })?;
-        Ok((domain_req, client_and_access))
+        Ok((domain_req, checked_client))
     }
 
     /// Tallies traffic and converts a single domain response into a proto
     /// tonic response.
     fn post_handle_unary<DomainResp, ProtoResp>(
         &self,
-        client_and_access: ClientAndAccess,
+        checked_client: Option<CheckedClient>,
         result: Result<(DomainResp, Weight), tonic::Status>,
     ) -> Result<tonic::Response<ProtoResp>, tonic::Status>
     where
         DomainResp: TryInto<ProtoResp>,
         DomainResp::Error: std::fmt::Display,
     {
-        let value = self.tally_traffic(client_and_access, result)?;
+        let value = self.tally_traffic(checked_client, result)?;
         let proto = value
             .try_into()
             .map_err(|e| tonic::Status::internal(format!("response conversion failed: {e}")))?;
@@ -228,7 +218,7 @@ impl ValidatorService {
     /// policy. Top-level errors are tallied once at stream creation.
     fn post_handle_stream<S, DomainItem, ProtoItem>(
         &self,
-        client_and_access: ClientAndAccess,
+        checked_client: Option<CheckedClient>,
         result: Result<S, tonic::Status>,
         item_error: fn(&DomainItem) -> Option<IotaError>,
     ) -> Result<tonic::Response<StreamResponse<ProtoItem>>, tonic::Status>
@@ -244,8 +234,7 @@ impl ValidatorService {
             Ok(s) => s,
             Err(status) => {
                 record_tally(
-                    self.traffic_controller.as_ref(),
-                    client_and_access,
+                    checked_client.as_ref(),
                     Weight::zero(),
                     Some(IotaError::from(status.clone())),
                 );
@@ -253,7 +242,6 @@ impl ValidatorService {
             }
         };
 
-        let traffic_controller = self.traffic_controller.clone();
         let mapped = stream.map(move |item| {
             let (spam_weight, error, forward): (
                 Weight,
@@ -267,12 +255,7 @@ impl ValidatorService {
                     Err(status),
                 ),
             };
-            record_tally(
-                traffic_controller.as_ref(),
-                client_and_access,
-                spam_weight,
-                error,
-            );
+            record_tally(checked_client.as_ref(), spam_weight, error);
             forward.and_then(|v| {
                 v.try_into().map_err(|e| {
                     tonic::Status::internal(format!("stream item conversion failed: {e}"))
@@ -323,33 +306,24 @@ pub(super) fn normalize(err: &IotaError) -> Weight {
     }
 }
 
-/// The client of a request, and what the traffic controller decided for it.
-type ClientAndAccess = (Option<IpAddr>, ClientAccess);
-
 /// Records a single traffic tally. No-op if traffic control is disabled, or
 /// if an allow rule serves the client, since no policy counts such a client.
 fn record_tally(
-    traffic_controller: Option<&Arc<TrafficController>>,
-    (client, access): ClientAndAccess,
+    checked_client: Option<&CheckedClient>,
     spam_weight: Weight,
     error: Option<IotaError>,
 ) {
-    let Some(tc) = traffic_controller else {
+    let Some(checked_client) = checked_client else {
         return;
     };
-    if access == ClientAccess::Allowed {
-        return;
-    }
-    tc.tally(TrafficTally {
-        direct: client,
-        through_fullnode: None,
-        error_info: error.map(|e| {
+    checked_client.tally(
+        spam_weight,
+        error.map(|e| {
             let error_type = String::from(e.as_ref());
             let error_weight = normalize(&e);
             (error_weight, error_type)
         }),
-        spam_weight,
-    });
+    );
 }
 
 /// Implements generic pre- and post-processing. Since this is on the critical
@@ -363,11 +337,11 @@ macro_rules! handle_with_decoration {
         }
 
         // Return early if the client is refused.
-        let client_and_access = $self.check_traffic($self.extract_client_ip(&$request)?)?;
+        let checked_client = $self.check_traffic($self.extract_client_ip(&$request)?)?;
 
         // handle traffic tallying
         let wrapped_response = $self.$func_name($request).await;
-        $self.tally_traffic(client_and_access, wrapped_response)
+        $self.tally_traffic(checked_client, wrapped_response)
     }};
 }
 
@@ -539,7 +513,7 @@ mod traffic_tally_tests {
         api::{self, Validator, ValidatorV2},
         tonic,
     };
-    use iota_traffic_controller::{ClientAccess, TrafficController};
+    use iota_traffic_controller::{ClientRefused, TrafficController};
     use iota_types::{
         error::IotaError,
         messages_grpc::SystemStateRequest,
@@ -618,9 +592,11 @@ mod traffic_tally_tests {
         traffic_controller
             .remove_access_rule(AccessRuleList::Allow, &client.to_string())
             .unwrap();
-        assert_eq!(
-            traffic_controller.check(&Some(client), &None),
-            ClientAccess::Limited
+        assert!(
+            !traffic_controller
+                .check(&Some(client), &None)
+                .unwrap()
+                .is_allowed()
         );
 
         // Without the rule, one request blocks the client.
@@ -628,8 +604,8 @@ mod traffic_tally_tests {
             .await
             .expect("the client is not blocked yet");
         assert_eq!(
-            traffic_controller.check(&Some(client), &None),
-            ClientAccess::Refused
+            traffic_controller.check(&Some(client), &None).unwrap_err(),
+            ClientRefused
         );
     }
 
@@ -656,17 +632,19 @@ mod traffic_tally_tests {
         traffic_controller
             .remove_access_rule(AccessRuleList::Allow, &client.to_string())
             .unwrap();
-        assert_eq!(
-            traffic_controller.check(&Some(client), &None),
-            ClientAccess::Limited
+        assert!(
+            !traffic_controller
+                .check(&Some(client), &None)
+                .unwrap()
+                .is_allowed()
         );
 
         // Without the rule, one request blocks the client.
         let status = get_tx_status_without_digest().await;
         assert_eq!(status.code(), tonic::Code::Internal, "{status}");
         assert_eq!(
-            traffic_controller.check(&Some(client), &None),
-            ClientAccess::Refused
+            traffic_controller.check(&Some(client), &None).unwrap_err(),
+            ClientRefused
         );
     }
 
@@ -684,33 +662,35 @@ mod traffic_tally_tests {
                 },
                 ..Default::default()
             }));
-        let access = traffic_controller.check(&Some(CLIENT), &None);
-        assert_eq!(access, ClientAccess::Allowed);
+        let checked_client = traffic_controller.check(&Some(CLIENT), &None).unwrap();
+        assert!(checked_client.is_allowed());
 
         record_tally(
-            Some(&traffic_controller),
-            (Some(CLIENT), access),
+            Some(&checked_client),
             Weight::one(),
             Some(IotaError::InvalidAuthenticator),
         );
         traffic_controller
             .remove_access_rule(AccessRuleList::Allow, &CLIENT.to_string())
             .unwrap();
-        assert_eq!(
-            traffic_controller.check(&Some(CLIENT), &None),
-            ClientAccess::Limited
+        assert!(
+            !traffic_controller
+                .check(&Some(CLIENT), &None)
+                .unwrap()
+                .is_allowed()
         );
 
         // The same error from a client that no rule serves blocks it.
+        let checked_client = traffic_controller.check(&Some(CLIENT), &None).unwrap();
+        assert!(!checked_client.is_allowed());
         record_tally(
-            Some(&traffic_controller),
-            (Some(CLIENT), ClientAccess::Limited),
+            Some(&checked_client),
             Weight::one(),
             Some(IotaError::InvalidAuthenticator),
         );
         assert_eq!(
-            traffic_controller.check(&Some(CLIENT), &None),
-            ClientAccess::Refused
+            traffic_controller.check(&Some(CLIENT), &None).unwrap_err(),
+            ClientRefused
         );
     }
 }
