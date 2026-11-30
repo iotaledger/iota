@@ -246,8 +246,8 @@ impl TrafficController {
     /// # Errors
     ///
     /// [`SimulationGasRefusal`] while the client's balance is below the
-    /// reservation: the computation limit of one transaction, or `burst-gas`
-    /// if that is lower.
+    /// reservation: the computation limit of one transaction, or the whole
+    /// `burst-gas` until the node sets that limit.
     pub(crate) fn reserve_simulation_gas(
         &self,
         client: Option<IpAddr>,
