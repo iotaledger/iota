@@ -243,11 +243,17 @@ fn traffic_control_router(state: Arc<AuthorityState>) -> Router {
         .route(TRAFFIC_CONTROL, post(traffic_control))
         .route(TRAFFIC_CONTROL, get(traffic_control_status))
         .route(TRAFFIC_CONTROL_CONFIG, get(traffic_control_config))
-        .route(TRAFFIC_CONTROL_ACCESS_RULES, get(traffic_control_rules))
-        .route(TRAFFIC_CONTROL_ACCESS_RULES, post(add_traffic_control_rule))
         .route(
             TRAFFIC_CONTROL_ACCESS_RULES,
-            delete(remove_traffic_control_rule),
+            get(traffic_control_access_rules),
+        )
+        .route(
+            TRAFFIC_CONTROL_ACCESS_RULES,
+            post(add_traffic_control_access_rule),
+        )
+        .route(
+            TRAFFIC_CONTROL_ACCESS_RULES,
+            delete(remove_traffic_control_access_rule),
         )
         .route(TRAFFIC_CONTROL_BLOCKLIST, get(traffic_control_blocklist))
         .route(
@@ -787,14 +793,14 @@ fn traffic_control_config_response(state: &AuthorityState) -> Response {
     json_response(state.traffic_control_policy_config())
 }
 
-async fn traffic_control_rules(
+async fn traffic_control_access_rules(
     State(state): State<Arc<AuthorityState>>,
     _: Query<NoQueryParameters>,
 ) -> Response {
-    traffic_control_rules_response(&state)
+    traffic_control_access_rules_response(&state)
 }
 
-fn traffic_control_rules_response(state: &AuthorityState) -> Response {
+fn traffic_control_access_rules_response(state: &AuthorityState) -> Response {
     json_response(state.traffic_control_access_rules())
 }
 
@@ -814,14 +820,14 @@ fn list_name(list: AccessRuleList) -> &'static str {
     }
 }
 
-async fn add_traffic_control_rule(
+async fn add_traffic_control_access_rule(
     State(state): State<Arc<AuthorityState>>,
     Query(change): Query<AccessRuleChangeQuery>,
 ) -> (StatusCode, String) {
-    add_traffic_control_rule_response(&state, change)
+    add_traffic_control_access_rule_response(&state, change)
 }
 
-fn add_traffic_control_rule_response(
+fn add_traffic_control_access_rule_response(
     state: &AuthorityState,
     AccessRuleChangeQuery { list, client }: AccessRuleChangeQuery,
 ) -> (StatusCode, String) {
@@ -836,14 +842,14 @@ fn add_traffic_control_rule_response(
     )
 }
 
-async fn remove_traffic_control_rule(
+async fn remove_traffic_control_access_rule(
     State(state): State<Arc<AuthorityState>>,
     Query(change): Query<AccessRuleChangeQuery>,
 ) -> (StatusCode, String) {
-    remove_traffic_control_rule_response(&state, change)
+    remove_traffic_control_access_rule_response(&state, change)
 }
 
-fn remove_traffic_control_rule_response(
+fn remove_traffic_control_access_rule_response(
     state: &AuthorityState,
     AccessRuleChangeQuery { list, client }: AccessRuleChangeQuery,
 ) -> (StatusCode, String) {
@@ -1329,15 +1335,21 @@ mod tests {
         let state = authority(None).await;
         let mut responses = vec![
             traffic_control_response(&state, TrafficControlReconfigParams::default()).await,
-            add_traffic_control_rule_response(&state, query("/?list=allow&client=192.0.2.1")),
-            remove_traffic_control_rule_response(&state, query("/?list=allow&client=192.0.2.1")),
+            add_traffic_control_access_rule_response(
+                &state,
+                query("/?list=allow&client=192.0.2.1"),
+            ),
+            remove_traffic_control_access_rule_response(
+                &state,
+                query("/?list=allow&client=192.0.2.1"),
+            ),
             block_traffic_control_client_response(&state, query("/?client=192.0.2.1&ttl_sec=9")),
             unblock_traffic_control_client_response(&state, query("/?client=192.0.2.1")),
         ];
         for response in [
             traffic_control_status_response(&state, Ok(())),
             traffic_control_config_response(&state),
-            traffic_control_rules_response(&state),
+            traffic_control_access_rules_response(&state),
             traffic_control_blocklist_response(&state, query("/")),
             traffic_control_simulation_gas_balances_response(&state, query("/")),
         ] {
@@ -1391,18 +1403,22 @@ mod tests {
         let (_, body) = traffic_control_response(&state, query("/?default_action=limit")).await;
         assert!(!body.contains(DEFAULT_DENY_WARNING), "{body}");
 
-        let (status, body) =
-            add_traffic_control_rule_response(&state, query("/?list=allow&client=198.51.100.7"));
+        let (status, body) = add_traffic_control_access_rule_response(
+            &state,
+            query("/?list=allow&client=198.51.100.7"),
+        );
         assert_eq!(status, StatusCode::OK);
         assert!(
             body.starts_with("Added 198.51.100.7 to the allow rules."),
             "{body}"
         );
         assert!(body.ends_with(UNTIL_RESTART_NOTE), "{body}");
-        let rules: AccessRules = json(traffic_control_rules_response(&state)).await;
+        let rules: AccessRules = json(traffic_control_access_rules_response(&state)).await;
         assert_eq!(rules.allow, ["198.51.100.7/32"]);
-        let (_, body) =
-            remove_traffic_control_rule_response(&state, query("/?list=allow&client=198.51.100.7"));
+        let (_, body) = remove_traffic_control_access_rule_response(
+            &state,
+            query("/?list=allow&client=198.51.100.7"),
+        );
         assert!(
             body.starts_with("Removed 198.51.100.7 from the allow rules."),
             "{body}"
@@ -1450,17 +1466,20 @@ mod tests {
         let served = || controller.check(&Some(client), &None).is_ok();
         assert!(served());
 
-        add_traffic_control_rule_response(&state, query("/?list=deny&client=192.0.2.0/24"));
+        add_traffic_control_access_rule_response(&state, query("/?list=deny&client=192.0.2.0/24"));
         assert!(!served());
-        remove_traffic_control_rule_response(&state, query("/?list=deny&client=192.0.2.0/24"));
+        remove_traffic_control_access_rule_response(
+            &state,
+            query("/?list=deny&client=192.0.2.0/24"),
+        );
         assert!(served());
 
         block_traffic_control_client_response(&state, query("/?client=192.0.2.1&ttl_sec=60"));
         assert!(!served());
         // An allow rule wins over the block.
-        add_traffic_control_rule_response(&state, query("/?list=allow&client=192.0.2.1"));
+        add_traffic_control_access_rule_response(&state, query("/?list=allow&client=192.0.2.1"));
         assert!(served());
-        remove_traffic_control_rule_response(&state, query("/?list=allow&client=192.0.2.1"));
+        remove_traffic_control_access_rule_response(&state, query("/?list=allow&client=192.0.2.1"));
         assert!(!served());
         unblock_traffic_control_client_response(&state, query("/?client=192.0.2.1"));
         assert!(served());
