@@ -593,6 +593,27 @@ mod tests {
         );
     }
 
+    /// Before the node sets the computation limit, a simulation reserves the
+    /// whole `burst-gas`, so a second one waits for a refill.
+    #[test]
+    fn a_simulation_reserves_the_whole_burst_until_the_computation_limit_is_set() {
+        let limiter = SimulationGasLimiter::new(
+            Some(&SimulationGasLimitConfig {
+                gas_per_sec: 10,
+                burst_gas: 250,
+            }),
+            Arc::new(TrafficControllerMetrics::new_for_tests()),
+        );
+        let now = Instant::now();
+        assert_eq!(limiter.reserve(CLIENT, ENFORCED, now), Ok(Some(250)));
+        assert_eq!(
+            limiter.reserve(CLIENT, ENFORCED, now),
+            Err(SimulationGasRefusal {
+                retry_after: Duration::from_secs(25)
+            })
+        );
+    }
+
     #[test]
     fn no_limit_reserves_nothing() {
         let limiter =
