@@ -307,19 +307,19 @@ The admin API of the node (`admin-interface-address`, `127.0.0.1:1337` by defaul
 | `GET /traffic-control` | Shows the settings in force, as JSON |
 | `GET /traffic-control/config` | Shows the settings in force in the shape of `policy-config`, as JSON |
 | `POST /traffic-control?...` | Changes `error_threshold`, `spam_threshold`, `dry_run`, `connection_blocklist_ttl_sec`, `proxy_blocklist_ttl_sec`, `default_action`, `simulation_gas_per_sec` and `simulation_burst_gas` |
-| `GET /traffic-control/rules` | Shows the access rules |
-| `POST /traffic-control/rules/add?list=allow&client=198.51.100.0/24` | Adds an `allow` or `deny` rule |
-| `POST /traffic-control/rules/remove?list=allow&client=198.51.100.0/24` | Removes a rule |
+| `GET /traffic-control/access-rules` | Shows the access rules |
+| `POST /traffic-control/access-rules?list=allow&client=198.51.100.0/24` | Adds an `allow` or `deny` rule. Rejects a network that the other list holds, with `400 Bad Request` |
+| `DELETE /traffic-control/access-rules?list=allow&client=198.51.100.0/24` | Removes a rule |
 | `GET /traffic-control/blocklist?limit=200` | Shows the blocked clients, with the reason (`spam`, `error` or `manual`) and the seconds left |
-| `POST /traffic-control/block?client=203.0.113.9&ttl_sec=3600` | Blocks a client, with the reason `manual` |
-| `POST /traffic-control/unblock?client=203.0.113.9` | Removes the block of a client, and resets its policy counts and gas balance, also when it had no block |
+| `POST /traffic-control/blocklist?client=203.0.113.9&ttl_sec=3600` | Blocks a client, with the reason `manual` |
+| `DELETE /traffic-control/blocklist?client=203.0.113.9` | Removes the block of a client, and resets its policy counts and gas balance, also when it had no block |
 | `GET /traffic-control/clients?top=20` | Shows the clients with the lowest simulation gas balances, and the blocked clients |
 
 `blocklist` shows at most `limit` blocks, and `clients` at most `top` gas balances and `top` blocks, 200 by default. A listing says how many entries it left out. The spam and error policies cannot report what they counted for a client, so `clients` shows only the gas balances and the blocks.
 
 When the node blocks a client after a breach of the spam or error policy, or by a manual block, it logs the line `client_blocked client=<client> reason=<spam|error|manual> ttl_secs=<seconds>` at level `info` under the log target `iota_node::client_blocked`, outside dry run. Host firewall tools such as fail2ban and CrowdSec can act on this line. Deny rules, the default action `deny`, and blocks of clients that reach the node through a fullnode refuse requests without this line.
 
-`block` and `unblock` take an IP address, or an IPv6 prefix as the blocklist names it, such as `2001:db8:1:2::/64`:
+A manual block (`POST /traffic-control/blocklist`) and an unblock (`DELETE /traffic-control/blocklist`) take an IP address, or an IPv6 prefix as the blocklist names it, such as `2001:db8:1:2::/64`:
 
 - A manual block of an IPv6 address blocks its whole `ipv6-prefix-len` prefix.
 - A manual block refuses the requests whose client is the blocked address or prefix: the address that connects to the node, or the one that `client-id-source` names. Like the access rules, it does not refuse requests that reach the node through a fullnode.
@@ -331,7 +331,7 @@ When the node blocks a client after a breach of the spam or error policy, or by 
 
 Outside dry run, `default_action=deny` refuses every client that no allow rule names. On a validator this also refuses the other nodes that send it requests. With `client-id-source: socket-addr`, add allow rules for them first. With `x-forwarded-for`, allow rules cannot admit them, as [Proxy Mode Configuration](#proxy-mode-configuration) explains.
 
-A rejected request answers `400 Bad Request` with the reason. The node also rejects a request with a query parameter that the route does not take, and the answer names that parameter.
+A rejected request answers `400 Bad Request` with the reason. The node also rejects a request with a query parameter that the route does not take, and the answer names that parameter. A `DELETE` of a rule or a block that does not exist answers `200 OK` and says so.
 
 ## Monitoring and Tuning
 
