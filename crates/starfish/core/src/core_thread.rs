@@ -53,8 +53,9 @@ enum CoreThreadCommand {
             BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>>,
         )>,
     ),
-    /// Add committed sub dag blocks for processing and acceptance.
-    AddCertifiedCommits(
+    /// Add the block headers and transactions of commits fetched by the
+    /// regular commit syncer.
+    AddCommitSyncHeadersAndTransactions(
         Vec<VerifiedBlockHeader>,
         Vec<CommitmentVerifiedTransactions>,
         oneshot::Sender<(
@@ -146,7 +147,7 @@ pub trait CoreThreadDispatcher: Sync + Send + 'static {
         &self,
     ) -> Result<BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>>, CoreError>;
 
-    async fn add_certified_commits(
+    async fn add_commit_sync_headers_and_transactions(
         &self,
         block_headers: Vec<VerifiedBlockHeader>,
         transactions: Vec<CommitmentVerifiedTransactions>,
@@ -241,7 +242,7 @@ impl CoreThread {
                         match command {
                             CoreThreadCommand::AddBlocks(_, _, sender) |
                             CoreThreadCommand::AddBlockHeaders(_, _, sender) |
-                            CoreThreadCommand::AddCertifiedCommits(_, _, sender) => {
+                            CoreThreadCommand::AddCommitSyncHeadersAndTransactions(_, _, sender) => {
                                 sender.send((Default::default(), Default::default())).ok();
                             }
                             CoreThreadCommand::NewBlock(_, sender, _) => {
@@ -282,9 +283,9 @@ impl CoreThread {
                                 self.core.add_block_headers(block_headers, source)?;
                             sender.send((missing_block_refs, missing_committed_txns)).ok();
                         }
-                        CoreThreadCommand::AddCertifiedCommits(block_headers, transactions, sender) => {
-                            let _scope = monitored_scope("CoreThread::loop::add_certified_commits");
-                            let (missing_block_refs, missing_committed_txns) = self.core.add_certified_commits(block_headers, transactions)?;
+                        CoreThreadCommand::AddCommitSyncHeadersAndTransactions(block_headers, transactions, sender) => {
+                            let _scope = monitored_scope("CoreThread::loop::add_commit_sync_headers_and_transactions");
+                            let (missing_block_refs, missing_committed_txns) = self.core.add_commit_sync_headers_and_transactions(block_headers, transactions)?;
                             sender.send((missing_block_refs, missing_committed_txns)).ok();
                         }
                         CoreThreadCommand::NewBlock(round, sender, reason) => {
@@ -504,7 +505,7 @@ impl CoreThreadDispatcher for ChannelCoreThreadDispatcher {
         receiver.await.map_err(|e| Shutdown(e.to_string()))
     }
 
-    async fn add_certified_commits(
+    async fn add_commit_sync_headers_and_transactions(
         &self,
         block_headers: Vec<VerifiedBlockHeader>,
         transactions: Vec<CommitmentVerifiedTransactions>,
@@ -516,7 +517,7 @@ impl CoreThreadDispatcher for ChannelCoreThreadDispatcher {
         CoreError,
     > {
         let (sender, receiver) = oneshot::channel();
-        self.send(CoreThreadCommand::AddCertifiedCommits(
+        self.send(CoreThreadCommand::AddCommitSyncHeadersAndTransactions(
             block_headers,
             transactions,
             sender,
@@ -769,7 +770,7 @@ pub(crate) mod tests {
             Ok(self.missing_transactions.lock().clone())
         }
 
-        async fn add_certified_commits(
+        async fn add_commit_sync_headers_and_transactions(
             &self,
             _block_headers: Vec<VerifiedBlockHeader>,
             _transactions: Vec<CommitmentVerifiedTransactions>,

@@ -572,8 +572,10 @@ impl Core {
 
     /// Adds the block headers and transactions of commits fetched by the
     /// regular commit syncer. Returns the same as `add_block_headers`.
+    /// Only for headers of commits with verified votes: they skip the
+    /// one-header-per-slot cap and the far-future round bound.
     #[tracing::instrument(skip_all)]
-    pub(crate) fn add_certified_commits(
+    pub(crate) fn add_commit_sync_headers_and_transactions(
         &mut self,
         block_headers: Vec<VerifiedBlockHeader>,
         transactions: Vec<CommitmentVerifiedTransactions>,
@@ -581,7 +583,7 @@ impl Core {
         BTreeSet<BlockRef>,
         BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>>,
     )> {
-        let _scope = monitored_scope("Core::add_certified_commits");
+        let _scope = monitored_scope("Core::add_commit_sync_headers_and_transactions");
 
         // Transactions must be added before processing commits to ensure they are
         // available when creating new commits.
@@ -3428,7 +3430,7 @@ mod test {
             .collect();
         let mut core_catch_up = core_fixture_catch_up.core;
         let (missing_references, missing_transactions) = core_catch_up
-            .add_certified_commits(block_headers, transactions)
+            .add_commit_sync_headers_and_transactions(block_headers, transactions)
             .expect("We should not fail with certified commits");
         assert!(missing_references.is_empty());
         let first_missing_transaction_from_skipped = *missing_transactions
@@ -3502,7 +3504,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_add_certified_commits() {
+    async fn test_add_commit_sync_headers_and_transactions() {
         telemetry_subscribers::init_for_testing();
 
         let (context, _key_pairs) = Context::new_for_test(4);
@@ -3602,8 +3604,11 @@ mod test {
 
         // The corresponding blocks of the certified commits should be accepted and
         // stored before linearizing and committing the DAG.
-        core.add_certified_commits(certified_block_headers, certified_transactions)
-            .expect("Should not fail");
+        core.add_commit_sync_headers_and_transactions(
+            certified_block_headers,
+            certified_transactions,
+        )
+        .expect("Should not fail");
 
         let commits = store.scan_commits((6..=10).into()).unwrap();
 

@@ -3971,7 +3971,7 @@ mod tests {
             unimplemented!("Unimplemented")
         }
 
-        async fn add_certified_commits(
+        async fn add_commit_sync_headers_and_transactions(
             &self,
             _block_headers: Vec<VerifiedBlockHeader>,
             _transactions: Vec<CommitmentVerifiedTransactions>,

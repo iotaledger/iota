@@ -3485,7 +3485,7 @@ mod tests {
         }
 
         // Stub out the remaining CoreThreadDispatcher methods with defaults:
-        async fn add_certified_commits(
+        async fn add_commit_sync_headers_and_transactions(
             &self,
             _block_headers: Vec<VerifiedBlockHeader>,
             _transactions: Vec<CommitmentVerifiedTransactions>,
