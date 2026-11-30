@@ -1399,6 +1399,66 @@ async fn an_epoch_change_above_burst_gas_raises_the_burst_gas_in_force() {
     assert_eq!(count_held_simulation_gas_reservations(&state, 2), 2);
 }
 
+/// A validator serves no simulations, so its admin API refuses the
+/// simulation gas settings, and applies nothing of such a request. Its other
+/// settings stay open to change.
+#[tokio::test]
+async fn the_admin_api_of_a_validator_refuses_the_simulation_gas_settings() {
+    use iota_types::traffic_control::{PolicyConfig, TrafficControlReconfigParams};
+
+    let state = TestAuthorityBuilder::new()
+        .with_policy_config(PolicyConfig {
+            dry_run: false,
+            ..Default::default()
+        })
+        .build()
+        .await;
+    assert!(state.config.is_validator());
+    // The first request is one that a fullnode accepts: it turns the limit on.
+    for params in [
+        TrafficControlReconfigParams {
+            simulation_gas_per_sec: Some(1),
+            simulation_burst_gas: Some(computation_limit()),
+            dry_run: Some(true),
+            ..Default::default()
+        },
+        TrafficControlReconfigParams {
+            simulation_burst_gas: Some(computation_limit()),
+            ..Default::default()
+        },
+        TrafficControlReconfigParams {
+            simulation_gas_per_sec: Some(1),
+            ..Default::default()
+        },
+    ] {
+        let err = state
+            .reconfigure_traffic_control(params)
+            .await
+            .expect_err("a validator serves no simulations");
+        assert!(
+            matches!(err, IotaError::InvalidAdminRequest(ref message) if message.contains("validators serve no simulations")),
+            "{err:?}"
+        );
+    }
+    let current = state
+        .traffic_controller
+        .as_ref()
+        .expect("the policy config is set")
+        .get_current_state();
+    assert_eq!(current.simulation_gas_per_sec, None);
+    assert_eq!(current.simulation_burst_gas, None);
+    assert_eq!(current.dry_run, Some(false));
+
+    let current = state
+        .reconfigure_traffic_control(TrafficControlReconfigParams {
+            dry_run: Some(true),
+            ..Default::default()
+        })
+        .await
+        .expect("a validator takes its other settings");
+    assert_eq!(current.dry_run, Some(true));
+}
+
 // Tests using a dynamic field that is newer than the parent in dev inspect/dry
 // run results in not being able to access the dynamic field object
 #[tokio::test]
