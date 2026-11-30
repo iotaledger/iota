@@ -80,11 +80,12 @@ fn get_dynamic_field(
         message.field_id = Some(crate::validation::object_id_proto(field_id));
     }
 
-    // Conditionally load the field object to populate heavy fields.
-    // On recoverable errors (missing layout, deserialization failure),
-    // the item is still returned with index-only fields populated so
-    // that clients see all items and can detect partial data via the
-    // absence of the requested heavy fields.
+    // Conditionally load the field object to populate the heavy fields.
+    // Loading is best-effort: on a recoverable failure (missing layout,
+    // deserialization error) the item is still returned with whatever fields
+    // were populated before the failure — the index fields and, when requested,
+    // `field_object` — so clients see every item and can detect partial data
+    // from the absence of the fields they asked for.
     if load_field {
         if let Err(e) = load_dynamic_field(
             reader,
@@ -94,7 +95,7 @@ fn get_dynamic_field(
             &mut message,
         ) {
             tracing::warn!("error loading dynamic field object {field_id}: {e}");
-            // Return the item with index-only fields rather than
+            // Return the item with its already-populated fields rather than
             // silently dropping it.
         }
     }
@@ -104,7 +105,7 @@ fn get_dynamic_field(
 
 /// Load the field object and populate fields based on the read mask.
 ///
-/// Populates: `kind`, `name`, `value`, `value_type`, `child_id`,
+/// Populates: `kind`, `name`, `json_name`, `value`, `value_type`, `child_id`,
 /// `field_object`, `child_object`.
 fn load_dynamic_field(
     reader: &Arc<GrpcReader>,
@@ -131,23 +132,10 @@ fn load_dynamic_field(
         return Ok(());
     }
 
-    // `field_object` is the `Field<Name, Value>` wrapper object itself; it
-    // renders from the already-loaded object and needs neither the type layout
-    // nor the deserialized field decoded below.
-    if let Some(submask) = read_mask.subtree(DynamicField::FIELD_OBJECT_FIELD.name) {
-        let merged = crate::merge::merge_object(
-            field_object.clone(),
-            reader,
-            max_json_move_value_size,
-            &submask,
-        )
-        .map_err(|e: RpcError| e.with_context("failed to merge field object"))?;
-        message.field_object = Some(merged);
-    }
-
-    // Every field below is decoded from the `Field<Name, Value>` layout.
-    // Resolving that layout is the expensive step, so skip it (and the
-    // deserialization) when the mask requests none of those fields.
+    // Every decoded field below comes from the `Field<Name, Value>` layout.
+    // Resolving that layout is the expensive step, so resolve it at most once:
+    // skip it entirely when no decoded field is requested, and reuse it for
+    // `field_object`'s `json` rather than resolving the same type again.
     let needs_field = read_mask.contains(DynamicField::KIND_FIELD.name)
         || read_mask.contains(DynamicField::NAME_FIELD.name)
         || crate::utils::mask_names_field(read_mask, DynamicField::JSON_NAME_FIELD.name)
@@ -157,22 +145,50 @@ fn load_dynamic_field(
         || read_mask
             .subtree(DynamicField::CHILD_OBJECT_FIELD.name)
             .is_some();
+
+    let field_layout = if needs_field {
+        match reader
+            .get_type_layout(&TypeTag::from(struct_tag.clone()))
+            .map_err(RpcError::from)?
+        {
+            Some(layout) => Some(layout),
+            None => {
+                tracing::warn!(
+                    "unable to load layout for dynamic field object {field_id}, \
+                     returning partial fields"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // `field_object` is the `Field<Name, Value>` wrapper object itself. Its
+    // reference and `bcs` fields render straight from the already-loaded object;
+    // its `json`, when requested, reuses `field_layout` resolved above instead
+    // of resolving the same type a second time (`None` falls back to resolving
+    // on demand, which happens only when no decoded field pulled the layout in).
+    if let Some(submask) = read_mask.subtree(DynamicField::FIELD_OBJECT_FIELD.name) {
+        let merged = crate::merge::merge_object_with_layout(
+            field_object.clone(),
+            reader,
+            max_json_move_value_size,
+            &submask,
+            field_layout.as_ref(),
+        )
+        .map_err(|e: RpcError| e.with_context("failed to merge field object"))?;
+        message.field_object = Some(merged);
+    }
+
     if !needs_field {
         return Ok(());
     }
 
-    let layout = match reader
-        .get_type_layout(&TypeTag::from(struct_tag.clone()))
-        .map_err(RpcError::from)?
-    {
-        Some(layout) => layout,
-        None => {
-            tracing::warn!(
-                "unable to load layout for dynamic field object {field_id}, \
-                 returning partial fields"
-            );
-            return Ok(());
-        }
+    let Some(layout) = field_layout else {
+        // Layout resolution failed above (already logged); return with the
+        // fields populated so far.
+        return Ok(());
     };
 
     let field = DFV::FieldVisitor::deserialize(move_object.contents(), &layout)
