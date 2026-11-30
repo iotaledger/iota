@@ -1255,4 +1255,103 @@ mod tests {
                 .unwrap()
         );
     }
+
+    /// The tally of one request with the spam and the error weight of a
+    /// request that breaches the policy of `kind`.
+    fn tally_breaching(checked_client: &CheckedClient, kind: PolicyKind) {
+        let error_info =
+            matches!(kind, PolicyKind::Error).then(|| (Weight::one(), "error".to_string()));
+        checked_client.tally(Weight::one(), error_info);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_an_allow_rule_serves_is_not_tallied() {
+        for kind in [PolicyKind::Spam, PolicyKind::Error] {
+            let controller = TrafficController::init_for_test(PolicyConfig {
+                access_rules: AccessRules {
+                    allow: vec![CLIENT.to_string()],
+                    ..Default::default()
+                },
+                ..policy_config(false, kind)
+            });
+            let checked_client = controller.check(&Some(CLIENT), &None).unwrap();
+            assert!(checked_client.is_allowed());
+
+            // The decision of the check holds for its tallies, also after the
+            // rule is gone.
+            controller
+                .remove_access_rule(AccessRuleList::Allow, &CLIENT.to_string())
+                .unwrap();
+            for _ in 0..3 {
+                tally_breaching(&checked_client, kind);
+            }
+            assert_eq!(controller.metrics.tallies.get(), 0);
+            assert!(!controller.check(&Some(CLIENT), &None).unwrap().is_allowed());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_no_allow_rule_serves_is_tallied() {
+        for kind in [PolicyKind::Spam, PolicyKind::Error] {
+            let controller = TrafficController::init_for_test(policy_config(false, kind));
+            let checked_client = controller.check(&Some(CLIENT), &None).unwrap();
+            assert!(!checked_client.is_allowed());
+
+            tally_breaching(&checked_client, kind);
+            assert_eq!(controller.metrics.tallies.get(), 1);
+            assert_eq!(
+                controller.check(&Some(CLIENT), &None).unwrap_err(),
+                ClientRefused
+            );
+            // The tally charged the client of the check and no other.
+            assert!(
+                controller
+                    .check(&Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))), &None)
+                    .is_ok()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_client_gets_a_checked_client_only_under_dry_run() {
+        for dry_run in [false, true] {
+            let controller = TrafficController::init_for_test(PolicyConfig {
+                access_rules: AccessRules {
+                    deny: vec![CLIENT.to_string()],
+                    ..Default::default()
+                },
+                ..policy_config(dry_run, PolicyKind::Spam)
+            });
+            let checked_client = controller.check(&Some(CLIENT), &None);
+            if dry_run {
+                let checked_client = checked_client.expect("dry run serves a denied client");
+                assert!(!checked_client.is_allowed());
+                tally_breaching(&checked_client, PolicyKind::Spam);
+                assert_eq!(controller.metrics.tallies.get(), 1);
+            } else {
+                assert_eq!(checked_client.unwrap_err(), ClientRefused);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_checked_client_keeps_the_decision_of_its_check() {
+        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
+        let checked_client = controller.check(&Some(CLIENT), &None).unwrap();
+        assert!(!checked_client.is_allowed());
+
+        // A rule added after the check does not spare the tally.
+        controller
+            .add_access_rule(AccessRuleList::Allow, &CLIENT.to_string())
+            .unwrap();
+        tally_breaching(&checked_client, PolicyKind::Spam);
+        assert_eq!(controller.metrics.tallies.get(), 1);
+        controller
+            .remove_access_rule(AccessRuleList::Allow, &CLIENT.to_string())
+            .unwrap();
+        assert_eq!(
+            controller.check(&Some(CLIENT), &None).unwrap_err(),
+            ClientRefused
+        );
+    }
 }
