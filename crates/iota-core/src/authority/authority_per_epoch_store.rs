@@ -5476,6 +5476,13 @@ impl AuthorityPerEpochStore {
                         PostConsensusDecision::DroppedInputNotVisibleYet => {
                             not_final.push((digest, error))
                         }
+                        // The client is told too: the copy can be kept when
+                        // sequenced again.
+                        PostConsensusDecision::DroppedCopyInputNotVisibleYet => {
+                            if own_copies.contains(&digest) {
+                                not_final.push((digest, error))
+                            }
+                        }
                         _ => final_drops.push((digest, error)),
                     }
                 }

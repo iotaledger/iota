@@ -147,6 +147,9 @@ pub enum PostConsensusDecision {
     /// digest do not share. Another copy can be kept when sequenced, so the
     /// drop is not the final status of the digest.
     DroppedCopy,
+    /// Like [`Self::DroppedCopy`], for an input not visible at the horizon
+    /// yet: this copy can also be kept when sequenced again.
+    DroppedCopyInputNotVisibleYet,
 }
 
 /// A post-consensus validation decision as saved, so a replay of the commit
@@ -1291,7 +1294,10 @@ fn dependency_verdict(
             PostConsensusDecision::Kept => DependencyVerdict::Pending,
             PostConsensusDecision::Dropped => DependencyVerdict::Failed,
             PostConsensusDecision::DroppedInputNotVisibleYet
-            | PostConsensusDecision::DroppedCopy => DependencyVerdict::NotVisibleYet,
+            | PostConsensusDecision::DroppedCopy
+            | PostConsensusDecision::DroppedCopyInputNotVisibleYet => {
+                DependencyVerdict::NotVisibleYet
+            }
         });
     }
     // One reloaded from deferral at this commit is decided above, as it is
@@ -1351,9 +1357,7 @@ impl CommitDecisions {
 
     /// Records the drop of one copy of `digest` with `error`. `missing` is
     /// whether an input was not visible at the horizon. A drop that may come
-    /// from the copy's own signatures leaves the digest open for a later copy;
-    /// it is saved as [`PostConsensusDecision::DroppedCopy`] unless an input
-    /// was not visible, which is not final either.
+    /// from the copy's own signatures leaves the digest open for a later copy.
     fn drop_copy(
         &mut self,
         digest: TransactionDigest,
@@ -1365,7 +1369,7 @@ impl CommitDecisions {
             self.verdicts.insert(
                 digest,
                 (
-                    PostConsensusDecision::DroppedInputNotVisibleYet,
+                    PostConsensusDecision::DroppedCopyInputNotVisibleYet,
                     Some(error),
                 ),
             );
