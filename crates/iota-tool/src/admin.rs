@@ -1328,6 +1328,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn access_rules_add_prints_the_refusal_of_a_network_that_the_other_list_holds() {
+        let node = start_admin_server(policy()).await;
+        let error = run(
+            &node.url,
+            &[
+                "traffic-control",
+                "access-rules",
+                "add",
+                "deny",
+                "198.51.100.0/24",
+            ],
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            error.starts_with("the node answered 400 Bad Request: "),
+            "{error}"
+        );
+        assert!(
+            error.contains(
+                "Cannot add 198.51.100.0/24 to the deny rules: the allow rules hold it. Remove it \
+                 from the allow rules first."
+            ),
+            "{error}"
+        );
+        let rules = node.state.traffic_control_access_rules().unwrap();
+        assert_eq!(rules.allow, ["198.51.100.0/24"]);
+        assert!(rules.deny.is_empty(), "{rules:?}");
+    }
+
+    #[tokio::test]
     async fn a_refusal_of_the_node_is_an_error_with_its_answer() {
         let node = start_admin_server(policy()).await;
         let error = run(
