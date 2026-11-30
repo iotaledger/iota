@@ -877,6 +877,55 @@ mod tests {
         );
     }
 
+    /// A view call that fails in the indexer reaches the client with the
+    /// message of the indexer error and the code `INTERNAL_SERVER_ERROR`.
+    #[tokio::test]
+    #[serial]
+    async fn test_a_failed_view_call_reaches_the_client_with_the_message_of_the_indexer() {
+        use std::str::FromStr;
+
+        use iota_indexer::errors::IndexerError;
+        use iota_json_rpc_types::MoveFunctionName;
+
+        const FUNCTION_NAME: &str = "not_a_function";
+        let _guard = telemetry_subscribers::TelemetryConfig::new()
+            .with_env()
+            .init();
+        let connection_config = ConnectionConfig::default();
+        let _cluster = iota_graphql_rpc::test_infra::cluster::start_cluster(
+            connection_config.clone(),
+            None,
+            ServiceConfig::test_defaults(),
+        )
+        .await;
+
+        let response = reqwest::Client::new()
+            .post(format!(
+                "http://{}:{}/",
+                connection_config.host, connection_config.port
+            ))
+            .json(&json!({
+                "query": format!(r#"{{ moveViewCall(functionName: "{FUNCTION_NAME}") {{ error }} }}"#),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        let indexer_error =
+            IndexerError::from(MoveFunctionName::from_str(FUNCTION_NAME).unwrap_err());
+        assert_eq!(
+            response["errors"][0]["message"],
+            format!("Internal error occurred while processing request: {indexer_error}"),
+            "{response}"
+        );
+        assert_eq!(
+            response["errors"][0]["extensions"]["code"], "INTERNAL_SERVER_ERROR",
+            "{response}"
+        );
+    }
+
     // Test dry run where the transaction kind is provided instead of the full
     // transaction.
     #[tokio::test]
