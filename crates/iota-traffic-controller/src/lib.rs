@@ -23,6 +23,7 @@ use iota_types::{
     error::IotaError,
     traffic_control::{
         AccessRuleAction, ClientIdSource, PolicyConfig, PolicyType, TrafficControlReconfigParams,
+        Weight,
     },
 };
 use tracing::error;
@@ -44,9 +45,10 @@ struct Policies {
     error: TrafficControlPolicy,
 }
 
-/// What [`TrafficController::check`] decided for a request.
+/// What the access rules, the blocklist and the default action decide for a
+/// request, with dry run considered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ClientAccess {
+pub(crate) enum ClientAccess {
     /// An allow rule decides for the client: serve the request, and do not
     /// tally it, so that no policy counts or blocks the client.
     Allowed,
@@ -60,10 +62,55 @@ impl ClientAccess {
     /// Whether to handle the request. It is false only for
     /// [`Self::Refused`]: the caller then sends the refusal and does not
     /// tally the request.
-    pub fn is_served(self) -> bool {
+    pub(crate) fn is_served(self) -> bool {
         self != Self::Refused
     }
 }
+
+/// A client that [`TrafficController::check`] serves, with what the check
+/// decided for it. Tally each request of the client with [`Self::tally`].
+#[derive(Clone, Debug)]
+pub struct CheckedClient {
+    traffic_controller: TrafficController,
+    ip: Option<IpAddr>,
+    allowed: bool,
+}
+
+impl CheckedClient {
+    /// Whether an allow rule serves the client.
+    pub fn is_allowed(&self) -> bool {
+        self.allowed
+    }
+
+    /// Charges one request of the client against the spam policy with
+    /// `spam_weight`, and against the error policy with the weight and the
+    /// type of its error, if it failed. Does nothing when an allow rule served
+    /// the client at its check, so that no policy counts or blocks it.
+    pub fn tally(&self, spam_weight: Weight, error_info: Option<(Weight, String)>) {
+        if self.allowed {
+            return;
+        }
+        self.traffic_controller.tally(TrafficTally {
+            direct: self.ip,
+            through_fullnode: None,
+            error_info,
+            spam_weight,
+        });
+    }
+}
+
+/// [`TrafficController::check`] refuses the client: do not handle the
+/// request, and do not tally it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientRefused;
+
+impl std::fmt::Display for ClientRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("traffic control refuses the client")
+    }
+}
+
+impl std::error::Error for ClientRefused {}
 
 #[derive(Clone)]
 pub struct TrafficController {
@@ -243,7 +290,7 @@ impl TrafficController {
     /// returning. An IPv6 client is charged for the first `ipv6-prefix-len`
     /// bits of its address. Do not tally a request that [`Self::check`]
     /// decided as [`ClientAccess::Allowed`].
-    pub fn tally(&self, mut tally: TrafficTally) {
+    pub(crate) fn tally(&self, mut tally: TrafficTally) {
         let policies = &self.policies;
         let ipv6_prefix_len = self.policy_config.ipv6_prefix_len;
         tally.direct = tally
@@ -271,12 +318,26 @@ impl TrafficController {
         }
     }
 
-    /// Whether to serve a request from `client`, and whether to tally it, with
-    /// dry run considered. The access rules match the full address of
-    /// `client`. A request whose client IP the node could not resolve matches
-    /// no rule, so the default action decides it.
-    pub fn check(&self, client: &Option<IpAddr>, proxied_client: &Option<IpAddr>) -> ClientAccess {
-        self.client_access.check(client, proxied_client)
+    /// Whether to serve a request from `client`, with dry run considered.
+    /// Returns the client to tally the request through, or [`ClientRefused`].
+    /// The access rules match the full address of `client`. A request whose
+    /// client IP the node could not resolve matches no rule, so the default
+    /// action decides it. Under dry run a client that the rules or the
+    /// blocklist refuse is served, and counted.
+    pub fn check(
+        &self,
+        client: &Option<IpAddr>,
+        proxied_client: &Option<IpAddr>,
+    ) -> Result<CheckedClient, ClientRefused> {
+        let access = self.client_access.check(client, proxied_client);
+        if !access.is_served() {
+            return Err(ClientRefused);
+        }
+        Ok(CheckedClient {
+            traffic_controller: self.clone(),
+            ip: *client,
+            allowed: access == ClientAccess::Allowed,
+        })
     }
 }
 
@@ -536,7 +597,7 @@ mod tests {
 
         // Dry run lets the request through, but it counts the client that the
         // node would block.
-        assert!(controller.check(&Some(CLIENT), &None).is_served());
+        assert!(controller.check(&Some(CLIENT), &None).is_ok());
         assert_eq!(controller.metrics.num_dry_run_blocked_requests.get(), 1);
     }
 
@@ -544,7 +605,7 @@ mod tests {
     async fn test_the_admin_api_turns_dry_run_off_at_once() {
         let controller = TrafficController::init_for_test(policy_config(true, PolicyKind::Spam));
         controller.tally(breach(PolicyKind::Spam));
-        assert!(controller.check(&Some(CLIENT), &None).is_served());
+        assert!(controller.check(&Some(CLIENT), &None).is_ok());
 
         controller
             .admin_reconfigure(TrafficControlReconfigParams {
@@ -557,7 +618,7 @@ mod tests {
             .expect("the request changes only the dry-run flag");
 
         // The next check must read the new value, not the value at startup.
-        assert!(!controller.check(&Some(CLIENT), &None).is_served());
+        assert!(!controller.check(&Some(CLIENT), &None).is_ok());
     }
 
     #[tokio::test]
@@ -565,7 +626,7 @@ mod tests {
         let controller = TrafficController::init_for_test(policy_config(true, PolicyKind::Error));
         controller.tally(breach(PolicyKind::Error));
         assert_eq!(controller.metrics.connection_ip_blocklist_len.get(), 1);
-        assert!(controller.check(&Some(CLIENT), &None).is_served());
+        assert!(controller.check(&Some(CLIENT), &None).is_ok());
     }
 
     #[tokio::test]
@@ -657,7 +718,7 @@ mod tests {
             line.ends_with("client_blocked client=2001:db8:1:2::/64 reason=spam ttl_secs=120"),
             "{line}"
         );
-        assert!(!controller.check(&Some(address(3)), &None).is_served());
+        assert!(!controller.check(&Some(address(3)), &None).is_ok());
     }
 
     #[tokio::test]
@@ -671,7 +732,7 @@ mod tests {
         let log = capture_plain(|| {
             controller.tally(TrafficTally::new(None, Some(CLIENT), None, Weight::one()))
         });
-        assert!(!controller.check(&None, &Some(CLIENT)).is_served());
+        assert!(!controller.check(&None, &Some(CLIENT)).is_ok());
         assert_eq!(log.block_lines(), Vec::<String>::new());
     }
 
@@ -696,7 +757,7 @@ mod tests {
         let log = capture_plain(|| controller.tally(breach(PolicyKind::Spam)));
         let [line] = log.block_lines().try_into().unwrap();
         assert!(line.ends_with(" ttl_secs=120"), "{line}");
-        assert!(!controller.check(&Some(CLIENT), &None).is_served());
+        assert!(!controller.check(&Some(CLIENT), &None).is_ok());
         assert_eq!(controller.metrics.connection_blocklist_ttl_sec.get(), 120);
     }
 
@@ -742,7 +803,7 @@ mod tests {
 
         let log = capture_plain(|| controller.tally(breach(PolicyKind::Spam)));
         assert_eq!(log.block_lines(), Vec::<String>::new());
-        assert!(controller.check(&Some(CLIENT), &None).is_served());
+        assert!(controller.check(&Some(CLIENT), &None).is_ok());
     }
 
     /// The tallies the shipped default policy tolerates from one client before
@@ -768,14 +829,14 @@ mod tests {
         for _ in 0..budget {
             controller.tally(breach(PolicyKind::Error));
         }
-        assert!(controller.check(&Some(CLIENT), &None).is_served());
+        assert!(controller.check(&Some(CLIENT), &None).is_ok());
 
         // Over the budget the shipped blocklist TTL keeps the block in place,
         // thus a later check rejects the client. The bound leaves room for the
         // cells the limiter replenishes while the test runs.
         for _ in 0..budget {
             controller.tally(breach(PolicyKind::Error));
-            if !controller.check(&Some(CLIENT), &None).is_served() {
+            if !controller.check(&Some(CLIENT), &None).is_ok() {
                 return;
             }
         }
@@ -965,8 +1026,8 @@ mod tests {
         // The policy blocks every client it is charged, and a request with no
         // resolved client IP is charged to none of them.
         controller.tally(breach(PolicyKind::Spam));
-        assert!(!controller.check(&Some(CLIENT), &None).is_served());
-        assert!(controller.check(&None, &None).is_served());
+        assert!(!controller.check(&Some(CLIENT), &None).is_ok());
+        assert!(controller.check(&None, &None).is_ok());
         // Only the request with no resolved client IP is counted.
         assert_eq!(controller.metrics.unresolved_client_requests.get(), 1);
     }
@@ -1021,25 +1082,22 @@ mod tests {
         let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
         controller.tally(breach(PolicyKind::Spam));
         assert_eq!(
-            controller.check(&Some(CLIENT), &None),
-            ClientAccess::Refused
+            controller.check(&Some(CLIENT), &None).unwrap_err(),
+            ClientRefused
         );
 
         // A block the client got before its rule was added does not refuse it.
         controller
             .add_access_rule(AccessRuleAction::Allow, &CLIENT.to_string())
             .unwrap();
-        assert_eq!(
-            controller.check(&Some(CLIENT), &None),
-            ClientAccess::Allowed
-        );
+        assert!(controller.check(&Some(CLIENT), &None).unwrap().is_allowed());
     }
 
     #[tokio::test]
     async fn the_admin_api_turns_dry_run_on_for_the_default_deny() {
         let controller = denying_by_default();
         let stranger = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
-        assert!(!controller.check(&Some(stranger), &None).is_served());
+        assert!(!controller.check(&Some(stranger), &None).is_ok());
 
         controller
             .admin_reconfigure(TrafficControlReconfigParams {
@@ -1050,7 +1108,7 @@ mod tests {
                 proxy_blocklist_ttl_sec: None,
             })
             .expect("the request changes only the dry-run flag");
-        assert!(controller.check(&Some(stranger), &None).is_served());
+        assert!(controller.check(&Some(stranger), &None).is_ok());
     }
 
     #[tokio::test]
@@ -1062,9 +1120,11 @@ mod tests {
                 .add_access_rule(AccessRuleAction::Allow, "10.0.0.0/24")
                 .unwrap()
         );
-        assert_eq!(
-            controller.check(&Some(stranger), &None),
-            ClientAccess::Allowed
+        assert!(
+            controller
+                .check(&Some(stranger), &None)
+                .unwrap()
+                .is_allowed()
         );
         assert!(
             controller
@@ -1072,8 +1132,8 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(
-            controller.check(&Some(stranger), &None),
-            ClientAccess::Refused
+            controller.check(&Some(stranger), &None).unwrap_err(),
+            ClientRefused
         );
     }
 
@@ -1093,8 +1153,8 @@ mod tests {
              10.0.0.0/24 for the network, or 10.0.0.5 for the address"
         );
         assert_eq!(
-            controller.check(&Some(stranger), &None),
-            ClientAccess::Refused
+            controller.check(&Some(stranger), &None).unwrap_err(),
+            ClientRefused
         );
 
         controller
@@ -1109,9 +1169,11 @@ mod tests {
             "Invalid admin request: \"10.0.0.7/24\": 10.0.0.7/24 has host bits set: write \
              10.0.0.0/24 for the network, or 10.0.0.7 for the address"
         );
-        assert_eq!(
-            controller.check(&Some(stranger), &None),
-            ClientAccess::Allowed
+        assert!(
+            controller
+                .check(&Some(stranger), &None)
+                .unwrap()
+                .is_allowed()
         );
     }
 
@@ -1175,13 +1237,12 @@ mod tests {
                 "{action} {network}"
             );
         }
+        assert!(controller.check(&Some(CLIENT), &None).unwrap().is_allowed());
         assert_eq!(
-            controller.check(&Some(CLIENT), &None),
-            ClientAccess::Allowed
-        );
-        assert_eq!(
-            controller.check(&Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))), &None),
-            ClientAccess::Refused
+            controller
+                .check(&Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))), &None)
+                .unwrap_err(),
+            ClientRefused
         );
         assert_eq!(controller.metrics.allow_rules.get(), 1);
         assert_eq!(controller.metrics.deny_rules.get(), 1);
