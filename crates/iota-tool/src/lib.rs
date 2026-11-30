@@ -1119,7 +1119,7 @@ pub async fn download_formal_snapshot(
         let rpc_indexes_path = path.join(RPC_INDEXES_DIR);
         Arc::into_inner(rpc_indexes)
             .expect("the snapshot task is awaited, so its restorer handle is gone")
-            .finalize(last_checkpoint.sequence_number)
+            .finalize(last_checkpoint.sequence_number, &*perpetual_db)
             .await?;
         RpcIndexesRestorer::verify_restored(
             &rpc_indexes_path,

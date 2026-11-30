@@ -438,7 +438,7 @@ impl IndexStoreTables {
         // The history tables are filled later, by `backfill_history`.
         let indexer = LiveObjectSetIndexer::new(self, groups, sst_files);
         par_index_live_object_set(authority_store, &indexer, cancelled)?;
-        indexer.finish()?;
+        indexer.finish(authority_store)?;
 
         info!("Finished initializing RPC indexes");
 
@@ -968,12 +968,12 @@ impl RpcIndexesStore {
         let authority_store = authority_store.clone();
         let cancelled = cancelled.clone();
         match tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
-            let backfill = LiveSetBackfill::new(fill_display, fill_account_key);
+            let backfill = LiveSetBackfill::new(&store.tables, fill_display, fill_account_key);
             par_index_live_object_set(&authority_store, &backfill, &cancelled)?;
             // The rows go in before the markers, and a write is durable before
             // the next, so an interrupted run leaves the markers absent and
             // re-runs rather than reporting a half-filled table as seeded.
-            backfill.finish(&store.tables)?;
+            backfill.finish(&*authority_store)?;
             mark_seeded(&store.tables, watermark)
         })
         .await

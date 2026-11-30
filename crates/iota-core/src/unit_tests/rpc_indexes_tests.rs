@@ -17,6 +17,7 @@ use iota_types::{
     effects::TransactionEffectsAPI,
     error::{IotaError, IotaResult},
     full_checkpoint_content::CheckpointData,
+    in_memory_storage::InMemoryStorage,
     messages_checkpoint::CheckpointContentsExt,
     move_public_key::MovePublicKey,
     object::{MoveStructExt, Object},
@@ -2571,7 +2572,10 @@ async fn test_restore_built_store_is_adopted_on_open() {
     partition.index_object(&gas_object).unwrap();
     partition.index_object(&field_object).unwrap();
     partition.finish().unwrap();
-    restorer.finalize(5).await.unwrap();
+    restorer
+        .finalize(5, &InMemoryStorage::default())
+        .await
+        .unwrap();
     RpcIndexesRestorer::verify_restored(&index_dir, None, 5, 2)
         .await
         .unwrap();
@@ -2651,7 +2655,10 @@ async fn test_verify_restored_rejects_an_unusable_store() {
 
     let restorer =
         RpcIndexesRestorer::open(index_dir.clone(), groups.clone(), NonZeroUsize::MIN).unwrap();
-    restorer.finalize(5).await.unwrap();
+    restorer
+        .finalize(5, &InMemoryStorage::default())
+        .await
+        .unwrap();
     let error = RpcIndexesRestorer::verify_restored(&index_dir, None, 5, 1)
         .await
         .expect_err("an empty restore must not pass verification");
@@ -2807,7 +2814,10 @@ async fn test_restore_builds_the_same_live_state_as_the_rebuild() {
         partition.index_object(object).unwrap();
         partition.finish().unwrap();
     }
-    restorer.finalize(0).await.unwrap();
+    restorer
+        .finalize(0, &InMemoryStorage::new(objects.to_vec()))
+        .await
+        .unwrap();
     let restored = open_index_store(restored_dir);
 
     let authority_state = crate::authority::test_authority_builder::TestAuthorityBuilder::new()
@@ -2918,16 +2928,39 @@ async fn test_restore_seeds_display_for_a_jsonrpc_only_store() {
     );
 }
 
-/// A gRPC store that predates the display table seeds it once from the live
-/// `Display<T>` objects, without a full re-index, and records that it has.
+/// A gRPC store that predates the display and `account_key` tables seeds them
+/// once from the live `Display<T>` objects and key fields, without a full
+/// re-index, and records that it has.
 #[tokio::test]
-async fn test_display_backfill_seeds_an_existing_store_from_the_live_set() {
+async fn test_catch_up_scan_seeds_an_existing_store_from_the_live_set() {
+    use rand::SeedableRng;
+
     let dir = iota_common::tempdir();
     let owner = iota_types::base_types::dbg_addr(1);
     let gas_object = Object::new_gas_with_balance_and_owner_for_testing(100, owner);
     let displayed_type: StructTag = "0x2::hero::Hero".parse().unwrap();
     let display = display_object(&displayed_type, &[("name", "{name}")], 1);
-    let objects = [gas_object, display];
+    let key = ed25519_move_public_key(&mut rand::rngs::StdRng::seed_from_u64(6));
+    let (account, field, row) = live_smart_account_with_key(&key);
+    let account_id = account.id();
+    let other_account = typed_object_for_testing(
+        "0x42::custom::Account".parse().unwrap(),
+        Owner::Address(owner),
+    );
+    let other_account_field = account_key_field_object(
+        other_account.id(),
+        ObjectId::random(),
+        Version::MIN_VALID_INCL,
+        &key,
+    );
+    let objects = [
+        gas_object,
+        display,
+        account,
+        field,
+        other_account,
+        other_account_field,
+    ];
 
     let authority_state = crate::authority::test_authority_builder::TestAuthorityBuilder::new()
         .insert_genesis_checkpoint()
@@ -2957,14 +2990,17 @@ async fn test_display_backfill_seeds_an_existing_store_from_the_live_set() {
     .unwrap();
     store.wait_for_history_backfill_for_testing().await;
 
-    // Put the store back to how one built before the display table looked: the
-    // table empty and unmarked, but everything else already indexed.
+    // Put the store back to how one built before the tables looked: the tables
+    // empty and unmarked, but everything else already indexed.
     let display_key = super::schema::DisplayIndexKey {
         object_type: displayed_type.clone(),
     };
     store.tables.display.remove(&display_key).unwrap();
     store.tables.display_backfilled.remove(&()).unwrap();
+    store.tables.account_key.remove(&row).unwrap();
+    store.tables.account_key_backfilled.remove(&()).unwrap();
     assert_eq!(store.get_display_fields(&displayed_type).unwrap(), None);
+    assert_eq!(accounts_of_key(&store, &key, None), vec![]);
 
     store
         .backfill_from_live_set(
@@ -2979,8 +3015,14 @@ async fn test_display_backfill_seeds_an_existing_store_from_the_live_set() {
         Some(vec![("name".to_string(), "{name}".to_string())]),
         "the catch-up scan must seed the display index from the live set"
     );
+    assert_eq!(accounts_of_key(&store, &key, None), vec![account_id]);
     assert_eq!(
         store.tables.display_backfilled.get(&()).unwrap(),
+        Some(0),
+        "the catch-up must mark the store as seeded, so it does not run again"
+    );
+    assert_eq!(
+        store.tables.account_key_backfilled.get(&()).unwrap(),
         Some(0),
         "the catch-up must mark the store as seeded, so it does not run again"
     );
@@ -3265,17 +3307,22 @@ async fn test_display_backfill_skips_an_unpublished_display() {
 }
 
 /// A store that has not indexed anything yet — no watermark — needs no catch-up
-/// scan: the event path fills `display` from its first checkpoint onward, with
-/// no gap. The backfill marks it seeded without scanning, so a later open does
-/// not rebuild the live object set for a table that is already complete.
+/// scan: the checkpoint path fills `display` and `account_key` from its first
+/// checkpoint onward, with no gap. The backfill marks them seeded without
+/// scanning, so a later open does not rebuild the live object set for tables
+/// that are already complete.
 #[tokio::test]
-async fn test_display_backfill_marks_an_empty_store_without_scanning() {
+async fn test_catch_up_scan_marks_an_empty_store_without_scanning() {
+    use rand::SeedableRng;
+
     let dir = iota_common::tempdir();
     let owner = iota_types::base_types::dbg_addr(1);
     let gas_object = Object::new_gas_with_balance_and_owner_for_testing(100, owner);
     let displayed_type: StructTag = "0x2::hero::Hero".parse().unwrap();
     let display = display_object(&displayed_type, &[("name", "{name}")], 1);
-    let objects = [gas_object, display];
+    let key = ed25519_move_public_key(&mut rand::rngs::StdRng::seed_from_u64(7));
+    let (account, field, row) = live_smart_account_with_key(&key);
+    let objects = [gas_object, display, account, field];
 
     let authority_state = crate::authority::test_authority_builder::TestAuthorityBuilder::new()
         .insert_genesis_checkpoint()
@@ -3306,12 +3353,14 @@ async fn test_display_backfill_marks_an_empty_store_without_scanning() {
     store.wait_for_history_backfill_for_testing().await;
 
     // Put the store into the state of one that has not indexed anything yet: no
-    // watermark, no marker, and an empty display table.
+    // watermark, no markers, and empty display and `account_key` tables.
     let display_key = super::schema::DisplayIndexKey {
         object_type: displayed_type.clone(),
     };
     store.tables.display.remove(&display_key).unwrap();
     store.tables.display_backfilled.remove(&()).unwrap();
+    store.tables.account_key.remove(&row).unwrap();
+    store.tables.account_key_backfilled.remove(&()).unwrap();
     store.tables.watermark.remove(&()).unwrap();
 
     store
@@ -3328,8 +3377,18 @@ async fn test_display_backfill_marks_an_empty_store_without_scanning() {
         "an empty store must be marked seeded so a later open does not scan"
     );
     assert_eq!(
+        store.tables.account_key_backfilled.get(&()).unwrap(),
+        Some(0),
+        "an empty store must be marked seeded so a later open does not scan"
+    );
+    assert_eq!(
         store.get_display_fields(&displayed_type).unwrap(),
         None,
+        "the backfill must not scan the live object set for an empty store"
+    );
+    assert_eq!(
+        accounts_of_key(&store, &key, None),
+        vec![],
         "the backfill must not scan the live object set for an empty store"
     );
 }
@@ -3377,7 +3436,10 @@ async fn test_restore_partitions_share_their_buffers() {
             .unwrap();
     }
 
-    restorer.finalize(5).await.unwrap();
+    restorer
+        .finalize(5, &InMemoryStorage::default())
+        .await
+        .unwrap();
     assert!(
         !sst_dir.exists(),
         "the restore must remove its SST file directory once ingested"
@@ -3472,7 +3534,10 @@ async fn test_concurrent_partitions_give_the_rows_of_sequential_ones() {
                 partition.finish().unwrap();
             }
         }
-        restorer.finalize(0).await.unwrap();
+        restorer
+            .finalize(0, &InMemoryStorage::default())
+            .await
+            .unwrap();
         let store = open_index_store(dir);
         (
             store
@@ -3985,9 +4050,11 @@ async fn test_coin_rows_merge_across_staged_checkpoints() {
 }
 
 /// A JSON-RPC-only live scan fills the shared coin table and leaves the gRPC
-/// group's package table empty.
+/// group's package and `account_key` tables empty.
 #[tokio::test]
 async fn test_live_scan_gates_the_grpc_tables() {
+    use rand::SeedableRng;
+
     let dir = iota_common::tempdir();
     let index_dir = dir.path().join(super::schema::RPC_INDEXES_DIR);
     let owner = iota_types::base_types::dbg_addr(1);
@@ -3997,6 +4064,8 @@ async fn test_live_scan_gates_the_grpc_tables() {
         Owner::Immutable,
     );
     let package_object = package_object_for_testing();
+    let key = ed25519_move_public_key(&mut rand::rngs::StdRng::seed_from_u64(9));
+    let (account, field, _) = live_smart_account_with_key(&key);
 
     let restorer = RpcIndexesRestorer::open(
         index_dir.clone(),
@@ -4005,11 +4074,20 @@ async fn test_live_scan_gates_the_grpc_tables() {
     )
     .unwrap();
     let mut partition = restorer.partition_indexer();
-    for object in [&gas_object, &coin_metadata, &package_object] {
+    for object in [
+        &gas_object,
+        &coin_metadata,
+        &package_object,
+        &account,
+        &field,
+    ] {
         partition.index_object(object).unwrap();
     }
     partition.finish().unwrap();
-    restorer.finalize(0).await.unwrap();
+    restorer
+        .finalize(0, &InMemoryStorage::new(vec![account, field]))
+        .await
+        .unwrap();
 
     let store = open_index_store(index_dir);
     let (owner_key, owner_info) = OwnerIndexKey::for_object(owner, &gas_object).unwrap();
@@ -4025,6 +4103,10 @@ async fn test_live_scan_gates_the_grpc_tables() {
     assert!(
         store.tables.package_version.safe_iter().next().is_none(),
         "the gRPC group's package table must stay empty"
+    );
+    assert!(
+        store.tables.account_key.safe_iter().next().is_none(),
+        "the gRPC group's account_key table must stay empty"
     );
 }
 
@@ -5371,6 +5453,24 @@ async fn test_account_key_follows_attach_rotate_detach() {
     index_checkpoint_for_testing(&index_store, &checkpoint);
     assert_eq!(accounts_of_key(&index_store, &key, None), vec![account]);
 
+    // A JSON-RPC-only store does not maintain the table.
+    let jsonrpc_dir = iota_common::tempdir();
+    let jsonrpc_store = RpcIndexesStore::new_without_init(
+        jsonrpc_dir.path().to_path_buf(),
+        None,
+        BTreeSet::from([IndexGroup::JsonRpc]),
+    );
+    index_checkpoint_for_testing(&jsonrpc_store, &checkpoint);
+    assert!(
+        jsonrpc_store
+            .tables
+            .account_key
+            .safe_iter()
+            .next()
+            .is_none(),
+        "the gRPC group's account_key table must stay empty"
+    );
+
     // Rotate: the account and its key field are both written.
     let mut builder = builder
         .start_transaction(0)
@@ -5547,7 +5647,8 @@ async fn test_live_scan_seeds_account_keys() {
         Version::MIN_VALID_INCL,
         &key,
     );
-    // The fields come before their accounts, each in a partition of its own.
+    // For the restore, the fields come before their accounts, each in a
+    // partition of its own.
     let objects = [
         smart_account_field,
         other_account_field,
@@ -5564,7 +5665,10 @@ async fn test_live_scan_seeds_account_keys() {
         partition.index_object(object).unwrap();
         partition.finish().unwrap();
     }
-    restorer.finalize(0).await.unwrap();
+    restorer
+        .finalize(0, &InMemoryStorage::new(objects.to_vec()))
+        .await
+        .unwrap();
     let restored = open_index_store(restored_dir);
 
     let authority_state = crate::authority::test_authority_builder::TestAuthorityBuilder::new()
@@ -5670,77 +5774,6 @@ fn live_smart_account_with_key(
         account_id: account.id(),
     };
     (account, field, row)
-}
-
-/// A gRPC store that predates the `account_key` table seeds it once from the
-/// live key fields, without a full re-index, and records that it has.
-#[tokio::test]
-async fn test_catch_up_scan_seeds_account_keys_of_an_existing_store() {
-    use rand::SeedableRng;
-
-    let dir = iota_common::tempdir();
-    let key = ed25519_move_public_key(&mut rand::rngs::StdRng::seed_from_u64(6));
-    let (account, field, row) = live_smart_account_with_key(&key);
-    let (authority_state, store) =
-        open_store_over_live_objects(dir.path(), &[account.clone(), field]).await;
-
-    // Put the store back to how one built before the table looked: the table
-    // empty and unmarked, but everything else already indexed.
-    store.tables.account_key.remove(&row).unwrap();
-    store.tables.account_key_backfilled.remove(&()).unwrap();
-    assert_eq!(accounts_of_key(&store, &key, None), vec![]);
-
-    store
-        .backfill_from_live_set(
-            &authority_state.database_for_testing(),
-            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(accounts_of_key(&store, &key, None), vec![account.id()]);
-    assert_eq!(
-        store.tables.account_key_backfilled.get(&()).unwrap(),
-        Some(0),
-        "the catch-up must mark the store as seeded, so it does not run again"
-    );
-}
-
-/// A store that has not indexed anything yet needs no catch-up scan: both
-/// tables are marked seeded, and neither is filled from the live set.
-#[tokio::test]
-async fn test_catch_up_scan_marks_an_empty_store_without_scanning() {
-    use rand::SeedableRng;
-
-    let dir = iota_common::tempdir();
-    let key = ed25519_move_public_key(&mut rand::rngs::StdRng::seed_from_u64(7));
-    let (account, field, row) = live_smart_account_with_key(&key);
-    let (authority_state, store) =
-        open_store_over_live_objects(dir.path(), &[account, field]).await;
-
-    store.tables.account_key.remove(&row).unwrap();
-    store.tables.account_key_backfilled.remove(&()).unwrap();
-    store.tables.display_backfilled.remove(&()).unwrap();
-    store.tables.watermark.remove(&()).unwrap();
-
-    store
-        .backfill_from_live_set(
-            &authority_state.database_for_testing(),
-            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(
-        store.tables.account_key_backfilled.get(&()).unwrap(),
-        Some(0)
-    );
-    assert_eq!(store.tables.display_backfilled.get(&()).unwrap(), Some(0));
-    assert_eq!(
-        accounts_of_key(&store, &key, None),
-        vec![],
-        "the backfill must not scan the live object set for an empty store"
-    );
 }
 
 /// The catch-up scan fills only the tables that are not marked seeded yet.

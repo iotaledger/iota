@@ -515,8 +515,10 @@ pub(crate) struct AccountKeyIndexKey {
 /// of the scheme flag followed by the raw key bytes. For MultiSig the raw
 /// bytes are the BCS-encoded committee.
 ///
-/// This is not the key's address: an Ed25519 address hashes the key without
-/// the flag.
+/// For a Secp256k1, Secp256r1 or Passkey key it equals the key's address. It
+/// differs for an Ed25519 key, whose address hashes the key without the flag,
+/// and for a MultiSig key, whose address hashes another encoding of the
+/// committee.
 pub(crate) fn account_key_id(key: &MovePublicKey) -> [u8; 32] {
     let mut hasher = DefaultHash::default();
     hasher.update([key.scheme_flag()]);
