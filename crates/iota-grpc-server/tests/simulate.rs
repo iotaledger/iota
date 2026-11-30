@@ -324,7 +324,7 @@ async fn connect_with_policy(
 /// first client error, the given simulation gas limit and a computation
 /// limit of [`MAX_COMPUTATION`] for one transaction.
 async fn start_server_with_gas_limit_and_connect(
-    executor: Arc<SimulationExecutor>,
+    executor: Arc<dyn TransactionExecutor>,
     simulation_gas_limit: Option<SimulationGasLimitConfig>,
 ) -> (GrpcServerHandle, TransactionExecutionServiceClient<Channel>) {
     let traffic_controller = Arc::new(TrafficController::init_for_test(PolicyConfig {
@@ -767,6 +767,27 @@ async fn simulations_over_the_gas_limit_are_refused() {
         .await
         .expect_err("the mock store has no checkpoints");
     assert_eq!(status.code(), Code::Internal, "{status:?}");
+}
+
+/// A simulation that panics gives back the gas it reserved, and the server
+/// goes on to serve the client.
+#[tokio::test]
+async fn a_panicking_simulation_gives_its_gas_back() {
+    // The balance holds one reservation, so a simulation that kept its gas
+    // after its panic would have the next one refused for gas.
+    let (_handle, mut client) = start_server_with_gas_limit_and_connect(
+        Arc::new(PanickingExecutor),
+        Some(SimulationGasLimitConfig {
+            gas_per_sec: 1,
+            burst_gas: MAX_COMPUTATION,
+        }),
+    )
+    .await;
+    assert_eq!(
+        simulate(&mut client, 3).await.unwrap(),
+        [Code::Internal, Code::Internal, Code::Internal]
+    );
+    assert_eq!(simulate(&mut client, 1).await.unwrap(), [Code::Internal]);
 }
 
 #[tokio::test]
