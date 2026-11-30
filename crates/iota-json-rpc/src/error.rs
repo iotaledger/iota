@@ -85,8 +85,9 @@ pub enum Error {
     IotaNames(#[from] IotaNamesError),
 
     /// The client is over its simulation gas limit. Refused with the
-    /// `ServerIsBusy` code (-32009) of JSON-RPC, and the time to retry in
-    /// `data.retry_after_secs`.
+    /// `ServerIsBusy` code (-32009) of JSON-RPC, which the refusal of a
+    /// blocked client shares. `data.reason` is `simulation_gas_limit_reached`,
+    /// and `data.retry_after_secs` is the time to retry.
     #[error(transparent)]
     SimulationGasLimitReached(#[from] SimulationGasRefusal),
 }
@@ -132,7 +133,8 @@ impl From<Error> for RpcError {
                 ErrorCode::ServerIsBusy.code(),
                 refusal.to_string(),
                 Some(serde_json::json!({
-                    "retry_after_secs": refusal.retry_after().as_secs()
+                    "reason": "simulation_gas_limit_reached",
+                    "retry_after_secs": refusal.retry_after().as_secs(),
                 })),
             )),
             Error::IotaRpcInput(err) => RpcError::Call(ErrorObject::owned::<()>(
