@@ -92,9 +92,40 @@ impl TransactionExecutor for SimulationExecutor {
     }
 }
 
+/// A `TransactionExecutor` whose simulations panic.
+struct PanickingExecutor;
+
+#[async_trait::async_trait]
+impl TransactionExecutor for PanickingExecutor {
+    async fn execute_transaction(
+        &self,
+        _request: ExecuteTransactionRequestV1,
+        _skip_certification: bool,
+        _client_addr: Option<std::net::SocketAddr>,
+    ) -> Result<ExecuteTransactionResponseV1, QuorumDriverError> {
+        unreachable!("test requests only simulate transactions")
+    }
+
+    fn simulate_transaction(
+        &self,
+        _transaction: Transaction,
+        _checks: VmChecks,
+    ) -> Result<SimulateTransactionResult, IotaError> {
+        panic!("test simulations panic")
+    }
+
+    async fn wait_for_checkpoint_inclusion(
+        &self,
+        _digests: &[TransactionDigest],
+        _timeout: Duration,
+    ) -> Result<BTreeMap<TransactionDigest, (CheckpointSequenceNumber, u64)>, IotaError> {
+        unreachable!("test requests only simulate transactions")
+    }
+}
+
 /// [`connect_with_reader`] with a reader that holds nothing.
 async fn connect(
-    executor: Arc<SimulationExecutor>,
+    executor: Arc<dyn TransactionExecutor>,
 ) -> (GrpcServerHandle, TransactionExecutionServiceClient<Channel>) {
     connect_with_reader(executor, MockGrpcStateReader::default()).await
 }
@@ -102,7 +133,7 @@ async fn connect(
 /// Starts a server that reads the ledger from `reader`, and connects to it.
 /// The server runs while the handle is held.
 async fn connect_with_reader(
-    executor: Arc<SimulationExecutor>,
+    executor: Arc<dyn TransactionExecutor>,
     reader: MockGrpcStateReader,
 ) -> (GrpcServerHandle, TransactionExecutionServiceClient<Channel>) {
     let (handle, _reader) = start_test_server_with(
@@ -192,6 +223,36 @@ async fn a_simulation_does_not_run_on_the_thread_serving_requests() {
         threads.iter().all(|thread| *thread != serving_thread),
         "a simulation ran on the thread serving requests"
     );
+}
+
+/// A simulation that panics fails its own item with `INTERNAL`, and the
+/// server goes on to serve the other items and the next request.
+#[tokio::test(flavor = "current_thread")]
+async fn a_panicking_simulation_fails_its_item_and_the_server_keeps_serving() {
+    let (_handle, mut client) = connect(Arc::new(PanickingExecutor)).await;
+
+    for n in [2, 1] {
+        let results = client
+            .simulate_transactions(simulate_request(n))
+            .await
+            .expect("the server should answer the request")
+            .into_inner()
+            .transaction_results;
+        assert_eq!(results.len(), n);
+        for result in results {
+            let Some(simulate_transaction_result::Result::Error(error)) = result.result else {
+                panic!("expected an item error, got {result:?}");
+            };
+            assert_eq!(Code::from(error.code), Code::Internal);
+            assert!(
+                error
+                    .message
+                    .starts_with("transaction simulation task failed"),
+                "unexpected message: {}",
+                error.message
+            );
+        }
+    }
 }
 
 /// As above, for a view function call, which runs as a simulation too.
