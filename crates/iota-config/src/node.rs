@@ -938,12 +938,23 @@ impl NodeConfig {
     /// start and ignore part of the config.
     pub fn validate(&self) -> Result<()> {
         // The settings a validator must not carry: it never starts the gRPC
-        // server, and snapshot publication is a fullnode role.
+        // server, it serves no simulations, and snapshot publication is a
+        // fullnode role.
         if self.is_validator() {
             if self.enable_grpc_api {
                 anyhow::bail!(
                     "`enable-grpc-api` is set, but validators do not expose the gRPC API; turn \
                      it off, or move the API to a fullnode"
+                );
+            }
+            if self
+                .policy_config
+                .as_ref()
+                .is_some_and(|policy_config| policy_config.simulation_gas_limit.is_some())
+            {
+                anyhow::bail!(
+                    "`policy-config.simulation-gas-limit` is set, but validators serve no \
+                     simulations; remove it, or move the limit to a fullnode"
                 );
             }
             if self
@@ -2279,6 +2290,32 @@ mod tests {
         config.consensus_config = Some(consensus_config());
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("snapshot upload"), "{err}");
+    }
+
+    /// A validator serves no simulations, so a simulation gas limit in its
+    /// config would load and never apply.
+    #[test]
+    fn validate_rejects_a_simulation_gas_limit_on_a_validator() {
+        let mut config = template_config();
+        config.consensus_config = Some(consensus_config());
+        config.policy_config = Some(serde_yaml::from_str("dry-run: false").unwrap());
+        config.validate().unwrap();
+
+        config.policy_config = Some(
+            serde_yaml::from_str(
+                "simulation-gas-limit:\n  gas-per-sec: 1000000\n  burst-gas: 20000000",
+            )
+            .unwrap(),
+        );
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("`policy-config.simulation-gas-limit`"),
+            "{err}"
+        );
+
+        // The same config is valid for a fullnode.
+        config.consensus_config = None;
+        config.validate().unwrap();
     }
 
     #[test]
