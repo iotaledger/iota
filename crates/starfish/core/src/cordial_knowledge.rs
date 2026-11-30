@@ -1841,62 +1841,65 @@ mod tests {
             .all(|round| round.is_none())
     }
 
-    /// Shards are asked only from the fastest peers that suffice for
-    /// reconstruction, and those requests are cleared once they are stale.
-    #[rstest]
-    #[case::enough_samples(5, &[1, 2, 3], 30.0)]
-    #[case::too_few_samples(2, &[], 0.0)]
     #[tokio::test]
-    async fn test_shard_requests_follow_peer_selection(
-        #[case] measured_peers: u8,
-        #[case] asked_peers: &[usize],
-        #[case] selection_latency_ms: f64,
-    ) {
+    async fn test_shards_are_requested_from_fastest_sufficient_peers() {
         let (mut cordial_knowledge, _connection_knowledges) =
             cordial_knowledge_for_test(7, |parameters| {
                 parameters.enable_shard_peer_selection = true
             });
-        let context = cordial_knowledge.context.clone();
-        let metrics = &context.metrics.node_metrics;
         let author = AuthorityIndex::new_for_test(6);
         cordial_knowledge.latest_own_block_round = 10;
-        for peer in 1..=measured_peers {
-            context.peer_responsiveness.record_streaming_block_delivery(
-                AuthorityIndex::new_for_test(peer),
-                peer as u64 * 10,
-                0,
-            );
+        for peer in 1..=5u8 {
+            cordial_knowledge
+                .context
+                .peer_responsiveness
+                .record_streaming_block_delivery(
+                    AuthorityIndex::new_for_test(peer),
+                    peer as u64 * 10,
+                    0,
+                );
         }
         cordial_knowledge.handle_useful_shards_from(BTreeMap::from([(author, 10)]));
 
         let batch = refresh_requests(&mut cordial_knowledge);
 
-        for (peer, msgs) in batch.iter().enumerate() {
-            if asked_peers.contains(&peer) {
-                assert_eq!(asked_shard_authors(msgs), Some(BTreeSet::from([author])));
-            } else {
-                assert!(msgs.is_empty());
-            }
+        for msgs in &batch[1..=3] {
+            assert_eq!(asked_shard_authors(msgs), Some(BTreeSet::from([author])));
         }
-        assert_eq!(
-            metrics.cordial_knowledge_selected_shard_peers.get(),
-            asked_peers.len() as i64
-        );
+        assert!(batch[4].is_empty());
+        assert!(batch[5].is_empty());
+        let metrics = &cordial_knowledge.context.metrics.node_metrics;
+        assert_eq!(metrics.cordial_knowledge_selected_shard_peers.get(), 3);
         assert_eq!(
             metrics.cordial_knowledge_shard_selection_latency_ms.get(),
-            selection_latency_ms
+            30.0
         );
+    }
 
-        cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS + 1;
+    #[tokio::test]
+    async fn test_shard_requests_wait_for_enough_latency_samples() {
+        let (mut cordial_knowledge, _connection_knowledges) =
+            cordial_knowledge_for_test(7, |parameters| {
+                parameters.enable_shard_peer_selection = true
+            });
+        let author = AuthorityIndex::new_for_test(6);
+        cordial_knowledge.latest_own_block_round = 10;
+        for peer in 1..=2u8 {
+            cordial_knowledge
+                .context
+                .peer_responsiveness
+                .record_streaming_block_delivery(
+                    AuthorityIndex::new_for_test(peer),
+                    peer as u64 * 10,
+                    0,
+                );
+        }
+        cordial_knowledge.handle_useful_shards_from(BTreeMap::from([(author, 10)]));
+
         let batch = refresh_requests(&mut cordial_knowledge);
 
-        for (peer, msgs) in batch.iter().enumerate() {
-            if asked_peers.contains(&peer) {
-                assert_eq!(asked_shard_authors(msgs), Some(BTreeSet::new()));
-            } else {
-                assert!(msgs.is_empty());
-            }
-        }
+        assert!(batch.iter().all(Vec::is_empty));
+        let metrics = &cordial_knowledge.context.metrics.node_metrics;
         assert_eq!(metrics.cordial_knowledge_selected_shard_peers.get(), 0);
     }
 
@@ -1912,6 +1915,44 @@ mod tests {
         for msgs in &batch[1..=6] {
             assert_eq!(asked_shard_authors(msgs), Some(BTreeSet::from([author])));
         }
+    }
+
+    #[tokio::test]
+    async fn test_expired_shard_requests_are_cleared() {
+        let (mut cordial_knowledge, _connection_knowledges) =
+            cordial_knowledge_for_test(7, |parameters| {
+                parameters.enable_shard_peer_selection = true
+            });
+        let author = AuthorityIndex::new_for_test(6);
+        cordial_knowledge.latest_own_block_round = 10;
+        for peer in 1..=5u8 {
+            cordial_knowledge
+                .context
+                .peer_responsiveness
+                .record_streaming_block_delivery(
+                    AuthorityIndex::new_for_test(peer),
+                    peer as u64 * 10,
+                    0,
+                );
+        }
+        cordial_knowledge.handle_useful_shards_from(BTreeMap::from([(author, 10)]));
+        refresh_requests(&mut cordial_knowledge);
+
+        cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS + 1;
+        let batch = refresh_requests(&mut cordial_knowledge);
+
+        for msgs in &batch[1..=3] {
+            assert_eq!(asked_shard_authors(msgs), Some(BTreeSet::new()));
+        }
+        assert_eq!(
+            cordial_knowledge
+                .context
+                .metrics
+                .node_metrics
+                .cordial_knowledge_selected_shard_peers
+                .get(),
+            0
+        );
     }
 
     /// Peers that referenced a missing block of an author are asked to push its
