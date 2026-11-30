@@ -9,7 +9,7 @@ use axum::{
     extract::{Query, State, rejection::QueryRejection},
     http::StatusCode,
     response::{IntoResponse as _, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use base64::Engine;
 use humantime::parse_duration;
@@ -101,9 +101,9 @@ use crate::IotaNode;
 // View, add and remove access rules, where `list` is `allow` or `deny` and
 // `client` an IP address or a CIDR network
 //
-//  $ curl 'http://127.0.0.1:1337/traffic-control/rules'
-//  $ curl -X POST 'http://127.0.0.1:1337/traffic-control/rules/add?list=allow&client=198.51.100.0/24'
-//  $ curl -X POST 'http://127.0.0.1:1337/traffic-control/rules/remove?list=allow&client=198.51.100.0/24'
+//  $ curl 'http://127.0.0.1:1337/traffic-control/access-rules'
+//  $ curl -X POST 'http://127.0.0.1:1337/traffic-control/access-rules?list=allow&client=198.51.100.0/24'
+//  $ curl -X DELETE 'http://127.0.0.1:1337/traffic-control/access-rules?list=allow&client=198.51.100.0/24'
 //
 // View the blocked clients, at most `limit` of them (200 by default)
 //
@@ -113,8 +113,8 @@ use crate::IotaNode;
 // what the spam and error policies counted for the client and its simulation
 // gas balance, also when the client had no block.
 //
-//  $ curl -X POST 'http://127.0.0.1:1337/traffic-control/block?client=203.0.113.9&ttl_sec=3600'
-//  $ curl -X POST 'http://127.0.0.1:1337/traffic-control/unblock?client=203.0.113.9'
+//  $ curl -X POST 'http://127.0.0.1:1337/traffic-control/blocklist?client=203.0.113.9&ttl_sec=3600'
+//  $ curl -X DELETE 'http://127.0.0.1:1337/traffic-control/blocklist?client=203.0.113.9'
 //
 // View up to `top` clients with the lowest simulation gas balances, and up to
 // `top` blocked clients, 200 of each by default
@@ -161,12 +161,8 @@ const RANDOMNESS_INJECT_FULL_SIG_ROUTE: &str = "/randomness-inject-full-sig";
 const FLAMEGRAPH_ROUTE: &str = "/flamegraph";
 const TRAFFIC_CONTROL: &str = "/traffic-control";
 const TRAFFIC_CONTROL_CONFIG: &str = "/traffic-control/config";
-const TRAFFIC_CONTROL_RULES: &str = "/traffic-control/rules";
-const TRAFFIC_CONTROL_RULES_ADD: &str = "/traffic-control/rules/add";
-const TRAFFIC_CONTROL_RULES_REMOVE: &str = "/traffic-control/rules/remove";
+const TRAFFIC_CONTROL_ACCESS_RULES: &str = "/traffic-control/access-rules";
 const TRAFFIC_CONTROL_BLOCKLIST: &str = "/traffic-control/blocklist";
-const TRAFFIC_CONTROL_BLOCK: &str = "/traffic-control/block";
-const TRAFFIC_CONTROL_UNBLOCK: &str = "/traffic-control/unblock";
 const TRAFFIC_CONTROL_CLIENTS: &str = "/traffic-control/clients";
 
 /// Ends the response to every traffic control change.
@@ -247,17 +243,20 @@ fn traffic_control_router(state: Arc<AuthorityState>) -> Router {
         .route(TRAFFIC_CONTROL, post(traffic_control))
         .route(TRAFFIC_CONTROL, get(traffic_control_status))
         .route(TRAFFIC_CONTROL_CONFIG, get(traffic_control_config))
-        .route(TRAFFIC_CONTROL_RULES, get(traffic_control_rules))
-        .route(TRAFFIC_CONTROL_RULES_ADD, post(add_traffic_control_rule))
+        .route(TRAFFIC_CONTROL_ACCESS_RULES, get(traffic_control_rules))
+        .route(TRAFFIC_CONTROL_ACCESS_RULES, post(add_traffic_control_rule))
         .route(
-            TRAFFIC_CONTROL_RULES_REMOVE,
-            post(remove_traffic_control_rule),
+            TRAFFIC_CONTROL_ACCESS_RULES,
+            delete(remove_traffic_control_rule),
         )
         .route(TRAFFIC_CONTROL_BLOCKLIST, get(traffic_control_blocklist))
-        .route(TRAFFIC_CONTROL_BLOCK, post(block_traffic_control_client))
         .route(
-            TRAFFIC_CONTROL_UNBLOCK,
-            post(unblock_traffic_control_client),
+            TRAFFIC_CONTROL_BLOCKLIST,
+            post(block_traffic_control_client),
+        )
+        .route(
+            TRAFFIC_CONTROL_BLOCKLIST,
+            delete(unblock_traffic_control_client),
         )
         .route(TRAFFIC_CONTROL_CLIENTS, get(traffic_control_clients))
         .with_state(state)
@@ -796,7 +795,7 @@ fn traffic_control_rules_response(state: &AuthorityState) -> Response {
     json_response(state.traffic_control_access_rules())
 }
 
-/// The query of `POST /traffic-control/rules/add` and `/rules/remove`.
+/// The query of `POST` and `DELETE /traffic-control/access-rules`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AccessRuleChangeQuery {
@@ -878,7 +877,7 @@ fn traffic_control_blocklist_response(
     json_response(state.traffic_control_blocklist(limit.unwrap_or(DEFAULT_BLOCKLIST_LIMIT)))
 }
 
-/// The query of `POST /traffic-control/block`.
+/// The query of `POST /traffic-control/blocklist`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ManualBlockQuery {
@@ -924,7 +923,7 @@ fn block_traffic_control_client_response(
     )
 }
 
-/// The query of `POST /traffic-control/unblock`.
+/// The query of `DELETE /traffic-control/blocklist`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UnblockQuery {
@@ -1065,16 +1064,16 @@ mod tests {
     #[test]
     fn the_traffic_control_routes_read_their_queries() {
         let change: AccessRuleChangeQuery =
-            query("/traffic-control/rules/add?list=deny&client=192.0.2.0/24");
+            query("/traffic-control/access-rules?list=deny&client=192.0.2.0/24");
         assert_eq!(change.list, AccessRuleList::Deny);
         assert_eq!(change.client, "192.0.2.0/24");
         let block: ManualBlockQuery =
-            query("/traffic-control/block?client=203.0.113.9&ttl_sec=3600");
+            query("/traffic-control/blocklist?client=203.0.113.9&ttl_sec=3600");
         assert_eq!(
             (block.client.as_str(), block.ttl_sec),
             ("203.0.113.9", 3600)
         );
-        let unblock: UnblockQuery = query("/traffic-control/unblock?client=203.0.113.9");
+        let unblock: UnblockQuery = query("/traffic-control/blocklist?client=203.0.113.9");
         assert_eq!(unblock.client, "203.0.113.9");
         assert_eq!(
             query::<BlocklistQuery>("/traffic-control/blocklist").limit,
@@ -1132,25 +1131,35 @@ mod tests {
             serde_json::from_str(&ok(send("GET", "/traffic-control/config").await)).unwrap();
         assert_eq!(config.access_rules.default, DefaultAction::Limit);
 
-        ok(send(
-            "POST",
-            "/traffic-control/rules/add?list=deny&client=192.0.2.0/24",
-        )
-        .await);
+        let rule = "/traffic-control/access-rules?list=deny&client=192.0.2.0/24";
+        let body = ok(send("POST", rule).await);
+        assert!(
+            body.starts_with("Added 192.0.2.0/24 to the deny rules."),
+            "{body}"
+        );
         let rules: AccessRules =
-            serde_json::from_str(&ok(send("GET", "/traffic-control/rules").await)).unwrap();
+            serde_json::from_str(&ok(send("GET", "/traffic-control/access-rules").await)).unwrap();
         assert_eq!(rules.deny, ["192.0.2.0/24"]);
-        ok(send(
-            "POST",
-            "/traffic-control/rules/remove?list=deny&client=192.0.2.0/24",
-        )
-        .await);
+        let body = ok(send("DELETE", rule).await);
+        assert!(
+            body.starts_with("Removed 192.0.2.0/24 from the deny rules."),
+            "{body}"
+        );
+        let rules: AccessRules =
+            serde_json::from_str(&ok(send("GET", "/traffic-control/access-rules").await)).unwrap();
+        assert_eq!(rules.deny, Vec::<String>::new());
+        let body = ok(send("DELETE", rule).await);
+        assert!(
+            body.starts_with("The deny rules do not hold 192.0.2.0/24."),
+            "{body}"
+        );
 
-        ok(send(
+        let body = ok(send(
             "POST",
-            "/traffic-control/block?client=203.0.113.9&ttl_sec=60",
+            "/traffic-control/blocklist?client=203.0.113.9&ttl_sec=60",
         )
         .await);
+        assert!(body.starts_with("Blocked 203.0.113.9 for "), "{body}");
         let blocklist: BlockedClients =
             serde_json::from_str(&ok(send("GET", "/traffic-control/blocklist?limit=10").await))
                 .unwrap();
@@ -1159,15 +1168,81 @@ mod tests {
             serde_json::from_str(&ok(send("GET", "/traffic-control/clients?top=10").await))
                 .unwrap();
         assert_eq!(usage.blocked.clients.len(), 1, "{usage:?}");
-        let body = ok(send("POST", "/traffic-control/unblock?client=203.0.113.9").await);
+        let body = ok(send("DELETE", "/traffic-control/blocklist?client=203.0.113.9").await);
         assert!(body.starts_with("Unblocked 203.0.113.9."), "{body}");
+        let blocklist: BlockedClients =
+            serde_json::from_str(&ok(send("GET", "/traffic-control/blocklist").await)).unwrap();
+        assert_eq!(blocklist, BlockedClients::default());
+        let body = ok(send("DELETE", "/traffic-control/blocklist?client=203.0.113.9").await);
+        assert!(
+            body.starts_with("203.0.113.9 had no block in force"),
+            "{body}"
+        );
+    }
 
-        let (status, _) = send(
-            "GET",
-            "/traffic-control/block?client=203.0.113.9&ttl_sec=60",
-        )
+    #[tokio::test]
+    async fn the_admin_router_refuses_the_old_paths_and_the_other_methods_of_traffic_control() {
+        let state = authority(Some(PolicyConfig {
+            dry_run: false,
+            ..Default::default()
+        }))
         .await;
-        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        for (method, uri, expected) in [
+            ("GET", "/traffic-control/rules", StatusCode::NOT_FOUND),
+            (
+                "POST",
+                "/traffic-control/rules/add?list=deny&client=192.0.2.0/24",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "POST",
+                "/traffic-control/rules/remove?list=deny&client=192.0.2.0/24",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "POST",
+                "/traffic-control/block?client=203.0.113.9&ttl_sec=60",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "POST",
+                "/traffic-control/unblock?client=203.0.113.9",
+                StatusCode::NOT_FOUND,
+            ),
+            ("DELETE", "/traffic-control", StatusCode::METHOD_NOT_ALLOWED),
+            (
+                "DELETE",
+                "/traffic-control/config",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (
+                "PUT",
+                "/traffic-control/access-rules?list=deny&client=192.0.2.0/24",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (
+                "PUT",
+                "/traffic-control/blocklist?client=203.0.113.9&ttl_sec=60",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (
+                "DELETE",
+                "/traffic-control/clients",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+        ] {
+            let (status, body) = send_to_traffic_control_router(&state, method, uri).await;
+            assert_eq!(status, expected, "{method} {uri}: {body}");
+        }
+        // None of the refused requests reached a handler.
+        assert_eq!(
+            state.traffic_control_access_rules().unwrap(),
+            AccessRules::default()
+        );
+        assert_eq!(
+            state.traffic_control_blocklist(10).unwrap(),
+            BlockedClients::default()
+        );
     }
 
     #[tokio::test]
@@ -1181,27 +1256,27 @@ mod tests {
             ),
             ("GET", "/traffic-control?dry_run=true", "dry_run"),
             ("GET", "/traffic-control/config?limit=5", "limit"),
-            ("GET", "/traffic-control/rules?list=allow", "list"),
+            ("GET", "/traffic-control/access-rules?list=allow", "list"),
             (
                 "POST",
-                "/traffic-control/rules/add?list=allow&client=192.0.2.1&ttl_sec=60",
+                "/traffic-control/access-rules?list=allow&client=192.0.2.1&ttl_sec=60",
                 "ttl_sec",
             ),
             (
-                "POST",
-                "/traffic-control/rules/remove?list=allow&client=192.0.2.1&ttl_sec=60",
+                "DELETE",
+                "/traffic-control/access-rules?list=allow&client=192.0.2.1&ttl_sec=60",
                 "ttl_sec",
             ),
             ("GET", "/traffic-control/blocklist?top=5", "top"),
             (
                 "POST",
-                "/traffic-control/block?client=192.0.2.1&ttl_sec=60&ttl=60",
+                "/traffic-control/blocklist?client=192.0.2.1&ttl_sec=60&ttl=60",
                 "ttl",
             ),
             (
-                "POST",
-                "/traffic-control/unblock?client=192.0.2.1&list=deny",
-                "list",
+                "DELETE",
+                "/traffic-control/blocklist?client=192.0.2.1&ttl_sec=60",
+                "ttl_sec",
             ),
             ("GET", "/traffic-control/clients?limit=5", "limit"),
         ] {
