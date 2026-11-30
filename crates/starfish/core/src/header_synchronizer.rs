@@ -309,7 +309,7 @@ pub(crate) struct HeaderSynchronizerHandle {
     verified_headers_cache: Arc<Mutex<LruCache<BlockHeaderDigest, ()>>>,
     received_block_headers: Arc<FilterForHeaders>,
     context: Arc<Context>,
-    fetch_block_senders: BTreeMap<AuthorityIndex, Sender<BlocksGuard>>,
+    fetch_block_senders: BTreeMap<AuthorityIndex, Sender<(BlocksGuard, Instant)>>,
     inflight_block_headers_map: Arc<InflightBlockHeadersMap>,
     fast_sync_active: Option<Arc<AtomicBool>>,
 }
@@ -317,8 +317,9 @@ pub(crate) struct HeaderSynchronizerHandle {
 impl HeaderSynchronizerHandle {
     /// Queues a live fetch of the missing block headers from `peer_index`, at
     /// most `max_headers_per_header_sync_fetch` of them; the periodic scheduler
-    /// fetches the rest. The request is sent after a short wait, minus whatever
-    /// the block streams delivered in the meantime. Fails with
+    /// fetches the rest. The request is sent no earlier than two block delays
+    /// after this call, minus whatever the block streams delivered in the
+    /// meantime. Fails with
     /// `SynchronizerSaturated` when the peer's fetch queue is full.
     pub(crate) fn fetch_headers(
         &self,
@@ -362,7 +363,7 @@ impl HeaderSynchronizerHandle {
         self.fetch_block_senders
             .get(&peer_index)
             .expect("Fatal error, sender should be present")
-            .try_send(blocks_guard)
+            .try_send((blocks_guard, Instant::now()))
             .map_err(|err| match err {
                 TrySendError::Full(_) => ConsensusError::SynchronizerSaturated(peer_index),
                 TrySendError::Closed(_) => ConsensusError::Shutdown,
@@ -648,7 +649,7 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
         context: Arc<Context>,
         core_dispatcher: Arc<D>,
         dag_state: Arc<RwLock<DagState>>,
-        mut receiver: Receiver<BlocksGuard>,
+        mut receiver: Receiver<(BlocksGuard, Instant)>,
         commands_sender: Sender<Command>,
         misbehavior_store: Arc<MisbehaviorStore>,
     ) {
@@ -659,7 +660,7 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
 
         loop {
             tokio::select! {
-                Some(mut headers_guard) = receiver.recv(), if requests.len() < FETCH_BLOCK_HEADERS_CONCURRENCY => {
+                Some((mut headers_guard, queued_at)) = receiver.recv(), if requests.len() < FETCH_BLOCK_HEADERS_CONCURRENCY => {
                     let context = context.clone();
                     let network_client = network_client.clone();
                     let received_block_headers = received_block_headers.clone();
@@ -667,7 +668,8 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
                         // Most missing ancestors are a round or two behind and already
                         // on their way over the block streams: let them arrive first
                         // and ask only for the rest, without gap-fill (no frontier).
-                        sleep(context.parameters.min_block_delay * 2).await;
+                        // Time spent in the queue counts toward the wait.
+                        sleep_until(queued_at + context.parameters.min_block_delay * 2).await;
                         let arrived = headers_guard
                             .block_refs
                             .iter()
