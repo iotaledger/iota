@@ -25,8 +25,8 @@ use iota_types::{
     error::IotaError,
     traffic_control::{
         AccessRuleList, AccessRules, BlockReason, BlockedClient, BlockedClients, ClientGasBalance,
-        ClientIdSource, ClientUsage, DEFAULT_DENY_WARNING, DefaultAction, PolicyConfig, PolicyType,
-        TrafficControlReconfigParams, TrafficControlStatus, Weight,
+        ClientIdSource, DEFAULT_DENY_WARNING, DefaultAction, PolicyConfig, PolicyType,
+        SimulationGasBalances, TrafficControlReconfigParams, TrafficControlStatus, Weight,
     },
 };
 use tracing::{error, warn};
@@ -347,22 +347,19 @@ impl TrafficController {
     }
 
     /// The `top` clients with the lowest simulation gas balances, lowest
-    /// first, and up to `top` blocked clients. What the spam and error policies
-    /// counted is not listed.
-    pub fn client_usage(&self, top: usize) -> ClientUsage {
-        let (balances, omitted_gas_balances) =
-            self.simulation_gas.lowest_balances(top, Instant::now());
+    /// first. A client with a full balance is not listed.
+    pub fn simulation_gas_balances(&self, top: usize) -> SimulationGasBalances {
+        let (balances, omitted) = self.simulation_gas.lowest_balances(top, Instant::now());
         let ipv6_prefix_len = self.policy_config.ipv6_prefix_len;
-        ClientUsage {
-            gas_balances: balances
+        SimulationGasBalances {
+            balances: balances
                 .into_iter()
                 .map(|(client, gas)| ClientGasBalance {
                     client: client_name(client, ipv6_prefix_len),
                     gas,
                 })
                 .collect(),
-            omitted_gas_balances,
-            blocked: self.client_access.blocklist(top),
+            omitted,
         }
     }
 
@@ -1899,10 +1896,10 @@ mod tests {
             .unwrap()
             .unwrap()
             .settle(60, 1);
-        assert_eq!(controller.client_usage(10).gas_balances.len(), 1);
+        assert_eq!(controller.simulation_gas_balances(10).balances.len(), 1);
 
         assert!(!controller.unblock_client("10.0.0.1").unwrap());
-        assert_eq!(controller.client_usage(10).gas_balances, vec![]);
+        assert_eq!(controller.simulation_gas_balances(10).balances, vec![]);
     }
 
     #[tokio::test]
@@ -2219,7 +2216,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_client_usage_lists_the_lowest_gas_balances_first() {
+    async fn the_simulation_gas_balances_list_the_lowest_first() {
         let controller = gas_limited(false, vec![]);
         let low = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
         controller
@@ -2232,11 +2229,14 @@ mod tests {
             .unwrap()
             .unwrap()
             .settle(60, 1);
-        let usage = controller.client_usage(1);
-        assert_eq!(usage.gas_balances.len(), 1);
-        assert_eq!(usage.gas_balances[0].client, "10.0.0.2");
-        assert!((40..=41).contains(&usage.gas_balances[0].gas), "{usage:?}");
-        assert_eq!(usage.omitted_gas_balances, 1);
+        let balances = controller.simulation_gas_balances(1);
+        assert_eq!(balances.balances.len(), 1);
+        assert_eq!(balances.balances[0].client, "10.0.0.2");
+        assert!(
+            (40..=41).contains(&balances.balances[0].gas),
+            "{balances:?}"
+        );
+        assert_eq!(balances.omitted, 1);
     }
 
     fn denying_by_default() -> TrafficController {
