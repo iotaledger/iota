@@ -359,7 +359,7 @@ async fn a_unary_call_reset_while_its_handler_awaits_accrues_spam() {
 
     let client = Some(IpAddr::from([127, 0, 0, 1]));
     tokio::time::timeout(Duration::from_secs(10), async {
-        while traffic_controller.check(&client, &None).is_served() {
+        while traffic_controller.check(&client, &None).is_ok() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -648,7 +648,7 @@ async fn the_items_that_ran_before_the_client_resets_a_simulation_batch_accrue_s
 
     let client = Some(IpAddr::from([127, 0, 0, 1]));
     tokio::time::timeout(Duration::from_secs(10), async {
-        while traffic_controller.check(&client, &None).is_served() {
+        while traffic_controller.check(&client, &None).is_ok() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
