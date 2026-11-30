@@ -323,10 +323,7 @@ async fn delete_keys_of_other_parents(
             transactional_blocking_with_retry!(
                 &pool,
                 |conn| {
-                    diesel::sql_query(
-                        "DELETE FROM smart_account_keys
-                        WHERE object_id NOT IN (SELECT UNNEST($1::BYTEA[]))",
-                    )
+                    diesel::sql_query("DELETE FROM smart_account_keys WHERE object_id <> ALL($1)")
                     .bind::<Array<Bytea>, _>(&ids)
                     .execute(conn)
                     .map_err(IndexerError::from)
