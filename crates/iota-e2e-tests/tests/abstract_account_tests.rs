@@ -6003,9 +6003,10 @@ impl StaleRun {
     /// Asserts that transaction `index` executed, failed authentication as a
     /// transaction signed with the old key fails after `rotation`, and charged
     /// the account `units` computation units at a gas price of
-    /// `gas_price_factor` times the reference gas price. Also asserts that
-    /// the paused validator built the checkpoint holding it, and that its
-    /// attestation is recorded valid.
+    /// `gas_price_factor` times the reference gas price, of which only the
+    /// part at the reference gas price is burned. Also asserts that the paused
+    /// validator built the checkpoint holding it, and that its attestation is
+    /// recorded valid.
     async fn assert_account_charged(
         &self,
         index: usize,
@@ -6015,7 +6016,7 @@ impl StaleRun {
     ) {
         let (digest, effects) = self.executed(index);
         assert_failed_authentication_after(rotation, effects);
-        assert_account_paid(effects, units, gas_price_factor * self.rgp);
+        assert_account_paid(effects, units, gas_price_factor, self.rgp);
         assert_validator_built_the_certified_checkpoint(
             &self.test_env.test_cluster,
             &self.paused_validator,
@@ -6415,9 +6416,9 @@ const LARGE_INPUTS_COMPUTATION_UNITS: u64 = 37_000;
 
 /// [`run_stale_smart_account_transactions()`] after `rotate_public_key`, with a
 /// transaction that also takes [`LARGE_INPUTS`] large immutable objects as
-/// inputs. Execution charges reading the input objects before it runs the
-/// authentication, and `max_auth_gas` does not cap that, so the account pays
-/// [`LARGE_INPUTS_COMPUTATION_UNITS`].
+/// inputs. Execution charges reading the input objects after it runs the
+/// authentication, also when the authentication fails, and `max_auth_gas` does
+/// not cap that, so the account pays [`LARGE_INPUTS_COMPUTATION_UNITS`].
 ///
 /// Simulator only, because the pause is a fail point.
 #[cfg(msim)]
@@ -6579,7 +6580,7 @@ async fn stale_smart_account_txs_recorded_at_the_old_version_charge_account_each
     let rgp = test_env.test_cluster.get_reference_gas_price().await;
     for (digest, effects) in &executed {
         assert_failed_authentication_after(Rotation::PublicKey, effects);
-        assert_account_paid(effects, GAS_ROUNDING_STEP, rgp);
+        assert_account_paid(effects, GAS_ROUNDING_STEP, 1, rgp);
         assert_attestation_recorded_valid(&test_env.test_cluster, &attestor, digest);
     }
 
@@ -6765,17 +6766,25 @@ fn assert_failed_authentication_after(rotation: Rotation, effects: &TransactionE
     }
 }
 
-/// Asserts that the gas owner paid `units` computation units at `gas_price`
-/// for `effects`, and nothing for storage: its gas coin only moves to its next
-/// version.
+/// Asserts that the gas owner paid `units` computation units at
+/// `gas_price_factor` times the reference gas price `rgp` for `effects`, of
+/// which only the part at `rgp` is burned, and nothing for storage: its gas
+/// coin only moves to its next version.
 #[cfg(msim)]
-fn assert_account_paid(effects: &TransactionEffects, units: u64, gas_price: u64) {
+fn assert_account_paid(effects: &TransactionEffects, units: u64, gas_price_factor: u64, rgp: u64) {
     let gas_cost = effects.gas_cost_summary();
+    let gas_price = gas_price_factor * rgp;
     assert_eq!(
         gas_cost.computation_cost,
         units * gas_price,
         "the account must pay {units} computation units at a gas price of {gas_price}, got \
          {gas_cost:?}"
+    );
+    assert_eq!(
+        gas_cost.computation_cost_burned,
+        units * rgp,
+        "only the {units} computation units at the reference gas price of {rgp} may be burned, \
+         got {gas_cost:?}"
     );
     assert_eq!(
         gas_cost.storage_cost, gas_cost.storage_rebate,
@@ -8360,6 +8369,7 @@ fn builtin_sig_for_keypair(
 /// of the free-access authenticator to `builder`, and returns its result.
 /// `metadata_ref` is the `PackageMetadata` of the package with that
 /// authenticator.
+#[cfg(msim)]
 fn free_access_authenticator_arg(
     builder: &mut ProgrammableTransactionBuilder,
     metadata_ref: ObjectReference,
