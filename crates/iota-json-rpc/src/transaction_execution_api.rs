@@ -29,7 +29,7 @@ use iota_sdk_types::{
     Address, GasPayment, ObjectId, Transaction, TransactionDigest, TransactionExpiration,
     TransactionKind, TransactionV1, UserSignature,
 };
-use iota_traffic_controller::{CheckedClient, SimulationGasReservation};
+use iota_traffic_controller::SimulationGasReservation;
 use iota_transaction_builder::TransactionBuilder;
 use iota_types::{
     effects::{TransactionEffectsAPI, TransactionEffectsExt},
@@ -52,6 +52,7 @@ use tracing::{Instrument, instrument};
 use crate::{
     IotaRpcModule, ObjectProviderCache,
     authority_state::StateRead,
+    axum_router::reserve_simulation_gas,
     error::{Error, IotaRpcInputError},
     get_balance_changes_from_effect, get_object_changes,
     logger::FutureWithTracing,
@@ -680,19 +681,6 @@ impl WriteApiServer for TransactionExecutionApi {
     ) -> RpcResult<DryRunTransactionBlockResponse> {
         self.dry_run_transaction_block(ext, tx_bytes).trace().await
     }
-}
-
-/// Reserves gas for one simulation of the request's client. Refused while the
-/// client is over its simulation gas limit. `None` when the request has no gas
-/// limit: traffic control is off, no simulation gas limit is set, an allow
-/// rule serves the client, or the extensions carry no checked client.
-pub(crate) fn reserve_simulation_gas(
-    ext: &Extensions,
-) -> Result<Option<SimulationGasReservation>, Error> {
-    let Some(checked_client) = ext.get::<CheckedClient>() else {
-        return Ok(None);
-    };
-    Ok(checked_client.reserve_simulation_gas()?)
 }
 
 /// Charges the client for what `simulation` cost. A simulation that fails
