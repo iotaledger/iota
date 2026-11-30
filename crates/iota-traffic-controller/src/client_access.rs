@@ -2094,6 +2094,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_longer_deny_rule_inside_an_allowed_network_refuses_a_forwarder_or_a_user() {
+        let manager = manager(add_forwarders(
+            &["10.0.0.0/24"],
+            with_rules(
+                &["10.0.0.0/24", "198.51.100.0/24"],
+                &["10.0.0.6", "198.51.100.7"],
+                DefaultAction::Limit,
+            ),
+        ));
+        let access = |forwarder: &str, user: &[u8]| {
+            manager
+                .resolve_forwarded_client_and_check(ip(forwarder), &[user])
+                .1
+        };
+        assert_eq!(access("10.0.0.5", b"198.51.100.7"), ClientAccess::Refused);
+        assert_eq!(access("10.0.0.5", b"198.51.100.8"), ClientAccess::Allowed);
+        assert_eq!(access("10.0.0.6", b"198.51.100.8"), ClientAccess::Refused);
+        assert_eq!(manager.metrics.forwarded_requests.get(), 2);
+    }
+
+    #[tokio::test]
     async fn a_forwarded_request_is_decided_on_one_snapshot_of_the_rules() {
         // The rules in force have no forwarders and no deny rules. Each
         // snapshot below has a forwarder and some deny rules, and the decision
