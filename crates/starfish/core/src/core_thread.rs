@@ -619,6 +619,10 @@ pub(crate) mod tests {
         block_missing_transactions_queries: AtomicBool,
         /// Notified on every `get_missing_transaction_data` call.
         missing_transactions_query_entered: Notify,
+        /// When set, `get_missing_block_headers` never answers.
+        block_missing_block_headers_queries: AtomicBool,
+        /// Notified on every `get_missing_block_headers` call.
+        missing_block_headers_query_entered: Notify,
     }
 
     impl MockCoreThreadDispatcher {
@@ -644,6 +648,19 @@ pub(crate) mod tests {
         /// since the last wait counts.
         pub(crate) async fn missing_transactions_query_entered(&self) {
             self.missing_transactions_query_entered.notified().await;
+        }
+
+        /// Makes every `get_missing_block_headers` call block forever, as a
+        /// core thread with a long queue would.
+        pub(crate) fn block_missing_block_headers_queries(&self) {
+            self.block_missing_block_headers_queries
+                .store(true, Ordering::Relaxed);
+        }
+
+        /// Waits until `get_missing_block_headers` is called; a call made since
+        /// the last wait counts.
+        pub(crate) async fn missing_block_headers_query_entered(&self) {
+            self.missing_block_headers_query_entered.notified().await;
         }
 
         pub(crate) async fn get_and_drain_blocks(&self) -> Vec<VerifiedBlock> {
@@ -809,6 +826,13 @@ pub(crate) mod tests {
         async fn get_missing_block_headers(
             &self,
         ) -> Result<BTreeMap<BlockRef, BTreeSet<AuthorityIndex>>, CoreError> {
+            self.missing_block_headers_query_entered.notify_one();
+            if self
+                .block_missing_block_headers_queries
+                .load(Ordering::Relaxed)
+            {
+                std::future::pending::<()>().await;
+            }
             let missing_blocks = self.missing_block_headers.lock();
             let result = missing_blocks.clone();
             Ok(result)

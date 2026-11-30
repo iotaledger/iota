@@ -84,7 +84,7 @@ pub(crate) enum FastSyncPauseSource {
     /// `RegularCommitSyncer::try_start_fetches` skipped moving ranges
     /// from `pending_fetches` into `inflight_fetches`.
     RegularStartFetches,
-    /// `HeaderSynchronizer` dropped a `FetchBlockHeaders` command
+    /// `HeaderSynchronizerHandle::fetch_headers` dropped a live fetch
     /// instead of dispatching it.
     HeaderCommand,
     /// `HeaderSynchronizer`'s periodic scheduler tick skipped starting
