@@ -22,7 +22,7 @@ use serde::de::DeserializeOwned;
 
 use crate::{
     config::{DEFAULT_PAGE_SIZE, ServiceConfig},
-    error::{Error, view_call_error},
+    error::Error,
     mutation::Mutation,
     server::{builder::get_write_api, watermark_task::Watermark},
     types::{
@@ -120,7 +120,8 @@ impl Query {
                 client_ip(ctx),
             )
             .await
-            .map_err(view_call_error)?;
+            .map_err(Error::from)
+            .extend()?;
 
         results.try_into().extend()
     }

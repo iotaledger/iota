@@ -157,17 +157,6 @@ impl From<IndexerError> for Error {
     }
 }
 
-/// The GraphQL error for a view call that failed in the write API of the
-/// indexer. A refusal of the fullnode stays a refusal; any other error reaches
-/// the client as the text of the JSON-RPC error of the write API, with no
-/// GraphQL error code.
-pub(crate) fn view_call_error(err: IndexerError) -> async_graphql::Error {
-    match err {
-        IndexerError::ServerIsBusy(message) => Error::TooManyRequests(message).extend(),
-        err => jsonrpsee::types::ErrorObjectOwned::from(err).into(),
-    }
-}
-
 impl From<IndexerStreamingError> for Error {
     fn from(e: IndexerStreamingError) -> Self {
         match e {
@@ -198,27 +187,5 @@ mod tests {
             error.extensions.unwrap().get("code"),
             Some(&async_graphql::Value::from(code::INTERNAL_SERVER_ERROR))
         );
-    }
-
-    /// A view call refused by the fullnode reaches a GraphQL client as a
-    /// refusal, and other errors of a view call reach it as the text of the
-    /// JSON-RPC error of the write API, with no GraphQL error code.
-    #[test]
-    fn a_view_call_refusal_is_a_refusal_and_other_errors_are_unchanged() {
-        let error = view_call_error(IndexerError::ServerIsBusy("Too many requests".to_string()));
-        assert_eq!(error.message, "Too many requests");
-        assert_eq!(
-            error.extensions.unwrap().get("code"),
-            Some(&async_graphql::Value::from(code::TOO_MANY_REQUESTS))
-        );
-        let error = view_call_error(IndexerError::InvalidArgument(
-            "no such function".to_string(),
-        ));
-        assert!(
-            error.message.contains("no such function"),
-            "{}",
-            error.message
-        );
-        assert!(error.extensions.is_none());
     }
 }
