@@ -100,7 +100,14 @@ impl CheckedClient {
 
     /// Reserves gas for one simulation of the client. Returns `None` when
     /// there is nothing to reserve: simulations have no gas limit, or an allow
-    /// rule served the client at its check.
+    /// rule served the client at its check. In dry run a client over the limit
+    /// is served, and counted.
+    ///
+    /// # Errors
+    ///
+    /// [`SimulationGasRefusal`] while the client's balance is below the
+    /// reservation: the computation limit of one transaction, or the whole
+    /// `burst-gas` until the node sets that limit.
     pub fn reserve_simulation_gas(
         &self,
     ) -> Result<Option<SimulationGasReservation>, SimulationGasRefusal> {
@@ -235,15 +242,8 @@ impl TrafficController {
     }
 
     /// Reserves gas for one simulation of `client`, which [`Self::check`]
-    /// decided as `access`. Returns `None` when there is nothing to reserve:
-    /// simulations have no gas limit, or an allow rule serves the client.
-    /// In dry run a client over the limit is served, and counted.
-    ///
-    /// # Errors
-    ///
-    /// [`SimulationGasRefusal`] while the client's balance is below the
-    /// reservation: the computation limit of one transaction, or the whole
-    /// `burst-gas` until the node sets that limit.
+    /// decided as `access`, as [`CheckedClient::reserve_simulation_gas`]
+    /// describes.
     pub(crate) fn reserve_simulation_gas(
         &self,
         client: Option<IpAddr>,
