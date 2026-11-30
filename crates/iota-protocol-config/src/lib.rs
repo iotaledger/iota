@@ -309,6 +309,8 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             Add `tx_context::chain_identifier`, which returns the digest of
 //             the genesis checkpoint, and set the gas cost of its native on
 //             all networks.
+//             Bump the scorer version to 3 on devnet: it also counts rounds
+//             without a committed header and scores at the EndOfPublish quorum.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -4246,6 +4248,11 @@ impl ProtocolConfig {
                         // Set the cost for built-in Move authenticators to 0 for now.
                         cfg.public_key_verify_builtin_authenticator_signature_impl_cost_base =
                             Some(0);
+
+                        // Gaps of 60 or more rounds without a committed header
+                        // count in full as absences.
+                        cfg.scorer_version = Some(3);
+                        cfg.consensus_absent_rounds_min_gap = Some(60);
                     }
 
                     cfg.ed25519_ed25519_validate_pubkey_cost_base = Some(170);
@@ -5120,6 +5127,7 @@ mod test {
     fn scorer_version_3_without_absences_is_rejected() {
         let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
             config.set_scorer_version_for_testing(3);
+            config.disable_consensus_absent_rounds_min_gap_for_testing();
             config
         });
         let _ = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);

@@ -381,7 +381,8 @@ deny_rule_update_max_entries_per_tx: 1000
 consensus_gc_depth: 60
 max_congestion_limit_overshoot_per_commit: 100
 pcool_deterministic_validation_horizon_distance: 4
-scorer_version: 2
+scorer_version: 3
+consensus_absent_rounds_min_gap: 60
 auth_context_digest_cost_base: 30
 auth_context_tx_data_bytes_cost_base: 30
 auth_context_tx_data_bytes_cost_per_byte: 2
