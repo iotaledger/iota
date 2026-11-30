@@ -113,8 +113,8 @@ use iota_types::{
         ProtocolConfig, SupportedProtocolVersions, SupportedProtocolVersionsWithHashes,
     },
     traffic_control::{
-        AccessRuleList, AccessRules, BlockedClient, BlockedClients, ClientUsage, PolicyConfig,
-        TrafficControlReconfigParams, TrafficControlStatus,
+        AccessRuleList, AccessRules, BlockedClient, BlockedClients, PolicyConfig,
+        SimulationGasBalances, TrafficControlReconfigParams, TrafficControlStatus,
     },
     transaction::*,
     transaction_executor::{InputCheckRules, SimulateTransactionResult, VmChecks},
@@ -2777,14 +2777,19 @@ impl AuthorityState {
         self.traffic_controller_for_admin()?.unblock_client(client)
     }
 
-    /// The `top` clients with the lowest simulation gas balances, and up to
-    /// `top` blocked clients.
+    /// The `top` clients with the lowest simulation gas balances, lowest
+    /// first.
     ///
     /// # Errors
     ///
     /// `InvalidAdminRequest` when traffic control is off on this node.
-    pub fn traffic_control_client_usage(&self, top: usize) -> IotaResult<ClientUsage> {
-        Ok(self.traffic_controller_for_admin()?.client_usage(top))
+    pub fn traffic_control_simulation_gas_balances(
+        &self,
+        top: usize,
+    ) -> IotaResult<SimulationGasBalances> {
+        Ok(self
+            .traffic_controller_for_admin()?
+            .simulation_gas_balances(top))
     }
 
     /// The traffic controller, or the error the admin API answers with when
