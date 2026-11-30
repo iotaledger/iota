@@ -116,10 +116,10 @@ use crate::IotaNode;
 //  $ curl -X POST 'http://127.0.0.1:1337/traffic-control/blocklist?client=203.0.113.9&ttl_sec=3600'
 //  $ curl -X DELETE 'http://127.0.0.1:1337/traffic-control/blocklist?client=203.0.113.9'
 //
-// View up to `top` clients with the lowest simulation gas balances, and up to
-// `top` blocked clients, 200 of each by default
+// View up to `top` clients with the lowest simulation gas balances, 200 by
+// default
 //
-//  $ curl 'http://127.0.0.1:1337/traffic-control/clients?top=20'
+//  $ curl 'http://127.0.0.1:1337/traffic-control/simulation-gas-balances?top=20'
 //
 // Every traffic control change lasts until the node restarts.
 //
@@ -163,7 +163,7 @@ const TRAFFIC_CONTROL: &str = "/traffic-control";
 const TRAFFIC_CONTROL_CONFIG: &str = "/traffic-control/config";
 const TRAFFIC_CONTROL_ACCESS_RULES: &str = "/traffic-control/access-rules";
 const TRAFFIC_CONTROL_BLOCKLIST: &str = "/traffic-control/blocklist";
-const TRAFFIC_CONTROL_CLIENTS: &str = "/traffic-control/clients";
+const TRAFFIC_CONTROL_SIMULATION_GAS_BALANCES: &str = "/traffic-control/simulation-gas-balances";
 
 /// Ends the response to every traffic control change.
 const UNTIL_RESTART_NOTE: &str = "The change lasts until the node restarts.\n";
@@ -258,7 +258,10 @@ fn traffic_control_router(state: Arc<AuthorityState>) -> Router {
             TRAFFIC_CONTROL_BLOCKLIST,
             delete(unblock_traffic_control_client),
         )
-        .route(TRAFFIC_CONTROL_CLIENTS, get(traffic_control_clients))
+        .route(
+            TRAFFIC_CONTROL_SIMULATION_GAS_BALANCES,
+            get(traffic_control_simulation_gas_balances),
+        )
         .with_state(state)
 }
 
@@ -952,26 +955,26 @@ fn unblock_traffic_control_client_response(
     ))
 }
 
-/// The query of `GET /traffic-control/clients`.
+/// The query of `GET /traffic-control/simulation-gas-balances`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ClientUsageQuery {
+struct SimulationGasBalancesQuery {
     top: Option<usize>,
 }
 
-async fn traffic_control_clients(
+async fn traffic_control_simulation_gas_balances(
     State(state): State<Arc<AuthorityState>>,
-    Query(query): Query<ClientUsageQuery>,
+    Query(query): Query<SimulationGasBalancesQuery>,
 ) -> Response {
-    traffic_control_clients_response(&state, query)
+    traffic_control_simulation_gas_balances_response(&state, query)
 }
 
-fn traffic_control_clients_response(
+fn traffic_control_simulation_gas_balances_response(
     state: &AuthorityState,
-    ClientUsageQuery { top }: ClientUsageQuery,
+    SimulationGasBalancesQuery { top }: SimulationGasBalancesQuery,
 ) -> Response {
-    const DEFAULT_CLIENTS_TOP: usize = 200;
-    json_response(state.traffic_control_client_usage(top.unwrap_or(DEFAULT_CLIENTS_TOP)))
+    const DEFAULT_TOP: usize = 200;
+    json_response(state.traffic_control_simulation_gas_balances(top.unwrap_or(DEFAULT_TOP)))
 }
 
 async fn get_metrics_filter(State(state): State<Arc<AppState>>) -> (StatusCode, String) {
@@ -1026,7 +1029,8 @@ mod tests {
     use axum::{body::to_bytes, extract::Query, http::Uri};
     use iota_core::authority::test_authority_builder::TestAuthorityBuilder;
     use iota_types::traffic_control::{
-        AccessRules, BlockedClients, ClientUsage, PolicyConfig, TrafficControlStatus,
+        AccessRules, BlockedClients, PolicyConfig, SimulationGasBalances, SimulationGasLimitConfig,
+        TrafficControlStatus,
     };
     use serde::de::DeserializeOwned;
     use tower::ServiceExt;
@@ -1080,7 +1084,8 @@ mod tests {
             None
         );
         assert_eq!(
-            query::<ClientUsageQuery>("/traffic-control/clients?top=5").top,
+            query::<SimulationGasBalancesQuery>("/traffic-control/simulation-gas-balances?top=5")
+                .top,
             Some(5)
         );
         let params: TrafficControlReconfigParams =
@@ -1112,6 +1117,10 @@ mod tests {
     async fn the_admin_router_serves_the_traffic_control_routes() {
         let state = authority(Some(PolicyConfig {
             dry_run: false,
+            simulation_gas_limit: Some(SimulationGasLimitConfig {
+                gas_per_sec: 1,
+                burst_gas: 100,
+            }),
             ..Default::default()
         }))
         .await;
@@ -1164,12 +1173,29 @@ mod tests {
             serde_json::from_str(&ok(send("GET", "/traffic-control/blocklist?limit=10").await))
                 .unwrap();
         assert_eq!(blocklist.clients.len(), 1, "{blocklist:?}");
-        let usage: ClientUsage =
-            serde_json::from_str(&ok(send("GET", "/traffic-control/clients?top=10").await))
-                .unwrap();
-        assert_eq!(usage.blocked.clients.len(), 1, "{usage:?}");
         let body = ok(send("DELETE", "/traffic-control/blocklist?client=203.0.113.9").await);
         assert!(body.starts_with("Unblocked 203.0.113.9."), "{body}");
+
+        let controller = state.traffic_controller.clone().unwrap();
+        for (client, charged) in [("198.51.100.1", 30), ("198.51.100.2", 60)] {
+            let client = Some(client.parse().unwrap());
+            controller
+                .check(&client, &None)
+                .expect("the node serves the client")
+                .reserve_simulation_gas()
+                .unwrap()
+                .expect("the gas limit is on")
+                .settle(charged, 1);
+        }
+        let balances: SimulationGasBalances = serde_json::from_str(&ok(send(
+            "GET",
+            "/traffic-control/simulation-gas-balances?top=1",
+        )
+        .await))
+        .unwrap();
+        assert_eq!(balances.balances.len(), 1, "{balances:?}");
+        assert_eq!(balances.balances[0].client, "198.51.100.2");
+        assert_eq!(balances.omitted, 1);
         let blocklist: BlockedClients =
             serde_json::from_str(&ok(send("GET", "/traffic-control/blocklist").await)).unwrap();
         assert_eq!(blocklist, BlockedClients::default());
@@ -1226,8 +1252,13 @@ mod tests {
                 StatusCode::METHOD_NOT_ALLOWED,
             ),
             (
+                "GET",
+                "/traffic-control/clients?top=10",
+                StatusCode::NOT_FOUND,
+            ),
+            (
                 "DELETE",
-                "/traffic-control/clients",
+                "/traffic-control/simulation-gas-balances",
                 StatusCode::METHOD_NOT_ALLOWED,
             ),
         ] {
@@ -1278,7 +1309,11 @@ mod tests {
                 "/traffic-control/blocklist?client=192.0.2.1&ttl_sec=60",
                 "ttl_sec",
             ),
-            ("GET", "/traffic-control/clients?limit=5", "limit"),
+            (
+                "GET",
+                "/traffic-control/simulation-gas-balances?limit=5",
+                "limit",
+            ),
         ] {
             let (status, body) = send_to_traffic_control_router(&state, method, uri).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}: {body}");
@@ -1304,7 +1339,7 @@ mod tests {
             traffic_control_config_response(&state),
             traffic_control_rules_response(&state),
             traffic_control_blocklist_response(&state, query("/")),
-            traffic_control_clients_response(&state, query("/")),
+            traffic_control_simulation_gas_balances_response(&state, query("/")),
         ] {
             responses.push(body(response).await);
         }
@@ -1390,20 +1425,6 @@ mod tests {
             json(traffic_control_blocklist_response(&state, query("/"))).await;
         assert_eq!(blocklist.clients.len(), 1);
         assert_eq!(blocklist.clients[0].reason, BlockReason::Manual);
-        let usage: ClientUsage = json(traffic_control_clients_response(&state, query("/"))).await;
-        // Two reads, so the seconds left can differ.
-        let clients_and_reasons = |blocks: &BlockedClients| {
-            blocks
-                .clients
-                .iter()
-                .map(|block| (block.client.clone(), block.proxied, block.reason))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            clients_and_reasons(&usage.blocked),
-            clients_and_reasons(&blocklist)
-        );
-        assert_eq!(usage.blocked.omitted, blocklist.omitted);
 
         let (status, body) =
             unblock_traffic_control_client_response(&state, query("/?client=203.0.113.9"));
