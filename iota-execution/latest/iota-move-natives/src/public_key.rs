@@ -214,15 +214,16 @@ pub fn verify_builtin_authenticator_signature_impl(
 
     let protocol_config = get_extension!(context, ObjectRuntime)?.protocol_config;
 
-    let auth_context = get_extension!(context, AuthenticationContext)?
+    let tx_signing_digest = get_extension!(context, AuthenticationContext)?
         .auth_context
-        .borrow();
+        .borrow_mut()
+        .tx_signing_digest();
 
     let is_valid = verify_builtin_authenticator_signature(
         protocol_config,
         &public_key,
         &signature.as_bytes_ref(),
-        auth_context.tx_signing_digest(),
+        &tx_signing_digest,
     )
     .is_ok();
 

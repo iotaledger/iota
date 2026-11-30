@@ -76,8 +76,9 @@ pub struct AuthContext {
     tx_commands: Vec<MoveCommand>,
     /// The BCS-serialized `Transaction` bytes.
     tx_data_bytes: Vec<u8>,
-    /// The signing digest of the transaction, computed from `tx_data_bytes`.
-    tx_signing_digest: SigningDigest,
+    /// The signing digest of the transaction, computed from `tx_data_bytes`
+    /// by the first call to [`Self::tx_signing_digest`].
+    tx_signing_digest: Option<SigningDigest>,
 }
 
 impl AuthContext {
@@ -90,7 +91,6 @@ impl AuthContext {
         ptb: &ProgrammableTransaction,
         tx_data_bytes: Vec<u8>,
     ) -> Self {
-        let tx_signing_digest = transaction_signing_digest(&tx_data_bytes);
         Self {
             auth_digest,
             sender_auth_digest,
@@ -100,7 +100,7 @@ impl AuthContext {
             tx_inputs: ptb.inputs.iter().map(MoveCallArg::from).collect(),
             tx_commands: ptb.commands.iter().map(MoveCommand::from).collect(),
             tx_data_bytes,
-            tx_signing_digest,
+            tx_signing_digest: None,
         }
     }
 
@@ -114,7 +114,7 @@ impl AuthContext {
             tx_inputs: Vec::new(),
             tx_commands: Vec::new(),
             tx_data_bytes: Vec::new(),
-            tx_signing_digest: transaction_signing_digest(&[]),
+            tx_signing_digest: None,
         }
     }
 
@@ -172,8 +172,17 @@ impl AuthContext {
     /// Returns the signing digest of the transaction: the digest of
     /// `IntentMessage(Intent::iota_transaction(), tx_data)`, where
     /// [`Self::tx_data_bytes`] is the BCS encoding of `tx_data`.
-    pub fn tx_signing_digest(&self) -> &SigningDigest {
-        &self.tx_signing_digest
+    ///
+    /// The digest is computed by the first call and reused by the next ones.
+    pub fn tx_signing_digest(&mut self) -> SigningDigest {
+        *self.tx_signing_digest.get_or_insert_with(|| {
+            // The BCS encoding of an `IntentMessage` is the intent bytes
+            // followed by the BCS encoding of its value.
+            let mut hasher = DefaultHash::default();
+            hasher.update(Intent::iota_transaction().to_bytes());
+            hasher.update(&self.tx_data_bytes);
+            hasher.finalize().digest
+        })
     }
 
     pub fn to_bcs_bytes(&self) -> Vec<u8> {
@@ -234,8 +243,8 @@ impl AuthContext {
         self.auth_digest = auth_digest;
         self.tx_inputs = tx_inputs;
         self.tx_commands = tx_commands;
-        self.tx_signing_digest = transaction_signing_digest(&tx_data_bytes);
         self.tx_data_bytes = tx_data_bytes;
+        self.tx_signing_digest = None;
         self.sender_auth_digest = sender_auth_digest;
         self.sponsor_auth_digest = sponsor_auth_digest;
         self.sender_authenticator_function_ref_v1 = sender_authenticator_function_ref_v1;
@@ -271,18 +280,6 @@ pub fn is_auth_context(
     module_addr == &IOTA_FRAMEWORK_ADDRESS
         && module_name == AUTH_CONTEXT_MODULE_NAME
         && struct_name == AUTH_CONTEXT_STRUCT_NAME
-}
-
-/// Returns the signing digest of
-/// `IntentMessage(Intent::iota_transaction(), tx_data)`, where `tx_data_bytes`
-/// is the BCS encoding of `tx_data`.
-fn transaction_signing_digest(tx_data_bytes: &[u8]) -> SigningDigest {
-    // The BCS encoding of an `IntentMessage` is the intent bytes followed by
-    // the BCS encoding of its value.
-    let mut hasher = DefaultHash::default();
-    hasher.update(Intent::iota_transaction().to_bytes());
-    hasher.update(tx_data_bytes);
-    hasher.finalize().digest
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -383,7 +380,7 @@ mod tests {
     #[test]
     fn auth_context_tx_signing_digest_is_the_signing_digest_of_the_transaction() {
         let tx = dummy_tx();
-        let ctx = AuthContext::new_from_components(
+        let mut ctx = AuthContext::new_from_components(
             MoveAuthenticatorDigest::default(),
             Digest::default(),
             None,
@@ -396,13 +393,18 @@ mod tests {
             bcs::to_bytes(&tx).unwrap(),
         );
 
-        assert_eq!(ctx.tx_signing_digest(), &tx.signing_digest());
+        // Not computed until it is asked for.
+        assert_eq!(ctx.tx_signing_digest, None);
+        assert_eq!(ctx.tx_signing_digest(), tx.signing_digest());
+        assert_eq!(ctx.tx_signing_digest, Some(tx.signing_digest()));
     }
 
     #[test]
-    fn auth_context_replace_updates_tx_signing_digest() {
+    fn auth_context_replace_resets_tx_signing_digest() {
         let tx = dummy_tx();
         let mut ctx = AuthContext::new_for_testing();
+        // Stores the digest of the empty transaction bytes.
+        ctx.tx_signing_digest();
 
         ctx.replace(
             MoveAuthenticatorDigest::default(),
@@ -415,7 +417,7 @@ mod tests {
             None,
         );
 
-        assert_eq!(ctx.tx_signing_digest(), &tx.signing_digest());
+        assert_eq!(ctx.tx_signing_digest(), tx.signing_digest());
     }
 
     #[test]
