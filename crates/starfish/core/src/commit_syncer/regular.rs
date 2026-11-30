@@ -364,7 +364,7 @@ impl<C: NetworkClient> RegularCommitSyncer<C> {
             match self
                 .inner
                 .core_thread_dispatcher
-                .add_certified_commits(block_headers, transactions)
+                .add_commit_sync_headers_and_transactions(block_headers, transactions)
                 .await
             {
                 Ok((missing_headers, missing_committed_txns)) => {
