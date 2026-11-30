@@ -1212,6 +1212,48 @@ mod tests {
         );
     }
 
+    /// The node raises a configured `burst-gas` below the computation limit of
+    /// one transaction to that limit. The status shows the raised value, and
+    /// the config shows the configured one, so that saving the config keeps
+    /// what the operator chose.
+    #[tokio::test]
+    async fn the_status_shows_the_burst_gas_in_force_and_the_config_the_configured_one() {
+        let configured = SimulationGasLimitConfig {
+            gas_per_sec: 1,
+            burst_gas: 100,
+        };
+        let state = authority(Some(PolicyConfig {
+            simulation_gas_limit: Some(configured.clone()),
+            ..Default::default()
+        }))
+        .await;
+        let computation_limit = state
+            .load_epoch_store_one_call_per_task()
+            .protocol_config()
+            .max_gas_computation_bucket();
+        assert!(
+            computation_limit > configured.burst_gas,
+            "the node raises burst-gas only below the limit, {computation_limit}"
+        );
+
+        let (status, body) =
+            send_to_traffic_control_router(&state, "GET", "/traffic-control").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let status: TrafficControlStatus = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            status.simulation_gas_limit,
+            Some(SimulationGasLimitConfig {
+                gas_per_sec: 1,
+                burst_gas: computation_limit,
+            })
+        );
+        let (status, body) =
+            send_to_traffic_control_router(&state, "GET", "/traffic-control/config").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let config: PolicyConfig = serde_json::from_str(&body).unwrap();
+        assert_eq!(config.simulation_gas_limit, Some(configured));
+    }
+
     #[tokio::test]
     async fn the_admin_router_refuses_the_old_paths_and_the_other_methods_of_traffic_control() {
         let state = authority(Some(PolicyConfig {
