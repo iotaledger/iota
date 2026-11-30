@@ -1725,6 +1725,56 @@ mod tests {
         assert_eq!(controller.blocklist(10).clients, vec![]);
     }
 
+    /// The node rejects a manual block only where an allow rule decides for
+    /// an address of the block: a longer deny rule inside an allowed network
+    /// takes its addresses out of that network.
+    #[tokio::test]
+    async fn a_manual_block_is_rejected_only_where_an_allow_rule_decides() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            access_rules: AccessRules {
+                allow: vec![
+                    "10.0.0.0/24".to_string(),
+                    "2001:db8:1::/48".to_string(),
+                    "2001:db8:1:2::7".to_string(),
+                ],
+                deny: vec![
+                    "10.0.0.7".to_string(),
+                    "2001:db8:1:2::/64".to_string(),
+                    "2001:db8:1:3::/64".to_string(),
+                ],
+                ..Default::default()
+            },
+            ..policy_config(false, PolicyKind::Spam)
+        });
+        for (client, deciding_allow_rule) in [
+            // The longer deny rule decides for the address.
+            ("10.0.0.7", None),
+            ("10.0.0.8", Some("10.0.0.0/24")),
+            // The deny rule of the /64 is longer than the allow rule of the /48.
+            ("2001:db8:1:3::5", None),
+            // The /64 holds an allowed address under its deny rule.
+            ("2001:db8:1:2::5", Some("2001:db8:1:2::7/128")),
+            ("2001:db8:1:4::5", Some("2001:db8:1::/48")),
+        ] {
+            match (
+                controller.block_client_manually(client, 60),
+                deciding_allow_rule,
+            ) {
+                (Ok(_), None) => {}
+                (Err(IotaError::InvalidAdminRequest(message)), Some(rule))
+                    if message.contains(&format!("The allow rule {rule} serves")) => {}
+                (result, _) => panic!("{client}: {result:?}"),
+            }
+        }
+        let blocked = controller
+            .blocklist(10)
+            .clients
+            .into_iter()
+            .map(|block| block.client)
+            .collect::<Vec<_>>();
+        assert_eq!(blocked, ["10.0.0.7", "2001:db8:1:3::/64"]);
+    }
+
     #[tokio::test]
     async fn a_manual_block_of_a_client_an_allow_rule_serves_is_rejected() {
         let controller = TrafficController::init_for_test(PolicyConfig {
