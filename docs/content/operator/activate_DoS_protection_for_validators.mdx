@@ -50,7 +50,7 @@ policy-config:
     allow: ["203.0.113.7", "198.51.100.0/24"]  # Never counted or blocked
     deny: ["192.0.2.0/24"]  # Refused unless a longer allow rule matches
     default: limit  # or deny: refuse every client that no allow rule names
-    forwarders: ["10.0.0.5"]  # Fullnode only: services that name their users in x-iota-client-ip
+    forwarders: ["10.0.0.5"]  # Fullnode only, a validator does not start with it: services that name their users in x-iota-client-ip
   
   # How long to block direct client IPs (in seconds)
   connection-blocklist-ttl-sec: 60
@@ -175,7 +175,7 @@ policy-config:
 - List only the addresses of the services themselves. Do not list a proxy, a load balancer or a wide network that other clients also pass through. Each of those clients could then name any user in the header, also one that an allow rule serves. So it could escape the simulation gas limit, the access rules and the blocklist.
 - GraphQL and the indexer name the address that connects to them. They send it to the fullnode they call, whether or not that fullnode lists them. Behind a load balancer or a proxy, that is the address of the load balancer or the proxy, so all users behind it share one client. Do not give that address an allow rule: simulation through it would then have no limit.
 - When the fullnode refuses a call of the indexer (`RESOURCE_EXHAUSTED`), the indexer answers with the `ServerIsBusy` error code (-32009) and the message of the fullnode. This holds for every call of the indexer to the fullnode. GraphQL answers a refused dry run or view call with the code `TOO_MANY_REQUESTS` and the message of the fullnode. For its other calls, such as the execution of a transaction, GraphQL reports a refusal like any other error.
-- Validators do not apply `forwarders`, though they still check that each entry is an IP address or a CIDR network.
+- Validators do not apply `forwarders`, so a validator does not start with `forwarders` set.
 
 `iota-tool admin traffic-control access-rules list` and `GET /traffic-control/access-rules` show the forwarders. They are set in the configuration only.
 
