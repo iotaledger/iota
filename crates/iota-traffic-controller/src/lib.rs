@@ -4,7 +4,7 @@
 
 //! Protocol level traffic control. Tallies are charged to the spam and error
 //! policies inline, so a breaching client is blocked before
-//! [`TrafficController::tally`] returns.
+//! [`CheckedClient::tally`] returns.
 
 mod block_log;
 mod client_access;
