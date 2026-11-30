@@ -493,13 +493,21 @@ mod tests {
     }
 
     /// The decision of the traffic controller reaches the simulation methods,
-    /// so a client that an allow rule serves has no gas limit.
+    /// so a client that an allow rule serves has no gas limit, while the same
+    /// client without the rule reserves gas.
     #[tokio::test]
     async fn an_allowed_client_reserves_no_simulation_gas() {
         let (router, traffic_controller) = router_with_policy_config_and_methods(
             gas_limited(AccessRules::default()),
             simulating_methods(),
         );
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"test_simulate"}"#;
+        let (_, body) = send(&router, Some("application/json"), request).await;
+        assert!(
+            body.contains(r#""result":true"#),
+            "without an allow rule the request reserves gas: {body}"
+        );
+
         // Hold the whole balance of the client's address while no rule allows
         // it, then allow it.
         let _held = traffic_controller
@@ -510,9 +518,11 @@ mod tests {
         traffic_controller
             .add_access_rule(AccessRuleList::Allow, &CLIENT.ip().to_string())
             .unwrap();
-        let request = r#"{"jsonrpc":"2.0","id":1,"method":"test_simulate"}"#;
         let (_, body) = send(&router, Some("application/json"), request).await;
-        assert!(body.contains(r#""result":false"#), "{body}");
+        assert!(
+            body.contains(r#""result":false"#),
+            "with an allow rule the request reserves no gas and is not refused: {body}"
+        );
     }
 
     /// A body the `Json` extractor rejects keeps its status and is tallied, and
