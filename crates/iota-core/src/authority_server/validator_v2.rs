@@ -469,6 +469,15 @@ impl ValidatorService {
             }
         };
 
+        // A validator that is behind attests at old object versions, which the
+        // judge refutes once they are older than the freshness window. Before
+        // the slot, so nothing is spent on a submission it refuses.
+        if epoch_store.protocol_config().enable_validator_attestation() {
+            if let Err(e) = state.check_execution_lag_for_attestation() {
+                return reject_for_overload(metrics, e);
+            }
+        }
+
         // Take this transaction's slot in the consensus queue and run the
         // overload checks against the queue at that moment, which also counts
         // admissions still in progress. Returning before the submission below

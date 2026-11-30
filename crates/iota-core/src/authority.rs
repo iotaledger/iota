@@ -470,6 +470,10 @@ const HELD_BACK_EXPIRY_INTERVAL: Duration = Duration::from_secs(1);
 /// compacted.
 const CATCH_UP_LAG: Duration = Duration::from_secs(10 * 60);
 
+/// How old a validator's newest executed checkpoint may be for the validator
+/// to attest.
+const ATTESTATION_MAX_EXECUTION_LAG: Duration = Duration::from_secs(30);
+
 /// How often the background expiry checks again whether the node has caught
 /// up, while that holds back the compaction of closed buckets.
 const COMPACTION_RECHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -4163,6 +4167,29 @@ impl AuthorityState {
     /// [`CATCH_UP_LAG`] old.
     fn is_catching_up(&self) -> bool {
         self.execution_lag().is_none_or(|lag| lag > CATCH_UP_LAG)
+    }
+
+    /// Refuses a submission while this validator's newest executed checkpoint
+    /// is more than [`ATTESTATION_MAX_EXECUTION_LAG`] old: its dry run would
+    /// read object versions the network has replaced. A validator that has
+    /// executed no checkpoint yet is not refused.
+    ///
+    /// # Errors
+    ///
+    /// [`IotaError::ValidatorOverloadedRetryAfter`], so that the client
+    /// submits through another validator.
+    pub(crate) fn check_execution_lag_for_attestation(&self) -> IotaResult {
+        if self
+            .execution_lag()
+            .is_some_and(|lag| lag > ATTESTATION_MAX_EXECUTION_LAG)
+        {
+            self.update_overload_metrics("catching_up");
+            return Err(IotaError::ValidatorOverloadedRetryAfter {
+                retry_after_secs: 10,
+            });
+        }
+
+        Ok(())
     }
 
     /// Compacts the buckets of every store's closed epochs that are not
