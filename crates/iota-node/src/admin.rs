@@ -1212,6 +1212,50 @@ mod tests {
         );
     }
 
+    /// An access rule for a network that the other list holds answers 400
+    /// with the network, however the request writes it, and changes no rule.
+    #[tokio::test]
+    async fn the_admin_router_rejects_a_network_that_the_other_access_rule_list_holds() {
+        let state = authority(Some(PolicyConfig {
+            access_rules: AccessRules {
+                allow: vec!["198.51.100.0/24".to_string()],
+                deny: vec!["192.0.2.7".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        }))
+        .await;
+        for (uri, held) in [
+            (
+                "/traffic-control/access-rules?list=deny&client=198.51.100.9/24",
+                "198.51.100.0/24 is an allow rule already",
+            ),
+            (
+                "/traffic-control/access-rules?list=allow&client=::ffff:192.0.2.7",
+                "192.0.2.7/32 is a deny rule already",
+            ),
+        ] {
+            let (status, body) = send_to_traffic_control_router(&state, "POST", uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert!(body.contains(held), "{uri}: {body}");
+        }
+        let (status, body) =
+            send_to_traffic_control_router(&state, "GET", "/traffic-control/access-rules").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rules: AccessRules = serde_json::from_str(&body).unwrap();
+        assert_eq!(rules.allow, ["198.51.100.0/24"]);
+        assert_eq!(rules.deny, ["192.0.2.7/32"]);
+
+        // A network inside a network of the other list is another network.
+        let (status, body) = send_to_traffic_control_router(
+            &state,
+            "POST",
+            "/traffic-control/access-rules?list=deny&client=198.51.100.7",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
     /// The node raises a configured `burst-gas` below the computation limit of
     /// one transaction to that limit. The status shows the raised value, and
     /// the config shows the configured one, so that saving the config keeps
