@@ -352,13 +352,13 @@ pub struct ClientGasBalance {
     pub gas: u64,
 }
 
-/// The clients with the lowest simulation gas balances, lowest first, and the
-/// clients on the blocklist. `omitted_*` count those left out.
+/// The clients with the lowest simulation gas balances, lowest first.
+/// `omitted` clients were left out to keep the list within its limit. A
+/// client with a full balance is not listed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-pub struct ClientUsage {
-    pub gas_balances: Vec<ClientGasBalance>,
-    pub omitted_gas_balances: usize,
-    pub blocked: BlockedClients,
+pub struct SimulationGasBalances {
+    pub balances: Vec<ClientGasBalance>,
+    pub omitted: usize,
 }
 
 /// The gas each client may spend on simulations, which run transactions for
