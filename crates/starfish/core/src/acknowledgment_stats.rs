@@ -252,7 +252,6 @@ impl AcknowledgmentStats {
 mod test {
     use std::sync::Arc;
 
-    use rstest::rstest;
     use starfish_config::Stake;
 
     use super::*;
@@ -385,35 +384,36 @@ mod test {
         assert_eq!(stats.depth_counts[1][3], [4; ACK_DEPTH_BUCKETS]);
     }
 
-    /// `samples` holds (bucket, count) pairs of voter 1 acknowledging author 3.
-    #[rstest]
-    #[case::too_few_samples(&[(3, 7)], 1, true)]
-    #[case::nineteen_of_twenty_at_depth_1(&[(0, 19), (3, 1)], 1, true)]
-    #[case::nineteen_of_twenty_one_at_depth_1(&[(0, 19), (3, 2)], 1, false)]
-    #[case::nineteen_of_twenty_one_at_depth_3(&[(0, 19), (3, 2)], 3, false)]
-    #[case::all_within_depth_4(&[(0, 19), (3, 2)], 4, true)]
-    #[case::all_within_depth_60(&[(0, 19), (3, 2)], 60, true)]
-    // Samples in the last bucket are never on time, however old the ref.
-    #[case::last_bucket_at_its_depth(
-        &[(0, 19), (ACK_DEPTH_BUCKETS - 1, 2)],
-        ACK_DEPTH_BUCKETS as Round,
-        false
-    )]
-    #[case::last_bucket_at_depth_60(&[(0, 19), (ACK_DEPTH_BUCKETS - 1, 2)], 60, false)]
     #[tokio::test]
-    async fn acknowledgment_stats_count_ninety_five_percent_as_on_time(
-        #[case] samples: &[(usize, u16)],
-        #[case] depth: Round,
-        #[case] on_time: bool,
-    ) {
+    async fn acknowledgment_stats_count_ninety_five_percent_as_on_time() {
         let mut stats = AcknowledgmentStats::new(4);
-        for &(bucket, count) in samples {
-            stats.depth_counts[1][3][bucket] = count;
-        }
-        assert_eq!(
-            stats.acknowledges_within(1.into(), 3.into(), depth),
-            on_time
-        );
+        let voter = AuthorityIndex::from(1u8);
+        let author = AuthorityIndex::from(3u8);
+        let set = |stats: &mut AcknowledgmentStats, counts: [u16; 4]| {
+            let mut all = [0; ACK_DEPTH_BUCKETS];
+            all[..4].copy_from_slice(&counts);
+            stats.depth_counts[1][3] = all;
+        };
+
+        // Too few samples: on time.
+        set(&mut stats, [0, 0, 0, 7]);
+        assert!(stats.acknowledges_within(voter, author, 1));
+        // 19 of 20 samples at depth 1.
+        set(&mut stats, [19, 0, 0, 1]);
+        assert!(stats.acknowledges_within(voter, author, 1));
+        // 19 of 21 samples at depth 1, all within depth 4.
+        set(&mut stats, [19, 0, 0, 2]);
+        assert!(!stats.acknowledges_within(voter, author, 1));
+        assert!(!stats.acknowledges_within(voter, author, 3));
+        assert!(stats.acknowledges_within(voter, author, 4));
+        assert!(stats.acknowledges_within(voter, author, 60));
+        // Samples in the last bucket are never on time, however old the ref.
+        let mut late = [0; ACK_DEPTH_BUCKETS];
+        late[0] = 19;
+        late[ACK_DEPTH_BUCKETS - 1] = 2;
+        stats.depth_counts[1][3] = late;
+        assert!(!stats.acknowledges_within(voter, author, ACK_DEPTH_BUCKETS as Round));
+        assert!(!stats.acknowledges_within(voter, author, 60));
     }
 
     #[tokio::test]
