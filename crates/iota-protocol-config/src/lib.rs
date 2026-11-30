@@ -2611,6 +2611,12 @@ impl ProtocolConfig {
                 self.enable_smart_accounts(),
                 "enable_claim_account_transaction requires enable_smart_accounts to be set"
             );
+            // Only post-consensus validation orders two claims of one address,
+            // which share no input, and keeps the second out.
+            assert!(
+                self.enable_pcool_flow(),
+                "enable_claim_account_transaction requires enable_pcool_flow to be set"
+            );
         }
         enable_claim_account_transaction
     }
@@ -5565,6 +5571,22 @@ mod test {
         config.set_claim_account_storage_bytes_bound_for_testing(2_000);
         config.set_enable_claim_account_transaction_for_testing(true);
         config.set_enable_smart_accounts_for_testing(false);
+        config.enable_claim_account_transaction();
+    }
+
+    /// Only post-consensus validation keeps a second claim of an address out,
+    /// so a configuration that accepts claims with the P-COOL flow off is
+    /// rejected.
+    #[test]
+    #[should_panic(
+        expected = "enable_claim_account_transaction requires enable_pcool_flow to be set"
+    )]
+    fn claim_account_without_pcool_flow_is_rejected() {
+        let mut config = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+        config.set_claim_account_max_computation_units_for_testing(5_000);
+        config.set_claim_account_storage_bytes_bound_for_testing(2_000);
+        config.set_enable_claim_account_transaction_for_testing(true);
+        config.set_enable_pcool_flow_for_testing(false);
         config.enable_claim_account_transaction();
     }
 }

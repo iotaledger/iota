@@ -1424,11 +1424,10 @@ enum FailedCheck<'a> {
 /// come from the authenticator. A failed attestation is the copy's own
 /// whatever its signatures: a later copy may carry a valid one.
 ///
-/// A plain signature for an explicit address comes from the copy's
-/// signatures whether or not the copy has a Move authenticator: another copy
-/// can sign for that address with one. A claim cannot carry a Move
-/// authenticator, so no other copy of a claim can be kept, and its drop
-/// counts as the data's.
+/// A plain-signature drop is the copy's own: another copy of the same
+/// transaction can sign for that address with a Move authenticator and be
+/// kept. A claim is the exception: it cannot carry a Move authenticator, so
+/// no other copy can be kept and its drop counts as the data's.
 fn drop_may_come_from_signatures(
     transaction: &SenderSignedTransaction,
     check: FailedCheck<'_>,
@@ -1454,6 +1453,7 @@ fn drop_may_come_from_signatures(
             .is_ok_and(|inputs| inputs.contains(kind))
     };
     match check {
+        // Returned before the match, like `PlainSignature`.
         FailedCheck::Attestation => true,
         FailedCheck::Validity(error) => {
             !matches!(error, IotaError::TransactionExpired)
@@ -1473,6 +1473,7 @@ fn drop_may_come_from_signatures(
                 )
         }
         FailedCheck::Data => false,
+        // Returned before the match, like `Attestation`.
         FailedCheck::PlainSignature => true,
         FailedCheck::Other => true,
     }
