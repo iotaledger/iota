@@ -1256,6 +1256,37 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
+    /// A validator serves no simulations, so it refuses each simulation gas
+    /// setting with 400 and changes nothing.
+    #[tokio::test]
+    async fn the_admin_router_refuses_the_simulation_gas_settings_on_a_validator() {
+        let state = authority(Some(PolicyConfig::default())).await;
+        assert!(state.config.is_validator());
+        let computation_limit = state
+            .load_epoch_store_one_call_per_task()
+            .protocol_config()
+            .max_gas_computation_bucket();
+        for uri in [
+            "/traffic-control?simulation_gas_per_sec=1".to_string(),
+            format!("/traffic-control?simulation_burst_gas={computation_limit}"),
+            format!(
+                "/traffic-control?simulation_gas_per_sec=1&simulation_burst_gas={computation_limit}"
+            ),
+        ] {
+            let (status, body) = send_to_traffic_control_router(&state, "POST", &uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert!(
+                body.contains("validators serve no simulations"),
+                "{uri}: {body}"
+            );
+        }
+        let (status, body) =
+            send_to_traffic_control_router(&state, "GET", "/traffic-control").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let status: TrafficControlStatus = serde_json::from_str(&body).unwrap();
+        assert_eq!(status.simulation_gas_limit, None);
+    }
+
     /// The node raises a configured `burst-gas` below the computation limit of
     /// one transaction to that limit. The status shows the raised value, and
     /// the config shows the configured one, so that saving the config keeps
