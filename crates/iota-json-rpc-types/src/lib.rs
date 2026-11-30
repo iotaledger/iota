@@ -64,6 +64,7 @@ mod object_changes;
 mod owned_object_cursor;
 
 pub type DynamicFieldPage = Page<IotaDynamicFieldInfo, ObjectId>;
+pub type SmartAccountsPage = Page<ObjectId, ObjectId>;
 
 /// `next_cursor` points to the last item in the page;
 /// Reading with `next_cursor` will start from the next item after `next_cursor`

@@ -11,7 +11,7 @@ use iota_json_rpc_types::{
     DynamicFieldPage, EventFilter, EventPage, IotaNameRecord, IotaObjectData, IotaObjectDataFilter,
     IotaObjectDataOptions, IotaObjectResponse, IotaObjectResponseError, IotaObjectResponseQuery,
     IotaTransactionBlockResponseQuery, IotaTransactionBlockResponseQueryV2, ObjectsPage,
-    OwnedObjectCursor, Page, TransactionBlocksPage,
+    OwnedObjectCursor, Page, SmartAccountsPage, TransactionBlocksPage,
 };
 use iota_names::{
     IotaNamesNft, NameRegistration, config::IotaNamesConfig, error::IotaNamesError, name::Name,
@@ -19,7 +19,7 @@ use iota_names::{
 };
 use iota_open_rpc::Module;
 use iota_sdk_move_types::iota_framework::dynamic_field::Field;
-use iota_sdk_types::{Address, ObjectId, TransactionDigest, TypeTag};
+use iota_sdk_types::{Address, Digest, ObjectId, TransactionDigest, TypeTag};
 use iota_types::{dynamic_field::DynamicFieldName, event::EventID, object::ObjectRead};
 use jsonrpsee::{
     RpcModule,
@@ -27,7 +27,11 @@ use jsonrpsee::{
 };
 use tap::TapFallible;
 
-use crate::{apis::common, errors::IndexerError, read::IndexerReader};
+use crate::{
+    apis::{common, error::Error},
+    errors::IndexerError,
+    read::IndexerReader,
+};
 
 pub(crate) struct IndexerApi {
     inner: IndexerReader,
@@ -352,6 +356,15 @@ impl IndexerApiServer for IndexerApi {
             has_next_page,
             oldest_available_checkpoint: None,
         })
+    }
+
+    async fn get_smart_accounts(
+        &self,
+        _key_id: Digest,
+        _cursor: Option<ObjectId>,
+        _limit: Option<usize>,
+    ) -> RpcResult<SmartAccountsPage> {
+        Err(Error::UnsupportedFeature("getSmartAccounts is not implemented yet".to_string()).into())
     }
 
     async fn get_dynamic_field_object(

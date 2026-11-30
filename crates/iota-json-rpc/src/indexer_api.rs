@@ -17,7 +17,7 @@ use iota_json_rpc_types::{
     DynamicFieldPage, EventFilter, EventPage, IotaNameRecord, IotaObjectDataFilter,
     IotaObjectDataOptions, IotaObjectResponse, IotaObjectResponseError, IotaObjectResponseQuery,
     IotaTransactionBlockResponse, IotaTransactionBlockResponseQuery,
-    IotaTransactionBlockResponseQueryV2, ObjectsPage, OwnedObjectCursor, Page,
+    IotaTransactionBlockResponseQueryV2, ObjectsPage, OwnedObjectCursor, Page, SmartAccountsPage,
     TransactionBlocksPage,
 };
 use iota_metrics::spawn_monitored_blocking;
@@ -27,7 +27,7 @@ use iota_names::{
 };
 use iota_open_rpc::Module;
 use iota_sdk_move_types::iota_framework::dynamic_field::Field;
-use iota_sdk_types::{Address, ObjectId, TransactionDigest, TypeTag};
+use iota_sdk_types::{Address, Digest, ObjectId, TransactionDigest, TypeTag};
 use iota_storage::key_value_store::TransactionKeyValueStore;
 use iota_types::{
     base_types::ObjectInfo, dynamic_field::DynamicFieldName, error::UserInputError, event::EventID,
@@ -398,6 +398,15 @@ impl<R: ReadApiServer> IndexerApiServer for IndexerApi<R> {
         }
         .trace()
         .await
+    }
+
+    async fn get_smart_accounts(
+        &self,
+        _key_id: Digest,
+        _cursor: Option<ObjectId>,
+        _limit: Option<usize>,
+    ) -> RpcResult<SmartAccountsPage> {
+        Err(Error::UnsupportedFeature("getSmartAccounts is not implemented yet".to_string()).into())
     }
 
     #[instrument(skip(self, parent_object_id), fields(parent_object_id = %parent_object_id))]
