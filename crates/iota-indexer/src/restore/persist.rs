@@ -143,30 +143,7 @@ impl Restore for RestoreStore<'_> {
         bytes: Bytes,
         expected_checksum: &[u8; SHA3_BYTES],
     ) -> anyhow::Result<()> {
-        let (rows, key_field_ids) = self
-            .store
-            .insert_partition(file_metadata, bytes, expected_checksum)
-            .await?;
-        if !rows.is_empty() {
-            self.store
-                .execute_in_blocking_worker(move |this| this.persist_smart_account_keys_chunk(rows))
-                .await?;
-        }
-        self.key_field_ids.lock().await.extend(key_field_ids);
-        Ok(())
-    }
-}
-
-impl PgIndexerStore {
-    /// Inserts one snapshot partition and returns its `smart_account_keys`
-    /// rows and the key field ids of its `SmartAccount`s.
-    async fn insert_partition(
-        &self,
-        file_metadata: FileMetadata,
-        bytes: Bytes,
-        expected_checksum: &[u8; SHA3_BYTES],
-    ) -> anyhow::Result<PartitionSmartAccountKeys> {
-        let mut derived_data: ObjectDerivedData = ObjectDerivedData::default();
+        let mut derived_data = ObjectDerivedData::default();
         let partition = LiveObjectIter::new(&file_metadata, bytes)?.scan(
             &mut derived_data,
             |derived_data, snapshot_object| {
@@ -180,7 +157,7 @@ impl PgIndexerStore {
                 Some(LiveObject::new(checkpoint_sequence_number, object))
             },
         );
-        let chunks = chunk!(partition, self.config.parallel_objects_chunk_size);
+        let chunks = chunk!(partition, self.store.config.parallel_objects_chunk_size);
         let sha3_digest = derived_data.hasher.finalize().digest;
         if *expected_checksum != sha3_digest {
             tracing::error!(
@@ -192,7 +169,7 @@ impl PgIndexerStore {
                 file_metadata.part_num
             );
         }
-        let smart_account_keys =
+        let (rows, key_field_ids) =
             smart_account_keys_of_partition(chunks.iter().flatten().map(LiveObject::object))?;
 
         let (live_chunks, checkpointed_chunks): (Vec<_>, Vec<_>) = chunks
@@ -208,9 +185,10 @@ impl PgIndexerStore {
             .into_iter()
             .unzip();
 
-        let live_tasks = live_chunks
-            .into_iter()
-            .map(|c| self.spawn_blocking_task(move |this| this.persist_live_objects(c)));
+        let live_tasks = live_chunks.into_iter().map(|c| {
+            self.store
+                .spawn_blocking_task(move |this| this.persist_live_objects(c))
+        });
         futures::future::try_join_all(live_tasks)
             .await
             .map_err(|e| {
@@ -227,7 +205,8 @@ impl PgIndexerStore {
             })?;
 
         let checkpointed_tasks = checkpointed_chunks.into_iter().map(|c| {
-            self.spawn_blocking_task(move |this| this.persist_checkpointed_objects_chunk(c))
+            self.store
+                .spawn_blocking_task(move |this| this.persist_checkpointed_objects_chunk(c))
         });
         futures::future::try_join_all(checkpointed_tasks)
             .await
@@ -243,12 +222,21 @@ impl PgIndexerStore {
                 tracing::error!("failed to persist all formal snapshot checkpointed object chunks: {e:?}");
                 IndexerError::PostgresWrite
             })?;
-        self.persist_displays(derived_data.displays.into_values().collect())
+        self.store
+            .persist_displays(derived_data.displays.into_values().collect())
             .await?;
-        self.persist_packages(derived_data.packages).await?;
-        self.persist_object_versions(derived_data.object_versions)
+        self.store.persist_packages(derived_data.packages).await?;
+        self.store
+            .persist_object_versions(derived_data.object_versions)
             .await?;
-        Ok(smart_account_keys)
+
+        if !rows.is_empty() {
+            self.store
+                .execute_in_blocking_worker(move |this| this.persist_smart_account_keys_chunk(rows))
+                .await?;
+        }
+        self.key_field_ids.lock().await.extend(key_field_ids);
+        Ok(())
     }
 }
 
@@ -324,9 +312,9 @@ async fn delete_keys_of_other_parents(
                 &pool,
                 |conn| {
                     diesel::sql_query("DELETE FROM smart_account_keys WHERE object_id <> ALL($1)")
-                    .bind::<Array<Bytea>, _>(&ids)
-                    .execute(conn)
-                    .map_err(IndexerError::from)
+                        .bind::<Array<Bytea>, _>(&ids)
+                        .execute(conn)
+                        .map_err(IndexerError::from)
                 },
                 Duration::from_secs(10)
             )
