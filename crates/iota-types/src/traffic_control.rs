@@ -506,7 +506,8 @@ pub enum DefaultAction {
 /// The header is ignored from any other client. A forwarder's request without
 /// exactly one such header holding an IP address is the forwarder's own.
 /// Validators do not apply `forwarders`, and a validator does not start with
-/// them set.
+/// them set. A node does not start with a forwarder of prefix length 0, since
+/// every client could then name any user.
 ///
 /// ```yaml
 /// access-rules:
