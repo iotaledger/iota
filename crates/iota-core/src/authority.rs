@@ -2646,6 +2646,16 @@ impl AuthorityState {
         &self,
         params: TrafficControlReconfigParams,
     ) -> Result<TrafficControlReconfigParams, IotaError> {
+        // The same rule as `NodeConfig::validate` for the config file.
+        if self.config.is_validator()
+            && (params.simulation_gas_per_sec.is_some() || params.simulation_burst_gas.is_some())
+        {
+            return Err(IotaError::InvalidAdminRequest(
+                "`simulation_gas_per_sec` or `simulation_burst_gas` is set, but validators serve \
+                 no simulations; set the simulation gas limit on a fullnode"
+                    .to_string(),
+            ));
+        }
         if let Some(traffic_controller) = self.traffic_controller.as_ref() {
             traffic_controller.admin_reconfigure(params)
         } else {
