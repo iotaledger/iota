@@ -1852,11 +1852,13 @@ async fn test_second_claim_admitted_by_a_faulty_validator_is_dropped_at_the_comm
     );
 }
 
-/// After a claim executed, a validator that skips its admission checks puts a
-/// transfer of the address signed with its plain signature in a block. Every
-/// validator drops it at the commit, as a copy: nobody executes it and its gas
-/// coin keeps its version. The same transfer signed through the account's
-/// built-in authenticator, with the same digest, then executes.
+/// After a claim executed, a validator that skips its admission checks submits
+/// a transfer of the address signed with its plain signature. No node executes
+/// it and its gas coin keeps its version. The same transfer signed through the
+/// account's built-in authenticator, with the same digest, then executes. The
+/// commit saves the plain-signed copy's drop as a dropped copy, which
+/// `notify_read_dropped_digests` does not report, so the unit tests of
+/// post-consensus validation check the drop itself.
 #[cfg(msim)]
 #[sim_test]
 async fn test_plain_signature_admitted_by_a_faulty_validator_is_dropped_at_the_commit() {

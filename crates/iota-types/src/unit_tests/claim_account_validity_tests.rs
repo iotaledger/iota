@@ -285,10 +285,7 @@ fn simulation_fills_in_an_unset_claim_budget_no_lower_than_the_gas_floor() {
 /// without the committee's own validation, so that they can describe a
 /// committee the chain refuses.
 fn committee_bytes(members: &[MultisigMember], threshold: u16) -> Vec<u8> {
-    let mut bytes = vec![u8::try_from(members.len()).expect("fewer than 128 members")];
-    for member in members {
-        bytes.extend(bcs::to_bytes(member).expect("a member encodes"));
-    }
+    let mut bytes = bcs::to_bytes(members).expect("the members encode");
     bytes.extend(threshold.to_le_bytes());
     bytes
 }
@@ -322,10 +319,23 @@ fn claim_key_validity_for_every_scheme() {
     let r1 = Secp256r1PrivateKey::random().public_key();
     let other_r1 = Secp256r1PrivateKey::random().public_key();
     let ed25519 = Ed25519PrivateKey::random().public_key();
+    let member = |public_key: PublicKey, weight| MultisigMember::new(public_key, weight);
+    let valid_members = [
+        member(PublicKey::Secp256k1(k1), 1),
+        member(PublicKey::Secp256r1(r1), 1),
+    ];
+    let valid_committee = committee_bytes(&valid_members, 2);
+    assert_eq!(
+        valid_committee,
+        bcs::to_bytes(&MultisigCommittee::new(valid_members.to_vec(), 2).unwrap()).unwrap(),
+        "the hand-built bytes must be those of a committee"
+    );
     for (scheme, raw) in [
+        (SignatureScheme::Ed25519, bytes(&ed25519)),
         (SignatureScheme::Secp256k1, bytes(&k1)),
         (SignatureScheme::Secp256r1, bytes(&r1)),
         (SignatureScheme::PasskeyAuthenticator, bytes(&r1)),
+        (SignatureScheme::Multisig, valid_committee.clone()),
     ] {
         let sender = derived(scheme, &raw);
         claim_tx(claim(scheme.to_u8(), raw), sender)
@@ -345,17 +355,6 @@ fn claim_key_validity_for_every_scheme() {
         Err(UserInputError::IncorrectUserSignature { .. })
     ));
 
-    let member = |public_key: PublicKey, weight| MultisigMember::new(public_key, weight);
-    let valid_members = [
-        member(PublicKey::Secp256k1(k1), 1),
-        member(PublicKey::Secp256r1(r1), 1),
-    ];
-    let valid_committee = committee_bytes(&valid_members, 2);
-    assert_eq!(
-        valid_committee,
-        bcs::to_bytes(&MultisigCommittee::new(valid_members.to_vec(), 2).unwrap()).unwrap(),
-        "the hand-built bytes must be those of a committee"
-    );
     let mut with_trailing_byte = valid_committee;
     with_trailing_byte.push(0);
     let eleven_members: Vec<_> = (0..MULTISIG_COMMITTEE_SIZE_MAX + 1)

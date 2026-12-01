@@ -17710,8 +17710,8 @@ async fn claim_decisions_do_not_depend_on_the_number_of_readers() {
 
 /// A kept claim that has not executed when the validator restarts is
 /// validated again at the replay of its commit and takes its lock again, so a
-/// later claim of the address is still dropped. The existing test covers an
-/// executed claim.
+/// later claim of the address is still dropped.
+/// `replayed_executed_claim_takes_its_lock_again` covers an executed claim.
 #[tokio::test]
 async fn replayed_kept_claim_that_has_not_executed_takes_its_lock_again() {
     let key = KeyHolder::every_scheme(80).swap_remove(4);

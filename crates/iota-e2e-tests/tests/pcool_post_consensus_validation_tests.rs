@@ -20,7 +20,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -2265,10 +2265,12 @@ fn claim_of(
 /// and then two claims of it and a plain-signed transfer of it are sent at
 /// once, so commits carry second claims and plain signatures racing claims
 /// that post-consensus validation must decide the same way on every
-/// validator. Returns the seeds of the keys of the addresses claimed.
+/// validator. `current_seed` holds the seed of the address being claimed.
+/// Returns the seeds of the keys of the addresses claimed.
 fn spawn_claim_traffic(
     test_cluster: Arc<TestCluster>,
     stop: Arc<AtomicBool>,
+    current_seed: Arc<AtomicU32>,
 ) -> JoinHandle<Vec<u32>> {
     use iota_types::transaction::TransactionAPI;
 
@@ -2279,6 +2281,7 @@ fn spawn_claim_traffic(
             if stop.load(Ordering::SeqCst) {
                 break;
             }
+            current_seed.store(seed, Ordering::SeqCst);
             let keypair = claim_traffic_key(seed);
             let address = address_of(&keypair);
             let mut coins = vec![];
@@ -2362,7 +2365,7 @@ async fn run_crashes_at_fail_point_under_claims(fail_point: &'static str, kills:
     let _guard = enable_claim_account();
     let test_cluster = build_cluster(600_000).await;
     let stop = Arc::new(AtomicBool::new(false));
-    let traffic = spawn_claim_traffic(test_cluster.clone(), stop.clone());
+    let traffic = spawn_claim_traffic(test_cluster.clone(), stop.clone(), Arc::default());
 
     kill_a_validator_at_fail_point(&test_cluster, fail_point, kills).await;
 
@@ -2401,18 +2404,34 @@ async fn test_stopped_validator_catches_up_across_claims_without_fork() {
     let _guard = enable_claim_account();
     let test_cluster = build_cluster(600_000).await;
     let stop = Arc::new(AtomicBool::new(false));
-    let traffic = spawn_claim_traffic(test_cluster.clone(), stop.clone());
+    let current_seed = Arc::new(AtomicU32::new(0));
+    let traffic = spawn_claim_traffic(test_cluster.clone(), stop.clone(), current_seed.clone());
 
     let lagging = test_cluster.get_validator_pubkeys()[1];
     sleep(Duration::from_secs(5)).await;
     test_cluster.stop_node(&lagging);
+    // Every later seed is claimed after the stop.
+    let seed_at_stop = current_seed.load(Ordering::SeqCst);
     sleep(Duration::from_secs(10)).await;
+    // Wait until the traffic has gone through two more seeds.
+    timeout(Duration::from_secs(120), async {
+        while current_seed.load(Ordering::SeqCst) < seed_at_stop + 3 {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the traffic must go on while a validator is stopped");
+    let seed_at_restart = current_seed.load(Ordering::SeqCst);
     test_cluster.start_node(&lagging).await;
     let claimed = stop_claim_traffic(traffic, &stop).await;
     assert_validators_reach_the_same_checkpoints(&test_cluster).await;
     assert_one_account_per_address(&test_cluster, &claimed);
 
-    let keypair = claim_traffic_key(claimed[0]);
+    let seed = *claimed
+        .iter()
+        .find(|seed| (seed_at_stop + 1..seed_at_restart).contains(*seed))
+        .expect("an address must be claimed while the validator is stopped");
+    let keypair = claim_traffic_key(seed);
     let address = address_of(&keypair);
     let rgp = test_cluster.get_reference_gas_price().await;
     let gas = test_cluster
@@ -2477,7 +2496,7 @@ async fn test_execution_stall_on_one_validator_under_claims_does_not_fork() {
         });
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let traffic = spawn_claim_traffic(test_cluster.clone(), stop.clone());
+    let traffic = spawn_claim_traffic(test_cluster.clone(), stop.clone(), Arc::default());
 
     sleep(Duration::from_secs(10)).await;
     assert_validators_reach_the_same_checkpoints(&test_cluster).await;
@@ -2504,7 +2523,7 @@ async fn test_claims_around_an_epoch_change_keep_one_account_per_address() {
     let test_cluster = build_cluster(15_000).await;
     let names = test_cluster.get_validator_pubkeys();
     let stop = Arc::new(AtomicBool::new(false));
-    let traffic = spawn_claim_traffic(test_cluster.clone(), stop.clone());
+    let traffic = spawn_claim_traffic(test_cluster.clone(), stop.clone(), Arc::default());
 
     wait_for_validators_to_reach_epoch(&test_cluster, &names, 1).await;
     let lagging = names[3];
