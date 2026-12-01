@@ -1377,6 +1377,7 @@
                 "report_move_authentication_error": true,
                 "rethrow_serialization_type_layout_errors": true,
                 "secp256r1_ecrecover_checks_x_below_p": true,
+                "secp256r1_strict_public_keys": true,
                 "select_committee_from_eligible_validators": true,
                 "select_committee_supporting_next_epoch_version": true,
                 "separate_gas_price_feedback_mechanism_for_randomness": true,

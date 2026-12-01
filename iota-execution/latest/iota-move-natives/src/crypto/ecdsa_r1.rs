@@ -12,6 +12,7 @@ use fastcrypto::{
     },
     traits::{RecoverableSignature, ToFromBytes},
 };
+use iota_types::crypto::is_secp256r1_compact_encoding;
 use move_binary_format::errors::{PartialVMError, PartialVMResult};
 use move_core_types::{gas_algebra::InternalGas, vm_status::StatusCode};
 use move_vm_runtime::{native_charge_gas_early_exit, native_functions::NativeContext};
@@ -264,6 +265,13 @@ pub fn secp256r1_verify(
         return Ok(NativeResult::ok(cost, smallvec![Value::bool(false)]));
     };
 
+    // Earlier protocol versions accept the SEC1 compact encoding.
+    let strict = get_extension!(context, ObjectRuntime)?
+        .protocol_config
+        .secp256r1_strict_public_keys();
+    if strict && is_secp256r1_compact_encoding(&public_key_bytes_ref) {
+        return Ok(NativeResult::ok(cost, smallvec![Value::bool(false)]));
+    }
     let Ok(pk) = <Secp256r1PublicKey as ToFromBytes>::from_bytes(&public_key_bytes_ref) else {
         return Ok(NativeResult::ok(cost, smallvec![Value::bool(false)]));
     };

@@ -326,6 +326,7 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             Limit the total size of the child values a metered
 //             transaction loads.
 //             Make some additional bounds to binary tables explicit.
+//             Reject secp256r1 public keys in the SEC1 compact encoding.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -936,6 +937,11 @@ struct FeatureFlags {
     // whatever the flag. No effect without `enable_validator_attestation`.
     #[serde(skip_serializing_if = "is_false")]
     refuted_attestation_charges_nobody: bool,
+
+    // If true, secp256r1 public keys in the SEC1 compact encoding (prefix
+    // 0x05) are rejected in signatures and in `ecdsa_r1::secp256r1_verify`.
+    #[serde(skip_serializing_if = "is_false")]
+    secp256r1_strict_public_keys: bool,
 }
 
 fn is_true(b: &bool) -> bool {
@@ -2711,6 +2717,10 @@ impl ProtocolConfig {
     pub fn refuted_attestation_charges_nobody(&self) -> bool {
         self.feature_flags.refuted_attestation_charges_nobody
     }
+
+    pub fn secp256r1_strict_public_keys(&self) -> bool {
+        self.feature_flags.secp256r1_strict_public_keys
+    }
 }
 
 #[cfg(not(msim))]
@@ -4420,6 +4430,10 @@ impl ProtocolConfig {
                     cfg.max_generic_instantiation_type_nodes_per_module = Some(500_000);
                     cfg.binary_enum_defs = Some(200);
                     cfg.binary_enum_def_instantiations = Some(100);
+
+                    // Reject secp256r1 public keys in the SEC1 compact
+                    // encoding.
+                    cfg.feature_flags.secp256r1_strict_public_keys = true;
                 }
                 // Use this template when making changes:
                 //

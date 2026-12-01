@@ -36,8 +36,10 @@ impl AuthenticatorTrait for PasskeyAuthenticator {
         &self,
         digest: &SigningDigest,
         author: Address,
-        _aux_verify_data: &VerifyParams,
+        aux_verify_data: &VerifyParams,
     ) -> IotaResult {
+        aux_verify_data.reject_compact_secp256r1_key(self.public_key().inner())?;
+
         PasskeyVerifier::new()
             .with_address(author)
             .verify(digest, self)
