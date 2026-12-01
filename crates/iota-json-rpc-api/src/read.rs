@@ -23,7 +23,7 @@ use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 pub trait ReadApi {
     /// Return if the transaction has been indexed on the fullnode.
     #[rustfmt::skip]
-    #[method(name = "isTransactionIndexedOnNode")]
+    #[method(name = "isTransactionIndexedOnNode", with_extensions)]
     async fn is_transaction_indexed_on_node(
         &self,
         /// the digest of the queried transaction

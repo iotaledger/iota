@@ -527,7 +527,7 @@ impl OptimisticWriteApi {
 /// # Panics
 ///
 /// Never: the text of an IP address is a valid header value.
-fn forwarded_client_headers(
+pub(crate) fn forwarded_client_headers(
     fullnode_grpc_client: &GrpcClient,
     client_ip: Option<IpAddr>,
 ) -> HeadersInterceptor {
@@ -544,7 +544,7 @@ fn forwarded_client_headers(
 
 /// The IP address of the user of a JSON-RPC request, which the indexer names
 /// to the fullnode.
-fn client_ip_of_request(ext: &Extensions) -> Option<IpAddr> {
+pub(crate) fn client_ip_of_request(ext: &Extensions) -> Option<IpAddr> {
     ext.get::<RequestClientIp>().map(|client_ip| client_ip.0)
 }
 
@@ -554,6 +554,7 @@ impl WriteApiServer for WriteApi {
     /// [`OptimisticWriteApi`] to execute transactions.
     async fn execute_transaction_block(
         &self,
+        _ext: &Extensions,
         _tx_bytes: Base64,
         _signatures: Vec<Base64>,
         _options: Option<IotaTransactionBlockResponseOptions>,
@@ -622,6 +623,7 @@ impl WriteApiServer for WriteApi {
 impl WriteApiServer for OptimisticWriteApi {
     async fn execute_transaction_block(
         &self,
+        ext: &Extensions,
         tx_bytes: Base64,
         signatures: Vec<Base64>,
         options: Option<IotaTransactionBlockResponseOptions>,
@@ -629,7 +631,7 @@ impl WriteApiServer for OptimisticWriteApi {
     ) -> RpcResult<IotaTransactionBlockResponse> {
         let ingestion_path = self
             .optimistic_tx_executor
-            .execute_and_index_transaction(tx_bytes, signatures)
+            .execute_and_index_transaction(tx_bytes, signatures, client_ip_of_request(ext))
             .await?;
         Ok(self
             .build_response(ingestion_path, options.unwrap_or_default())

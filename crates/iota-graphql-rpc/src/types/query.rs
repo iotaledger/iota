@@ -11,7 +11,6 @@ use async_graphql::{connection::Connection, *};
 use fastcrypto::encoding::{Base64, Encoding};
 use iota_indexer::apis::{ReadApi, SimulationFields};
 use iota_json::IotaJsonValue;
-use iota_json_rpc_api::ReadApiServer;
 use iota_json_rpc_types::IotaTypeTag;
 use iota_sdk_types::{
     GasPayment, ObjectReference, StructTag, Transaction, TransactionExpiration, TransactionKind,
@@ -229,10 +228,11 @@ impl Query {
         ctx: &Context<'_>,
         digest: Digest,
     ) -> Result<bool> {
-        Ok(ctx
-            .data::<ReadApi>()?
-            .is_transaction_indexed_on_node(digest.into())
-            .await?)
+        ctx.data::<ReadApi>()?
+            .is_transaction_indexed_on_node(digest.into(), client_ip(ctx))
+            .await
+            .map_err(Error::from)
+            .extend()
     }
 
     /// Look up an Owner by its IotaAddress.
@@ -648,8 +648,8 @@ impl Query {
 }
 
 /// The IP address of the client of the request, which this service names to
-/// the fullnode for the simulations it runs for the client.
-fn client_ip(ctx: &Context<'_>) -> Option<IpAddr> {
+/// the fullnode for each call that it makes for the client.
+pub(crate) fn client_ip(ctx: &Context<'_>) -> Option<IpAddr> {
     ctx.data_opt::<SocketAddr>().map(SocketAddr::ip)
 }
 
