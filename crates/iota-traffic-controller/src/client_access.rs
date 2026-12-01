@@ -181,8 +181,9 @@ impl Blocklist {
             || blocked(&prefix(proxied_client), &self.proxied_clients)
     }
 
-    /// Refuses each client that a policy reports as breaching it. The
-    /// addresses in `response` must already be cut by [`client_prefix`].
+    /// Refuses each client that a policy reports as breaching it, except a
+    /// direct client that an allow rule decides for. The addresses in
+    /// `response` must already be cut by [`client_prefix`].
     fn block(&self, response: PolicyResponse, reason: BlockReason, rules: &ArcSwap<RuleSet>) {
         if let Some(client) = response.block_client {
             self.block_client(client, reason, rules);
@@ -193,7 +194,8 @@ impl Blocklist {
     }
 
     /// Refuses `client` for the connection TTL, and logs the block line when
-    /// this starts a block outside dry run. No-op while the TTL is zero.
+    /// this starts a block outside dry run. No-op while the TTL is zero, and
+    /// for a client that an allow rule decides for.
     fn block_client(&self, client: IpAddr, reason: BlockReason, rules: &ArcSwap<RuleSet>) {
         self.block_client_for(
             client,
@@ -239,7 +241,10 @@ impl Blocklist {
             client,
             ttl_secs,
             reason,
-            || !rules.load().dry_run,
+            || {
+                let rules = rules.load();
+                (!self.allow_rule_decides_for(&rules, client)).then_some(!rules.dry_run)
+            },
         ) {
             let _log_lines = self.log_lines.lock();
             // An unblock may have dropped the block since, and logged its line.
@@ -263,7 +268,7 @@ impl Blocklist {
             client,
             self.ttls.proxy_blocklist_ttl_sec(),
             reason,
-            || false,
+            || Some(false),
         );
     }
 
@@ -300,21 +305,51 @@ impl Blocklist {
     fn unblock(&self, client: IpAddr) -> bool {
         let _log_lines = self.log_lines.lock();
         let now = SystemTime::now();
-        let mut in_force = false;
-        if let Some((_, block)) = self.clients.remove(&client) {
-            self.metrics.connection_ip_blocklist_len.dec();
-            if now < block.expiration {
-                in_force = true;
-                if block.logged_until.is_some() {
-                    log_unblock(client, self.ipv6_prefix_len);
-                }
-            }
-        }
+        let mut in_force = self.unblock_direct_client(client, now);
         if let Some((_, block)) = self.proxied_clients.remove(&client) {
             self.metrics.proxy_ip_blocklist_len.dec();
             in_force |= now < block.expiration;
         }
         in_force
+    }
+
+    /// Drops the block of the direct client `client`, and returns whether it
+    /// was in force at `now`. Logs the unblock line for a block whose block
+    /// line was logged. Call it with `log_lines` held.
+    fn unblock_direct_client(&self, client: IpAddr, now: SystemTime) -> bool {
+        let Some((_, block)) = self.clients.remove(&client) else {
+            return false;
+        };
+        self.metrics.connection_ip_blocklist_len.dec();
+        let in_force = now < block.expiration;
+        if in_force && block.logged_until.is_some() {
+            log_unblock(client, self.ipv6_prefix_len);
+        }
+        in_force
+    }
+
+    /// Drops the block of each direct client that an allow rule of `rules`
+    /// decides for, as [`Self::unblock`] does.
+    fn unblock_clients_that_an_allow_rule_decides_for(&self, rules: &RuleSet) {
+        let _log_lines = self.log_lines.lock();
+        let now = SystemTime::now();
+        let allowed_clients = self
+            .clients
+            .iter()
+            .map(|entry| *entry.key())
+            .filter(|client| self.allow_rule_decides_for(rules, *client))
+            .collect::<Vec<_>>();
+        for client in allowed_clients {
+            self.unblock_direct_client(client, now);
+        }
+    }
+
+    /// Whether an allow rule of `rules` decides for an address of the
+    /// blocklist key `client`.
+    fn allow_rule_decides_for(&self, rules: &RuleSet, client: IpAddr) -> bool {
+        rules
+            .allow_rule_deciding_inside(&blocklist_key_network(client, self.ipv6_prefix_len))
+            .is_some()
     }
 
     /// How many clients have a block in force, as a direct client, as one
@@ -381,9 +416,11 @@ impl Blocklist {
     }
 
     /// Logs the blocks that dry run kept from being logged, now that the node
-    /// refuses those clients.
-    fn log_unlogged_blocks(&self) {
+    /// refuses those clients, except those of clients that an allow rule of
+    /// `rules` decides for.
+    fn log_unlogged_blocks(&self, rules: &ArcSwap<RuleSet>) {
         let _log_lines = self.log_lines.lock();
+        let rules = rules.load();
         let now = SystemTime::now();
         // Logged once the shard locks are released, so that requests checked
         // meanwhile do not wait on the log.
@@ -394,7 +431,7 @@ impl Blocklist {
             let Ok(remaining) = block.expiration.duration_since(now) else {
                 continue;
             };
-            if !block.needs_log_line() {
+            if !block.needs_log_line() || self.allow_rule_decides_for(&rules, client) {
                 continue;
             }
             block.logged_until = Some(block.expiration);
@@ -631,9 +668,10 @@ impl ClientAccessManager {
     /// Adds the rule `action` `network`, and returns whether it was not there
     /// already. The next check applies it. The node puts the rule directly
     /// before the first rule that holds the network, or at the end when no
-    /// rule holds it, so that the rules stay in a valid order. Rejects a
-    /// network that a rule with the other action holds as the same network,
-    /// and then changes nothing.
+    /// rule holds it, so that the rules stay in a valid order. Drops the block
+    /// of each client that an allow rule then decides for, and logs its
+    /// unblock line. Rejects a network that a rule with the other action holds
+    /// as the same network, and then changes nothing.
     pub(crate) fn add_rule(
         &self,
         action: AccessRuleAction,
@@ -660,7 +698,8 @@ impl ClientAccessManager {
     }
 
     /// Removes the rule `action` `network`, and returns whether it was there.
-    /// The next check applies the change.
+    /// The next check applies the change. Drops the block of each client that
+    /// an allow rule then decides for, and logs its unblock line.
     pub(crate) fn remove_rule(&self, action: AccessRuleAction, network: IpNet) -> bool {
         self.update_rules(|rules| {
             let len = rules.rules.len();
@@ -672,13 +711,17 @@ impl ClientAccessManager {
     }
 
     /// Applies `update` to a copy of the rules in force, puts the copy in
-    /// force, and returns what `update` returns.
+    /// force, and returns what `update` returns. Then drops the block of each
+    /// client that an allow rule of the copy decides for.
     fn update_rules<T>(&self, update: impl FnOnce(&mut RuleSet) -> T) -> T {
         let _update = self.rules_update.lock();
         let mut rules = RuleSet::clone(&self.rules.load());
         let outcome = update(&mut rules);
         set_rule_metrics(&rules, &self.metrics);
-        self.rules.store(Arc::new(rules));
+        let rules = Arc::new(rules);
+        self.rules.store(Arc::clone(&rules));
+        self.blocklist
+            .unblock_clients_that_an_allow_rule_decides_for(&rules);
         outcome
     }
 
@@ -697,11 +740,7 @@ impl ClientAccessManager {
                 "The TTL of a manual block must be between 1 and {MAX_BLOCKLIST_TTL_SEC} seconds"
             ));
         }
-        let prefix_len = match client {
-            IpAddr::V4(_) => 32,
-            IpAddr::V6(address) => ipv6_prefix_len_of(address, self.blocklist.ipv6_prefix_len),
-        };
-        let network = IpNet::new(client, prefix_len).map_err(|err| err.to_string())?;
+        let network = blocklist_key_network(client, self.blocklist.ipv6_prefix_len);
         // Held until the block is in, so that no allow rule for the client is
         // added in between.
         let _update = self.rules_update.lock();
@@ -804,7 +843,7 @@ impl ClientAccessManager {
             let was_dry_run =
                 self.update_rules(|rules| std::mem::replace(&mut rules.dry_run, dry_run));
             if was_dry_run && !dry_run {
-                self.blocklist.log_unlogged_blocks();
+                self.blocklist.log_unlogged_blocks(&self.rules);
             }
         }
     }
@@ -962,6 +1001,17 @@ pub(crate) fn ipv6_prefix_len_of(address: Ipv6Addr, ipv6_prefix_len: u8) -> u8 {
     if kept_whole { 128 } else { ipv6_prefix_len }
 }
 
+/// The addresses that the blocklist key `client` stands for: one IPv4
+/// address, or the IPv6 prefix that [`ipv6_prefix_len_of`] gives.
+fn blocklist_key_network(client: IpAddr, ipv6_prefix_len: u8) -> IpNet {
+    let prefix_len = match client {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(address) => ipv6_prefix_len_of(address, ipv6_prefix_len),
+    };
+    // The blocklist accepts no IPv6 prefix length above 128.
+    IpNet::new(client, prefix_len).expect("the prefix length fits the address")
+}
+
 fn blocked(client: &Option<IpAddr>, blocklist: &BlockMap) -> bool {
     client.is_some_and(|client| {
         blocklist
@@ -972,16 +1022,17 @@ fn blocked(client: &Option<IpAddr>, blocklist: &BlockMap) -> bool {
 
 /// Blocks a client for `ttl_secs`, counting it only when it was not already
 /// blocked so that the gauge matches the blocklist length. A TTL of zero
-/// blocks nothing. Returns whether to log the block: when `log` returns true,
-/// once per block rather than once per breach, again once the block has
-/// expired, and again when a manual block outlasts the logged one.
+/// blocks nothing, and so does a `decide` that returns `None`. Otherwise
+/// `decide` returns whether to log. Returns whether to log the block: once
+/// per block rather than once per breach, again once the block has expired,
+/// and again when a manual block outlasts the logged one.
 fn insert_block(
     blocklist: &BlockMap,
     len_gauge: &IntGauge,
     client: IpAddr,
     ttl_secs: u64,
     reason: BlockReason,
-    log: impl FnOnce() -> bool,
+    decide: impl FnOnce() -> Option<bool>,
 ) -> bool {
     if ttl_secs == 0 {
         return false;
@@ -989,10 +1040,13 @@ fn insert_block(
     let now = SystemTime::now();
     let expiration = now + Duration::from_secs(ttl_secs);
     let entry = blocklist.entry(client);
-    // Asked under the entry lock, which `log_unlogged_blocks` also takes, so
-    // that a block applied while dry run is turned off is logged either here
-    // or there.
-    let log = log();
+    // Asked under the entry lock, which `log_unlogged_blocks` and a rule
+    // change also take, so that a block applied while dry run is turned off
+    // is logged either here or there, and one applied while an allow rule
+    // goes in is dropped either here or there.
+    let Some(log) = decide() else {
+        return false;
+    };
     match entry {
         Entry::Vacant(entry) => {
             debug!("Adding client {client:?} to blocklist");
