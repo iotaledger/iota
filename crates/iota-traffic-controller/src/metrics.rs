@@ -27,7 +27,6 @@ pub struct TrafficControllerMetrics {
     pub deny_rules: IntGauge,
     pub default_deny: IntGauge,
     pub forwarded_requests: IntCounter,
-    pub implicitly_allowed_forwarder_requests: IntCounter,
     pub forwarder_requests_naming_no_user: IntCounter,
     pub simulation_gas_charged: IntCounter,
     pub simulation_gas_refusals: IntCounter,
@@ -154,14 +153,6 @@ impl TrafficControllerMetrics {
                 "traffic_control_forwarded_requests",
                 "Number of requests from a forwarder that the node took as requests of the user \
                     the forwarder named",
-                registry
-            )
-            .unwrap(),
-            implicitly_allowed_forwarder_requests: register_int_counter_with_registry!(
-                "traffic_control_implicitly_allowed_forwarder_requests",
-                "Number of requests that a forwarder sent for itself with no client IP header \
-                    and that the node served with no limits, as no access rule matched the \
-                    forwarder and it had no block",
                 registry
             )
             .unwrap(),
