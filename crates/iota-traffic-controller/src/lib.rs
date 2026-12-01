@@ -186,10 +186,10 @@ impl TrafficController {
     ///
     /// If an access rule is neither an IP address nor a CIDR network, if it
     /// has host bits set, if a network is both an allow rule and a deny rule,
-    /// if a forwarder is a network of prefix length 0, if a blocklist TTL
-    /// exceeds the maximum, if `ipv6-prefix-len` is out of range, if a
-    /// `freq-threshold` policy has a `burst-secs` of 0, or if a value of
-    /// `simulation-gas-limit` is 0.
+    /// if a forwarder is a network of prefix length 0 or has host bits set, if
+    /// a blocklist TTL exceeds the maximum, if `ipv6-prefix-len` is out of
+    /// range, if a `freq-threshold` policy has a `burst-secs` of 0, or if a
+    /// value of `simulation-gas-limit` is 0.
     pub fn init(policy_config: PolicyConfig, metrics: Arc<TrafficControllerMetrics>) -> Self {
         warn_about_removed_keys(&policy_config);
         let client_access = Arc::new(ClientAccessManager::new(&policy_config, metrics.clone()));

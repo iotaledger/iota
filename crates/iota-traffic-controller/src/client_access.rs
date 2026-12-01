@@ -643,9 +643,9 @@ impl ClientAccessManager {
     ///
     /// If an access rule is neither an IP address nor a CIDR network, if it
     /// has host bits set, if a network is both an allow rule and a deny rule,
-    /// if a forwarder is a network of prefix length 0, if a blocklist TTL
-    /// exceeds [`MAX_BLOCKLIST_TTL_SEC`], or if the IPv6 prefix length is not
-    /// between [`MIN_IPV6_PREFIX_LEN`] and 128.
+    /// if a forwarder is a network of prefix length 0 or has host bits set, if
+    /// a blocklist TTL exceeds [`MAX_BLOCKLIST_TTL_SEC`], or if the IPv6 prefix
+    /// length is not between [`MIN_IPV6_PREFIX_LEN`] and 128.
     pub(crate) fn new(
         policy_config: &PolicyConfig,
         metrics: Arc<TrafficControllerMetrics>,
@@ -1107,9 +1107,10 @@ impl ClientAccessManager {
     }
 }
 
-/// Parses a forwarder as [`parse_access_rule`] parses an access rule. Refuses a
-/// network of prefix length 0, since it matches every client, and every client
-/// could then name any user.
+/// Parses a forwarder as [`parse_access_rule`] parses an access rule, so it
+/// refuses a network with host bits set, such as `10.0.0.5/24`, since it could
+/// mean the network or the address. Refuses a network of prefix length 0,
+/// since it matches every client, and every client could then name any user.
 fn parse_forwarder(rule: &str) -> Result<IpNet, String> {
     let network = parse_access_rule(rule)?;
     if network.prefix_len() == 0 {
@@ -2345,6 +2346,50 @@ mod tests {
             );
         }
         for rule in ["0.0.0.0/1", "::/1", "::ffff:0:0/97"] {
+            manager(with_forwarders(&[rule]));
+        }
+    }
+
+    /// The error names both readings of such a forwarder, and the node starts
+    /// with each of them.
+    #[tokio::test]
+    async fn a_forwarder_with_host_bits_stops_the_node() {
+        for (rule, error) in [
+            (
+                "10.0.0.5/24",
+                "10.0.0.5/24 has host bits set: write 10.0.0.0/24 for the network, or 10.0.0.5 \
+                 for the address",
+            ),
+            (
+                "::ffff:10.0.0.5/120",
+                "10.0.0.5/24 has host bits set: write 10.0.0.0/24 for the network, or 10.0.0.5 \
+                 for the address",
+            ),
+            (
+                "2001:db8::1/64",
+                "2001:db8::1/64 has host bits set: write 2001:db8::/64 for the network, or \
+                 2001:db8::1 for the address",
+            ),
+        ] {
+            let panic = std::panic::catch_unwind(|| manager(with_forwarders(&[rule])))
+                .err()
+                .unwrap_or_else(|| panic!("the forwarder {rule} did not stop the node"));
+            let message = panic.downcast_ref::<String>().unwrap();
+            assert!(
+                message.contains(&format!(
+                    "access rule \"{rule}\" in access-rules.forwarders: {error}"
+                )),
+                "{message}"
+            );
+        }
+        for rule in [
+            "10.0.0.0/24",
+            "10.0.0.5",
+            "10.0.0.5/32",
+            "::ffff:10.0.0.0/120",
+            "2001:db8::/64",
+            "2001:db8::1/128",
+        ] {
             manager(with_forwarders(&[rule]));
         }
     }
