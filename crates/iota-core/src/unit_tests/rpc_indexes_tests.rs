@@ -934,6 +934,34 @@ async fn test_display_index_keeps_latest_version() {
 }
 
 #[tokio::test]
+async fn test_display_index_maintained_for_jsonrpc_only_store() {
+    let dir = iota_common::tempdir();
+    // A store serving only the JSON-RPC group, with no gRPC group.
+    let index_store = RpcIndexesStore::new_without_init(
+        dir.path().to_path_buf(),
+        None,
+        BTreeSet::from([IndexGroup::JsonRpc]),
+    );
+
+    let object_type: StructTag = "0x2::hero::Hero".parse().unwrap();
+    let event = display_version_updated_event(&object_type, &[("name", "{name}")]);
+    let checkpoint = TestCheckpointDataBuilder::new(0)
+        .start_transaction(0)
+        .create_owned_object(0)
+        .with_events(vec![event])
+        .finish_transaction()
+        .build_checkpoint();
+    index_checkpoint_for_testing(&index_store, &checkpoint);
+
+    // The display index is shared: a JSON-RPC-only store maintains it and
+    // serves the published template, so JSON-RPC need not scan events.
+    assert_eq!(
+        index_store.get_display_fields(&object_type).unwrap(),
+        Some(vec![("name".to_string(), "{name}".to_string())]),
+    );
+}
+
+#[tokio::test]
 async fn test_get_transaction_by_move_function() {
     let tmp_dir = iota_common::tempdir();
     let index_store = open_index_store(tmp_dir.path().to_path_buf());

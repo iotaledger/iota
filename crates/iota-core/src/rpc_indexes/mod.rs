@@ -865,21 +865,22 @@ impl RpcIndexesStore {
         Ok(store)
     }
 
-    /// Seeds the gRPC `display` table from the live `Display<T>` objects when a
-    /// store predates the table, so the templates a node can no longer rebuild
+    /// Seeds the shared `display` table from the live `Display<T>` objects when
+    /// a store predates the table, so the templates a node can no longer rebuild
     /// from pruned checkpoint events are recovered without a full re-index.
     ///
-    /// A no-op unless the store serves gRPC and has not been seeded yet. Runs
-    /// once: [`adopt_bulk_ingestion`](IndexStoreTables::adopt_bulk_ingestion)
-    /// marks a freshly built store, and this marks an existing one when it
-    /// finishes, both with the checkpoint the scan reflects. The scan is
-    /// idempotent, so an interrupted run re-runs in full on the next open.
+    /// A no-op unless the store maintains the display table and has not been
+    /// seeded yet. Runs once:
+    /// [`adopt_bulk_ingestion`](IndexStoreTables::adopt_bulk_ingestion) marks a
+    /// freshly built store, and this marks an existing one when it finishes,
+    /// both with the checkpoint the scan reflects. The scan is idempotent, so an
+    /// interrupted run re-runs in full on the next open.
     async fn backfill_display_from_live_set(
         self: &Arc<Self>,
         authority_store: &Arc<AuthorityStore>,
         cancelled: &Arc<AtomicBool>,
     ) -> Result<(), StorageError> {
-        if !self.serves(IndexGroup::Grpc) {
+        if !self.maintains_display() {
             return Ok(());
         }
         if self
@@ -911,7 +912,7 @@ impl RpcIndexesStore {
             return Ok(());
         };
 
-        info!("Seeding the gRPC display index from the live object set");
+        info!("Seeding the display index from the live object set");
         let store = self.clone();
         let authority_store = authority_store.clone();
         let cancelled = cancelled.clone();
@@ -939,12 +940,12 @@ impl RpcIndexesStore {
             // an index-initialization failure.
             Err(e) if is_cancelled(&e) => {
                 return Err(RebuildCancelled::error(format!(
-                    "the gRPC display index backfill was cancelled by shutdown: {e}"
+                    "the display index backfill was cancelled by shutdown: {e}"
                 )));
             }
             Err(e) => return Err(e),
         }
-        info!("Seeded the gRPC display index from the live object set");
+        info!("Seeded the display index from the live object set");
         Ok(())
     }
 
@@ -1104,6 +1105,37 @@ impl RpcIndexesStore {
     /// Whether this store maintains `group`'s tables.
     pub fn serves(&self, group: IndexGroup) -> bool {
         self.groups.contains(&group)
+    }
+
+    /// Whether this store maintains the shared `display` table, which both the
+    /// JSON-RPC and gRPC groups do.
+    pub fn maintains_display(&self) -> bool {
+        self.serves(IndexGroup::JsonRpc) || self.serves(IndexGroup::Grpc)
+    }
+
+    /// Fails when no index group that keeps the `display` table is enabled.
+    fn require_display(&self) -> Result<(), StorageError> {
+        if self.maintains_display() {
+            Ok(())
+        } else {
+            Err(StorageError::custom(
+                "no index group maintaining the display table is enabled",
+            ))
+        }
+    }
+
+    /// The published Display template of `object_type` as `(field, template)`
+    /// pairs in publication order, `None` if the type has no Display. Shared by
+    /// both API groups.
+    pub fn get_display_fields(
+        &self,
+        object_type: &iota_sdk_types::StructTag,
+    ) -> Result<Option<Vec<(String, String)>>, StorageError> {
+        self.require_display()?;
+        let key = DisplayIndexKey {
+            object_type: object_type.to_owned(),
+        };
+        Ok(self.tables.display.get(&key)?.map(|info| info.fields))
     }
 
     /// One past the last indexed transaction's sequence number, which is the
@@ -1439,7 +1471,7 @@ impl RpcIndexesStore {
             &mut coin_rows,
         )?;
         self.stage_coin_rows(checkpoint_seq, coin_rows, &mut batch)?;
-        if self.serves(IndexGroup::Grpc) {
+        if self.maintains_display() {
             self.index_displays(&indexed, &mut batch)?;
         }
         batch.insert_batch(&self.tables.watermark, [((), checkpoint_seq)])?;

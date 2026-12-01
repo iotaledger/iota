@@ -825,8 +825,8 @@ impl HistoryBucket {
 /// tables live in per-epoch column families of the same database
 /// (`HistoryBucket`).
 ///
-/// `owner`, `dynamic_field` and `coin` are shared by both API groups;
-/// `package_version` is gRPC-only. JSON-RPC reads coin balances from
+/// `owner`, `dynamic_field`, `coin` and `display` are shared by both API
+/// groups; `package_version` is gRPC-only. JSON-RPC reads coin balances from
 /// `owner`.
 #[derive(DBMapUtils)]
 pub struct IndexStoreTables {
@@ -879,7 +879,7 @@ pub struct IndexStoreTables {
     pub package_version: DBMap<PackageVersionKey, PackageVersionInfo>,
 
     /// The latest published Display template of each type, keyed by the
-    /// displayed type. gRPC-only.
+    /// displayed type. Shared by both API groups.
     ///
     /// Kept current from the `DisplayVersionUpdatedEvent`s of each indexed
     /// checkpoint, and seeded for the checkpoints a node no longer holds from
@@ -891,7 +891,7 @@ pub struct IndexStoreTables {
     /// The checkpoint whose live object set seeded the `display` table.
     ///
     /// Absent until `display` has been populated from the live `Display<T>`
-    /// objects, so a gRPC store that predates the table runs that scan once at
+    /// objects, so an index store that predates the table runs that scan once at
     /// startup and never again. Unlike `history_watermark` it is not lowered
     /// or resumed: the scan is idempotent, so an interrupted run re-runs in
     /// full on the next open.
