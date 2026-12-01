@@ -95,10 +95,10 @@ impl TrafficController {
     ///
     /// # Panics
     ///
-    /// If an access rule is neither an IP address nor a CIDR network, if a
-    /// network is both an allow rule and a deny rule, if a blocklist TTL
-    /// exceeds the maximum, if `ipv6-prefix-len` is out of range, or if a
-    /// `freq-threshold` policy has a `burst-secs` of 0.
+    /// If an access rule is neither an IP address nor a CIDR network, if it
+    /// has host bits set, if a network is both an allow rule and a deny rule,
+    /// if a blocklist TTL exceeds the maximum, if `ipv6-prefix-len` is out of
+    /// range, or if a `freq-threshold` policy has a `burst-secs` of 0.
     pub fn init(policy_config: PolicyConfig, metrics: Arc<TrafficControllerMetrics>) -> Self {
         let client_access = Arc::new(ClientAccessManager::new(&policy_config, metrics.clone()));
         let policies = Policies {
@@ -151,8 +151,8 @@ impl TrafficController {
     /// # Errors
     ///
     /// [`IotaError::InvalidAdminRequest`] if `rule` is neither an IP address
-    /// nor a CIDR network, or if the other list holds the same network. A
-    /// rejected rule changes nothing.
+    /// nor a CIDR network, if it has host bits set, or if the other list holds
+    /// the same network. A rejected rule changes nothing.
     pub fn add_access_rule(&self, list: AccessRuleList, rule: &str) -> Result<bool, IotaError> {
         let invalid = |err| IotaError::InvalidAdminRequest(format!("{rule:?}: {err}"));
         let network = parse_access_rule(rule).map_err(invalid)?;
@@ -160,13 +160,13 @@ impl TrafficController {
     }
 
     /// Removes an access rule from `list`, and returns whether the list held
-    /// it. The rule is compared in its canonical form, so `198.51.100.7/24`
-    /// removes `198.51.100.0/24`.
+    /// it. The rule is compared in its canonical form, so
+    /// `::ffff:198.51.100.0/120` removes `198.51.100.0/24`.
     ///
     /// # Errors
     ///
     /// [`IotaError::InvalidAdminRequest`] if `rule` is neither an IP address
-    /// nor a CIDR network.
+    /// nor a CIDR network, or if it has host bits set.
     pub fn remove_access_rule(&self, list: AccessRuleList, rule: &str) -> Result<bool, IotaError> {
         let rule = parse_access_rule(rule)
             .map_err(|err| IotaError::InvalidAdminRequest(format!("{rule:?}: {err}")))?;
@@ -1018,12 +1018,50 @@ mod tests {
         );
         assert!(
             controller
-                .remove_access_rule(AccessRuleList::Allow, "10.0.0.7/24")
+                .remove_access_rule(AccessRuleList::Allow, "::ffff:10.0.0.0/120")
                 .unwrap()
         );
         assert_eq!(
             controller.check(&Some(stranger), &None),
             ClientAccess::Refused
+        );
+    }
+
+    /// A rule with host bits set is rejected, to add and to remove, and the
+    /// rejected request changes no rule.
+    #[tokio::test]
+    async fn the_admin_api_rejects_an_access_rule_with_host_bits() {
+        let controller = denying_by_default();
+        let stranger = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+        let error = controller
+            .add_access_rule(AccessRuleList::Allow, "10.0.0.5/24")
+            .unwrap_err();
+        assert!(matches!(error, IotaError::InvalidAdminRequest(_)));
+        assert_eq!(
+            error.to_string(),
+            "Invalid admin request: \"10.0.0.5/24\": 10.0.0.5/24 has host bits set: write \
+             10.0.0.0/24 for the network, or 10.0.0.5 for the address"
+        );
+        assert_eq!(
+            controller.check(&Some(stranger), &None),
+            ClientAccess::Refused
+        );
+
+        controller
+            .add_access_rule(AccessRuleList::Allow, "10.0.0.0/24")
+            .unwrap();
+        let error = controller
+            .remove_access_rule(AccessRuleList::Allow, "10.0.0.7/24")
+            .unwrap_err();
+        assert!(matches!(error, IotaError::InvalidAdminRequest(_)));
+        assert_eq!(
+            error.to_string(),
+            "Invalid admin request: \"10.0.0.7/24\": 10.0.0.7/24 has host bits set: write \
+             10.0.0.0/24 for the network, or 10.0.0.7 for the address"
+        );
+        assert_eq!(
+            controller.check(&Some(stranger), &None),
+            ClientAccess::Allowed
         );
     }
 
@@ -1051,7 +1089,7 @@ mod tests {
         });
         for (list, rule, held) in [
             (AccessRuleList::Deny, "10.0.0.0/24", "10.0.0.0/24"),
-            (AccessRuleList::Deny, "10.0.0.9/24", "10.0.0.0/24"),
+            (AccessRuleList::Deny, "::ffff:10.0.0.0/120", "10.0.0.0/24"),
             (AccessRuleList::Allow, "192.0.2.7/32", "192.0.2.7/32"),
             (AccessRuleList::Allow, "::ffff:192.0.2.7", "192.0.2.7/32"),
         ] {
