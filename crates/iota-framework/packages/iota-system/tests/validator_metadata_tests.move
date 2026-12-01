@@ -183,6 +183,59 @@ fun cannot_set_duplicate_authority_pubkey() {
     scenario_val.end();
 }
 
+#[expected_failure(abort_code = iota_system::validator::EInvalidAuthorityPubkeyLength)]
+#[test]
+fun cannot_set_next_epoch_authority_pubkey_of_invalid_length() {
+    let mut scenario_val = set_up_two_active_validators();
+    let scenario = &mut scenario_val;
+
+    scenario.next_tx(VALIDATOR_1_ADDR);
+    let mut system_state = scenario.take_shared<IotaSystemState>();
+    system_state.update_validator_next_epoch_authority_pubkey(
+        b"pubkey",
+        VALIDATOR_1_POP,
+        scenario.ctx(),
+    );
+
+    test_scenario::return_shared(system_state);
+    scenario_val.end();
+}
+
+#[expected_failure(abort_code = iota_system::validator::EInvalidAuthorityPubkeyLength)]
+#[test]
+fun cannot_add_validator_candidate_with_authority_pubkey_of_invalid_length() {
+    let mut scenario = set_up_two_active_validators();
+
+    add_validator_candidate(
+        PENDING_VALIDATOR_ADDR,
+        b"PendingValidatorName",
+        b"/ip4/127.0.0.3/udp/81",
+        b"pubkey",
+        PENDING_VALIDATOR_POP,
+        &mut scenario,
+    );
+
+    scenario.end();
+}
+
+#[expected_failure(abort_code = iota_system::validator::EInvalidAuthorityPubkeyLength)]
+#[test]
+fun cannot_set_candidate_authority_pubkey_of_invalid_length() {
+    let mut scenario_val = set_up_with_candidate_validator();
+    let scenario = &mut scenario_val;
+
+    scenario.next_tx(PENDING_VALIDATOR_ADDR);
+    let mut system_state = scenario.take_shared<IotaSystemState>();
+    system_state.update_candidate_validator_authority_pubkey(
+        b"pubkey",
+        PENDING_VALIDATOR_POP,
+        scenario.ctx(),
+    );
+
+    test_scenario::return_shared(system_state);
+    scenario_val.end();
+}
+
 #[expected_failure(abort_code = iota_system::validator_set::EDuplicateValidator)]
 #[test]
 fun cannot_set_duplicate_next_epoch_primary_address() {
@@ -436,6 +489,13 @@ fun new_validator_for_testing(
 /// Set up a system state with one active validator and one pending validator
 /// that has passed the candidate stage via `request_add_validator`.
 fun set_up_with_pending_validator(): Scenario {
+    let mut scenario = set_up_with_candidate_validator();
+    add_validator(PENDING_VALIDATOR_ADDR, &mut scenario);
+    scenario
+}
+
+/// Set up a system state with one active validator and one candidate validator.
+fun set_up_with_candidate_validator(): Scenario {
     let mut scenario = test_scenario::begin(@0x0);
     let ctx = scenario.ctx();
     let validators = vector[create_validator_for_testing(@0x1, 100, 0, ctx)];
@@ -449,6 +509,5 @@ fun set_up_with_pending_validator(): Scenario {
         PENDING_VALIDATOR_POP,
         &mut scenario,
     );
-    add_validator(PENDING_VALIDATOR_ADDR, &mut scenario);
     scenario
 }

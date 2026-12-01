@@ -41,11 +41,10 @@ const TOO_LONG_257_BYTES: vector<u8> =
     b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[test_only]
-fun get_test_validator(ctx: &mut TxContext): ValidatorV1 {
-    let init_stake = coin::mint_for_testing(10_000_000_000, ctx).into_balance();
-    let mut validator = validator::new(
+fun new_validator(authority_pubkey_bytes: vector<u8>, ctx: &mut TxContext): ValidatorV1 {
+    validator::new(
         VALID_ADDRESS,
-        VALID_AUTHORITY_PUBKEY,
+        authority_pubkey_bytes,
         VALID_NET_PUBKEY,
         VALID_PROTOCOL_PUBKEY,
         PROOF_OF_POSSESSION,
@@ -59,7 +58,13 @@ fun get_test_validator(ctx: &mut TxContext): ValidatorV1 {
         1,
         0,
         ctx,
-    );
+    )
+}
+
+#[test_only]
+fun get_test_validator(ctx: &mut TxContext): ValidatorV1 {
+    let init_stake = coin::mint_for_testing(10_000_000_000, ctx).into_balance();
+    let mut validator = new_validator(VALID_AUTHORITY_PUBKEY, ctx);
 
     validator.request_add_stake_at_genesis(
         init_stake,
@@ -484,6 +489,46 @@ fun test_validator_update_metadata_invalid_proof_of_possession() {
             x"8b9794dfd11b88e16ba8f6a4a2c1e7580738dce2d6910ee594bebd88297b22ae8c34d1ee3f5a081159d68e076ef5d300",
         );
     };
+
+    tear_down(validator, scenario);
+}
+
+#[expected_failure(abort_code = iota_system::validator::EInvalidAuthorityPubkeyLength)]
+#[test]
+fun test_validator_new_invalid_authority_pubkey_length() {
+    let mut scenario = test_scenario::begin(VALID_ADDRESS);
+
+    let validator = new_validator(b"pubkey", scenario.ctx());
+
+    tear_down(validator, scenario);
+}
+
+#[expected_failure(abort_code = iota_system::validator::EInvalidAuthorityPubkeyLength)]
+#[test]
+fun test_validator_update_metadata_invalid_authority_pubkey_length() {
+    let (sender, mut scenario, mut validator) = set_up();
+
+    scenario.next_tx(sender);
+    {
+        validator.update_next_epoch_authority_pubkey(
+            b"pubkey",
+            PROOF_OF_POSSESSION,
+        );
+    };
+
+    tear_down(validator, scenario);
+}
+
+#[expected_failure(abort_code = iota_system::validator::EInvalidAuthorityPubkeyLength)]
+#[test]
+fun test_validator_update_candidate_invalid_authority_pubkey_length() {
+    let mut scenario = test_scenario::begin(VALID_ADDRESS);
+    let mut validator = new_validator(VALID_AUTHORITY_PUBKEY, scenario.ctx());
+
+    validator.update_candidate_authority_pubkey(
+        b"pubkey",
+        PROOF_OF_POSSESSION,
+    );
 
     tear_down(validator, scenario);
 }
