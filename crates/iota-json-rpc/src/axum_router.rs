@@ -477,11 +477,24 @@ mod tests {
     /// Sends `router` a `test_client` request with one client IP header for
     /// each of `users`, and returns the JSON-RPC response.
     async fn call_test_client(router: &axum::Router, users: &[&str]) -> serde_json::Value {
+        let headers = users
+            .iter()
+            .map(|user| (FORWARDED_CLIENT_IP_HEADER, *user))
+            .collect::<Vec<_>>();
+        call_test_client_with_headers(router, &headers).await
+    }
+
+    /// Sends `router` a `test_client` request with `headers`, and returns the
+    /// JSON-RPC response.
+    async fn call_test_client_with_headers(
+        router: &axum::Router,
+        headers: &[(&str, &str)],
+    ) -> serde_json::Value {
         let mut request = Request::post("/")
             .extension(ConnectInfo(CLIENT))
             .header("content-type", "application/json");
-        for user in users {
-            request = request.header(FORWARDED_CLIENT_IP_HEADER, *user);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
         }
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"test_client"}"#;
         let response = router
@@ -595,6 +608,42 @@ mod tests {
             request_client(&router, &["198.51.100.8"]).await,
             "198.51.100.8"
         );
+    }
+
+    /// With `client-id-source: x-forwarded-for`, the forwarder is the client
+    /// that the x-forwarded-for header names, not the address of the
+    /// connection.
+    #[tokio::test]
+    async fn a_forwarder_is_the_client_that_x_forwarded_for_names() {
+        const FORWARDER: &str = "198.51.100.5";
+        let (router, _) = router_with_policy_config_and_methods(
+            PolicyConfig {
+                client_id_source: ClientIdSource::XForwardedFor(1),
+                access_rules: AccessRules {
+                    deny: vec!["203.0.113.7".to_string()],
+                    forwarders: vec![FORWARDER.to_string()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            client_methods(),
+        );
+        let call = async |client: &str, user: &str| {
+            call_test_client_with_headers(
+                &router,
+                &[
+                    ("x-forwarded-for", client),
+                    (FORWARDED_CLIENT_IP_HEADER, user),
+                ],
+            )
+            .await
+        };
+        assert_refused_by_traffic_control(&call(FORWARDER, "203.0.113.7").await);
+        let response = call(FORWARDER, "203.0.113.8").await;
+        assert_eq!(response["result"], "203.0.113.8", "{response}");
+        // A client that is no forwarder names nobody.
+        let response = call("198.51.100.6", "203.0.113.7").await;
+        assert_eq!(response["result"], "198.51.100.6", "{response}");
     }
 
     /// A deny rule of a forwarder refuses its requests also when they name a
