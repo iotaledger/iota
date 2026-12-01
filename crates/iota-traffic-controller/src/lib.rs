@@ -320,8 +320,10 @@ impl TrafficController {
     /// [`FORWARDED_CLIENT_IP_HEADER`] header. A deny rule or a block of the
     /// forwarder then refuses the request, unless an allow rule decides for the
     /// forwarder. Otherwise the user is checked as [`Self::check`] checks a
-    /// client, and is the client returned. Any other request is `client`'s
-    /// own, checked as [`Self::check`] does.
+    /// client, and is the client returned. A forwarder's request whose header
+    /// is there but names no user is refused before the access rules; under
+    /// dry run it is served as the request of no client. Any other request is
+    /// `client`'s own, checked as [`Self::check`] does.
     pub fn resolve_forwarded_client_and_check(
         &self,
         client: Option<IpAddr>,
@@ -1304,42 +1306,49 @@ mod tests {
     }
 
     /// A service behind a proxy on its host names the proxy, `127.0.0.1`,
-    /// which the fullnode lists as a forwarder. Such a request is the
-    /// forwarder's own, and it is limited like the request of any client.
+    /// which the fullnode lists as a forwarder. The node refuses such
+    /// requests, or under dry run serves them as requests of no client. A
+    /// burst of them blocks no one, so the forwarder's request with no header,
+    /// and a user that it names, are still served.
     #[tokio::test]
-    async fn a_forwarder_request_whose_header_names_no_user_is_tallied_and_gas_limited() {
-        for header in ["127.0.0.1", "10.0.0.5", "0.0.0.0", "not-an-address"] {
-            let mut policy_config = policy_config(false, PolicyKind::Spam);
-            policy_config.access_rules.forwarders =
-                vec!["127.0.0.1".to_string(), FORWARDER.to_string()];
-            policy_config.simulation_gas_limit = Some(SimulationGasLimitConfig {
-                gas_per_sec: 1,
-                burst_gas: 100,
-            });
-            let controller = TrafficController::init_for_test(policy_config);
-            controller.set_max_simulation_computation(100);
-            let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    async fn a_burst_of_forwarder_requests_whose_header_names_no_user_blocks_no_one() {
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let request_naming = |value: &'static str| {
             let mut headers = http::HeaderMap::new();
             headers.insert(
                 FORWARDED_CLIENT_IP_HEADER,
-                http::HeaderValue::from_static(header),
+                http::HeaderValue::from_static(value),
             );
-            let request = controller
-                .resolve_forwarded_client_and_check(Some(loopback), &headers)
-                .expect("the request is served");
-            assert!(!request.is_allowed(), "{header}");
-            let _held = request
-                .reserve_simulation_gas()
-                .unwrap()
-                .expect("the limit is on");
-            assert!(request.reserve_simulation_gas().is_err(), "{header}");
-            request.tally(Weight::one(), None);
-            assert!(
-                controller
-                    .resolve_forwarded_client_and_check(Some(loopback), &headers)
-                    .is_err(),
-                "{header}"
-            );
+            headers
+        };
+        for dry_run in [false, true] {
+            // The spam policy blocks on every tally.
+            let mut policy_config = policy_config(dry_run, PolicyKind::Spam);
+            policy_config.access_rules.forwarders =
+                vec!["127.0.0.1".to_string(), FORWARDER.to_string()];
+            let controller = TrafficController::init_for_test(policy_config);
+            for value in ["127.0.0.1", "10.0.0.5", "0.0.0.0", "not-an-address"] {
+                for _ in 0..3 {
+                    let request = controller
+                        .resolve_forwarded_client_and_check(Some(loopback), &request_naming(value));
+                    if dry_run {
+                        let request = request.expect("dry run serves the request");
+                        assert_eq!(request.ip(), None, "{value}");
+                        request.tally(Weight::one(), None);
+                    } else {
+                        assert!(request.is_err(), "{value}");
+                    }
+                }
+            }
+            assert_eq!(controller.metrics.connection_ip_blocklist_len.get(), 0);
+            let user = controller
+                .resolve_forwarded_client_and_check(Some(loopback), &request_naming("10.0.0.1"))
+                .expect("a user that the forwarder names is served");
+            assert_eq!(user.ip(), Some(CLIENT));
+            let own = controller
+                .resolve_forwarded_client_and_check(Some(loopback), &http::HeaderMap::new())
+                .expect("the forwarder's request with no header is served");
+            assert_eq!(own.ip(), Some(loopback));
         }
     }
 
