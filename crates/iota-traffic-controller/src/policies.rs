@@ -144,6 +144,14 @@ impl CountLimit {
         }
     }
 
+    /// The name of the limit in an error message, such as `response-item`.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::ResponseItems => "response-item",
+            Self::RenderedFields => "rendered-field",
+        }
+    }
+
     fn config_key(self) -> &'static str {
         match self {
             Self::ResponseItems => "response-items-threshold",
@@ -540,6 +548,43 @@ impl TrafficControlPolicy {
                 .map(|count_limiters| count_limiters.of(limit).load().settings()),
             _ => None,
         }
+    }
+
+    /// Changes the threshold of `limit`, whether it is on, or both, in one
+    /// step for the tallies. A threshold alone also turns the limit on. A
+    /// limit with no threshold stays off. A change of the settings discards
+    /// the counts of every client; the same settings keep them. No-op for a
+    /// policy that has no count limits.
+    pub(super) fn set_count_limit(
+        &self,
+        limit: CountLimit,
+        threshold: Option<u64>,
+        enabled: Option<bool>,
+    ) {
+        let Policy::Limit(policy) = &self.0 else {
+            return;
+        };
+        let Some(count_limiters) = &policy.count_limiters else {
+            return;
+        };
+        count_limiters.of(limit).rcu(|current| {
+            let current_settings = current.settings();
+            let new_threshold = threshold.or(current_settings.threshold);
+            let settings = CountLimitSettings {
+                threshold: new_threshold,
+                enabled: new_threshold.is_some()
+                    && enabled.unwrap_or(threshold.is_some() || current_settings.enabled),
+            };
+            if settings == current_settings {
+                Arc::clone(current)
+            } else {
+                Arc::new(CountLimiter::new(
+                    policy.quota_kind,
+                    settings,
+                    &policy.evictions,
+                ))
+            }
+        });
     }
 
     /// Drops what the policy counted for `client`, so that the client starts
