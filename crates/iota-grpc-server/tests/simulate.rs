@@ -60,8 +60,8 @@ use iota_types::{
 use tonic::{Code, transport::Channel};
 
 /// A `TransactionExecutor` that records the thread each simulation runs on.
-/// A simulation fails, or with `computation_cost` set succeeds at that cost
-/// and `gas_price`.
+/// A simulation fails, or with `computation_cost` set succeeds at that cost,
+/// a storage cost of [`STORAGE_COST`], and `gas_price`.
 struct SimulationExecutor {
     computation_cost: Option<u64>,
     gas_price: u64,
@@ -115,6 +115,7 @@ impl TransactionExecutor for SimulationExecutor {
             unreachable!("the test effects are V1")
         };
         effects_v1.gas_cost_summary.computation_cost = computation_cost;
+        effects_v1.gas_cost_summary.storage_cost = STORAGE_COST;
         Ok(SimulateTransactionResult {
             effects,
             events: None,
@@ -359,6 +360,10 @@ async fn connect_client(handle: &GrpcServerHandle) -> TransactionExecutionServic
 
 /// The computation limit of one transaction in these tests, in gas units.
 const MAX_COMPUTATION: u64 = 1_000;
+
+/// The storage cost of a simulation that succeeds in these tests. The node
+/// charges no storage; a charge of it would use up a balance much sooner.
+const STORAGE_COST: u64 = 10 * MAX_COMPUTATION;
 
 /// A request that simulates `n` transactions which pass the checks of the
 /// handler.
@@ -712,7 +717,8 @@ async fn an_empty_simulation_or_view_function_call_batch_feeds_the_error_policy(
 #[tokio::test]
 async fn simulations_over_the_gas_limit_are_refused() {
     // Each simulation reserves 1_000 and is charged 4_000 / 10 = 400 of it,
-    // so after three of them 800 of the 2_000 are left.
+    // so after three of them 800 of the 2_000 are left. A charge of the
+    // storage cost too would take the whole 1_000 each time.
     let executor = Arc::new(SimulationExecutor::costing(4_000, 10));
     let (handle, mut client) = start_server_with_gas_limit_and_connect(
         executor,
