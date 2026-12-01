@@ -452,7 +452,7 @@ fn save(
         return Ok(());
     };
     let target = output_path.unwrap_or(path);
-    change.show(path, target, out)?;
+    change.show(path, out)?;
     if !yes && !confirm(&format!("Write this change to {}?", target.display()))? {
         writeln!(out, "Nothing written.")?;
         return Ok(());
@@ -521,9 +521,10 @@ impl PolicyConfigChange {
         }))
     }
 
-    /// Prints the change of the `policy-config`, then of the whole file at
-    /// `path` as it is written to `target`, which loses its comments.
-    fn show(&self, path: &Path, target: &Path, out: &mut dyn Write) -> Result<()> {
+    /// Prints the change of the `policy-config`, then the comment lines of the
+    /// node config at `path` that writing it again drops. Prints no other
+    /// line of the file, as the config may hold keys.
+    fn show(&self, path: &Path, out: &mut dyn Write) -> Result<()> {
         writeln!(out, "The policy-config changes:")?;
         write!(
             out,
@@ -534,15 +535,20 @@ impl PolicyConfigChange {
         )?;
         writeln!(
             out,
-            "The whole file, written again (its comments are not kept):"
+            "The rest of {} keeps its settings, but loses its comments.",
+            path.display()
         )?;
-        write!(
-            out,
-            "{}",
-            similar::TextDiff::from_lines(&self.old_config, &self.new_config)
-                .unified_diff()
-                .header(&path.display().to_string(), &target.display().to_string())
-        )?;
+        let comments = self
+            .old_config
+            .lines()
+            .filter(|line| line.trim_start().starts_with('#'))
+            .collect::<Vec<_>>();
+        if !comments.is_empty() {
+            writeln!(out, "The comment lines that are dropped:")?;
+            for comment in comments {
+                writeln!(out, "-{comment}")?;
+            }
+        }
         Ok(())
     }
 }
@@ -1839,7 +1845,7 @@ mod tests {
         .unwrap()
         .out;
         assert!(out.starts_with("The policy-config changes:\n"), "{out}");
-        assert!(out.contains("+policy-config:"), "{out}");
+        assert!(out.contains("\n+dry-run: false\n"), "{out}");
         assert!(out.ends_with("Nothing written.\n"), "{out}");
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -2293,7 +2299,7 @@ mod tests {
         .unwrap();
         let shown_when_asked = shown_when_asked.into_inner().unwrap().expect("save asks");
         assert!(
-            shown_when_asked.contains("(its comments are not kept)"),
+            shown_when_asked.contains("keeps its settings, but loses its comments."),
             "{shown_when_asked}"
         );
         assert!(
@@ -2305,6 +2311,47 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             FULLNODE_CONFIG_TEMPLATE
+        );
+    }
+
+    #[tokio::test]
+    async fn save_shows_of_the_rest_of_the_config_only_the_comments_it_drops() {
+        let node = start_admin_server(policy()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fullnode.yaml");
+        // The template holds no key, so the node config takes a random one.
+        let template: NodeConfig = serde_yaml::from_str(FULLNODE_CONFIG_TEMPLATE).unwrap();
+        let key = serde_yaml::to_value(&template.network_key_pair).unwrap()["value"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        std::fs::write(
+            &path,
+            format!(
+                "{FULLNODE_CONFIG_TEMPLATE}\n# The network key of this node.\nnetwork-key-pair:\n  \
+                 value: {key}\n"
+            ),
+        )
+        .unwrap();
+
+        let out = run_declining(
+            &node.url,
+            &[
+                "traffic-control",
+                "save",
+                "--config",
+                path.to_str().unwrap(),
+            ],
+        )
+        .await
+        .unwrap()
+        .out;
+        assert!(!out.contains(&key), "{out}");
+        assert!(!out.contains("db-path"), "{out}");
+        assert!(out.contains("\n+dry-run: false\n"), "{out}");
+        assert!(
+            out.contains("\n-# The network key of this node.\n"),
+            "{out}"
         );
     }
 
