@@ -192,7 +192,7 @@ dependencies = [
  "tap",
  "thiserror 1.0.64",
  "tokio",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tower 0.4.13",
  "tracing",
  "x509-parser",
@@ -965,7 +965,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-stream",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tower-service",
 ]
 
@@ -1490,7 +1490,7 @@ dependencies = [
  "serde",
  "time",
  "tokio",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
 ]
 
 [[package]]
@@ -1922,8 +1922,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4559bb9225f8401dcea601cf8dc9ed81ea0dadd9cf7755fdefdd93ef7961e19e"
 dependencies = [
  "bitcoin_hashes",
- "rand 0.8.6",
- "rand_core 0.6.4",
+ "rand 0.7.3",
+ "rand_core 0.5.1",
  "serde",
  "unicode-normalization",
 ]
@@ -4916,7 +4916,7 @@ dependencies = [
  "indexmap 2.11.0",
  "slab",
  "tokio",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tracing",
 ]
 
@@ -6077,7 +6077,7 @@ dependencies = [
  "thiserror 1.0.64",
  "tokio",
  "tokio-stream",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tonic 0.14.6",
  "tower 0.4.13",
  "tracing",
@@ -6135,7 +6135,7 @@ dependencies = [
  "serde_yaml",
  "telemetry-subscribers",
  "tokio",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tracing",
 ]
 
@@ -6172,7 +6172,7 @@ dependencies = [
  "thiserror 1.0.64",
  "tokio",
  "tokio-stream",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tracing",
  "url",
 ]
@@ -6537,7 +6537,7 @@ dependencies = [
  "thiserror 1.0.64",
  "tokio",
  "tokio-stream",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "toml 0.7.8",
  "tower 0.4.13",
  "tower-http 0.5.2",
@@ -6614,7 +6614,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-stream",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tonic 0.14.6",
  "tower 0.4.13",
  "tracing",
@@ -6646,7 +6646,7 @@ dependencies = [
  "strum 0.27.2",
  "tokio",
  "tokio-rustls",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tower 0.4.13",
  "tracing",
 ]
@@ -6730,7 +6730,7 @@ dependencies = [
  "thiserror 1.0.64",
  "tokio",
  "tokio-stream",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "toml 0.7.8",
  "tracing",
  "url",
@@ -6749,7 +6749,7 @@ dependencies = [
  "prometheus-filtered",
  "telemetry-subscribers",
  "tokio",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tracing",
 ]
 
@@ -6841,7 +6841,7 @@ dependencies = [
  "telemetry-subscribers",
  "thiserror 1.0.64",
  "tokio",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tower 0.4.13",
  "tower-http 0.5.2",
  "tracing",
@@ -7273,7 +7273,7 @@ dependencies = [
  "telemetry-subscribers",
  "tempfile",
  "tokio",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tonic 0.14.6",
  "tonic-build",
  "tonic-prost",
@@ -7366,7 +7366,7 @@ dependencies = [
  "tap",
  "telemetry-subscribers",
  "tokio",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tonic 0.14.6",
  "tonic-health",
  "tower 0.4.13",
@@ -7626,7 +7626,7 @@ dependencies = [
  "test-cluster",
  "thiserror 1.0.64",
  "tokio",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tracing",
 ]
 
@@ -7658,7 +7658,7 @@ dependencies = [
  "serde_yaml",
  "thiserror 1.0.64",
  "tokio",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tower 0.4.13",
  "tower-http 0.5.2",
  "tracing",
@@ -8333,7 +8333,7 @@ dependencies = [
  "rand 0.10.3",
  "serde_json",
  "tokio",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tracing",
  "tracing-subscriber",
 ]
@@ -8902,7 +8902,7 @@ dependencies = [
  "thiserror 1.0.64",
  "tokio",
  "tokio-stream",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tower 0.4.13",
  "tracing",
 ]
@@ -10238,7 +10238,7 @@ dependencies = [
 [[package]]
 name = "msim"
 version = "0.1.0"
-source = "git+https://github.com/iotaledger/iota-sim.git?rev=c1614cba95bde47819471ae90ed9207182548a40#c1614cba95bde47819471ae90ed9207182548a40"
+source = "git+https://github.com/iotaledger/iota-sim.git?rev=12bec60b8edb645b2d0b598dd0a48233bf28b95f#12bec60b8edb645b2d0b598dd0a48233bf28b95f"
 dependencies = [
  "ahash 0.8.11",
  "async-task",
@@ -10257,7 +10257,7 @@ dependencies = [
  "serde",
  "socket2 0.5.7",
  "tap",
- "tokio-util 0.7.18 (git+https://github.com/iotaledger/tokio-madsim-fork.git?rev=367fa1f5e8a5ef64f05abd050cd4fc7c370ed0b2)",
+ "tokio-util 0.7.20",
  "toml 0.8.9",
  "tracing",
  "tracing-subscriber",
@@ -10266,7 +10266,7 @@ dependencies = [
 [[package]]
 name = "msim-macros"
 version = "0.1.0"
-source = "git+https://github.com/iotaledger/iota-sim.git?rev=c1614cba95bde47819471ae90ed9207182548a40#c1614cba95bde47819471ae90ed9207182548a40"
+source = "git+https://github.com/iotaledger/iota-sim.git?rev=12bec60b8edb645b2d0b598dd0a48233bf28b95f#12bec60b8edb645b2d0b598dd0a48233bf28b95f"
 dependencies = [
  "darling 0.14.4",
  "proc-macro2",
@@ -10530,7 +10530,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -12136,7 +12136,7 @@ dependencies = [
  "once_cell",
  "socket2 0.6.3",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -12434,8 +12434,8 @@ dependencies = [
 
 [[package]]
 name = "real_tokio"
-version = "1.53.3"
-source = "git+https://github.com/iotaledger/tokio-madsim-fork.git?rev=367fa1f5e8a5ef64f05abd050cd4fc7c370ed0b2#367fa1f5e8a5ef64f05abd050cd4fc7c370ed0b2"
+version = "1.54.1"
+source = "git+https://github.com/iotaledger/tokio-madsim-fork.git?rev=07deef6d29811bc0d24691c96eaaccb797cf3d2e#07deef6d29811bc0d24691c96eaaccb797cf3d2e"
 dependencies = [
  "bytes",
  "libc",
@@ -12586,7 +12586,7 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tower 0.5.2",
  "tower-http 0.6.8",
  "tower-service",
@@ -12628,7 +12628,7 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tower 0.5.2",
  "tower-http 0.6.8",
  "tower-service",
@@ -12903,7 +12903,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -12982,7 +12982,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs 1.0.10",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -13736,7 +13736,7 @@ dependencies = [
  "serde",
  "simulacrum",
  "tokio",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tower 0.4.13",
  "tower-http 0.5.2",
  "tracing",
@@ -14013,7 +14013,7 @@ dependencies = [
  "thiserror 1.0.64",
  "tokio",
  "tokio-stream",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tonic 0.14.6",
  "tonic-build",
  "tonic-prost",
@@ -14763,9 +14763,9 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tokio"
-version = "1.53.3"
+version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce3335fa71841cda333a58d7615b03901380ecf09d59b3296d21f8bbac0dde4e"
+checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
  "bytes",
  "libc",
@@ -14809,7 +14809,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
 ]
 
 [[package]]
@@ -14845,8 +14845,8 @@ dependencies = [
 
 [[package]]
 name = "tokio-util"
-version = "0.7.18"
-source = "git+https://github.com/iotaledger/tokio-madsim-fork.git?rev=367fa1f5e8a5ef64f05abd050cd4fc7c370ed0b2#367fa1f5e8a5ef64f05abd050cd4fc7c370ed0b2"
+version = "0.7.20"
+source = "git+https://github.com/iotaledger/tokio-madsim-fork.git?rev=07deef6d29811bc0d24691c96eaaccb797cf3d2e#07deef6d29811bc0d24691c96eaaccb797cf3d2e"
 dependencies = [
  "bytes",
  "futures-core",
@@ -15150,7 +15150,7 @@ dependencies = [
  "rand 0.8.6",
  "slab",
  "tokio",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tower-layer",
  "tower-service",
  "tracing",
@@ -15169,7 +15169,7 @@ dependencies = [
  "slab",
  "sync_wrapper",
  "tokio",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tower-layer",
  "tower-service",
  "tracing",
@@ -15211,7 +15211,7 @@ dependencies = [
  "iri-string",
  "pin-project-lite",
  "tokio",
- "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-util 0.7.18",
  "tower 0.5.2",
  "tower-layer",
  "tower-service",
@@ -15423,7 +15423,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "97fee6b57c6a41524a810daee9286c02d7752c4253064d0b05472833a438f675"
 dependencies = [
  "cfg-if",
- "rand 0.8.6",
+ "rand 0.7.3",
  "static_assertions",
 ]
 
