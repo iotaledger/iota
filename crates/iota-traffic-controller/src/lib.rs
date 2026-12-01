@@ -35,7 +35,9 @@ use tracing::{error, warn};
 
 use self::{
     block_log::client_name,
-    client_access::{ClientAccessManager, client_prefix, ipv6_prefix_len_of, parse_access_rule},
+    client_access::{
+        ClientAccessManager, RequestClient, client_prefix, ipv6_prefix_len_of, parse_access_rule,
+    },
     metrics::TrafficControllerMetrics,
     simulation_gas::SimulationGasLimiter,
 };
@@ -89,6 +91,8 @@ pub struct CheckedClient {
     traffic_controller: TrafficController,
     ip: Option<IpAddr>,
     allowed: bool,
+    /// Whether a trusted forwarder named the client in the request.
+    named_by_forwarder: bool,
 }
 
 impl CheckedClient {
@@ -113,6 +117,7 @@ impl CheckedClient {
         }
         self.traffic_controller.tally(TrafficTally {
             direct: self.ip,
+            direct_named_by_forwarder: self.named_by_forwarder,
             through_fullnode: None,
             error_info,
             spam_weight,
@@ -330,7 +335,8 @@ impl TrafficController {
         let (client, access) = self
             .client_access
             .resolve_forwarded_client_and_check(client, &forwarded);
-        self.checked_client(client, access)
+        let named_by_forwarder = matches!(client, RequestClient::NamedByForwarder(_));
+        self.checked_client(client.ip(), named_by_forwarder, access)
     }
 
     /// The access rules in force, each in its canonical form.
@@ -654,8 +660,12 @@ impl TrafficController {
         if tally.spam_weight.is_sampled() && self.policy_config.spam_sample_rate.is_sampled() {
             let response = policies.spam.charge(&tally);
             self.metrics.tally_handled.inc();
-            self.client_access
-                .block(response, BlockReason::Spam, direct_client_address);
+            self.client_access.block(
+                response,
+                BlockReason::Spam,
+                direct_client_address,
+                tally.direct_named_by_forwarder,
+            );
         }
         if let Some((error_weight, error_type)) = &tally.error_info {
             if error_weight.is_sampled() {
@@ -665,8 +675,12 @@ impl TrafficController {
                     .inc();
                 let response = policies.error.charge(&tally);
                 self.metrics.error_tally_handled.inc();
-                self.client_access
-                    .block(response, BlockReason::Error, direct_client_address);
+                self.client_access.block(
+                    response,
+                    BlockReason::Error,
+                    direct_client_address,
+                    tally.direct_named_by_forwarder,
+                );
             }
         }
     }
@@ -683,13 +697,15 @@ impl TrafficController {
         proxied_client: &Option<IpAddr>,
     ) -> Result<CheckedClient, ClientRefused> {
         let access = self.client_access.check(client, proxied_client);
-        self.checked_client(*client, access)
+        let named_by_forwarder = false;
+        self.checked_client(*client, named_by_forwarder, access)
     }
 
     /// `client` with the decision `access`, or [`ClientRefused`].
     fn checked_client(
         &self,
         client: Option<IpAddr>,
+        named_by_forwarder: bool,
         access: ClientAccess,
     ) -> Result<CheckedClient, ClientRefused> {
         if !access.is_served() {
@@ -699,6 +715,7 @@ impl TrafficController {
             traffic_controller: self.clone(),
             ip: client,
             allowed: access == ClientAccess::Allowed,
+            named_by_forwarder,
         })
     }
 }
@@ -1164,6 +1181,99 @@ mod tests {
         });
         assert!(!controller.check(&None, &Some(CLIENT)).is_ok());
         assert_eq!(log.block_lines(), Vec::<String>::new());
+    }
+
+    const FORWARDER: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+
+    /// [`policy_config`] for the spam policy, with [`FORWARDER`] as a
+    /// forwarder.
+    fn policy_config_with_a_forwarder(dry_run: bool) -> PolicyConfig {
+        let mut policy_config = policy_config(dry_run, PolicyKind::Spam);
+        policy_config.access_rules.forwarders = vec![FORWARDER.to_string()];
+        policy_config
+    }
+
+    /// Checks a request in which [`FORWARDER`] names [`CLIENT`].
+    fn check_request_forwarded_for_client(
+        controller: &TrafficController,
+    ) -> Result<CheckedClient, ClientRefused> {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            FORWARDED_CLIENT_IP_HEADER,
+            http::HeaderValue::from_static("10.0.0.1"),
+        );
+        controller.resolve_forwarded_client_and_check(Some(FORWARDER), &headers)
+    }
+
+    fn turn_dry_run_off(controller: &TrafficController) {
+        controller
+            .admin_reconfigure(TrafficControlReconfigParams {
+                dry_run: Some(false),
+                ..Default::default()
+            })
+            .expect("the request changes only the dry-run flag");
+    }
+
+    #[tokio::test]
+    async fn a_block_of_a_client_that_a_forwarder_names_is_not_logged() {
+        let controller = TrafficController::init_for_test(policy_config_with_a_forwarder(false));
+        let client = check_request_forwarded_for_client(&controller).unwrap();
+        let log = capture_plain(|| client.tally(Weight::one(), None));
+        assert_eq!(log.block_lines(), Vec::<String>::new());
+        assert!(check_request_forwarded_for_client(&controller).is_err());
+        assert!(controller.check(&Some(CLIENT), &None).is_err());
+
+        // A manual block of the same client is logged.
+        let log = capture_plain(|| {
+            controller.block_client_manually("10.0.0.1", 300).unwrap();
+        });
+        assert_eq!(log.block_lines().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn turning_dry_run_off_does_not_log_the_block_of_a_client_that_a_forwarder_names() {
+        let controller = TrafficController::init_for_test(policy_config_with_a_forwarder(true));
+        check_request_forwarded_for_client(&controller)
+            .unwrap()
+            .tally(Weight::one(), None);
+        let log = capture_plain(|| turn_dry_run_off(&controller));
+        assert_eq!(log.block_lines(), Vec::<String>::new());
+        assert!(check_request_forwarded_for_client(&controller).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_client_that_breaches_on_its_own_gets_the_block_line_also_after_a_forwarder_named_it()
+    {
+        let controller = TrafficController::init_for_test(policy_config_with_a_forwarder(true));
+        let client = check_request_forwarded_for_client(&controller).unwrap();
+        client.tally(Weight::one(), None);
+        controller.tally(breach(PolicyKind::Spam));
+        client.tally(Weight::one(), None);
+        let log = capture_plain(|| turn_dry_run_off(&controller));
+        let [line] = log.block_lines().try_into().unwrap();
+        assert!(
+            line.ends_with("client_blocked client=10.0.0.1 reason=spam ttl_secs=120"),
+            "{line}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_unblock_of_a_logged_block_is_logged_also_after_a_forwarder_named_the_client() {
+        let controller = TrafficController::init_for_test(policy_config_with_a_forwarder(false));
+        let client = check_request_forwarded_for_client(&controller).unwrap();
+        let log = capture_plain(|| {
+            controller.tally(breach(PolicyKind::Spam));
+            client.tally(Weight::one(), None);
+            assert!(controller.unblock_client("10.0.0.1").unwrap());
+        });
+        assert_eq!(log.block_lines().len(), 1);
+        assert!(
+            log.lines()
+                .iter()
+                .any(|line| line.ends_with("client_unblocked client=10.0.0.1")),
+            "{:?}",
+            log.lines()
+        );
     }
 
     #[tokio::test]
