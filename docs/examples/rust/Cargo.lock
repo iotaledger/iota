@@ -3308,7 +3308,7 @@ dependencies = [
 [[package]]
 name = "iota-sdk-crypto"
 version = "1.0.0"
-source = "git+https://github.com/iotaledger/iota-rust-sdk.git?rev=8bffbce1193c99d422f4b98ca0f49f792f91d95c#8bffbce1193c99d422f4b98ca0f49f792f91d95c"
+source = "git+https://github.com/iotaledger/iota-rust-sdk.git?rev=4e26021bb0904b18001616a1f435891f4a0478c6#4e26021bb0904b18001616a1f435891f4a0478c6"
 dependencies = [
  "base64ct",
  "bech32 0.12.0",
@@ -3324,7 +3324,7 @@ dependencies = [
 [[package]]
 name = "iota-sdk-grpc-client"
 version = "1.0.0"
-source = "git+https://github.com/iotaledger/iota-rust-sdk.git?rev=8bffbce1193c99d422f4b98ca0f49f792f91d95c#8bffbce1193c99d422f4b98ca0f49f792f91d95c"
+source = "git+https://github.com/iotaledger/iota-rust-sdk.git?rev=4e26021bb0904b18001616a1f435891f4a0478c6#4e26021bb0904b18001616a1f435891f4a0478c6"
 dependencies = [
  "async-stream",
  "base64 0.23.1",
@@ -3346,7 +3346,7 @@ dependencies = [
 [[package]]
 name = "iota-sdk-grpc-types"
 version = "1.0.0"
-source = "git+https://github.com/iotaledger/iota-rust-sdk.git?rev=8bffbce1193c99d422f4b98ca0f49f792f91d95c#8bffbce1193c99d422f4b98ca0f49f792f91d95c"
+source = "git+https://github.com/iotaledger/iota-rust-sdk.git?rev=4e26021bb0904b18001616a1f435891f4a0478c6#4e26021bb0904b18001616a1f435891f4a0478c6"
 dependencies = [
  "bcs 0.2.1",
  "iota-sdk-types",
@@ -3362,9 +3362,10 @@ dependencies = [
 [[package]]
 name = "iota-sdk-move-types"
 version = "1.0.0"
-source = "git+https://github.com/iotaledger/iota-rust-sdk.git?rev=8bffbce1193c99d422f4b98ca0f49f792f91d95c#8bffbce1193c99d422f4b98ca0f49f792f91d95c"
+source = "git+https://github.com/iotaledger/iota-rust-sdk.git?rev=4e26021bb0904b18001616a1f435891f4a0478c6#4e26021bb0904b18001616a1f435891f4a0478c6"
 dependencies = [
  "bcs 0.2.1",
+ "iota-sdk-crypto",
  "iota-sdk-types",
  "paste",
  "serde",
@@ -3375,7 +3376,7 @@ dependencies = [
 [[package]]
 name = "iota-sdk-transaction-builder"
 version = "1.0.0"
-source = "git+https://github.com/iotaledger/iota-rust-sdk.git?rev=8bffbce1193c99d422f4b98ca0f49f792f91d95c#8bffbce1193c99d422f4b98ca0f49f792f91d95c"
+source = "git+https://github.com/iotaledger/iota-rust-sdk.git?rev=4e26021bb0904b18001616a1f435891f4a0478c6#4e26021bb0904b18001616a1f435891f4a0478c6"
 dependencies = [
  "bcs 0.2.1",
  "derive_more 2.1.1",
@@ -3392,7 +3393,7 @@ dependencies = [
 [[package]]
 name = "iota-sdk-types"
 version = "1.0.0"
-source = "git+https://github.com/iotaledger/iota-rust-sdk.git?rev=8bffbce1193c99d422f4b98ca0f49f792f91d95c#8bffbce1193c99d422f4b98ca0f49f792f91d95c"
+source = "git+https://github.com/iotaledger/iota-rust-sdk.git?rev=4e26021bb0904b18001616a1f435891f4a0478c6#4e26021bb0904b18001616a1f435891f4a0478c6"
 dependencies = [
  "base64ct",
  "bcs 0.2.1",
