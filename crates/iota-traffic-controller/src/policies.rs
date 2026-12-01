@@ -149,9 +149,16 @@ enum Limiter {
 
 impl Limiter {
     fn breaches(&self, client: IpAddr) -> bool {
+        self.breaches_n(client, NonZeroU32::MIN)
+    }
+
+    /// Whether charging `n` cells to `client` breaches the limit. A breach
+    /// takes no cells. A charge above the whole burst always breaches, also
+    /// for a client with a full burst.
+    fn breaches_n(&self, client: IpAddr, n: NonZeroU32) -> bool {
         match self {
             Self::BlockAll => true,
-            Self::Cells(cells) => cells.breaches(client),
+            Self::Cells(cells) => cells.breaches_n(client, n),
         }
     }
 
@@ -180,13 +187,16 @@ impl ClientCells {
         }
     }
 
-    fn breaches(&self, client: IpAddr) -> bool {
+    fn breaches_n(&self, client: IpAddr, n: NonZeroU32) -> bool {
+        // `check_n` fails with `InsufficientCapacity` for a charge above the
+        // whole burst.
+        let fits = |cell: &ClientRateLimiter| matches!(cell.check_n(n), Ok(Ok(())));
         let mut cells = self.cells.lock();
         if let Some(cell) = cells.get_mut(&client) {
-            return cell.check().is_err();
+            return !fits(cell);
         }
         let cell = RateLimiter::direct_with_clock(self.quota, &MonotonicClock);
-        let breached = cell.check().is_err();
+        let breached = !fits(&cell);
         // `push` returns the entry it displaced; at capacity that is another
         // client's state, which counts as an eviction.
         if let Some((evicted, _)) = cells.push(client, cell) {
@@ -527,6 +537,38 @@ mod tests {
             Some(noisy)
         );
         assert_eq!(policy.charge(&direct_tally(quiet)).block_client, None);
+    }
+
+    /// A limiter of 10 cells per second with a burst of 100. It refills one
+    /// cell each 100 ms, so a test has seconds of slack before a refill
+    /// changes what it sees.
+    fn limiter_with_a_burst_of_100() -> Limiter {
+        QuotaKind::Sustained { burst_secs: 10 }.limiter(10, &evictions())
+    }
+
+    fn cells(n: u32) -> NonZeroU32 {
+        NonZeroU32::new(n).expect("a test charges at least one cell")
+    }
+
+    #[test]
+    fn a_charge_of_many_cells_takes_them_all() {
+        let limiter = limiter_with_a_burst_of_100();
+        let client = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        assert!(!limiter.breaches_n(client, cells(60)));
+        // 40 cells are left. The refill gives 60 cells only after 2 seconds.
+        assert!(limiter.breaches_n(client, cells(60)));
+        // The breach took no cells.
+        assert!(!limiter.breaches_n(client, cells(40)));
+        assert!(limiter.breaches_n(client, cells(30)));
+    }
+
+    #[test]
+    fn a_charge_above_the_whole_burst_breaches_also_with_a_full_burst() {
+        let limiter = limiter_with_a_burst_of_100();
+        let client = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        assert!(limiter.breaches_n(client, cells(101)));
+        assert!(!limiter.breaches_n(client, cells(100)));
+        assert!(limiter.breaches_n(client, cells(30)));
     }
 
     #[test]
