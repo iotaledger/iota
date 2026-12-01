@@ -1110,7 +1110,7 @@ impl RpcIndexesStore {
     /// Whether this store maintains the shared `display` table, which both the
     /// JSON-RPC and gRPC groups do.
     pub fn maintains_display(&self) -> bool {
-        self.serves(IndexGroup::JsonRpc) || self.serves(IndexGroup::Grpc)
+        schema::maintains_display(&self.groups)
     }
 
     /// Fails when no index group that keeps the `display` table is enabled.

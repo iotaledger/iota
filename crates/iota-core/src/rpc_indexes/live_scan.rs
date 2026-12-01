@@ -327,6 +327,9 @@ impl<'a> RpcIndexesPartitionIndexer<'a> {
             if let Some((key, info)) = try_create_package_version_info(object) {
                 self.buffers.package_version.insert(&key, &info)?;
             }
+        }
+        // `display` is shared by both API groups, unlike `package_version`.
+        if super::schema::maintains_display(self.groups) {
             if let Some((key, info)) = try_create_display_index_info_from_object(object) {
                 merge_display_into(&mut self.display_metadata.lock(), key, info);
             }

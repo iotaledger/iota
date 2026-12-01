@@ -2883,6 +2883,38 @@ async fn test_restore_builds_the_same_live_state_as_the_rebuild() {
     }
 }
 
+/// The restore/rebuild live-object scan seeds the shared display table for a
+/// JSON-RPC-only store, not just a gRPC one.
+#[tokio::test]
+async fn test_restore_seeds_display_for_a_jsonrpc_only_store() {
+    let dir = iota_common::tempdir();
+    let owner = iota_types::base_types::dbg_addr(1);
+    let gas_object = Object::new_gas_with_balance_and_owner_for_testing(100, owner);
+    let displayed_type: StructTag = "0x2::hero::Hero".parse().unwrap();
+    let display = display_object(&displayed_type, &[("name", "{name}")], 1);
+    let objects = [gas_object, display];
+    // A store serving only the JSON-RPC group, with no gRPC group.
+    let groups = BTreeSet::from([IndexGroup::JsonRpc]);
+
+    let restored_dir = dir.path().join("restored");
+    let restorer =
+        RpcIndexesRestorer::open(restored_dir.clone(), groups.clone(), NonZeroUsize::MIN).unwrap();
+    for object in &objects {
+        let mut partition = restorer.partition_indexer();
+        partition.index_object(object).unwrap();
+        partition.finish().unwrap();
+    }
+    restorer.finalize(0).await.unwrap();
+    let restored = RpcIndexesStore::new_without_init(restored_dir, None, groups);
+
+    assert_eq!(
+        restored.get_display_fields(&displayed_type).unwrap(),
+        Some(vec![("name".to_string(), "{name}".to_string())]),
+        "the restore live-object scan must seed the shared display index for a \
+         JSON-RPC-only store"
+    );
+}
+
 /// A gRPC store that predates the display table seeds it once from the live
 /// `Display<T>` objects, without a full re-index, and records that it has.
 #[tokio::test]

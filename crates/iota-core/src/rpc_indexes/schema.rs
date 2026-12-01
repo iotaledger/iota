@@ -53,6 +53,13 @@ pub enum IndexGroup {
     Grpc,
 }
 
+/// Whether a store serving `groups` maintains the shared `display` table. Both
+/// the JSON-RPC and gRPC groups do, so every write path that fills `display`
+/// gates on this rather than on a single group.
+pub(super) fn maintains_display(groups: &BTreeSet<IndexGroup>) -> bool {
+    groups.contains(&IndexGroup::JsonRpc) || groups.contains(&IndexGroup::Grpc)
+}
+
 /// A singleton stored in the `meta` table.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct MetadataInfo {
