@@ -21,7 +21,7 @@ use iota_grpc_types::{
             self as grpc_tx_service, ExecuteTransactionItem, ExecuteTransactionResult,
             ExecuteTransactionsRequest, ExecuteTransactionsResponse, SimulateTransactionsRequest,
             SimulateTransactionsResponse, ViewFunctionCallsRequest, ViewFunctionCallsResponse,
-            execute_transaction_result, simulate_transaction_result, view_function_call_result,
+            execute_transaction_result, view_function_call_result,
         },
     },
 };
@@ -107,25 +107,13 @@ impl grpc_tx_service::transaction_execution_service_server::TransactionExecution
         let response = simulate::simulate_transactions(
             &self.reader,
             &self.executor,
+            tally_handle.as_ref(),
             &self.config,
             request.into_inner(),
         )
         .await
         .map(Response::new)
         .map_err(tonic::Status::from)?;
-        // Each batch item is invisible to the transport-level traffic control:
-        // account for every item so a batch is charged per item, and its
-        // embedded per-item errors feed the error policy.
-        if let Some(tally_handle) = &tally_handle {
-            tally_handle.tally_items(response.get_ref().transaction_results.iter().map(|result| {
-                match &result.result {
-                    Some(simulate_transaction_result::Result::Error(error)) => {
-                        tonic::Code::from(error.code)
-                    }
-                    _ => tonic::Code::Ok,
-                }
-            }));
-        }
         Ok(append_info_headers!(response, self.reader.clone()))
     }
 
@@ -137,6 +125,7 @@ impl grpc_tx_service::transaction_execution_service_server::TransactionExecution
         let response = view::view_function_calls(
             &self.reader,
             &self.executor,
+            tally_handle.as_ref(),
             &self.builder_client,
             &self.config,
             request.into_inner(),
@@ -144,19 +133,6 @@ impl grpc_tx_service::transaction_execution_service_server::TransactionExecution
         .await
         .map(Response::new)
         .map_err(tonic::Status::from)?;
-        // Each batch item is invisible to the transport-level traffic control:
-        // account for every item so a batch is charged per item, and its
-        // embedded per-item errors feed the error policy.
-        if let Some(tally_handle) = &tally_handle {
-            tally_handle.tally_items(response.get_ref().call_results.iter().map(|result| {
-                match &result.result {
-                    Some(view_function_call_result::Result::Error(error)) => {
-                        tonic::Code::from(error.code)
-                    }
-                    _ => tonic::Code::Ok,
-                }
-            }));
-        }
         Ok(append_info_headers!(response, self.reader.clone()))
     }
 }

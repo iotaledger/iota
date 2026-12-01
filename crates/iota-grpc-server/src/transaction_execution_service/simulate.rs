@@ -14,7 +14,7 @@ use iota_grpc_types::{
         transaction_execution_service::{
             ExecutionError, SimulateTransactionItem, SimulateTransactionResult,
             SimulateTransactionsRequest, SimulateTransactionsResponse, SimulatedTransaction,
-            simulate_transaction_item::TransactionCheckModes,
+            simulate_transaction_item::TransactionCheckModes, simulate_transaction_result,
         },
     },
 };
@@ -28,8 +28,9 @@ use iota_types::{
 
 use super::TransactionReadSource;
 use crate::{
-    error::RpcError, merge::Merge, transaction_execution_service::CommandResultsReadSource,
-    types::GrpcReader, validation::validate_read_mask,
+    error::RpcError, merge::Merge, traffic_control::TallyHandle,
+    transaction_execution_service::CommandResultsReadSource, types::GrpcReader,
+    validation::validate_read_mask,
 };
 
 /// Simulate a batch of transactions.
@@ -124,6 +125,7 @@ use crate::{
 pub async fn simulate_transactions(
     reader: &Arc<GrpcReader>,
     executor: &Arc<dyn TransactionExecutor>,
+    tally_handle: Option<&TallyHandle>,
     config: &iota_config::node::GrpcApiConfig,
     request: SimulateTransactionsRequest,
 ) -> Result<SimulateTransactionsResponse, RpcError> {
@@ -146,6 +148,18 @@ pub async fn simulate_transactions(
                     SimulateTransactionResult::default().with_error(error.into_status_proto())
                 }
             };
+        // Each item is invisible to the transport-level traffic control: tally
+        // each one as it ends, so that a batch is charged per item, its per-item
+        // errors feed the error policy, and the items that ended count also when
+        // the request is cut short.
+        if let Some(tally_handle) = tally_handle {
+            tally_handle.tally_item(match &result.result {
+                Some(simulate_transaction_result::Result::Error(error)) => {
+                    tonic::Code::from(error.code)
+                }
+                _ => tonic::Code::Ok,
+            });
+        }
         transaction_results.push(result);
     }
 
