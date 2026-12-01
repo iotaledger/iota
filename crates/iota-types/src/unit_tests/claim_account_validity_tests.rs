@@ -27,9 +27,7 @@ use crate::{
 /// bounds on a claim's cost that it needs.
 fn config() -> ProtocolConfig {
     let mut config = ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Unknown);
-    config.set_claim_account_max_computation_units_for_testing(5_000);
-    config.set_claim_account_storage_bytes_bound_for_testing(2_000);
-    config.set_enable_claim_account_transaction_for_testing(true);
+    config.enable_claim_account_for_testing();
     config
 }
 

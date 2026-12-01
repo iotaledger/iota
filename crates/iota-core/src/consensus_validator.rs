@@ -1227,10 +1227,10 @@ mod tests {
         ProtocolConfig::apply_overrides_for_testing(move |_, mut config| {
             config.set_enable_validator_attestation_for_testing(false);
             if enabled {
-                config.set_claim_account_max_computation_units_for_testing(5_000);
-                config.set_claim_account_storage_bytes_bound_for_testing(2_000);
+                config.enable_claim_account_for_testing();
+            } else {
+                config.set_enable_claim_account_transaction_for_testing(false);
             }
-            config.set_enable_claim_account_transaction_for_testing(enabled);
             config
         })
     }

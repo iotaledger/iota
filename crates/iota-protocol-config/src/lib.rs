@@ -4861,6 +4861,14 @@ impl ProtocolConfig {
         self.feature_flags
             .reject_plain_signatures_for_explicit_accounts = val;
     }
+
+    /// Turns `ClaimAccount` on, together with the bounds on a claim's cost
+    /// that it requires, set to values for tests.
+    pub fn enable_claim_account_for_testing(&mut self) {
+        self.set_claim_account_max_computation_units_for_testing(5_000);
+        self.set_claim_account_storage_bytes_bound_for_testing(2_000);
+        self.set_enable_claim_account_transaction_for_testing(true);
+    }
 }
 
 type OverrideFn = dyn Fn(ProtocolVersion, ProtocolConfig) -> ProtocolConfig + Send + Sync;
@@ -5654,9 +5662,7 @@ mod test {
     )]
     fn claim_account_without_smart_accounts_is_rejected() {
         let mut config = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
-        config.set_claim_account_max_computation_units_for_testing(5_000);
-        config.set_claim_account_storage_bytes_bound_for_testing(2_000);
-        config.set_enable_claim_account_transaction_for_testing(true);
+        config.enable_claim_account_for_testing();
         config.set_enable_smart_accounts_for_testing(false);
         config.enable_claim_account_transaction();
     }
@@ -5670,9 +5676,7 @@ mod test {
     )]
     fn claim_account_without_pcool_flow_is_rejected() {
         let mut config = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
-        config.set_claim_account_max_computation_units_for_testing(5_000);
-        config.set_claim_account_storage_bytes_bound_for_testing(2_000);
-        config.set_enable_claim_account_transaction_for_testing(true);
+        config.enable_claim_account_for_testing();
         config.set_enable_pcool_flow_for_testing(false);
         config.enable_claim_account_transaction();
     }
@@ -5684,9 +5688,7 @@ mod test {
     #[should_panic(expected = "requires reject_plain_signatures_for_explicit_accounts to be set")]
     fn claim_account_without_rejecting_plain_signatures_is_rejected() {
         let mut config = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
-        config.set_claim_account_max_computation_units_for_testing(5_000);
-        config.set_claim_account_storage_bytes_bound_for_testing(2_000);
-        config.set_enable_claim_account_transaction_for_testing(true);
+        config.enable_claim_account_for_testing();
         config.set_reject_plain_signatures_for_explicit_accounts_for_testing(false);
         config.enable_claim_account_transaction();
     }

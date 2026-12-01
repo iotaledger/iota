@@ -1272,9 +1272,7 @@ async fn test_plain_signature_for_a_claimed_address_is_rejected() {
 #[cfg(msim)]
 fn enable_claim_account() -> iota_protocol_config::OverrideGuard {
     iota_protocol_config::ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-        config.set_claim_account_max_computation_units_for_testing(5_000);
-        config.set_claim_account_storage_bytes_bound_for_testing(2_000);
-        config.set_enable_claim_account_transaction_for_testing(true);
+        config.enable_claim_account_for_testing();
         config
     })
 }
@@ -1719,6 +1717,8 @@ async fn test_claims_sent_to_two_validators_keep_one() {
 /// plain-signed transfer of the address is submitted to another: the claim
 /// always executes, and the transfer either executes on every node or on none,
 /// as post-consensus validation kept it before the claim or dropped it after.
+/// A transfer that executes is in its claim's consensus commit or in an
+/// earlier one.
 #[cfg(msim)]
 #[sim_test]
 async fn test_claim_racing_a_plain_signed_transfer_has_one_outcome_on_every_node() {
@@ -1775,14 +1775,71 @@ async fn test_claim_racing_a_plain_signed_transfer_has_one_outcome_on_every_node
     .unwrap();
     assert!(effects.iter().all(|effects| effects.status().is_success()));
     wait_for_checkpoints(&test_cluster, 10).await;
-    for (_, transfer) in &pairs {
+    let commits = consensus_commits(&test_cluster);
+    for (claim, transfer) in &pairs {
         let executed = executed_on_every_node(&test_cluster, *transfer.digest());
         assert!(
             executed.iter().all(|on_node| *on_node == executed[0]),
             "transfer {}: {executed:?}",
             transfer.digest()
         );
+        // Checkpoints keep the order of commits but not the consensus order
+        // inside one, so only a transfer in a later commit than its claim is
+        // known to be sequenced after it.
+        if executed[0] {
+            assert!(
+                commits[transfer.digest()] <= commits[claim.digest()],
+                "transfer {} executed, but it is in a later commit than its claim",
+                transfer.digest()
+            );
+        }
     }
+}
+
+/// The consensus commit of each transaction in the fullnode's checkpoints,
+/// numbered in commit order. A checkpoint lists each commit's consensus commit
+/// prologue first and then the commit's other transactions, sorted by digest
+/// rather than in consensus order.
+#[cfg(msim)]
+fn consensus_commits(
+    test_cluster: &test_cluster::TestCluster,
+) -> std::collections::HashMap<iota_sdk_types::TransactionDigest, u64> {
+    use iota_types::transaction::TransactionAPI;
+
+    test_cluster.fullnode_handle.iota_node.with(|node| {
+        let state = node.state();
+        let store = state.get_checkpoint_store();
+        let highest = store
+            .get_highest_executed_checkpoint_seq_number()
+            .unwrap()
+            .expect("the fullnode executed checkpoints");
+        let mut commit = 0;
+        let mut commits = std::collections::HashMap::new();
+        for sequence_number in 0..=highest {
+            let checkpoint = store
+                .get_checkpoint_by_sequence_number(sequence_number)
+                .unwrap()
+                .expect("the fullnode holds the checkpoints it executed");
+            let contents = store
+                .get_checkpoint_contents(&checkpoint.contents_digest)
+                .unwrap()
+                .expect("the fullnode holds the contents of its checkpoints");
+            for digests in contents.transactions() {
+                let transaction = state
+                    .get_transaction_cache_reader()
+                    .get_transaction_block(&digests.transaction)
+                    .expect("the fullnode holds the transactions of its checkpoints");
+                if matches!(
+                    transaction.data().transaction().kind(),
+                    iota_sdk_types::TransactionKind::ConsensusCommitPrologueV1(_)
+                ) {
+                    commit += 1;
+                }
+                commits.insert(digests.transaction, commit);
+            }
+        }
+        commits
+    })
 }
 
 /// After a claim executed, a validator that skips its admission checks puts a

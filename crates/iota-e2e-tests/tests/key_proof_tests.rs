@@ -589,9 +589,7 @@ async fn claimed_account_rotates_its_key_and_sends_with_the_new_one() {
 #[cfg(msim)]
 fn enable_claim_account() -> iota_protocol_config::OverrideGuard {
     ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-        config.set_claim_account_max_computation_units_for_testing(5_000);
-        config.set_claim_account_storage_bytes_bound_for_testing(2_000);
-        config.set_enable_claim_account_transaction_for_testing(true);
+        config.enable_claim_account_for_testing();
         config
     })
 }
