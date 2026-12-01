@@ -1276,19 +1276,33 @@ mod tests {
                 "Invalid admin request: Threshold 1000000001 exceeds the maximum of 1000000000\n"
             )
         );
-        let current = state
-            .traffic_controller
-            .as_ref()
-            .expect("the policy config is set")
-            .get_current_state();
+        let (status, body) =
+            send_to_traffic_control_router(&state, "GET", "/traffic-control").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let status: TrafficControlStatus = serde_json::from_str(&body).unwrap();
         assert_eq!(
             (
-                current.response_items_threshold,
-                current.response_items_enabled,
-                current.rendered_fields_threshold,
-                current.rendered_fields_enabled,
+                status.response_items_threshold,
+                status.response_items_enabled,
+                status.rendered_fields_threshold,
+                status.rendered_fields_enabled,
             ),
             (Some(2000), Some(true), Some(1000), Some(false))
+        );
+        // A limit that is off has no threshold in the config.
+        let (status, body) =
+            send_to_traffic_control_router(&state, "GET", "/traffic-control/config").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let config: PolicyConfig = serde_json::from_str(&body).unwrap();
+        let PolicyType::FreqThreshold(spam) = config.spam_policy_type else {
+            panic!("the spam policy rate limits: {body}");
+        };
+        assert_eq!(
+            (
+                spam.response_items_threshold,
+                spam.rendered_fields_threshold
+            ),
+            (Some(2000), None)
         );
     }
 
