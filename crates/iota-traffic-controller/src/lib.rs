@@ -305,6 +305,10 @@ impl TrafficController {
         let (connection_blocklist_ttl_sec, proxy_blocklist_ttl_sec) =
             self.client_access.blocklist_ttls_sec();
         let rules = self.client_access.access_rules();
+        let [
+            (response_items_threshold, response_items_enabled),
+            (rendered_fields_threshold, rendered_fields_enabled),
+        ] = self.count_limits();
         TrafficControlStatus {
             error_threshold: self.policies.error.client_threshold(),
             spam_threshold: self.policies.spam.client_threshold(),
@@ -321,13 +325,18 @@ impl TrafficController {
                     burst_gas: limit.burst_gas,
                 }
             }),
+            response_items_threshold,
+            response_items_enabled,
+            rendered_fields_threshold,
+            rendered_fields_enabled,
         }
     }
 
     /// The settings in force in the shape of `policy-config`: the config the
     /// node started with, with every change the admin API made since. The
     /// simulation `burst-gas` is the configured one, also when the node raises
-    /// it to the computation limit of one transaction.
+    /// it to the computation limit of one transaction. A count limit that is
+    /// off has no threshold, also when the node started with one.
     pub fn runtime_policy_config(&self) -> PolicyConfig {
         let mut config = PolicyConfig::clone(&self.policy_config);
         let (connection_blocklist_ttl_sec, proxy_blocklist_ttl_sec) =
@@ -341,7 +350,11 @@ impl TrafficController {
         ] {
             match (policy_type, policy.client_threshold()) {
                 (PolicyType::FreqThreshold(freq), Some(threshold)) => {
-                    freq.client_threshold = threshold
+                    freq.client_threshold = threshold;
+                    freq.response_items_threshold =
+                        threshold_in_force(policy.count_limit_settings(CountLimit::ResponseItems));
+                    freq.rendered_fields_threshold =
+                        threshold_in_force(policy.count_limit_settings(CountLimit::RenderedFields));
                 }
                 (PolicyType::TestNConnIP(count), Some(threshold)) => *count = threshold,
                 _ => {}
@@ -5743,6 +5756,70 @@ mod tests {
                 controller.blocklist(10),
                 BlockedClients::default(),
                 "{limit:?}"
+            );
+        }
+    }
+
+    /// The status and the runtime config show the count limits in force. A
+    /// limit that is off has no threshold in the runtime config, also one
+    /// that the node started with, so that a saved config does what the node
+    /// does now.
+    #[tokio::test]
+    async fn the_status_and_the_runtime_config_show_the_count_limits_in_force() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            spam_policy_type: PolicyType::FreqThreshold(FreqThresholdConfig {
+                client_threshold: 100,
+                response_items_threshold: Some(2000),
+                rendered_fields_threshold: Some(3000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        controller
+            .admin_reconfigure(TrafficControlReconfigParams {
+                response_items_enabled: Some(false),
+                rendered_fields_threshold: Some(4000),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let status = controller.status();
+        assert_eq!(
+            (
+                status.response_items_threshold,
+                status.response_items_enabled,
+                status.rendered_fields_threshold,
+                status.rendered_fields_enabled,
+            ),
+            (Some(2000), Some(false), Some(4000), Some(true))
+        );
+        let config = controller.runtime_policy_config();
+        let PolicyType::FreqThreshold(spam) = &config.spam_policy_type else {
+            panic!("the spam policy rate limits");
+        };
+        assert_eq!(
+            (
+                spam.client_threshold,
+                spam.response_items_threshold,
+                spam.rendered_fields_threshold,
+            ),
+            (100, None, Some(4000))
+        );
+
+        for spam_policy_type in [PolicyType::NoOp, PolicyType::TestNConnIP(5)] {
+            let status = TrafficController::init_for_test(PolicyConfig {
+                spam_policy_type,
+                ..Default::default()
+            })
+            .status();
+            assert_eq!(
+                (
+                    status.response_items_threshold,
+                    status.response_items_enabled,
+                    status.rendered_fields_threshold,
+                    status.rendered_fields_enabled,
+                ),
+                (None, None, None, None)
             );
         }
     }
