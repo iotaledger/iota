@@ -5976,15 +5976,20 @@ enum StaleOutcome {
     NotExecuted(iota_types::messages_grpc::TxStatusUpdate),
 }
 
-/// What [`run_stale_smart_account_transactions()`] leaves to check.
+/// What [`run_stale_smart_account_transactions()`] and
+/// [`run_stale_smart_account_transactions_recorded_at_the_old_version()`]
+/// leave to check.
 #[cfg(msim)]
 struct StaleRun {
     test_env: TestEnvironment,
-    /// The validator whose view was behind, which admitted the transactions.
-    paused_validator: AuthorityName,
+    /// The validator the transactions were submitted to.
+    validator: AuthorityName,
     rgp: u64,
     /// Each transaction's digest and outcome, in the order they were given.
     outcomes: Vec<(iota_sdk_types::TransactionDigest, StaleOutcome)>,
+    /// The protocol config overrides the cluster was built with. Declared
+    /// after `test_env`, so they stay in force until the cluster is dropped.
+    _protocol_overrides: test_cluster::ProtocolEnvOverride,
 }
 
 #[cfg(msim)]
@@ -6004,7 +6009,7 @@ impl StaleRun {
     /// transaction signed with the old key fails after `rotation`, and charged
     /// the account `units` computation units at a gas price of
     /// `gas_price_factor` times the reference gas price, of which only the
-    /// part at the reference gas price is burned. Also asserts that the paused
+    /// part at the reference gas price is burned. Also asserts that the
     /// validator built the checkpoint holding it, and that its attestation is
     /// recorded valid.
     async fn assert_account_charged(
@@ -6019,15 +6024,11 @@ impl StaleRun {
         assert_account_paid(effects, units, gas_price_factor, self.rgp);
         assert_validator_built_the_certified_checkpoint(
             &self.test_env.test_cluster,
-            &self.paused_validator,
+            &self.validator,
             digest,
         )
         .await;
-        assert_attestation_recorded_valid(
-            &self.test_env.test_cluster,
-            &self.paused_validator,
-            digest,
-        );
+        assert_attestation_recorded_valid(&self.test_env.test_cluster, &self.validator, digest);
     }
 }
 
@@ -6051,7 +6052,7 @@ const LARGE_OBJECT_CHUNK_SIZE: usize = 16_000;
 #[cfg(msim)]
 const LARGE_OBJECT_CHUNKS: u64 = 15;
 /// The gas budget of the transaction that freezes the `LargeObject`s. Storing
-/// one costs about 1 IOTA.
+/// one costs about 1.8 IOTA, so this covers about 20.
 #[cfg(msim)]
 const FREEZE_LARGE_OBJECTS_GAS_BUDGET: u64 = 40_000_000_000;
 
@@ -6075,9 +6076,9 @@ const FREEZE_LARGE_OBJECTS_GAS_BUDGET: u64 = 40_000_000_000;
 ///
 /// Staging: execution on one validator is paused before the rotation executes
 /// there, so that validator still admits transactions signed with the old
-/// key. Execution resumes once each transaction the validator submitted to
-/// consensus has executed on the others, or after 30 seconds, when one was
-/// dropped after consensus.
+/// key. Execution resumes once the fullnode has executed each transaction the
+/// validator submitted to consensus. Panics if one does not execute there
+/// within 60 seconds.
 #[cfg(msim)]
 async fn run_stale_smart_account_transactions(
     rotation: Rotation,
@@ -6094,7 +6095,7 @@ async fn run_stale_smart_account_transactions(
     telemetry_subscribers::init_for_testing();
     let client_ip = SocketAddr::new([127, 0, 0, 1].into(), 0);
 
-    let _attestation = override_validator_attestation(attestation);
+    let protocol_overrides = override_validator_attestation(attestation);
     let mut test_env = TestEnvironment::with_cluster(
         TestClusterBuilder::new()
             .with_epoch_duration_ms(600_000)
@@ -6209,8 +6210,7 @@ async fn run_stale_smart_account_transactions(
     }
 
     // The others execute a submitted transaction and certify its checkpoint,
-    // which the fullnode then executes, unless it is dropped after consensus,
-    // hence the time limit.
+    // which the fullnode then executes.
     let executed_on_the_fullnode = |digest: &iota_sdk_types::TransactionDigest| {
         test_env
             .test_cluster
@@ -6224,7 +6224,7 @@ async fn run_stale_smart_account_transactions(
                     .is_some()
             })
     };
-    let _all_executed = tokio::time::timeout(Duration::from_secs(30), async {
+    let all_executed = tokio::time::timeout(Duration::from_secs(60), async {
         while !answers.iter().all(|(digest, update)| {
             !matches!(
                 update,
@@ -6238,6 +6238,9 @@ async fn run_stale_smart_account_transactions(
 
     paused.store(false, Ordering::SeqCst);
     clear_fail_point("transaction_execution_delay");
+    all_executed.expect(
+        "the fullnode must execute each transaction the paused validator submitted within 60s",
+    );
     let mut outcomes = Vec::with_capacity(answers.len());
     for (digest, update) in answers {
         let outcome = if executed_on_the_fullnode(&digest) {
@@ -6250,9 +6253,10 @@ async fn run_stale_smart_account_transactions(
 
     Ok(StaleRun {
         test_env,
-        paused_validator,
+        validator: paused_validator,
         rgp,
         outcomes,
+        _protocol_overrides: protocol_overrides,
     })
 }
 
@@ -6322,7 +6326,7 @@ async fn stale_smart_account_tx_without_attestation_charges_nobody() -> Result<(
     );
     assert_validator_built_the_certified_checkpoint(
         &run.test_env.test_cluster,
-        &run.paused_validator,
+        &run.validator,
         digest,
     )
     .await;
@@ -6454,8 +6458,7 @@ async fn attested_stale_smart_account_tx_with_large_inputs_charges_their_reads()
 /// version, and each submitted to the same validator, which records the old
 /// account version. The first is submitted `wait` after the rotation.
 /// `freshness_window_commits` overrides `attestation_freshness_window_commits`
-/// when given. Returns the environment, the validator, and the digest and
-/// effects of each transaction.
+/// when given. Returns once every validator has executed each transaction.
 ///
 /// Simulator only, because the faulty validator acts through fail points.
 #[cfg(msim)]
@@ -6463,11 +6466,7 @@ async fn run_stale_smart_account_transactions_recorded_at_the_old_version(
     count: usize,
     freshness_window_commits: Option<u64>,
     wait: std::time::Duration,
-) -> anyhow::Result<(
-    TestEnvironment,
-    AuthorityName,
-    Vec<(iota_sdk_types::TransactionDigest, TransactionEffects)>,
-)> {
+) -> anyhow::Result<StaleRun> {
     use iota_types::messages_grpc::TxStatusUpdate;
     use test_cluster::ProtocolEnvOverride;
 
@@ -6487,7 +6486,7 @@ async fn run_stale_smart_account_transactions_recorded_at_the_old_version(
             window,
         ));
     }
-    let _overrides = ProtocolEnvOverride::new(&overrides);
+    let protocol_overrides = ProtocolEnvOverride::new(&overrides);
     let test_env = TestEnvironment::with_cluster(
         TestClusterBuilder::new()
             .with_epoch_duration_ms(600_000)
@@ -6505,7 +6504,6 @@ async fn run_stale_smart_account_transactions_recorded_at_the_old_version(
     let sender: Address = account.object_id.into();
     let rgp = test_env.test_cluster.get_reference_gas_price().await;
 
-    // The rotation executes on every validator.
     let rotate_gas = test_env
         .test_cluster
         .fund_address_and_return_gas(rgp, Some(20_000_000_000), sender)
@@ -6522,14 +6520,12 @@ async fn run_stale_smart_account_transactions_recorded_at_the_old_version(
         .await?;
     tokio::time::sleep(wait).await;
 
-    // Each transaction is paid by the gas coin at the version the previous
-    // one left it at.
     let attestor = test_env.test_cluster.get_validator_pubkeys()[0];
     let mut gas = test_env
         .test_cluster
         .fund_address_and_return_gas(rgp, Some(STALE_GAS_COIN_BALANCE), sender)
         .await;
-    let mut executed = Vec::with_capacity(count);
+    let mut outcomes = Vec::with_capacity(count);
     for _ in 0..count {
         let tx_data = craft_smart_account_gas_transfer(sender, gas, rgp, &[])?;
         let sig = builtin_sig_for_keypair(&old_kp, &tx_data, account)?;
@@ -6553,11 +6549,18 @@ async fn run_stale_smart_account_transactions_recorded_at_the_old_version(
             "the validator must attest and submit the transaction, got {updates:?}"
         );
         let effects = wait_for_fullnode_effects(&test_env.test_cluster, digest).await?;
+        wait_for_every_validator_to_execute(&test_env.test_cluster, digest).await?;
         gas = *effects.gas_object().reference();
-        executed.push((digest, effects));
+        outcomes.push((digest, StaleOutcome::Executed(effects)));
     }
 
-    Ok((test_env, attestor, executed))
+    Ok(StaleRun {
+        test_env,
+        validator: attestor,
+        rgp,
+        outcomes,
+        _protocol_overrides: protocol_overrides,
+    })
 }
 
 /// [`run_stale_smart_account_transactions_recorded_at_the_old_version()`] with
@@ -6570,18 +6573,17 @@ async fn run_stale_smart_account_transactions_recorded_at_the_old_version(
 #[sim_test]
 async fn stale_smart_account_txs_recorded_at_the_old_version_charge_account_each_time()
 -> Result<(), anyhow::Error> {
-    let (test_env, attestor, executed) =
-        run_stale_smart_account_transactions_recorded_at_the_old_version(
-            3,
-            None,
-            std::time::Duration::ZERO,
-        )
-        .await?;
-    let rgp = test_env.test_cluster.get_reference_gas_price().await;
-    for (digest, effects) in &executed {
+    let run = run_stale_smart_account_transactions_recorded_at_the_old_version(
+        3,
+        None,
+        std::time::Duration::ZERO,
+    )
+    .await?;
+    for index in 0..run.outcomes.len() {
+        let (digest, effects) = run.executed(index);
         assert_failed_authentication_after(Rotation::PublicKey, effects);
-        assert_account_paid(effects, GAS_ROUNDING_STEP, 1, rgp);
-        assert_attestation_recorded_valid(&test_env.test_cluster, &attestor, digest);
+        assert_account_paid(effects, GAS_ROUNDING_STEP, 1, run.rgp);
+        assert_attestation_recorded_valid(&run.test_env.test_cluster, &run.validator, digest);
     }
 
     Ok(())
@@ -6599,22 +6601,20 @@ async fn stale_smart_account_tx_recorded_at_the_old_version_after_the_window_cha
 -> Result<(), anyhow::Error> {
     use iota_sdk_types::GasCostSummary;
 
-    let (test_env, _, executed) = run_stale_smart_account_transactions_recorded_at_the_old_version(
+    let run = run_stale_smart_account_transactions_recorded_at_the_old_version(
         1,
         Some(10),
         std::time::Duration::from_secs(10),
     )
     .await?;
-    let [(digest, effects)] = executed.as_slice() else {
-        panic!("one transaction must execute, got {executed:?}");
-    };
+    let (digest, effects) = run.executed(0);
     assert_failed_authentication_after(Rotation::PublicKey, effects);
     assert_eq!(
         effects.gas_cost_summary(),
         &GasCostSummary::default(),
         "nobody may be charged for a refuted attestation"
     );
-    assert_attestation_recorded_refuted(&test_env.test_cluster, digest);
+    assert_attestation_recorded_refuted(&run.test_env.test_cluster, digest);
 
     Ok(())
 }
@@ -6721,6 +6721,30 @@ async fn wait_for_fullnode_effects(
     .expect("the fullnode must execute the transaction within 60s")?;
 
     Ok(effects.remove(0))
+}
+
+/// Waits up to 60 seconds for every validator to execute the transaction
+/// `digest`.
+#[cfg(msim)]
+async fn wait_for_every_validator_to_execute(
+    test_cluster: &TestCluster,
+    digest: iota_sdk_types::TransactionDigest,
+) -> anyhow::Result<()> {
+    for handle in test_cluster.all_validator_handles() {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            handle.with_async(|node| async move {
+                node.state()
+                    .get_transaction_cache_reader()
+                    .try_notify_read_executed_effects("", &[digest])
+                    .await
+            }),
+        )
+        .await
+        .expect("every validator must execute the transaction within 60s")?;
+    }
+
+    Ok(())
 }
 
 /// Asserts that `effects` are those of a transaction that failed its Move
