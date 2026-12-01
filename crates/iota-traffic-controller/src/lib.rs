@@ -1352,6 +1352,47 @@ mod tests {
         assert!(check_request_forwarded_for_client(&controller).is_err());
     }
 
+    /// Under dry run a deny rule or a block of a forwarder is counted, and its
+    /// own requests are served. They are not tallied and reserve no gas, as
+    /// enforcement never tallies them, so a busy forwarder gets no policy
+    /// block that renews itself.
+    #[tokio::test]
+    async fn under_dry_run_the_own_requests_of_a_refused_forwarder_are_not_tallied_and_have_no_gas_limit()
+     {
+        for manual_block in [false, true] {
+            let mut policy_config = policy_config_with_a_forwarder(true);
+            if !manual_block {
+                policy_config.access_rules.deny = vec![FORWARDER.to_string()];
+            }
+            policy_config.simulation_gas_limit = Some(SimulationGasLimitConfig {
+                gas_per_sec: 1,
+                burst_gas: 100,
+            });
+            let controller = TrafficController::init_for_test(policy_config);
+            controller.set_max_simulation_computation(100);
+            if manual_block {
+                controller
+                    .block_client_manually(&FORWARDER.to_string(), 300)
+                    .unwrap();
+            }
+            for _ in 0..3 {
+                let forwarder = controller
+                    .resolve_forwarded_client_and_check(Some(FORWARDER), &http::HeaderMap::new())
+                    .expect("dry run serves the forwarder");
+                assert!(forwarder.is_allowed(), "manual block: {manual_block}");
+                assert!(matches!(forwarder.reserve_simulation_gas(), Ok(None)));
+                forwarder.tally(Weight::one(), None);
+            }
+            assert_eq!(controller.metrics.tallies.get(), 0);
+            let refusals = if manual_block {
+                &controller.metrics.num_dry_run_blocked_requests
+            } else {
+                &controller.metrics.num_dry_run_deny_rule_requests
+            };
+            assert_eq!(refusals.get(), 3);
+        }
+    }
+
     /// A service behind a proxy on its host names the proxy, `127.0.0.1`,
     /// which the fullnode lists as a forwarder. Such a request is the
     /// forwarder's own, and it is limited like the request of any client.
