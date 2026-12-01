@@ -2663,7 +2663,8 @@ mod tests {
     }
 
     /// A network cannot be both allowed and denied, however the request
-    /// writes it, and a rejected request changes no rule.
+    /// writes it. The refusal names the list to remove the network from first,
+    /// and changes no rule.
     #[tokio::test]
     async fn the_admin_api_rejects_a_network_that_the_other_list_holds() {
         let controller = TrafficController::init_for_test(PolicyConfig {
@@ -2675,19 +2676,31 @@ mod tests {
             dry_run: false,
             ..Default::default()
         });
-        for (list, rule, held) in [
-            (AccessRuleList::Deny, "10.0.0.0/24", "10.0.0.0/24"),
-            (AccessRuleList::Deny, "::ffff:10.0.0.0/120", "10.0.0.0/24"),
-            (AccessRuleList::Allow, "192.0.2.7/32", "192.0.2.7/32"),
-            (AccessRuleList::Allow, "::ffff:192.0.2.7", "192.0.2.7/32"),
+        let refusal_to_deny = "Cannot add 10.0.0.0/24 to the deny rules: the allow rules hold it. \
+                               Remove it from the allow rules first.";
+        let refusal_to_allow = "Cannot add 192.0.2.7/32 to the allow rules: the deny rules hold \
+                                it. Remove it from the deny rules first.";
+        for (list, rule, refusal) in [
+            (AccessRuleList::Deny, "10.0.0.0/24", refusal_to_deny),
+            (AccessRuleList::Deny, "::ffff:10.0.0.0/120", refusal_to_deny),
+            (AccessRuleList::Allow, "192.0.2.7/32", refusal_to_allow),
+            (AccessRuleList::Allow, "::ffff:192.0.2.7", refusal_to_allow),
         ] {
             let Err(IotaError::InvalidAdminRequest(message)) =
                 controller.add_access_rule(list, rule)
             else {
                 panic!("{list:?} {rule} must be rejected");
             };
-            assert!(message.contains(held), "{message}");
+            assert_eq!(message, format!("{rule:?}: {refusal}"));
         }
+        assert_eq!(
+            controller.access_rules(),
+            AccessRules {
+                allow: vec!["10.0.0.0/24".to_string()],
+                deny: vec!["192.0.2.7/32".to_string()],
+                ..Default::default()
+            }
+        );
         assert!(controller.check(&Some(CLIENT), &None).unwrap().is_allowed());
         assert_eq!(
             controller

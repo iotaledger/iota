@@ -1246,8 +1246,9 @@ mod tests {
         assert_eq!(rules.allow, ["198.51.100.0/24"]);
     }
 
-    /// An access rule for a network that the other list holds answers 400
-    /// with the network, however the request writes it, and changes no rule.
+    /// An access rule for a network that the other list holds answers 400,
+    /// however the request writes it, with the list to remove the network
+    /// from first, and changes no rule.
     #[tokio::test]
     async fn the_admin_router_rejects_a_network_that_the_other_access_rule_list_holds() {
         let state = authority(Some(PolicyConfig {
@@ -1259,19 +1260,24 @@ mod tests {
             ..Default::default()
         }))
         .await;
-        for (uri, held) in [
+        for (uri, answer) in [
             (
                 "/traffic-control/access-rules?list=deny&client=::ffff:198.51.100.0/120",
-                "198.51.100.0/24 is an allow rule already",
+                "Invalid admin request: \"::ffff:198.51.100.0/120\": Cannot add 198.51.100.0/24 to \
+                 the deny rules: the allow rules hold it. Remove it from the allow rules first.\n",
             ),
             (
                 "/traffic-control/access-rules?list=allow&client=::ffff:192.0.2.7",
-                "192.0.2.7/32 is a deny rule already",
+                "Invalid admin request: \"::ffff:192.0.2.7\": Cannot add 192.0.2.7/32 to the allow \
+                 rules: the deny rules hold it. Remove it from the deny rules first.\n",
             ),
         ] {
             let (status, body) = send_to_traffic_control_router(&state, "POST", uri).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
-            assert!(body.contains(held), "{uri}: {body}");
+            assert_eq!(
+                (status, body.as_str()),
+                (StatusCode::BAD_REQUEST, answer),
+                "{uri}"
+            );
         }
         let (status, body) =
             send_to_traffic_control_router(&state, "GET", "/traffic-control/access-rules").await;

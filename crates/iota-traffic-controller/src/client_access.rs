@@ -645,17 +645,18 @@ impl ClientAccessManager {
     /// Adds `rule` to `list`, and returns whether it was not there already.
     /// The next check applies it. Drops the block of each client that an
     /// allow rule then decides for, and logs its unblock line. Rejects a rule
-    /// that the other list holds, and then changes nothing.
+    /// that the other list holds, and then changes nothing. The error names
+    /// the list to remove the rule from first.
     pub(crate) fn add_rule(&self, list: AccessRuleList, rule: IpNet) -> Result<bool, String> {
         self.update_rules(|rules| {
-            let (other_rules, other_rule) = match list {
-                AccessRuleList::Allow => (&rules.deny, "a deny rule"),
-                AccessRuleList::Deny => (&rules.allow, "an allow rule"),
+            let (list_name, other_rules, other_list_name) = match list {
+                AccessRuleList::Allow => ("allow", &rules.deny, "deny"),
+                AccessRuleList::Deny => ("deny", &rules.allow, "allow"),
             };
             if other_rules.contains(&rule) {
                 return Err(format!(
-                    "{rule} is {other_rule} already, and a network cannot be both an allow rule \
-                     and a deny rule"
+                    "Cannot add {rule} to the {list_name} rules: the {other_list_name} rules hold \
+                     it. Remove it from the {other_list_name} rules first."
                 ));
             }
             let rules = rules.list_mut(list);
