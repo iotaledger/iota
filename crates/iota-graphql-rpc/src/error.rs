@@ -151,7 +151,7 @@ impl From<IndexerError> for Error {
                 message,
                 oldest_available_checkpoint,
             },
-            IndexerError::ServerIsBusy(message) => Error::TooManyRequests(message),
+            IndexerError::ServerIsBusy { message, .. } => Error::TooManyRequests(message),
             _ => Error::Internal(e.to_string()),
         }
     }
@@ -175,8 +175,11 @@ mod tests {
     /// `TOO_MANY_REQUESTS` and the message of the fullnode.
     #[test]
     fn a_refusal_of_the_fullnode_reaches_the_client_as_a_refusal() {
-        let error =
-            Error::from(IndexerError::ServerIsBusy("Too many requests".to_string())).extend();
+        let error = Error::from(IndexerError::ServerIsBusy {
+            message: "Too many requests".to_string(),
+            retry_after_secs: None,
+        })
+        .extend();
         assert_eq!(error.message, "Too many requests");
         assert_eq!(
             error.extensions.unwrap().get("code"),
