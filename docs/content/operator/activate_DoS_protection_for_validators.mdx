@@ -300,11 +300,12 @@ A deny rule, `default_action=deny` or a block that the node adds at runtime appl
 - Listings print tables. With `--json`, the commands print JSON.
 - The changes print the answer of the node. `set` writes that answer to standard error, then prints the settings in force.
 - `set --default-action deny` shows the warning below and asks to confirm the change first. `--yes` skips the question.
-- The commands reach `http://127.0.0.1:1337` unless `--admin-url` names another address.
+- The commands reach `http://127.0.0.1:1337` unless `--admin-url` names another address. Without `--admin-url`, `save` reaches the `admin-interface-address` of its `--config` file.
 
 `iota-tool admin traffic-control save --config <node config file>` writes the settings in force to the `policy-config` of the file:
 
 - It shows the change and asks to confirm it. `--yes` skips the question.
+- It refuses to write a config with which the node would not start, such as a validator config with a `simulation-gas-limit`. It also refuses when writing the file again would change how the node reads a setting other than `policy-config`.
 - It keeps the old file next to it, with the suffix `.<unix seconds>.bak`.
 - The new file gets the mode of the old one. When `save` runs as root, the new file also gets the owner and the group of the old one. Otherwise it gets the group of the old one when the user is in that group. `save` warns when the new file has another owner or group than the old one, as the node may then not read it.
 - It writes the whole file again, so the comments of the file are lost.
