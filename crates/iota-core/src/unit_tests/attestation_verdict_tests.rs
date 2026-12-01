@@ -10,13 +10,11 @@
 //! attestation is refuted when authentication failed at exactly the recorded
 //! state, a recorded version is ahead of the executed one or was not superseded
 //! this epoch, or the re-run rejects; a deleted authenticator input is judged
-//! like a changed one. When the gas owner's own authentication fails, a refuted
-//! or undecided attestation charges nobody, and the gas owner pays only when
-//! the account is at fault, because authentication passes at the attested
-//! state; a gas owner that authorized the transaction, as a sponsor signing
-//! with its key, pays as for any failure. Most tests rotate the account after
-//! the transaction is built - its key or its authenticator function - so the
-//! same transaction authenticates differently at two versions of the same
+//! like a changed one. A refuted or undecided attestation charges nobody, and
+//! the gas owner pays only when the account is at fault, because
+//! authentication passes at the attested state. Most tests rotate the account
+//! after the transaction is built - its key or its authenticator function - so
+//! the same transaction authenticates differently at two versions of the same
 //! account. One test checks the attestor's dry run instead: a transaction
 //! whose gas coin and authenticator name one object at two versions is refused
 //! before any input is read.
@@ -414,14 +412,43 @@ async fn deleted_authenticator_input_failing_at_the_recorded_version_is_recorded
     assert_refuted(&env, &effects);
 }
 
-/// A sponsor that signed with its key authorized the transaction, so the
-/// engine charges it for the sender's failed authentication like any failed
-/// transaction, without asking the judge. The judge is asked afterwards, for
-/// the record alone: the authentication fails at the recorded versions, so the
-/// attestation is refuted although the effects charge the failure.
+/// A sponsor that signed with its key is charged no more than an account
+/// would be: the authentication fails at the recorded versions, so the
+/// attestation is refuted, nobody pays, and the record carries the units of
+/// one failed authentication run.
 #[tokio::test]
-async fn sponsored_failed_authentication_charges_the_sponsor_and_is_recorded_refuted() {
+async fn sponsored_failed_authentication_charges_nobody_and_is_recorded_refuted() {
     let _guard = attestation_config(None);
+
+    let mut env = AbstractAccountTestEnv::new().await;
+    let (_, unrelated_key): (_, AccountPrivateKey) = get_key_pair();
+
+    // The same failure without a sponsor first, to learn what one failed
+    // authentication run costs.
+    let tx = env.account_transaction_signed_with(&unrelated_key);
+    let attestation = env.attest_with_account_version(env.account_ref().version());
+    let effects = env.submit(tx, Some(attestation)).await;
+    let one_run_units = assert_refuted(&env, &effects);
+
+    let tx = env.sponsored_account_transaction_signed_with(&unrelated_key);
+    let attestation = env.attest_with_account_version(env.account_ref().version());
+    let gas_coin_before = gas_coin(&env, &tx);
+    let effects = env.submit(tx, Some(attestation)).await;
+
+    assert_move_authentication_error(&effects);
+    let gas_coin_after = env.object(&gas_coin_before.id());
+    assert_not_charged(&effects, &gas_coin_before, &gas_coin_after);
+    assert_eq!(assert_refuted(&env, &effects), one_run_units);
+}
+
+/// Without `refuted_attestation_charges_nobody`, the engine charges such a
+/// sponsor without asking the judge, which is asked afterwards for the record
+/// alone.
+#[tokio::test]
+async fn sponsored_failed_authentication_charges_the_sponsor_without_the_flag() {
+    let _guard = attestation_config_with(None, |config| {
+        config.set_refuted_attestation_charges_nobody_for_testing(false);
+    });
 
     let mut env = AbstractAccountTestEnv::new().await;
 
@@ -662,7 +689,8 @@ async fn assert_certified_record_reproduces_the_judged_effects(
 /// wrote. Two environments with the same state execute the same attested
 /// transaction, the first judging it and the second applying the record the
 /// first one stored: once with the account at fault, where the gas owner
-/// pays, and once with the attestor at fault, where nobody pays.
+/// pays, and once with the attestor at fault, where nobody pays, and the same
+/// with a sponsor.
 #[tokio::test]
 async fn certified_record_reproduces_the_judged_effects() {
     let _guard = attestation_config(None);
@@ -689,6 +717,11 @@ async fn certified_record_reproduces_the_judged_effects() {
     // attested at the current version.
     let (_, unrelated_key): (_, AccountPrivateKey) = get_key_pair();
     let tx = validator.account_transaction_signed_with(&unrelated_key);
+    let attestation = validator.attest_with_account_version(validator.account_ref().version());
+    assert_certified_record_reproduces_the_judged_effects(&validator, &node, tx, attestation).await;
+
+    // The attestor at fault again, with a sponsor that signed.
+    let tx = validator.sponsored_account_transaction_signed_with(&unrelated_key);
     let attestation = validator.attest_with_account_version(validator.account_ref().version());
     assert_certified_record_reproduces_the_judged_effects(&validator, &node, tx, attestation).await;
 }

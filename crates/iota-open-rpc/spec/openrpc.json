@@ -1368,6 +1368,7 @@
                 "pre_consensus_sponsor_only_move_authentication": false,
                 "protocol_defined_base_fee": true,
                 "publish_package_metadata": true,
+                "refuted_attestation_charges_nobody": true,
                 "reject_immutable_account_creation": true,
                 "reject_immutable_account_objects": true,
                 "reject_partially_signed_mixed_ed25519_multisig": true,

@@ -3027,18 +3027,23 @@ impl AuthorityState {
                 None => MoveAuthenticatorsForExecution::Resolved(resolved_authenticators),
             };
 
-            // Whether the gas owner pays when its own authentication fails: the
-            // judge answers for an attested transaction, the certified record
-            // when executing from a checkpoint, and nobody pays otherwise. The
-            // judge's answer is kept for the record.
+            // Whether the gas owner pays for a failed authentication: the judge
+            // answers for an attested transaction, the certified record when
+            // executing from a checkpoint, and the engine decides otherwise.
+            // The judge's answer is kept for the record.
             let blame = Cell::new(None);
-            let gas_owner_pays = |kind: &ExecutionErrorKind| {
+            let judge_decides;
+            let record_decides;
+            let gas_owner_pays: Option<&dyn Fn(&ExecutionErrorKind) -> bool> =
                 match (attestation, &attestation_verdict_context) {
                     (AttestationSource::Attestation { .. }, Some(context)) => {
-                        let answer = context.decide_authentication_failure_blame(kind);
-                        blame.set(Some(answer));
+                        judge_decides = |kind: &ExecutionErrorKind| {
+                            let answer = context.decide_authentication_failure_blame(kind);
+                            blame.set(Some(answer));
 
-                        answer == attestation_verdict::AuthenticationFailureBlame::Account
+                            answer == attestation_verdict::AuthenticationFailureBlame::Account
+                        };
+                        Some(&judge_decides)
                     }
                     (AttestationSource::Certified(record), _)
                         if protocol_config.enable_validator_attestation() =>
@@ -3048,18 +3053,19 @@ impl AuthorityState {
                         // transaction while the flag is on, so no record means
                         // the attestation was valid. The gas owner pays unless
                         // the judge blamed the attestor or could not decide.
-                        !matches!(
+                        let pays = !matches!(
                             record,
                             Some(AttestationRecord {
                                 verdict: AttestationVerdict::Refuted { .. }
                                     | AttestationVerdict::Undecided,
                                 ..
                             })
-                        )
+                        );
+                        record_decides = move |_: &ExecutionErrorKind| pays;
+                        Some(&record_decides)
                     }
-                    _ => false,
-                }
-            };
+                    _ => None,
+                };
 
             let (
                 inner_temp_store,
@@ -3085,7 +3091,7 @@ impl AuthorityState {
                     gas_status,
                     authenticators,
                     authenticator_and_tx_checked_input_objects,
-                    Some(&gas_owner_pays),
+                    gas_owner_pays,
                     kind,
                     signer,
                     tx_digest,
@@ -3094,11 +3100,8 @@ impl AuthorityState {
                 );
             // Only an attested transaction whose authentication failed is
             // judged, on the authentication error itself: the body's own
-            // checks may have replaced it in the effects. The engine asks the
-            // judge only when a gas owner that is a Move account did not
-            // authorize the transaction, and never about a cancellation or an
-            // invariant violation; any other failure is judged here, for the
-            // record.
+            // checks may have replaced it in the effects. A failure the engine
+            // did not ask the judge about is judged here, for the record.
             let blame = blame.get().or_else(|| {
                 match (&attestation_verdict_context, &authentication_error) {
                     (Some(context), Some(kind)) => {
