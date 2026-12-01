@@ -158,8 +158,9 @@ impl TrafficControllerMetrics {
             .unwrap(),
             implicitly_allowed_forwarder_requests: register_int_counter_with_registry!(
                 "traffic_control_implicitly_allowed_forwarder_requests",
-                "Number of requests that a forwarder sent for itself and that the node served \
-                    with no limits, as no access rule matched the forwarder and it had no block",
+                "Number of requests that a forwarder sent for itself with no client IP header \
+                    and that the node served with no limits, as no access rule matched the \
+                    forwarder and it had no block",
                 registry
             )
             .unwrap(),

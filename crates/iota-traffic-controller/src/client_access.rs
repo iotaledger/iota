@@ -924,9 +924,9 @@ impl ClientAccessManager {
     /// address, the client is that user. The request is then checked as
     /// [`Self::check_forwarder_then_user`] does. Any other request is
     /// `client`'s own, also a forwarder's request whose header is missing,
-    /// repeated or not an IP address. A forwarder's own request is checked as
-    /// [`Self::check_own_request_of_forwarder`] does, and any other as
-    /// [`Self::check`] does.
+    /// repeated or not an IP address. A forwarder's own request with no header
+    /// is checked as [`Self::check_own_request_of_forwarder`] does, and any
+    /// other request as [`Self::check`] does.
     pub(crate) fn resolve_forwarded_client_and_check(
         &self,
         client: Option<IpAddr>,
@@ -954,7 +954,9 @@ impl ClientAccessManager {
             ),
             None => {
                 let access = match client {
-                    Some(forwarder) if rules.lists_as_forwarder(forwarder) => {
+                    Some(forwarder)
+                        if forwarded.is_empty() && rules.lists_as_forwarder(forwarder) =>
+                    {
                         self.check_own_request_of_forwarder(rules, forwarder)
                     }
                     _ => self.check_with_rules(rules, &client, &None),
@@ -964,12 +966,14 @@ impl ClientAccessManager {
         }
     }
 
-    /// Whether to serve a request that `forwarder` sends for itself, under
-    /// `rules`, with dry run considered. The access rules decide as for any
-    /// client. When no rule matches, a block of the forwarder refuses the
-    /// request. Otherwise the request is served as an allow rule serves it,
-    /// also under the default action `deny`. This is no allow rule: a manual
-    /// block of the forwarder is accepted.
+    /// Whether to serve a request that `forwarder` sends for itself with no
+    /// client IP header, under `rules`, with dry run considered. The access
+    /// rules decide as for any client. When no rule matches, a block of the
+    /// forwarder refuses the request. Otherwise the request is served as an
+    /// allow rule serves it, also under the default action `deny`. This is no
+    /// allow rule: a manual block of the forwarder is accepted. A request whose
+    /// header names no user does not come here: it is checked as
+    /// [`Self::check`] does.
     fn check_own_request_of_forwarder(&self, rules: &RuleSet, forwarder: IpAddr) -> ClientAccess {
         let forwarder = Some(forwarder);
         match self.decide(rules, &forwarder, &None) {
@@ -2196,12 +2200,12 @@ mod tests {
             manager.resolve_forwarded_client_and_check(ip("127.0.0.1"), &[b"127.0.0.2"]),
             (named_by_forwarder("127.0.0.2"), ClientAccess::Refused)
         );
-        // `127.0.0.1` is a forwarder, so the request is the forwarder's own,
-        // served with no limits. So is every request of a proxy on the host
-        // of the service, which connects to the service from loopback.
+        // `127.0.0.1` is a forwarder, so the request is the forwarder's own.
+        // It carries a header, so it gets no implicit allow, and the default
+        // action decides it.
         assert_eq!(
             manager.resolve_forwarded_client_and_check(ip("::1"), &[b"127.0.0.1"]),
-            (RequestClient::Own(ip("::1")), ClientAccess::Allowed)
+            (RequestClient::Own(ip("::1")), ClientAccess::Limited)
         );
     }
 
@@ -2431,12 +2435,10 @@ mod tests {
     async fn the_own_requests_of_a_forwarder_with_no_rule_are_served_as_allowed() {
         for default in [DefaultAction::Limit, DefaultAction::Deny] {
             let manager = manager(add_forwarders(&["10.0.0.5"], with_rules(&[], &[], default)));
-            // No header, a header that names no address, and a header that
-            // names a forwarder each make the request the forwarder's own.
-            for forwarded in [&[][..], &[&b"not-an-address"[..]], &[&b"10.0.0.5"[..]]] {
+            for _ in 0..3 {
                 assert_eq!(
-                    manager.resolve_forwarded_client_and_check(ip("10.0.0.5"), forwarded),
-                    (RequestClient::Own(ip("10.0.0.5")), ClientAccess::Allowed),
+                    own_request(&manager, "10.0.0.5"),
+                    ClientAccess::Allowed,
                     "{default:?}"
                 );
             }
@@ -2453,6 +2455,50 @@ mod tests {
                 DefaultAction::Deny => ClientAccess::Refused,
             };
             assert_eq!(own_request(&manager, "10.0.0.6"), expected);
+        }
+    }
+
+    /// The header of each of these requests names no user, so the request is
+    /// the forwarder's own. It gets no implicit allow, as only a request with
+    /// no header does.
+    #[tokio::test]
+    async fn a_forwarder_request_whose_header_names_no_user_is_decided_as_for_any_client() {
+        let headers: [&[&[u8]]; 7] = [
+            // A service behind a proxy on its host names the proxy, which
+            // connects from loopback.
+            &[b"127.0.0.1"],
+            &[b"10.0.0.7"],
+            &[b"0.0.0.0"],
+            &[b"::"],
+            &[b"not-an-address"],
+            &[b""],
+            &[b"198.51.100.7", b"198.51.100.8"],
+        ];
+        for (default, access) in [
+            (DefaultAction::Limit, ClientAccess::Limited),
+            (DefaultAction::Deny, ClientAccess::Refused),
+        ] {
+            let manager = manager(add_forwarders(
+                &["127.0.0.1", "::1", "10.0.0.0/24"],
+                with_rules(&[], &[], default),
+            ));
+            for forwarded in headers {
+                assert_eq!(
+                    manager.resolve_forwarded_client_and_check(ip("127.0.0.1"), forwarded),
+                    (RequestClient::Own(ip("127.0.0.1")), access),
+                    "{default:?} {forwarded:?}"
+                );
+            }
+            assert_eq!(
+                manager.metrics.implicitly_allowed_forwarder_requests.get(),
+                0
+            );
+            // A request with no header at all gets the implicit allow.
+            assert_eq!(own_request(&manager, "127.0.0.1"), ClientAccess::Allowed);
+            assert_eq!(
+                manager.metrics.implicitly_allowed_forwarder_requests.get(),
+                1
+            );
         }
     }
 
