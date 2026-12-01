@@ -47,6 +47,7 @@ use crate::{
     commit_observer::{CommitObserver, CommittedSubDagSource},
     commit_syncer::fast::FastSyncOutput,
     commit_vote_monitor::CommitVoteMonitor,
+    committer::Committer,
     context::Context,
     dag_state::{DagState, DataSource},
     encoder::{ShardEncoder, create_encoder},
@@ -55,9 +56,6 @@ use crate::{
     stake_aggregator::{QuorumThreshold, StakeAggregator},
     transaction::TransactionConsumer,
     transaction_ref::TransactionRef,
-    universal_committer::{
-        UniversalCommitter, universal_committer_builder::UniversalCommitterBuilder,
-    },
 };
 
 pub(crate) struct Core {
@@ -79,7 +77,7 @@ pub(crate) struct Core {
     quorum_subscribers_exists: bool,
 
     /// Used to make commit decisions for leader blocks in the dag.
-    committer: UniversalCommitter,
+    committer: Committer,
     /// The last new round for which core has sent out a signal.
     last_signaled_round: Round,
     /// The blocks of the last included ancestors per authority. This vector is
@@ -87,7 +85,7 @@ pub(crate) struct Core {
     /// proposal only ancestors of higher rounds. By default, is initialised
     /// with `None` values.
     last_included_ancestors: Vec<Option<BlockRef>>,
-    /// The last decided leader returned from the universal committer. Important
+    /// The last decided leader returned from the committer. Important
     /// to note that this does not signify that the leader has been
     /// persisted yet as it still has to go through CommitObserver and
     /// persist the commit in store. On recovery/restart
@@ -243,12 +241,7 @@ impl Core {
         commit_vote_monitor: Arc<CommitVoteMonitor>,
     ) -> Self {
         let last_finalized_leader = dag_state.read().last_commit_leader();
-        let committer = UniversalCommitterBuilder::new(
-            context.clone(),
-            leader_schedule.clone(),
-            dag_state.clone(),
-        )
-        .build();
+        let committer = Committer::new(context.clone(), leader_schedule.clone(), dag_state.clone());
 
         // Recover the last proposed block
         let last_proposed_block_header = dag_state.read().get_last_proposed_block_header();
@@ -659,10 +652,9 @@ impl Core {
                 let reputation_scores = commit.reputation_scores();
                 if !reputation_scores.is_empty() {
                     // update_from_commit_scores will:
-                    // 1. Clear scoring_subdag
-                    // 2. Add commit_info for previous commit index to DagState
-                    // 3. Update leader swap table
-                    // 4. Update metrics
+                    // 1. Add commit_info for previous commit index to DagState
+                    // 2. Update leader swap table
+                    // 3. Update metrics
                     self.leader_schedule.update_from_commit_scores(
                         &mut dag_state,
                         commit.index(),
@@ -716,7 +708,7 @@ impl Core {
     /// Fails if reading the stored commits fails or the node is shutting down.
     pub(crate) async fn reinitialize_components(
         &mut self,
-        block_headers: Vec<VerifiedBlockHeader>,
+        mut block_headers: Vec<VerifiedBlockHeader>,
     ) -> ConsensusResult<()> {
         let _scope = monitored_scope("Core::reinitialize_components");
         let _s = self
@@ -730,6 +722,9 @@ impl Core {
             "Reinitializing components with {} block headers",
             block_headers.len(),
         );
+        // Ancestors and acknowledgments are in earlier rounds, so in round order
+        // each header is accepted after the headers it references.
+        block_headers.sort_unstable_by_key(VerifiedBlockHeader::reference);
 
         // Hold the dag_state lock for the entire flow to ensure consistency
         let (threshold_round, last_commit_leader) = {
@@ -994,7 +989,7 @@ impl Core {
         let leader_authority = &self
             .context
             .committee
-            .authority(self.first_leader(quorum_round))
+            .authority(self.leader(quorum_round))
             .hostname;
         self.context
             .metrics
@@ -1096,10 +1091,7 @@ impl Core {
 
         // Only leader blocks feed the optimistic-commit path, so only they
         // choose what to carry by what the voters are expected to hold.
-        let am_leader_at_round = self
-            .leaders(round)
-            .iter()
-            .any(|slot| slot.authority == self.context.own_index);
+        let am_leader_at_round = self.leader(round) == self.context.own_index;
         let adaptive_acknowledgments =
             am_leader_at_round && self.context.adaptive_acknowledgments_enabled();
 
@@ -1325,6 +1317,12 @@ impl Core {
                 .commits_until_leader_schedule_update(self.dag_state.clone());
 
             if commits_until_update == 0 {
+                // While fast sync is ongoing the schedule is updated only from the
+                // scores carried in fetched commits; scoring locally would use a
+                // scorer that is not rebuilt until fast sync completes.
+                if self.dag_state.read().fast_sync_ongoing() {
+                    break;
+                }
                 let last_commit_index = self.dag_state.read().last_commit_index();
 
                 tracing::info!(
@@ -1423,14 +1421,9 @@ impl Core {
 
             // After a positive commit advance, refresh the quorum commit index
             // on `DagState` so the eviction of `pending_commit_votes` is bounded.
-            // Both pending and solid sub DAGs should be added to scoring subdags.
-            {
-                let mut dag_state = self.dag_state.write();
-                dag_state.set_last_known_quorum_commit_index(
-                    self.commit_vote_monitor.quorum_commit_index(),
-                );
-                dag_state.add_scoring_subdags(subdags.iter().map(|s| s.base.clone()).collect());
-            }
+            self.dag_state
+                .write()
+                .set_last_known_quorum_commit_index(self.commit_vote_monitor.quorum_commit_index());
             self.leader_schedule
                 .feed_committed_subdags(subdags.iter().map(|s| s.base.clone()));
 
@@ -1726,10 +1719,7 @@ impl Core {
         self.acknowledgment_stats
             .halve_if_due(self.dag_state.read().threshold_clock_round());
         for header in block_headers {
-            let leader_block = self
-                .leaders(header.round())
-                .iter()
-                .any(|slot| slot.authority == header.author());
+            let leader_block = self.leader(header.round()) == header.author();
             self.acknowledgment_stats
                 .record_header(&self.context, header, leader_block);
         }
@@ -1790,19 +1780,8 @@ impl Core {
     /// DAG. Starfish has exactly one leader per round, so this is either
     /// `Some(leader_block)` or `None`.
     fn leader_header(&self, round: Round) -> Option<VerifiedBlockHeader> {
-        let leader = self.leaders(round).into_iter().next()?;
-        self.dag_state
-            .read()
-            .get_cached_block_header_at_slot(Slot::new(round, leader.authority))
-    }
-
-    /// Returns the leaders of the provided round.
-    fn leaders(&self, round: Round) -> Vec<Slot> {
-        self.committer
-            .get_leaders(round)
-            .into_iter()
-            .map(|authority_index| Slot::new(round, authority_index))
-            .collect()
+        let slot = self.committer.elect_leader(round);
+        self.dag_state.read().get_cached_block_header_at_slot(slot)
     }
 
     /// Lowest ancestor round we are willing to reference from a block we
@@ -1813,9 +1792,9 @@ impl Core {
         self.context.min_ref_round(clock_round)
     }
 
-    /// Returns the 1st leader of the round.
-    fn first_leader(&self, round: Round) -> AuthorityIndex {
-        self.leaders(round).first().unwrap().authority
+    /// Returns the leader of the round.
+    fn leader(&self, round: Round) -> AuthorityIndex {
+        self.committer.elect_leader(round).authority
     }
 
     fn last_proposed_timestamp_ms(&self) -> BlockTimestampMs {
@@ -1970,15 +1949,11 @@ impl CoreTestFixture {
         store: Option<Arc<dyn Store>>,
     ) -> Self {
         let (committee, mut signers) = local_committee_and_keys(0, authorities);
-        let mut context = context;
-        context = context
-            .with_committee(committee)
-            .with_authority_index(own_index);
-        context
-            .protocol_config
-            .set_consensus_bad_nodes_stake_threshold_for_testing(33);
-
-        let context = Arc::new(context);
+        let context = Arc::new(
+            context
+                .with_committee(committee)
+                .with_authority_index(own_index),
+        );
         // Reuse an existing store to model a restart (recovery from persisted
         // state); otherwise start from a fresh one.
         let store: Arc<dyn Store> = match store {
@@ -2050,7 +2025,7 @@ mod test {
     };
 
     use futures::{StreamExt, stream::FuturesUnordered};
-    use iota_metrics::monitored_mpsc::unbounded_channel;
+    use iota_metrics::monitored_mpsc::{self, unbounded_channel};
     use iota_protocol_config::ProtocolConfig;
     use rstest::rstest;
     use serial_test::serial;
@@ -2064,7 +2039,8 @@ mod test {
             BlockHeaderDigest, TestBlockHeader, TestBlockHeaderVersion, TransactionsCommitment,
             genesis_block_headers, genesis_blocks,
         },
-        commit::{CommitAPI, CommitDigest, CommitRange, CommitRef},
+        commit::{CommitAPI, CommitDigest, CommitInfo, CommitRange, CommitRef},
+        cordial_knowledge::{CordialKnowledgeMessage, EvictionRounds},
         leader_scoring::ReputationScores,
         storage::{Store, WriteBatch, mem_store::MemStore},
         test_dag_builder::DagBuilder,
@@ -2547,7 +2523,7 @@ mod test {
         // A round 1 block votes on the genesis leader, whose transactions are
         // always available, so peers send a strong vote for it.
         let round_1_strong_vote = Some(StrongVote {
-            leader_authority: core.leader_schedule.elect_leader(GENESIS_ROUND, 0),
+            leader_authority: core.leader_schedule.elect_leader(GENESIS_ROUND),
             missing: AuthoritySet::new(),
         });
         let round_1_block = |author: u8| {
@@ -2947,16 +2923,7 @@ mod test {
         telemetry_subscribers::init_for_testing();
         let default_params = Parameters::default();
 
-        let (mut context, _) = Context::new_for_test(4);
-        // The expected scores come from V2 vote scoring and the good/bad split
-        // assumes stake-rank selection; run with the sliding-window schedule
-        // and absolute-score selection off.
-        context
-            .protocol_config
-            .set_consensus_enable_sliding_window_leader_schedule_for_testing(false);
-        context
-            .protocol_config
-            .set_consensus_enable_absolute_score_leader_schedule_for_testing(false);
+        let (context, _) = Context::new_for_test(4);
         // create the cores and their signals for all the authorities
         let mut cores = create_cores(context, vec![1, 1, 1, 1]).await;
 
@@ -2974,8 +2941,8 @@ mod test {
             )
             .await;
         }
-        // The ordinary path proposes every round; this run does not cross a
-        // schedule rotation.
+        // The ordinary path proposes every round: every authority scores the
+        // same, so no rotation swaps a leader.
         assert_eq!(rounds_needing_timeout, BTreeSet::new());
 
         for core_fixture in cores {
@@ -2994,15 +2961,16 @@ mod test {
                 .scan_commits((0..=CommitIndex::MAX).into())
                 .unwrap();
             assert_eq!(all_stored_commits.len(), 27);
-            assert_eq!(
+            // Every authority has the same score, so all are good and none are
+            // bad.
+            assert!(
                 core_fixture
                     .core
                     .leader_schedule
                     .leader_swap_table
                     .read()
                     .bad_nodes
-                    .len(),
-                1
+                    .is_empty()
             );
             assert_eq!(
                 core_fixture
@@ -3012,10 +2980,13 @@ mod test {
                     .read()
                     .good_nodes
                     .len(),
-                1
+                4
             );
+            // Commits 1..=17 are scored (the window lags the boundary at 20 by
+            // 3). Each credits every authority the full committee stake (4),
+            // doubled for strong votes.
             let expected_reputation_scores =
-                ReputationScores::new((11..=20).into(), vec![29, 29, 29, 29]);
+                ReputationScores::new((11..=20).into(), vec![136, 136, 136, 136]);
             assert_eq!(
                 core_fixture
                     .core
@@ -3036,11 +3007,11 @@ mod test {
     /// authorities, so the resulting leader schedule is independent of RNG
     /// seed and topology.
     ///
-    /// Stands in for the leader timeout where the ordinary path did not
-    /// propose, recording the round in `rounds_needing_timeout`. This is the
-    /// round after a schedule rotation: the strong votes of the previous round
-    /// are pinned to the leader the previous schedule elected, not the one now
-    /// elected.
+    /// Stands in for the soft timeout where the ordinary path did not propose,
+    /// recording the round in `rounds_needing_timeout`. That happens in the
+    /// round after a schedule rotation that swaps a leader: the strong votes of
+    /// the previous round are pinned to the leader the previous schedule
+    /// elected, not the one now elected.
     async fn gossip_one_round(
         cores: &mut [CoreTestFixture],
         round: u32,
@@ -3097,8 +3068,9 @@ mod test {
     }
 
     /// Drives the gossip network until `cores[0]` has performed at least one
-    /// leader-schedule rotation and then sits mid-interval: its scoring-subdag
-    /// count is strictly between 0 and `num_commits_per_schedule` (10 here,
+    /// leader-schedule rotation and then sits mid-interval: its count of
+    /// commits since the last schedule update is strictly between 0 and
+    /// `num_commits_per_schedule` (10 here,
     /// matching `CoreTestFixture`'s `with_num_commits_per_schedule(10)`). It
     /// loops until that state holds rather than running a fixed number of
     /// gossip rounds, because the number of commits per round is not fixed.
@@ -3141,7 +3113,11 @@ mod test {
                 rotated = true;
             }
 
-            let count = cores[0].core.dag_state.read().scoring_subdags_count() as u64;
+            let count = cores[0]
+                .core
+                .dag_state
+                .read()
+                .commits_since_schedule_update() as u64;
             if rotated && count > 0 && count < NUM_COMMITS_PER_SCHEDULE {
                 break;
             }
@@ -3155,46 +3131,26 @@ mod test {
     /// restart-invariant: a recovered node resumes with the same
     /// commits-until-next-rotation as one that never restarted.
     ///
-    /// On the sliding-window path the scorer's scored frontier lags the
-    /// rotation boundary by `MAX_PENDING_COMMITS = 3`, while recovery rebuilds
-    /// the rotation-counting scoring subdag from the persisted
-    /// `commit_range.end() + 1`. The count stays invariant because the
+    /// The scorer's scored frontier lags the rotation boundary by
+    /// `MAX_PENDING_COMMITS = 3`, while recovery counts commits from the
+    /// persisted `commit_range.end() + 1`. The count stays invariant because the
     /// persisted end is the rotation boundary (the last committed index), not
     /// the lagging frontier. The assertions compare live vs. restarted directly
-    /// (no hard-coded count) and run for both the sliding-window and V2 paths.
-    #[rstest]
-    #[case::v2(false, false)]
-    #[case::v2_absolute_scores(false, true)]
-    #[case::sliding_window(true, false)]
-    #[case::sliding_window_absolute_scores(true, true)]
+    /// (no hard-coded count).
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn test_leader_schedule_restart_invariant_rotation(
-        #[case] enable_sliding_window: bool,
-        #[case] enable_absolute_score_leader_schedule: bool,
-    ) {
+    async fn test_leader_schedule_restart_invariant_rotation() {
         telemetry_subscribers::init_for_testing();
         let default_params = Parameters::default();
 
         let (mut context, _) = Context::new_for_test(4);
-        if enable_absolute_score_leader_schedule {
-            context
-                .protocol_config
-                .set_consensus_enable_absolute_score_leader_schedule_for_testing(true);
-        }
-        if enable_sliding_window {
-            context
-                .protocol_config
-                .set_consensus_enable_sliding_window_leader_schedule_for_testing(true);
-            // Pin the rotation interval small and keep `window_size >=
-            // commits_per_schedule` (a protocol-config invariant the flag
-            // getter asserts).
-            context
-                .protocol_config
-                .set_commits_per_schedule_for_testing(10);
-            context
-                .protocol_config
-                .set_leader_schedule_window_size_for_testing(20);
-        }
+        // Pin the rotation interval small and keep `window_size >=
+        // commits_per_schedule`.
+        context
+            .protocol_config
+            .set_commits_per_schedule_for_testing(10);
+        context
+            .protocol_config
+            .set_leader_schedule_window_size_for_testing(20);
 
         // Drive a real 4-core network until it has done >= 1 rotation and sits
         // mid-interval, persisting a real `CommitInfo`.
@@ -3216,9 +3172,17 @@ mod test {
 
         // Root cause: the rotation count is restart-invariant.
         assert_eq!(
-            restarted.core.dag_state.read().scoring_subdags_count(),
-            cores[0].core.dag_state.read().scoring_subdags_count(),
-            "scoring_subdags_count must be restart-invariant"
+            restarted
+                .core
+                .dag_state
+                .read()
+                .commits_since_schedule_update(),
+            cores[0]
+                .core
+                .dag_state
+                .read()
+                .commits_since_schedule_update(),
+            "commits_since_schedule_update must be restart-invariant"
         );
         // The same fact, as commits-until-next-rotation.
         assert_eq!(
@@ -3249,33 +3213,137 @@ mod test {
         );
     }
 
+    /// Schedule interval of `CoreTestFixture`.
+    const COMMITS_PER_SCHEDULE: CommitIndex = 10;
+
+    /// Restarts a node in the middle of fast sync: commits
+    /// `1..=2 * COMMITS_PER_SCHEDULE` are stored without their headers,
+    /// together with the `CommitInfo` of the schedule update at
+    /// `COMMITS_PER_SCHEDULE`. The last commit is a schedule boundary, and the
+    /// scores of that update come with the next commit, which is not fetched
+    /// yet. Returns the restarted node and the builder of the DAG the commits
+    /// come from.
+    async fn restart_during_fast_sync_at_schedule_boundary() -> (CoreTestFixture, DagBuilder) {
+        let (context, _) = Context::new_for_test(4);
+        let mut dag_builder = DagBuilder::new(Arc::new(context.clone()));
+        dag_builder.layers(1..=2 * COMMITS_PER_SCHEDULE + 1).build();
+        let commits = dag_builder
+            .get_sub_dag_and_commits(1..=2 * COMMITS_PER_SCHEDULE)
+            .into_iter()
+            .map(|(_, commit)| commit)
+            .collect::<Vec<_>>();
+        let commit_info = CommitInfo {
+            committed_rounds: vec![0; 4],
+            reputation_scores: ReputationScores::new((1..=COMMITS_PER_SCHEDULE).into(), vec![1; 4]),
+        };
+        let update_commit_ref = commits[COMMITS_PER_SCHEDULE as usize - 1].reference();
+        let store: Arc<dyn Store> = Arc::new(MemStore::new());
+        store
+            .write(
+                WriteBatch {
+                    fast_commit_sync_flag: Some(true),
+                    ..Default::default()
+                }
+                .commits(commits)
+                .commit_info(vec![(update_commit_ref, commit_info)]),
+            )
+            .unwrap();
+
+        let fixture = CoreTestFixture::new(
+            context,
+            vec![1; 4],
+            AuthorityIndex::new_for_test(0),
+            false,
+            false,
+            Some(store),
+        )
+        .await;
+        (fixture, dag_builder)
+    }
+
+    /// A node restarting during fast sync with a full schedule interval of
+    /// commits past the last stored `CommitInfo` does not update the leader
+    /// schedule itself, so the scores the next fetched commit carries are
+    /// applied.
+    #[tokio::test]
+    async fn test_restart_during_fast_sync_at_schedule_boundary_applies_fetched_scores() {
+        telemetry_subscribers::init_for_testing();
+        let (fixture, _) = restart_during_fast_sync_at_schedule_boundary().await;
+        assert_eq!(
+            fixture.core.dag_state.read().last_schedule_update_index(),
+            COMMITS_PER_SCHEDULE
+        );
+
+        // Fast sync fetches commit 21 and applies the scores it carries.
+        let scores_desc = [(3, 8), (2, 6), (1, 4), (0, 2)]
+            .map(|(index, score)| (AuthorityIndex::new_for_test(index), score));
+        fixture
+            .core
+            .leader_schedule
+            .update_from_commit_scores(
+                &mut fixture.core.dag_state.write(),
+                2 * COMMITS_PER_SCHEDULE + 1,
+                &scores_desc,
+            )
+            .unwrap();
+        assert_eq!(
+            fixture
+                .core
+                .leader_schedule
+                .leader_swap_table
+                .read()
+                .reputation_scores,
+            ReputationScores::new(
+                (COMMITS_PER_SCHEDULE + 1..=2 * COMMITS_PER_SCHEDULE).into(),
+                vec![2, 4, 6, 8]
+            )
+        );
+    }
+
+    /// When fast sync ends exactly at a schedule boundary, the node updates the
+    /// leader schedule itself, from the scorer rebuilt from the fetched headers.
+    #[tokio::test]
+    async fn test_fast_sync_ending_at_schedule_boundary_updates_schedule_from_replayed_scorer() {
+        telemetry_subscribers::init_for_testing();
+        let (mut fixture, dag_builder) = restart_during_fast_sync_at_schedule_boundary().await;
+
+        fixture
+            .core
+            .reinitialize_components(dag_builder.block_headers(1..=2 * COMMITS_PER_SCHEDULE + 1))
+            .await
+            .unwrap();
+        fixture
+            .core
+            .try_commit(CommittedSubDagSource::Consensus)
+            .unwrap();
+
+        assert_eq!(
+            fixture.core.dag_state.read().last_schedule_update_index(),
+            2 * COMMITS_PER_SCHEDULE
+        );
+        // The scorer replays commits 1..=20 and scores 1..=17 (it lags the last
+        // commit by 3). In a fully connected DAG each scored commit credits every
+        // authority the full committee stake (4), doubled for strong votes.
+        assert_eq!(
+            fixture
+                .core
+                .leader_schedule
+                .leader_swap_table
+                .read()
+                .reputation_scores,
+            ReputationScores::new(
+                (COMMITS_PER_SCHEDULE + 1..=2 * COMMITS_PER_SCHEDULE).into(),
+                vec![136; 4]
+            )
+        );
+    }
+
     #[tokio::test]
     #[serial]
     async fn test_sequenced_transactions_no_headers() {
-        test_sequenced_transactions_no_headers_impl(true).await;
-    }
-
-    #[tokio::test]
-    #[serial]
-    #[should_panic(
-        expected = "consensus_fast_commit_sync requires consensus_commit_transactions_only_for_traversed_headers to be enabled"
-    )]
-    async fn test_sequenced_transactions_no_headers_invalid_config() {
-        test_sequenced_transactions_no_headers_impl(false).await;
-    }
-
-    async fn test_sequenced_transactions_no_headers_impl(commit_only_for_traversed_headers: bool) {
         telemetry_subscribers::init_for_testing();
         let committee_size = 10;
-        let (mut context, _key_pairs) = Context::new_for_test(committee_size);
-        context
-            .protocol_config
-            .set_consensus_commit_transactions_only_for_traversed_headers_for_testing(
-                commit_only_for_traversed_headers,
-            );
-        // Enforce the protocol-config invariant before exercising the pipeline:
-        // fast commit sync requires committing only for traversed headers.
-        assert!(context.protocol_config.consensus_fast_commit_sync());
+        let (context, _key_pairs) = Context::new_for_test(committee_size);
         let own_index = AuthorityIndex::new_for_test(0);
         let core_fixture_own = CoreTestFixture::new(
             context.clone(),
@@ -3347,36 +3415,18 @@ mod test {
                 existing_headers.insert(*block_ref);
             }
             for transaction in &transactions {
-                // Transactions from all authors except authority_to_skip should also have a
-                // corresponding block_ref being traversed in the committed sub_dag
-                // Same after num_rounds_with_skip_ancestors
-                if transaction.author() != authority_to_skip
-                    || transaction.round() >= num_rounds_with_skip_ancestors
-                {
-                    assert!(
-                        existing_headers.contains(
-                            &transaction
-                                .block_ref()
-                                .expect("block_ref should be set in test")
-                        ),
-                        "{}",
-                        transaction
-                            .block_ref()
-                            .expect("block_ref should be set in test")
-                    );
-                } else {
-                    assert!(
-                        !existing_headers.contains(
-                            &transaction
-                                .block_ref()
-                                .expect("block_ref should be set in test")
-                        ) && !commit_only_for_traversed_headers,
-                        "{}",
-                        transaction
-                            .block_ref()
-                            .expect("block_ref should be set in test")
-                    );
-                }
+                // Every sequenced transaction has its block_ref traversed in the
+                // committed sub_dags, so none of authority_to_skip's transactions
+                // before num_rounds_with_skip_ancestors is sequenced.
+                let block_ref = transaction
+                    .block_ref()
+                    .expect("block_ref should be set in test");
+                assert!(
+                    transaction.author() != authority_to_skip
+                        || transaction.round() >= num_rounds_with_skip_ancestors,
+                    "{block_ref}"
+                );
+                assert!(existing_headers.contains(&block_ref), "{block_ref}");
             }
             all_sequenced_transactions.extend(transactions);
             if sub_dag_leader_round == total_rounds - 2 {
@@ -3399,17 +3449,12 @@ mod test {
             .find(|(a, _)| a.author == authority_to_skip)
             .unwrap()
             .0;
-        if commit_only_for_traversed_headers {
-            assert_eq!(
-                first_missing_transaction_from_skipped.round,
-                num_rounds_with_skip_ancestors
-            );
-        } else {
-            assert_eq!(first_missing_transaction_from_skipped.round, 1);
-        }
-        // Ensure that the block header corresponding to the
-        // first_missing_transaction_from_skipped is not in dag_state
-        // if commit_only_for_traversed_headers=false and in dag_state otherwise
+        assert_eq!(
+            first_missing_transaction_from_skipped.round,
+            num_rounds_with_skip_ancestors
+        );
+        // The block header corresponding to the first_missing_transaction_from_skipped
+        // is in dag_state.
         let is_in_dag_state = {
             let dag = core_catch_up.dag_state.read();
             // resolve_block_refs is empty iff the block header is absent from
@@ -3418,7 +3463,7 @@ mod test {
                 .iter()
                 .any(|block_ref| dag.get_verified_block_headers(&[*block_ref])[0].is_some())
         };
-        assert_eq!(is_in_dag_state, commit_only_for_traversed_headers);
+        assert!(is_in_dag_state);
         // No commit is solid (with all transactions being locally available) yet:
         // the round 1 leader is committed optimistically, so even the first commit
         // sequences round 1 transactions, and none of them are synced yet.
@@ -3453,18 +3498,13 @@ mod test {
         assert_eq!(last_solid_commit_round, last_commit_round);
         // Flush to evict verified transactions from first rounds;
         core_catch_up.dag_state.write().flush();
-        // Try to get a verified transaction from skipped authority. It should be
-        // impossible if commit_only_for_traversed_headers = false with
-        // get_verified_transactions() method since the header is not available;
-        // should be possible with commit_only_for_traversed_headers = true
+        // A verified transaction from the skipped authority is available, since its
+        // header is in dag_state.
         let opt_verified_transaction = core_catch_up
             .dag_state
             .read()
             .get_verified_transactions(&[first_missing_transaction_from_skipped]);
-        assert_eq!(
-            opt_verified_transaction[0].is_some(),
-            commit_only_for_traversed_headers
-        );
+        assert!(opt_verified_transaction[0].is_some());
         // The transaction from the skipped authority was flushed, so its bytes
         // are in the store.
         let opt_serialized_transaction = core_fixture_catch_up
@@ -3586,45 +3626,56 @@ mod test {
         telemetry_subscribers::init_for_testing();
         let default_params = Parameters::default();
 
-        let (mut context, _) = Context::new_for_test(6);
-        // The expected scores come from V2 vote scoring and the good/bad split
-        // assumes stake-rank selection; run with the sliding-window schedule
-        // and absolute-score selection off.
-        context
-            .protocol_config
-            .set_consensus_enable_sliding_window_leader_schedule_for_testing(false);
-        context
-            .protocol_config
-            .set_consensus_enable_absolute_score_leader_schedule_for_testing(false);
+        let (context, _) = Context::new_for_test(6);
 
         // create the cores and their signals for all the authorities
         let mut cores = create_cores(context, vec![1, 1, 1, 1, 1, 1]).await;
 
+        // The other authorities never receive authority 5's blocks, so it never
+        // votes in their view, scores 0 and is the bad node after a rotation.
+        let withheld = AuthorityIndex::new_for_test(5);
+
         // Now iterate over a few rounds and ensure the corresponding signals are
         // created while network advances
         let mut rounds_needing_timeout = BTreeSet::new();
+        let mut rounds_needing_leader_timeout = BTreeSet::new();
         let mut last_round_blocks = Vec::new();
         for round in 1..=33 {
             let mut this_round_blocks = Vec::new();
             // Wait for min block delay to allow blocks to be proposed.
             sleep(default_params.min_block_delay).await;
             for core_fixture in &mut cores {
+                let own_index = core_fixture.core.context.own_index;
+                let delivered_blocks = last_round_blocks
+                    .iter()
+                    .filter(|block: &&VerifiedBlock| {
+                        own_index == withheld || block.author() != withheld
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
                 // add the blocks from last round
                 // this will trigger a block creation for the round and a signal should be
                 // emitted
                 core_fixture
                     .core
-                    .add_blocks(last_round_blocks.clone(), DataSource::Test)
+                    .add_blocks(delivered_blocks, DataSource::Test)
                     .unwrap();
-                // Stand in for the leader timeout where the ordinary path did not
-                // propose: the round after the schedule rotates, where the strong
-                // votes of the previous round are pinned to the leader the
-                // previous schedule elected rather than the one now elected.
+                // Stand in for the leader timeouts where the ordinary path did not
+                // propose. The soft timeout covers a previous-round leader the
+                // strong votes were not cast for; the leader timeout covers a
+                // previous-round leader this authority does not have.
                 if core_fixture.core.last_proposed_round() < round {
                     rounds_needing_timeout.insert(round);
                     core_fixture
                         .core
                         .new_block(round, ReasonToCreateBlock::SoftTimeout)
+                        .unwrap();
+                }
+                if core_fixture.core.last_proposed_round() < round {
+                    rounds_needing_leader_timeout.insert(round);
+                    core_fixture
+                        .core
+                        .new_block(round, ReasonToCreateBlock::MaxLeaderTimeout)
                         .unwrap();
                 }
                 // A "new round" signal should be received given that all the blocks of previous
@@ -3644,13 +3695,17 @@ mod test {
                 .unwrap()
                 .unwrap();
                 assert_eq!(verified_block.round(), round);
-                assert_eq!(verified_block.author(), core_fixture.core.context.own_index);
+                assert_eq!(verified_block.author(), own_index);
 
                 // ensure that produced block is referring to the blocks of last_round
-                assert_eq!(
-                    verified_block.ancestors().len(),
-                    core_fixture.core.context.committee.size()
-                );
+                // it received
+                let committee_size = core_fixture.core.context.committee.size();
+                let expected_ancestors = if round == 1 || own_index == withheld {
+                    committee_size
+                } else {
+                    committee_size - 1
+                };
+                assert_eq!(verified_block.ancestors().len(), expected_ancestors);
                 for ancestor in verified_block.ancestors() {
                     if verified_block.round() > 1 {
                         // don't bother with round 1 block which just contains the genesis blocks.
@@ -3667,9 +3722,16 @@ mod test {
             }
             last_round_blocks = this_round_blocks;
         }
-        // The ordinary path proposes every round but round 23, where the
-        // rotation moves the leader the round 22 votes were pinned to.
-        assert_eq!(rounds_needing_timeout, BTreeSet::from([23]));
+        // Authority 5 is the leader of rounds 5 and 11 under the first
+        // schedule; the others do not have its block, so they propose rounds 6
+        // and 12 on the leader timeout, and authority 5 proposes rounds 7 and
+        // 13 on the soft timeout since no one else strongly voted for it. From
+        // the rotation at commit 10 on, its leader rounds are swapped to good
+        // nodes. The rotation at commit 20 (leader round 22) swaps round 23 to a
+        // different good node than the first schedule did, after the round 24
+        // votes were pinned to the old one, so round 25 needs the soft timeout.
+        assert_eq!(rounds_needing_timeout, BTreeSet::from([6, 7, 12, 13, 25]));
+        assert_eq!(rounds_needing_leader_timeout, BTreeSet::from([6, 12]));
         for core_fixture in cores {
             // Check commits have been persisted to store
             let last_commit = core_fixture
@@ -3677,23 +3739,10 @@ mod test {
                 .read_last_commit()
                 .unwrap()
                 .expect("last commit should be set");
-            // There are 31 leader rounds with rounds completed up to and including
-            // round 33. Round 33 blocks will only include their own blocks, so there
-            // should only be 30 commits.
-            // However on a leader schedule change boundary its is possible for a
-            // new leader to get selected for the same round if the leader elected
-            // gets swapped allowing for multiple leaders to be committed at a round.
-            // Meaning with multi leader per round explicitly set to 1 we will have 30,
-            // otherwise 31.
-            // NOTE: We used 31 leader rounds to specifically trigger the scenario
-            // where the leader schedule boundary occurred AND we had a swap to a new
-            // leader for the same round
-            let expected_commit_count = 30;
-            // Leave the code for re-use.
-            // let expected_commit_count = match num_leaders_per_round {
-            //    Some(1) => 30,
-            //    _ => 31,
-            //};
+            // Leader rounds 1..=30 are committed, except 5 and 11, which are
+            // skipped: the others never voted for authority 5. Round 23 changes
+            // its leader at a rotation, but only one leader is committed for it.
+            let expected_commit_count = 28;
             assert_eq!(last_commit.index(), expected_commit_count);
             let all_stored_commits = core_fixture
                 .store
@@ -3707,8 +3756,10 @@ mod test {
                     .leader_swap_table
                     .read()
                     .bad_nodes
-                    .len(),
-                1
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                vec![withheld]
             );
             assert_eq!(
                 core_fixture
@@ -3718,10 +3769,14 @@ mod test {
                     .read()
                     .good_nodes
                     .len(),
-                1
+                5
             );
+            // Commits 1..=17 are scored (the window lags the boundary at 20 by
+            // 3). Each credits authorities 0..=4 the stake of its certifiers
+            // (5), doubled for strong votes. Authority 5's blocks are in no
+            // committed sub-DAG, so it scores 0.
             let expected_reputation_scores =
-                ReputationScores::new((21..=30).into(), vec![43, 43, 43, 43, 43, 43]);
+                ReputationScores::new((11..=20).into(), vec![170, 170, 170, 170, 170, 0]);
             assert_eq!(
                 core_fixture
                     .core
@@ -4328,7 +4383,7 @@ mod test {
         // Before the leader of round 3 proposes, make the two other voters
         // receive the author's blocks 4 rounds late, so they would lack its
         // round-2 block when voting at round 4.
-        let leader = cores[0].core.leaders(3)[0].authority;
+        let leader = cores[0].core.leader(3);
         let author = AuthorityIndex::new_for_test(((leader.value() + 1) % 4) as u8);
         let lacked_ref = last_round_blocks
             .iter()
@@ -4541,7 +4596,7 @@ mod test {
         }
         let round_2_blocks = last_round_blocks;
 
-        let leader = cores[0].core.first_leader(2);
+        let leader = cores[0].core.leader(2);
         let late = cores
             .iter()
             .position(|fixture| fixture.core.context.own_index != leader)
@@ -4800,5 +4855,84 @@ mod test {
         );
         assert!(new_round_receiver.has_changed().unwrap());
         assert_eq!(*new_round_receiver.borrow(), signaled_round);
+    }
+
+    /// When fast sync ends, the first `NewHeader` message for each fetched
+    /// header carries the commitment of every fetched header it acknowledges,
+    /// whatever order the headers were fetched in.
+    #[tokio::test]
+    async fn fast_sync_reinitialization_reports_commitments_of_acknowledged_headers() {
+        telemetry_subscribers::init_for_testing();
+        // GIVEN headers fetched in reverse round order, where each header above
+        // round 1 acknowledges every header of the round before.
+        let (context, _) = Context::new_for_test(4);
+        let mut fixture = CoreTestFixture::new(
+            context.clone(),
+            vec![1; 4],
+            AuthorityIndex::new_for_test(0),
+            true,
+            false,
+            None,
+        )
+        .await;
+        let mut dag_builder = DagBuilder::new(Arc::new(context));
+        dag_builder.layers(1..=4).build();
+        let headers = dag_builder.block_headers(1..=4);
+        let commitments: BTreeMap<BlockRef, TransactionsCommitment> = headers
+            .iter()
+            .map(|header| (header.reference(), header.transactions_commitment()))
+            .collect();
+        let (sender, mut receiver) = monitored_mpsc::channel("cordial_knowledge", 1000);
+        let (eviction_sender, _eviction_receiver) = watch::channel(EvictionRounds::default());
+        fixture
+            .core
+            .dag_state
+            .write()
+            .set_cordial_knowledge_senders(sender, eviction_sender);
+
+        // WHEN fast sync ends.
+        fixture
+            .core
+            .reinitialize_components(headers.into_iter().rev().collect())
+            .await
+            .unwrap();
+
+        // THEN the first message for each header, the one `CordialKnowledge`
+        // keeps, comes in round order and has every acknowledged commitment.
+        let mut reported = Vec::new();
+        let mut checked_acknowledgments = 0;
+        while let Ok(message) = receiver.try_recv() {
+            let CordialKnowledgeMessage::NewHeader {
+                header,
+                ack_transactions_commitments,
+            } = message
+            else {
+                continue;
+            };
+            if reported.contains(&header.reference()) {
+                continue;
+            }
+            reported.push(header.reference());
+            for (acknowledgment, commitment) in header
+                .acknowledgments()
+                .iter()
+                .zip(&ack_transactions_commitments)
+            {
+                assert_eq!(
+                    *commitment,
+                    commitments.get(acknowledgment).copied(),
+                    "{} acknowledges {acknowledgment}",
+                    header.reference()
+                );
+                checked_acknowledgments += 1;
+            }
+        }
+        assert!(reported.is_sorted());
+        assert!(
+            commitments
+                .keys()
+                .all(|block_ref| reported.contains(block_ref))
+        );
+        assert!(checked_acknowledgments > 0);
     }
 }

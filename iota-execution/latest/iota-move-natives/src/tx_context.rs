@@ -427,7 +427,7 @@ pub fn gas_budget(
 }
 
 /// Abort code of `iota::tx_context::native_tx_nonce` when the transaction has
-/// no nonce.
+/// no nonce: `iota::tx_context::ENoTxNonce`.
 const E_NO_TX_NONCE: u64 = 3;
 
 #[derive(Clone)]
@@ -438,8 +438,8 @@ pub struct TxContextTxNonceCostParams {
 /// vector<u8>`
 ///
 /// Returns the 32-byte nonce of the transaction. Aborts with `E_NO_TX_NONCE`
-/// if the transaction has none, which is the case while authenticators run
-/// and for transactions without a gas coin.
+/// if the transaction has none, which is the case for transactions without a
+/// gas coin.
 ///
 /// gas cost: tx_context_tx_nonce_cost_base
 pub fn tx_nonce(
@@ -652,8 +652,8 @@ pub fn replace_tx_nonce(
     Ok(NativeResult::ok(context.gas_used(), smallvec![]))
 }
 
-// Attempt to get the most recent created object ID when none has been created.
-// Lifted out of Move into this native function.
+/// Abort code of `iota::tx_context::last_created_id` when the transaction has
+/// created no object: `iota::tx_context::ENoIdsCreated`.
 const E_NO_IDS_CREATED: u64 = 1;
 
 // use same protocol config and cost value as derive_id
