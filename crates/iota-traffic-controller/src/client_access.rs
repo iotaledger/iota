@@ -549,6 +549,14 @@ impl RuleSet {
         }
     }
 
+    /// Whether a forwarder matches `client`.
+    fn lists_as_forwarder(&self, client: IpAddr) -> bool {
+        let client = client.to_canonical();
+        self.forwarders
+            .iter()
+            .any(|forwarder| forwarder.contains(&client))
+    }
+
     /// A network that both lists hold, if any.
     fn network_in_both_lists(&self) -> Option<IpNet> {
         self.allow
@@ -915,7 +923,9 @@ impl ClientAccessManager {
     /// address, the client is that user. The request is then checked as
     /// [`Self::check_forwarder_then_user`] does. Any other request is
     /// `client`'s own, also a forwarder's request whose header is missing,
-    /// repeated or not an IP address. It is checked as [`Self::check`] does.
+    /// repeated or not an IP address. A forwarder's own request is checked as
+    /// [`Self::check_own_request_of_forwarder`] does, and any other as
+    /// [`Self::check`] does.
     pub(crate) fn resolve_forwarded_client_and_check(
         &self,
         client: Option<IpAddr>,
@@ -941,10 +951,32 @@ impl ClientAccessManager {
                 RequestClient::NamedByForwarder(user),
                 self.check_forwarder_then_user(rules, forwarder, user),
             ),
-            None => (
-                RequestClient::Own(client),
-                self.check_with_rules(rules, &client, &None),
-            ),
+            None => {
+                let access = match client {
+                    Some(forwarder) if rules.lists_as_forwarder(forwarder) => {
+                        self.check_own_request_of_forwarder(rules, forwarder)
+                    }
+                    _ => self.check_with_rules(rules, &client, &None),
+                };
+                (RequestClient::Own(client), access)
+            }
+        }
+    }
+
+    /// Whether to serve a request that `forwarder` sends for itself, under
+    /// `rules`, with dry run considered. The access rules decide as for any
+    /// client. When no rule matches, a block of the forwarder refuses the
+    /// request. Otherwise the request is served as an allow rule serves it,
+    /// also under the default action `deny`. This is no allow rule: a manual
+    /// block of the forwarder is accepted.
+    fn check_own_request_of_forwarder(&self, rules: &RuleSet, forwarder: IpAddr) -> ClientAccess {
+        let forwarder = Some(forwarder);
+        match self.decide(rules, &forwarder, &None) {
+            Decision::Limited | Decision::Refused(Refusal::Default) => {
+                self.metrics.implicitly_allowed_forwarder_requests.inc();
+                ClientAccess::Allowed
+            }
+            decision => self.apply_decision(rules, &forwarder, decision),
         }
     }
 
@@ -996,12 +1028,7 @@ impl ClientAccessManager {
         if forwarded.is_empty() {
             return None;
         }
-        let direct_address = direct.to_canonical();
-        if !rules
-            .forwarders
-            .iter()
-            .any(|forwarder| forwarder.contains(&direct_address))
-        {
+        if !rules.lists_as_forwarder(direct) {
             return None;
         }
         let user = match forwarded {
@@ -1014,12 +1041,7 @@ impl ClientAccessManager {
             warn!("The forwarder {direct} did not name one client IP address");
             return None;
         };
-        if user.is_unspecified()
-            || rules
-                .forwarders
-                .iter()
-                .any(|forwarder| forwarder.contains(&user))
-        {
+        if user.is_unspecified() || rules.lists_as_forwarder(user) {
             warn!(
                 "The forwarder {direct} named {user}, a forwarder or an unspecified address, as \
                  its client"
@@ -2113,10 +2135,12 @@ mod tests {
             manager.resolve_forwarded_client_and_check(ip("127.0.0.1"), &[b"127.0.0.2"]),
             (named_by_forwarder("127.0.0.2"), ClientAccess::Refused)
         );
-        // `127.0.0.1` is a forwarder, so the request is the forwarder's own.
+        // `127.0.0.1` is a forwarder, so the request is the forwarder's own,
+        // served with no limits. So is every request of a proxy on the host
+        // of the service, which connects to the service from loopback.
         assert_eq!(
             manager.resolve_forwarded_client_and_check(ip("::1"), &[b"127.0.0.1"]),
-            (RequestClient::Own(ip("::1")), ClientAccess::Limited)
+            (RequestClient::Own(ip("::1")), ClientAccess::Allowed)
         );
     }
 
@@ -2321,6 +2345,186 @@ mod tests {
             user_request(&snapshot(&["198.51.100.7"])),
             (named_by_forwarder("198.51.100.7"), ClientAccess::Refused)
         );
+    }
+
+    /// A request that `forwarder` sends for itself, with no client IP header.
+    fn own_request(manager: &ClientAccessManager, forwarder: &str) -> ClientAccess {
+        let (client, access) = manager.resolve_forwarded_client_and_check(ip(forwarder), &[]);
+        assert_eq!(client, RequestClient::Own(ip(forwarder)));
+        access
+    }
+
+    /// A request in which `forwarder` names `user`.
+    fn forwarded_request(
+        manager: &ClientAccessManager,
+        forwarder: &str,
+        user: &str,
+    ) -> ClientAccess {
+        let (client, access) =
+            manager.resolve_forwarded_client_and_check(ip(forwarder), &[user.as_bytes()]);
+        assert_eq!(client, named_by_forwarder(user));
+        access
+    }
+
+    #[tokio::test]
+    async fn the_own_requests_of_a_forwarder_with_no_rule_are_served_as_allowed() {
+        for default in [DefaultAction::Limit, DefaultAction::Deny] {
+            let manager = manager(add_forwarders(&["10.0.0.5"], with_rules(&[], &[], default)));
+            // No header, a header that names no address, and a header that
+            // names a forwarder each make the request the forwarder's own.
+            for forwarded in [&[][..], &[&b"not-an-address"[..]], &[&b"10.0.0.5"[..]]] {
+                assert_eq!(
+                    manager.resolve_forwarded_client_and_check(ip("10.0.0.5"), forwarded),
+                    (RequestClient::Own(ip("10.0.0.5")), ClientAccess::Allowed),
+                    "{default:?}"
+                );
+            }
+            assert_eq!(
+                manager.metrics.implicitly_allowed_forwarder_requests.get(),
+                3
+            );
+            assert_eq!(manager.metrics.allow_rule_requests.get(), 0);
+            assert_eq!(manager.metrics.requests_blocked_at_protocol.get(), 0);
+            // The default action still decides for a client that is no
+            // forwarder.
+            let expected = match default {
+                DefaultAction::Limit => ClientAccess::Limited,
+                DefaultAction::Deny => ClientAccess::Refused,
+            };
+            assert_eq!(own_request(&manager, "10.0.0.6"), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deny_rule_of_a_forwarder_refuses_its_own_and_its_forwarded_requests() {
+        for default in [DefaultAction::Limit, DefaultAction::Deny] {
+            let manager = manager(add_forwarders(
+                &["10.0.0.5"],
+                with_rules(&["198.51.100.7"], &["10.0.0.5"], default),
+            ));
+            assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Refused);
+            assert_eq!(
+                forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
+                ClientAccess::Refused
+            );
+            assert_eq!(manager.metrics.deny_rule_requests.get(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_manual_block_of_a_forwarder_is_accepted_and_refuses_its_own_and_forwarded_requests()
+    {
+        for default in [DefaultAction::Limit, DefaultAction::Deny] {
+            let manager = manager(add_forwarders(
+                &["10.0.0.5"],
+                with_rules(&["198.51.100.7"], &[], default),
+            ));
+            assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Allowed);
+            manager
+                .block_manually(IpNet::from(ip("10.0.0.5").unwrap()), 300)
+                .expect("a forwarder has no allow rule");
+            assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Refused);
+            assert_eq!(
+                forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
+                ClientAccess::Refused
+            );
+            assert_eq!(manager.metrics.requests_blocked_at_protocol.get(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broader_deny_rule_refuses_a_forwarder_and_an_allow_rule_restores_it() {
+        let manager = manager(add_forwarders(
+            &["10.0.0.5"],
+            with_rules(&[], &["10.0.0.0/8"], DefaultAction::Limit),
+        ));
+        assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Refused);
+        assert_eq!(
+            forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
+            ClientAccess::Refused
+        );
+        manager
+            .add_rule(
+                AccessRuleList::Allow,
+                parse_access_rule("10.0.0.5").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Allowed);
+        assert_eq!(manager.metrics.allow_rule_requests.get(), 1);
+        assert_eq!(
+            manager.metrics.implicitly_allowed_forwarder_requests.get(),
+            0
+        );
+        // The allow rule of the forwarder does not serve its users.
+        assert_eq!(
+            forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
+            ClientAccess::Limited
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_user_is_decided_as_a_direct_client() {
+        for forwarder_allow_rule in [&[][..], &["10.0.0.5"][..]] {
+            let allow = [forwarder_allow_rule, &["198.51.100.7"][..]].concat();
+            let manager = manager(add_forwarders(
+                &["10.0.0.5"],
+                with_rules(&allow, &["198.51.100.8"], DefaultAction::Deny),
+            ));
+            for (user, access) in [
+                ("198.51.100.7", ClientAccess::Allowed),
+                ("198.51.100.8", ClientAccess::Refused),
+                ("198.51.100.9", ClientAccess::Refused),
+            ] {
+                assert_eq!(
+                    forwarded_request(&manager, "10.0.0.5", user),
+                    access,
+                    "{user}"
+                );
+                assert_eq!(manager.check(&ip(user), &None), access, "{user}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn under_dry_run_the_requests_of_a_refused_forwarder_are_counted_and_served() {
+        let dry_run = |policy_config: PolicyConfig| PolicyConfig {
+            dry_run: true,
+            ..policy_config
+        };
+        // No rule and no block: the default action does not apply.
+        let manager = manager(dry_run(add_forwarders(
+            &["10.0.0.5"],
+            with_rules(&[], &[], DefaultAction::Deny),
+        )));
+        assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Allowed);
+        assert_eq!(manager.metrics.num_dry_run_default_deny_requests.get(), 0);
+
+        let manager = self::manager(dry_run(add_forwarders(
+            &["10.0.0.5"],
+            with_rules(&[], &["10.0.0.5"], DefaultAction::Deny),
+        )));
+        assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Limited);
+        assert_eq!(
+            forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
+            ClientAccess::Limited
+        );
+        assert_eq!(manager.metrics.num_dry_run_deny_rule_requests.get(), 2);
+        assert_eq!(manager.metrics.num_dry_run_default_deny_requests.get(), 0);
+
+        let manager = self::manager(dry_run(add_forwarders(
+            &["10.0.0.5"],
+            with_rules(&[], &[], DefaultAction::Limit),
+        )));
+        manager
+            .block_manually(IpNet::from(ip("10.0.0.5").unwrap()), 300)
+            .unwrap();
+        assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Limited);
+        assert_eq!(
+            forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
+            ClientAccess::Limited
+        );
+        assert_eq!(manager.metrics.num_dry_run_blocked_requests.get(), 2);
+        assert_eq!(manager.metrics.requests_blocked_at_protocol.get(), 0);
     }
 
     #[tokio::test]
