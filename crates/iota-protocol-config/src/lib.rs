@@ -309,6 +309,8 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             Add `tx_context::chain_identifier`, which returns the digest of
 //             the genesis checkpoint, and set the gas cost of its native on
 //             all networks.
+//             Commit a block's transactions once its header is traversed even
+//             if its acknowledgment quorum was reached first, on Mainnet.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -4244,6 +4246,12 @@ impl ProtocolConfig {
                     cfg.tx_context_chain_identifier_cost_base = Some(30);
                     cfg.tx_context_tx_nonce_cost_base = Some(30);
                     cfg.smart_account_builtin_authenticator_key_proof_message_cost_base = Some(52);
+
+                    // Commit a block's transactions once its header is
+                    // traversed, also when their acknowledgment quorum came
+                    // first.
+                    cfg.feature_flags
+                        .consensus_commit_transactions_once_traversed = true;
                 }
                 // Use this template when making changes:
                 //
@@ -4863,7 +4871,7 @@ mod test {
                 let config = ProtocolConfig::get_for_version(ProtocolVersion::new(version), chain);
                 assert_eq!(
                     config.consensus_commit_transactions_once_traversed(),
-                    version >= 41 && chain != Chain::Mainnet,
+                    version >= if chain == Chain::Mainnet { 42 } else { 41 },
                     "unexpected activation for {chain:?} at version {version}"
                 );
             }
