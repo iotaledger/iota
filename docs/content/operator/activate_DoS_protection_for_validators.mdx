@@ -73,10 +73,7 @@ policy-config:
   # Sampling rate for spam detection (0.0 to 1.0)
   spam-sample-rate: 0.2
   
-  # The gas each client may spend on simulations, on a fullnode only: a validator config with it fails to load. Omit the field for no limit.
-  simulation-gas-limit:
-    gas-per-sec: 1000000  # How much gas a client's balance refills by each second
-    burst-gas: 20000000  # The largest balance a client can save up
+  # simulation-gas-limit: on a fullnode only, see "Simulation Gas Limit" below. A validator configuration with it fails to load.
   
   # Whether to run in dry-run mode (refuse no client)
   dry-run: false
@@ -152,6 +149,15 @@ Without a `dry-run` key the node runs in dry run, and refuses no client. Add `dr
 ## Simulation Gas Limit
 
 A fullnode simulates transactions for free over gRPC: `SimulateTransactions` and `ViewFunctionCalls`. A validator serves no simulations, so a validator configuration that sets `simulation-gas-limit` fails to load. With `simulation-gas-limit` set, each client has a gas balance that refills by `gas-per-sec` up to `burst-gas`. When a simulation starts, it reserves the computation limit of one transaction (`max_gas_computation_bucket` of the protocol, currently 5,000,000 gas units). When it ends, it gets back what it did not use. The node refuses a simulation while the balance of its client is below that reservation, and the refusal says when to retry. The node still serves the client's other requests, and a refusal does not count toward the error policy. A client is charged its computation cost in gas units, at most the computation limit of one transaction; storage is not charged.
+
+Set the limit in the `policy-config` of a fullnode. Omit the field for no limit:
+
+```yaml
+policy-config:
+  simulation-gas-limit:
+    gas-per-sec: 1000000  # How much gas a client's balance refills by each second
+    burst-gas: 20000000  # The largest balance a client can save up
+```
 
 Both values must be above 0, and `burst-gas` must be at least the computation limit of one transaction. If `burst-gas` is lower at node start, or after an epoch change that raises the limit, the node uses the limit as `burst-gas`. It then logs an error that names both values. The status of the admin API and `traffic_control_simulation_burst_gas` show the `burst-gas` in force. A later epoch change that lowers the limit again brings the configured value back. The example values above are not measured defaults. With them, a client can run four simulations back to back that each use the whole computation limit of one transaction. After that, it can run about one every five seconds. Measure what your clients simulate before you set them.
 
