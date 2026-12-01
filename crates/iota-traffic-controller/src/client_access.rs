@@ -985,9 +985,9 @@ impl ClientAccessManager {
     /// The user that `direct` names in the client IP header values
     /// `forwarded`, when `rules` list `direct` as a forwarder and the header
     /// names one IP address. `None` when the request is `direct`'s own:
-    /// `direct` is no forwarder, or the header is missing, repeated or not an
-    /// IP address. Logs a warning when a forwarder's header names no one IP
-    /// address.
+    /// `direct` is no forwarder, or the header is missing, repeated, not an
+    /// IP address, or names a forwarder or an unspecified address. Logs a
+    /// warning when a forwarder's header names no such user.
     fn user_named_by_forwarder_or_warn(
         &self,
         rules: &RuleSet,
@@ -1011,10 +1011,23 @@ impl ClientAccessManager {
                 .and_then(|forwarded| forwarded.trim().parse::<IpAddr>().ok()),
             _ => None,
         };
-        if user.is_none() {
+        let Some(user) = user.map(|user| user.to_canonical()) else {
             warn!("The forwarder {direct} did not name one client IP address");
+            return None;
+        };
+        if user.is_unspecified()
+            || rules
+                .forwarders
+                .iter()
+                .any(|forwarder| forwarder.contains(&user))
+        {
+            warn!(
+                "The forwarder {direct} named {user}, a forwarder or an unspecified address, as \
+                 its client"
+            );
+            return None;
         }
-        user.map(|user| user.to_canonical())
+        Some(user)
     }
 
     /// Puts `default` in force as the default action, from the next check on,
@@ -2097,6 +2110,74 @@ mod tests {
             ip("10.0.0.5")
         );
         assert_eq!(manager.metrics.forwarded_requests.get(), 0);
+    }
+
+    /// The client that `manager` takes for a request in which `forwarder`
+    /// names `user`, and the warnings it logs.
+    fn forwarded_client_and_warnings(
+        manager: &ClientAccessManager,
+        forwarder: &str,
+        user: &str,
+    ) -> (RequestClient, Vec<String>) {
+        let mut client = None;
+        let log = capture_plain(|| {
+            let (request_client, _) =
+                manager.resolve_forwarded_client_and_check(ip(forwarder), &[user.as_bytes()]);
+            client = Some(request_client);
+        });
+        let warnings = log
+            .lines()
+            .into_iter()
+            .filter(|line| line.contains("WARN"))
+            .collect();
+        (client.unwrap(), warnings)
+    }
+
+    #[tokio::test]
+    async fn a_forwarder_that_names_a_forwarder_or_an_unspecified_address_is_its_own_client() {
+        let manager = manager(with_forwarders(&["10.0.0.5", "10.0.1.0/24"]));
+        for user in [
+            "10.0.0.5",
+            "::ffff:10.0.0.5",
+            "10.0.1.7",
+            "0.0.0.0",
+            "::",
+            "::ffff:0.0.0.0",
+        ] {
+            let (client, warnings) = forwarded_client_and_warnings(&manager, "10.0.0.5", user);
+            assert_eq!(client, RequestClient::Own(ip("10.0.0.5")), "{user}");
+            let [warning] = warnings.try_into().unwrap();
+            let named = user.parse::<IpAddr>().unwrap().to_canonical();
+            assert!(
+                warning.contains(&format!("The forwarder 10.0.0.5 named {named},")),
+                "{warning}"
+            );
+        }
+        assert_eq!(manager.metrics.forwarded_requests.get(), 0);
+        // A client that is no forwarder is not warned about.
+        let (client, warnings) = forwarded_client_and_warnings(&manager, "10.0.0.6", "10.0.0.5");
+        assert_eq!(client, RequestClient::Own(ip("10.0.0.6")));
+        assert_eq!(warnings, Vec::<String>::new());
+    }
+
+    /// The config of the indexer and GraphQL tests that run on loopback: the
+    /// service connects from `127.0.0.1` or `::1`, and names a user that
+    /// connects to it from `127.0.0.2`.
+    #[tokio::test]
+    async fn a_user_on_loopback_that_is_no_forwarder_is_taken() {
+        let manager = manager(add_forwarders(
+            &["127.0.0.1", "::1"],
+            with_rules(&[], &["127.0.0.2"], DefaultAction::Limit),
+        ));
+        assert_eq!(
+            manager.resolve_forwarded_client_and_check(ip("127.0.0.1"), &[b"127.0.0.2"]),
+            (named_by_forwarder("127.0.0.2"), ClientAccess::Refused)
+        );
+        // `127.0.0.1` is a forwarder, so the request is the forwarder's own.
+        assert_eq!(
+            manager.resolve_forwarded_client_and_check(ip("::1"), &[b"127.0.0.1"]),
+            (RequestClient::Own(ip("::1")), ClientAccess::Limited)
+        );
     }
 
     #[tokio::test]
