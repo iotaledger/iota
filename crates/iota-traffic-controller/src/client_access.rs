@@ -2097,10 +2097,21 @@ mod tests {
         forwarder: &str,
         user: &str,
     ) -> (RequestClient, Vec<String>) {
+        client_and_warnings(manager, forwarder, &[user.as_bytes()])
+    }
+
+    /// The client that `manager` takes for a request that `forwarder` sent
+    /// with the client IP header values `forwarded`, and the warnings that the
+    /// node logs for it.
+    fn client_and_warnings(
+        manager: &ClientAccessManager,
+        forwarder: &str,
+        forwarded: &[&[u8]],
+    ) -> (RequestClient, Vec<String>) {
         let mut client = None;
         let log = capture_plain(|| {
             let (request_client, _) =
-                manager.resolve_forwarded_client_and_check(ip(forwarder), &[user.as_bytes()]);
+                manager.resolve_forwarded_client_and_check(ip(forwarder), forwarded);
             client = Some(request_client);
         });
         let warnings = log
@@ -2109,6 +2120,33 @@ mod tests {
             .filter(|line| line.contains("WARN"))
             .collect();
         (client.unwrap(), warnings)
+    }
+
+    #[tokio::test]
+    async fn a_forwarder_request_with_no_header_logs_no_warning() {
+        let manager = manager(with_forwarders(&["10.0.0.5"]));
+        let (client, warnings) = client_and_warnings(&manager, "10.0.0.5", &[]);
+        assert_eq!(client, RequestClient::Own(ip("10.0.0.5")));
+        assert_eq!(warnings, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_forwarder_request_whose_header_names_no_address_logs_a_warning() {
+        let manager = manager(with_forwarders(&["10.0.0.5"]));
+        for forwarded in [
+            &[&b"not-an-address"[..]][..],
+            &[b""],
+            &[b"198.51.100.7, 198.51.100.8"],
+            &[b"198.51.100.7", b"198.51.100.8"],
+        ] {
+            let (client, warnings) = client_and_warnings(&manager, "10.0.0.5", forwarded);
+            assert_eq!(client, RequestClient::Own(ip("10.0.0.5")));
+            let [warning] = warnings.try_into().unwrap();
+            assert!(
+                warning.contains("The forwarder 10.0.0.5 did not name one client IP address"),
+                "{warning}"
+            );
+        }
     }
 
     #[tokio::test]
