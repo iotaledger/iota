@@ -1029,7 +1029,8 @@ impl ClientAccessManager {
     /// names one IP address. `None` when the request is `direct`'s own:
     /// `direct` is no forwarder, or the header is missing, repeated, not an
     /// IP address, or names a forwarder or an unspecified address. Logs a
-    /// warning when a forwarder's header names no such user.
+    /// warning and counts the request when a forwarder's header is there but
+    /// names no such user.
     fn user_named_by_forwarder_or_warn(
         &self,
         rules: &RuleSet,
@@ -1050,6 +1051,7 @@ impl ClientAccessManager {
         };
         let Some(user) = user.map(|user| user.to_canonical()) else {
             warn!("The forwarder {direct} did not name one client IP address");
+            self.metrics.forwarder_requests_naming_no_user.inc();
             return None;
         };
         if user.is_unspecified() || rules.lists_as_forwarder(user) {
@@ -1057,6 +1059,7 @@ impl ClientAccessManager {
                 "The forwarder {direct} named {user}, a forwarder or an unspecified address, as \
                  its client"
             );
+            self.metrics.forwarder_requests_naming_no_user.inc();
             return None;
         }
         Some(user)
@@ -2107,6 +2110,7 @@ mod tests {
         assert_eq!(forwarded(b" 2001:db8::1 "), ip("2001:db8::1"));
         assert_eq!(forwarded(b"::ffff:198.51.100.7"), ip("198.51.100.7"));
         assert_eq!(manager.metrics.forwarded_requests.get(), 3);
+        assert_eq!(manager.metrics.forwarder_requests_naming_no_user.get(), 0);
         // A forwarder that reaches the node as an IPv4-mapped IPv6 address is
         // still the forwarder.
         assert_eq!(
@@ -2143,6 +2147,8 @@ mod tests {
             ip("10.0.0.5")
         );
         assert_eq!(manager.metrics.forwarded_requests.get(), 0);
+        // The request with no header is not counted.
+        assert_eq!(manager.metrics.forwarder_requests_naming_no_user.get(), 5);
     }
 
     /// The client that `manager` takes for a request in which `forwarder`
@@ -2187,10 +2193,12 @@ mod tests {
             );
         }
         assert_eq!(manager.metrics.forwarded_requests.get(), 0);
-        // A client that is no forwarder is not warned about.
+        assert_eq!(manager.metrics.forwarder_requests_naming_no_user.get(), 6);
+        // A client that is no forwarder is not warned about, nor counted.
         let (client, warnings) = forwarded_client_and_warnings(&manager, "10.0.0.6", "10.0.0.5");
         assert_eq!(client, RequestClient::Own(ip("10.0.0.6")));
         assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!(manager.metrics.forwarder_requests_naming_no_user.get(), 6);
     }
 
     /// The config of the indexer and GraphQL tests that run on loopback: the
