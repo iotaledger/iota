@@ -105,6 +105,23 @@ impl From<IotaError> for Error {
     }
 }
 
+/// The error of a simulation that the simulation gas limit refuses: the
+/// `ServerIsBusy` code (-32009), with `data.reason`
+/// `simulation_gas_limit_reached` and `data.retry_after_secs`.
+pub fn simulation_gas_limit_reached_error(
+    message: String,
+    retry_after_secs: u64,
+) -> ErrorObjectOwned {
+    ErrorObject::owned(
+        ErrorCode::ServerIsBusy.code(),
+        message,
+        Some(serde_json::json!({
+            "reason": "simulation_gas_limit_reached",
+            "retry_after_secs": retry_after_secs,
+        })),
+    )
+}
+
 impl From<Error> for RpcError {
     /// `InvalidParams`/`INVALID_PARAMS_CODE` for client errors.
     fn from(e: Error) -> RpcError {
@@ -129,14 +146,12 @@ impl From<Error> for RpcError {
                     None,
                 )),
             },
-            Error::SimulationGasLimitReached(refusal) => RpcError::Call(ErrorObject::owned(
-                ErrorCode::ServerIsBusy.code(),
-                refusal.to_string(),
-                Some(serde_json::json!({
-                    "reason": "simulation_gas_limit_reached",
-                    "retry_after_secs": refusal.retry_after().as_secs(),
-                })),
-            )),
+            Error::SimulationGasLimitReached(refusal) => {
+                RpcError::Call(simulation_gas_limit_reached_error(
+                    refusal.to_string(),
+                    refusal.retry_after().as_secs(),
+                ))
+            }
             Error::IotaRpcInput(err) => RpcError::Call(ErrorObject::owned::<()>(
                 ErrorCode::InvalidParams.code(),
                 err.to_string(),
