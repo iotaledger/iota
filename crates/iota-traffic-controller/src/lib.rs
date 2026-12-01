@@ -2103,16 +2103,17 @@ mod tests {
         assert!(controller.check(&Some(CLIENT), &None).is_err());
     }
 
-    /// Asks `controller` about a client that no rule names at each event of
-    /// `target` at `level`, and keeps what it decided.
-    struct CheckOnEvent {
+    /// Reads `observe` of `controller` at each event of `target` at `level`,
+    /// and keeps what it read.
+    struct ObserveOnEvent<T> {
         controller: TrafficController,
         target: &'static str,
         level: tracing::Level,
-        decisions: Arc<std::sync::Mutex<Vec<ClientAccess>>>,
+        observe: fn(&TrafficController) -> T,
+        observations: Arc<std::sync::Mutex<Vec<T>>>,
     }
 
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CheckOnEvent {
+    impl<S: tracing::Subscriber, T: 'static> tracing_subscriber::Layer<S> for ObserveOnEvent<T> {
         fn on_event(
             &self,
             event: &tracing::Event<'_>,
@@ -2120,11 +2121,32 @@ mod tests {
         ) {
             let metadata = event.metadata();
             if metadata.target() == self.target && *metadata.level() == self.level {
-                let stranger = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
-                let decision = self.controller.client_access.check(&Some(stranger), &None);
-                self.decisions.lock().unwrap().push(decision);
+                let observation = (self.observe)(&self.controller);
+                self.observations.lock().unwrap().push(observation);
             }
         }
+    }
+
+    /// What `observe` reads of `controller` at each event of `target` at
+    /// `level` that `change` logs.
+    fn collect_at_events<T: Send + 'static>(
+        controller: &TrafficController,
+        target: &'static str,
+        level: tracing::Level,
+        observe: fn(&TrafficController) -> T,
+        change: impl FnOnce(),
+    ) -> Vec<T> {
+        let observations = Arc::default();
+        let subscriber = tracing_subscriber::registry().with(ObserveOnEvent {
+            controller: controller.clone(),
+            target,
+            level,
+            observe,
+            observations: Arc::clone(&observations),
+        });
+        tracing::subscriber::with_default(subscriber, change);
+        let mut observations = observations.lock().unwrap();
+        std::mem::take(&mut *observations)
     }
 
     /// What `controller` decides for a client that no rule names at each event
@@ -2135,16 +2157,11 @@ mod tests {
         level: tracing::Level,
         change: impl FnOnce(),
     ) -> Vec<ClientAccess> {
-        let decisions = Arc::default();
-        let subscriber = tracing_subscriber::registry().with(CheckOnEvent {
-            controller: controller.clone(),
-            target,
-            level,
-            decisions: Arc::clone(&decisions),
-        });
-        tracing::subscriber::with_default(subscriber, change);
-        let mut decisions = decisions.lock().unwrap();
-        std::mem::take(&mut *decisions)
+        let check_stranger = |controller: &TrafficController| {
+            let stranger = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+            controller.client_access.check(&Some(stranger), &None)
+        };
+        collect_at_events(controller, target, level, check_stranger, change)
     }
 
     /// Tallies a breach of `client` at the first block log line that the
@@ -2249,6 +2266,46 @@ mod tests {
             },
         );
         assert_eq!(decisions, [ClientAccess::Limited]);
+    }
+
+    /// Dry run goes off after the other changes of the same request, so that a
+    /// simulation checked meanwhile meets the new gas limit, not the old one.
+    #[tokio::test]
+    async fn turning_dry_run_off_and_changing_the_gas_limit_at_once_applies_the_gas_limit_first() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            simulation_gas_limit: Some(SimulationGasLimitConfig {
+                gas_per_sec: 1,
+                burst_gas: 100,
+            }),
+            ..policy_config(true, PolicyKind::Spam)
+        });
+        controller.set_max_simulation_computation(100);
+        // A block that dry run kept from the log, so that turning dry run off
+        // logs its line.
+        controller.tally(breach(PolicyKind::Spam));
+        let limits = collect_at_events(
+            &controller,
+            block_log::BLOCK_LOG_TARGET,
+            tracing::Level::INFO,
+            |controller| controller.status().simulation_gas_limit,
+            || {
+                controller
+                    .admin_reconfigure(TrafficControlReconfigParams {
+                        dry_run: Some(false),
+                        simulation_gas_per_sec: Some(1_000),
+                        simulation_burst_gas: Some(200),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            },
+        );
+        assert_eq!(
+            limits,
+            [Some(SimulationGasLimitConfig {
+                gas_per_sec: 1_000,
+                burst_gas: 200,
+            })]
+        );
     }
 
     #[tokio::test]
