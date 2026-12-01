@@ -252,8 +252,8 @@ impl Blocklist {
 
 /// The access rules in force, swapped as one unit so that a check never sees
 /// half of a change. Every rule is canonical: an IPv4 network written as an
-/// IPv4-mapped IPv6 network is held as the IPv4 network, and host bits are
-/// cleared. No network is in both lists.
+/// IPv4-mapped IPv6 network is held as the IPv4 network. No network is in
+/// both lists.
 #[derive(Clone)]
 struct RuleSet {
     allow: Vec<IpNet>,
@@ -332,10 +332,10 @@ impl ClientAccessManager {
     ///
     /// # Panics
     ///
-    /// If an access rule is neither an IP address nor a CIDR network, if a
-    /// network is both an allow rule and a deny rule, if a blocklist TTL
-    /// exceeds [`MAX_BLOCKLIST_TTL_SEC`], or if the IPv6 prefix length is not
-    /// between [`MIN_IPV6_PREFIX_LEN`] and 128.
+    /// If an access rule is neither an IP address nor a CIDR network, if it
+    /// has host bits set, if a network is both an allow rule and a deny rule,
+    /// if a blocklist TTL exceeds [`MAX_BLOCKLIST_TTL_SEC`], or if the IPv6
+    /// prefix length is not between [`MIN_IPV6_PREFIX_LEN`] and 128.
     pub(crate) fn new(
         policy_config: &PolicyConfig,
         metrics: Arc<TrafficControllerMetrics>,
@@ -511,7 +511,9 @@ impl ClientAccessManager {
 }
 
 /// Parses an access rule: an IP address, or a network in CIDR notation. The
-/// rule is made canonical, as [`RuleSet`] holds it.
+/// rule is made canonical, as [`RuleSet`] holds it. Rejects a network with
+/// host bits set, such as `203.0.113.7/16`, which can mean the network or the
+/// address.
 pub(crate) fn parse_access_rule(rule: &str) -> Result<IpNet, String> {
     let network = if rule.contains('/') {
         rule.parse::<IpNet>()
@@ -531,7 +533,14 @@ pub(crate) fn parse_access_rule(rule: &str) -> Result<IpNet, String> {
             .map_or(IpNet::V6(network), IpNet::V4),
         network => network,
     };
-    Ok(network.trunc())
+    if network != network.trunc() {
+        return Err(format!(
+            "{network} has host bits set: write {} for the network, or {} for the address",
+            network.trunc(),
+            network.addr()
+        ));
+    }
+    Ok(network)
 }
 
 /// Warns about rules that do not do what they appear to.
@@ -1223,19 +1232,65 @@ mod tests {
     #[test]
     fn rules_are_made_canonical() {
         let parse = |rule| parse_access_rule(rule).unwrap().to_string();
-        assert_eq!(parse("198.51.100.7/24"), "198.51.100.0/24");
         assert_eq!(parse("203.0.113.7"), "203.0.113.7/32");
         assert_eq!(parse("::ffff:10.0.0.0/104"), "10.0.0.0/8");
         assert_eq!(parse("::ffff:10.0.0.1"), "10.0.0.1/32");
         assert_eq!(parse("2001:db8::1"), "2001:db8::1/128");
         assert_eq!(parse("::ffff:0.0.0.0/96"), "0.0.0.0/0");
-        assert_eq!(parse("::ffff:0:0/95"), "::fffe:0:0/95");
+        assert_eq!(parse("::fffe:0:0/95"), "::fffe:0:0/95");
         assert!(
             parse_access_rule("10.0.0.1/33")
                 .unwrap_err()
                 .starts_with("not a CIDR network: the address or the prefix length")
         );
         assert!(parse_access_rule("not-an-address").is_err());
+    }
+
+    /// A network with host bits set can mean the network or the address, so
+    /// the node takes neither. An IPv4-mapped rule is checked in its IPv4
+    /// form.
+    #[test]
+    fn a_network_with_host_bits_is_rejected_with_both_readings() {
+        for (rule, error) in [
+            (
+                "203.0.113.7/16",
+                "203.0.113.7/16 has host bits set: write 203.0.0.0/16 for the network, or \
+                 203.0.113.7 for the address",
+            ),
+            (
+                "2001:db8::1/64",
+                "2001:db8::1/64 has host bits set: write 2001:db8::/64 for the network, or \
+                 2001:db8::1 for the address",
+            ),
+            (
+                "::ffff:203.0.113.7/112",
+                "203.0.113.7/16 has host bits set: write 203.0.0.0/16 for the network, or \
+                 203.0.113.7 for the address",
+            ),
+        ] {
+            assert_eq!(parse_access_rule(rule), Err(error.to_string()), "{rule}");
+        }
+        for (rule, canonical) in [
+            ("203.0.0.0/16", "203.0.0.0/16"),
+            ("203.0.113.7/32", "203.0.113.7/32"),
+            ("2001:db8::/64", "2001:db8::/64"),
+            ("::ffff:203.0.0.0/112", "203.0.0.0/16"),
+        ] {
+            assert_eq!(
+                parse_access_rule(rule).map(|rule| rule.to_string()),
+                Ok(canonical.to_string()),
+                "{rule}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[should_panic(
+        expected = "access rule \"203.0.113.7/16\": 203.0.113.7/16 has host bits set: write \
+                    203.0.0.0/16 for the network, or 203.0.113.7 for the address"
+    )]
+    async fn a_rule_with_host_bits_stops_the_node() {
+        manager(with_rules(&[], &["203.0.113.7/16"], DefaultAction::Limit));
     }
 
     #[tokio::test]
@@ -1263,7 +1318,7 @@ mod tests {
     async fn a_network_in_both_lists_stops_the_node_however_it_is_written() {
         manager(with_rules(
             &["192.0.2.0/24", "::ffff:10.0.0.0/120"],
-            &["10.0.0.7/24"],
+            &["10.0.0.0/24"],
             DefaultAction::Limit,
         ));
     }
