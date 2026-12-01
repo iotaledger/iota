@@ -1212,6 +1212,40 @@ mod tests {
         );
     }
 
+    /// An access rule with host bits set answers 400 with both readings, to
+    /// add and to remove, and changes no rule.
+    #[tokio::test]
+    async fn the_admin_router_rejects_an_access_rule_with_host_bits() {
+        let state = authority(Some(PolicyConfig {
+            access_rules: AccessRules {
+                allow: vec!["198.51.100.0/24".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        }))
+        .await;
+        for method in ["POST", "DELETE"] {
+            let (status, body) = send_to_traffic_control_router(
+                &state,
+                method,
+                "/traffic-control/access-rules?list=allow&client=198.51.100.7/24",
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method}: {body}");
+            assert_eq!(
+                body,
+                "Invalid admin request: \"198.51.100.7/24\": 198.51.100.7/24 has host bits set: \
+                 write 198.51.100.0/24 for the network, or 198.51.100.7 for the address\n",
+                "{method}"
+            );
+        }
+        let (status, body) =
+            send_to_traffic_control_router(&state, "GET", "/traffic-control/access-rules").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rules: AccessRules = serde_json::from_str(&body).unwrap();
+        assert_eq!(rules.allow, ["198.51.100.0/24"]);
+    }
+
     /// An access rule for a network that the other list holds answers 400
     /// with the network, however the request writes it, and changes no rule.
     #[tokio::test]
@@ -1227,7 +1261,7 @@ mod tests {
         .await;
         for (uri, held) in [
             (
-                "/traffic-control/access-rules?list=deny&client=198.51.100.9/24",
+                "/traffic-control/access-rules?list=deny&client=::ffff:198.51.100.0/120",
                 "198.51.100.0/24 is an allow rule already",
             ),
             (
