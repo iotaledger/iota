@@ -1859,7 +1859,7 @@ mod tests {
     use iota_sdk_crypto::simple::SimpleKeypair;
     use iota_types::{
         crypto::{AuthorityKeyPair, NetworkPrivateKey, get_key_pair_from_rng},
-        traffic_control::PolicyConfig,
+        traffic_control::{PolicyConfig, PolicyType},
     };
     use rand::{SeedableRng, rngs::StdRng};
     use serde::Serialize;
@@ -2050,6 +2050,41 @@ mod tests {
         assert_eq!(config.num_epochs_to_retain(), None);
         assert_eq!(config.num_epochs_to_retain_for_checkpoints(), None);
         assert_eq!(config.num_epochs_to_retain_for_indexes(), None);
+    }
+
+    /// The node reads its config file as YAML. A misspelled key in
+    /// `policy-config` stops it at start, instead of loading as the default.
+    #[test]
+    fn a_misspelled_policy_config_key_fails_to_load_and_names_it() {
+        let load = |access_rules_key: &str, client_threshold_key: &str| {
+            serde_yaml::from_str::<NodeConfig>(&format!(
+                "{TEMPLATE}\npolicy-config:\n  {access_rules_key}:\n    allow: [\"10.0.0.1\"]\n    \
+                 default: deny\n  spam-policy-type:\n    freq-threshold:\n      \
+                 {client_threshold_key}: 5\n"
+            ))
+        };
+        let policy_config = load("access-rules", "client-threshold")
+            .unwrap()
+            .policy_config
+            .unwrap();
+        assert_eq!(policy_config.access_rules.allow, ["10.0.0.1"]);
+        let PolicyType::FreqThreshold(spam_policy) = policy_config.spam_policy_type else {
+            panic!("the spam policy is freq-threshold");
+        };
+        assert_eq!(spam_policy.client_threshold, 5);
+
+        for (access_rules_key, client_threshold_key, unknown_key) in [
+            ("access_rules", "client-threshold", "access_rules"),
+            ("access-rules", "client_threshold", "client_threshold"),
+        ] {
+            let error = load(access_rules_key, client_threshold_key)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("unknown field `{unknown_key}`")),
+                "{error}"
+            );
+        }
     }
 
     #[test]

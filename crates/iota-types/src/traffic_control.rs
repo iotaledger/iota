@@ -126,7 +126,7 @@ impl PartialEq for Weight {
 
 #[serde_as]
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct FreqThresholdConfig {
     /// Sustained tallies per second allowed from a single direct client. Zero
     /// blocks every client; values above 10^9 are clamped.
@@ -279,7 +279,7 @@ where
 
 #[serde_as]
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct PolicyConfig {
     #[serde(default = "default_client_id_source")]
     pub client_id_source: ClientIdSource,
@@ -462,5 +462,57 @@ mod tests {
         let config: super::FreqThresholdConfig =
             serde_json::from_str(r#"{"window-size-secs": 7}"#).unwrap();
         assert_eq!(config.burst_secs, 7);
+    }
+
+    /// The error of a config with an unknown key in `json`.
+    fn load_error(json: &str) -> String {
+        serde_json::from_str::<super::PolicyConfig>(json)
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn an_unknown_policy_config_key_fails_to_load_and_names_it() {
+        let error = load_error(r#"{"dry-run-mode": false}"#);
+        assert!(error.contains("unknown field `dry-run-mode`"), "{error}");
+    }
+
+    /// A misspelled `access-rules` key would otherwise load as no rules, and
+    /// the node would serve every client that the rules refuse.
+    #[test]
+    fn a_misspelled_access_rules_key_fails_to_load_and_names_it() {
+        let error = load_error(r#"{"access_rules": {"allow": ["10.0.0.1"], "default": "deny"}}"#);
+        assert!(error.contains("unknown field `access_rules`"), "{error}");
+    }
+
+    #[test]
+    fn an_unknown_freq_threshold_key_fails_to_load_and_names_it() {
+        let error = load_error(r#"{"spam-policy-type": {"freq-threshold": {"client-limit": 5}}}"#);
+        assert!(error.contains("unknown field `client-limit`"), "{error}");
+    }
+
+    #[test]
+    fn a_config_with_every_key_loads() {
+        let config: super::PolicyConfig = serde_json::from_str(
+            r#"{
+                "client-id-source": "socket-addr",
+                "connection-blocklist-ttl-sec": 60,
+                "proxy-blocklist-ttl-sec": 60,
+                "spam-policy-type": {"freq-threshold": {
+                    "client-threshold": 100,
+                    "proxied-client-threshold": 10,
+                    "burst-secs": 30
+                }},
+                "error-policy-type": "NoOp",
+                "spam-sample-rate": 0.2,
+                "dry-run": false,
+                "allow-list": null,
+                "access-rules": {"allow": ["10.0.0.1"], "deny": [], "default": "limit"},
+                "ipv6-prefix-len": 64
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(config.access_rules.allow, ["10.0.0.1"]);
+        assert_eq!(config.ipv6_prefix_len, 64);
     }
 }
