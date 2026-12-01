@@ -40,6 +40,8 @@ pub struct TrafficControllerMetrics {
     pub error_client_threshold: IntGauge,
     pub spam_proxied_client_threshold: IntGauge,
     pub error_proxied_client_threshold: IntGauge,
+    pub spam_response_items_threshold: IntGauge,
+    pub spam_rendered_fields_threshold: IntGauge,
     pub dry_run_enabled: IntGauge,
     pub connection_blocklist_ttl_sec: IntGauge,
     pub proxy_blocklist_ttl_sec: IntGauge,
@@ -47,7 +49,7 @@ pub struct TrafficControllerMetrics {
 
 impl TrafficControllerMetrics {
     pub fn new(registry: &Registry) -> Self {
-        Self {
+        let metrics = Self {
             tallies: register_int_counter_with_registry!("tallies", "Number of tallies", registry)
                 .unwrap(),
             unresolved_client_requests: register_int_counter_with_registry!(
@@ -253,6 +255,18 @@ impl TrafficControllerMetrics {
                 registry
             )
             .unwrap(),
+            spam_response_items_threshold: register_int_gauge_with_registry!(
+                "spam_response_items_threshold",
+                "Spam response-item threshold in force; -1 when the limit is off",
+                registry
+            )
+            .unwrap(),
+            spam_rendered_fields_threshold: register_int_gauge_with_registry!(
+                "spam_rendered_fields_threshold",
+                "Spam rendered-field threshold in force; -1 when the limit is off",
+                registry
+            )
+            .unwrap(),
             dry_run_enabled: register_int_gauge_with_registry!(
                 "dry_run_enabled",
                 "If 1, dry run mode is enabled and traffic will not be blocked",
@@ -271,7 +285,12 @@ impl TrafficControllerMetrics {
                 registry
             )
             .unwrap(),
-        }
+        };
+        // 0 is a threshold that blocks every client, and the node registers
+        // these metrics also when it runs no traffic control.
+        metrics.spam_response_items_threshold.set(-1);
+        metrics.spam_rendered_fields_threshold.set(-1);
+        metrics
     }
 
     pub fn new_for_tests() -> Self {
@@ -353,5 +372,24 @@ mod tests {
         };
         assert!(gathered_metrics(MetricLevel::Trace) > 0);
         assert_eq!(gathered_metrics(MetricLevel::Off), 0);
+    }
+
+    /// The node registers these metrics also when it runs no traffic control,
+    /// and a threshold of 0 blocks every client.
+    #[test]
+    fn the_count_limit_gauges_read_off_until_a_policy_sets_them() {
+        let registry = Registry::new();
+        TrafficControllerMetrics::new(&registry);
+        let gathered = registry.gather();
+        for name in [
+            "spam_response_items_threshold",
+            "spam_rendered_fields_threshold",
+        ] {
+            let family = gathered
+                .iter()
+                .find(|family| family.name() == name)
+                .unwrap_or_else(|| panic!("{name} is not registered"));
+            assert_eq!(family.get_metric()[0].get_gauge().value(), -1.0, "{name}");
+        }
     }
 }
