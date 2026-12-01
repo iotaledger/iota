@@ -183,7 +183,7 @@ fun cannot_set_duplicate_authority_pubkey() {
     scenario_val.end();
 }
 
-#[expected_failure(abort_code = iota_system::validator::EInvalidAuthorityPubkeyLength)]
+#[expected_failure(abort_code = iota_system::validator::EMetadataInvalidAuthorityPubkey)]
 #[test]
 fun cannot_set_next_epoch_authority_pubkey_of_invalid_length() {
     let mut scenario_val = set_up_two_active_validators();
@@ -201,7 +201,7 @@ fun cannot_set_next_epoch_authority_pubkey_of_invalid_length() {
     scenario_val.end();
 }
 
-#[expected_failure(abort_code = iota_system::validator::EInvalidAuthorityPubkeyLength)]
+#[expected_failure(abort_code = iota_system::validator::EMetadataInvalidAuthorityPubkey)]
 #[test]
 fun cannot_add_validator_candidate_with_authority_pubkey_of_invalid_length() {
     let mut scenario = set_up_two_active_validators();
@@ -218,7 +218,7 @@ fun cannot_add_validator_candidate_with_authority_pubkey_of_invalid_length() {
     scenario.end();
 }
 
-#[expected_failure(abort_code = iota_system::validator::EInvalidAuthorityPubkeyLength)]
+#[expected_failure(abort_code = iota_system::validator::EMetadataInvalidAuthorityPubkey)]
 #[test]
 fun cannot_set_candidate_authority_pubkey_of_invalid_length() {
     let mut scenario_val = set_up_with_candidate_validator();

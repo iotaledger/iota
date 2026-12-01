@@ -493,17 +493,37 @@ fun test_validator_update_metadata_invalid_proof_of_possession() {
     tear_down(validator, scenario);
 }
 
-#[expected_failure(abort_code = iota_system::validator::EInvalidAuthorityPubkeyLength)]
+#[expected_failure(abort_code = iota_system::validator::EMetadataInvalidAuthorityPubkey)]
 #[test]
-fun test_validator_new_invalid_authority_pubkey_length() {
+fun test_validator_new_authority_pubkey_one_byte_too_short() {
     let mut scenario = test_scenario::begin(VALID_ADDRESS);
 
-    let validator = new_validator(b"pubkey", scenario.ctx());
+    let validator = new_validator(vector::tabulate!(95, |_| 0), scenario.ctx());
 
     tear_down(validator, scenario);
 }
 
-#[expected_failure(abort_code = iota_system::validator::EInvalidAuthorityPubkeyLength)]
+#[expected_failure(abort_code = iota_system::validator::EMetadataInvalidAuthorityPubkey)]
+#[test]
+fun test_validator_new_authority_pubkey_one_byte_too_long() {
+    let mut scenario = test_scenario::begin(VALID_ADDRESS);
+
+    let validator = new_validator(vector::tabulate!(97, |_| 0), scenario.ctx());
+
+    tear_down(validator, scenario);
+}
+
+#[expected_failure(abort_code = iota_system::validator::EMetadataInvalidAuthorityPubkey)]
+#[test]
+fun test_validator_new_invalid_authority_pubkey_of_valid_length() {
+    let mut scenario = test_scenario::begin(VALID_ADDRESS);
+
+    let validator = new_validator(vector::tabulate!(96, |_| 0), scenario.ctx());
+
+    tear_down(validator, scenario);
+}
+
+#[expected_failure(abort_code = iota_system::validator::EMetadataInvalidAuthorityPubkey)]
 #[test]
 fun test_validator_update_metadata_invalid_authority_pubkey_length() {
     let (sender, mut scenario, mut validator) = set_up();
@@ -519,7 +539,7 @@ fun test_validator_update_metadata_invalid_authority_pubkey_length() {
     tear_down(validator, scenario);
 }
 
-#[expected_failure(abort_code = iota_system::validator::EInvalidAuthorityPubkeyLength)]
+#[expected_failure(abort_code = iota_system::validator::EMetadataInvalidAuthorityPubkey)]
 #[test]
 fun test_validator_update_candidate_invalid_authority_pubkey_length() {
     let mut scenario = test_scenario::begin(VALID_ADDRESS);

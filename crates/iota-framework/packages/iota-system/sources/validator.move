@@ -51,9 +51,6 @@ const EInvalidStakeAmount: u64 = 10;
 /// Function called during non-genesis times.
 const ECalledDuringNonGenesis: u64 = 11;
 
-/// Invalid authority public key length.
-const EInvalidAuthorityPubkeyLength: u64 = 12;
-
 /// New Capability is not created by the validator itself
 const ENewCapNotCreatedByValidatorItself: u64 = 100;
 
@@ -232,7 +229,7 @@ public(package) fun new(
     assert!(gas_price <= MAX_VALIDATOR_GAS_PRICE, EGasPriceHigherThanThreshold);
     assert!(
         authority_pubkey_bytes.length() == AUTHORITY_PUBKEY_LENGTH,
-        EInvalidAuthorityPubkeyLength,
+        EMetadataInvalidAuthorityPubkey,
     );
 
     let metadata = new_metadata(
@@ -756,7 +753,7 @@ public(package) fun update_next_epoch_authority_pubkey(
     authority_pubkey: vector<u8>,
     proof_of_possession: vector<u8>,
 ) {
-    assert!(authority_pubkey.length() == AUTHORITY_PUBKEY_LENGTH, EInvalidAuthorityPubkeyLength);
+    assert!(authority_pubkey.length() == AUTHORITY_PUBKEY_LENGTH, EMetadataInvalidAuthorityPubkey);
     self.metadata.next_epoch_authority_pubkey_bytes = option::some(authority_pubkey);
     self.metadata.next_epoch_proof_of_possession = option::some(proof_of_possession);
     validate_metadata(&self.metadata);
@@ -769,7 +766,7 @@ public(package) fun update_candidate_authority_pubkey(
     proof_of_possession: vector<u8>,
 ) {
     assert!(is_preactive(self), ENotValidatorCandidate);
-    assert!(authority_pubkey.length() == AUTHORITY_PUBKEY_LENGTH, EInvalidAuthorityPubkeyLength);
+    assert!(authority_pubkey.length() == AUTHORITY_PUBKEY_LENGTH, EMetadataInvalidAuthorityPubkey);
     self.metadata.authority_pubkey_bytes = authority_pubkey;
     self.metadata.proof_of_possession = proof_of_possession;
     validate_metadata(&self.metadata);
