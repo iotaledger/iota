@@ -55,7 +55,8 @@ struct Policies {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClientAccess {
     /// An allow rule decides for the client, or the client is a forwarder
-    /// that sends the request for itself and that no rule or block refuses:
+    /// that sends the request for itself with no client IP header, and that no
+    /// rule or block refuses:
     /// serve the request, and do not tally it, so that no policy counts or
     /// blocks the client.
     Allowed,
@@ -93,7 +94,8 @@ impl CheckedClient {
     }
 
     /// Whether the check served the client with no limits: an allow rule
-    /// decides for it, or it is a forwarder that sent the request for itself.
+    /// decides for it, or it is a forwarder that sent the request for itself
+    /// with no client IP header.
     pub fn is_allowed(&self) -> bool {
         self.allowed
     }
@@ -314,10 +316,10 @@ impl TrafficController {
     /// forwarder then refuses the request, unless an allow rule decides for the
     /// forwarder. Otherwise the user is checked as [`Self::check`] checks a
     /// client, and is the client returned. Any other request is `client`'s
-    /// own. A forwarder's own request is checked as [`Self::check`] does,
-    /// except that the default action does not apply to it: when no rule
-    /// matches and no block refuses it, it is served with no limits. Any other
-    /// request is checked as [`Self::check`] does.
+    /// own. A forwarder's own request with no such header is checked as
+    /// [`Self::check`] does, except that the default action does not apply to
+    /// it: when no rule matches and no block refuses it, it is served with no
+    /// limits. Any other request is checked as [`Self::check`] does.
     pub fn resolve_forwarded_client_and_check(
         &self,
         client: Option<IpAddr>,
@@ -1348,6 +1350,46 @@ mod tests {
         assert!(user.reserve_simulation_gas().is_err());
         user.tally(Weight::one(), None);
         assert!(check_request_forwarded_for_client(&controller).is_err());
+    }
+
+    /// A service behind a proxy on its host names the proxy, `127.0.0.1`,
+    /// which the fullnode lists as a forwarder. Such a request is the
+    /// forwarder's own, and it is limited like the request of any client.
+    #[tokio::test]
+    async fn a_forwarder_request_whose_header_names_no_user_is_tallied_and_gas_limited() {
+        for header in ["127.0.0.1", "10.0.0.5", "0.0.0.0", "not-an-address"] {
+            let mut policy_config = policy_config(false, PolicyKind::Spam);
+            policy_config.access_rules.forwarders =
+                vec!["127.0.0.1".to_string(), FORWARDER.to_string()];
+            policy_config.simulation_gas_limit = Some(SimulationGasLimitConfig {
+                gas_per_sec: 1,
+                burst_gas: 100,
+            });
+            let controller = TrafficController::init_for_test(policy_config);
+            controller.set_max_simulation_computation(100);
+            let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                FORWARDED_CLIENT_IP_HEADER,
+                http::HeaderValue::from_static(header),
+            );
+            let request = controller
+                .resolve_forwarded_client_and_check(Some(loopback), &headers)
+                .expect("the request is served");
+            assert!(!request.is_allowed(), "{header}");
+            let _held = request
+                .reserve_simulation_gas()
+                .unwrap()
+                .expect("the limit is on");
+            assert!(request.reserve_simulation_gas().is_err(), "{header}");
+            request.tally(Weight::one(), None);
+            assert!(
+                controller
+                    .resolve_forwarded_client_and_check(Some(loopback), &headers)
+                    .is_err(),
+                "{header}"
+            );
+        }
     }
 
     #[tokio::test]
