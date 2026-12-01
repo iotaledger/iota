@@ -92,6 +92,13 @@ use crate::IotaNode;
 //
 //  $ curl -X POST 'http://127.0.0.1:1337/traffic-control?default_action=deny'
 //
+// Set the response-item and the rendered-field limits of a `freq-threshold`
+// spam policy. A threshold alone turns its limit on; `enabled=false` turns a
+// limit off and keeps its threshold
+//
+//  $ curl -X POST 'http://127.0.0.1:1337/traffic-control?response_items_threshold=2000&rendered_fields_threshold=1000'
+//  $ curl -X POST 'http://127.0.0.1:1337/traffic-control?rendered_fields_enabled=false'
+//
 // View the traffic control settings in force, as JSON
 //
 //  $ curl 'http://127.0.0.1:1337/traffic-control'
@@ -715,6 +722,10 @@ async fn traffic_control_response(
                  Simulation gas per sec: {:?}\n\
                  Simulation burst gas: {:?}\n\
                  Default action: {:?}\n\
+                 Response items threshold: {:?}\n\
+                 Response items enabled: {:?}\n\
+                 Rendered fields threshold: {:?}\n\
+                 Rendered fields enabled: {:?}\n\
                  {}{UNTIL_RESTART_NOTE}",
                 updated_state.error_threshold,
                 updated_state.spam_threshold,
@@ -724,6 +735,10 @@ async fn traffic_control_response(
                 updated_state.simulation_gas_per_sec,
                 updated_state.simulation_burst_gas,
                 updated_state.default_action,
+                updated_state.response_items_threshold,
+                updated_state.response_items_enabled,
+                updated_state.rendered_fields_threshold,
+                updated_state.rendered_fields_enabled,
                 if sets_default_deny {
                     format!("Warning: {DEFAULT_DENY_WARNING}\n")
                 } else {
@@ -1042,8 +1057,9 @@ mod tests {
     use axum::{body::to_bytes, extract::Query, http::Uri};
     use iota_core::authority::test_authority_builder::TestAuthorityBuilder;
     use iota_types::traffic_control::{
-        AccessRules, BlockedClients, PolicyConfig, PolicyType, SimulationGasBalances,
-        SimulationGasLimitConfig, SimulationGasLimitStatus, TrafficControlStatus,
+        AccessRules, BlockedClients, FreqThresholdConfig, PolicyConfig, PolicyType,
+        SimulationGasBalances, SimulationGasLimitConfig, SimulationGasLimitStatus,
+        TrafficControlStatus,
     };
     use serde::de::DeserializeOwned;
     use tower::ServiceExt;
@@ -1105,6 +1121,19 @@ mod tests {
             query("/traffic-control?default_action=deny&simulation_burst_gas=20");
         assert_eq!(params.default_action, Some(DefaultAction::Deny));
         assert_eq!(params.simulation_burst_gas, Some(20));
+        let params: TrafficControlReconfigParams = query(
+            "/traffic-control?response_items_threshold=7&response_items_enabled=false\
+             &rendered_fields_threshold=8&rendered_fields_enabled=true",
+        );
+        assert_eq!(
+            (
+                params.response_items_threshold,
+                params.response_items_enabled,
+                params.rendered_fields_threshold,
+                params.rendered_fields_enabled,
+            ),
+            (Some(7), Some(false), Some(8), Some(true))
+        );
     }
 
     /// Sends a `method` request for `uri` through the traffic control routes
@@ -1216,6 +1245,77 @@ mod tests {
         assert!(
             body.starts_with("203.0.113.9 had no block in force"),
             "{body}"
+        );
+    }
+
+    /// The admin router changes the response-item and the rendered-field
+    /// limits, and answers with the settings in force. A refused change
+    /// answers 400 and applies nothing.
+    #[tokio::test]
+    async fn the_admin_router_changes_the_response_item_and_rendered_field_limits() {
+        let state = authority(Some(PolicyConfig {
+            spam_policy_type: PolicyType::FreqThreshold(FreqThresholdConfig {
+                client_threshold: 100,
+                ..Default::default()
+            }),
+            dry_run: false,
+            ..Default::default()
+        }))
+        .await;
+        let (status, body) = send_to_traffic_control_router(
+            &state,
+            "POST",
+            "/traffic-control?response_items_threshold=2000&rendered_fields_threshold=1000\
+             &rendered_fields_enabled=false",
+        )
+        .await;
+        assert_eq!(
+            (status, body.as_str()),
+            (
+                StatusCode::OK,
+                "Traffic control configured with:\n\
+                 Error threshold: None\n\
+                 Spam threshold: Some(100)\n\
+                 Dry run: Some(false)\n\
+                 Connection blocklist TTL sec: Some(60)\n\
+                 Proxy blocklist TTL sec: Some(60)\n\
+                 Simulation gas per sec: None\n\
+                 Simulation burst gas: None\n\
+                 Default action: Some(Limit)\n\
+                 Response items threshold: Some(2000)\n\
+                 Response items enabled: Some(true)\n\
+                 Rendered fields threshold: Some(1000)\n\
+                 Rendered fields enabled: Some(false)\n\
+                 The change lasts until the node restarts.\n"
+            )
+        );
+
+        let (status, body) = send_to_traffic_control_router(
+            &state,
+            "POST",
+            "/traffic-control?rendered_fields_enabled=true&response_items_threshold=1000000001",
+        )
+        .await;
+        assert_eq!(
+            (status, body.as_str()),
+            (
+                StatusCode::BAD_REQUEST,
+                "Invalid admin request: Threshold 1000000001 exceeds the maximum of 1000000000\n"
+            )
+        );
+        let current = state
+            .traffic_controller
+            .as_ref()
+            .expect("the policy config is set")
+            .get_current_state();
+        assert_eq!(
+            (
+                current.response_items_threshold,
+                current.response_items_enabled,
+                current.rendered_fields_threshold,
+                current.rendered_fields_enabled,
+            ),
+            (Some(2000), Some(true), Some(1000), Some(false))
         );
     }
 
@@ -1674,7 +1774,9 @@ mod tests {
                      settings=TrafficControlReconfigParams { error_threshold: None, \
                      spam_threshold: None, dry_run: Some(false), connection_blocklist_ttl_sec: \
                      Some(300), proxy_blocklist_ttl_sec: None, simulation_gas_per_sec: None, \
-                     simulation_burst_gas: None, default_action: None }",
+                     simulation_burst_gas: None, default_action: None, response_items_threshold: \
+                     None, response_items_enabled: None, rendered_fields_threshold: None, \
+                     rendered_fields_enabled: None }",
                 ),
             ),
             // The values in force change nothing.
