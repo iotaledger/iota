@@ -2262,7 +2262,8 @@ mod tests {
         let log = capture_plain(|| {
             controller.tally(breach(PolicyKind::Spam));
             let shorter = controller.block_client_manually("10.0.0.1", 60).unwrap();
-            assert_eq!(shorter.reason, BlockReason::Spam);
+            // The block is manual now, with the expiration of the breach.
+            assert_eq!(shorter.reason, BlockReason::Manual);
             assert!((119..=120).contains(&shorter.seconds_left), "{shorter:?}");
             let longer = controller.block_client_manually("10.0.0.1", 3600).unwrap();
             assert_eq!(longer.reason, BlockReason::Manual);
@@ -2275,6 +2276,32 @@ mod tests {
             lines[1].ends_with("reason=manual ttl_secs=3600"),
             "{lines:?}"
         );
+    }
+
+    /// A breach that extends a manual block keeps it a manual block, so the
+    /// listing shows the reason manual, and the breach logs no second line.
+    /// After an unblock, a breach is listed with its own reason.
+    #[tokio::test]
+    async fn a_manual_block_that_a_breach_extends_is_listed_as_manual() {
+        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
+        let log = capture_plain(|| {
+            controller.block_client_manually("10.0.0.1", 60).unwrap();
+            // The breach blocks for the connection TTL, 120 seconds.
+            controller.tally(breach(PolicyKind::Spam));
+        });
+        let [listed] = controller.blocklist(10).clients.try_into().unwrap();
+        assert_eq!(
+            (listed.client.as_str(), listed.reason),
+            ("10.0.0.1", BlockReason::Manual)
+        );
+        assert!((119..=120).contains(&listed.seconds_left), "{listed:?}");
+        let [line] = log.block_lines().try_into().unwrap();
+        assert!(line.ends_with("reason=manual ttl_secs=60"), "{line}");
+
+        controller.unblock_client("10.0.0.1").unwrap();
+        controller.tally(breach(PolicyKind::Spam));
+        let [listed] = controller.blocklist(10).clients.try_into().unwrap();
+        assert_eq!(listed.reason, BlockReason::Spam);
     }
 
     /// Sets dry run through the admin API.
