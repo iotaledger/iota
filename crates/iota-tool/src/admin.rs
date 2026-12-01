@@ -1688,6 +1688,41 @@ mod tests {
         assert!(out.ends_with("Default action: limit\n"), "{out}");
     }
 
+    #[tokio::test]
+    async fn listings_print_what_the_node_answers_as_json() {
+        let node = start_admin_server(policy()).await;
+        run(
+            &node.url,
+            &["traffic-control", "block", "203.0.113.9", "--ttl", "3600"],
+        )
+        .await
+        .unwrap();
+        let json = |args: &'static [&'static str]| {
+            let url = node.url.clone();
+            async move {
+                let mut with_json = vec!["--json"];
+                with_json.extend_from_slice(args);
+                run(&url, &with_json).await.unwrap().out
+            }
+        };
+
+        let out = json(&["traffic-control", "access-rules", "list"]).await;
+        assert_eq!(
+            serde_json::from_str::<AccessRules>(&out).unwrap(),
+            node.state.traffic_control_access_rules().unwrap()
+        );
+        let out = json(&["traffic-control", "blocklist"]).await;
+        let blocklist = serde_json::from_str::<BlockedClients>(&out).unwrap();
+        let [block] = blocklist.clients.try_into().unwrap();
+        assert_eq!(block.client, "203.0.113.9");
+        assert_eq!(blocklist.omitted, 0);
+        let out = json(&["traffic-control", "simulation-gas-balances"]).await;
+        assert_eq!(
+            serde_json::from_str::<SimulationGasBalances>(&out).unwrap(),
+            SimulationGasBalances::default()
+        );
+    }
+
     /// The value in the row of `setting` of the status table `table`.
     fn status_row(table: &str, setting: &str) -> String {
         table
