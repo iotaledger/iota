@@ -188,6 +188,13 @@ pub trait StateRead: Send + Sync {
     /// object `object_type` names, from the RPC index; `None` when the index
     /// does not know it.
     fn find_coin_object_id(&self, object_type: &StructTag) -> StateReadResult<Option<ObjectId>>;
+    /// The published Display template of `object_type` as `(field, template)`
+    /// pairs, from the RPC index; `None` when the type has no Display or the
+    /// index is absent.
+    fn get_display_fields(
+        &self,
+        object_type: &StructTag,
+    ) -> StateReadResult<Option<Vec<(String, String)>>>;
     async fn get_balance(
         &self,
         owner: Address,
@@ -460,6 +467,18 @@ impl StateRead for AuthorityState {
             return Ok(None);
         };
         Ok(indexes.find_coin_object_id(object_type)?)
+    }
+
+    fn get_display_fields(
+        &self,
+        object_type: &StructTag,
+    ) -> StateReadResult<Option<Vec<(String, String)>>> {
+        let Some(indexes) = &self.rpc_indexes_store else {
+            return Ok(None);
+        };
+        Ok(indexes
+            .get_display_fields(object_type)
+            .map_err(iota_types::error::IotaError::from)?)
     }
 
     async fn get_balance(
