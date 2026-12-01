@@ -405,9 +405,9 @@ impl AuthorityState {
         Ok((tx_checked_input_objects, per_authenticator_checked_inputs))
     }
 
-    /// The validators cut off for the rest of the epoch, as of the last
+    /// The attestors cut off for the rest of the epoch, as of the last
     /// checkpoint this node executed; empty when the cutoff is off.
-    pub(crate) fn cut_off_validators(&self) -> BTreeSet<AuthorityName> {
+    pub(crate) fn cut_off_attestors(&self) -> BTreeSet<AuthorityName> {
         self.load_epoch_store_one_call_per_task()
             .cut_off_attestors()
     }
