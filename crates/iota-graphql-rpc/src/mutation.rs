@@ -65,7 +65,7 @@ impl Mutation {
         }
         let ingestion_path = write_api
             .executor()
-            .execute_and_index_transaction(tx_data, sigs, client_ip(ctx))
+            .execute_and_index_transaction(tx_data, sigs, client_ip(ctx).extend()?)
             .await
             .map_err(|e| match e {
                 IndexerError::ServerIsBusy { .. } => Error::from(e),
