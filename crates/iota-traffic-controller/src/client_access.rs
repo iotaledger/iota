@@ -2186,6 +2186,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_default_action_is_not_part_of_the_forwarder_check() {
+        // No rule matches the forwarder, so only the default action `deny`
+        // could refuse it.
+        let manager = manager(add_forwarders(
+            &["10.0.0.5"],
+            with_rules(&["198.51.100.7"], &[], DefaultAction::Deny),
+        ));
+        assert_eq!(
+            manager.resolve_forwarded_client_and_check(ip("10.0.0.5"), &[b"198.51.100.7"]),
+            (named_by_forwarder("198.51.100.7"), ClientAccess::Allowed)
+        );
+        assert_eq!(manager.metrics.forwarded_requests.get(), 1);
+    }
+
+    #[tokio::test]
     async fn the_user_that_a_forwarder_names_goes_through_the_rules_on_its_own() {
         // A longer allow rule of the forwarder decides over the deny rule of
         // its network, as for its own requests, and serves none of its users.
