@@ -993,10 +993,7 @@ impl ClientAccessManager {
         client: Option<IpAddr>,
         forwarded: &[&[u8]],
     ) -> (RequestClient, ClientAccess) {
-        let forwarded_user = match client {
-            Some(direct) => self.user_named_by_forwarder_or_warn(rules, direct, forwarded),
-            None => ForwardedUser::NotNamed,
-        };
+        let forwarded_user = self.user_named_by_forwarder_or_warn(rules, client, forwarded);
         match (client, forwarded_user) {
             (Some(forwarder), ForwardedUser::User(user)) => (
                 RequestClient::NamedByForwarder(user),
@@ -1072,24 +1069,29 @@ impl ClientAccessManager {
         self.apply_decision(rules, &user, user_decision)
     }
 
-    /// What `direct` names in the client IP header values `forwarded`: a user
-    /// when `rules` list `direct` as a forwarder and the header names one IP
+    /// What `client` names in the client IP header values `forwarded`: a user
+    /// when `rules` list `client` as a forwarder and the header names one IP
     /// address that is no forwarder and not unspecified. When a forwarder's
     /// header is there, but is repeated, not an IP address, or names a
     /// forwarder or an unspecified address, logs a warning that shows the
-    /// header and counts the request.
+    /// header and counts the request. Counts a request with the header from a
+    /// client that is no forwarder, or from no client, without a log line,
+    /// since any client can send the header.
     fn user_named_by_forwarder_or_warn(
         &self,
         rules: &RuleSet,
-        direct: IpAddr,
+        client: Option<IpAddr>,
         forwarded: &[&[u8]],
     ) -> ForwardedUser {
         if forwarded.is_empty() {
             return ForwardedUser::NotNamed;
         }
-        if !rules.lists_as_forwarder(direct) {
+        let Some(direct) = client.filter(|client| rules.lists_as_forwarder(*client)) else {
+            self.metrics
+                .client_ip_header_requests_from_non_forwarders
+                .inc();
             return ForwardedUser::NotNamed;
-        }
+        };
         let user = match forwarded {
             [forwarded] => std::str::from_utf8(forwarded)
                 .ok()
@@ -2355,6 +2357,8 @@ mod tests {
         );
     }
 
+    /// The node ignores the client IP header of a client that is no
+    /// forwarder, and counts the request, also when no forwarder is listed.
     #[tokio::test]
     async fn the_client_ip_header_of_another_client_is_ignored() {
         let manager = manager(with_forwarders(&["10.0.0.5"]));
@@ -2364,12 +2368,61 @@ mod tests {
         );
         // A request whose client the node could not resolve is no forwarder's.
         assert_eq!(forwarded_client(&manager, None, &[b"198.51.100.7"]), None);
+        assert_eq!(
+            manager
+                .metrics
+                .client_ip_header_requests_from_non_forwarders
+                .get(),
+            2
+        );
         let manager = self::manager(with_forwarders(&[]));
         assert_eq!(
             forwarded_client(&manager, ip("10.0.0.5"), &[b"198.51.100.7"]),
             ip("10.0.0.5")
         );
         assert_eq!(manager.metrics.forwarded_requests.get(), 0);
+        assert_eq!(
+            manager
+                .metrics
+                .client_ip_header_requests_from_non_forwarders
+                .get(),
+            1
+        );
+    }
+
+    /// Only a request with the client IP header from a client that is no
+    /// forwarder is counted as such, once whatever the header holds. Any
+    /// client can send the header, so the node logs nothing for it.
+    #[tokio::test]
+    async fn a_client_ip_header_from_a_client_that_is_no_forwarder_is_counted_and_not_logged() {
+        let manager = manager(with_forwarders(&["10.0.0.5"]));
+        let counted = || {
+            manager
+                .metrics
+                .client_ip_header_requests_from_non_forwarders
+                .get()
+        };
+        forwarded_client(&manager, ip("10.0.0.6"), &[]);
+        forwarded_client(&manager, ip("10.0.0.5"), &[b"198.51.100.7"]);
+        forwarded_client(&manager, ip("10.0.0.5"), &[b"not-an-address"]);
+        assert_eq!(counted(), 0);
+        assert_eq!(manager.metrics.forwarded_requests.get(), 1);
+
+        let log = capture_plain(|| {
+            for forwarded in [
+                &[&b"198.51.100.7"[..]][..],
+                &[b"not-an-address"],
+                &[b"198.51.100.7", b"198.51.100.8"],
+            ] {
+                assert_eq!(
+                    manager.resolve_forwarded_client_and_check(ip("10.0.0.6"), forwarded),
+                    (RequestClient::Own(ip("10.0.0.6")), ClientAccess::Limited)
+                );
+            }
+        });
+        assert_eq!(counted(), 3);
+        assert_eq!(log.lines(), Vec::<String>::new());
+        assert_eq!(manager.metrics.forwarder_requests_naming_no_user.get(), 1);
     }
 
     #[tokio::test]

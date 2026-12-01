@@ -1375,6 +1375,42 @@ mod tests {
         assert!(check_request_forwarded_for_client(&controller).is_err());
     }
 
+    /// A request with the client IP header from a client that is no forwarder
+    /// is the client's own, and is counted. The header name is written as a
+    /// client may send it.
+    #[tokio::test]
+    async fn a_request_with_the_client_ip_header_from_a_client_that_is_no_forwarder_is_counted() {
+        let controller = TrafficController::init_for_test(policy_config_with_a_forwarder(false));
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::HeaderName::from_bytes(b"X-Iota-Client-Ip").unwrap(),
+            http::HeaderValue::from_static("198.51.100.7"),
+        );
+        let client = controller
+            .resolve_forwarded_client_and_check(Some(CLIENT), &headers)
+            .unwrap();
+        assert_eq!(client.ip(), Some(CLIENT));
+        assert_eq!(
+            controller
+                .metrics
+                .client_ip_header_requests_from_non_forwarders
+                .get(),
+            1
+        );
+        let client = controller
+            .resolve_forwarded_client_and_check(Some(FORWARDER), &http::HeaderMap::new())
+            .unwrap();
+        assert_eq!(client.ip(), Some(FORWARDER));
+        check_request_forwarded_for_client(&controller).unwrap();
+        assert_eq!(
+            controller
+                .metrics
+                .client_ip_header_requests_from_non_forwarders
+                .get(),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn the_unblock_of_a_logged_block_is_logged_also_after_a_forwarder_named_the_client() {
         let controller = TrafficController::init_for_test(policy_config_with_a_forwarder(false));
