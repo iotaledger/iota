@@ -68,6 +68,9 @@ const MAX_COMMISSION_RATE: u64 = 2_000; // Max rate is 20%, which is 2000 base p
 
 const MAX_VALIDATOR_METADATA_LENGTH: u64 = 256;
 
+/// Length of an authority public key in bytes.
+const AUTHORITY_PUBKEY_LENGTH: u64 = 96;
+
 // TODO: Move this to onchain config when we have a good way to do it.
 /// Max gas price a validator can set is 100K NANOS.
 const MAX_VALIDATOR_GAS_PRICE: u64 = 100_000;
@@ -224,6 +227,10 @@ public(package) fun new(
     );
     assert!(commission_rate <= MAX_COMMISSION_RATE, ECommissionRateTooHigh);
     assert!(gas_price <= MAX_VALIDATOR_GAS_PRICE, EGasPriceHigherThanThreshold);
+    assert!(
+        authority_pubkey_bytes.length() == AUTHORITY_PUBKEY_LENGTH,
+        EMetadataInvalidAuthorityPubkey,
+    );
 
     let metadata = new_metadata(
         iota_address,
@@ -746,6 +753,7 @@ public(package) fun update_next_epoch_authority_pubkey(
     authority_pubkey: vector<u8>,
     proof_of_possession: vector<u8>,
 ) {
+    assert!(authority_pubkey.length() == AUTHORITY_PUBKEY_LENGTH, EMetadataInvalidAuthorityPubkey);
     self.metadata.next_epoch_authority_pubkey_bytes = option::some(authority_pubkey);
     self.metadata.next_epoch_proof_of_possession = option::some(proof_of_possession);
     validate_metadata(&self.metadata);
@@ -758,6 +766,7 @@ public(package) fun update_candidate_authority_pubkey(
     proof_of_possession: vector<u8>,
 ) {
     assert!(is_preactive(self), ENotValidatorCandidate);
+    assert!(authority_pubkey.length() == AUTHORITY_PUBKEY_LENGTH, EMetadataInvalidAuthorityPubkey);
     self.metadata.authority_pubkey_bytes = authority_pubkey;
     self.metadata.proof_of_possession = proof_of_possession;
     validate_metadata(&self.metadata);
