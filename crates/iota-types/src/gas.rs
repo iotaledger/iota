@@ -213,9 +213,12 @@ pub mod checked {
             let min_gas_budget = protocol_config
                 .base_tx_cost_fixed()
                 .saturating_mul(transaction.gas_price());
-            // A claim has a minimum budget of its own.
+            // A claim has a minimum budget of its own. An unknown claim kind
+            // gets none here: the validity check, which runs first, rejects it.
             let min_gas_budget =
                 claim_account_min_gas_budget_of_transaction(transaction, protocol_config)
+                    .ok()
+                    .flatten()
                     .map_or(min_gas_budget, |claim_min_gas_budget| {
                         claim_min_gas_budget.max(min_gas_budget)
                     });
