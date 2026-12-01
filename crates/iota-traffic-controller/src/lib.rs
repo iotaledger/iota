@@ -2322,6 +2322,196 @@ mod tests {
         );
     }
 
+    /// How long [`ActAtFirstLogLine`] waits for its action.
+    const ACTION_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// At the first log line that starts with `prefix`, of any target, runs
+    /// the action on another thread, and waits up to [`ACTION_WAIT`] for it
+    /// before the line is written. Unless the node holds the action back, the
+    /// action thus comes at the point of that line. The action writes its log
+    /// lines to `log`.
+    struct ActAtFirstLogLine {
+        prefix: &'static str,
+        action: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        thread: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
+        log: CapturedLog,
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ActAtFirstLogLine {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut message = MessageField::default();
+            event.record(&mut message);
+            if !message.0.starts_with(self.prefix) {
+                return;
+            }
+            let action = self.action.lock().unwrap().take();
+            let Some(action) = action else {
+                return;
+            };
+            let log = self.log.clone();
+            let (done, wait_for_done) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let subscriber = tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_writer(log)
+                    .finish();
+                tracing::subscriber::with_default(subscriber, action);
+                let _ = done.send(());
+            });
+            let _ = wait_for_done.recv_timeout(ACTION_WAIT);
+            *self.thread.lock().unwrap() = Some(thread);
+        }
+    }
+
+    /// The `message` field of an event.
+    #[derive(Default)]
+    struct MessageField(String);
+
+    impl tracing::field::Visit for MessageField {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    /// The block log lines that `change` writes in plain text, with `action`
+    /// run as [`ActAtFirstLogLine`] runs it at the first log line that starts
+    /// with `prefix`.
+    fn block_log_lines_with_action_at_first_line(
+        prefix: &'static str,
+        action: impl FnOnce() + Send + 'static,
+        change: impl FnOnce(),
+    ) -> Vec<String> {
+        let log = CapturedLog::default();
+        let thread = Arc::default();
+        // The layer comes before the one that writes, so that it runs before
+        // the line is written.
+        let subscriber = tracing_subscriber::registry()
+            .with(ActAtFirstLogLine {
+                prefix,
+                action: std::sync::Mutex::new(Some(Box::new(action))),
+                thread: Arc::clone(&thread),
+                log: log.clone(),
+            })
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(log.clone()),
+            );
+        tracing::subscriber::with_default(subscriber, change);
+        let thread = thread.lock().unwrap().take();
+        thread.expect("a line started the action").join().unwrap();
+        log.lines()
+            .into_iter()
+            .filter(|line| line.contains("client_blocked ") || line.contains("client_unblocked "))
+            .collect()
+    }
+
+    /// Checks that the last block log line of [`CLIENT`] agrees with whether
+    /// the node blocks it, so that a firewall that acts on the lines bans the
+    /// client exactly while the node blocks it.
+    fn assert_the_last_line_agrees_with_the_blocklist(
+        controller: &TrafficController,
+        lines: &[String],
+    ) {
+        let blocked = controller
+            .blocklist(10)
+            .clients
+            .iter()
+            .any(|block| block.client == CLIENT.to_string());
+        let last_line = lines
+            .iter()
+            .rev()
+            .find(|line| {
+                line.contains(&format!("client={CLIENT} "))
+                    || line.ends_with(&format!("client={CLIENT}"))
+            })
+            .expect("a line names the client");
+        let expected = if blocked {
+            "client_blocked "
+        } else {
+            "client_unblocked "
+        };
+        assert!(
+            last_line.contains(expected),
+            "the node blocks the client: {blocked}, lines: {lines:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unblock_right_after_a_breach_logs_its_line_after_the_block_line() {
+        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
+        let unblocker = controller.clone();
+        let lines = block_log_lines_with_action_at_first_line(
+            "client_blocked ",
+            move || {
+                unblocker.unblock_client(&CLIENT.to_string()).unwrap();
+            },
+            || controller.tally(breach(PolicyKind::Spam)),
+        );
+        assert_the_last_line_agrees_with_the_blocklist(&controller, &lines);
+    }
+
+    #[tokio::test]
+    async fn an_unblock_as_dry_run_goes_off_logs_its_line_after_the_block_line() {
+        let controller = TrafficController::init_for_test(policy_config(true, PolicyKind::Spam));
+        // A block that dry run kept from the log, so that turning dry run off
+        // logs its line.
+        controller.tally(breach(PolicyKind::Spam));
+        let unblocker = controller.clone();
+        let lines = block_log_lines_with_action_at_first_line(
+            "client_blocked ",
+            move || {
+                unblocker.unblock_client(&CLIENT.to_string()).unwrap();
+            },
+            || {
+                controller
+                    .admin_reconfigure(TrafficControlReconfigParams {
+                        dry_run: Some(false),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            },
+        );
+        assert_the_last_line_agrees_with_the_blocklist(&controller, &lines);
+    }
+
+    #[tokio::test]
+    async fn an_unblock_while_a_breach_adds_its_block_drops_the_block_line() {
+        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
+        let unblocker = controller.clone();
+        // The blocklist logs this debug line while the breach adds the block,
+        // before the node logs the block line.
+        let lines = block_log_lines_with_action_at_first_line(
+            "Adding client",
+            move || {
+                unblocker.unblock_client(&CLIENT.to_string()).unwrap();
+            },
+            || controller.tally(breach(PolicyKind::Spam)),
+        );
+        assert_the_last_line_agrees_with_the_blocklist(&controller, &lines);
+    }
+
+    #[tokio::test]
+    async fn a_breach_right_after_an_unblock_logs_its_line_after_the_unblock_line() {
+        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
+        controller.tally(breach(PolicyKind::Spam));
+        let breacher = controller.clone();
+        let lines = block_log_lines_with_action_at_first_line(
+            "client_unblocked ",
+            move || breacher.tally(breach(PolicyKind::Spam)),
+            || {
+                controller.unblock_client(&CLIENT.to_string()).unwrap();
+            },
+        );
+        assert_the_last_line_agrees_with_the_blocklist(&controller, &lines);
+    }
+
     #[tokio::test]
     async fn the_simulation_gas_balances_list_the_lowest_first() {
         let controller = gas_limited(false, vec![]);
