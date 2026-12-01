@@ -310,8 +310,8 @@ A deny rule, `default_action=deny` or a block that the node adds at runtime appl
 | `GET /traffic-control/config` | Shows the settings in force in the shape of `policy-config`, as JSON |
 | `POST /traffic-control?...` | Changes `error_threshold`, `spam_threshold`, `dry_run`, `connection_blocklist_ttl_sec`, `proxy_blocklist_ttl_sec`, `default_action`, `simulation_gas_per_sec` and `simulation_burst_gas` |
 | `GET /traffic-control/access-rules` | Shows the access rules |
-| `POST /traffic-control/access-rules?list=allow&client=198.51.100.0/24` | Adds an `allow` or `deny` rule. Rejects a network that the other list holds, with `400 Bad Request` |
-| `DELETE /traffic-control/access-rules?list=allow&client=198.51.100.0/24` | Removes a rule |
+| `POST /traffic-control/access-rules?list=allow&client=198.51.100.0/24` | Adds an `allow` or `deny` rule. Rejects a network that the other list holds, with `400 Bad Request`. Lifts the blocks that an allow rule then decides for |
+| `DELETE /traffic-control/access-rules?list=allow&client=198.51.100.0/24` | Removes a rule. Lifts the blocks that an allow rule then decides for |
 | `GET /traffic-control/blocklist?limit=200` | Shows the blocked clients, with the reason (`spam`, `error` or `manual`) and the seconds left |
 | `POST /traffic-control/blocklist?client=203.0.113.9&ttl_sec=3600` | Blocks a client, with the reason `manual` |
 | `DELETE /traffic-control/blocklist?client=203.0.113.9` | Removes the block of a client, and resets its policy counts and gas balance, also when it had no block |
@@ -330,6 +330,13 @@ A manual block (`POST /traffic-control/blocklist`) and an unblock (`DELETE /traf
 - Under dry run the node keeps the block, but still serves the client.
 - An unblock also removes the block of the client where it reached the node through a fullnode. It resets what the spam and error policies counted for the client, and its gas balance, also when the client had no block; otherwise the next request of the client would block it again.
 - For a block whose block line it logged, the node logs a `client_unblocked client=<client>` line under the same log target, `iota_node::client_blocked`, so a firewall that acts on the block line can lift its ban.
+
+The node keeps no block of a client that an allow rule decides for, since a firewall that acts on the block line would ban that client:
+
+- When a rule change makes an allow rule decide for a client with a block, such as a new allow rule or the removal of a longer deny rule, the node drops the block. For a block whose block line it logged, it logs the `client_unblocked` line, as an unblock does. Unlike an unblock, this keeps what the spam and error policies counted for the client, and its gas balance.
+- A breach of a client that an allow rule decides for blocks nothing. This also holds for a request that the node checked before the rule went in.
+- When dry run goes off, the node logs no block line for a client that an allow rule decides for.
+- For an IPv6 prefix in the blocklist, it is enough that an allow rule decides for one address of the prefix.
 
 Outside dry run, `default_action=deny` refuses every client that no allow rule names. On a validator this also refuses the other nodes that send it requests. With `client-id-source: socket-addr`, add allow rules for them first. With `x-forwarded-for`, allow rules cannot admit them, as [Proxy Mode Configuration](#proxy-mode-configuration) explains.
 
