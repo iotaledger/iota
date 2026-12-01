@@ -2037,6 +2037,9 @@ async fn calls_for_a_client_name_it_to_the_fullnode() -> Result<(), anyhow::Erro
 
     const DATABASE_NAME: &str = "write_api_calls_name_their_client";
     const DENIED_CLIENT: &str = "127.0.0.2";
+    // The indexer names the address that connects to it, and the fullnode
+    // refuses a request that names a forwarder.
+    const OTHER_CLIENT: &str = "127.0.0.3";
     let policy_config = PolicyConfig {
         access_rules: AccessRules {
             deny: vec![DENIED_CLIENT.to_string()],
@@ -2127,7 +2130,9 @@ async fn calls_for_a_client_name_it_to_the_fullnode() -> Result<(), anyhow::Erro
     let denied_client = reqwest::Client::builder()
         .local_address(DENIED_CLIENT.parse::<IpAddr>()?)
         .build()?;
-    let other_client = reqwest::Client::new();
+    let other_client = reqwest::Client::builder()
+        .local_address(OTHER_CLIENT.parse::<IpAddr>()?)
+        .build()?;
     let post = async |client: &reqwest::Client, request: &serde_json::Value| {
         client
             .post(&indexer_url)
