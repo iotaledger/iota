@@ -118,7 +118,7 @@ impl Query {
                 call_args,
                 // The fullnode charges the simulation to this user when it
                 // lists this service as a forwarder.
-                client_ip(ctx),
+                client_ip(ctx).extend()?,
             )
             .await
             .map_err(Error::from)
@@ -213,7 +213,7 @@ impl Query {
                 },
                 // The fullnode charges the simulation to this user when it
                 // lists this service as a forwarder.
-                client_ip(ctx),
+                client_ip(ctx).extend()?,
             )
             .await
             .map_err(Error::from)
@@ -229,7 +229,7 @@ impl Query {
         digest: Digest,
     ) -> Result<bool> {
         ctx.data::<ReadApi>()?
-            .is_transaction_indexed_on_node(digest.into(), client_ip(ctx))
+            .is_transaction_indexed_on_node(digest.into(), client_ip(ctx).extend()?)
             .await
             .map_err(Error::from)
             .extend()
@@ -649,8 +649,15 @@ impl Query {
 
 /// The IP address of the client of the request, which this service names to
 /// the fullnode for each call that it makes for the client.
-pub(crate) fn client_ip(ctx: &Context<'_>) -> Option<IpAddr> {
-    ctx.data_opt::<SocketAddr>().map(SocketAddr::ip)
+///
+/// # Errors
+///
+/// When the request carries no client address, so that this service does not
+/// call the fullnode for a client that it cannot name.
+pub(crate) fn client_ip(ctx: &Context<'_>) -> Result<IpAddr, Error> {
+    ctx.data_opt::<SocketAddr>()
+        .map(SocketAddr::ip)
+        .ok_or_else(|| Error::Internal("The request carries no client IP address".to_string()))
 }
 
 fn deserialize_tx_data<T>(tx_bytes: &str) -> Result<T>
