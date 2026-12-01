@@ -2470,8 +2470,8 @@ async fn test_denied_authenticator_package_is_dropped_at_the_commit() -> Result<
 }
 
 /// Under P-COOL, a transaction that names, as an owned input, a version that a
-/// receive already used never reaches execution: every validator reports it
-/// missing, and drops it once resubmitted.
+/// receive already used never reaches execution: the validator that submitted
+/// it reports it missing, and every validator drops it once resubmitted.
 ///
 /// An object can be received from its parent only while the parent is not an
 /// account, but the parent can become one afterwards and then send
@@ -2621,18 +2621,22 @@ async fn test_received_version_named_as_owned_input_never_executes() -> Result<(
         .authority_clients
         .clone();
     // Submits the transaction through the validator that skips its input
-    // checks, and waits for every validator to reject it on the input that
-    // decided: with the "object not found" error when the input is missing,
-    // and with the error for an input not available at the commit when it
-    // drops. A missing verdict is not recorded as the transaction's status,
-    // only sent to the queries waiting for it, so the queries start before
-    // the submission.
+    // checks, and waits for the rejection on the input that decided: from
+    // every validator, with the error for an input not available at the
+    // commit, when it drops; from the submitting validator, with the "object
+    // not found" error, when the account is missing. A missing verdict is not
+    // recorded as the transaction's status, only sent to the queries waiting
+    // for it, so the queries start before the submission.
     let submit_and_expect_rejection = |object_id: ObjectId, dropped: bool| {
         let stale_tx = stale_tx.clone();
         let authority_clients = authority_clients.clone();
         async move {
             let queries = authority_clients
                 .iter()
+                // A missing account is named only by the Move authenticator,
+                // so only the validator with its own copy in the commit
+                // reports it.
+                .filter(|(validator, _)| dropped || **validator == stale_validator)
                 .map(|(validator, client)| {
                     let (validator, client) = (*validator, client.clone());
                     tokio::spawn(async move {
@@ -2714,7 +2718,7 @@ async fn test_received_version_named_as_owned_input_never_executes() -> Result<(
     };
 
     // Submitted while the account's creation is above the horizon: the
-    // account is missing on every validator.
+    // submitting validator reports the account missing.
     submit_and_expect_rejection(aa_ref.object_id, false).await;
     assert!(
         flushed_commit() < made_account_commit + HORIZON_DISTANCE,

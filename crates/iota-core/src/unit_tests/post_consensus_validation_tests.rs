@@ -8319,6 +8319,10 @@ fn saved_post_consensus_decision_encoding_is_stable() {
         [2]
     );
     assert_eq!(
+        bcs::to_bytes(&PostConsensusDecision::DroppedCopyInputNotVisibleYet).unwrap(),
+        [4]
+    );
+    assert_eq!(
         bcs::to_bytes(&SavedPostConsensusDecision {
             decision: PostConsensusDecision::Dropped,
             error: vec![7, 8],
