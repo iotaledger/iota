@@ -456,10 +456,12 @@ pub enum DefaultAction {
 /// forwarder refuses such a request, unless an allow rule decides for the
 /// forwarder. Otherwise the fullnode takes the user as the client of the
 /// request, for the rules and every policy, and does not count the forwarder.
-/// The header is ignored from any other client. A forwarder's request is the
-/// forwarder's own when it has no such header, when the header does not hold
-/// exactly one IP address, or when it names a forwarder or an unspecified
-/// address. The fullnode checks it as the request of any client.
+/// The header is ignored from any other client. A forwarder's request with no
+/// such header is the forwarder's own, and the fullnode checks it as the
+/// request of any client. The fullnode refuses a forwarder's request whose
+/// header does not hold exactly one IP address, or names a forwarder or an
+/// unspecified address. Under dry run it serves such a request as one of no
+/// client.
 /// Validators do not apply `forwarders`, and a validator does not start with
 /// them set. A node does not start with a forwarder of prefix length 0, since
 /// every client could then name any user. Nor does it start with a forwarder
