@@ -562,11 +562,10 @@ pub(super) fn try_create_account_key(object: &Object) -> Option<AccountKeyIndexK
 
 /// Whether `object` is a `0x2::smart_account::SmartAccount`, the only account
 /// type whose keys the `account_key` table holds.
-///
-/// A key is attached to a `SmartAccount` only with a signature by that key, so
-/// nobody can make another key's lookup list their account. Any other object
-/// can attach any key.
 pub(super) fn is_smart_account(object: &Object) -> bool {
+    // A key is attached to a `SmartAccount` only with a signature by that key,
+    // so nobody can make another key's lookup list their account. Any other
+    // object can attach any key.
     use iota_sdk_types::Identifier;
     const SMART_ACCOUNT_MODULE_NAME: Identifier = Identifier::from_static("smart_account");
     const SMART_ACCOUNT_STRUCT_NAME: Identifier = Identifier::from_static("SmartAccount");

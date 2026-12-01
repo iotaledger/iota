@@ -481,8 +481,8 @@ impl IndexStoreTables {
         if let Some(highest_executed) = highest_executed {
             self.watermark.insert(&(), &highest_executed)?;
             // The live object scan of this build seeded `display` and
-            // `account_key`, so the one-time catch-up scan at startup has
-            // nothing left to do.
+            // `account_key`, so the backfill from the live set at startup
+            // has nothing left to do.
             self.display_backfilled.insert(&(), &highest_executed)?;
             self.account_key_backfilled.insert(&(), &highest_executed)?;
         }
@@ -913,12 +913,12 @@ impl RpcIndexesStore {
         Ok(store)
     }
 
-    /// Seeds `display` and `account_key` from the live object set when they
-    /// miss checkpoints up to the index watermark, in one pass: on a store
-    /// built before the tables, and on one a binary that does not maintain
-    /// them indexed checkpoints in. A node can no longer fill them from the
-    /// checkpoints it has pruned, and this recovers them without a full
-    /// re-index.
+    /// Seeds `display` and `account_key` from the live object set, in one
+    /// pass, when they miss checkpoints up to the index watermark. That
+    /// happens on a store built before the tables existed, and on a store
+    /// where a binary that does not maintain them has indexed checkpoints. A
+    /// node can no longer fill the tables from the checkpoints it has pruned,
+    /// so this recovers them without a full re-index.
     ///
     /// A no-op unless the store serves gRPC and one of the tables misses
     /// checkpoints. `account_key` is cleared before it is filled, and each

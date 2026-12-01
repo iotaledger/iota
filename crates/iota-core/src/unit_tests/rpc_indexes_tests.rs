@@ -2932,7 +2932,7 @@ async fn test_restore_seeds_display_for_a_jsonrpc_only_store() {
 /// once from the live `Display<T>` objects and key fields, without a full
 /// re-index, and records that it has.
 #[tokio::test]
-async fn test_catch_up_scan_seeds_an_existing_store_from_the_live_set() {
+async fn test_backfill_from_live_set_seeds_an_existing_store() {
     use rand::SeedableRng;
 
     let dir = iota_common::tempdir();
@@ -3013,18 +3013,18 @@ async fn test_catch_up_scan_seeds_an_existing_store_from_the_live_set() {
     assert_eq!(
         store.get_display_fields(&displayed_type).unwrap(),
         Some(vec![("name".to_string(), "{name}".to_string())]),
-        "the catch-up scan must seed the display index from the live set"
+        "the backfill must seed the display index from the live set"
     );
     assert_eq!(accounts_of_key(&store, &key, None), vec![account_id]);
     assert_eq!(
         store.tables.display_backfilled.get(&()).unwrap(),
         Some(0),
-        "the catch-up must mark the store as seeded, so it does not run again"
+        "the backfill must mark the store as seeded, so it does not run again"
     );
     assert_eq!(
         store.tables.account_key_backfilled.get(&()).unwrap(),
         Some(0),
-        "the catch-up must mark the store as seeded, so it does not run again"
+        "the backfill must mark the store as seeded, so it does not run again"
     );
 }
 
@@ -3306,12 +3306,12 @@ async fn test_display_backfill_skips_an_unpublished_display() {
     );
 }
 
-/// A store that has not indexed anything yet — no watermark — needs no catch-up
-/// scan: the checkpoint path fills `display` and `account_key` from its first
+/// A store that has not indexed anything yet — no watermark — needs no
+/// backfill from the live set: the checkpoint path fills `display` and `account_key` from its first
 /// checkpoint onward, with no gap, so the backfill neither scans nor marks
 /// them.
 #[tokio::test]
-async fn test_catch_up_scan_marks_an_empty_store_without_scanning() {
+async fn test_backfill_from_live_set_leaves_an_empty_store_unmarked() {
     use rand::SeedableRng;
 
     let dir = iota_common::tempdir();
@@ -5583,12 +5583,18 @@ async fn test_one_key_lists_every_account_from_the_cursor() {
 }
 
 /// `account_key_id` hashes the scheme flag with the key bytes, so it differs
-/// from an Ed25519 address and equals a Secp256k1 one.
+/// from an Ed25519 address and equals a Secp256k1 one. For a MultiSig key the
+/// key bytes are the BCS-encoded committee, so it differs from the MultiSig
+/// address.
 #[test]
 fn test_account_key_id_hashes_the_flag_and_the_key() {
     use fastcrypto::encoding::{Encoding, Hex};
     use iota_sdk_crypto::{secp256k1::Secp256k1PrivateKey, simple::SimpleKeypair};
-    use iota_sdk_types::SignatureScheme;
+    use iota_sdk_types::{
+        SignatureScheme,
+        crypto::{MultisigCommittee, MultisigMember},
+        hash::Hasher,
+    };
     use rand::SeedableRng;
 
     let ed25519 = MovePublicKey::new(
@@ -5612,6 +5618,27 @@ fn test_account_key_id_hashes_the_flag_and_the_key() {
     assert_eq!(
         account_key_id(&secp256k1),
         secp256k1.address().unwrap().into_bytes()
+    );
+
+    let committee = MultisigCommittee::new(
+        vec![
+            MultisigMember::new(Secp256k1PrivateKey::random_with(&mut rng).public_key(), 1),
+            MultisigMember::new(Secp256k1PrivateKey::random_with(&mut rng).public_key(), 1),
+        ],
+        2,
+    )
+    .unwrap();
+    let committee_bytes = bcs::to_bytes(&committee).unwrap();
+    let multisig = MovePublicKey::new(SignatureScheme::Multisig, committee_bytes.clone()).unwrap();
+    let mut flagged_committee = vec![SignatureScheme::Multisig.to_u8()];
+    flagged_committee.extend_from_slice(&committee_bytes);
+    assert_eq!(
+        account_key_id(&multisig),
+        Hasher::digest(&flagged_committee).into_bytes()
+    );
+    assert_ne!(
+        account_key_id(&multisig),
+        multisig.address().unwrap().into_bytes()
     );
 }
 
@@ -5708,7 +5735,7 @@ async fn test_live_scan_seeds_account_keys() {
                 .get(&())
                 .unwrap()
                 .is_some(),
-            "a store seeded by the live scan must not run the catch-up scan"
+            "a store seeded by the live scan must not run the backfill from the live set"
         );
     }
 }
@@ -5772,11 +5799,11 @@ fn live_smart_account_with_key(
     (account, field, row)
 }
 
-/// The catch-up scan fills only the tables whose marker is behind the
+/// The backfill from the live set fills only the tables whose marker is behind the
 /// watermark. It clears `account_key` before filling it, and keeps the
 /// `display` rows of types with no live `Display<T>`.
 #[tokio::test]
-async fn test_catch_up_scan_fills_only_the_unmarked_tables() {
+async fn test_backfill_from_live_set_fills_only_the_tables_behind_the_watermark() {
     use rand::SeedableRng;
 
     let dir = iota_common::tempdir();
