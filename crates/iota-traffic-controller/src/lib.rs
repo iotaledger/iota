@@ -2700,6 +2700,14 @@ mod tests {
                 "{action} {network}"
             );
         }
+        assert_eq!(
+            controller.access_rules(),
+            AccessRules {
+                allow: vec!["10.0.0.0/24".to_string()],
+                deny: vec!["192.0.2.7/32".to_string()],
+                ..Default::default()
+            }
+        );
         assert!(controller.check(&Some(CLIENT), &None).unwrap().is_allowed());
         assert_eq!(
             controller
