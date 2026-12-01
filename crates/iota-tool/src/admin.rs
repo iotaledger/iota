@@ -2358,6 +2358,45 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn save_against_a_node_with_a_setting_this_tool_does_not_know_changes_no_file() {
+        let mut answered = serde_json::to_value(policy()).unwrap();
+        answered["new-setting"] = serde_json::json!(true);
+        let url = serve_on_a_free_port(Router::new().route(
+            TRAFFIC_CONTROL_CONFIG_ROUTE,
+            get(move || async move { axum::Json(answered) }),
+        ))
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fullnode.yaml");
+        std::fs::write(&path, FULLNODE_CONFIG_TEMPLATE).unwrap();
+
+        let error = run(
+            &url,
+            &[
+                "traffic-control",
+                "save",
+                "--config",
+                path.to_str().unwrap(),
+                "--yes",
+            ],
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("read the policy-config differently"),
+            "{error:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            FULLNODE_CONFIG_TEMPLATE
+        );
+        assert_eq!(find_backups(dir.path()), Vec::<PathBuf>::new());
+    }
+
     #[test]
     fn a_config_that_disappears_before_its_mode_is_read_is_named_in_the_error() {
         let dir = tempfile::tempdir().unwrap();
