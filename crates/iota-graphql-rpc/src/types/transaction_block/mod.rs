@@ -25,7 +25,6 @@ use iota_indexer::{
     schema::{checkpoints, transactions},
     types::IndexedBalanceChange,
 };
-use iota_json_rpc_api::ReadApiServer;
 use iota_sdk_types::{
     Address as NativeAddress, Event as NativeEvent, ObjectId,
     SenderSignedTransaction as NativeSenderSignedTransaction, Transaction as NativeTransactionData,
@@ -53,6 +52,7 @@ use crate::{
         epoch::Epoch,
         gas::GasInput,
         iota_address::IotaAddress,
+        query::client_ip,
         transaction_block_effects::{TransactionBlockEffects, TransactionBlockEffectsKind},
         transaction_block_kind::TransactionBlockKind,
         uint53::UInt53,
@@ -337,11 +337,12 @@ impl TransactionBlock {
             // dry-run transactions are never indexed
             return Ok(Some(false));
         };
-        Ok(Some(
-            ctx.data::<ReadApi>()?
-                .is_transaction_indexed_on_node(digest)
-                .await?,
-        ))
+        ctx.data::<ReadApi>()?
+            .is_transaction_indexed_on_node(digest, client_ip(ctx))
+            .await
+            .map(Some)
+            .map_err(Error::from)
+            .extend()
     }
 }
 

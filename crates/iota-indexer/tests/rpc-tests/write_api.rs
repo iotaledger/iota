@@ -2017,15 +2017,16 @@ fn dry_run_request_add_stake() {
     });
 }
 
-/// The indexer names the client of each dry run, dev inspect and view call to
-/// the fullnode, which lists the indexer as a forwarder, and passes a refusal
-/// of the fullnode on as `ServerIsBusy`. The fullnode denies `127.0.0.2`, so
+/// The indexer names the client of each call that it makes to the fullnode
+/// for a client, such as a dry run, an execution or a lookup, to the
+/// fullnode, which lists the indexer as a forwarder. It passes a refusal of
+/// the fullnode on as `ServerIsBusy`. The fullnode denies `127.0.0.2`, so
 /// only a request from that address is refused.
 // Other systems than Linux do not send 127.0.0.2 to the loopback interface by
 // default.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn simulations_name_their_client_to_the_fullnode() -> Result<(), anyhow::Error> {
+async fn calls_for_a_client_name_it_to_the_fullnode() -> Result<(), anyhow::Error> {
     use std::{net::IpAddr, time::Duration};
 
     use iota_types::traffic_control::{AccessRules, PolicyConfig};
@@ -2034,7 +2035,7 @@ async fn simulations_name_their_client_to_the_fullnode() -> Result<(), anyhow::E
 
     use crate::common::{DEFAULT_INDEXER_IP, retry_with_timeout, start_indexer_reader};
 
-    const DATABASE_NAME: &str = "write_api_simulations_name_their_client";
+    const DATABASE_NAME: &str = "write_api_calls_name_their_client";
     const DENIED_CLIENT: &str = "127.0.0.2";
     let policy_config = PolicyConfig {
         access_rules: AccessRules {
@@ -2113,6 +2114,16 @@ async fn simulations_name_their_client_to_the_fullnode() -> Result<(), anyhow::E
         "iota_view",
         json!([format!("{package_id}::counter::value"), null, [counter_id]]),
     );
+    let signed_transaction = cluster.wallet.sign_transaction(&transaction);
+    let (tx_bytes, signatures) = signed_transaction.to_tx_bytes_and_signatures();
+    let execution = json_rpc_request(
+        "iota_executeTransactionBlock",
+        json!([tx_bytes, signatures]),
+    );
+    let lookup = json_rpc_request(
+        "iota_isTransactionIndexedOnNode",
+        json!([signed_transaction.digest()]),
+    );
     let denied_client = reqwest::Client::builder()
         .local_address(DENIED_CLIENT.parse::<IpAddr>()?)
         .build()?;
@@ -2147,7 +2158,7 @@ async fn simulations_name_their_client_to_the_fullnode() -> Result<(), anyhow::E
     }
 
     let mut not_refused = Vec::new();
-    for request in [&dry_run, &dev_inspect, &view_call] {
+    for request in [&dry_run, &dev_inspect, &view_call, &execution, &lookup] {
         let response = post(&denied_client, request).await;
         if response["error"]["code"] != ErrorCode::ServerIsBusy.code() {
             not_refused.push(format!("{}: {response}", request["method"]));
@@ -2157,5 +2168,11 @@ async fn simulations_name_their_client_to_the_fullnode() -> Result<(), anyhow::E
         not_refused.is_empty(),
         "requests of the denied client that were not refused: {not_refused:#?}"
     );
+    // The fullnode serves the same execution and lookup to a client that it
+    // does not deny.
+    for request in [&execution, &lookup] {
+        let response = post(&other_client, request).await;
+        assert!(response.get("error").is_none(), "{response}");
+    }
     Ok(())
 }

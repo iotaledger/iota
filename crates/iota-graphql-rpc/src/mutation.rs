@@ -4,12 +4,14 @@
 
 use async_graphql::*;
 use fastcrypto::encoding::Base64;
+use iota_indexer::errors::IndexerError;
 
 use crate::{
     error::Error,
     server::builder::get_write_api,
     types::{
-        execution_result::ExecutionResult, transaction_block_effects::TransactionBlockEffects,
+        execution_result::ExecutionResult, query::client_ip,
+        transaction_block_effects::TransactionBlockEffects,
     },
 };
 pub struct Mutation;
@@ -63,9 +65,12 @@ impl Mutation {
         }
         let ingestion_path = write_api
             .executor()
-            .execute_and_index_transaction(tx_data, sigs)
+            .execute_and_index_transaction(tx_data, sigs, client_ip(ctx))
             .await
-            .map_err(|e| Error::Internal(format!("Unable to execute transaction: {e}")))
+            .map_err(|e| match e {
+                IndexerError::ServerIsBusy { .. } => Error::from(e),
+                e => Error::Internal(format!("Unable to execute transaction: {e}")),
+            })
             .extend()?;
 
         let effects = TransactionBlockEffects::try_from(ingestion_path).extend()?;

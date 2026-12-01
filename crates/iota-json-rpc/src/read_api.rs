@@ -41,7 +41,7 @@ use iota_types::{
     transaction::{TransactionAPI, TransactionEnvelope},
 };
 use itertools::Itertools;
-use jsonrpsee::{RpcModule, core::RpcResult};
+use jsonrpsee::{Extensions, RpcModule, core::RpcResult};
 use move_bytecode_utils::module_cache::GetModule;
 use move_core_types::annotated_value::{MoveStruct, MoveStructLayout, MoveValue};
 use tap::TapFallible;
@@ -736,8 +736,12 @@ impl ReadApiServer for ReadApi {
         .await
     }
 
-    #[instrument(skip(self, digest), fields(digest = %digest))]
-    async fn is_transaction_indexed_on_node(&self, digest: TransactionDigest) -> RpcResult<bool> {
+    #[instrument(skip(self, _ext, digest), fields(digest = %digest))]
+    async fn is_transaction_indexed_on_node(
+        &self,
+        _ext: &Extensions,
+        digest: TransactionDigest,
+    ) -> RpcResult<bool> {
         let checkpoint = async move {
             self.transaction_kv_store
                 .get_transaction_perpetual_checkpoint(digest)
