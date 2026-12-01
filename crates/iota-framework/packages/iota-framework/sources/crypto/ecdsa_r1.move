@@ -40,7 +40,8 @@ public native fun secp256r1_ecrecover(
 /// Returns true if `public_key` is a valid point on the secp256r1 (P-256) curve in one of these
 /// forms. For a compressed key, the x-coordinate (bytes 1–32) must have a corresponding y on the
 /// curve; approximately half of all 33-byte inputs with a valid prefix byte fail this check.
-/// Returns false otherwise. Passkey public keys use this same curve.
+/// Returns false otherwise, also for a key in the SEC1 compact encoding (prefix 0x05). Passkey
+/// public keys use this same curve.
 public native fun secp256r1_validate_pubkey(public_key: &vector<u8>): bool;
 
 /// @param signature: A 64-bytes signature in form (r, s) that is signed using

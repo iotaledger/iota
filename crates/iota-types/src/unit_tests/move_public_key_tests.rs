@@ -175,6 +175,10 @@ const SECP256K1_G_HYBRID_HEX: &str = "0679be667ef9dcbbac55a06295ce870b07029bfcdb
 const SECP256R1_G_COMPRESSED_HEX: &str =
     "036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296";
 const SECP256R1_G_UNCOMPRESSED_HEX: &str = "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
+/// The secp256r1 generator point in the SEC1 compact encoding (prefix 0x05),
+/// which decodes to the generator point.
+const SECP256R1_G_COMPACT_HEX: &str =
+    "056b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296";
 
 #[test]
 fn new_accepts_the_compressed_ecdsa_keys() {
@@ -215,6 +219,47 @@ fn new_error_on_uncompressed_and_hybrid_ecdsa_keys() {
             "unexpected error for {scheme:?}: {err}"
         );
     }
+}
+
+#[test]
+fn new_error_on_compact_secp256r1_keys() {
+    let raw_bytes = hex::decode(SECP256R1_G_COMPACT_HEX).unwrap();
+    for scheme in [
+        SignatureScheme::Secp256r1,
+        SignatureScheme::PasskeyAuthenticator,
+    ] {
+        // The curve parser takes this form, and it has the length of the
+        // compressed form.
+        PublicKey::try_from_bytes(scheme, &raw_bytes).unwrap_or_else(|e| {
+            panic!("the {scheme:?} parser must accept {SECP256R1_G_COMPACT_HEX}: {e}")
+        });
+        let err = MovePublicKey::new(scheme, raw_bytes.clone())
+            .expect_err("only the compressed form may be stored")
+            .to_string();
+        assert!(
+            err.starts_with("Invalid public key bytes:"),
+            "unexpected error for {scheme:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn new_accepts_multisig_member_in_compact_encoding() {
+    // Member keys are not checked, as in the SDK's committee validation.
+    let mut compact = [0u8; 33];
+    compact.copy_from_slice(&hex::decode(SECP256R1_G_COMPACT_HEX).unwrap());
+    let committee = MultisigCommittee::new(
+        vec![MultisigMember::new(Secp256r1PublicKey::new(compact), 1)],
+        1,
+    )
+    .unwrap();
+    assert!(
+        MovePublicKey::new(
+            SignatureScheme::Multisig,
+            bcs::to_bytes(&committee).unwrap()
+        )
+        .is_ok()
+    );
 }
 
 #[test]

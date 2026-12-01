@@ -295,7 +295,8 @@ pub struct EcdsaR1Secp256r1ValidatePubkeyCostParams {
 ///
 /// Returns `true` if `public_key` is a valid point on the secp256r1 curve in
 /// SEC1 form, compressed (33 bytes) or uncompressed (65 bytes), `false`
-/// otherwise. Passkey public keys use the same secp256r1 curve.
+/// otherwise. The SEC1 compact encoding (first byte `0x05`) is rejected.
+/// Passkey public keys use the same secp256r1 curve.
 ///
 /// gas cost: ecdsa_r1_secp256r1_validate_pubkey_cost_base
 pub fn secp256r1_validate_pubkey(
@@ -321,6 +322,7 @@ pub fn secp256r1_validate_pubkey(
     let pubkey_ref = pubkey.as_bytes_ref();
     let cost = context.gas_used();
 
-    let is_valid = Secp256r1PublicKey::from_bytes(&pubkey_ref).is_ok();
+    let is_valid = !is_secp256r1_compact_encoding(&pubkey_ref)
+        && Secp256r1PublicKey::from_bytes(&pubkey_ref).is_ok();
     Ok(NativeResult::ok(cost, smallvec![Value::bool(is_valid)]))
 }

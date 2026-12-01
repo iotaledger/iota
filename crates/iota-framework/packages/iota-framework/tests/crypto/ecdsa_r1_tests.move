@@ -139,6 +139,16 @@ fun test_secp256r1_validate_pubkey_invalid() {
 }
 
 #[test]
+fun test_secp256r1_validate_pubkey_rejects_compact_keys() {
+    // The valid key above in the SEC1 compact encoding 0x05 || x, which decodes to the same key.
+    assert!(
+        !ecdsa_r1::secp256r1_validate_pubkey(
+            &x"0527322b3a891a0a280d6bc1fb2cbb23d28f54906fd6407f5f741f6def5762609a",
+        ),
+    );
+}
+
+#[test]
 fun test_secp256r1_validate_pubkey_accepts_uncompressed_keys() {
     // The generator point, compressed and uncompressed (0x04).
     assert!(

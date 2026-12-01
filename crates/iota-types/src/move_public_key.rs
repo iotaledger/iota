@@ -14,7 +14,7 @@ use move_core_types::runtime_value::{MoveStructLayout, MoveTypeLayout};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    crypto::{DefaultHash, PublicKey},
+    crypto::{DefaultHash, PublicKey, is_secp256r1_compact_encoding},
     error::{IotaError, IotaResult},
     move_signature_scheme::MoveSignatureScheme,
     signature::{AuthenticatorTrait, VerifyParams},
@@ -83,6 +83,17 @@ impl MovePublicKey {
                 return Err(eyre!(
                     "Invalid public key bytes: {} bytes, expected {expected_length}",
                     raw_bytes.len()
+                ));
+            }
+            // The secp256r1 parser also accepts the SEC1 compact encoding, which
+            // has the length of the compressed form.
+            if matches!(
+                scheme,
+                SignatureScheme::Secp256r1 | SignatureScheme::PasskeyAuthenticator
+            ) && is_secp256r1_compact_encoding(&raw_bytes)
+            {
+                return Err(eyre!(
+                    "Invalid public key bytes: secp256r1 key in the SEC1 compact encoding"
                 ));
             }
             PublicKey::try_from_bytes(scheme, &raw_bytes)
@@ -224,9 +235,9 @@ impl BuiltinAuthenticatorSignature {
 /// `message` is the content of the personal message. The signing message is
 /// `IntentMessage(Intent::personal_message(), PersonalMessage(message))`.
 ///
-/// The verification rules taken from `protocol_config` apply only to MultiSig
-/// signatures, so they have no effect here. The parameter lets a later
-/// protocol version change the check.
+/// Of the verification rules taken from `protocol_config`, only the rejection
+/// of secp256r1 and passkey public keys in the SEC1 compact encoding applies
+/// here; the others apply to MultiSig signatures.
 pub fn verify_personal_message_signature(
     protocol_config: &ProtocolConfig,
     public_key: &MovePublicKey,
