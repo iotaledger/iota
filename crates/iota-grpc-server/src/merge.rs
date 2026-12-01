@@ -467,6 +467,11 @@ fn render_object_display(
             }
         },
     };
+    // Display renders against the raw annotated Move struct, the representation
+    // GraphQL uses (`DisplayFieldLookup for MoveStruct`). JSON-RPC renders against
+    // the flattened `IotaMoveStruct` instead, so a template that indexes into a
+    // framework wrapper (e.g. `{id.id}`) resolves here but not there; ordinary
+    // templates (`{name}`, `{image_url}`) render identically on both.
     let move_value = match move_struct.to_move_struct(layout) {
         Ok(move_value) => move_value,
         Err(e) => {
