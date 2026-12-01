@@ -29,7 +29,6 @@ use iota_types::{
     crypto::{AccountPrivateKey, get_key_pair},
     dynamic_field::DynamicFieldName,
     effects::TransactionEffectsAPI,
-    move_package::derive_package_metadata_id,
     programmable_transaction_builder::ProgrammableTransactionBuilder,
     quorum_driver_types::ExecuteTransactionRequestType,
     transaction::{CallArg, TransactionAPI},
@@ -51,8 +50,9 @@ use crate::{
         ApiTestSetup, WATERMARK_REFRESH_TIMEOUT, assert_reports_data_pruned,
         execute_dummy_tx_and_wait_for_indexer, execute_tx_and_wait_for_indexer_checkpoint,
         execute_tx_must_succeed, indexer_wait_for_checkpoint, indexer_wait_for_latest_checkpoint,
-        indexer_wait_for_object, indexer_wait_for_transaction, publish_test_move_package,
-        retry_with_timeout, rpc_call_error_msg_matches, start_test_cluster_with_read_write_indexer,
+        indexer_wait_for_object, indexer_wait_for_transaction, publish_move_package,
+        publish_test_move_package, retry_with_timeout, rpc_call_error_msg_matches,
+        start_test_cluster_with_read_write_indexer,
     },
     write_api::{create_basic_object, deploy_basics_pkg},
 };
@@ -2277,29 +2277,22 @@ async fn publish_custom_authenticator(setup: &ApiTestSetup) -> ObjectId {
         ..
     } = setup;
     let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
+    let keypair = SimpleKeypair::from(sender_key);
     let rgp = cluster.get_reference_gas_price().await;
     let gas = cluster
         .fund_address_and_return_gas(rgp, Some(20_000_000_000), sender)
         .await;
-    let publish = TestTransactionBuilder::new(sender, gas, rgp)
-        .publish(custom_authenticator_package_path())
-        .build();
-    let effects = cluster
-        .execute_transaction(to_sender_signed_transaction(publish, &sender_key))
-        .await;
-    indexer_wait_for_transaction(*effects.transaction_digest(), store, client).await;
-    // The publish also creates the package metadata, so the package is the
-    // created object whose metadata is created too.
-    let created = effects
-        .created()
-        .iter()
-        .map(|created| created.reference().object_id)
-        .collect::<Vec<_>>();
-    created
-        .iter()
-        .copied()
-        .find(|id| created.contains(&derive_package_metadata_id(*id)))
-        .expect("the transaction publishes a package")
+    indexer_wait_for_object(client, gas.object_id, gas.version).await;
+    let (package_ref, response) = publish_move_package(
+        client,
+        sender,
+        &keypair,
+        &custom_authenticator_package_path(),
+    )
+    .await
+    .expect("publishing the custom authenticator package should succeed");
+    indexer_wait_for_transaction(response.digest, store, client).await;
+    package_ref.object_id
 }
 
 /// Two accounts with the same key are paged by id, one per page.
