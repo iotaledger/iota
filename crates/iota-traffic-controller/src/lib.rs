@@ -69,8 +69,8 @@ pub(crate) enum ClientAccess {
     /// Serve the request, and charge nothing for it: do not tally it, so that
     /// no policy counts or blocks the client. An allow rule decides for the
     /// client, or the client is a forwarder that sends the request for itself
-    /// and that no rule or block refuses, or dry run serves a request that the
-    /// node would refuse.
+    /// with no client IP header, and that no rule or block refuses, or dry run
+    /// serves a request that the node would refuse.
     Allowed,
     /// Serve the request, and tally it.
     Limited,
@@ -94,7 +94,8 @@ pub struct CheckedClient {
     traffic_controller: TrafficController,
     ip: Option<IpAddr>,
     /// Whether the check served the client with no limits: an allow rule
-    /// decides for it, or it is a forwarder that sent the request for itself.
+    /// decides for it, or it is a forwarder that sent the request for itself
+    /// with no client IP header.
     allowed: bool,
     /// Whether a trusted forwarder named the client in the request.
     named_by_forwarder: bool,
@@ -125,13 +126,12 @@ impl CheckedClient {
         });
     }
 
-    /// Reserves gas for one simulation of the client. Returns `None` when
-    /// there is nothing to reserve: simulations have no gas limit, the check
-    /// served the client with no limits (see [`Self::is_allowed`]), dry run
-    /// served a request that the node would refuse, or the node could not
-    /// resolve the address of the client, as the policies charge nobody for
-    /// such a request. In dry run a client over the limit is served, and
-    /// counted.
+    /// Reserves gas for one simulation of the client. Returns `None` when there is
+    /// nothing to reserve: simulations have no gas limit, the check served the
+    /// client with no limits, dry run served a request that the node would refuse,
+    /// or the node could not resolve the address of the client, as the policies
+    /// charge nobody for such a request. In dry run a client over the limit is
+    /// served, and counted.
     ///
     /// # Errors
     ///
@@ -325,10 +325,10 @@ impl TrafficController {
     /// forwarder then refuses the request, unless an allow rule decides for the
     /// forwarder. Otherwise the user is checked as [`Self::check`] checks a
     /// client, and is the client returned. Any other request is `client`'s
-    /// own. A forwarder's own request is checked as [`Self::check`] does,
-    /// except that the default action does not apply to it: when no rule
-    /// matches and no block refuses it, it is served with no limits. Any other
-    /// request is checked as [`Self::check`] does.
+    /// own. A forwarder's own request with no such header is checked as
+    /// [`Self::check`] does, except that the default action does not apply to
+    /// it: when no rule matches and no block refuses it, it is served with no
+    /// limits. Any other request is checked as [`Self::check`] does.
     pub fn resolve_forwarded_client_and_check(
         &self,
         client: Option<IpAddr>,
@@ -1370,7 +1370,7 @@ mod tests {
                 let forwarder = controller
                     .resolve_forwarded_client_and_check(Some(FORWARDER), &http::HeaderMap::new())
                     .expect("a forwarder with no rule and no block is served");
-                assert!(forwarder.is_allowed(), "{default:?}");
+                assert!(forwarder.allowed, "{default:?}");
                 assert!(matches!(forwarder.reserve_simulation_gas(), Ok(None)));
                 forwarder.tally(Weight::one(), None);
             }
@@ -1379,7 +1379,7 @@ mod tests {
         // A user that the forwarder names is limited.
         let controller = controller_with(DefaultAction::Limit);
         let user = check_request_forwarded_for_client(&controller).unwrap();
-        assert!(!user.is_allowed());
+        assert!(!user.allowed);
         let _held = user
             .reserve_simulation_gas()
             .unwrap()
@@ -1387,6 +1387,46 @@ mod tests {
         assert!(user.reserve_simulation_gas().is_err());
         user.tally(Weight::one(), None);
         assert!(check_request_forwarded_for_client(&controller).is_err());
+    }
+
+    /// A service behind a proxy on its host names the proxy, `127.0.0.1`,
+    /// which the fullnode lists as a forwarder. Such a request is the
+    /// forwarder's own, and it is limited like the request of any client.
+    #[tokio::test]
+    async fn a_forwarder_request_whose_header_names_no_user_is_tallied_and_gas_limited() {
+        for header in ["127.0.0.1", "10.0.0.5", "0.0.0.0", "not-an-address"] {
+            let mut policy_config = policy_config(false, PolicyKind::Spam);
+            policy_config.access_rules.forwarders =
+                vec!["127.0.0.1".to_string(), FORWARDER.to_string()];
+            policy_config.simulation_gas_limit = Some(SimulationGasLimitConfig {
+                gas_per_sec: 1,
+                burst_gas: 100,
+            });
+            let controller = TrafficController::init_for_test(policy_config);
+            controller.set_max_simulation_computation(100);
+            let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                FORWARDED_CLIENT_IP_HEADER,
+                http::HeaderValue::from_static(header),
+            );
+            let request = controller
+                .resolve_forwarded_client_and_check(Some(loopback), &headers)
+                .expect("the request is served");
+            assert!(!request.allowed, "{header}");
+            let _held = request
+                .reserve_simulation_gas()
+                .unwrap()
+                .expect("the limit is on");
+            assert!(request.reserve_simulation_gas().is_err(), "{header}");
+            request.tally(Weight::one(), None);
+            assert!(
+                controller
+                    .resolve_forwarded_client_and_check(Some(loopback), &headers)
+                    .is_err(),
+                "{header}"
+            );
+        }
     }
 
     #[tokio::test]
