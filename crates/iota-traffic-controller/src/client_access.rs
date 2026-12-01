@@ -57,6 +57,10 @@ struct Block {
     /// forwarders named never connects to this node, so a host firewall
     /// cannot act on its block, and the block logs no line.
     connects_to_this_node: bool,
+    /// Whether an operator blocked the client. It stays set when a later
+    /// breach extends the block and gives it its own reason, until the block
+    /// ends or an unblock drops it.
+    manual: bool,
 }
 
 impl Block {
@@ -185,6 +189,14 @@ impl Blocklist {
         };
         blocked(&prefix(client), &self.clients)
             || blocked(&prefix(proxied_client), &self.proxied_clients)
+    }
+
+    /// Whether the direct client `client` has a block in force that an
+    /// operator set, also one that a breach extended later.
+    fn blocks_manually(&self, client: IpAddr) -> bool {
+        self.clients
+            .get(&client_prefix(client, self.ipv6_prefix_len))
+            .is_some_and(|block| block.manual && SystemTime::now() < block.expiration)
     }
 
     /// Refuses each client that a policy reports as breaching it, except a
@@ -999,29 +1011,38 @@ impl ClientAccessManager {
     }
 
     /// Whether to serve a request in which `forwarder` names `user`, under
-    /// `rules`, with dry run considered. A deny rule or a block of the
+    /// `rules`, with dry run considered. A deny rule or a manual block of the
     /// forwarder refuses the request, unless an allow rule decides for the
-    /// forwarder, as for its own requests. Otherwise `user` is checked as
-    /// [`Self::check`] checks a client: an allow rule of the forwarder does not
-    /// serve its users. A request that the forwarder check does not refuse is
-    /// counted as forwarded. Under dry run, a request that the forwarder check
-    /// would refuse is counted once, as refused for the forwarder.
+    /// forwarder. A block that a policy gave the forwarder for its own
+    /// requests does not. Otherwise `user` is checked as [`Self::check`]
+    /// checks a client: an allow rule of the forwarder does not serve its
+    /// users. A request that the forwarder check does not refuse is counted as
+    /// forwarded. Under dry run, a request that the forwarder check would
+    /// refuse is counted once, as refused for the forwarder.
     fn check_forwarder_then_user(
         &self,
         rules: &RuleSet,
         forwarder: IpAddr,
         user: IpAddr,
     ) -> ClientAccess {
+        let forwarder_refusal = match rules.list_of_deciding_rule(&Some(forwarder)) {
+            Some(AccessRuleList::Deny) => Some(Refusal::DenyRule),
+            Some(AccessRuleList::Allow) => None,
+            None => self
+                .blocklist
+                .blocks_manually(forwarder)
+                .then_some(Refusal::Blocklist),
+        };
         let forwarder = Some(forwarder);
         let user = Some(user);
-        let refusal_counted_for_forwarder = match self.decide(rules, &forwarder, &None) {
-            Decision::Refused(refusal @ (Refusal::DenyRule | Refusal::Blocklist)) => {
+        let refusal_counted_for_forwarder = match forwarder_refusal {
+            Some(refusal) => {
                 if self.refuse(rules, &forwarder, refusal) == ClientAccess::Refused {
                     return ClientAccess::Refused;
                 }
                 true
             }
-            _ => false,
+            None => false,
         };
         self.metrics.forwarded_requests.inc();
         let user_decision = match self.decide(rules, &user, &None) {
@@ -1396,12 +1417,14 @@ fn insert_block(
                 reason,
                 logged_until: log.then_some(expiration),
                 connects_to_this_node,
+                manual: reason == BlockReason::Manual,
             });
             log
         }
         Entry::Occupied(mut entry) => {
             let block = entry.get_mut();
             let active = now < block.expiration;
+            let manual = reason == BlockReason::Manual || (active && block.manual);
             // A breach never shortens an active block, so that the block lasts
             // at least as long as its log line told the firewall. The block
             // that sets the expiration gives the reason.
@@ -1416,6 +1439,7 @@ fn insert_block(
                 logged_until: block.logged_until.filter(|_| active),
                 connects_to_this_node: connects_to_this_node
                     || (active && block.connects_to_this_node),
+                manual,
             };
             let log = log && !block.logged;
             if log {
@@ -2329,7 +2353,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_deny_rule_or_a_block_of_the_forwarder_refuses_the_users_it_names() {
+    async fn a_deny_rule_or_a_manual_block_of_the_forwarder_refuses_the_users_it_names() {
         let forwarder: IpAddr = "10.0.0.5".parse().unwrap();
         let user_request = |manager: &ClientAccessManager| {
             manager.resolve_forwarded_client_and_check(Some(forwarder), &[b"198.51.100.7"])
@@ -2349,11 +2373,95 @@ mod tests {
             user_request(&manager),
             (named_by_forwarder("198.51.100.7"), ClientAccess::Limited)
         );
+        // A block that a policy gives the forwarder for its own requests
+        // refuses only those.
         manager.block_client(forwarder, BlockReason::Spam);
+        assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Refused);
+        assert_eq!(
+            user_request(&manager),
+            (named_by_forwarder("198.51.100.7"), ClientAccess::Limited)
+        );
+        manager.block_manually(IpNet::from(forwarder), 300).unwrap();
+        assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Refused);
         assert_eq!(
             user_request(&manager),
             (named_by_forwarder("198.51.100.7"), ClientAccess::Refused)
         );
+    }
+
+    /// A block keeps one reason, the one of the block that sets its
+    /// expiration. A manual block that a breach extends still refuses the
+    /// users of the forwarder, until an unblock.
+    #[tokio::test]
+    async fn a_manual_block_of_a_forwarder_that_a_breach_extends_still_refuses_its_users() {
+        let manager = manager(with_forwarders(&["10.0.0.5"]));
+        let forwarder = ip("10.0.0.5").unwrap();
+        manager.block_manually(IpNet::from(forwarder), 60).unwrap();
+        // The breach blocks for the connection TTL, 120 seconds.
+        manager.block_client(forwarder, BlockReason::Spam);
+        assert_eq!(manager.blocklist(10).clients[0].reason, BlockReason::Spam);
+        assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Refused);
+        assert_eq!(
+            forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
+            ClientAccess::Refused
+        );
+
+        assert!(manager.unblock(forwarder));
+        manager.block_client(forwarder, BlockReason::Spam);
+        assert_eq!(
+            forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
+            ClientAccess::Limited
+        );
+    }
+
+    /// A rule change drops the blocks of the clients that an allow rule
+    /// decides for. A forwarder is no allow rule, so its manual block stays,
+    /// and still refuses the users that it names.
+    #[tokio::test]
+    async fn a_manual_block_of_a_forwarder_stays_manual_after_a_rule_change() {
+        let manager = manager(with_forwarders(&["10.0.0.5"]));
+        let forwarder = ip("10.0.0.5").unwrap();
+        manager.block_manually(IpNet::from(forwarder), 300).unwrap();
+
+        manager
+            .add_rule(
+                AccessRuleList::Allow,
+                parse_access_rule("198.51.100.7").unwrap(),
+            )
+            .unwrap();
+        let blocks = manager.blocklist(10).clients;
+        assert_eq!(blocks.len(), 1, "{blocks:?}");
+        assert_eq!(blocks[0].reason, BlockReason::Manual);
+        assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Refused);
+        assert_eq!(
+            forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
+            ClientAccess::Refused
+        );
+    }
+
+    #[tokio::test]
+    async fn under_dry_run_only_a_manual_block_of_the_forwarder_is_counted_for_its_users() {
+        let manager = manager(PolicyConfig {
+            dry_run: true,
+            ..with_forwarders(&["10.0.0.5"])
+        });
+        let forwarder = ip("10.0.0.5").unwrap();
+        manager.block_client(forwarder, BlockReason::Spam);
+        assert_eq!(
+            forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
+            ClientAccess::Limited
+        );
+        assert_eq!(manager.metrics.num_dry_run_blocked_requests.get(), 0);
+        assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Limited);
+        assert_eq!(manager.metrics.num_dry_run_blocked_requests.get(), 1);
+
+        manager.block_manually(IpNet::from(forwarder), 300).unwrap();
+        assert_eq!(
+            forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
+            ClientAccess::Limited
+        );
+        assert_eq!(manager.metrics.num_dry_run_blocked_requests.get(), 2);
+        assert_eq!(manager.metrics.requests_blocked_at_protocol.get(), 0);
     }
 
     #[tokio::test]
