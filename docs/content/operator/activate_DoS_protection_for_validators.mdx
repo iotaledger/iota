@@ -65,6 +65,8 @@ policy-config:
       client-threshold: 1000  # Sustained tallies per second per direct client; requests are sampled by spam-sample-rate, so the tolerated request rate is proportionally higher
       proxied-client-threshold: 10  # Sustained tallies per second per proxied client
       burst-secs: 30  # Burst allowance: a client can send client-threshold * burst-secs tallies back to back
+      # response-items-threshold: 2000  # Optional: items per second per direct client, see "Response-Item and Rendered-Field Limits" below
+      # rendered-fields-threshold: 1000  # Optional: rendered fields per second per direct client
   
   # Policy for handling error traffic
   error-policy-type: NoOp  # NoOp, or a freq-threshold map like the spam policy above
@@ -171,6 +173,50 @@ curl -X POST 'http://127.0.0.1:1337/traffic-control?simulation_gas_per_sec=10000
 ```
 
 The change lasts until the node restarts. The balances are kept, and cut to a lower `burst-gas` at their next refill.
+
+## Response-Item and Rendered-Field Limits
+
+A read that returns many items, or for which the node renders the JSON or the Display of each object, costs the node much more than a plain request. A client can get a lot of such work and stay under `client-threshold`. Two more limits of the spam policy count this work for each client:
+
+- `response-items-threshold`: the items per second, such as objects or transactions, that the node returns to a client.
+- `rendered-fields-threshold`: the fields per second that the node renders for a client, such as the JSON or the Display of an object.
+
+No request charges these limits yet. Until a later release charges the reads that return items or render fields, the limits block no client. You can set them already, and change them at runtime.
+
+```yaml
+policy-config:
+  spam-policy-type:
+    freq-threshold:
+      client-threshold: 1000
+      burst-secs: 30
+      response-items-threshold: 2000  # Absent: the limit is off
+      rendered-fields-threshold: 1000  # Absent: the limit is off
+```
+
+The two limits work as `client-threshold` does, with these points:
+
+- Only `spam-policy-type: freq-threshold` takes them. The node does not start when `error-policy-type` sets either key.
+- Each limit has its own count for each client, and is charged with the count of a request, not with 1.
+- The node charges only the requests that `spam-sample-rate` samples, as for `client-threshold`. At the default rate of 0.2, a threshold of N tolerates about 5N items or fields per second.
+- The burst is `burst-secs` of the threshold. One request with a count above the whole burst, `threshold * burst-secs`, blocks its client at once, also a client that sent nothing before. Set the limits so that the largest response that you want to serve fits in the burst.
+- A threshold of 0 blocks every client that gets an item or a rendered field. Values above 10^9 are clamped.
+- Only the client of a request is charged: the address that connects to the node, the one that `client-id-source` names, or a user that a trusted forwarder names. Clients behind a fullnode and clients whose IP the node cannot resolve are not charged. An IPv6 client is charged for its `ipv6-prefix-len` prefix.
+- A client that an allow rule serves is not charged.
+- The own requests of a trusted forwarder, such as the reads of an indexer for itself, are charged to the forwarder. Give a forwarder an allow rule for them, or set the limits high enough for its own reads. Otherwise a block of the forwarder also stops its own work for its users.
+- A client over a limit is blocked as for a breach of `client-threshold`: all of its requests are refused for `connection-blocklist-ttl-sec`. The block line and the blocklist give the reason `response-items` or `rendered-fields`. When one request breaches more than one limit, the reason is `spam` if it breached `client-threshold`, otherwise `response-items` before `rendered-fields`.
+- Dry run serves a client over a limit, and counts it in `traffic_control_num_dry_run_blocked_requests`.
+- An unblock resets the counts of the client for both limits too.
+
+`spam_response_items_threshold` and `spam_rendered_fields_threshold` show the threshold in force, or `-1` while the limit is off. A threshold of 0 shows `0`.
+
+The admin API changes the limits at runtime. A threshold alone also turns its limit on. `response_items_enabled=false` and `rendered_fields_enabled=false` turn a limit off and keep its threshold, and `true` turns it on again. The node refuses to turn on a limit that has no threshold, a threshold above 10^9, and either setting for a spam policy other than `freq-threshold`. A change of the threshold, or turning a limit on, resets the counts of every client for that limit. Blocks in force stay:
+
+```bash
+curl -X POST 'http://127.0.0.1:1337/traffic-control?response_items_threshold=2000&rendered_fields_threshold=1000'
+curl -X POST 'http://127.0.0.1:1337/traffic-control?rendered_fields_enabled=false'
+```
+
+`iota-tool admin traffic-control save` writes a limit that is off as no key, so the node starts with the limit off, and the threshold of the limit is lost.
 
 ## Trusted Forwarders
 
@@ -409,11 +455,12 @@ A deny rule or `default_action=deny` that you add at runtime applies to new call
 | --- | --- |
 | `GET /traffic-control` | Shows the settings in force, as JSON |
 | `GET /traffic-control/config` | Shows the settings in force in the shape of `policy-config`, as JSON |
-| `POST /traffic-control?...` | Changes `error_threshold`, `spam_threshold`, `dry_run`, `connection_blocklist_ttl_sec`, `proxy_blocklist_ttl_sec`, `default_action`, `simulation_gas_per_sec` and `simulation_burst_gas` |
+| `POST /traffic-control?...` | Changes `error_threshold`, `spam_threshold`, `dry_run`, `connection_blocklist_ttl_sec`, `proxy_blocklist_ttl_sec`, `default_action`, `simulation_gas_per_sec`, `simulation_burst_gas`, `response_items_threshold`, `response_items_enabled`, `rendered_fields_threshold` and `rendered_fields_enabled` |
 | `GET /traffic-control/access-rules` | Shows the access rules |
-| `POST /traffic-control/access-rules?action=allow&network=198.51.100.0/24` | Adds an `allow` or `deny` rule. The node puts the rule directly before the first rule that holds its network, or at the end, and the answer names the place. The same rule again changes nothing. The same network with the other action answers `400 Bad Request`: remove that rule first. Lifts the blocks that an allow rule then decides for |
-| `DELETE /traffic-control/access-rules?action=allow&network=198.51.100.0/24` | Removes a rule. Lifts the blocks that an allow rule then decides for |
-| `GET /traffic-control/blocklist?limit=200` | Shows the blocked clients, with the reason (`spam` or `error`) and the seconds left |
+| `POST /traffic-control/access-rules?list=allow&client=198.51.100.0/24` | Adds an `allow` or `deny` rule. Rejects a network that the other list holds, with `400 Bad Request` and the list to remove it from first. Lifts the blocks that an allow rule then decides for |
+| `DELETE /traffic-control/access-rules?list=allow&client=198.51.100.0/24` | Removes a rule. Lifts the blocks that an allow rule then decides for |
+| `GET /traffic-control/blocklist?limit=200` | Shows the blocked clients, with the reason (`spam`, `error`, `manual`, `response-items` or `rendered-fields`) and the seconds left |
+| `POST /traffic-control/blocklist?client=203.0.113.9&ttl_sec=3600` | Blocks a client, with the reason `manual` |
 | `DELETE /traffic-control/blocklist?client=203.0.113.9` | Removes the block of a client, and resets its policy counts and gas balance, also when it had no block |
 | `GET /traffic-control/simulation-gas-balances?top=20` | Shows the clients with the lowest simulation gas balances |
 
@@ -439,7 +486,7 @@ A deny rule or `default_action=deny` that you add at runtime applies to new call
 
 `blocklist` shows at most `limit` blocks, and `simulation-gas-balances` at most `top` balances, 200 by default. A listing says how many entries it left out. A client with a full gas balance is not listed. The node does not list what the spam and error policies counted for a client.
 
-When the node blocks a client after a breach of the spam or error policy, it logs the line `client_blocked client=<client> reason=<spam|error> ttl_secs=<seconds>` at level `info` under the log target `iota_node::client_blocked`, outside dry run. Host firewall tools such as fail2ban and CrowdSec can act on this line. Deny rules, the default action `deny`, and blocks of clients that reach the node through a fullnode refuse requests without this line. The node logs no block line for these blocks either:
+When the node blocks a client after a breach of the spam or error policy, or by a manual block, it logs the line `client_blocked client=<client> reason=<spam|error|manual|response-items|rendered-fields> ttl_secs=<seconds>` at level `info` under the log target `iota_node::client_blocked`, outside dry run. Host firewall tools such as fail2ban and CrowdSec can act on this line. A filter that matches only `spam`, `error` and `manual` does not see the blocks of the response-item and the rendered-field limits. Deny rules, the default action `deny`, and blocks of clients that reach the node through a fullnode refuse requests without this line. The node logs no block line for these blocks either:
 
 - A block of a client that holds a listed forwarder: the forwarder itself, or an IPv6 prefix with a forwarder in it. A firewall ban would also cut off the users that the forwarder names. The node logs a warning instead, which does not match a filter for `client_blocked`. Only another address in the IPv6 prefix of a forwarder can cause such a block, since the node never charges a forwarder. The block refuses the other clients of the prefix. It refuses no request of the forwarder.
 
@@ -494,6 +541,7 @@ After enabling the `TrafficController`, monitor your node's metrics to ensure le
 - `traffic_control_unresolved_client_requests`
 - `traffic_control_forwarded_requests`
 - `traffic_control_forwarder_requests_naming_no_user`
+- `spam_response_items_threshold` and `spam_rendered_fields_threshold`
 - `connection_blocklist_ttl_sec`
 - `proxy_blocklist_ttl_sec`
 
@@ -505,7 +553,7 @@ Under dry run, the blocklist (`GET /traffic-control/blocklist`) lists the client
 
 If legitimate traffic is being blocked:
 
-1. Increase the `client-threshold` value, and `proxied-client-threshold` for clients that a fullnode reports.
+1. Increase the `client-threshold` value, and `proxied-client-threshold` for clients that a fullnode reports. For blocks with the reason `response-items` or `rendered-fields`, increase `response-items-threshold` or `rendered-fields-threshold`.
 2. Decrease the `connection-blocklist-ttl-sec` and `proxy-blocklist-ttl-sec` values.
 3. Increase `burst-secs` to permit larger bursts.
 
