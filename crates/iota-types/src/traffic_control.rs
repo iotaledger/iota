@@ -233,6 +233,9 @@ pub enum DefaultAction {
 /// the clients that a deny rule, the blocklist or the default `deny` refuse,
 /// and counts them.
 ///
+/// A network with host bits set, such as `198.51.100.7/24`, stops the node,
+/// because it can mean the network or the address.
+///
 /// ```yaml
 /// access-rules:
 ///   allow:
