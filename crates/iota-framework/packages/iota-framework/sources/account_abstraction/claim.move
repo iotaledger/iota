@@ -5,9 +5,7 @@
 /// the `UID` of a new on-chain object.
 ///
 /// The `ClaimAccount` transaction kind drives `claim_address` through
-/// `iota::smart_account`. Nothing here stops a second claim of an address:
-/// the node's post-consensus validation keeps at most one claim per address,
-/// and drops any later one before it executes.
+/// `iota::smart_account`. The node keeps at most one claim per address.
 module iota::claim;
 
 use iota::public_key::PublicKey;
