@@ -2130,6 +2130,184 @@ mod tests {
         assert_eq!(controller.metrics.simulation_burst_gas.get(), 150);
     }
 
+    #[tokio::test]
+    async fn a_manual_block_refuses_the_client_and_logs_it() {
+        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
+        let mut block = None;
+        let log = capture_plain(|| {
+            block = Some(controller.block_client_manually("10.0.0.1", 300).unwrap())
+        });
+        let block = block.unwrap();
+        let [line] = log.block_lines().try_into().unwrap();
+        assert!(
+            line.ends_with("client_blocked client=10.0.0.1 reason=manual ttl_secs=300"),
+            "{line}"
+        );
+        assert!(controller.check(&Some(CLIENT), &None).is_err());
+        assert_eq!(
+            (block.client.as_str(), block.proxied, block.reason),
+            ("10.0.0.1", false, BlockReason::Manual)
+        );
+        assert!((299..=300).contains(&block.seconds_left), "{block:?}");
+        let [listed] = controller.blocklist(10).clients.try_into().unwrap();
+        assert_eq!(
+            (listed.client.as_str(), listed.proxied, listed.reason),
+            ("10.0.0.1", false, BlockReason::Manual)
+        );
+        assert!((299..=300).contains(&listed.seconds_left), "{listed:?}");
+    }
+
+    #[tokio::test]
+    async fn the_admin_api_rejects_an_invalid_manual_block() {
+        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
+        for (client, ttl_sec) in [
+            ("10.0.0.1", 0),
+            ("10.0.0.1", MAX_BLOCKLIST_TTL_SEC + 1),
+            ("not-an-address", 60),
+            ("10.0.0.0/24", 60),
+            // The blocklist names this client 2001:db8:1:2::/64.
+            ("2001:db8:1:2::/48", 60),
+        ] {
+            assert!(matches!(
+                controller.block_client_manually(client, ttl_sec),
+                Err(IotaError::InvalidAdminRequest(_))
+            ));
+        }
+        assert_eq!(controller.blocklist(10).clients, vec![]);
+    }
+
+    /// The node rejects a manual block only where an allow rule decides for
+    /// the address or the prefix as written: a longer deny rule that holds it
+    /// takes it out of an allowed network, and a rule inside a prefix does not
+    /// decide for the prefix.
+    #[tokio::test]
+    async fn a_manual_block_is_rejected_only_where_an_allow_rule_decides() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            access_rules: AccessRules {
+                allow: vec![
+                    "10.0.0.0/24".to_string(),
+                    "2001:db8:1::/48".to_string(),
+                    "2001:db8:1:2::7".to_string(),
+                ],
+                deny: vec![
+                    "10.0.0.7".to_string(),
+                    "2001:db8:1:2::/64".to_string(),
+                    "2001:db8:1:3::/64".to_string(),
+                    "2001:db8:1:5::/80".to_string(),
+                ],
+                ..Default::default()
+            },
+            ..policy_config(false, PolicyKind::Spam)
+        });
+        for (client, deciding_allow_rule) in [
+            // The longer deny rule decides for the address.
+            ("10.0.0.7", None),
+            ("10.0.0.8", Some("10.0.0.0/24")),
+            // The deny rule of the /64 is longer than the allow rule of the /48.
+            ("2001:db8:1:3::5", None),
+            // The allowed address in the /64 decides only for itself.
+            ("2001:db8:1:2::5", None),
+            ("2001:db8:1:2::/64", None),
+            ("2001:db8:1:2::7", Some("2001:db8:1:2::7/128")),
+            ("2001:db8:1:4::5", Some("2001:db8:1::/48")),
+            ("2001:db8:1:4::/64", Some("2001:db8:1::/48")),
+            // The deny rule inside the /64 does not hold the whole /64.
+            ("2001:db8:1:5::/64", Some("2001:db8:1::/48")),
+        ] {
+            match (
+                controller.block_client_manually(client, 60),
+                deciding_allow_rule,
+            ) {
+                (Ok(_), None) => {}
+                (Err(IotaError::InvalidAdminRequest(message)), Some(rule))
+                    if message.contains(&format!("The allow rule {rule} serves")) => {}
+                (result, _) => panic!("{client}: {result:?}"),
+            }
+        }
+        let blocked = controller
+            .blocklist(10)
+            .clients
+            .into_iter()
+            .map(|block| block.client)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            blocked,
+            ["10.0.0.7", "2001:db8:1:2::/64", "2001:db8:1:3::/64"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_manual_block_of_a_client_an_allow_rule_serves_is_rejected() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            access_rules: AccessRules {
+                allow: vec!["10.0.0.0/24".to_string(), "2001:db8:1:2::7".to_string()],
+                ..Default::default()
+            },
+            ..policy_config(false, PolicyKind::Spam)
+        });
+        let log = capture_plain(|| {
+            for client in ["10.0.0.1", "2001:db8:1:2::7"] {
+                let Err(IotaError::InvalidAdminRequest(message)) =
+                    controller.block_client_manually(client, 60)
+                else {
+                    panic!("the block of {client} was not rejected");
+                };
+                assert!(message.contains("remove the rule first"), "{message}");
+            }
+        });
+        assert_eq!(log.block_lines(), Vec::<String>::new());
+        assert_eq!(controller.blocklist(10).clients, vec![]);
+        controller.block_client_manually("10.0.1.1", 60).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_manual_block_that_outlasts_a_logged_block_is_logged_again() {
+        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
+        let log = capture_plain(|| {
+            controller.tally(breach(PolicyKind::Spam));
+            let shorter = controller.block_client_manually("10.0.0.1", 60).unwrap();
+            // The block is manual now, with the expiration of the breach.
+            assert_eq!(shorter.reason, BlockReason::Manual);
+            assert!((119..=120).contains(&shorter.seconds_left), "{shorter:?}");
+            let longer = controller.block_client_manually("10.0.0.1", 3600).unwrap();
+            assert_eq!(longer.reason, BlockReason::Manual);
+            assert!((3599..=3600).contains(&longer.seconds_left), "{longer:?}");
+        });
+        let lines = log.block_lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].ends_with("reason=spam ttl_secs=120"), "{lines:?}");
+        assert!(
+            lines[1].ends_with("reason=manual ttl_secs=3600"),
+            "{lines:?}"
+        );
+    }
+
+    /// A breach that extends a manual block keeps it a manual block, so the
+    /// listing shows the reason manual, and the breach logs no second line.
+    /// After an unblock, a breach is listed with its own reason.
+    #[tokio::test]
+    async fn a_manual_block_that_a_breach_extends_is_listed_as_manual() {
+        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
+        let log = capture_plain(|| {
+            controller.block_client_manually("10.0.0.1", 60).unwrap();
+            // The breach blocks for the connection TTL, 120 seconds.
+            controller.tally(breach(PolicyKind::Spam));
+        });
+        let [listed] = controller.blocklist(10).clients.try_into().unwrap();
+        assert_eq!(
+            (listed.client.as_str(), listed.reason),
+            ("10.0.0.1", BlockReason::Manual)
+        );
+        assert!((119..=120).contains(&listed.seconds_left), "{listed:?}");
+        let [line] = log.block_lines().try_into().unwrap();
+        assert!(line.ends_with("reason=manual ttl_secs=60"), "{line}");
+
+        controller.unblock_client("10.0.0.1").unwrap();
+        controller.tally(breach(PolicyKind::Spam));
+        let [listed] = controller.blocklist(10).clients.try_into().unwrap();
+        assert_eq!(listed.reason, BlockReason::Spam);
+    }
+
     /// Sets dry run through the admin API.
     fn set_dry_run(controller: &TrafficController, dry_run: bool) {
         controller
