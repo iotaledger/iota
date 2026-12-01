@@ -7,7 +7,7 @@ mod tests {
     use std::{sync::Arc, time::Duration};
 
     use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl};
-    use fastcrypto::encoding::{Base58, Base64, Encoding};
+    use fastcrypto::encoding::{Base58, Encoding};
     use iota_graphql_rpc::{
         client::{ClientError, simple_client::GraphqlQueryVariable},
         config::{ConnectionConfig, Limits, ServiceConfig},
@@ -1459,9 +1459,9 @@ mod tests {
         }
     }
 
-    /// The filter that names `public_key` by its hash.
+    /// The filter that names `public_key` by its hash, Base58 encoded.
     fn key_id_filter(public_key: &PublicKey) -> String {
-        format!("keyId: \"{}\"", Base64::encode(key_id(public_key)))
+        format!("keyId: \"{}\"", Base58::encode(key_id(public_key)))
     }
 
     /// `smartAccounts` finds the accounts that hold a key by the hash of the
@@ -1531,12 +1531,13 @@ mod tests {
         assert_eq!(account_addresses(&last_page), with_key[1..]);
 
         // The hash must have the right length.
-        let response = query_smart_accounts(client, "keyId: \"AQID\"", "").await;
+        let short = format!("keyId: \"{}\"", Base58::encode([1, 2, 3]));
+        let response = query_smart_accounts(client, &short, "").await;
         assert!(
             response["errors"][0]["message"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("keyId must be 32 bytes"),
+                .contains("Expected digest to be 32B, but got 3B"),
             "{response}"
         );
 

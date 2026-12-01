@@ -1,13 +1,14 @@
 // Copyright (c) 2026 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
-
 use async_graphql::{
     connection::{Connection, CursorType, Edge},
     *,
 };
-use diesel::{ExpressionMethods, QueryDsl, SelectableHelper};
+use diesel::{
+    ExpressionMethods, JoinOnDsl, QueryDsl, SelectableHelper,
+    dsl::{Eq, InnerJoinQuerySource},
+};
 use iota_indexer::{
     models::{objects::StoredObject, smart_account_keys::StoredSmartAccountKey},
     schema::{objects, smart_account_keys},
@@ -16,11 +17,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     consistency::{Checkpointed, LiveCursor, UNAVAILABLE_CHECKPOINT_SEQUENCE_NUMBER},
-    data::{self, Db, DbConnection, QueryExecutor},
+    data::{self, Db, QueryExecutor},
     error::Error,
     types::{
-        base64::Base64,
         cursor::{self, Page, Paginated, Target},
+        digest::Digest,
         move_object::MoveObject,
         object::Object,
     },
@@ -29,9 +30,9 @@ use crate::{
 /// Selects the `SmartAccount`s by the public key attached to them.
 #[derive(InputObject, Debug, Clone)]
 pub(crate) struct SmartAccountFilter {
-    /// The hash of the public key: blake2b256(scheme flag || raw public key
-    /// bytes).
-    pub key_id: Base64,
+    /// The hash of the public key, Base58 encoded:
+    /// blake2b256(scheme flag || raw public key bytes).
+    pub key_id: Digest,
 }
 
 pub(crate) type Cursor = cursor::BcsCursor<SmartAccountCursor>;
@@ -44,7 +45,18 @@ pub(crate) struct SmartAccountCursor {
     account_id: Vec<u8>,
 }
 
-type Query<ST, GB> = data::Query<ST, smart_account_keys::table, GB>;
+/// A key row with the account it is attached to.
+type KeyWithAccount = (StoredSmartAccountKey, StoredObject);
+
+/// The key table joined with `objects` on the account id, so that a key row
+/// whose account is not written yet is not part of a page.
+type Source = InnerJoinQuerySource<
+    smart_account_keys::table,
+    objects::table,
+    Eq<objects::object_id, smart_account_keys::account_id>,
+>;
+
+type Query<ST, GB> = data::Query<ST, Source, GB>;
 
 /// Query the database for a `page` of the `SmartAccount`s selected by
 /// `filter`, ordered by their id.
@@ -60,62 +72,46 @@ pub(crate) async fn paginate(
     filter: SmartAccountFilter,
     checkpoint_viewed_at: u64,
 ) -> Result<Connection<String, MoveObject>, Error> {
-    let SmartAccountFilter {
-        key_id: Base64(key_id),
-    } = filter;
-    if key_id.len() != 32 {
-        return Err(Error::Client(format!(
-            "keyId must be 32 bytes, got {}",
-            key_id.len()
-        )));
-    }
+    let key_id = filter.key_id.as_slice().to_vec();
 
     page.set_live_view(checkpoint_viewed_at);
     let db: &Db = ctx.data_unchecked();
-    let (prev, next, keys, accounts) = db
+    let (prev, next, rows) = db
         .execute_repeatable(move |conn| {
-            let (prev, next, keys) = page.paginate_query::<StoredSmartAccountKey, _, _, _>(
+            let (prev, next, rows) = page.paginate_query::<KeyWithAccount, _, _, _>(
                 conn,
                 checkpoint_viewed_at,
                 move || {
                     smart_account_keys::table
+                        .inner_join(
+                            objects::table
+                                .on(objects::object_id.eq(smart_account_keys::account_id)),
+                        )
                         .filter(smart_account_keys::key_id.eq(key_id.clone()))
+                        .select((smart_account_keys::all_columns, StoredObject::as_select()))
                         .into_boxed()
                 },
             )?;
-            let keys: Vec<StoredSmartAccountKey> = keys.collect();
-            if keys.is_empty() {
-                return Ok::<_, diesel::result::Error>((prev, next, keys, vec![]));
-            }
-            let account_ids: Vec<Vec<u8>> = keys.iter().map(|key| key.account_id.clone()).collect();
-            let accounts: Vec<StoredObject> = conn.results(move || {
-                objects::table
-                    .filter(objects::object_id.eq_any(account_ids.clone()))
-                    .select(StoredObject::as_select())
-            })?;
-            Ok((prev, next, keys, accounts))
+            Ok::<_, diesel::result::Error>((prev, next, rows.collect::<Vec<_>>()))
         })
         .await?;
 
-    let mut accounts: BTreeMap<Vec<u8>, StoredObject> = accounts
-        .into_iter()
-        .map(|account| (account.object_id.clone(), account))
-        .collect();
-
     let mut connection = Connection::new(prev, next);
-    for key in keys {
-        // The account and key row are not always written atomically.
-        // If for that reason account object is missing, we skip.
-        let Some(stored) = accounts.remove(&key.account_id) else {
-            continue;
-        };
-        let object = Object::try_from_stored_object(stored, checkpoint_viewed_at, None)?;
+    for (key, stored_account) in rows {
+        let cursor = account_cursor(&key).encode_cursor();
+        let object = Object::try_from_stored_object(stored_account, checkpoint_viewed_at, None)?;
         let account = MoveObject::try_from(&object)
             .map_err(|_| Error::Internal(format!("{} is not a Move object", object.address)))?;
-        let cursor = key.cursor(checkpoint_viewed_at).encode_cursor();
         connection.edges.push(Edge::new(cursor, account));
     }
     Ok(connection)
+}
+
+/// The cursor of the account the key row `key` belongs to.
+fn account_cursor(key: &StoredSmartAccountKey) -> Cursor {
+    Cursor::new(SmartAccountCursor {
+        account_id: key.account_id.clone(),
+    })
 }
 
 impl Checkpointed for Cursor {
@@ -130,16 +126,15 @@ impl LiveCursor for Cursor {
     fn set_checkpoint_viewed_at(&mut self, _checkpoint_viewed_at: u64) {}
 }
 
-impl Target<Cursor> for StoredSmartAccountKey {
+impl Target<Cursor> for KeyWithAccount {
     fn cursor(&self, _checkpoint_viewed_at: u64) -> Cursor {
-        Cursor::new(SmartAccountCursor {
-            account_id: self.account_id.clone(),
-        })
+        let (key, _account) = self;
+        account_cursor(key)
     }
 }
 
-impl Paginated<Cursor> for StoredSmartAccountKey {
-    type Source = smart_account_keys::table;
+impl Paginated<Cursor> for KeyWithAccount {
+    type Source = Source;
 
     fn filter_ge<ST, GB>(cursor: &Cursor, query: Query<ST, GB>) -> Query<ST, GB> {
         query.filter(smart_account_keys::account_id.ge(cursor.account_id.clone()))

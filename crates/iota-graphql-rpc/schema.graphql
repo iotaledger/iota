@@ -3816,10 +3816,10 @@ Selects the `SmartAccount`s by the public key attached to them.
 """
 input SmartAccountFilter {
 	"""
-	The hash of the public key: blake2b256(scheme flag || raw public key
-	bytes).
+	The hash of the public key, Base58 encoded:
+	blake2b256(scheme flag || raw public key bytes).
 	"""
-	keyId: Base64!
+	keyId: String!
 }
 
 """
