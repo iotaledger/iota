@@ -306,7 +306,7 @@ A deny rule, `default_action=deny` or a block that the node adds at runtime appl
 
 - It shows the change and asks to confirm it. `--yes` skips the question.
 - It keeps the old file next to it, with the suffix `.<unix seconds>.bak`.
-- The new file gets the mode of the old one. When `save` runs as root, the new file also gets the owner of the old one.
+- The new file gets the mode of the old one. When `save` runs as root, the new file also gets the owner and the group of the old one. Otherwise it gets the group of the old one when the user is in that group. `save` warns when the new file has another owner or group than the old one, as the node may then not read it.
 - It writes the whole file again, so the comments of the file are lost.
 - Blocks are not part of the configuration, so `save` does not keep them.
 - It writes the file in place, so the file and its folder must be writable. Where the config is mounted read-only or as a single file, as in the Docker setup, add `--output <file>`. `save` then writes the new config to that file, also when the config already holds the settings in force. Copy it over the config on the host, for example with `docker cp`.
