@@ -2318,6 +2318,29 @@ mod tests {
         config.validate().unwrap();
     }
 
+    /// The node reads its config file as YAML. A key that the simulation gas
+    /// limit does not know stops the node at start.
+    #[test]
+    fn an_unknown_simulation_gas_limit_key_fails_to_load_and_names_it() {
+        let load = |extra_line: &str| {
+            serde_yaml::from_str::<NodeConfig>(&format!(
+                "{TEMPLATE}\npolicy-config:\n  simulation-gas-limit:\n    gas-per-sec: 1000000\n    \
+                 burst-gas: 20000000\n{extra_line}"
+            ))
+        };
+        let simulation_gas_limit = load("")
+            .unwrap()
+            .policy_config
+            .unwrap()
+            .simulation_gas_limit
+            .unwrap();
+        assert_eq!(simulation_gas_limit.gas_per_sec, 1_000_000);
+        assert_eq!(simulation_gas_limit.burst_gas, 20_000_000);
+
+        let error = load("    max-simulations: 4\n").unwrap_err().to_string();
+        assert!(error.contains("unknown field `max-simulations`"), "{error}");
+    }
+
     #[test]
     fn validate_rejects_a_snapshot_store_without_a_backend() {
         let mut config = template_config();
