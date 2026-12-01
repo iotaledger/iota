@@ -95,6 +95,9 @@ impl TransactionExecutor for SimulationExecutor {
     }
 }
 
+/// The message of the panic of a simulation in these tests.
+const PANIC_MESSAGE: &str = "test simulations panic";
+
 /// A `TransactionExecutor` whose simulations panic.
 struct PanickingExecutor;
 
@@ -114,7 +117,7 @@ impl TransactionExecutor for PanickingExecutor {
         _transaction: Transaction,
         _checks: VmChecks,
     ) -> Result<SimulateTransactionResult, IotaError> {
-        panic!("test simulations panic")
+        panic!("{PANIC_MESSAGE}")
     }
 
     async fn wait_for_checkpoint_inclusion(
@@ -296,12 +299,11 @@ async fn a_panicking_simulation_fails_its_item_and_the_server_keeps_serving() {
     };
     assert_eq!(Code::from(panicked.code), Code::Internal);
     assert!(
-        panicked
-            .message
-            .starts_with("transaction simulation task failed"),
-        "unexpected message: {}",
+        !panicked.message.contains(PANIC_MESSAGE),
+        "the panic message reached the client: {}",
         panicked.message
     );
+    assert_eq!(panicked.message, "transaction simulation task failed");
     // These simulations ran, and failed with their own error.
     for error in [second_item, next_request] {
         assert_eq!(

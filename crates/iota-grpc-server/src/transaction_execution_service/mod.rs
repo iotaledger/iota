@@ -174,10 +174,10 @@ async fn run_simulation(
     tokio::task::spawn_blocking(move || executor.simulate_transaction(transaction, checks))
         .await
         .map_err(|e| {
-            RpcError::new(
-                tonic::Code::Internal,
-                format!("transaction simulation task failed: {e}"),
-            )
+            // A panic message can hold internal state, so only the node log
+            // gets it.
+            tracing::error!("Transaction simulation task failed: {e}");
+            RpcError::new(tonic::Code::Internal, "transaction simulation task failed")
         })?
         .map_err(|e| {
             RpcError::new(
