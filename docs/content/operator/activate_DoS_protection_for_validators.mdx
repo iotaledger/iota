@@ -164,6 +164,7 @@ policy-config:
 
 - A forwarder is an IP address or a CIDR network, written like an access rule.
 - The node does not start with a forwarder of prefix length 0: `0.0.0.0/0`, `::/0`, or `::ffff:0:0/96`, which reads as `0.0.0.0/0`. It matches every client, so every client could name any user.
+- The node does not start with a forwarder whose host bits are set, such as `10.0.0.5/24`. Write `10.0.0.0/24` for the network, or `10.0.0.5` for the address.
 - The calls that an indexer makes for itself, such as its checkpoint reads, carry no header, so the fullnode counts them for the indexer itself.
 - For a request from a forwarder that carries the header, the fullnode first checks the forwarder itself, as it checks the forwarder's own requests. Of the access rules that match the forwarder, the rule with the longest prefix decides. A deny rule refuses the request, and an allow rule lets it through. When no rule matches the forwarder, a block of the forwarder refuses the request. The default action is not part of this check: with `default: deny`, a forwarder needs no allow rule for the requests in which it names a user. Under dry run the fullnode counts the refusal and serves the request. It counts each request once.
 - Then the fullnode takes the IP address in the header as the client. The access rules, the blocklist, the spam and error policies and the simulation gas limit apply to that user. The fullnode does not count the request for the forwarder. `traffic_control_forwarded_requests` counts the requests that pass the check of the forwarder.
