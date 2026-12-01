@@ -52,6 +52,11 @@ struct Block {
     /// line was logged. Dry run blocks without logging, so that it logs
     /// nothing for clients it still serves.
     logged_until: Option<SystemTime>,
+    /// Whether a block of the client came from a request that it sent to
+    /// this node itself, or from a manual block. A client that only trusted
+    /// forwarders named never connects to this node, so a host firewall
+    /// cannot act on its block, and the block logs no line.
+    connects_to_this_node: bool,
 }
 
 impl Block {
@@ -60,9 +65,10 @@ impl Block {
     /// long. A breach that outlasts the logged block does not, since it can
     /// repeat on every request.
     fn needs_log_line(&self) -> bool {
-        self.logged_until.is_none_or(|logged_until| {
-            self.reason == BlockReason::Manual && self.expiration > logged_until
-        })
+        self.connects_to_this_node
+            && self.logged_until.is_none_or(|logged_until| {
+                self.reason == BlockReason::Manual && self.expiration > logged_until
+            })
     }
 }
 
@@ -185,18 +191,20 @@ impl Blocklist {
     /// direct client whose address `direct_client_address`, or whose whole
     /// key, an allow rule decides for. The addresses in `response` must
     /// already be cut by [`client_prefix`]; `direct_client_address` is the
-    /// address of the direct client before the cut.
+    /// address of the direct client before the cut. `direct_named_by_forwarder`
+    /// tells whether a trusted forwarder named its direct client.
     fn block(
         &self,
         response: PolicyResponse,
         reason: BlockReason,
         direct_client_address: Option<IpAddr>,
+        direct_named_by_forwarder: bool,
         rules: &ArcSwap<RuleSet>,
     ) {
         if let Some(client) = response.block_client {
             // A policy blocks only the direct client of the tally.
             let address = direct_client_address.unwrap_or(client);
-            self.block_client(client, address, reason, rules);
+            self.block_client(client, address, reason, !direct_named_by_forwarder, rules);
         }
         if let Some(client) = response.block_proxied_client {
             self.block_proxied_client(client, reason);
@@ -204,14 +212,15 @@ impl Blocklist {
     }
 
     /// Refuses `client`, the key of `address`, for the connection TTL, and
-    /// logs the block line when this starts a block outside dry run. No-op
-    /// while the TTL is zero, and when an allow rule decides for `address` or
-    /// for the whole key `client`.
+    /// logs the block line when this starts a block outside dry run and
+    /// `client` connects to this node. No-op while the TTL is zero, and when
+    /// an allow rule decides for `address` or for the whole key `client`.
     fn block_client(
         &self,
         client: IpAddr,
         address: IpAddr,
         reason: BlockReason,
+        connects_to_this_node: bool,
         rules: &ArcSwap<RuleSet>,
     ) {
         self.block_client_for(
@@ -219,6 +228,7 @@ impl Blocklist {
             IpNet::from(address.to_canonical()),
             reason,
             self.ttls.connection_blocklist_ttl_sec(),
+            connects_to_this_node,
             rules,
         );
     }
@@ -236,7 +246,15 @@ impl Blocklist {
         ttl_secs: u64,
         rules: &ArcSwap<RuleSet>,
     ) -> Option<BlockedClient> {
-        self.block_client_for(client, target, BlockReason::Manual, ttl_secs, rules);
+        let connects_to_this_node = true;
+        self.block_client_for(
+            client,
+            target,
+            BlockReason::Manual,
+            ttl_secs,
+            connects_to_this_node,
+            rules,
+        );
         let block = self.clients.get(&client)?;
         let proxied = false;
         self.describe(
@@ -259,6 +277,7 @@ impl Blocklist {
         decided_for: IpNet,
         reason: BlockReason,
         ttl_secs: u64,
+        connects_to_this_node: bool,
         rules: &ArcSwap<RuleSet>,
     ) {
         if insert_block(
@@ -267,6 +286,7 @@ impl Blocklist {
             client,
             ttl_secs,
             reason,
+            connects_to_this_node,
             || {
                 let rules = rules.load();
                 // The address or the network at hand decides, not the other addresses of the key.
@@ -294,12 +314,14 @@ impl Blocklist {
     /// proxy TTL. No-op while the TTL is zero. Not logged: the client never
     /// connects to this node, so a host firewall cannot act on it.
     fn block_proxied_client(&self, client: IpAddr, reason: BlockReason) {
+        let connects_to_this_node = false;
         insert_block(
             &self.proxied_clients,
             &self.metrics.proxy_ip_blocklist_len,
             client,
             self.ttls.proxy_blocklist_ttl_sec(),
             reason,
+            connects_to_this_node,
             || Some(false),
         );
     }
@@ -579,6 +601,26 @@ enum Decision {
     Allowed,
     Refused(Refusal),
     Limited,
+}
+
+/// The client of a request, as
+/// [`ClientAccessManager::resolve_forwarded_client_and_check`] takes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestClient {
+    /// The request is the own request of the IP address that sent it, or of
+    /// no resolved client.
+    Own(Option<IpAddr>),
+    /// A trusted forwarder named this user in the request.
+    NamedByForwarder(IpAddr),
+}
+
+impl RequestClient {
+    pub(crate) fn ip(self) -> Option<IpAddr> {
+        match self {
+            Self::Own(ip) => ip,
+            Self::NamedByForwarder(ip) => Some(ip),
+        }
+    }
 }
 
 /// Decides, by IP address, whether the node serves a client's request, and
@@ -878,7 +920,7 @@ impl ClientAccessManager {
         &self,
         client: Option<IpAddr>,
         forwarded: &[&[u8]],
-    ) -> (Option<IpAddr>, ClientAccess) {
+    ) -> (RequestClient, ClientAccess) {
         self.resolve_forwarded_client_and_check_with_rules(&self.rules.load(), client, forwarded)
     }
 
@@ -889,17 +931,20 @@ impl ClientAccessManager {
         rules: &RuleSet,
         client: Option<IpAddr>,
         forwarded: &[&[u8]],
-    ) -> (Option<IpAddr>, ClientAccess) {
+    ) -> (RequestClient, ClientAccess) {
         let forwarder_and_user = client.and_then(|direct| {
             self.user_named_by_forwarder_or_warn(rules, direct, forwarded)
                 .map(|user| (direct, user))
         });
         match forwarder_and_user {
             Some((forwarder, user)) => (
-                Some(user),
+                RequestClient::NamedByForwarder(user),
                 self.check_forwarder_then_user(rules, forwarder, user),
             ),
-            None => (client, self.check_with_rules(rules, &client, &None)),
+            None => (
+                RequestClient::Own(client),
+                self.check_with_rules(rules, &client, &None),
+            ),
         }
     }
 
@@ -985,15 +1030,23 @@ impl ClientAccessManager {
     /// addresses in `response` must already be cut by [`client_prefix`].
     /// `direct_client_address` is the address of the direct client before the
     /// cut: an allow rule that decides for it, or for the whole key, keeps the
-    /// client from a block.
+    /// client from a block. `direct_named_by_forwarder` tells whether a
+    /// trusted forwarder named its direct client, whose block then logs no
+    /// block line.
     pub(crate) fn block(
         &self,
         response: PolicyResponse,
         reason: BlockReason,
         direct_client_address: Option<IpAddr>,
+        direct_named_by_forwarder: bool,
     ) {
-        self.blocklist
-            .block(response, reason, direct_client_address, &self.rules);
+        self.blocklist.block(
+            response,
+            reason,
+            direct_client_address,
+            direct_named_by_forwarder,
+            &self.rules,
+        );
     }
 
     pub(crate) fn dry_run(&self) -> bool {
@@ -1225,15 +1278,17 @@ fn blocked(client: &Option<IpAddr>, blocklist: &BlockMap) -> bool {
 /// Blocks a client for `ttl_secs`, counting it only when it was not already
 /// blocked so that the gauge matches the blocklist length. A TTL of zero
 /// blocks nothing, and so does a `decide` that returns `None`. Otherwise
-/// `decide` returns whether to log. Returns whether to log the block: once
-/// per block rather than once per breach, again once the block has expired,
-/// and again when a manual block outlasts the logged one.
+/// `decide` returns whether to log. Returns whether to log the block: when a
+/// block of the client in force came from a client that connects to this
+/// node, once per block rather than once per breach, again once the block has
+/// expired, and again when a manual block outlasts the logged one.
 fn insert_block(
     blocklist: &BlockMap,
     len_gauge: &IntGauge,
     client: IpAddr,
     ttl_secs: u64,
     reason: BlockReason,
+    connects_to_this_node: bool,
     decide: impl FnOnce() -> Option<bool>,
 ) -> bool {
     if ttl_secs == 0 {
@@ -1253,10 +1308,12 @@ fn insert_block(
         Entry::Vacant(entry) => {
             debug!("Adding client {client:?} to blocklist");
             len_gauge.inc();
+            let log = log && connects_to_this_node;
             entry.insert(Block {
                 expiration,
                 reason,
                 logged_until: log.then_some(expiration),
+                connects_to_this_node,
             });
             log
         }
@@ -1275,6 +1332,8 @@ fn insert_block(
                 expiration,
                 reason,
                 logged_until: block.logged_until.filter(|_| active),
+                connects_to_this_node: connects_to_this_node
+                    || (active && block.connects_to_this_node),
             };
             let log = log && block.needs_log_line();
             if log {
@@ -1343,7 +1402,8 @@ mod tests {
                 block_client: Some(client_prefix(client, self.blocklist.ipv6_prefix_len)),
                 ..Default::default()
             };
-            self.block(response, reason, Some(client));
+            let direct_named_by_forwarder = false;
+            self.block(response, reason, Some(client), direct_named_by_forwarder);
         }
 
         /// Blocks `client`, which reached this node through a fullnode, as a
@@ -1353,7 +1413,8 @@ mod tests {
                 block_proxied_client: Some(client),
                 ..Default::default()
             };
-            self.block(response, reason, None);
+            let direct_named_by_forwarder = false;
+            self.block(response, reason, None, direct_named_by_forwarder);
         }
 
         /// Moves the expiration of every direct client's block into the past,
@@ -1923,6 +1984,11 @@ mod tests {
         manager
             .resolve_forwarded_client_and_check(client, forwarded)
             .0
+            .ip()
+    }
+
+    fn named_by_forwarder(user: &str) -> RequestClient {
+        RequestClient::NamedByForwarder(user.parse().unwrap())
     }
 
     #[tokio::test]
@@ -2001,19 +2067,19 @@ mod tests {
         ));
         assert_eq!(
             user_request(&manager),
-            (ip("198.51.100.7"), ClientAccess::Refused)
+            (named_by_forwarder("198.51.100.7"), ClientAccess::Refused)
         );
         assert_eq!(manager.metrics.deny_rule_requests.get(), 1);
 
         let manager = self::manager(with_forwarders(&["10.0.0.5"]));
         assert_eq!(
             user_request(&manager),
-            (ip("198.51.100.7"), ClientAccess::Limited)
+            (named_by_forwarder("198.51.100.7"), ClientAccess::Limited)
         );
         manager.block_client(forwarder, BlockReason::Spam);
         assert_eq!(
             user_request(&manager),
-            (ip("198.51.100.7"), ClientAccess::Refused)
+            (named_by_forwarder("198.51.100.7"), ClientAccess::Refused)
         );
     }
 
@@ -2029,14 +2095,14 @@ mod tests {
             |user: &[u8]| manager.resolve_forwarded_client_and_check(ip("10.0.0.5"), &[user]);
         assert_eq!(
             user_request(b"198.51.100.8"),
-            (ip("198.51.100.8"), ClientAccess::Limited)
+            (named_by_forwarder("198.51.100.8"), ClientAccess::Limited)
         );
         assert_eq!(manager.metrics.num_dry_run_deny_rule_requests.get(), 1);
         // Enforcement would refuse the request once, for the forwarder, so dry
         // run counts it once too, although the user has a deny rule as well.
         assert_eq!(
             user_request(b"198.51.100.7"),
-            (ip("198.51.100.7"), ClientAccess::Limited)
+            (named_by_forwarder("198.51.100.7"), ClientAccess::Limited)
         );
         assert_eq!(manager.metrics.num_dry_run_deny_rule_requests.get(), 2);
         assert_eq!(manager.metrics.requests_blocked_at_protocol.get(), 0);
@@ -2087,7 +2153,7 @@ mod tests {
         assert_eq!(manager.metrics.allow_rule_requests.get(), 1);
         assert_eq!(
             manager.resolve_forwarded_client_and_check(ip("10.0.0.5"), &[]),
-            (ip("10.0.0.5"), ClientAccess::Allowed)
+            (RequestClient::Own(ip("10.0.0.5")), ClientAccess::Allowed)
         );
     }
 
@@ -2137,15 +2203,15 @@ mod tests {
         };
         assert_eq!(
             user_request(&snapshot(&[])),
-            (ip("198.51.100.7"), ClientAccess::Limited)
+            (named_by_forwarder("198.51.100.7"), ClientAccess::Limited)
         );
         assert_eq!(
             user_request(&snapshot(&["10.0.0.5"])),
-            (ip("198.51.100.7"), ClientAccess::Refused)
+            (named_by_forwarder("198.51.100.7"), ClientAccess::Refused)
         );
         assert_eq!(
             user_request(&snapshot(&["198.51.100.7"])),
-            (ip("198.51.100.7"), ClientAccess::Refused)
+            (named_by_forwarder("198.51.100.7"), ClientAccess::Refused)
         );
     }
 
