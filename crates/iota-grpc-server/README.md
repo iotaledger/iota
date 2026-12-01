@@ -78,7 +78,7 @@ rpc-indexes-config:
     max-snapshots: 4096
 ```
 
-A snapshot is kept only once a page is followed by another one. Each snapshot keeps RocksDB from compacting away the index rows overwritten or deleted since it was taken, and keeps the object versions they name from being pruned, so longer limits cost disk space and can delay pruning by up to `max-lifetime-ms`. A page whose snapshot is gone reads from a new snapshot of the latest checkpoint.
+A snapshot is kept only once a page is followed by another one. Each snapshot keeps RocksDB from compacting away the index rows overwritten or deleted since it was taken, and keeps the object versions they name from being pruned, so longer limits cost disk space and can delay pruning by up to `max-lifetime-ms`. A page whose snapshot is gone reads from a new snapshot of the latest checkpoint. Objects on later pages are the versions as of the first page's checkpoint, so a client that has changed its objects since, for example by merging coins, should start a new query without a page token to get their latest versions.
 
 **Client Example:**
 

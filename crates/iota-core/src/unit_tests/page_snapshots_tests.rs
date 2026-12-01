@@ -76,7 +76,7 @@ fn fields(store: &RpcIndexesStore, page: &PageSnapshot, parent: ObjectId) -> BTr
         .tables
         .dynamic_field
         .safe_iter_with_prefix_after_at_shared_snapshot::<_, ObjectId>(
-            page.snapshot.clone(),
+            page.snapshot.clone().expect("the page reads a snapshot"),
             &parent,
             None,
         )
@@ -122,7 +122,10 @@ async fn queries_starting_at_the_same_checkpoint_share_a_snapshot() {
 
     let first = acquire(&store, &snapshots, None);
     let second = acquire(&store, &snapshots, None);
-    assert!(Arc::ptr_eq(&first.snapshot, &second.snapshot));
+    assert!(Arc::ptr_eq(
+        first.snapshot.as_ref().unwrap(),
+        second.snapshot.as_ref().unwrap()
+    ));
     assert_eq!(snapshots.kept_checkpoints(), vec![1]);
 }
 
@@ -163,17 +166,50 @@ async fn an_extended_snapshot_expires_after_the_idle_timeout() {
     snapshots.extend(reference.unwrap());
     index_checkpoint(&store, 2, parent, &[ObjectId::random()]);
 
-    // Reading a page that is not followed by another one does not extend it.
-    tokio::time::advance(IDLE_TIMEOUT / 2).await;
-    assert_eq!(
-        checkpoint_of(&acquire(&store, &snapshots, reference)),
-        Some(1)
-    );
-    tokio::time::advance(IDLE_TIMEOUT / 2).await;
+    tokio::time::advance(IDLE_TIMEOUT).await;
     assert_eq!(
         checkpoint_of(&acquire(&store, &snapshots, reference)),
         Some(2)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn reusing_a_snapshot_restarts_its_idle_timeout() {
+    let dir = iota_common::tempdir();
+    let store = open_store(dir.path());
+    let snapshots = page_snapshots(&store, 16);
+    let parent = ObjectId::random();
+    index_checkpoint(&store, 1, parent, &[ObjectId::random()]);
+    let reference = acquire(&store, &snapshots, None).reference;
+    snapshots.extend(reference.unwrap());
+    index_checkpoint(&store, 2, parent, &[ObjectId::random()]);
+
+    // The next page is asked for just before the idle timeout and extends
+    // the snapshot only once it is built, after the idle timeout.
+    let step = IDLE_TIMEOUT - Duration::from_secs(1);
+    tokio::time::advance(step).await;
+    assert_eq!(
+        checkpoint_of(&acquire(&store, &snapshots, reference)),
+        Some(1)
+    );
+    tokio::time::advance(step).await;
+    assert_eq!(
+        checkpoint_of(&acquire(&store, &snapshots, reference)),
+        Some(1)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_snapshot_is_taken_when_none_may_be_kept() {
+    let dir = iota_common::tempdir();
+    let store = open_store(dir.path());
+    let snapshots = page_snapshots(&store, 0);
+    index_checkpoint(&store, 1, ObjectId::random(), &[ObjectId::random()]);
+
+    let page = acquire(&store, &snapshots, None);
+    assert!(page.snapshot.is_none());
+    assert_eq!(page.reference, None);
+    assert!(snapshots.kept_checkpoints().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -188,7 +224,10 @@ async fn a_first_page_does_not_share_an_expired_snapshot() {
     tokio::time::advance(IDLE_TIMEOUT).await;
     let next_query = acquire(&store, &snapshots, None);
     assert_eq!(checkpoint_of(&next_query), Some(1));
-    assert!(!Arc::ptr_eq(&first.snapshot, &next_query.snapshot));
+    assert!(!Arc::ptr_eq(
+        first.snapshot.as_ref().unwrap(),
+        next_query.snapshot.as_ref().unwrap()
+    ));
 }
 
 #[tokio::test(start_paused = true)]
