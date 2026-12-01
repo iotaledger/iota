@@ -30,6 +30,10 @@ use crate::{
 };
 
 const DEFAULT_PAGE_SIZE: u32 = 50;
+/// The most index rows one page reads, counting the fields it skips because
+/// they were removed since the page's snapshot was taken. A page that reaches
+/// it ends early with a token to continue from.
+const MAX_ROWS_READ_PER_PAGE: usize = 10_000;
 const MAX_PAGE_SIZE: u32 = 1000;
 
 #[derive(Serialize, Deserialize)]
@@ -91,13 +95,20 @@ fn get_dynamic_field(
     // `field_object` — so clients see every item and can detect partial data
     // from the absence of the fields they asked for.
     if load_field {
-        let Some(field_object) = reader.get_object(field_id).map_err(RpcError::from)? else {
-            // Removed since the snapshot the page reads was taken, so it has
-            // nothing left to show.
-            tracing::debug!(
-                "dynamic field object {field_id} referenced by index but not found in object store"
-            );
-            return Ok(None);
+        let field_object = match reader.get_object(field_id) {
+            Ok(Some(field_object)) => field_object,
+            Ok(None) => {
+                // Removed since the snapshot the page reads was taken, so it
+                // has nothing left to show.
+                tracing::debug!(
+                    "dynamic field object {field_id} referenced by index but not found in object store"
+                );
+                return Ok(None);
+            }
+            Err(e) => {
+                tracing::warn!("error loading dynamic field object {field_id}: {e}");
+                return Ok(Some(message));
+            }
         };
         if let Err(e) = load_dynamic_field(
             reader,
@@ -349,11 +360,15 @@ pub(crate) fn list_dynamic_fields(
 
     let mut items = Vec::with_capacity(page_size);
     let mut size_bytes = 0usize;
-    let mut last_field_id: Option<ObjectId> = None;
+    // The last row read, whether returned or skipped; the next page continues
+    // after it.
+    let mut last_read: Option<ObjectId> = None;
+    let mut read = 0usize;
 
     for result in iter.by_ref() {
         let key = result.map_err(RpcError::from)?;
         let field_id = key.field_id;
+        read += 1;
 
         let Some(df) = get_dynamic_field(
             &reader,
@@ -364,6 +379,10 @@ pub(crate) fn list_dynamic_fields(
             load_field,
         )?
         else {
+            last_read = Some(field_id);
+            if read >= MAX_ROWS_READ_PER_PAGE {
+                break;
+            }
             continue;
         };
 
@@ -373,20 +392,19 @@ pub(crate) fn list_dynamic_fields(
         // If adding this item would exceed the message size limit, stop.
         // Always include at least one item to guarantee forward progress.
         // The current item doesn't fit — it becomes the start of the next
-        // page.  Use last_field_id as cursor (the last successfully added
-        // item).
+        // page, which continues after the last row read before it.
         if !items.is_empty() && size_bytes + item_size > max_message_size {
             let response = ListDynamicFieldsResponse::default()
                 .with_dynamic_fields(items)
-                .with_next_page_token(next_page_token(last_field_id.expect("items is non-empty")));
+                .with_next_page_token(next_page_token(last_read.expect("items is non-empty")));
             return Ok(response);
         }
 
         items.push(df);
         size_bytes += item_size;
-        last_field_id = Some(field_id);
+        last_read = Some(field_id);
 
-        if items.len() >= page_size {
+        if items.len() >= page_size || read >= MAX_ROWS_READ_PER_PAGE {
             break;
         }
     }
@@ -396,7 +414,7 @@ pub(crate) fn list_dynamic_fields(
 
     let mut response = ListDynamicFieldsResponse::default().with_dynamic_fields(items);
     if has_more {
-        if let Some(cursor_id) = last_field_id {
+        if let Some(cursor_id) = last_read {
             response = response.with_next_page_token(next_page_token(cursor_id));
         }
     }

@@ -846,7 +846,7 @@ impl RpcIndexesStore {
             owner,
             cursor_key.as_ref(),
             type_filter,
-            Some(page.snapshot.clone()),
+            page.snapshot.clone(),
         )?;
         let mut read = 0;
         let mut last_read = None;
@@ -992,12 +992,8 @@ impl RpcIndexesStore {
         let page = self
             .page_snapshots
             .acquire(snapshot, &self.tables.watermark)?;
-        let mut rows = self.owner_iter_at(
-            owner,
-            cursor_key.as_ref(),
-            filter,
-            Some(page.snapshot.clone()),
-        )?;
+        let mut rows =
+            self.owner_iter_at(owner, cursor_key.as_ref(), filter, page.snapshot.clone())?;
         loop {
             // The rows the page still needs, then their coins in one read.
             let mut batch = Vec::new();

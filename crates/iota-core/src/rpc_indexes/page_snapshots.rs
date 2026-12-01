@@ -43,7 +43,8 @@ const SWEEP_PERIOD: Duration = Duration::from_secs(1);
 
 /// The snapshot one page of a paginated query reads from.
 pub(crate) struct PageSnapshot {
-    pub(crate) snapshot: Arc<SharedDbSnapshot>,
+    /// `None` when the page reads the current state.
+    pub(crate) snapshot: Option<Arc<SharedDbSnapshot>>,
     /// What the token of the next page names, `None` when the snapshot is
     /// not kept for it.
     pub(crate) reference: Option<PageSnapshotRef>,
@@ -143,15 +144,23 @@ impl PageSnapshots {
 
     /// The snapshot `requested` names if it is still kept, otherwise a
     /// snapshot of the latest checkpoint indexed in `watermark`'s database.
+    /// Reads the current state when no snapshot may be kept.
     pub(crate) fn acquire(
         &self,
         requested: Option<PageSnapshotRef>,
         watermark: &DBMap<(), CheckpointSequenceNumber>,
     ) -> Result<PageSnapshot, TypedStoreError> {
+        if self.max_snapshots == 0 {
+            return Ok(PageSnapshot {
+                snapshot: None,
+                reference: None,
+                object_retention: None,
+            });
+        }
         let now = Instant::now();
         if let Some(requested) = requested {
             if requested.node == self.node {
-                if let Some(page) = self.kept_page(requested.checkpoint, now) {
+                if let Some(page) = self.reuse_kept_page(requested.checkpoint, now) {
                     self.metrics.requests.with_label_values(&["reused"]).inc();
                     return Ok(page);
                 }
@@ -178,7 +187,7 @@ impl PageSnapshots {
         // up to the watermark it reads.
         let Some(checkpoint) = watermark.get_at_shared_snapshot(&snapshot, &())? else {
             return Ok(PageSnapshot {
-                snapshot,
+                snapshot: Some(snapshot),
                 reference: None,
                 object_retention,
             });
@@ -197,7 +206,7 @@ impl PageSnapshots {
             if kept.len() >= self.max_snapshots {
                 self.metrics.requests.with_label_values(&["full"]).inc();
                 return Ok(PageSnapshot {
-                    snapshot,
+                    snapshot: Some(snapshot),
                     reference: None,
                     object_retention,
                 });
@@ -233,6 +242,24 @@ impl PageSnapshots {
         }
     }
 
+    /// The kept snapshot of `checkpoint` for a page that continues a query,
+    /// which counts as reading it after a page followed by another one, so
+    /// that the time the page takes to build does not cut the idle timeout
+    /// short.
+    fn reuse_kept_page(
+        &self,
+        checkpoint: CheckpointSequenceNumber,
+        now: Instant,
+    ) -> Option<PageSnapshot> {
+        let mut kept = self.kept.lock();
+        let kept = kept.get_mut(&checkpoint)?;
+        if now >= self.expires_at(kept) {
+            return None;
+        }
+        kept.extended = Some(now);
+        Some(self.page_of(checkpoint, kept))
+    }
+
     fn kept_page(
         &self,
         checkpoint: CheckpointSequenceNumber,
@@ -245,7 +272,7 @@ impl PageSnapshots {
 
     fn page_of(&self, checkpoint: CheckpointSequenceNumber, kept: &KeptSnapshot) -> PageSnapshot {
         PageSnapshot {
-            snapshot: kept.snapshot.clone(),
+            snapshot: Some(kept.snapshot.clone()),
             reference: Some(PageSnapshotRef {
                 node: self.node,
                 checkpoint,
