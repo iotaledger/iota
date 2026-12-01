@@ -34,7 +34,7 @@ use iota_json_rpc_types::{
 };
 use iota_keys::keystore::{AccountKeystore, FileBasedKeystore, Keystore};
 use iota_node::IotaNodeHandle;
-use iota_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
+use iota_protocol_config::{BaseOverrideGuard, Chain, ProtocolConfig, ProtocolVersion};
 use iota_sdk::{
     IotaClient, IotaClientBuilder,
     apis::QuorumDriverApi,
@@ -125,6 +125,7 @@ pub struct TestCluster {
     pub wallet: WalletContext,
     pub fullnode_handle: FullNodeHandle,
     faucet: Option<Faucet>,
+    _test_speed_overrides: Option<BaseOverrideGuard>,
 }
 
 /// Sets environment variables while alive, and gives each the value it had
@@ -1220,7 +1221,47 @@ impl Drop for RandomNodeRestarter {
     }
 }
 
+/// Replacement protocol config values. Each value replaces the protocol config
+/// value only in versions where that value is set.
+#[derive(Clone, Copy, Debug)]
+pub struct TestSpeedOverrides {
+    /// Fewer threshold BLS shares make each randomness round cheaper.
+    pub random_beacon_reduction_lower_bound: Option<u32>,
+    pub random_beacon_min_round_interval_ms: Option<u64>,
+}
+
+impl TestSpeedOverrides {
+    fn apply(&self, mut cfg: ProtocolConfig) -> ProtocolConfig {
+        fn replace<T>(current: Option<T>, value: Option<T>, set: impl FnOnce(T)) {
+            if let (Some(_), Some(value)) = (current, value) {
+                set(value);
+            }
+        }
+        replace(
+            cfg.random_beacon_reduction_lower_bound_as_option(),
+            self.random_beacon_reduction_lower_bound,
+            |v| cfg.set_random_beacon_reduction_lower_bound_for_testing(v),
+        );
+        replace(
+            cfg.random_beacon_min_round_interval_ms_as_option(),
+            self.random_beacon_min_round_interval_ms,
+            |v| cfg.set_random_beacon_min_round_interval_ms_for_testing(v),
+        );
+        cfg
+    }
+}
+
+/// Protocol config overrides that [`TestClusterBuilder`] applies under the
+/// simulator unless [`TestClusterBuilder::with_production_config`] is called.
+/// They cut the CPU cost of randomness, which dominates idle simulated
+/// networks.
+pub const DEFAULT_TEST_SPEED_OVERRIDES: TestSpeedOverrides = TestSpeedOverrides {
+    random_beacon_reduction_lower_bound: Some(100),
+    random_beacon_min_round_interval_ms: Some(2000),
+};
+
 pub struct TestClusterBuilder {
+    test_speed_overrides: Option<TestSpeedOverrides>,
     genesis_config: Option<GenesisConfig>,
     network_config: Option<NetworkConfig>,
     additional_objects: Vec<Object>,
@@ -1255,6 +1296,8 @@ pub struct TestClusterBuilder {
 impl TestClusterBuilder {
     pub fn new() -> Self {
         TestClusterBuilder {
+            // Real-time tests keep production timing.
+            test_speed_overrides: cfg!(msim).then_some(DEFAULT_TEST_SPEED_OVERRIDES),
             genesis_config: None,
             network_config: None,
             chain_override: None,
@@ -1349,6 +1392,18 @@ impl TestClusterBuilder {
 
     pub fn with_objects<I: IntoIterator<Item = Object>>(mut self, objects: I) -> Self {
         self.additional_objects.extend(objects);
+        self
+    }
+
+    /// Run with the unmodified protocol config instead of
+    /// [`DEFAULT_TEST_SPEED_OVERRIDES`].
+    pub fn with_production_config(mut self) -> Self {
+        self.test_speed_overrides = None;
+        self
+    }
+
+    pub fn with_test_speed_overrides(mut self, overrides: TestSpeedOverrides) -> Self {
+        self.test_speed_overrides = Some(overrides);
         self
     }
 
@@ -1508,6 +1563,12 @@ impl TestClusterBuilder {
     }
 
     pub async fn build(mut self) -> TestCluster {
+        // Installed before any node starts so that every node sees the same
+        // config.
+        let test_speed_overrides = self.test_speed_overrides.map(|overrides| {
+            ProtocolConfig::apply_base_overrides_for_testing(move |_, cfg| overrides.apply(cfg))
+        });
+
         // We can add a faucet account to the `GenesisConfig` if there was no
         // `NetworkConfig` provided. Only either a `GenesisConfig` or a
         // `NetworkConfig` can be used to configure and build the cluster.
@@ -1561,6 +1622,7 @@ impl TestClusterBuilder {
             wallet,
             fullnode_handle,
             faucet,
+            _test_speed_overrides: test_speed_overrides,
         };
         test_cluster.wait_for_checkpoint(0, None).await;
         test_cluster

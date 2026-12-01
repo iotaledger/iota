@@ -5,7 +5,10 @@
 use std::{
     cell::RefCell,
     cmp::min,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use clap::*;
@@ -2634,17 +2637,7 @@ impl ProtocolConfig {
 
         let mut ret = Self::get_for_version_impl(version, chain);
         ret.version = version;
-
-        ret = CONFIG_OVERRIDE.with(|ovr| {
-            if let Some(override_fn) = &*ovr.borrow() {
-                warn!(
-                    "overriding ProtocolConfig settings with custom settings (you should not see this log outside of tests)"
-                );
-                override_fn(version, ret)
-            } else {
-                ret
-            }
-        });
+        ret = Self::apply_test_overrides(version, ret);
 
         if std::env::var("IOTA_PROTOCOL_CONFIG_OVERRIDE_ENABLE").is_ok() {
             warn!(
@@ -2807,7 +2800,7 @@ impl ProtocolConfig {
         if version.0 >= ProtocolVersion::MIN.0 && version.0 <= ProtocolVersion::MAX_ALLOWED.0 {
             let mut ret = Self::get_for_version_impl(version, chain);
             ret.version = version;
-            Some(ret)
+            Some(Self::apply_test_overrides(version, ret))
         } else {
             None
         }
@@ -4426,6 +4419,47 @@ impl ProtocolConfig {
             OverrideGuard
         })
     }
+
+    /// Apply the overrides from [`Self::apply_base_overrides_for_testing`] and
+    /// then the one from [`Self::apply_overrides_for_testing`].
+    fn apply_test_overrides(version: ProtocolVersion, mut ret: Self) -> Self {
+        // Copy the list so that the lock is not held while the overrides run.
+        let base_overrides = BASE_CONFIG_OVERRIDES
+            .lock()
+            .expect("no thread panics while holding the base override list")
+            .clone();
+        for override_fn in base_overrides {
+            ret = override_fn(version, ret);
+        }
+
+        CONFIG_OVERRIDE.with(|ovr| {
+            if let Some(override_fn) = &*ovr.borrow() {
+                warn!(
+                    "overriding ProtocolConfig settings with custom settings (you should not see this log outside of tests)"
+                );
+                override_fn(version, ret)
+            } else {
+                ret
+            }
+        })
+    }
+
+    /// Install an override that applies before the one from
+    /// [`Self::apply_overrides_for_testing`], so that one can replace values
+    /// set here. Unlike that one, it applies on every thread of the process.
+    /// Base overrides stack and apply in the order they were installed. Each
+    /// is removed when its guard is dropped.
+    pub fn apply_base_overrides_for_testing(
+        override_fn: impl Fn(ProtocolVersion, Self) -> Self + Send + Sync + 'static,
+    ) -> BaseOverrideGuard {
+        info!("installing base ProtocolConfig override for testing");
+        let override_fn: Arc<OverrideFn> = Arc::new(override_fn);
+        BASE_CONFIG_OVERRIDES
+            .lock()
+            .expect("no thread panics while holding the base override list")
+            .push(override_fn.clone());
+        BaseOverrideGuard { override_fn }
+    }
 }
 
 // Setters for tests.
@@ -4758,6 +4792,22 @@ impl Drop for OverrideGuard {
         CONFIG_OVERRIDE.with(|ovr| {
             *ovr.borrow_mut() = None;
         });
+    }
+}
+
+static BASE_CONFIG_OVERRIDES: Mutex<Vec<Arc<OverrideFn>>> = Mutex::new(Vec::new());
+
+#[must_use]
+pub struct BaseOverrideGuard {
+    override_fn: Arc<OverrideFn>,
+}
+
+impl Drop for BaseOverrideGuard {
+    fn drop(&mut self) {
+        BASE_CONFIG_OVERRIDES
+            .lock()
+            .expect("no thread panics while holding the base override list")
+            .retain(|f| !Arc::ptr_eq(f, &self.override_fn));
     }
 }
 
