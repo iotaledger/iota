@@ -430,7 +430,8 @@ impl TrafficController {
     /// address or a CIDR network, and returns whether the rules did not hold
     /// it already. The next check applies it. The node puts the rule before the
     /// first rule that holds `network`, or at the end. The rule lasts until
-    /// the node restarts.
+    /// the node restarts. Drops the block of each client that an allow rule
+    /// then decides for, and logs its unblock line.
     ///
     /// # Errors
     ///
@@ -451,7 +452,9 @@ impl TrafficController {
 
     /// Removes the access rule `action` `network`, and returns whether the
     /// rules held it. The network is compared in its canonical form, so
-    /// `::ffff:198.51.100.0/120` removes `198.51.100.0/24`.
+    /// `::ffff:198.51.100.0/120` removes `198.51.100.0/24`. Drops the block of
+    /// each client that an allow rule then decides for, and logs its unblock
+    /// line.
     ///
     /// # Errors
     ///
@@ -2813,12 +2816,85 @@ mod tests {
             .unwrap();
         tally_breaching(&checked_client, PolicyKind::Spam);
         assert_eq!(controller.metrics.tallies.get(), 1);
+    }
+
+    /// How many unblock lines of [`CLIENT`] `log` holds.
+    fn unblock_lines_of_the_client(log: &CapturedLog) -> usize {
+        let line = format!("client_unblocked client={CLIENT}");
+        log.lines()
+            .iter()
+            .filter(|logged| logged.ends_with(&line))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn an_allow_rule_added_for_a_blocked_client_lifts_the_block() {
+        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
+        controller.tally(breach(PolicyKind::Spam));
+        assert_eq!(controller.blocklist(10).clients.len(), 1);
+
+        let log = capture_plain(|| {
+            controller
+                .add_access_rule(AccessRuleList::Allow, &CLIENT.to_string())
+                .unwrap();
+        });
+        assert_eq!(controller.blocklist(10), BlockedClients::default());
+        assert_eq!(unblock_lines_of_the_client(&log), 1, "{:#?}", log.lines());
+    }
+
+    #[tokio::test]
+    async fn removing_a_longer_deny_rule_inside_an_allowed_network_lifts_the_block_inside() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            access_rules: AccessRules {
+                allow: vec!["10.0.0.0/24".to_string()],
+                deny: vec![CLIENT.to_string()],
+                default: DefaultAction::Limit,
+            },
+            ..policy_config(false, PolicyKind::Spam)
+        });
         controller
-            .remove_access_rule(AccessRuleAction::Allow, &CLIENT.to_string())
+            .block_client_manually(&CLIENT.to_string(), 60)
             .unwrap();
-        assert_eq!(
-            controller.check(&Some(CLIENT), &None).unwrap_err(),
-            ClientRefused
-        );
+
+        let log = capture_plain(|| {
+            controller
+                .remove_access_rule(AccessRuleList::Deny, &CLIENT.to_string())
+                .unwrap();
+        });
+        assert_eq!(controller.blocklist(10), BlockedClients::default());
+        assert_eq!(unblock_lines_of_the_client(&log), 1, "{:#?}", log.lines());
+    }
+
+    #[tokio::test]
+    async fn an_allow_rule_added_under_dry_run_keeps_the_block_line_of_its_client_out_of_the_log() {
+        let controller = TrafficController::init_for_test(policy_config(true, PolicyKind::Spam));
+        controller.tally(breach(PolicyKind::Spam));
+        controller
+            .add_access_rule(AccessRuleList::Allow, &CLIENT.to_string())
+            .unwrap();
+
+        let log = capture_plain(|| {
+            controller
+                .admin_reconfigure(TrafficControlReconfigParams {
+                    dry_run: Some(false),
+                    ..Default::default()
+                })
+                .unwrap();
+        });
+        assert_eq!(log.block_lines(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_breach_of_a_client_that_an_allow_rule_decides_for_makes_no_block() {
+        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
+        // Checked before the rule is added, and tallied after.
+        let checked_client = controller.check(&Some(CLIENT), &None).unwrap();
+        controller
+            .add_access_rule(AccessRuleList::Allow, &CLIENT.to_string())
+            .unwrap();
+
+        let log = capture_plain(|| tally_breaching(&checked_client, PolicyKind::Spam));
+        assert_eq!(controller.blocklist(10), BlockedClients::default());
+        assert_eq!(log.block_lines(), Vec::<String>::new());
     }
 }
