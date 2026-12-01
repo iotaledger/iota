@@ -419,6 +419,21 @@ impl NativesCostTable {
                     public_key_verify_builtin_authenticator_signature_impl_cost_base: protocol_config
                         .public_key_verify_builtin_authenticator_signature_impl_cost_base_as_option()
                         .map(Into::into),
+                    public_key_verify_builtin_authenticator_signature_impl_cost_per_byte: protocol_config
+                        .public_key_verify_builtin_authenticator_signature_impl_cost_per_byte_as_option()
+                        .map(Into::into),
+                    public_key_verify_builtin_authenticator_signature_impl_ed25519_cost: protocol_config
+                        .public_key_verify_builtin_authenticator_signature_impl_ed25519_cost_as_option()
+                        .map(Into::into),
+                    public_key_verify_builtin_authenticator_signature_impl_secp256k1_cost: protocol_config
+                        .public_key_verify_builtin_authenticator_signature_impl_secp256k1_cost_as_option()
+                        .map(Into::into),
+                    public_key_verify_builtin_authenticator_signature_impl_secp256r1_cost: protocol_config
+                        .public_key_verify_builtin_authenticator_signature_impl_secp256r1_cost_as_option()
+                        .map(Into::into),
+                    public_key_verify_builtin_authenticator_signature_impl_passkey_cost: protocol_config
+                        .public_key_verify_builtin_authenticator_signature_impl_passkey_cost_as_option()
+                        .map(Into::into),
                 },
             smart_account_builtin_authenticator_key_proof_message_cost_params:
                 SmartAccountBuiltinAuthenticatorKeyProofMessageCostParams {

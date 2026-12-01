@@ -306,6 +306,10 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             their key to a SmartAccount.
 //             Set the gas costs of those natives on all networks, and of the
 //             built-in Move authenticators in devnet.
+//             The signature check of the built-in Move authenticators charges,
+//             besides its base cost, a cost per byte of the signature before
+//             decoding it, and a cost per signature it carries, by scheme
+//             (Ed25519, Secp256k1, Secp256r1, Passkey), before verifying them.
 //             Add `tx_context::chain_identifier`, which returns the digest of
 //             the genesis checkpoint, and set the gas cost of its native on
 //             all networks.
@@ -1926,6 +1930,15 @@ pub struct ProtocolConfig {
     // authenticators. It runs only while a built-in authenticator authenticates a
     // transaction.
     public_key_verify_builtin_authenticator_signature_impl_cost_base: Option<u64>,
+    // Cost param for the same native, per byte of the signature. It is charged with the base
+    // cost, before the signature is decoded.
+    public_key_verify_builtin_authenticator_signature_impl_cost_per_byte: Option<u64>,
+    // Cost params for the same native, per signature the decoded signature carries, by its
+    // scheme: one for a single key, and one per member signature for a MultiSig.
+    public_key_verify_builtin_authenticator_signature_impl_ed25519_cost: Option<u64>,
+    public_key_verify_builtin_authenticator_signature_impl_secp256k1_cost: Option<u64>,
+    public_key_verify_builtin_authenticator_signature_impl_secp256r1_cost: Option<u64>,
+    public_key_verify_builtin_authenticator_signature_impl_passkey_cost: Option<u64>,
 
     // Cost param for the Move native function `ed25519::ed25519_validate_pubkey(public_key:
     // &vector<u8>): bool`
@@ -2581,6 +2594,23 @@ impl ProtocolConfig {
                 self.public_key_verify_builtin_authenticator_signature_impl_cost_base
                     .is_some(),
                 "enable_builtin_move_authenticators requires public_key_verify_builtin_authenticator_signature_impl_cost_base to be set"
+            );
+            assert!(
+                self.public_key_verify_builtin_authenticator_signature_impl_cost_per_byte
+                    .is_some()
+                    && self
+                        .public_key_verify_builtin_authenticator_signature_impl_ed25519_cost
+                        .is_some()
+                    && self
+                        .public_key_verify_builtin_authenticator_signature_impl_secp256k1_cost
+                        .is_some()
+                    && self
+                        .public_key_verify_builtin_authenticator_signature_impl_secp256r1_cost
+                        .is_some()
+                    && self
+                        .public_key_verify_builtin_authenticator_signature_impl_passkey_cost
+                        .is_some(),
+                "enable_builtin_move_authenticators requires the per-byte and per-scheme costs of public_key_verify_builtin_authenticator_signature_impl to be set"
             );
         }
         enable_builtin_move_authenticators
@@ -3403,6 +3433,11 @@ impl ProtocolConfig {
 
             // Built-in Move authenticators
             public_key_verify_builtin_authenticator_signature_impl_cost_base: None,
+            public_key_verify_builtin_authenticator_signature_impl_cost_per_byte: None,
+            public_key_verify_builtin_authenticator_signature_impl_ed25519_cost: None,
+            public_key_verify_builtin_authenticator_signature_impl_secp256k1_cost: None,
+            public_key_verify_builtin_authenticator_signature_impl_secp256r1_cost: None,
+            public_key_verify_builtin_authenticator_signature_impl_passkey_cost: None,
 
             ed25519_ed25519_validate_pubkey_cost_base: None,
             ecdsa_k1_secp256k1_validate_pubkey_cost_base: None,
@@ -4267,15 +4302,27 @@ impl ProtocolConfig {
                         // Enable creating smart accounts in devnet only.
                         cfg.feature_flags.enable_smart_accounts = true;
 
-                        // Set the cost for built-in Move authenticators to 0 for now.
-                        cfg.public_key_verify_builtin_authenticator_signature_impl_cost_base =
-                            Some(0);
-
                         // Reject plain signatures for the addresses claims make
                         // explicit.
                         cfg.feature_flags
                             .reject_plain_signatures_for_explicit_accounts = true;
                     }
+
+                    // The signature check of the built-in Move authenticators: a base
+                    // and a cost per signature byte before decoding, then a cost per
+                    // signature carried, by its scheme.
+                    cfg.public_key_verify_builtin_authenticator_signature_impl_cost_base =
+                        Some(500);
+                    cfg.public_key_verify_builtin_authenticator_signature_impl_cost_per_byte =
+                        Some(1);
+                    cfg.public_key_verify_builtin_authenticator_signature_impl_ed25519_cost =
+                        Some(2_600);
+                    cfg.public_key_verify_builtin_authenticator_signature_impl_secp256k1_cost =
+                        Some(2_100);
+                    cfg.public_key_verify_builtin_authenticator_signature_impl_secp256r1_cost =
+                        Some(4_900);
+                    cfg.public_key_verify_builtin_authenticator_signature_impl_passkey_cost =
+                        Some(5_000);
 
                     cfg.ed25519_ed25519_validate_pubkey_cost_base = Some(170);
                     cfg.ecdsa_k1_secp256k1_validate_pubkey_cost_base = Some(176);
