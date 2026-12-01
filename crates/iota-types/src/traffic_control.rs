@@ -365,12 +365,16 @@ pub enum PolicyType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BlockReason {
-    /// The client exceeded the limit of the spam policy.
+    /// The client exceeded the request limit of the spam policy.
     Spam,
     /// The client exceeded the limit of the error policy.
     Error,
     /// An operator blocked the client through the admin API.
     Manual,
+    /// The client exceeded the response-item limit of the spam policy.
+    ResponseItems,
+    /// The client exceeded the rendered-field limit of the spam policy.
+    RenderedFields,
     /// A reason that a later version of the node gives, which this version
     /// does not know. The node never gives it.
     #[serde(other)]
@@ -383,6 +387,8 @@ impl std::fmt::Display for BlockReason {
             Self::Spam => "spam",
             Self::Error => "error",
             Self::Manual => "manual",
+            Self::ResponseItems => "response-items",
+            Self::RenderedFields => "rendered-fields",
             Self::Unknown => "unknown",
         })
     }
@@ -894,6 +900,26 @@ mod tests {
         let loaded: super::FreqThresholdConfig = serde_json::from_value(saved(&on)).unwrap();
         assert_eq!(loaded.response_items_threshold, Some(100));
         assert_eq!(loaded.rendered_fields_threshold, Some(200));
+    }
+
+    /// The block line names a reason as the admin API lists it.
+    #[test]
+    fn each_block_reason_has_one_name_in_the_block_line_and_in_the_listing() {
+        use super::BlockReason;
+        for (reason, name) in [
+            (BlockReason::Spam, "spam"),
+            (BlockReason::Error, "error"),
+            (BlockReason::Manual, "manual"),
+            (BlockReason::ResponseItems, "response-items"),
+            (BlockReason::RenderedFields, "rendered-fields"),
+        ] {
+            assert_eq!(reason.to_string(), name);
+            assert_eq!(serde_json::to_value(reason).unwrap(), name);
+            assert_eq!(
+                serde_json::from_value::<BlockReason>(name.into()).unwrap(),
+                reason
+            );
+        }
     }
 
     #[test]
