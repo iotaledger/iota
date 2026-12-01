@@ -911,6 +911,22 @@ fn print_status(status: &TrafficControlStatus, output: &mut Output<'_>) -> Resul
     table.set_header(["Setting", "Value"]);
     for (setting, value) in [
         ("spam threshold", threshold_or_off(status.spam_threshold)),
+        (
+            "response items threshold",
+            value_or_dash(status.response_items_threshold),
+        ),
+        (
+            "response items enabled",
+            value_or_dash(status.response_items_enabled),
+        ),
+        (
+            "rendered fields threshold",
+            value_or_dash(status.rendered_fields_threshold),
+        ),
+        (
+            "rendered fields enabled",
+            value_or_dash(status.rendered_fields_enabled),
+        ),
         ("error threshold", threshold_or_off(status.error_threshold)),
         ("dry run", status.dry_run.to_string()),
         (
@@ -1315,21 +1331,6 @@ mod tests {
         )
         .await
         .unwrap();
-        let current = node
-            .state
-            .traffic_controller
-            .as_ref()
-            .expect("the policy config is set")
-            .get_current_state();
-        assert_eq!(
-            (
-                current.response_items_threshold,
-                current.response_items_enabled,
-                current.rendered_fields_threshold,
-                current.rendered_fields_enabled,
-            ),
-            (Some(1001), Some(false), Some(1002), Some(true))
-        );
         assert_eq!(
             node.status(),
             TrafficControlStatus {
@@ -1343,6 +1344,10 @@ mod tests {
                 deny_rules: 0,
                 blocked_clients: 0,
                 simulation_gas_limit: None,
+                response_items_threshold: Some(1001),
+                response_items_enabled: Some(false),
+                rendered_fields_threshold: Some(1002),
+                rendered_fields_enabled: Some(true),
             }
         );
 
@@ -1846,11 +1851,19 @@ mod tests {
                 gas_per_sec: 1_000_000,
                 burst_gas: 20_000_000,
             }),
+            response_items_threshold: Some(2000),
+            response_items_enabled: Some(false),
+            rendered_fields_threshold: Some(3000),
+            rendered_fields_enabled: Some(true),
         };
         let without_limits = TrafficControlStatus {
             error_threshold: None,
             spam_threshold: None,
             simulation_gas_limit: None,
+            response_items_threshold: None,
+            response_items_enabled: None,
+            rendered_fields_threshold: None,
+            rendered_fields_enabled: None,
             ..status
         };
         for (status, rows) in [
@@ -1858,6 +1871,10 @@ mod tests {
                 status,
                 [
                     ("spam threshold", "1000"),
+                    ("response items threshold", "2000"),
+                    ("response items enabled", "false"),
+                    ("rendered fields threshold", "3000"),
+                    ("rendered fields enabled", "true"),
                     ("error threshold", "50"),
                     ("simulation gas per sec", "1000000"),
                     ("simulation burst gas", "20000000"),
@@ -1867,6 +1884,10 @@ mod tests {
                 without_limits,
                 [
                     ("spam threshold", "off"),
+                    ("response items threshold", "-"),
+                    ("response items enabled", "-"),
+                    ("rendered fields threshold", "-"),
+                    ("rendered fields enabled", "-"),
                     ("error threshold", "off"),
                     ("simulation gas per sec", "-"),
                     ("simulation burst gas", "-"),
@@ -2219,6 +2240,64 @@ mod tests {
                 .dry_run
         );
         load(&path);
+    }
+
+    /// `save` writes the response-item and the rendered-field limits in
+    /// force. A limit that is off has no key, also one that the node started
+    /// with, so the node starts with it off and its threshold is lost.
+    #[tokio::test]
+    async fn save_writes_the_limits_on_response_items_and_rendered_fields_that_are_on() {
+        let mut started_with = policy();
+        let PolicyType::FreqThreshold(spam) = &mut started_with.spam_policy_type else {
+            panic!("the spam policy rate limits");
+        };
+        spam.rendered_fields_threshold = Some(3000);
+        let node = start_admin_server(started_with).await;
+        run(
+            &node.url,
+            &[
+                "traffic-control",
+                "set",
+                "--response-items-threshold",
+                "2000",
+                "--rendered-fields-enabled",
+                "false",
+            ],
+        )
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fullnode.yaml");
+        std::fs::write(&path, FULLNODE_CONFIG_TEMPLATE).unwrap();
+
+        let out = run(
+            &node.url,
+            &[
+                "traffic-control",
+                "save",
+                "--config",
+                path.to_str().unwrap(),
+                "--yes",
+            ],
+        )
+        .await
+        .unwrap()
+        .out;
+        assert!(out.contains("response-items-threshold: 2000\n"), "{out}");
+        assert!(!out.contains("rendered-fields-threshold"), "{out}");
+        let saved = load(&path)
+            .policy_config
+            .expect("the policy config is saved");
+        let PolicyType::FreqThreshold(spam) = &saved.spam_policy_type else {
+            panic!("the spam policy rate limits");
+        };
+        assert_eq!(
+            (
+                spam.response_items_threshold,
+                spam.rendered_fields_threshold
+            ),
+            (Some(2000), None)
+        );
     }
 
     #[tokio::test]
