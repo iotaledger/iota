@@ -11,8 +11,8 @@ use super::{Store, WriteBatch, mem_store::MemStore, rocksdb_store::RocksDBStore}
 use crate::{
     Transaction,
     block_header::{
-        BlockHeaderAPI as _, BlockHeaderDigest, BlockRef, CommitmentVerifiedTransactions, Slot,
-        TestBlockHeader, TransactionsCommitment, VerifiedBlock, VerifiedBlockHeader,
+        BlockHeaderDigest, BlockRef, CommitmentVerifiedTransactions, TestBlockHeader,
+        TransactionsCommitment, VerifiedBlock, VerifiedBlockHeader,
     },
     commit::{CommitDigest, CommitRef, TrustedCommit},
     transaction_ref::TransactionRef,
@@ -138,27 +138,30 @@ async fn read_and_contain_block_headers(
     assert!(!contains[1]);
     assert!(contains[2]);
 
-    // Two headers at one slot, and the same author's headers next to it.
+    // Two headers at one slot, and the same author's headers around it.
     let twin = VerifiedBlock::new_for_test(TestBlockHeader::new(2, 3).set_timestamp_ms(1).build());
+    let round_3 = VerifiedBlockHeader::new_for_test(TestBlockHeader::new(3, 3).build());
     store
         .write(WriteBatch::default().block_headers(vec![
             twin.verified_block_header.clone(),
             VerifiedBlockHeader::new_for_test(TestBlockHeader::new(1, 3).build()),
-            VerifiedBlockHeader::new_for_test(TestBlockHeader::new(3, 3).build()),
+            round_3.clone(),
+            VerifiedBlockHeader::new_for_test(TestBlockHeader::new(4, 3).build()),
         ]))
         .unwrap();
     let mut expected = vec![written_blocks[3].reference(), twin.reference()];
     expected.sort();
+    expected.push(round_3.reference());
     assert_eq!(
         store
-            .scan_block_references_at_slot(written_blocks[3].slot())
-            .expect("Scan slot should not fail"),
+            .scan_block_references_by_author_in_rounds(AuthorityIndex::new_for_test(3), 2..=3)
+            .expect("Scan rounds should not fail"),
         expected
     );
     assert!(
         store
-            .scan_block_references_at_slot(Slot::new(10, AuthorityIndex::new_for_test(0)))
-            .expect("Scan slot should not fail")
+            .scan_block_references_by_author_in_rounds(AuthorityIndex::new_for_test(0), 2..=10)
+            .expect("Scan rounds should not fail")
             .is_empty()
     );
 }

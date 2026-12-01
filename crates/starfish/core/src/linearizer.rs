@@ -403,29 +403,29 @@ impl Linearizer {
         &self,
         missing_refs: Vec<TransactionRef>,
     ) -> BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>> {
-        let mut acknowledged_map = BTreeMap::new();
-
-        for missing_ref in missing_refs {
-            let block_refs = self
-                .dag_state
-                .read()
-                .resolve_block_refs_with_store(&missing_ref);
-            if block_refs.is_empty() {
-                error!(
-                    "block_digest not found for {missing_ref:?} in transactions_ack_tracker lookup; \
-                     no accepted header carries it"
-                );
-            }
-            // More than one header can carry the same payload.
-            let acknowledgers = block_refs
-                .iter()
-                .filter_map(|block_ref| self.transactions_ack_tracker.get(block_ref))
-                .flat_map(|acknowledgments| acknowledgments.votes())
-                .collect();
-            acknowledged_map.insert(missing_ref, acknowledgers);
-        }
-
-        acknowledged_map
+        let resolved = self
+            .dag_state
+            .read()
+            .resolve_block_refs_with_store(&missing_refs);
+        missing_refs
+            .into_iter()
+            .zip(resolved)
+            .map(|(missing_ref, block_refs)| {
+                if block_refs.is_empty() {
+                    error!(
+                        "block_digest not found for {missing_ref:?} in transactions_ack_tracker lookup; \
+                         no accepted header carries it"
+                    );
+                }
+                // More than one header can carry the same payload.
+                let acknowledgers = block_refs
+                    .iter()
+                    .filter_map(|block_ref| self.transactions_ack_tracker.get(block_ref))
+                    .flat_map(|acknowledgments| acknowledgments.votes())
+                    .collect();
+                (missing_ref, acknowledgers)
+            })
+            .collect()
     }
 
     /// Record headers as traversed when recovering state so transaction commit

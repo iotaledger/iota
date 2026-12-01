@@ -4,7 +4,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ops::Bound::Included,
+    ops::{Bound::Included, RangeInclusive},
     time::Duration,
 };
 
@@ -367,14 +367,15 @@ impl Store for RocksDBStore {
         Ok(exist)
     }
 
-    fn scan_block_references_at_slot(
+    fn scan_block_references_by_author_in_rounds(
         &self,
-        slot: crate::block_header::Slot,
+        author: AuthorityIndex,
+        rounds: RangeInclusive<Round>,
     ) -> ConsensusResult<Vec<BlockRef>> {
         self.digests_by_authorities
             .safe_range_iter((
-                Included((slot.authority, slot.round, BlockHeaderDigest::MIN)),
-                Included((slot.authority, slot.round, BlockHeaderDigest::MAX)),
+                Included((author, *rounds.start(), BlockHeaderDigest::MIN)),
+                Included((author, *rounds.end(), BlockHeaderDigest::MAX)),
             ))
             .map(|res| {
                 let ((author, round, digest), _) = res?;
