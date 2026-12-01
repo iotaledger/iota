@@ -2537,7 +2537,8 @@ impl AuthorityState {
     /// # Errors
     ///
     /// `InvalidAdminRequest` when traffic control is off on this node, or when
-    /// `rule` is neither an IP address nor a CIDR network.
+    /// `rule` is neither an IP address nor a CIDR network, or has host bits
+    /// set.
     pub fn add_traffic_control_access_rule(
         &self,
         list: AccessRuleList,
@@ -2552,7 +2553,8 @@ impl AuthorityState {
     /// # Errors
     ///
     /// `InvalidAdminRequest` when traffic control is off on this node, or when
-    /// `rule` is neither an IP address nor a CIDR network.
+    /// `rule` is neither an IP address nor a CIDR network, or has host bits
+    /// set.
     pub fn remove_traffic_control_access_rule(
         &self,
         list: AccessRuleList,

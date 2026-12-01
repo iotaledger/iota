@@ -2078,7 +2078,7 @@ mod tests {
             })
             .unwrap();
         controller
-            .add_access_rule(AccessRuleList::Allow, "198.51.100.7/24")
+            .add_access_rule(AccessRuleList::Allow, "::ffff:198.51.100.0/120")
             .unwrap();
 
         let config = controller.runtime_policy_config();
