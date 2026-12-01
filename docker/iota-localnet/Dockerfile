@@ -29,9 +29,9 @@ COPY Cargo.toml Cargo.lock ./
 
 # Build the binaries and copy them to the working directory
 RUN cargo build --profile ${PROFILE} \
-      --bin iota-localnet \
-      --bin iota-tool \
-      --features ${CARGO_BUILD_FEATURES:=default} && \
+      -p iota-localnet --bin iota-localnet \
+      -p iota-tool --bin iota-tool \
+      ${CARGO_BUILD_FEATURES:+--features ${CARGO_BUILD_FEATURES}} && \
     cp $TARGET_FOLDER/iota-localnet ./iota-localnet && \
     cp $TARGET_FOLDER/iota-tool ./iota-tool
 

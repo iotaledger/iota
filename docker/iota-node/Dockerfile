@@ -30,9 +30,9 @@ COPY Cargo.toml Cargo.lock ./
 
 # Build the binaries and copy them to the working directory
 RUN cargo build --profile ${PROFILE} \
-      --bin iota-node \
-      --bin iota-tool \
-      --features ${CARGO_BUILD_FEATURES:=default} && \
+      -p iota-node --bin iota-node \
+      -p iota-tool --bin iota-tool \
+      ${CARGO_BUILD_FEATURES:+--features ${CARGO_BUILD_FEATURES}} && \
     cp $TARGET_FOLDER/iota-node ./iota-node && \
     cp $TARGET_FOLDER/iota-tool ./iota-tool
 

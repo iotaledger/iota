@@ -30,8 +30,8 @@ COPY Cargo.toml Cargo.lock ./
 
 # Build the binaries and copy them to the working directory
 RUN cargo build --profile ${PROFILE} \
-      --bin iota-rest-kv \
-      --features ${CARGO_BUILD_FEATURES:=default} && \
+      -p iota-rest-kv --bin iota-rest-kv \
+      ${CARGO_BUILD_FEATURES:+--features ${CARGO_BUILD_FEATURES}} && \
     cp $TARGET_FOLDER/iota-rest-kv ./iota-rest-kv
 
 

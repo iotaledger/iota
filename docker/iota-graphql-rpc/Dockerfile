@@ -30,8 +30,8 @@ COPY Cargo.toml Cargo.lock ./
 
 # Build the binaries and copy them to the working directory
 RUN cargo build --profile ${PROFILE} \
-      --bin iota-graphql-rpc \
-      --features ${CARGO_BUILD_FEATURES:=default} && \
+      -p iota-graphql-rpc --bin iota-graphql-rpc \
+      ${CARGO_BUILD_FEATURES:+--features ${CARGO_BUILD_FEATURES}} && \
     cp $TARGET_FOLDER/iota-graphql-rpc ./iota-graphql-rpc
 
 # Production image

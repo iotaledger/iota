@@ -44,9 +44,9 @@ RUN BINARIES="\
       features=$(jq -r --arg bin "$binary" '.release_binaries[$bin] // [] | join(",")' binary-build-list.json); \
       echo ">>> Building $binary with features: $features"; \
       if [ -z "$features" ]; then \
-        cargo build --profile ${PROFILE} --bin "$binary"; \
+        cargo build --profile ${PROFILE} -p "$binary" --bin "$binary"; \
       else \
-        cargo build --profile ${PROFILE} --bin "$binary" --features "$features"; \
+        cargo build --profile ${PROFILE} -p "$binary" --bin "$binary" --features "$features"; \
       fi; \
       cp $TARGET_FOLDER/$binary ./$binary; \
     done
