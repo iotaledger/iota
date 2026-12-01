@@ -2148,7 +2148,11 @@ mod tests {
     async fn under_dry_run_a_refused_forwarder_is_counted_and_its_user_checked() {
         let mut policy_config = add_forwarders(
             &["10.0.0.5"],
-            with_rules(&[], &["10.0.0.5", "198.51.100.7"], DefaultAction::Limit),
+            with_rules(
+                &["198.51.100.9"],
+                &["10.0.0.5", "198.51.100.7"],
+                DefaultAction::Limit,
+            ),
         );
         policy_config.dry_run = true;
         let manager = manager(policy_config);
@@ -2166,8 +2170,15 @@ mod tests {
             (named_by_forwarder("198.51.100.7"), ClientAccess::Limited)
         );
         assert_eq!(manager.metrics.num_dry_run_deny_rule_requests.get(), 2);
+        // The user is still checked: its allow rule serves it.
+        assert_eq!(
+            user_request(b"198.51.100.9"),
+            (named_by_forwarder("198.51.100.9"), ClientAccess::Allowed)
+        );
+        assert_eq!(manager.metrics.allow_rule_requests.get(), 1);
+        assert_eq!(manager.metrics.num_dry_run_deny_rule_requests.get(), 3);
         assert_eq!(manager.metrics.requests_blocked_at_protocol.get(), 0);
-        assert_eq!(manager.metrics.forwarded_requests.get(), 2);
+        assert_eq!(manager.metrics.forwarded_requests.get(), 3);
     }
 
     #[tokio::test]
