@@ -406,8 +406,9 @@ fn parse_policy_config_without_loss(policy: serde_json::Value) -> Result<PolicyC
 /// file at `path`, once the operator confirmed the change it shows. Keeps the
 /// old file next to it, as `<file>.<unix seconds>.bak`. With `output_path`,
 /// writes the new config there instead and leaves `path` as it is. The new
-/// file keeps the mode and, where it may, the owner of the old one, and a
-/// symbolic link to the file stays one.
+/// file keeps the mode and, where it may, the owner and the group of the old
+/// one, with a warning where it cannot, and a symbolic link to the file stays
+/// one.
 fn save(
     path: &Path,
     output_path: Option<&Path>,
@@ -531,6 +532,8 @@ fn write_saved_config(
     match output_path {
         Some(output_path) => write_output(path, output_path, &change.new_config, out)?,
         None => {
+            #[cfg(unix)]
+            let old_metadata = mode_and_owner(path)?;
             let seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let backup = backup(path, &change.old_config, seconds)?;
             replace_file_atomically(path, &change.new_config, path)?;
@@ -539,6 +542,8 @@ fn write_saved_config(
                 "Wrote {name}, and kept the old file at {}. The node reads it at its next start.",
                 backup.display()
             )?;
+            #[cfg(unix)]
+            warn_of_another_owner_or_group(&old_metadata, path, out)?;
         }
     }
     Ok(())
@@ -554,6 +559,8 @@ fn write_output(path: &Path, output_path: &Path, config: &str, out: &mut dyn Wri
         output_path.display(),
         path.display()
     )?;
+    #[cfg(unix)]
+    warn_of_another_owner_or_group(&mode_and_owner(path)?, output_path, out)?;
     Ok(())
 }
 
@@ -622,15 +629,59 @@ fn mode_and_owner(path: &Path) -> Result<std::fs::Metadata> {
         .with_context(|| format!("cannot read the mode and owner of {}", path.display()))
 }
 
-/// Gives `file` the mode and, where it may, the owner of the file `metadata`
-/// describes.
+/// Gives `file` the mode and, where it may, the owner and the group of the
+/// file `metadata` describes.
 fn copy_mode_and_owner(file: &File, metadata: &std::fs::Metadata) -> std::io::Result<()> {
     file.set_permissions(metadata.permissions())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        // Only root may give a file away; as anyone else the file stays theirs.
-        let _ = std::os::unix::fs::fchown(file, Some(metadata.uid()), Some(metadata.gid()));
+        set_owner_and_group_or_only_group(metadata.uid(), metadata.gid(), &|uid, gid| {
+            std::os::unix::fs::fchown(file, uid, gid)
+        });
+    }
+    Ok(())
+}
+
+/// Sets the owner `uid` and the group `gid` of a file with `chown`, or only
+/// its group where the owner cannot be set.
+#[cfg(unix)]
+fn set_owner_and_group_or_only_group(
+    uid: u32,
+    gid: u32,
+    chown: &dyn Fn(Option<u32>, Option<u32>) -> std::io::Result<()>,
+) {
+    // Only root may give a file away, but the owner of a file may give it a
+    // group that they are in.
+    if chown(Some(uid), Some(gid)).is_err() {
+        let _ = chown(None, Some(gid));
+    }
+}
+
+/// Warns when `target`, a config written for the node, has another owner or
+/// group than the old node config, which `old_metadata` describes, as the
+/// node may then not read it.
+#[cfg(unix)]
+fn warn_of_another_owner_or_group(
+    old_metadata: &std::fs::Metadata,
+    target: &Path,
+    out: &mut dyn Write,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let new_metadata = mode_and_owner(target)?;
+    let old = (old_metadata.uid(), old_metadata.gid());
+    let new = (new_metadata.uid(), new_metadata.gid());
+    if new != old {
+        writeln!(
+            out,
+            "Warning: {} has the owner and group {}:{}, but the old config had {}:{}; check \
+             that the node can read it.",
+            target.display(),
+            new.0,
+            new.1,
+            old.0,
+            old.1
+        )?;
     }
     Ok(())
 }
@@ -2142,6 +2193,62 @@ mod tests {
         let error = replace_file_atomically(&target, "new", &missing).unwrap_err();
         assert!(error.to_string().contains(&missing_name), "{error:#}");
         assert!(!target.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_group_is_set_alone_when_the_owner_cannot_be() {
+        const OWN_USER: u32 = 1000;
+        const OTHER_USER: u32 = 1001;
+        const SHARED_GROUP: u32 = 2000;
+        let owner_and_group = Mutex::new((OWN_USER, OWN_USER));
+        // Refuses to give the file away, as for anyone but root.
+        let chown = |uid: Option<u32>, gid: Option<u32>| {
+            if uid.is_some_and(|uid| uid != OWN_USER) {
+                return Err(std::io::Error::from(ErrorKind::PermissionDenied));
+            }
+            let mut owner_and_group = owner_and_group.lock().unwrap();
+            *owner_and_group = (
+                uid.unwrap_or(owner_and_group.0),
+                gid.unwrap_or(owner_and_group.1),
+            );
+            Ok(())
+        };
+        set_owner_and_group_or_only_group(OTHER_USER, SHARED_GROUP, &chown);
+        assert_eq!(*owner_and_group.lock().unwrap(), (OWN_USER, SHARED_GROUP));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_written_config_with_another_owner_or_group_than_the_old_one_is_warned_about() {
+        use std::os::unix::fs::MetadataExt;
+
+        // Stands for a node config of root, which only root can give the
+        // written file.
+        let root_config = Path::new("/");
+        let dir = tempfile::tempdir().unwrap();
+        let output_path = dir.path().join("new.yaml");
+        let mut out = Vec::new();
+        write_output(root_config, &output_path, "config", &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let old = std::fs::metadata(root_config).unwrap();
+        let new = std::fs::metadata(&output_path).unwrap();
+        if (new.uid(), new.gid()) == (old.uid(), old.gid()) {
+            // The test runs as root.
+            assert!(!out.contains("Warning"), "{out}");
+        } else {
+            assert!(
+                out.contains(&format!(
+                    "Warning: {} has the owner and group {}:{}, but the old config had {}:{};",
+                    output_path.display(),
+                    new.uid(),
+                    new.gid(),
+                    old.uid(),
+                    old.gid()
+                )),
+                "{out}"
+            );
+        }
     }
 
     #[test]
