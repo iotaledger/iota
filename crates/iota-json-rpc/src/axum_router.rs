@@ -535,10 +535,10 @@ mod tests {
             "198.51.100.7"
         );
         assert_eq!(request_client(&router, &[]).await, "127.0.0.1");
-        // A repeated header names no single user.
-        assert_eq!(
-            request_client(&router, &["198.51.100.7", "198.51.100.8"]).await,
-            "127.0.0.1"
+        // A repeated header names no single user, so the node refuses the
+        // forwarder's request.
+        assert_refused_by_traffic_control(
+            &call_test_client(&router, &["198.51.100.7", "198.51.100.8"]).await,
         );
 
         let (router, _) =
