@@ -160,7 +160,7 @@ impl Restore for RestoreStore<'_> {
                 file_metadata.part_num
             );
         }
-        let (rows, account_ids) =
+        let (smart_account_keys, account_ids) =
             smart_account_keys_of_partition(chunks.iter().flatten().map(LiveObject::object))?;
 
         let (live_chunks, checkpointed_chunks): (Vec<_>, Vec<_>) = chunks
@@ -221,9 +221,11 @@ impl Restore for RestoreStore<'_> {
             .persist_object_versions(derived_data.object_versions)
             .await?;
 
-        if !rows.is_empty() {
+        if !smart_account_keys.is_empty() {
             self.store
-                .execute_in_blocking_worker(move |this| this.persist_smart_account_keys_chunk(rows))
+                .execute_in_blocking_worker(move |this| {
+                    this.persist_smart_account_keys_chunk(smart_account_keys)
+                })
                 .await?;
         }
         self.account_ids.lock().await.extend(account_ids);
