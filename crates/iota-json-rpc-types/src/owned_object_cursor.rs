@@ -213,8 +213,8 @@ mod tests {
         assert!(by_position.position().is_some());
     }
 
-    /// A position without a snapshot is written as before snapshots were
-    /// kept, so cursors from either kind of node still parse.
+    /// A position without a snapshot is written as the BCS of the position
+    /// alone, which a node that does not keep snapshots also parses.
     #[test]
     fn a_position_without_a_snapshot_is_written_as_the_position_alone() {
         let position = IndexCursor {

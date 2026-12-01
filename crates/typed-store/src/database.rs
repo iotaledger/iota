@@ -1125,7 +1125,7 @@ impl<K, V> DBMap<K, V> {
         V: DeserializeOwned,
     {
         let (lower_bound, upper_bound) = iterator_bounds_with_range(range);
-        self.iter_forward_raw_at_shared_snapshot(snapshot, lower_bound, upper_bound)
+        self.iter_forward_raw_at(Some(snapshot), lower_bound, upper_bound)
     }
 
     /// [`Self::safe_iter_with_prefix_after`] as of `snapshot`, which the
@@ -1149,40 +1149,7 @@ impl<K, V> DBMap<K, V> {
                 Bound::Unbounded,
             ),
         );
-        self.iter_forward_raw_at_shared_snapshot(snapshot, lower_bound, upper_bound)
-    }
-
-    /// [`Self::iter_forward_raw`] as of `snapshot`.
-    fn iter_forward_raw_at_shared_snapshot(
-        &self,
-        snapshot: Arc<SharedDbSnapshot>,
-        lower_bound: Option<Vec<u8>>,
-        upper_bound: Option<Vec<u8>>,
-    ) -> DbIterator<'_, (K, V)>
-    where
-        K: DeserializeOwned,
-        V: DeserializeOwned,
-    {
-        if let Err(e) = self.check_snapshot_db(&snapshot) {
-            return error_iterator(e);
-        }
-        match &self.db.storage {
-            Storage::Rocks(db) => {
-                let mut readopts =
-                    rocks_util::apply_range_bounds(self.opts.readopts(), lower_bound, upper_bound);
-                snapshot.set_on(&mut readopts);
-                match self.rocks_safe_iter(db, readopts) {
-                    Ok(iter) => Box::new(SharedSnapshotIter {
-                        iter: Box::new(iter),
-                        _snapshot: snapshot,
-                    }),
-                    Err(e) => error_iterator(e),
-                }
-            }
-            Storage::InMemory(_) => {
-                unreachable!("a SharedDbSnapshot is only created over the rocksdb backend")
-            }
-        }
+        self.iter_forward_raw_at(Some(snapshot), lower_bound, upper_bound)
     }
 
     /// Forward iterator over the raw byte bounds `[lower_bound, upper_bound)`;
@@ -1197,16 +1164,49 @@ impl<K, V> DBMap<K, V> {
         K: DeserializeOwned,
         V: DeserializeOwned,
     {
+        self.iter_forward_raw_at(None, lower_bound, upper_bound)
+    }
+
+    /// [`Self::iter_forward_raw`] as of `snapshot`, which the iterator holds
+    /// until it is dropped, or of the current state when it is `None`.
+    fn iter_forward_raw_at(
+        &self,
+        snapshot: Option<Arc<SharedDbSnapshot>>,
+        lower_bound: Option<Vec<u8>>,
+        upper_bound: Option<Vec<u8>>,
+    ) -> DbIterator<'_, (K, V)>
+    where
+        K: DeserializeOwned,
+        V: DeserializeOwned,
+    {
+        if let Some(snapshot) = &snapshot {
+            if let Err(e) = self.check_snapshot_db(snapshot) {
+                return error_iterator(e);
+            }
+        }
         match &self.db.storage {
             Storage::Rocks(db) => {
-                let readopts =
+                let mut readopts =
                     rocks_util::iterator_read_options(&self.opts, lower_bound, upper_bound, false);
+                if let Some(snapshot) = &snapshot {
+                    snapshot.set_on(&mut readopts);
+                }
                 match self.rocks_safe_iter(db, readopts) {
-                    Ok(iter) => Box::new(iter),
+                    Ok(iter) => match snapshot {
+                        Some(snapshot) => Box::new(SharedSnapshotIter {
+                            iter: Box::new(iter),
+                            _snapshot: snapshot,
+                        }),
+                        None => Box::new(iter),
+                    },
                     Err(e) => error_iterator(e),
                 }
             }
             Storage::InMemory(db) => {
+                assert!(
+                    snapshot.is_none(),
+                    "a SharedDbSnapshot is only created over the rocksdb backend"
+                );
                 db.iterator(self.column_family.name(), lower_bound, upper_bound, false)
             }
         }

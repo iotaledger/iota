@@ -519,7 +519,8 @@ fn is_default_rpc_indexes_config(config: &RpcIndexesConfig) -> bool {
 pub struct PageSnapshotConfig {
     /// How long a snapshot is kept after its last page that was followed by
     /// another one. A client that takes longer for its next page gets that
-    /// page from a new snapshot.
+    /// page from a new snapshot. A snapshot no next page follows is dropped
+    /// once its page is built.
     #[serde(default = "default_page_snapshot_idle_timeout_ms")]
     pub idle_timeout_ms: u64,
 
@@ -530,7 +531,7 @@ pub struct PageSnapshotConfig {
 
     /// How many snapshots the node keeps at most. Once that many are kept, a
     /// page of a new query reads the current state, and its next page tries
-    /// again.
+    /// again. `0` turns snapshots off.
     #[serde(default = "default_max_page_snapshots")]
     pub max_snapshots: usize,
 }

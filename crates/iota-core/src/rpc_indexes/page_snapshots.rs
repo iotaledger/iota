@@ -8,14 +8,19 @@
 //! The first page of a query reads from a snapshot of the latest indexed
 //! checkpoint, which every query starting at that checkpoint shares, so
 //! clients cannot make the node take more than one snapshot per indexed
-//! checkpoint. A snapshot is dropped once no page followed by another one has
-//! read it for the idle timeout, and at the latest once its maximum lifetime
-//! has passed, however often it is used. Between pages only the snapshot is
-//! kept, never an iterator, so no SST file or dropped history bucket is held.
+//! checkpoint. A snapshot no next page follows is dropped once no page reads
+//! it. Otherwise it is dropped once no page followed by another one has read
+//! it for the idle timeout, and at the latest once its maximum lifetime has
+//! passed, however often it is used. Between pages only the snapshot is kept,
+//! never an iterator, so no SST file is held.
+//!
+//! While a snapshot is held, the historic object buckets that hold the
+//! versions its rows name are not dropped, so a page does not lose objects
+//! that the owner held when the snapshot was taken.
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
     time::Duration,
 };
 
@@ -27,10 +32,14 @@ use prometheus_filtered::{
     register_int_counter_vec_with_registry, register_int_gauge_with_registry,
 };
 use tokio::time::Instant;
-use typed_store::{SharedDbSnapshot, TypedStoreError, database::Database, rocks::DBMap};
+use typed_store::{
+    SharedDbSnapshot, TypedStoreError, database::Database, rocks::DBMap, traits::Map,
+};
 
-/// The shortest period at which expired snapshots are dropped.
-const MIN_SWEEP_PERIOD: Duration = Duration::from_secs(1);
+use crate::authority::object_retention::{ObjectRetention, ObjectRetentionGuard};
+
+/// How often snapshots that are no longer kept are dropped.
+const SWEEP_PERIOD: Duration = Duration::from_secs(1);
 
 /// The snapshot one page of a paginated query reads from.
 pub(crate) struct PageSnapshot {
@@ -38,6 +47,32 @@ pub(crate) struct PageSnapshot {
     /// What the token of the next page names, `None` when the snapshot is
     /// not kept for it.
     pub(crate) reference: Option<PageSnapshotRef>,
+    /// Keeps the object versions the snapshot's rows name readable.
+    object_retention: Option<Arc<ObjectRetentionGuard>>,
+}
+
+impl PageSnapshot {
+    /// `rows`, read from this snapshot, which keep the object versions they
+    /// name readable until they are dropped.
+    pub(crate) fn holding_objects<I: Iterator>(&self, rows: I) -> impl Iterator<Item = I::Item> {
+        RowsHoldingObjects {
+            rows,
+            _object_retention: self.object_retention.clone(),
+        }
+    }
+}
+
+struct RowsHoldingObjects<I> {
+    rows: I,
+    _object_retention: Option<Arc<ObjectRetentionGuard>>,
+}
+
+impl<I: Iterator> Iterator for RowsHoldingObjects<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.rows.next()
+    }
 }
 
 pub(crate) struct PageSnapshots {
@@ -48,14 +83,19 @@ pub(crate) struct PageSnapshots {
     idle_timeout: Duration,
     max_lifetime: Duration,
     max_snapshots: usize,
+    /// Unset until the authority state is created, and in tests without one.
+    object_retention: OnceLock<Arc<ObjectRetention>>,
     kept: Mutex<BTreeMap<CheckpointSequenceNumber, KeptSnapshot>>,
     metrics: PageSnapshotMetrics,
 }
 
 struct KeptSnapshot {
     snapshot: Arc<SharedDbSnapshot>,
+    object_retention: Option<Arc<ObjectRetentionGuard>>,
     taken: Instant,
-    extended: Instant,
+    /// When a page followed by another one last read it, `None` until one
+    /// did.
+    extended: Option<Instant>,
 }
 
 impl PageSnapshots {
@@ -72,19 +112,26 @@ impl PageSnapshots {
             idle_timeout: config.idle_timeout(),
             max_lifetime: config.max_lifetime(),
             max_snapshots: config.max_snapshots,
+            object_retention: OnceLock::new(),
             kept: Mutex::new(BTreeMap::new()),
             metrics: PageSnapshotMetrics::new(registry),
         });
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let period = (snapshots.idle_timeout / 2).max(MIN_SWEEP_PERIOD);
             let weak = Arc::downgrade(&snapshots);
-            runtime.spawn(Self::sweep_periodically(weak, period));
+            runtime.spawn(Self::sweep_periodically(weak));
         }
         snapshots
     }
 
-    async fn sweep_periodically(snapshots: Weak<Self>, period: Duration) {
-        let mut interval = tokio::time::interval(period);
+    /// Keeps the object versions that the rows of each snapshot taken from
+    /// now on name readable while the snapshot is held. Only the first call
+    /// has an effect.
+    pub(crate) fn set_object_retention(&self, object_retention: Arc<ObjectRetention>) {
+        let _ = self.object_retention.set(object_retention);
+    }
+
+    async fn sweep_periodically(snapshots: Weak<Self>) {
+        let mut interval = tokio::time::interval(SWEEP_PERIOD);
         loop {
             interval.tick().await;
             let Some(snapshots) = snapshots.upgrade() else {
@@ -94,7 +141,7 @@ impl PageSnapshots {
         }
     }
 
-    /// The snapshot `requested` names if it is still kept, otherwise a new
+    /// The snapshot `requested` names if it is still kept, otherwise a
     /// snapshot of the latest checkpoint indexed in `watermark`'s database.
     pub(crate) fn acquire(
         &self,
@@ -103,16 +150,28 @@ impl PageSnapshots {
     ) -> Result<PageSnapshot, TypedStoreError> {
         let now = Instant::now();
         if let Some(requested) = requested {
-            if let Some(kept) = self.kept_snapshot(requested, now) {
-                self.metrics.requests.with_label_values(&["reused"]).inc();
-                return Ok(PageSnapshot {
-                    snapshot: kept,
-                    reference: Some(requested),
-                });
+            if requested.node == self.node {
+                if let Some(page) = self.kept_page(requested.checkpoint, now) {
+                    self.metrics.requests.with_label_values(&["reused"]).inc();
+                    return Ok(page);
+                }
             }
             self.metrics.requests.with_label_values(&["expired"]).inc();
         }
 
+        if let Some(checkpoint) = watermark.get(&())? {
+            if let Some(page) = self.kept_page(checkpoint, now) {
+                self.metrics.requests.with_label_values(&["shared"]).inc();
+                return Ok(page);
+            }
+        }
+
+        // Taken before the snapshot, so that no bucket holding a version the
+        // snapshot's rows name is dropped in between.
+        let object_retention = self
+            .object_retention
+            .get()
+            .map(|object_retention| Arc::new(object_retention.retain()));
         let snapshot = Arc::new(self.db.shared_snapshot());
         // Every checkpoint's index rows are written in one batch together
         // with the watermark, so the snapshot holds exactly the checkpoints
@@ -121,45 +180,42 @@ impl PageSnapshots {
             return Ok(PageSnapshot {
                 snapshot,
                 reference: None,
+                object_retention,
             });
-        };
-        let reference = PageSnapshotRef {
-            node: self.node,
-            checkpoint,
         };
 
         let mut kept = self.kept.lock();
+        // Another query may have taken one since the watermark was read.
         if let Some(existing) = kept.get(&checkpoint) {
-            self.metrics.requests.with_label_values(&["shared"]).inc();
-            return Ok(PageSnapshot {
-                snapshot: existing.snapshot.clone(),
-                reference: Some(reference),
-            });
+            if now < self.expires_at(existing) {
+                self.metrics.requests.with_label_values(&["shared"]).inc();
+                return Ok(self.page_of(checkpoint, existing));
+            }
         }
-        if kept.len() >= self.max_snapshots {
+        if !kept.contains_key(&checkpoint) && kept.len() >= self.max_snapshots {
             self.drop_expired_locked(&mut kept, now);
             if kept.len() >= self.max_snapshots {
                 self.metrics.requests.with_label_values(&["full"]).inc();
                 return Ok(PageSnapshot {
                     snapshot,
                     reference: None,
+                    object_retention,
                 });
             }
         }
         self.metrics.requests.with_label_values(&["taken"]).inc();
-        kept.insert(
-            checkpoint,
-            KeptSnapshot {
-                snapshot: snapshot.clone(),
-                taken: now,
-                extended: now,
-            },
-        );
-        self.metrics.kept.set(kept.len() as i64);
-        Ok(PageSnapshot {
+        let new = KeptSnapshot {
             snapshot,
-            reference: Some(reference),
-        })
+            object_retention,
+            taken: now,
+            extended: None,
+        };
+        let page = self.page_of(checkpoint, &new);
+        if let Some(replaced) = kept.insert(checkpoint, new) {
+            self.record_dropped(&replaced);
+        }
+        self.metrics.kept.set(kept.len() as i64);
+        Ok(page)
     }
 
     /// Keeps `reference`'s snapshot for another idle timeout, up to its
@@ -172,26 +228,42 @@ impl PageSnapshots {
         let mut kept = self.kept.lock();
         if let Some(kept) = kept.get_mut(&reference.checkpoint) {
             if now < self.expires_at(kept) {
-                kept.extended = now;
+                kept.extended = Some(now);
             }
         }
     }
 
-    fn kept_snapshot(
+    fn kept_page(
         &self,
-        reference: PageSnapshotRef,
+        checkpoint: CheckpointSequenceNumber,
         now: Instant,
-    ) -> Option<Arc<SharedDbSnapshot>> {
-        if reference.node != self.node {
-            return None;
-        }
+    ) -> Option<PageSnapshot> {
         let kept = self.kept.lock();
-        let kept = kept.get(&reference.checkpoint)?;
-        (now < self.expires_at(kept)).then(|| kept.snapshot.clone())
+        let kept = kept.get(&checkpoint)?;
+        (now < self.expires_at(kept)).then(|| self.page_of(checkpoint, kept))
+    }
+
+    fn page_of(&self, checkpoint: CheckpointSequenceNumber, kept: &KeptSnapshot) -> PageSnapshot {
+        PageSnapshot {
+            snapshot: kept.snapshot.clone(),
+            reference: Some(PageSnapshotRef {
+                node: self.node,
+                checkpoint,
+            }),
+            object_retention: kept.object_retention.clone(),
+        }
     }
 
     fn expires_at(&self, kept: &KeptSnapshot) -> Instant {
-        (kept.extended + self.idle_timeout).min(kept.taken + self.max_lifetime)
+        (kept.extended.unwrap_or(kept.taken) + self.idle_timeout)
+            .min(kept.taken + self.max_lifetime)
+    }
+
+    /// Whether `kept` has expired, or no next page followed a page that read
+    /// it and no page reads it any more.
+    fn is_done(&self, kept: &KeptSnapshot, now: Instant) -> bool {
+        now >= self.expires_at(kept)
+            || (kept.extended.is_none() && Arc::strong_count(&kept.snapshot) == 1)
     }
 
     fn drop_expired(&self, now: Instant) {
@@ -206,15 +278,21 @@ impl PageSnapshots {
         now: Instant,
     ) {
         kept.retain(|_, snapshot| {
-            let keep = now < self.expires_at(snapshot);
-            if !keep {
-                self.metrics
-                    .used_for
-                    .observe((snapshot.extended - snapshot.taken).as_secs_f64());
+            let done = self.is_done(snapshot, now);
+            if done {
+                self.record_dropped(snapshot);
             }
-            keep
+            !done
         });
         self.metrics.kept.set(kept.len() as i64);
+    }
+
+    fn record_dropped(&self, kept: &KeptSnapshot) {
+        if let Some(extended) = kept.extended {
+            self.metrics
+                .used_for
+                .observe((extended - kept.taken).as_secs_f64());
+        }
     }
 
     #[cfg(test)]
@@ -238,7 +316,7 @@ impl PageSnapshotMetrics {
                 registry;
                 MetricLevel::Info,
             )
-            .unwrap(),
+            .expect("page snapshot metrics are registered once per registry"),
             requests: register_int_counter_vec_with_registry!(
                 "rpc_index_page_snapshot_requests",
                 "Pages of paginated queries by the snapshot they read from: `reused` the one \
@@ -249,15 +327,15 @@ impl PageSnapshotMetrics {
                 registry;
                 MetricLevel::Info,
             )
-            .unwrap(),
+            .expect("page snapshot metrics are registered once per registry"),
             used_for: register_histogram_with_registry!(
                 "rpc_index_page_snapshot_used_seconds",
-                "How long after it was taken a dropped page snapshot was last extended",
+                "How long after it was taken a dropped page snapshot was last read by a page followed by another one",
                 vec![0.0, 1.0, 5.0, 10.0, 30.0, 60.0, 120.0, 180.0, 240.0, 300.0, 600.0],
                 registry;
                 MetricLevel::Info,
             )
-            .unwrap(),
+            .expect("page snapshot metrics are registered once per registry"),
         }
     }
 }

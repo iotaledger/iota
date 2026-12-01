@@ -14,7 +14,7 @@ use iota_grpc_types::{
 };
 use iota_node_storage::PageIter;
 use iota_sdk_types::{ObjectId, TypeTag};
-use iota_types::{dynamic_field::visitor as DFV, storage::PageSnapshotRef};
+use iota_types::{dynamic_field::visitor as DFV, object::Object, storage::PageSnapshotRef};
 use prost::Message;
 use serde::{Deserialize, Serialize};
 
@@ -91,9 +91,18 @@ fn get_dynamic_field(
     // `field_object` — so clients see every item and can detect partial data
     // from the absence of the fields they asked for.
     if load_field {
+        let Some(field_object) = reader.get_object(field_id).map_err(RpcError::from)? else {
+            // Removed since the snapshot the page reads was taken, so it has
+            // nothing left to show.
+            tracing::debug!(
+                "dynamic field object {field_id} referenced by index but not found in object store"
+            );
+            return Ok(None);
+        };
         if let Err(e) = load_dynamic_field(
             reader,
             field_id,
+            &field_object,
             max_json_move_value_size,
             read_mask,
             &mut message,
@@ -107,24 +116,19 @@ fn get_dynamic_field(
     Ok(Some(message))
 }
 
-/// Load the field object and populate fields based on the read mask.
+/// Populate fields from `field_object`, the object of the field `field_id`,
+/// based on the read mask.
 ///
 /// Populates: `kind`, `name`, `json_name`, `value`, `value_type`, `child_id`,
 /// `field_object`, `child_object`.
 fn load_dynamic_field(
     reader: &Arc<GrpcReader>,
     field_id: &ObjectId,
+    field_object: &Object,
     max_json_move_value_size: usize,
     read_mask: &FieldMaskTree,
     message: &mut DynamicField,
 ) -> Result<(), RpcError> {
-    let Some(field_object) = reader.get_object(field_id).map_err(RpcError::from)? else {
-        tracing::debug!(
-            "dynamic field object {field_id} referenced by index but not found in object store"
-        );
-        return Ok(());
-    };
-
     let Some(move_object) = field_object.data.as_opt_struct() else {
         return Ok(());
     };
