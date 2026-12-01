@@ -165,7 +165,7 @@ policy-config:
 A forwarder in the list gets one thing: the fullnode reads the user from the header of its requests. Its own requests are those of a client like any other. So you can list a service before it names its users. Until it does, its users share its limits, as they did before.
 
 - **A request that the forwarder sends for itself** has no header. The fullnode decides it as for any client: the access rules, then the blocklist, then the default action. The policies count it, and the simulation gas limit applies to it. Under `default: deny` the forwarder needs an allow rule for these requests, such as the checkpoint reads of an indexer.
-- **A request whose header names no user** is the forwarder's own as well: the header is there more than once, or its value is not an IP address or names an address that the fullnode does not take as a user (see below). The fullnode decides it as for any client.
+- **A request whose header names no user**: the header is there more than once, or its value is not an IP address or names an address that the fullnode does not take as a user (see below). The fullnode refuses it before the access rules, so no allow rule of the forwarder serves it. No policy counts it, so it blocks no one. `traffic_control_forwarder_requests_naming_no_user` counts these requests. Under dry run the fullnode serves it as the request of a client with no address.
 - **A request that names a user**: a deny rule that decides for the forwarder refuses it. So does a block of the forwarder, unless an allow rule decides for the forwarder. Otherwise the request is the user's. The access rules, the default action, the blocklist, the spam and error policies and the simulation gas limit apply to the user as to a direct client. An allow rule of the forwarder gives its users nothing. `traffic_control_forwarded_requests` counts these requests.
 - Under dry run the fullnode counts a refusal once, and serves the request.
 - To stop a forwarder while the node runs, add a deny rule for it, or block it through the admin API. A deny rule for a wider network, such as `10.0.0.0/8`, also stops it, unless an allow rule for the forwarder decides. The list of forwarders changes only with the configuration.
@@ -181,7 +181,7 @@ The list:
 The header:
 
 - The fullnode does not take an address that the forwarders list matches, or an unspecified address (`0.0.0.0` or `::`), as a user. This holds also for the IPv4-mapped IPv6 form of the address.
-- When a forwarder sends the header, but the header names no one IP address or names such an address, the fullnode logs a warning on every such request. A request with no header logs nothing.
+- When a forwarder sends the header, but the header names no one IP address or names such an address, the fullnode refuses the request and logs a warning that shows the header, on every such request. A request with no header logs nothing.
 - The fullnode ignores the header from every other client.
 - The fullnode trusts the header by the IP address of the forwarder alone. With `client-id-source: socket-addr`, the forwarder must connect to the fullnode directly, or through a proxy that keeps the address of the forwarder.
 - With `client-id-source: x-forwarded-for`, the forwarders match the client that the `x-forwarded-for` header names, and the node logs a warning at startup. The forwarder must then reach the fullnode through the proxy. A client that reaches the node port directly writes the whole header, so it can name a forwarder, and then name any user, also one that an allow rule serves.
@@ -189,7 +189,7 @@ The header:
 GraphQL and the indexer:
 
 - They name the address that connects to them. They send it to the fullnode they call, whether or not that fullnode lists them.
-- A proxy or a load balancer in front of GraphQL or the indexer is not supported together with traffic control. The service then names the proxy, not the user, so all users behind the proxy share one client.
+- A proxy or a load balancer in front of GraphQL or the indexer is not supported together with traffic control. The service then names the proxy, not the user. When the fullnode lists the address of the proxy as a forwarder, as for a proxy on the host of a service that reaches the fullnode over loopback, the fullnode refuses every request through the proxy. Otherwise all users behind the proxy share one client.
 - When the fullnode refuses a call of the indexer (`RESOURCE_EXHAUSTED`), the indexer answers with the `ServerIsBusy` error code (-32009) and the message of the fullnode. This holds for every call of the indexer to the fullnode. GraphQL answers a refused call with the code `TOO_MANY_REQUESTS` and the message of the fullnode.
 
 `iota-tool admin traffic-control access-rules list` and `GET /traffic-control/access-rules` show the forwarders. They are set in the configuration only.
