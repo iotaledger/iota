@@ -1593,10 +1593,12 @@ mod tests {
 
         block_traffic_control_client_response(&state, query("/?client=192.0.2.1&ttl_sec=60"));
         assert!(!served());
-        // An allow rule wins over the block.
+        // An allow rule lifts the block, so the client stays served without it.
         add_traffic_control_access_rule_response(&state, query("/?list=allow&client=192.0.2.1"));
         assert!(served());
         remove_traffic_control_access_rule_response(&state, query("/?list=allow&client=192.0.2.1"));
+        assert!(served());
+        block_traffic_control_client_response(&state, query("/?client=192.0.2.1&ttl_sec=60"));
         assert!(!served());
         unblock_traffic_control_client_response(&state, query("/?client=192.0.2.1"));
         assert!(served());
