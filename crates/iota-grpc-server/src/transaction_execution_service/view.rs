@@ -40,6 +40,7 @@ use super::CommandOutputsReadSource;
 use crate::{
     error::RpcError,
     merge::Merge,
+    traffic_control::TallyHandle,
     types::GrpcReader,
     utils::{quote_filter_input, shorten_parse_error},
     validation::validate_read_mask,
@@ -63,6 +64,7 @@ use crate::{
 pub async fn view_function_calls(
     reader: &Arc<GrpcReader>,
     executor: &Arc<dyn TransactionExecutor>,
+    tally_handle: Option<&TallyHandle>,
     build_client: &NodeTransactionBuilderLedgerClient,
     config: &iota_config::node::GrpcApiConfig,
     request: ViewFunctionCallsRequest,
@@ -91,6 +93,18 @@ pub async fn view_function_calls(
             Ok(r) => r,
             Err(error) => ViewFunctionCallResult::default().with_error(error.into_status_proto()),
         };
+        // Each item is invisible to the transport-level traffic control: tally
+        // each one as it ends, so that a batch is charged per item, its per-item
+        // errors feed the error policy, and the items that ended count also when
+        // the request is cut short.
+        if let Some(tally_handle) = tally_handle {
+            tally_handle.tally_item(match &result.result {
+                Some(super::view_function_call_result::Result::Error(error)) => {
+                    Code::from(error.code)
+                }
+                _ => Code::Ok,
+            });
+        }
         call_results.push(result);
     }
 
