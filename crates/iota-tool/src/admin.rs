@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use comfy_table::Table;
-use iota_config::node::default_admin_interface_address;
+use iota_config::{Config, NodeConfig, node::default_admin_interface_address};
 use iota_traffic_controller::canonical_access_rules;
 use iota_types::traffic_control::{
     AccessRuleChangeQuery, AccessRuleList, AccessRules, BlockedClients, BlocklistQuery,
@@ -34,9 +34,11 @@ const SAVE_HINT: &str = "Run `iota-tool admin traffic-control save --config <fil
 #[derive(Debug, Parser)]
 pub struct AdminCommand {
     /// The admin API of the node: its `admin-interface-address`, such as
-    /// `127.0.0.1:1337`, or a URL.
-    #[arg(long, default_value_t = default_admin_interface_address().to_string(), global = true)]
-    admin_url: String,
+    /// `127.0.0.1:1337`, or a URL. Without it, `save` calls the
+    /// `admin-interface-address` of its `--config`, and the other commands
+    /// call `127.0.0.1:1337`.
+    #[arg(long, global = true)]
+    admin_url: Option<String>,
     /// Print JSON, for scripts: what the node answers to a read, the settings
     /// in force for `set`, and `{"answer": ...}` for the other changes. `save`
     /// always prints text.
@@ -98,10 +100,12 @@ enum TrafficControlCommand {
     },
     /// Write the settings in force to the `policy-config` of a node config
     /// file, which the node reads at its next start. Shows the change and
-    /// asks to confirm it. The file is written again as a whole, so its
-    /// comments are lost.
+    /// asks to confirm it. Refuses a config with which the node would not
+    /// start, or in which a setting other than `policy-config` would change.
+    /// The file is written again as a whole, so its comments are lost.
     Save {
-        /// The node config file.
+        /// The node config file. Without `--admin-url`, the settings are read
+        /// from the node at its `admin-interface-address`.
         #[arg(long)]
         config: PathBuf,
         /// Write the new config to this file instead, and leave `--config` as
@@ -228,13 +232,32 @@ impl AdminCommand {
     }
 
     async fn run(self, output: &mut Output<'_>, confirm: AskOperator<'_>) -> Result<()> {
-        let admin_api = AdminClient::new(&self.admin_url)?;
         let AdminSubcommand::TrafficControl(command) = self.command;
+        let admin_url = match self.admin_url {
+            Some(admin_url) => admin_url,
+            None => command.default_admin_url()?,
+        };
+        let admin_api = AdminClient::new(&admin_url)?;
         command.run(&admin_api, output, confirm).await
     }
 }
 
 impl TrafficControlCommand {
+    /// The admin API that the command calls without `--admin-url`: the
+    /// `admin-interface-address` of the node config of `save`, and the
+    /// default admin address of a node for the other commands.
+    fn default_admin_url(&self) -> Result<String> {
+        let address = match self {
+            Self::Save { config, .. } => {
+                NodeConfig::load(config)
+                    .with_context(|| format!("cannot load the node config {}", config.display()))?
+                    .admin_interface_address
+            }
+            _ => default_admin_interface_address(),
+        };
+        Ok(address.to_string())
+    }
+
     async fn run(
         self,
         admin_api: &AdminClient,
@@ -405,10 +428,11 @@ fn parse_policy_config_without_loss(policy: serde_json::Value) -> Result<PolicyC
 /// Writes `policy`, the `policy-config` the node holds, to the node config
 /// file at `path`, once the operator confirmed the change it shows. Keeps the
 /// old file next to it, as `<file>.<unix seconds>.bak`. With `output_path`,
-/// writes the new config there instead and leaves `path` as it is. The new
-/// file keeps the mode and, where it may, the owner and the group of the old
-/// one, with a warning where it cannot, and a symbolic link to the file stays
-/// one.
+/// writes the new config there instead and leaves `path` as it is. Fails
+/// when the node would not start with the new config, or would read a
+/// setting other than `policy-config` differently. The new file keeps the
+/// mode and, where it may, the owner and the group of the old one, with a
+/// warning where it cannot, and a symbolic link to the file stays one.
 fn save(
     path: &Path,
     output_path: Option<&Path>,
@@ -469,6 +493,8 @@ impl PolicyConfigChange {
     /// The change that puts `policy` into `old_config`, the text of the node
     /// config at `path`, or `None` when the config already means the same.
     fn new(path: &Path, old_config: &str, policy: &PolicyConfig) -> Result<Option<Self>> {
+        let old_node_config: NodeConfig = serde_yaml::from_str(old_config)
+            .with_context(|| format!("cannot load the node config {}", path.display()))?;
         let mut config: serde_yaml::Value = serde_yaml::from_str(old_config)
             .with_context(|| format!("{} is not YAML", path.display()))?;
         let mapping = config
@@ -481,9 +507,11 @@ impl PolicyConfigChange {
             return Ok(None);
         }
         mapping.insert(key, policy.clone());
+        let new_config = serde_yaml::to_string(&config)?;
+        check_new_node_config(path, old_config, &old_node_config, &new_config)?;
         Ok(Some(Self {
             old_config: old_config.to_string(),
-            new_config: serde_yaml::to_string(&config)?,
+            new_config,
             old_policy_config: old_policy
                 .as_ref()
                 .map(serde_yaml::to_string)
@@ -517,6 +545,46 @@ impl PolicyConfigChange {
         )?;
         Ok(())
     }
+}
+
+/// Fails when the node would not start with `new_config`, or would read a
+/// setting other than `policy-config` differently than in `old_config`, which
+/// loads as `old_node_config`. Both are texts of the node config at `path`.
+fn check_new_node_config(
+    path: &Path,
+    old_config: &str,
+    old_node_config: &NodeConfig,
+    new_config: &str,
+) -> Result<()> {
+    let name = path.display();
+    let new_node_config: NodeConfig = serde_yaml::from_str(new_config)
+        .with_context(|| format!("the node cannot load the new config of {name}"))?;
+    new_node_config.validate().with_context(|| {
+        format!(
+            "the node would not start with the new config of {name}; check that the admin API \
+             is that of the node of this config"
+        )
+    })?;
+    let file: serde_yaml::Mapping = serde_yaml::from_str(old_config)?;
+    let old_node_config = serde_yaml::to_value(old_node_config)?;
+    let new_node_config = serde_yaml::to_value(new_node_config)?;
+    // Only the settings that the file holds: one that it leaves out takes its
+    // default in both configs, and some defaults, such as the key pairs, are
+    // random.
+    for (key, _) in file
+        .iter()
+        .filter(|(key, _)| key.as_str() != Some("policy-config"))
+    {
+        if old_node_config.get(key) != new_node_config.get(key) {
+            bail!(
+                "writing {name} again changes how the node reads {}, not only policy-config; \
+                 change the policy-config of the file by hand",
+                key.as_str()
+                    .map_or_else(|| format!("{key:?}"), str::to_string)
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Writes the new config of `change` to `output_path`, or, without it, over
@@ -957,11 +1025,11 @@ mod tests {
         response::Response,
         routing::{get, post},
     };
-    use iota_config::{Config, NodeConfig};
     use iota_core::authority::{AuthorityState, test_authority_builder::TestAuthorityBuilder};
     use iota_node::admin::traffic_control_router;
     use iota_types::traffic_control::{
-        ClientGasBalance, DEFAULT_DENY_WARNING, SimulationGasLimitStatus, Weight,
+        ClientGasBalance, DEFAULT_DENY_WARNING, SimulationGasLimitConfig, SimulationGasLimitStatus,
+        Weight,
     };
 
     use super::*;
@@ -1079,7 +1147,15 @@ mod tests {
     }
 
     async fn run_asking(url: &str, args: &[&str], confirm: AskOperator<'_>) -> Result<Printed> {
-        let mut argv = vec!["admin", "--admin-url", url];
+        let mut argv = vec!["--admin-url", url];
+        argv.extend_from_slice(args);
+        run_admin_command(&argv, confirm).await
+    }
+
+    /// Runs `iota-tool admin` with `args`, and answers what the command asks
+    /// with `confirm`.
+    async fn run_admin_command(args: &[&str], confirm: AskOperator<'_>) -> Result<Printed> {
+        let mut argv = vec!["admin"];
         argv.extend_from_slice(args);
         let command = AdminCommand::try_parse_from(argv)?;
         let (mut out, mut notes) = (Vec::new(), Vec::new());
@@ -1505,8 +1581,10 @@ mod tests {
     #[test]
     fn the_admin_url_is_by_default_the_default_admin_address_of_a_node() {
         let command = AdminCommand::try_parse_from(["admin", "traffic-control", "status"]).unwrap();
+        assert_eq!(command.admin_url, None);
+        let AdminSubcommand::TrafficControl(command) = command.command;
         assert_eq!(
-            command.admin_url,
+            command.default_admin_url().unwrap(),
             default_admin_interface_address().to_string()
         );
     }
@@ -1969,6 +2047,106 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             FULLNODE_CONFIG_TEMPLATE
         );
+    }
+
+    #[tokio::test]
+    async fn save_without_an_admin_url_reads_the_node_at_the_admin_address_of_its_config() {
+        let node = start_admin_server(policy()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fullnode.yaml");
+        let address = node.url.trim_start_matches("http://");
+        std::fs::write(
+            &path,
+            format!("{FULLNODE_CONFIG_TEMPLATE}\nadmin-interface-address: \"{address}\"\n"),
+        )
+        .unwrap();
+
+        run_admin_command(
+            &[
+                "traffic-control",
+                "save",
+                "--config",
+                path.to_str().unwrap(),
+                "--yes",
+            ],
+            &|question: &str| panic!("the command asked {question:?}"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(node.requests(), ["GET /traffic-control/config?"]);
+        assert_eq!(
+            load(&path).policy_config.unwrap().access_rules,
+            policy().access_rules
+        );
+    }
+
+    #[tokio::test]
+    async fn save_refuses_a_config_with_which_the_node_would_not_start() {
+        let node = start_admin_server(PolicyConfig {
+            simulation_gas_limit: Some(SimulationGasLimitConfig {
+                gas_per_sec: 1_000_000,
+                burst_gas: 20_000_000,
+            }),
+            ..policy()
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("validator.yaml");
+        let validator_config = format!(
+            "{FULLNODE_CONFIG_TEMPLATE}\nconsensus-config:\n  db-path: /opt/iota/db/consensus_db\n"
+        );
+        std::fs::write(&path, &validator_config).unwrap();
+        assert!(load(&path).is_validator());
+
+        let error = run(
+            &node.url,
+            &[
+                "traffic-control",
+                "save",
+                "--config",
+                path.to_str().unwrap(),
+                "--yes",
+            ],
+        )
+        .await
+        .err()
+        .unwrap();
+        let error = format!("{error:#}");
+        assert!(error.contains("the node would not start"), "{error}");
+        assert!(error.contains("validators serve no simulations"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), validator_config);
+        assert_eq!(find_backups(dir.path()), Vec::<PathBuf>::new());
+    }
+
+    #[tokio::test]
+    async fn save_refuses_a_config_in_which_another_setting_would_change() {
+        let node = start_admin_server(policy()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fullnode.yaml");
+        // The plain scalar `1.10` reads as the path `1.10`, and is written
+        // again as the number `1.1`.
+        let config = FULLNODE_CONFIG_TEMPLATE
+            .replace("db-path: \"/opt/iota/db/authorities_db\"", "db-path: 1.10");
+        assert_ne!(config, FULLNODE_CONFIG_TEMPLATE);
+        std::fs::write(&path, &config).unwrap();
+        assert_eq!(load(&path).db_path, PathBuf::from("1.10"));
+
+        let error = run(
+            &node.url,
+            &[
+                "traffic-control",
+                "save",
+                "--config",
+                path.to_str().unwrap(),
+                "--yes",
+            ],
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("db-path"), "{error:#}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), config);
+        assert_eq!(find_backups(dir.path()), Vec::<PathBuf>::new());
     }
 
     #[tokio::test]
