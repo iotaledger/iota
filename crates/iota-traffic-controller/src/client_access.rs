@@ -64,6 +64,18 @@ struct Block {
 }
 
 impl Block {
+    /// The reason that the admin API shows: `manual` while an operator's
+    /// block is part of this block, also after a breach extended it, since it
+    /// then acts as a manual block. Otherwise the reason of the block that
+    /// sets the expiration.
+    fn listed_reason(&self) -> BlockReason {
+        if self.manual {
+            BlockReason::Manual
+        } else {
+            self.reason
+        }
+    }
+
     /// Whether the block needs a block log line: none was logged, or a manual
     /// block outlasts the logged one, so that the firewall keeps its ban as
     /// long. A breach that outlasts the logged block does not, since it can
@@ -273,7 +285,7 @@ impl Blocklist {
         self.describe(
             client,
             proxied,
-            block.reason,
+            block.listed_reason(),
             block.expiration,
             SystemTime::now(),
         )
@@ -461,7 +473,10 @@ impl Blocklist {
             let mut blocks_in_map = map
                 .iter()
                 .filter(|entry| now < entry.value().expiration)
-                .map(|entry| (*entry.key(), entry.value().reason, entry.value().expiration))
+                .map(|entry| {
+                    let block = entry.value();
+                    (*entry.key(), block.listed_reason(), block.expiration)
+                })
                 .collect::<Vec<_>>();
             blocks_in_map.sort_unstable_by_key(|(client, ..)| *client);
             blocks.extend(
@@ -2462,9 +2477,8 @@ mod tests {
         );
     }
 
-    /// A block keeps one reason, the one of the block that sets its
-    /// expiration. A manual block that a breach extends still refuses the
-    /// users of the forwarder, until an unblock.
+    /// A manual block that a breach extends is still listed as manual, and
+    /// still refuses the users of the forwarder, until an unblock.
     #[tokio::test]
     async fn a_manual_block_of_a_forwarder_that_a_breach_extends_still_refuses_its_users() {
         let manager = manager(with_forwarders(&["10.0.0.5"]));
@@ -2472,7 +2486,7 @@ mod tests {
         manager.block_manually(IpNet::from(forwarder), 60).unwrap();
         // The breach blocks for the connection TTL, 120 seconds.
         manager.block_client(forwarder, BlockReason::Spam);
-        assert_eq!(manager.blocklist(10).clients[0].reason, BlockReason::Spam);
+        assert_eq!(manager.blocklist(10).clients[0].reason, BlockReason::Manual);
         assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Refused);
         assert_eq!(
             forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
