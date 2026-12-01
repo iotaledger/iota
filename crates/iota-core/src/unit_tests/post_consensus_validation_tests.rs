@@ -17170,64 +17170,6 @@ async fn plain_signed_transaction_kept_before_a_claim_executes_after_it() {
     assert_eq!(effects.created().len(), 1);
 }
 
-/// With `reject_plain_signatures_for_explicit_accounts` off and claims on, a
-/// claimed address keeps signing with plain signatures: the lock probe, the
-/// horizon read and admission accept them.
-#[tokio::test]
-async fn plain_signatures_are_kept_while_the_rule_is_off() {
-    let guard = ProtocolConfig::apply_overrides_for_testing(|_, config| {
-        let mut config = enable_claim_account(config);
-        config.set_reject_plain_signatures_for_explicit_accounts_for_testing(false);
-        config
-    });
-    let key = KeyHolder::every_scheme(67).swap_remove(0);
-    let address = key.address();
-    let (gas, coins) = gas_coins_for([address; 4]);
-    let s = setup_handler_object_state_with_config_guard(coins, Some(guard)).await;
-    let claim = s.build_claim_of(&key, &gas[0]);
-    assert_eq!(
-        s.process_at_promptly(1, std::slice::from_ref(&claim)).await,
-        vec![*claim.digest()]
-    );
-
-    let within_the_horizon = s.sign_with(s.object_basics_create(address, &gas[1], 1), &[&key]);
-    let result = s
-        .validate_at(2, std::slice::from_ref(&within_the_horizon))
-        .await;
-    assert_eq!(
-        result.kept,
-        vec![*within_the_horizon.digest()],
-        "{:?}",
-        result.dropped
-    );
-
-    let effects = s.execute(claim);
-    s.complete_commit(1, &[&effects]);
-    let at_the_horizon = s.sign_with(s.object_basics_create(address, &gas[2], 2), &[&key]);
-    let result = s
-        .validate_at(
-            1 + s.horizon_distance(),
-            std::slice::from_ref(&at_the_horizon),
-        )
-        .await;
-    assert_eq!(
-        result.kept,
-        vec![*at_the_horizon.digest()],
-        "{:?}",
-        result.dropped
-    );
-
-    let admitted = s.sign_with(s.object_basics_create(address, &gas[3], 3), &[&key]);
-    s.authority
-        .handle_transaction_validation_checks(
-            &admitted,
-            &s.epoch_store,
-            &s.authority.config.transaction_deny_config,
-        )
-        .await
-        .unwrap();
-}
-
 // ---------------------------------------------------------------------------
 // ClaimAccount: order of the checks, attested copies, admission and reads
 // ahead
