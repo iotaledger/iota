@@ -1090,6 +1090,48 @@ async fn a_denied_user_of_a_forwarder_is_refused_and_its_other_users_are_served(
         .expect("another user of the forwarder is served");
 }
 
+/// With `client-id-source: x-forwarded-for`, the forwarder is the client that
+/// the x-forwarded-for header names, not the address of the connection.
+#[tokio::test]
+async fn a_forwarder_is_the_client_that_x_forwarded_for_names() {
+    const FORWARDER: &str = "198.51.100.5";
+    let handle = server_with_policy(
+        PolicyConfig {
+            client_id_source: ClientIdSource::XForwardedFor(1),
+            access_rules: AccessRules {
+                deny: vec!["203.0.113.7".to_string()],
+                forwarders: vec![FORWARDER.to_string()],
+                ..Default::default()
+            },
+            dry_run: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    let mut client = LedgerServiceClient::new(connect(&handle).await);
+    let request = |client: &str, user: &str| {
+        let mut request = with_header("x-forwarded-for", client, get_objects_batch(1));
+        request
+            .metadata_mut()
+            .insert(FORWARDED_CLIENT_IP_HEADER, user.parse().unwrap());
+        request
+    };
+    assert_client_blocked(1, || {
+        let mut client = client.clone();
+        async move { client.get_objects(request(FORWARDER, "203.0.113.7")).await }
+    })
+    .await;
+    client
+        .get_objects(request(FORWARDER, "203.0.113.8"))
+        .await
+        .expect("another user of the forwarder is served");
+    client
+        .get_objects(request("198.51.100.6", "203.0.113.7"))
+        .await
+        .expect("a client that is no forwarder names nobody");
+}
+
 /// A deny rule of a forwarder refuses its requests also when they name a
 /// user.
 #[tokio::test]
