@@ -501,11 +501,11 @@ impl PolicyConfigChange {
             .as_mapping_mut()
             .with_context(|| format!("{} is not a node config", path.display()))?;
         let key = serde_yaml::Value::from("policy-config");
-        let policy = serde_yaml::to_value(policy)?;
-        let old_policy = mapping.get(&key).cloned();
-        if same_policy(old_policy.as_ref(), &policy) {
+        if same_policy(old_node_config.policy_config.as_ref(), policy) {
             return Ok(None);
         }
+        let policy = serde_yaml::to_value(policy)?;
+        let old_policy = mapping.get(&key).cloned();
         mapping.insert(key, policy.clone());
         let new_config = serde_yaml::to_string(&config)?;
         check_new_node_config(path, old_config, &old_node_config, &new_config)?;
@@ -632,23 +632,19 @@ fn write_output(path: &Path, output_path: &Path, config: &str, out: &mut dyn Wri
     Ok(())
 }
 
-/// Whether the `policy-config` a file holds, or the default it takes when it
-/// holds none, means the same as `policy`. Access rules that mean the same,
-/// such as `203.0.113.7` and `203.0.113.7/32`, count as the same.
-fn same_policy(old: Option<&serde_yaml::Value>, policy: &serde_yaml::Value) -> bool {
-    let old = match old {
-        Some(old) => serde_yaml::from_value::<Option<PolicyConfig>>(old.clone()),
-        None => Ok(Some(PolicyConfig::default_dos_protection_policy())),
-    };
-    let (Ok(Some(old)), Ok(new)) = (old, serde_yaml::from_value::<PolicyConfig>(policy.clone()))
-    else {
+/// Whether `old`, the `policy-config` that the node loads from a config
+/// file, means the same as `policy`. Access rules that mean the same, such as
+/// `203.0.113.7` and `203.0.113.7/32`, count as the same.
+fn same_policy(old: Option<&PolicyConfig>, policy: &PolicyConfig) -> bool {
+    let Some(old) = old else {
         return false;
     };
-    let with_canonical_rules = |mut policy: PolicyConfig| {
+    let with_canonical_rules = |policy: &PolicyConfig| {
+        let mut policy = policy.clone();
         policy.access_rules = canonical_access_rules(&policy.access_rules).ok()?;
         serde_yaml::to_value(policy).ok()
     };
-    with_canonical_rules(old).is_some_and(|old| with_canonical_rules(new) == Some(old))
+    with_canonical_rules(old).is_some_and(|old| with_canonical_rules(policy) == Some(old))
 }
 
 /// Writes `old`, the contents of `path`, to a new file next to it,
@@ -2233,11 +2229,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fullnode.yaml");
         std::fs::write(&path, FULLNODE_CONFIG_TEMPLATE).unwrap();
+        // The config holds no policy-config, so the node runs the default.
+        let in_force = load(&path).policy_config.unwrap();
         let mut out = Vec::new();
         save(
             &path,
             None,
-            &PolicyConfig::default_dos_protection_policy(),
+            &in_force,
             SKIP_THE_QUESTION,
             &mut out,
             &|_: &str| Ok(true),
