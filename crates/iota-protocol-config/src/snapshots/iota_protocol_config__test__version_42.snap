@@ -420,3 +420,4 @@ public_key_verify_personal_message_signature_impl_sig_cost_per_byte: 2
 tx_context_chain_identifier_cost_base: 30
 claim_account_max_computation_units: 5000
 claim_account_storage_bytes_bound: 2000
+object_runtime_max_loaded_child_value_size: 5000000
