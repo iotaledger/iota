@@ -452,10 +452,11 @@ pub enum DefaultAction {
 ///
 /// `forwarders` names the services, such as GraphQL and the indexer, that
 /// call a fullnode for their own users. They name each user in the
-/// [`FORWARDED_CLIENT_IP_HEADER`] header. A deny rule or a block of the
+/// [`FORWARDED_CLIENT_IP_HEADER`] header. A deny rule or a manual block of the
 /// forwarder refuses such a request, unless an allow rule decides for the
-/// forwarder. Otherwise the fullnode takes the user as the client of the
-/// request, for the rules and every policy, and does not count the forwarder.
+/// forwarder; a block that a policy gave the forwarder does not. Otherwise
+/// the fullnode takes the user as the client of the request, for the rules
+/// and every policy, and does not count the forwarder.
 /// The header is ignored from any other client. A forwarder's request with no
 /// such header is the forwarder's own, and the fullnode checks it as the
 /// request of any client. The fullnode refuses a forwarder's request whose
