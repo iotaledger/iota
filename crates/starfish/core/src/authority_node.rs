@@ -550,7 +550,7 @@ pub(crate) mod tests {
 
     use std::{
         cmp::max,
-        collections::{BTreeMap, BTreeSet},
+        collections::{BTreeMap, BTreeSet, HashMap},
         sync::Arc,
         time::Duration,
     };
@@ -567,8 +567,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::{
         CommitConsumerMonitor, CommittedSubDag,
-        block_header::GENESIS_ROUND,
-        commit::CommitIndex,
+        block_header::{BlockRef, GENESIS_ROUND, Round},
+        commit::{CommitDigest, CommitIndex},
         storage::{Store, WriteBatch},
         transaction::{NoopTransactionVerifier, Priority},
     };
@@ -1310,6 +1310,320 @@ pub(crate) mod tests {
         (authority, receiver, consensus_consumer_monitor)
     }
 
+    const NUM_AUTHORITIES: usize = 7;
+    const COMMIT_GAP_THRESHOLD: u32 = 50;
+    const CATCH_UP_THRESHOLD: u32 = 50;
+    const SECOND_RECOVERY_THRESHOLD: u32 = 200;
+    const STABLE_WORK_DURATION: Duration = Duration::from_secs(30);
+
+    /// Authorities running with the fast commit syncer, and the commits they
+    /// output while one of them catches up.
+    struct FastSyncFixture {
+        committee: Committee,
+        keypairs: Vec<(NetworkKeyPair, ProtocolKeyPair)>,
+        protocol_config: ProtocolConfig,
+        temp_dirs: Vec<TempDir>,
+        /// `None` while the authority is stopped.
+        authorities: Vec<Option<ConsensusAuthority>>,
+        boot_counters: [u64; NUM_AUTHORITIES],
+        consumer_monitors: Vec<Arc<CommitConsumerMonitor>>,
+        output_receivers: Vec<UnboundedReceiver<CommittedSubDag>>,
+        authority_commits: Vec<HashMap<CommitIndex, (CommitDigest, BlockRef)>>,
+        last_committed_index: [CommitIndex; NUM_AUTHORITIES],
+        last_round_committed_blocks: [Round; NUM_AUTHORITIES],
+    }
+
+    impl FastSyncFixture {
+        async fn start() -> Self {
+            let db_registry = Registry::new();
+            DBMetrics::init(&db_registry);
+            let (committee, keypairs) = local_committee_and_keys(0, vec![1; NUM_AUTHORITIES]);
+            let mut fixture = Self {
+                committee,
+                keypairs,
+                protocol_config: ProtocolConfig::get_for_max_version_UNSAFE(),
+                temp_dirs: (0..NUM_AUTHORITIES)
+                    .map(|_| TempDir::new().unwrap())
+                    .collect(),
+                authorities: Vec::with_capacity(NUM_AUTHORITIES),
+                boot_counters: [0; NUM_AUTHORITIES],
+                consumer_monitors: Vec::with_capacity(NUM_AUTHORITIES),
+                output_receivers: Vec::with_capacity(NUM_AUTHORITIES),
+                authority_commits: vec![HashMap::new(); NUM_AUTHORITIES],
+                last_committed_index: [0; NUM_AUTHORITIES],
+                last_round_committed_blocks: [0; NUM_AUTHORITIES],
+            };
+            for index in 0..NUM_AUTHORITIES {
+                let (authority, receiver, monitor) = fixture.start_authority(index, 0).await;
+                fixture.authorities.push(Some(authority));
+                fixture.output_receivers.push(receiver);
+                fixture.consumer_monitors.push(monitor);
+            }
+            fixture
+        }
+
+        async fn start_authority(
+            &mut self,
+            index: usize,
+            last_processed_commit_index: CommitIndex,
+        ) -> (
+            ConsensusAuthority,
+            UnboundedReceiver<CommittedSubDag>,
+            Arc<CommitConsumerMonitor>,
+        ) {
+            let parameters = Parameters {
+                db_path: self.temp_dirs[index].path().to_path_buf(),
+                dag_state_cached_rounds: 5,
+                commit_sync_parallel_fetches: 2,
+                commit_sync_batch_size: 10,
+                commit_sync_gap_threshold: COMMIT_GAP_THRESHOLD,
+                fast_commit_sync_batch_size: 20,
+                enable_fast_commit_syncer: true,
+                sync_last_known_own_block_timeout: Duration::from_millis(2_000),
+                enable_peer_responsiveness_ranking: false,
+                ..Default::default()
+            };
+            let started = make_authority_with_params(
+                self.committee.to_authority_index(index).unwrap(),
+                &self.temp_dirs[index],
+                self.committee.clone(),
+                self.keypairs.clone(),
+                self.boot_counters[index],
+                self.protocol_config.clone(),
+                parameters,
+                last_processed_commit_index,
+            )
+            .await;
+            self.boot_counters[index] += 1;
+            started
+        }
+
+        /// Consumes the output of every running authority for `duration`.
+        async fn drain_for(&mut self, duration: Duration) {
+            let start_time = Instant::now();
+            let mut committed_index = [0; NUM_AUTHORITIES];
+            while start_time.elapsed() < duration {
+                for (index, receiver) in self.output_receivers.iter_mut().enumerate() {
+                    if self.authorities[index].is_none() {
+                        continue;
+                    }
+                    while let Ok(committed_subdag) = receiver.try_recv() {
+                        let commit_index = committed_subdag.commit_ref.index;
+                        if commit_index > committed_index[index] {
+                            committed_index[index] = commit_index;
+                            self.consumer_monitors[index].set_highest_handled_commit(commit_index);
+                        }
+                    }
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        }
+
+        async fn stop(&mut self, index: usize) {
+            self.authorities[index].take().unwrap().stop().await;
+        }
+
+        /// Restarts the stopped authority at `index` after the last commit its
+        /// consumer handled.
+        async fn restart(&mut self, index: usize) {
+            let last_processed = self.consumer_monitors[index].highest_handled_commit();
+            let (authority, receiver, monitor) = self.start_authority(index, last_processed).await;
+            self.authorities[index] = Some(authority);
+            self.output_receivers[index] = receiver;
+            self.consumer_monitors[index] = monitor;
+            self.last_committed_index[index] = 0;
+        }
+
+        /// Records the commits of every authority until the one at `index`
+        /// commits a block above the round it had reached on entry and is
+        /// within `CATCH_UP_THRESHOLD` rounds of the highest one, or until
+        /// `max_wait` passes.
+        async fn wait_until_caught_up(&mut self, index: usize, max_wait: Duration) {
+            let round_before = self.last_round_committed_blocks[index];
+            let start_time = Instant::now();
+            loop {
+                if start_time.elapsed() > max_wait {
+                    break;
+                }
+                for (receiver_index, receiver) in self.output_receivers.iter_mut().enumerate() {
+                    let deadline = Instant::now() + Duration::from_millis(25);
+                    while Instant::now() < deadline {
+                        let remaining = deadline - Instant::now();
+                        let Ok(Some(committed_subdag)) = timeout(remaining, receiver.recv()).await
+                        else {
+                            break;
+                        };
+                        for block_ref in &committed_subdag.base.committed_header_refs {
+                            if block_ref.round > GENESIS_ROUND {
+                                let author_index = block_ref.author;
+                                self.last_round_committed_blocks[author_index] = max(
+                                    self.last_round_committed_blocks[author_index],
+                                    block_ref.round,
+                                );
+                            }
+                        }
+
+                        let commit_index = committed_subdag.commit_ref.index;
+                        let commit_digest = committed_subdag.commit_ref.digest;
+                        let leader = committed_subdag.leader;
+                        self.authority_commits[receiver_index]
+                            .insert(commit_index, (commit_digest, leader));
+
+                        // A restarted authority replays commits it already handled.
+                        if commit_index > self.last_committed_index[receiver_index] {
+                            self.last_committed_index[receiver_index] = commit_index;
+                            self.consumer_monitors[receiver_index]
+                                .set_highest_handled_commit(commit_index);
+                        }
+                    }
+                }
+
+                let round = self.last_round_committed_blocks[index];
+                if round > round_before && round + CATCH_UP_THRESHOLD >= self.max_committed_round()
+                {
+                    break;
+                }
+            }
+        }
+
+        async fn stop_all(&mut self) {
+            for authority in self.authorities.iter_mut().filter_map(Option::take) {
+                authority.stop().await;
+            }
+        }
+
+        /// Highest round of a block committed by the authority at `index`.
+        fn last_committed_round(&self, index: usize) -> Round {
+            self.last_round_committed_blocks[index]
+        }
+
+        /// Highest round of a committed block of any authority.
+        fn max_committed_round(&self) -> Round {
+            *self.last_round_committed_blocks.iter().max().unwrap()
+        }
+
+        /// Asserts that all authorities that recorded a commit index agree on
+        /// its digest and leader.
+        fn assert_commit_sequences_match(&self) {
+            let authority_commits = &self.authority_commits;
+            let overall_min = authority_commits
+                .iter()
+                .filter_map(|commits| commits.keys().min())
+                .min()
+                .copied()
+                .unwrap_or(0);
+            let overall_max = authority_commits
+                .iter()
+                .filter_map(|commits| commits.keys().max())
+                .max()
+                .copied()
+                .unwrap_or(0);
+
+            let mut mismatches = Vec::new();
+            let mut mismatch_details = Vec::new();
+
+            for commit_idx in overall_min..=overall_max {
+                // Collect all (authority -> values) observations for this commit.
+                let mut commit_data: Vec<(usize, CommitDigest, BlockRef)> = Vec::new();
+                let mut missing = Vec::new();
+                for (auth_idx, commits) in authority_commits.iter().enumerate() {
+                    if let Some((digest, leader)) = commits.get(&commit_idx) {
+                        commit_data.push((auth_idx, *digest, *leader));
+                    } else {
+                        missing.push(auth_idx);
+                    }
+                }
+
+                // If fewer than 2 authorities have data for this commit index, we can't
+                // establish divergence (current test semantics). Still record missing
+                // for debugging if we later find mismatches elsewhere.
+                if commit_data.len() < 2 {
+                    continue;
+                }
+
+                // Group authorities by digest and leader for better diagnostics.
+                let mut by_digest: BTreeMap<CommitDigest, Vec<usize>> = BTreeMap::new();
+                let mut by_leader: BTreeMap<BlockRef, Vec<usize>> = BTreeMap::new();
+                for (auth_idx, digest, leader) in &commit_data {
+                    by_digest.entry(*digest).or_default().push(*auth_idx);
+                    by_leader.entry(*leader).or_default().push(*auth_idx);
+                }
+
+                // Preserve the old pairwise mismatch summarization, but also attach
+                // full observed values.
+                if commit_data.len() >= 2 {
+                    let (first_auth, first_digest, first_leader) = commit_data[0];
+                    for &(auth_idx, digest, leader) in &commit_data[1..] {
+                        if digest != first_digest {
+                            mismatches.push(format!(
+                                "Commit {commit_idx} digest mismatch: authority {first_auth} vs {auth_idx}"
+                            ));
+                        }
+                        if leader != first_leader {
+                            mismatches.push(format!(
+                                "Commit {commit_idx} leader mismatch: authority {first_auth} vs {auth_idx}"
+                            ));
+                        }
+                    }
+                }
+
+                if by_digest.len() > 1 || by_leader.len() > 1 {
+                    let mut detail = String::new();
+                    detail.push_str(&format!("Commit {commit_idx} mismatch details:\n"));
+
+                    if by_digest.len() > 1 {
+                        detail.push_str("  Digests observed:\n");
+                        for (digest, auths) in &by_digest {
+                            detail.push_str(&format!("    {digest:?}: authorities {auths:?}\n"));
+                        }
+                    } else {
+                        // Keep a single-line summary for consistency.
+                        let (digest, auths) = by_digest.iter().next().unwrap();
+                        detail.push_str(&format!(
+                            "  Digest consistent: {digest:?} (authorities {auths:?})\n"
+                        ));
+                    }
+
+                    if by_leader.len() > 1 {
+                        detail.push_str("  Leaders observed:\n");
+                        for (leader, auths) in &by_leader {
+                            detail.push_str(&format!("    {leader:?}: authorities {auths:?}\n"));
+                        }
+                    } else {
+                        let (leader, auths) = by_leader.iter().next().unwrap();
+                        detail.push_str(&format!(
+                            "  Leader consistent: {leader:?} (authorities {auths:?})\n"
+                        ));
+                    }
+
+                    // Helpful to see who didn't report this commit index at all.
+                    if !missing.is_empty() {
+                        detail.push_str(&format!("  Missing authorities: {missing:?}\n"));
+                    }
+
+                    mismatch_details.push(detail);
+                }
+            }
+
+            // Print all mismatch details (if any) before the assert so failures are
+            // actionable in CI logs.
+            if !mismatch_details.is_empty() {
+                eprintln!("\n=== COMMIT SEQUENCE DIVERGENCE DETAILS ===");
+                for d in &mismatch_details {
+                    eprintln!("{d}");
+                }
+            }
+
+            assert!(
+                mismatches.is_empty(),
+                "Commit sequence divergence detected - {} mismatches found. \
+                This indicates the fast sync authority has a different leader schedule than other authorities.\n\n{}",
+                mismatches.len(),
+                mismatches.join("\n")
+            );
+        }
+    }
+
     /// Test that FastCommitSyncer does not cause consensus divergence after
     /// restart. Verifies that all authorities agree on the same commit
     /// sequence (digest and leader) even when one authority uses fast sync
@@ -1317,875 +1631,83 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn test_fast_commit_syncer_on_restart() {
         telemetry_subscribers::init_for_testing();
-        let db_registry = Registry::new();
-        DBMetrics::init(&db_registry);
+        let mut nodes = FastSyncFixture::start().await;
+        nodes.drain_for(STABLE_WORK_DURATION).await;
 
-        const NUM_AUTHORITIES: usize = 7;
-        const COMMIT_GAP_THRESHOLD: u32 = 50;
-        const CATCH_UP_THRESHOLD: u32 = 50;
-        const SECOND_RECOVERY_THRESHOLD: u32 = 200;
-
-        let stable_work_duration_time = Duration::from_secs(30);
-
-        let (committee, keypairs) = local_committee_and_keys(0, vec![1; NUM_AUTHORITIES]);
-        let protocol_config = ProtocolConfig::get_for_max_version_UNSAFE();
-
-        let temp_dirs: Vec<TempDir> = (0..NUM_AUTHORITIES)
-            .map(|_| TempDir::new().unwrap())
-            .collect();
-
-        let mut authorities = Vec::with_capacity(NUM_AUTHORITIES);
-        let mut boot_counters = [0u64; NUM_AUTHORITIES];
-        let mut consumer_monitors = Vec::with_capacity(NUM_AUTHORITIES);
-        let mut output_receivers = Vec::with_capacity(NUM_AUTHORITIES);
-
-        use std::collections::HashMap;
-
-        use crate::{
-            block_header::BlockRef,
-            commit::{CommitDigest, CommitIndex},
-        };
-        let mut authority_commits: Vec<HashMap<CommitIndex, (CommitDigest, BlockRef)>> =
-            vec![HashMap::new(); NUM_AUTHORITIES];
-
-        // Start all authorities
-        for (index, _) in committee.authorities() {
-            let parameters = Parameters {
-                db_path: temp_dirs[index.value()].path().to_path_buf(),
-                dag_state_cached_rounds: 5,
-                commit_sync_parallel_fetches: 2,
-                commit_sync_batch_size: 10,
-                commit_sync_gap_threshold: COMMIT_GAP_THRESHOLD,
-                fast_commit_sync_batch_size: 20,
-                enable_fast_commit_syncer: true,
-                sync_last_known_own_block_timeout: Duration::from_millis(2_000),
-                enable_peer_responsiveness_ranking: false,
-                ..Default::default()
-            };
-            let (authority, receiver, monitor) = make_authority_with_params(
-                index,
-                &temp_dirs[index.value()],
-                committee.clone(),
-                keypairs.clone(),
-                boot_counters[index],
-                protocol_config.clone(),
-                parameters,
-                0,
-            )
+        // First crash and recovery of authority 0
+        nodes.stop(0).await;
+        nodes.drain_for(STABLE_WORK_DURATION).await;
+        nodes.restart(0).await;
+        nodes
+            .wait_until_caught_up(0, Duration::from_secs(120))
             .await;
-            boot_counters[index] += 1;
-            authorities.push(authority);
-            output_receivers.push(receiver);
-            consumer_monitors.push(monitor);
-        }
-
-        // Drain receivers during initial operation to track commits
-        let start_time = Instant::now();
-        let mut initial_committed_index = [0u32; NUM_AUTHORITIES];
-        while start_time.elapsed() < stable_work_duration_time {
-            for (index, receiver) in output_receivers.iter_mut().enumerate() {
-                while let Ok(committed_subdag) = receiver.try_recv() {
-                    let commit_index = committed_subdag.commit_ref.index;
-                    if commit_index > initial_committed_index[index] {
-                        initial_committed_index[index] = commit_index;
-                        consumer_monitors[index].set_highest_handled_commit(commit_index);
-                    }
-                }
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-
-        // First crash: stop authority 0
-        let stopped_index: usize = 0;
-        authorities.remove(stopped_index).stop().await;
-
-        // Drain other authorities while authority 0 is stopped
-        let start_time = Instant::now();
-        let mut commits_while_stopped = [0u32; NUM_AUTHORITIES];
-        while start_time.elapsed() < stable_work_duration_time {
-            for (index, receiver) in output_receivers.iter_mut().enumerate() {
-                if index == stopped_index {
-                    continue; // Skip stopped authority
-                }
-                while let Ok(committed_subdag) = receiver.try_recv() {
-                    let commit_index = committed_subdag.commit_ref.index;
-                    if commit_index > commits_while_stopped[index] {
-                        commits_while_stopped[index] = commit_index;
-                        consumer_monitors[index].set_highest_handled_commit(commit_index);
-                    }
-                }
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-
-        // First recovery: restart authority 0
-        let last_processed_before_restart =
-            consumer_monitors[stopped_index].highest_handled_commit();
-        let parameters = Parameters {
-            db_path: temp_dirs[stopped_index].path().to_path_buf(),
-            dag_state_cached_rounds: 5,
-            commit_sync_parallel_fetches: 2,
-            commit_sync_batch_size: 10,
-            commit_sync_gap_threshold: COMMIT_GAP_THRESHOLD,
-            fast_commit_sync_batch_size: 20,
-            enable_fast_commit_syncer: true,
-            sync_last_known_own_block_timeout: Duration::from_millis(2_000),
-            enable_peer_responsiveness_ranking: false,
-            ..Default::default()
-        };
-        let (authority, receiver, monitor) = make_authority_with_params(
-            committee.to_authority_index(stopped_index).unwrap(),
-            &temp_dirs[stopped_index],
-            committee.clone(),
-            keypairs.clone(),
-            boot_counters[stopped_index],
-            protocol_config.clone(),
-            parameters,
-            last_processed_before_restart,
-        )
-        .await;
-
-        boot_counters[stopped_index] += 1;
-        let _ = boot_counters[stopped_index];
-        output_receivers[stopped_index] = receiver;
-        consumer_monitors[stopped_index] = monitor;
-        authorities.insert(stopped_index, authority);
-
-        // Wait for authority 0 to catch up after first recovery
-        let mut last_committed_index = [0; NUM_AUTHORITIES];
-        let mut last_round_committed_blocks = [0; NUM_AUTHORITIES];
-        let start_time = Instant::now();
-        let max_wait = Duration::from_secs(120);
-        loop {
-            if start_time.elapsed() > max_wait {
-                break;
-            }
-            for (index, receiver) in output_receivers.iter_mut().enumerate() {
-                let deadline = Instant::now() + Duration::from_millis(25);
-                while Instant::now() < deadline {
-                    let remaining = deadline - Instant::now();
-                    if let Ok(Some(committed_subdag)) =
-                        tokio::time::timeout(remaining, receiver.recv()).await
-                    {
-                        for block_ref in &committed_subdag.base.committed_header_refs {
-                            if block_ref.round > GENESIS_ROUND {
-                                let author_index = block_ref.author;
-                                last_round_committed_blocks[author_index] =
-                                    max(last_round_committed_blocks[author_index], block_ref.round);
-                            }
-                        }
-
-                        let commit_index = committed_subdag.commit_ref.index;
-                        let commit_digest = committed_subdag.commit_ref.digest;
-                        let leader = committed_subdag.leader;
-
-                        authority_commits[index].insert(commit_index, (commit_digest, leader));
-
-                        if commit_index > last_committed_index[index] {
-                            last_committed_index[index] = commit_index;
-                            consumer_monitors[index].set_highest_handled_commit(commit_index);
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            }
-
-            let max_round = *last_round_committed_blocks.iter().max().unwrap_or(&0);
-            if last_round_committed_blocks[stopped_index] > 0
-                && last_round_committed_blocks[stopped_index] + CATCH_UP_THRESHOLD >= max_round
-            {
-                break;
-            }
-        }
-
-        let max_round_first = *last_round_committed_blocks.iter().max().unwrap();
         assert!(
-            last_round_committed_blocks[stopped_index] > 0,
+            nodes.last_committed_round(0) > 0,
             "Authority should have created blocks after first fast sync"
         );
         assert!(
-            last_round_committed_blocks[stopped_index] + CATCH_UP_THRESHOLD >= max_round_first,
+            nodes.last_committed_round(0) + CATCH_UP_THRESHOLD >= nodes.max_committed_round(),
             "Authority should be caught up after first fast sync"
         );
+        nodes.drain_for(STABLE_WORK_DURATION).await;
 
-        // Drain receivers during normal operation after first recovery
-        let start_time = Instant::now();
-        let mut commits_after_first_recovery = [0u32; NUM_AUTHORITIES];
-        while start_time.elapsed() < stable_work_duration_time {
-            for (index, receiver) in output_receivers.iter_mut().enumerate() {
-                while let Ok(committed_subdag) = receiver.try_recv() {
-                    let commit_index = committed_subdag.commit_ref.index;
-                    if commit_index > commits_after_first_recovery[index] {
-                        commits_after_first_recovery[index] = commit_index;
-                        consumer_monitors[index].set_highest_handled_commit(commit_index);
-                    }
-                }
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
+        // Second crash and recovery of authority 0
+        nodes.stop(0).await;
+        nodes.drain_for(STABLE_WORK_DURATION).await;
+        nodes.restart(0).await;
+        let round_before_second_sync = nodes.last_committed_round(0);
+        nodes
+            .wait_until_caught_up(0, Duration::from_secs(120))
+            .await;
+        nodes.stop_all().await;
 
-        // Second crash: stop authority 0 again
-        authorities.remove(stopped_index).stop().await;
-
-        // Drain other authorities while authority 0 is stopped (second time)
-        let start_time = Instant::now();
-        let mut commits_while_stopped_2 = [0u32; NUM_AUTHORITIES];
-        while start_time.elapsed() < stable_work_duration_time {
-            for (index, receiver) in output_receivers.iter_mut().enumerate() {
-                if index == stopped_index {
-                    continue;
-                }
-                while let Ok(committed_subdag) = receiver.try_recv() {
-                    let commit_index = committed_subdag.commit_ref.index;
-                    if commit_index > commits_while_stopped_2[index] {
-                        commits_while_stopped_2[index] = commit_index;
-                        consumer_monitors[index].set_highest_handled_commit(commit_index);
-                    }
-                }
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-
-        // Second recovery: restart authority 0 again
-        let last_processed_before_second_restart =
-            consumer_monitors[stopped_index].highest_handled_commit();
-
-        let parameters = Parameters {
-            db_path: temp_dirs[stopped_index].path().to_path_buf(),
-            dag_state_cached_rounds: 5,
-            commit_sync_parallel_fetches: 2,
-            commit_sync_batch_size: 10,
-            commit_sync_gap_threshold: COMMIT_GAP_THRESHOLD,
-            fast_commit_sync_batch_size: 20,
-            enable_fast_commit_syncer: true,
-            sync_last_known_own_block_timeout: Duration::from_millis(2_000),
-            enable_peer_responsiveness_ranking: false,
-            ..Default::default()
-        };
-        let (authority, receiver, monitor) = make_authority_with_params(
-            committee.to_authority_index(stopped_index).unwrap(),
-            &temp_dirs[stopped_index],
-            committee.clone(),
-            keypairs.clone(),
-            boot_counters[stopped_index],
-            protocol_config.clone(),
-            parameters,
-            last_processed_before_second_restart,
-        )
-        .await;
-        output_receivers[stopped_index] = receiver;
-        consumer_monitors[stopped_index] = monitor;
-        authorities.insert(stopped_index, authority);
-
-        // Wait for authority 0 to catch up after second recovery
-        let round_before_second_sync = last_round_committed_blocks[stopped_index];
-        last_committed_index[stopped_index] = 0;
-        let start_time = Instant::now();
-        loop {
-            if start_time.elapsed() > max_wait {
-                break;
-            }
-            for (index, receiver) in output_receivers.iter_mut().enumerate() {
-                let deadline = Instant::now() + Duration::from_millis(25);
-                while Instant::now() < deadline {
-                    let remaining = deadline - Instant::now();
-                    if let Ok(Some(committed_subdag)) =
-                        tokio::time::timeout(remaining, receiver.recv()).await
-                    {
-                        for block_ref in &committed_subdag.base.committed_header_refs {
-                            if block_ref.round > GENESIS_ROUND {
-                                let author_index = block_ref.author;
-                                last_round_committed_blocks[author_index] =
-                                    max(last_round_committed_blocks[author_index], block_ref.round);
-                            }
-                        }
-
-                        let commit_index = committed_subdag.commit_ref.index;
-                        let commit_digest = committed_subdag.commit_ref.digest;
-                        let leader = committed_subdag.leader;
-
-                        // Track this commit
-                        authority_commits[index].insert(commit_index, (commit_digest, leader));
-
-                        // Only update if this is a new commit (handles replay during recovery)
-                        if commit_index > last_committed_index[index] {
-                            last_committed_index[index] = commit_index;
-                            consumer_monitors[index].set_highest_handled_commit(commit_index);
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            }
-
-            let max_round = *last_round_committed_blocks.iter().max().unwrap_or(&0);
-            let made_progress =
-                last_round_committed_blocks[stopped_index] > round_before_second_sync;
-            let is_close =
-                last_round_committed_blocks[stopped_index] + CATCH_UP_THRESHOLD >= max_round;
-
-            if made_progress && is_close {
-                break;
-            }
-        }
-
-        for authority in authorities {
-            authority.stop().await;
-        }
-
-        // Verify authority 0 made progress and caught up after second recovery
         assert!(
-            last_round_committed_blocks[stopped_index] > round_before_second_sync,
+            nodes.last_committed_round(0) > round_before_second_sync,
             "Authority should have created new blocks after second fast sync"
         );
-        let max_round = *last_round_committed_blocks.iter().max().unwrap();
         assert!(
-            last_round_committed_blocks[stopped_index] + SECOND_RECOVERY_THRESHOLD >= max_round,
+            nodes.last_committed_round(0) + SECOND_RECOVERY_THRESHOLD
+                >= nodes.max_committed_round(),
             "Authority should be caught up after second fast sync"
         );
-
-        // Verify commit sequence consistency across all authorities
-        let overall_min = authority_commits
-            .iter()
-            .filter_map(|commits| commits.keys().min())
-            .min()
-            .copied()
-            .unwrap_or(0);
-        let overall_max = authority_commits
-            .iter()
-            .filter_map(|commits| commits.keys().max())
-            .max()
-            .copied()
-            .unwrap_or(0);
-
-        let mut mismatches = Vec::new();
-        let mut mismatch_details = Vec::new();
-
-        for commit_idx in overall_min..=overall_max {
-            // Collect all (authority -> values) observations for this commit.
-            let mut commit_data: Vec<(usize, CommitDigest, BlockRef)> = Vec::new();
-            let mut missing = Vec::new();
-            for (auth_idx, commits) in authority_commits.iter().enumerate() {
-                if let Some((digest, leader)) = commits.get(&commit_idx) {
-                    commit_data.push((auth_idx, *digest, *leader));
-                } else {
-                    missing.push(auth_idx);
-                }
-            }
-
-            // If fewer than 2 authorities have data for this commit index, we can't
-            // establish divergence (current test semantics). Still record missing
-            // for debugging if we later find mismatches elsewhere.
-            if commit_data.len() < 2 {
-                continue;
-            }
-
-            // Group authorities by digest and leader for better diagnostics.
-            use std::collections::BTreeMap;
-            let mut by_digest: BTreeMap<CommitDigest, Vec<usize>> = BTreeMap::new();
-            let mut by_leader: BTreeMap<BlockRef, Vec<usize>> = BTreeMap::new();
-            for (auth_idx, digest, leader) in &commit_data {
-                by_digest.entry(*digest).or_default().push(*auth_idx);
-                by_leader.entry(*leader).or_default().push(*auth_idx);
-            }
-
-            // Preserve the old pairwise mismatch summarization, but also attach
-            // full observed values.
-            if commit_data.len() >= 2 {
-                let (first_auth, first_digest, first_leader) = commit_data[0];
-                for &(auth_idx, digest, leader) in &commit_data[1..] {
-                    if digest != first_digest {
-                        mismatches.push(format!(
-                            "Commit {commit_idx} digest mismatch: authority {first_auth} vs {auth_idx}"
-                        ));
-                    }
-                    if leader != first_leader {
-                        mismatches.push(format!(
-                            "Commit {commit_idx} leader mismatch: authority {first_auth} vs {auth_idx}"
-                        ));
-                    }
-                }
-            }
-
-            if by_digest.len() > 1 || by_leader.len() > 1 {
-                let mut detail = String::new();
-                detail.push_str(&format!("Commit {commit_idx} mismatch details:\n"));
-
-                if by_digest.len() > 1 {
-                    detail.push_str("  Digests observed:\n");
-                    for (digest, auths) in &by_digest {
-                        detail.push_str(&format!("    {digest:?}: authorities {auths:?}\n"));
-                    }
-                } else {
-                    // Keep a single-line summary for consistency.
-                    let (digest, auths) = by_digest.iter().next().unwrap();
-                    detail.push_str(&format!(
-                        "  Digest consistent: {digest:?} (authorities {auths:?})\n"
-                    ));
-                }
-
-                if by_leader.len() > 1 {
-                    detail.push_str("  Leaders observed:\n");
-                    for (leader, auths) in &by_leader {
-                        detail.push_str(&format!("    {leader:?}: authorities {auths:?}\n"));
-                    }
-                } else {
-                    let (leader, auths) = by_leader.iter().next().unwrap();
-                    detail.push_str(&format!(
-                        "  Leader consistent: {leader:?} (authorities {auths:?})\n"
-                    ));
-                }
-
-                // Helpful to see who didn't report this commit index at all.
-                if !missing.is_empty() {
-                    detail.push_str(&format!("  Missing authorities: {missing:?}\n"));
-                }
-
-                mismatch_details.push(detail);
-            }
-        }
-
-        // Print all mismatch details (if any) before the assert so failures are
-        // actionable in CI logs.
-        if !mismatch_details.is_empty() {
-            eprintln!("\n=== COMMIT SEQUENCE DIVERGENCE DETAILS ===");
-            for d in &mismatch_details {
-                eprintln!("{d}");
-            }
-        }
-
-        assert!(
-            mismatches.is_empty(),
-            "Commit sequence divergence detected - {} mismatches found. \
-            This indicates the fast sync authority has a different leader schedule than other authorities.\n\n{}",
-            mismatches.len(),
-            mismatches.join("\n")
-        );
+        nodes.assert_commit_sequences_match();
     }
 
     /// Test that FastCommitSyncer can recover if it crashes before finishing.
     #[tokio::test(flavor = "current_thread")]
     async fn test_fast_commit_syncer_fail_on_unfinished_fast_sync_restart() {
         telemetry_subscribers::init_for_testing();
-        let db_registry = Registry::new();
-        DBMetrics::init(&db_registry);
+        let mut nodes = FastSyncFixture::start().await;
+        nodes.drain_for(STABLE_WORK_DURATION).await;
 
-        const NUM_AUTHORITIES: usize = 7;
-        const COMMIT_GAP_THRESHOLD: u32 = 50;
-        const CATCH_UP_THRESHOLD: u32 = 50;
-        const SECOND_RECOVERY_THRESHOLD: u32 = 200;
-
-        let stable_work_duration_time = Duration::from_secs(30);
-
-        let (committee, keypairs) = local_committee_and_keys(0, vec![1; NUM_AUTHORITIES]);
-        let protocol_config = ProtocolConfig::get_for_max_version_UNSAFE();
-
-        let temp_dirs: Vec<TempDir> = (0..NUM_AUTHORITIES)
-            .map(|_| TempDir::new().unwrap())
-            .collect();
-
-        let mut authorities = Vec::with_capacity(NUM_AUTHORITIES);
-        let mut boot_counters = [0u64; NUM_AUTHORITIES];
-        let mut consumer_monitors = Vec::with_capacity(NUM_AUTHORITIES);
-        let mut output_receivers = Vec::with_capacity(NUM_AUTHORITIES);
-
-        use std::collections::HashMap;
-
-        use crate::{
-            block_header::BlockRef,
-            commit::{CommitDigest, CommitIndex},
-        };
-        let mut authority_commits: Vec<HashMap<CommitIndex, (CommitDigest, BlockRef)>> =
-            vec![HashMap::new(); NUM_AUTHORITIES];
-
-        // Start all authorities
-        for (index, _) in committee.authorities() {
-            let parameters = Parameters {
-                db_path: temp_dirs[index.value()].path().to_path_buf(),
-                dag_state_cached_rounds: 5,
-                commit_sync_parallel_fetches: 2,
-                commit_sync_batch_size: 10,
-                commit_sync_gap_threshold: COMMIT_GAP_THRESHOLD,
-                fast_commit_sync_batch_size: 20,
-                enable_fast_commit_syncer: true,
-                sync_last_known_own_block_timeout: Duration::from_millis(2_000),
-                enable_peer_responsiveness_ranking: false,
-                ..Default::default()
-            };
-            let (authority, receiver, monitor) = make_authority_with_params(
-                index,
-                &temp_dirs[index.value()],
-                committee.clone(),
-                keypairs.clone(),
-                boot_counters[index],
-                protocol_config.clone(),
-                parameters,
-                0,
-            )
-            .await;
-            boot_counters[index] += 1;
-            authorities.push(authority);
-            output_receivers.push(receiver);
-            consumer_monitors.push(monitor);
-        }
-
-        // Drain receivers during initial operation to track commits
-        let start_time = Instant::now();
-        let mut initial_committed_index = [0u32; NUM_AUTHORITIES];
-        while start_time.elapsed() < stable_work_duration_time {
-            for (index, receiver) in output_receivers.iter_mut().enumerate() {
-                while let Ok(committed_subdag) = receiver.try_recv() {
-                    let commit_index = committed_subdag.commit_ref.index;
-                    if commit_index > initial_committed_index[index] {
-                        initial_committed_index[index] = commit_index;
-                        consumer_monitors[index].set_highest_handled_commit(commit_index);
-                    }
-                }
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-
-        // First crash: stop authority 0
-        let stopped_index: usize = 0;
-        authorities.remove(stopped_index).stop().await;
-
-        // Drain other authorities while authority 0 is stopped
-        let start_time = Instant::now();
-        let mut commits_while_stopped = [0u32; NUM_AUTHORITIES];
-        while start_time.elapsed() < stable_work_duration_time {
-            for (index, receiver) in output_receivers.iter_mut().enumerate() {
-                if index == stopped_index {
-                    continue; // Skip stopped authority
-                }
-                while let Ok(committed_subdag) = receiver.try_recv() {
-                    let commit_index = committed_subdag.commit_ref.index;
-                    if commit_index > commits_while_stopped[index] {
-                        commits_while_stopped[index] = commit_index;
-                        consumer_monitors[index].set_highest_handled_commit(commit_index);
-                    }
-                }
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-
-        // First recovery: restart authority 0
-        let last_processed_before_restart =
-            consumer_monitors[stopped_index].highest_handled_commit();
-        let parameters = Parameters {
-            db_path: temp_dirs[stopped_index].path().to_path_buf(),
-            dag_state_cached_rounds: 5,
-            commit_sync_parallel_fetches: 2,
-            commit_sync_batch_size: 10,
-            commit_sync_gap_threshold: COMMIT_GAP_THRESHOLD,
-            fast_commit_sync_batch_size: 20,
-            enable_fast_commit_syncer: true,
-            sync_last_known_own_block_timeout: Duration::from_millis(2_000),
-            enable_peer_responsiveness_ranking: false,
-            ..Default::default()
-        };
-        let (authority, receiver, monitor) = make_authority_with_params(
-            committee.to_authority_index(stopped_index).unwrap(),
-            &temp_dirs[stopped_index],
-            committee.clone(),
-            keypairs.clone(),
-            boot_counters[stopped_index],
-            protocol_config.clone(),
-            parameters,
-            last_processed_before_restart,
-        )
-        .await;
-        boot_counters[stopped_index] += 1;
-        output_receivers[stopped_index] = receiver;
-        consumer_monitors[stopped_index] = monitor;
-        authorities.insert(stopped_index, authority);
-
-        // Wait for authority 0 to catch up after first recovery
-        let mut last_committed_index = [0; NUM_AUTHORITIES];
-        let mut last_round_committed_blocks = [0; NUM_AUTHORITIES];
-        let start_time = Instant::now();
+        // First crash and recovery of authority 0
+        nodes.stop(0).await;
+        nodes.drain_for(STABLE_WORK_DURATION).await;
+        nodes.restart(0).await;
         // Wait only 500ms for the fast sync to start up and not let it finish
-        let max_wait_first = Duration::from_millis(500);
-        loop {
-            if start_time.elapsed() > max_wait_first {
-                break;
-            }
-            for (index, receiver) in output_receivers.iter_mut().enumerate() {
-                let deadline = Instant::now() + Duration::from_millis(25);
-                while Instant::now() < deadline {
-                    let remaining = deadline - Instant::now();
-                    if let Ok(Some(committed_subdag)) =
-                        tokio::time::timeout(remaining, receiver.recv()).await
-                    {
-                        for block_ref in &committed_subdag.base.committed_header_refs {
-                            if block_ref.round > GENESIS_ROUND {
-                                let author_index = block_ref.author;
-                                last_round_committed_blocks[author_index] =
-                                    max(last_round_committed_blocks[author_index], block_ref.round);
-                            }
-                        }
+        nodes
+            .wait_until_caught_up(0, Duration::from_millis(500))
+            .await;
 
-                        let commit_index = committed_subdag.commit_ref.index;
-                        let commit_digest = committed_subdag.commit_ref.digest;
-                        let leader = committed_subdag.leader;
+        // Second crash and recovery of authority 0
+        nodes.stop(0).await;
+        nodes.drain_for(STABLE_WORK_DURATION).await;
+        nodes.restart(0).await;
+        let round_before_second_sync = nodes.last_committed_round(0);
+        nodes
+            .wait_until_caught_up(0, Duration::from_secs(120))
+            .await;
+        nodes.stop_all().await;
 
-                        authority_commits[index].insert(commit_index, (commit_digest, leader));
-
-                        if commit_index > last_committed_index[index] {
-                            last_committed_index[index] = commit_index;
-                            consumer_monitors[index].set_highest_handled_commit(commit_index);
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            }
-
-            let max_round = *last_round_committed_blocks.iter().max().unwrap_or(&0);
-            if last_round_committed_blocks[stopped_index] > 0
-                && last_round_committed_blocks[stopped_index] + CATCH_UP_THRESHOLD >= max_round
-            {
-                break;
-            }
-        }
-
-        // Second crash: stop authority 0 again
-        authorities.remove(stopped_index).stop().await;
-
-        // Drain other authorities while authority 0 is stopped (second time)
-        let start_time = Instant::now();
-        let mut commits_while_stopped_2 = [0u32; NUM_AUTHORITIES];
-        while start_time.elapsed() < stable_work_duration_time {
-            for (index, receiver) in output_receivers.iter_mut().enumerate() {
-                if index == stopped_index {
-                    continue;
-                }
-                while let Ok(committed_subdag) = receiver.try_recv() {
-                    let commit_index = committed_subdag.commit_ref.index;
-                    if commit_index > commits_while_stopped_2[index] {
-                        commits_while_stopped_2[index] = commit_index;
-                        consumer_monitors[index].set_highest_handled_commit(commit_index);
-                    }
-                }
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-
-        // Second recovery: restart authority 0 again
-        let last_processed_before_second_restart =
-            consumer_monitors[stopped_index].highest_handled_commit();
-
-        let parameters = Parameters {
-            db_path: temp_dirs[stopped_index].path().to_path_buf(),
-            dag_state_cached_rounds: 5,
-            commit_sync_parallel_fetches: 2,
-            commit_sync_batch_size: 10,
-            commit_sync_gap_threshold: COMMIT_GAP_THRESHOLD,
-            fast_commit_sync_batch_size: 20,
-            enable_fast_commit_syncer: true,
-            sync_last_known_own_block_timeout: Duration::from_millis(2_000),
-            enable_peer_responsiveness_ranking: false,
-            ..Default::default()
-        };
-        let (authority, receiver, monitor) = make_authority_with_params(
-            committee.to_authority_index(stopped_index).unwrap(),
-            &temp_dirs[stopped_index],
-            committee.clone(),
-            keypairs.clone(),
-            boot_counters[stopped_index],
-            protocol_config.clone(),
-            parameters,
-            last_processed_before_second_restart,
-        )
-        .await;
-        output_receivers[stopped_index] = receiver;
-        consumer_monitors[stopped_index] = monitor;
-        authorities.insert(stopped_index, authority);
-
-        // Wait for authority 0 to catch up after second recovery
-        let max_wait_second = Duration::from_secs(120);
-        let round_before_second_sync = last_round_committed_blocks[stopped_index];
-        last_committed_index[stopped_index] = 0;
-        let start_time = Instant::now();
-        loop {
-            if start_time.elapsed() > max_wait_second {
-                break;
-            }
-            for (index, receiver) in output_receivers.iter_mut().enumerate() {
-                let deadline = Instant::now() + Duration::from_millis(25);
-                while Instant::now() < deadline {
-                    let remaining = deadline - Instant::now();
-                    if let Ok(Some(committed_subdag)) =
-                        tokio::time::timeout(remaining, receiver.recv()).await
-                    {
-                        for block_ref in &committed_subdag.base.committed_header_refs {
-                            if block_ref.round > GENESIS_ROUND {
-                                let author_index = block_ref.author;
-                                last_round_committed_blocks[author_index] =
-                                    max(last_round_committed_blocks[author_index], block_ref.round);
-                            }
-                        }
-
-                        let commit_index = committed_subdag.commit_ref.index;
-                        let commit_digest = committed_subdag.commit_ref.digest;
-                        let leader = committed_subdag.leader;
-
-                        // Track this commit
-                        authority_commits[index].insert(commit_index, (commit_digest, leader));
-
-                        // Only update if this is a new commit (handles replay during recovery)
-                        if commit_index > last_committed_index[index] {
-                            last_committed_index[index] = commit_index;
-                            consumer_monitors[index].set_highest_handled_commit(commit_index);
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            }
-
-            let max_round = *last_round_committed_blocks.iter().max().unwrap_or(&0);
-            let made_progress =
-                last_round_committed_blocks[stopped_index] > round_before_second_sync;
-            let is_close =
-                last_round_committed_blocks[stopped_index] + CATCH_UP_THRESHOLD >= max_round;
-
-            if made_progress && is_close {
-                break;
-            }
-        }
-
-        for authority in authorities {
-            authority.stop().await;
-        }
-
-        // Verify authority 0 made progress and caught up after second recovery
         assert!(
-            last_round_committed_blocks[stopped_index] > round_before_second_sync,
+            nodes.last_committed_round(0) > round_before_second_sync,
             "Authority should have created new blocks after second fast sync"
         );
-        let max_round = *last_round_committed_blocks.iter().max().unwrap();
         assert!(
-            last_round_committed_blocks[stopped_index] + SECOND_RECOVERY_THRESHOLD >= max_round,
+            nodes.last_committed_round(0) + SECOND_RECOVERY_THRESHOLD
+                >= nodes.max_committed_round(),
             "Authority should be caught up after second fast sync"
         );
-
-        // Verify commit sequence consistency across all authorities
-        let overall_min = authority_commits
-            .iter()
-            .filter_map(|commits| commits.keys().min())
-            .min()
-            .copied()
-            .unwrap_or(0);
-        let overall_max = authority_commits
-            .iter()
-            .filter_map(|commits| commits.keys().max())
-            .max()
-            .copied()
-            .unwrap_or(0);
-
-        let mut mismatches = Vec::new();
-        let mut mismatch_details = Vec::new();
-
-        for commit_idx in overall_min..=overall_max {
-            // Collect all (authority -> values) observations for this commit.
-            let mut commit_data: Vec<(usize, CommitDigest, BlockRef)> = Vec::new();
-            let mut missing = Vec::new();
-            for (auth_idx, commits) in authority_commits.iter().enumerate() {
-                if let Some((digest, leader)) = commits.get(&commit_idx) {
-                    commit_data.push((auth_idx, *digest, *leader));
-                } else {
-                    missing.push(auth_idx);
-                }
-            }
-
-            // If fewer than 2 authorities have data for this commit index, we can't
-            // establish divergence (current test semantics). Still record missing
-            // for debugging if we later find mismatches elsewhere.
-            if commit_data.len() < 2 {
-                continue;
-            }
-
-            // Group authorities by digest and leader for better diagnostics.
-            use std::collections::BTreeMap;
-            let mut by_digest: BTreeMap<CommitDigest, Vec<usize>> = BTreeMap::new();
-            let mut by_leader: BTreeMap<BlockRef, Vec<usize>> = BTreeMap::new();
-            for (auth_idx, digest, leader) in &commit_data {
-                by_digest.entry(*digest).or_default().push(*auth_idx);
-                by_leader.entry(*leader).or_default().push(*auth_idx);
-            }
-
-            // Preserve the old pairwise mismatch summarization, but also attach
-            // full observed values.
-            if commit_data.len() >= 2 {
-                let (first_auth, first_digest, first_leader) = commit_data[0];
-                for &(auth_idx, digest, leader) in &commit_data[1..] {
-                    if digest != first_digest {
-                        mismatches.push(format!(
-                            "Commit {commit_idx} digest mismatch: authority {first_auth} vs {auth_idx}"
-                        ));
-                    }
-                    if leader != first_leader {
-                        mismatches.push(format!(
-                            "Commit {commit_idx} leader mismatch: authority {first_auth} vs {auth_idx}"
-                        ));
-                    }
-                }
-            }
-
-            if by_digest.len() > 1 || by_leader.len() > 1 {
-                let mut detail = String::new();
-                detail.push_str(&format!("Commit {commit_idx} mismatch details:\n"));
-
-                if by_digest.len() > 1 {
-                    detail.push_str("  Digests observed:\n");
-                    for (digest, auths) in &by_digest {
-                        detail.push_str(&format!("    {digest:?}: authorities {auths:?}\n"));
-                    }
-                } else {
-                    // Keep a single-line summary for consistency.
-                    let (digest, auths) = by_digest.iter().next().unwrap();
-                    detail.push_str(&format!(
-                        "  Digest consistent: {digest:?} (authorities {auths:?})\n"
-                    ));
-                }
-
-                if by_leader.len() > 1 {
-                    detail.push_str("  Leaders observed:\n");
-                    for (leader, auths) in &by_leader {
-                        detail.push_str(&format!("    {leader:?}: authorities {auths:?}\n"));
-                    }
-                } else {
-                    let (leader, auths) = by_leader.iter().next().unwrap();
-                    detail.push_str(&format!(
-                        "  Leader consistent: {leader:?} (authorities {auths:?})\n"
-                    ));
-                }
-
-                // Helpful to see who didn't report this commit index at all.
-                if !missing.is_empty() {
-                    detail.push_str(&format!("  Missing authorities: {missing:?}\n"));
-                }
-
-                mismatch_details.push(detail);
-            }
-        }
-
-        // Print all mismatch details (if any) before the assert so failures are
-        // actionable in CI logs.
-        if !mismatch_details.is_empty() {
-            eprintln!("\n=== COMMIT SEQUENCE DIVERGENCE DETAILS ===");
-            for d in &mismatch_details {
-                eprintln!("{d}");
-            }
-        }
-
-        assert!(
-            mismatches.is_empty(),
-            "Commit sequence divergence detected - {} mismatches found. \
-            This indicates the fast sync authority has a different leader schedule than other authorities.\n\n{}",
-            mismatches.len(),
-            mismatches.join("\n")
-        );
+        nodes.assert_commit_sequences_match();
     }
 }

@@ -2178,17 +2178,12 @@ mod test {
     async fn test_core_recover_from_store_for_partial_round() {
         telemetry_subscribers::init_for_testing();
 
-        let (context, mut key_pairs) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let store = Arc::new(MemStore::new());
-        let (_transaction_client, tx_receiver, priority_tx_receiver) =
-            TransactionClient::new(context.clone());
-        let transaction_consumer =
-            TransactionConsumer::new(tx_receiver, priority_tx_receiver, context.clone());
+        let (context, _keys) = Context::new_for_test(4);
+        let store: Arc<dyn Store> = Arc::new(MemStore::new());
 
         // Create test blocks for all authorities except our's (index = 0). For
         // round 4 only produce f+1 blocks, so skip authority 1 as well.
-        let mut dag_builder = DagBuilder::new(context.clone());
+        let mut dag_builder = DagBuilder::new(Arc::new(context.clone()));
         let own_authority = vec![context.own_index];
         let round_4_skipped = (0..context.committee.validity_threshold() as u8)
             .map(AuthorityIndex::new_for_test)
@@ -2221,57 +2216,28 @@ mod test {
             )
             .expect("Storage error");
 
-        // create dag state after all blocks have been written to store
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-        let block_manager = BlockManager::new(context.clone(), dag_state.clone());
-        let leader_schedule = Arc::new(LeaderSchedule::from_store(
+        // Now spin up core
+        let mut fixture = CoreTestFixture::new(
             context.clone(),
-            dag_state.clone(),
-        ));
-
-        let (sender, _receiver) = unbounded_channel("consensus_output");
-        let commit_observer = CommitObserver::new(
-            context.clone(),
-            CommitConsumer::new(sender.clone(), 0),
-            dag_state.clone(),
-            store.clone(),
-            leader_schedule.clone(),
+            vec![1; 4],
+            AuthorityIndex::new_for_test(0),
+            false,
+            false,
+            Some(store.clone()),
         )
         .await;
 
-        // Check no commits have been persisted to dag_state & store
-        let last_commit = store.read_last_commit().unwrap();
-        assert!(last_commit.is_none());
-        assert_eq!(dag_state.read().last_commit_index(), 0);
-
-        // Now spin up core
-        let (signals, signal_receivers) = CoreSignals::new(context.clone());
-        // Need at least one subscriber to the block broadcast channel.
-        let mut block_receiver = signal_receivers.block_broadcast_receiver();
-        let mut core = Core::new(
-            context.clone(),
-            leader_schedule,
-            transaction_consumer,
-            block_manager,
-            true,
-            commit_observer,
-            signals,
-            key_pairs.remove(context.own_index.value()).1,
-            dag_state.clone(),
-            false,
-            Arc::new(CommitVoteMonitor::new(context.clone())),
-        );
-
         // Clock round should have advanced to 5 during recovery because
         // a quorum has formed in round 4.
-        let mut new_round = signal_receivers.new_round_receiver();
+        let mut new_round = fixture.signal_receivers.new_round_receiver();
         assert_eq!(*new_round.borrow_and_update(), 5);
 
         // During recovery the core first proposes for rounds 2 and 3, which
         // the clock passed while it was down (round 1 is the local commit
         // round), then for round 4.
         for round in 2..=4 {
-            let proposed_block = block_receiver
+            let proposed_block = fixture
+                .block_receiver
                 .recv()
                 .await
                 .expect("A block should have been created");
@@ -2289,7 +2255,10 @@ mod test {
         }
 
         // Run commit rule.
-        core.try_commit(CommittedSubDagSource::Consensus).ok();
+        fixture
+            .core
+            .try_commit(CommittedSubDagSource::Consensus)
+            .ok();
         let last_commit = store
             .read_last_commit()
             .unwrap()
@@ -2299,7 +2268,7 @@ mod test {
         // rounds up to round 4. So we should commit leaders in round 1 & 2 as soon
         // as the new block for round 4 is proposed.
         assert_eq!(last_commit.index(), 2);
-        assert_eq!(dag_state.read().last_commit_index(), 2);
+        assert_eq!(fixture.core.dag_state.read().last_commit_index(), 2);
         let all_stored_commits = store.scan_commits((0..=CommitIndex::MAX).into()).unwrap();
         assert_eq!(all_stored_commits.len(), 2);
     }
@@ -2474,49 +2443,17 @@ mod test {
     #[tokio::test]
     async fn test_core_propose_once_receiving_a_quorum() {
         telemetry_subscribers::init_for_testing();
-        let (context, mut key_pairs) = Context::new_for_test(4);
-        let context = Arc::new(context);
-
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-
-        let block_manager = BlockManager::new(context.clone(), dag_state.clone());
-        let leader_schedule = Arc::new(LeaderSchedule::from_store(
+        let (context, _keys) = Context::new_for_test(4);
+        let mut fixture = CoreTestFixture::new(
             context.clone(),
-            dag_state.clone(),
-        ));
-
-        let (_transaction_client, tx_receiver, priority_tx_receiver) =
-            TransactionClient::new(context.clone());
-        let transaction_consumer =
-            TransactionConsumer::new(tx_receiver, priority_tx_receiver, context.clone());
-        let (signals, signal_receivers) = CoreSignals::new(context.clone());
-        // Need at least one subscriber to the block broadcast channel.
-        let _block_receiver = signal_receivers.block_broadcast_receiver();
-
-        let (sender, _receiver) = unbounded_channel("consensus_output");
-        let commit_observer = CommitObserver::new(
-            context.clone(),
-            CommitConsumer::new(sender.clone(), 0),
-            dag_state.clone(),
-            store.clone(),
-            leader_schedule.clone(),
+            vec![1; 4],
+            AuthorityIndex::new_for_test(0),
+            false,
+            false,
+            None,
         )
         .await;
-
-        let mut core = Core::new(
-            context.clone(),
-            leader_schedule,
-            transaction_consumer,
-            block_manager,
-            true,
-            commit_observer,
-            signals,
-            key_pairs.remove(context.own_index.value()).1,
-            dag_state.clone(),
-            false,
-            Arc::new(CommitVoteMonitor::new(context.clone())),
-        );
+        let core = &mut fixture.core;
 
         let mut expected_ancestors = BTreeSet::new();
 
@@ -2572,9 +2509,9 @@ mod test {
         assert_eq!(ancestors, expected_ancestors);
 
         // Check no commits have been persisted to dag_state & store
-        let last_commit = store.read_last_commit().unwrap();
+        let last_commit = fixture.store.read_last_commit().unwrap();
         assert!(last_commit.is_none());
-        assert_eq!(dag_state.read().last_commit_index(), 0);
+        assert_eq!(core.dag_state.read().last_commit_index(), 0);
     }
 
     /// Validates `min_ancestor_round`, the helper driving
@@ -2625,52 +2562,21 @@ mod test {
     #[tokio::test]
     async fn test_core_set_min_propose_round() {
         telemetry_subscribers::init_for_testing();
-        let (context, mut key_pairs) = Context::new_for_test(4);
-        let context = Arc::new(context.with_parameters(Parameters {
+        let (context, _keys) = Context::new_for_test(4);
+        let context = context.with_parameters(Parameters {
             sync_last_known_own_block_timeout: Duration::from_millis(2_000),
             ..Default::default()
-        }));
-
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-
-        let block_manager = BlockManager::new(context.clone(), dag_state.clone());
-        let leader_schedule = Arc::new(LeaderSchedule::from_store(
+        });
+        let mut fixture = CoreTestFixture::new(
             context.clone(),
-            dag_state.clone(),
-        ));
-
-        let (_transaction_client, tx_receiver, priority_tx_receiver) =
-            TransactionClient::new(context.clone());
-        let transaction_consumer =
-            TransactionConsumer::new(tx_receiver, priority_tx_receiver, context.clone());
-        let (signals, signal_receivers) = CoreSignals::new(context.clone());
-        // Need at least one subscriber to the block broadcast channel.
-        let _block_receiver = signal_receivers.block_broadcast_receiver();
-
-        let (sender, _receiver) = unbounded_channel("consensus_output");
-        let commit_observer = CommitObserver::new(
-            context.clone(),
-            CommitConsumer::new(sender, 0),
-            dag_state.clone(),
-            store,
-            leader_schedule.clone(),
+            vec![1; 4],
+            AuthorityIndex::new_for_test(0),
+            true,
+            false,
+            None,
         )
         .await;
-
-        let mut core = Core::new(
-            context.clone(),
-            leader_schedule,
-            transaction_consumer,
-            block_manager,
-            true,
-            commit_observer,
-            signals,
-            key_pairs.remove(context.own_index.value()).1,
-            dag_state,
-            true,
-            Arc::new(CommitVoteMonitor::new(context.clone())),
-        );
+        let core = &mut fixture.core;
 
         // No new block should have been produced
         assert_eq!(
@@ -2688,7 +2594,7 @@ mod test {
 
         // Create blocks for the whole network - even "our" node in order to replicate
         // an "amnesia" recovery.
-        let mut builder = DagBuilder::new(context.clone());
+        let mut builder = DagBuilder::new(Arc::new(context.clone()));
         builder.layers(1..=10).build();
 
         // Process all the blocks
