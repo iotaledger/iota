@@ -305,12 +305,12 @@ impl TrafficController {
     /// Whether to serve a request that `client` sent with `headers`, with dry
     /// run considered. Returns the client to tally the request through, or
     /// [`ClientRefused`]. A forwarder can name a user in one
-    /// [`FORWARDED_CLIENT_IP_HEADER`] header. A deny rule or a block of the
-    /// forwarder then refuses the request, unless an allow rule decides for the
-    /// forwarder. Otherwise the user is checked as [`Self::check`] checks a
-    /// client, and is the client returned. A forwarder's request whose header
-    /// is there but names no user is refused before the access rules; under
-    /// dry run it is served as the request of no client. Any other request is
+    /// [`FORWARDED_CLIENT_IP_HEADER`] header. A deny rule or a manual block of
+    /// the forwarder then refuses the request, unless an allow rule decides for
+    /// the forwarder; a block that a policy gave the forwarder does not. Otherwise the user is
+    /// checked as [`Self::check`] checks a client, and is the client returned. A forwarder's
+    /// request whose header is there but names no user is refused before the access rules;
+    /// under dry run it is served as the request of no client. Any other request is
     /// `client`'s own, checked as [`Self::check`] does.
     pub fn resolve_forwarded_client_and_check(
         &self,
@@ -1395,6 +1395,29 @@ mod tests {
                 .expect("the forwarder's request with no header is served");
             assert_eq!(own.ip(), Some(loopback));
         }
+    }
+
+    /// The spam policy blocks the forwarder for its own requests. That block
+    /// refuses its own requests, but not the users that it names. A manual
+    /// block refuses both.
+    #[tokio::test]
+    async fn a_policy_block_of_a_forwarder_refuses_only_its_own_requests() {
+        let controller = TrafficController::init_for_test(policy_config_with_a_forwarder(false));
+        let own_request = || {
+            controller.resolve_forwarded_client_and_check(Some(FORWARDER), &http::HeaderMap::new())
+        };
+        own_request()
+            .expect("the forwarder is served")
+            .tally(Weight::one(), None);
+        assert!(own_request().is_err());
+        let user =
+            check_request_forwarded_for_client(&controller).expect("the user of the forwarder");
+        assert_eq!(user.ip(), Some(CLIENT));
+
+        controller
+            .block_client_manually(&FORWARDER.to_string(), 300)
+            .unwrap();
+        assert!(check_request_forwarded_for_client(&controller).is_err());
     }
 
     #[tokio::test]
