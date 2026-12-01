@@ -280,6 +280,8 @@ policy-config:
 
 The admin API of the node (`admin-interface-address`, `127.0.0.1:1337` by default) reads and changes traffic control while the node runs. Every change lasts until the node restarts. To keep a change, write it to the node configuration.
 
+A deny rule, `default_action=deny` or a block that the node adds at runtime applies to new calls only. It does not end a gRPC stream that is already open, such as a checkpoint subscription (`StreamCheckpoints`).
+
 | Request | Does |
 | --- | --- |
 | `GET /traffic-control` | Shows the settings in force, as JSON |
