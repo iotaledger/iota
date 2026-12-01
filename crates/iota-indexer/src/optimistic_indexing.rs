@@ -241,7 +241,7 @@ impl OptimisticTransactionExecutor {
     pub async fn execute_transaction(
         &self,
         signed_transaction: TransactionEnvelope,
-        client_ip: Option<IpAddr>,
+        client_ip: IpAddr,
     ) -> Result<ExecutedTransaction, IndexerError> {
         let node_timer = self
             .metrics
@@ -275,7 +275,7 @@ impl OptimisticTransactionExecutor {
         &self,
         tx_bytes: Base64,
         signatures: Vec<Base64>,
-        client_ip: Option<IpAddr>,
+        client_ip: IpAddr,
     ) -> Result<IngestionPath, IndexerError> {
         let _total_execution_time = self
             .metrics

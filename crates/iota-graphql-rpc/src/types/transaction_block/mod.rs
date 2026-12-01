@@ -338,7 +338,7 @@ impl TransactionBlock {
             return Ok(Some(false));
         };
         ctx.data::<ReadApi>()?
-            .is_transaction_indexed_on_node(digest, client_ip(ctx))
+            .is_transaction_indexed_on_node(digest, client_ip(ctx).extend()?)
             .await
             .map(Some)
             .map_err(Error::from)

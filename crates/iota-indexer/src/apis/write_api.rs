@@ -134,7 +134,7 @@ impl WriteApi {
         tx: Transaction,
         skip_checks: bool,
         fields: SimulationFields,
-        client_ip: Option<IpAddr>,
+        client_ip: IpAddr,
     ) -> IndexerResult<SimulationOutput> {
         let mut read_mask = SIMULATE_CORE_READ_MASK.to_vec();
         if fields.transaction {
@@ -270,7 +270,7 @@ impl WriteApi {
         function_name: String,
         type_args: Option<Vec<IotaTypeTag>>,
         arguments: Vec<IotaJsonValue>,
-        client_ip: Option<IpAddr>,
+        client_ip: IpAddr,
     ) -> IndexerResult<IotaMoveViewCallResults> {
         let MoveFunctionName {
             package,
@@ -310,7 +310,7 @@ impl WriteApi {
     async fn dry_run_transaction_block_impl(
         &self,
         tx_bytes: Base64,
-        client_ip: Option<IpAddr>,
+        client_ip: IpAddr,
         package_resolver: &Arc<Resolver<impl PackageStore>>,
     ) -> IndexerResult<DryRunTransactionBlockResponse> {
         let tx = bcs::from_bytes::<Transaction>(&tx_bytes.to_vec()?)?;
@@ -385,7 +385,7 @@ impl WriteApi {
         tx_bytes: Base64,
         gas_price: Option<BigInt<u64>>,
         additional_args: Option<DevInspectArgs>,
-        client_ip: Option<IpAddr>,
+        client_ip: IpAddr,
         package_resolver: &Arc<Resolver<impl PackageStore>>,
     ) -> IndexerResult<DevInspectResults> {
         let DevInspectArgs {
@@ -500,7 +500,7 @@ impl OptimisticWriteApi {
         tx: Transaction,
         skip_checks: bool,
         fields: SimulationFields,
-        client_ip: Option<IpAddr>,
+        client_ip: IpAddr,
     ) -> IndexerResult<SimulationOutput> {
         self.write_api
             .simulate_transaction(tx, skip_checks, fields, client_ip)
@@ -513,7 +513,7 @@ impl OptimisticWriteApi {
         function_name: String,
         type_args: Option<Vec<IotaTypeTag>>,
         arguments: Vec<IotaJsonValue>,
-        client_ip: Option<IpAddr>,
+        client_ip: IpAddr,
     ) -> IndexerResult<IotaMoveViewCallResults> {
         self.write_api
             .view_function_call_impl(function_name, type_args, arguments, client_ip)
@@ -521,31 +521,41 @@ impl OptimisticWriteApi {
     }
 }
 
-/// The headers of `fullnode_grpc_client`, with `client_ip`, when given, named in
-/// the [`FORWARDED_CLIENT_IP_HEADER`] header.
+/// The headers of `fullnode_grpc_client`, with `client_ip` named in the
+/// [`FORWARDED_CLIENT_IP_HEADER`] header. Use it for each call that the indexer
+/// makes to the fullnode for a user: a call with no such header is the
+/// indexer's own, which a fullnode that lists the indexer as a forwarder
+/// serves with no limits.
 ///
 /// # Panics
 ///
 /// Never: the text of an IP address is a valid header value.
 pub(crate) fn forwarded_client_headers(
     fullnode_grpc_client: &GrpcClient,
-    client_ip: Option<IpAddr>,
+    client_ip: IpAddr,
 ) -> HeadersInterceptor {
     let mut headers = fullnode_grpc_client.headers().clone();
-    if let Some(client_ip) = client_ip {
-        let value = tonic::metadata::MetadataValue::try_from(client_ip.to_string())
-            .expect("an IP address is a valid header value");
-        headers
-            .headers_mut()
-            .insert(FORWARDED_CLIENT_IP_HEADER, value);
-    }
+    let value = tonic::metadata::MetadataValue::try_from(client_ip.to_string())
+        .expect("an IP address is a valid header value");
+    headers
+        .headers_mut()
+        .insert(FORWARDED_CLIENT_IP_HEADER, value);
     headers
 }
 
 /// The IP address of the user of a JSON-RPC request, which the indexer names
 /// to the fullnode.
-pub(crate) fn client_ip_of_request(ext: &Extensions) -> Option<IpAddr> {
-    ext.get::<RequestClientIp>().map(|client_ip| client_ip.0)
+///
+/// # Errors
+///
+/// When the request carries no [`RequestClientIp`], so that the indexer does
+/// not call the fullnode for a user that it cannot name.
+pub(crate) fn client_ip_of_request(ext: &Extensions) -> IndexerResult<IpAddr> {
+    ext.get::<RequestClientIp>()
+        .map(|client_ip| client_ip.0)
+        .ok_or_else(|| {
+            IndexerError::Generic("the request carries no client IP address".to_string())
+        })
 }
 
 #[async_trait]
@@ -580,7 +590,7 @@ impl WriteApiServer for WriteApi {
             tx_bytes,
             gas_price,
             additional_args,
-            client_ip_of_request(ext),
+            client_ip_of_request(ext)?,
             &self.package_resolver,
         )
         .await
@@ -594,7 +604,7 @@ impl WriteApiServer for WriteApi {
     ) -> RpcResult<DryRunTransactionBlockResponse> {
         self.dry_run_transaction_block_impl(
             tx_bytes,
-            client_ip_of_request(ext),
+            client_ip_of_request(ext)?,
             &self.package_resolver,
         )
         .await
@@ -612,7 +622,7 @@ impl WriteApiServer for WriteApi {
             function_name,
             type_args,
             arguments,
-            client_ip_of_request(ext),
+            client_ip_of_request(ext)?,
         )
         .await
         .map_err(Into::into)
@@ -631,7 +641,7 @@ impl WriteApiServer for OptimisticWriteApi {
     ) -> RpcResult<IotaTransactionBlockResponse> {
         let ingestion_path = self
             .optimistic_tx_executor
-            .execute_and_index_transaction(tx_bytes, signatures, client_ip_of_request(ext))
+            .execute_and_index_transaction(tx_bytes, signatures, client_ip_of_request(ext)?)
             .await?;
         Ok(self
             .build_response(ingestion_path, options.unwrap_or_default())
@@ -709,12 +719,26 @@ mod tests {
     #[tokio::test]
     async fn a_simulation_names_its_client_to_the_fullnode() {
         let client = GrpcClient::new("http://127.0.0.1:9000").unwrap();
-        let headers = forwarded_client_headers(&client, Some("198.51.100.7".parse().unwrap()));
+        let headers = forwarded_client_headers(&client, "198.51.100.7".parse().unwrap());
         assert_eq!(
             headers.headers().get(FORWARDED_CLIENT_IP_HEADER).unwrap(),
             "198.51.100.7"
         );
-        let headers = forwarded_client_headers(&client, None);
-        assert!(headers.headers().get(FORWARDED_CLIENT_IP_HEADER).is_none());
+    }
+
+    /// A request with no client IP address is refused before the indexer
+    /// calls the fullnode, so that the call is not taken as the indexer's own.
+    #[test]
+    fn a_request_without_a_client_ip_address_is_refused() {
+        assert!(matches!(
+            client_ip_of_request(&Extensions::new()),
+            Err(IndexerError::Generic(_))
+        ));
+        let mut ext = Extensions::new();
+        ext.insert(RequestClientIp("198.51.100.7".parse().unwrap()));
+        assert_eq!(
+            client_ip_of_request(&ext).unwrap(),
+            "198.51.100.7".parse::<IpAddr>().unwrap()
+        );
     }
 }

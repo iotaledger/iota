@@ -164,7 +164,7 @@ impl ReadApi {
     pub async fn is_transaction_indexed_on_node(
         &self,
         digest: TransactionDigest,
-        client_ip: Option<IpAddr>,
+        client_ip: IpAddr,
     ) -> IndexerResult<bool> {
         let result = self
             .fullnode_grpc_client
@@ -272,7 +272,7 @@ impl ReadApiServer for ReadApi {
         ext: &Extensions,
         digest: TransactionDigest,
     ) -> RpcResult<bool> {
-        self.is_transaction_indexed_on_node(digest, client_ip_of_request(ext))
+        self.is_transaction_indexed_on_node(digest, client_ip_of_request(ext)?)
             .await
             .map_err(Into::into)
     }
