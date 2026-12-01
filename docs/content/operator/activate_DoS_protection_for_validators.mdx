@@ -203,7 +203,7 @@ The list:
 The header:
 
 - The fullnode does not take an address that the forwarders list matches, or an unspecified address (`0.0.0.0` or `::`), as a user. This holds also for the IPv4-mapped IPv6 form of the address.
-- The fullnode logs a warning on every request of a forwarder whose header names no one IP address, or names such an address.
+- When a forwarder sends the header, but the header names no one IP address or names such an address, the fullnode logs a warning on every such request. A request with no header logs nothing.
 - The fullnode ignores the header from every other client.
 - The fullnode trusts the header by the IP address of the forwarder alone. With `client-id-source: socket-addr`, the forwarder must connect to the fullnode directly, or through a proxy that keeps the address of the forwarder.
 - With `client-id-source: x-forwarded-for`, the forwarders match the client that the `x-forwarded-for` header names, and the node logs a warning at startup. The forwarder must then reach the fullnode through the proxy. A client that reaches the node port directly writes the whole header, so it can name a forwarder and be served with no limits.
