@@ -363,7 +363,7 @@ impl IndexerApiServer for IndexerApi {
         let limit = cap_page_limit(limit);
         let mut results = self
             .inner
-            .get_smart_accounts_in_blocking_task(key_id.into_bytes().to_vec(), cursor, limit + 1)
+            .get_smart_accounts_in_blocking_task(key_id, cursor, limit + 1)
             .await?;
 
         let has_next_page = results.len() > limit;

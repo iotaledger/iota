@@ -38,13 +38,13 @@ use iota_package_resolver::{
 };
 use iota_sdk_move_types::iota_framework::vec_map::VecMap;
 use iota_sdk_types::{
-    Address, CheckpointDigest, ObjectId, StructTag, TransactionDigest, TransactionEvents, TypeTag,
-    Version,
+    Address, CheckpointDigest, Digest, ObjectId, StructTag, TransactionDigest, TransactionEvents,
+    TypeTag, Version,
 };
 use iota_transaction_builder::DataReader;
 use iota_types::{
     balance::Supply,
-    base_types::{ObjectIdParseError, VersionNumber},
+    base_types::VersionNumber,
     coin::TreasuryCap,
     coin_manager::CoinManager,
     committee::EpochId,
@@ -2316,7 +2316,7 @@ impl IndexerReader {
 
     pub async fn get_smart_accounts_in_blocking_task(
         &self,
-        key_id: Vec<u8>,
+        key_id: Digest,
         cursor: Option<ObjectId>,
         limit: usize,
     ) -> Result<Vec<ObjectId>, IndexerError> {
@@ -2326,13 +2326,13 @@ impl IndexerReader {
 
     fn get_smart_accounts(
         &self,
-        key_id: Vec<u8>,
+        key_id: Digest,
         cursor: Option<ObjectId>,
         limit: usize,
     ) -> Result<Vec<ObjectId>, IndexerError> {
         let account_ids: Vec<Vec<u8>> = read_only_blocking!(&self.pool, |conn| {
             let mut query = smart_account_keys::table
-                .filter(smart_account_keys::key_id.eq(key_id))
+                .filter(smart_account_keys::key_id.eq(key_id.into_bytes().to_vec()))
                 .select(smart_account_keys::account_id)
                 .order(smart_account_keys::account_id.asc())
                 .limit(limit as i64)
@@ -2345,8 +2345,11 @@ impl IndexerReader {
         account_ids
             .into_iter()
             .map(|id| {
-                ObjectId::from_bytes(id)
-                    .map_err(|_| IndexerError::ObjectIdParse(ObjectIdParseError::TryFromSlice))
+                ObjectId::from_bytes(&id).map_err(|e| {
+                    IndexerError::PersistentStorageDataCorruption(format!(
+                        "failed to convert {id:?} to account_id for smart_account_keys with key_id {key_id}: {e}"
+                    ))
+                })
             })
             .collect()
     }
