@@ -5,9 +5,6 @@
 use std::sync::Arc;
 
 use iota_sdk_types::{Identifier, MAX_IDENTIFIER_LENGTH, StructTag, TypeParseError, TypeTag};
-use iota_types::transaction::{
-    move_core_identifier_validity_check, type_tags_identifiers_validity_check,
-};
 
 use crate::GrpcReader;
 
@@ -18,9 +15,8 @@ pub(crate) fn parse_filter_identifier(
     field: &str,
 ) -> Result<Option<Identifier>, String> {
     name.map(|name| {
-        // The move-core check rejects `<SELF>`, which the SDK parser accepts,
-        // and keeps invalid names away from the SDK parser, whose errors copy
-        // the rest of the input.
+        // The move-core check keeps invalid names away from the SDK parser,
+        // whose errors copy the rest of the input.
         if name.len() <= MAX_IDENTIFIER_LENGTH
             && move_core_types::identifier::Identifier::is_valid(&name)
         {
@@ -38,7 +34,7 @@ pub(crate) fn parse_filter_identifier(
 /// Parses the struct tag of an event filter. For a syntax error, the error
 /// gives the byte offset and the input where parsing stopped.
 pub(crate) fn parse_filter_struct_tag(struct_tag: &str) -> Result<StructTag, String> {
-    let tag: StructTag = struct_tag.parse().map_err(|error| match error {
+    struct_tag.parse().map_err(|error| match error {
         // `input` is the rest of the struct tag from where parsing stopped.
         TypeParseError::Parse { input, .. } => format!(
             "invalid struct tag: unexpected input at byte {}: {}",
@@ -46,13 +42,7 @@ pub(crate) fn parse_filter_struct_tag(struct_tag: &str) -> Result<StructTag, Str
             quote_filter_input(&input)
         ),
         error => format!("invalid struct tag: {error}"),
-    })?;
-    // The SDK parser accepts `<SELF>`, which never names a module or type.
-    move_core_identifier_validity_check(tag.module())
-        .and_then(|()| move_core_identifier_validity_check(tag.name()))
-        .and_then(|()| type_tags_identifiers_validity_check(tag.type_params()))
-        .map_err(|_| format!("invalid struct tag: {}", quote_filter_input(struct_tag)))?;
-    Ok(tag)
+    })
 }
 
 /// Quotes a filter value for an error message. Values longer than
