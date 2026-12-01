@@ -460,7 +460,9 @@ pub enum DefaultAction {
 /// exactly one such header holding an IP address is the forwarder's own.
 /// Validators do not apply `forwarders`, and a validator does not start with
 /// them set. A node does not start with a forwarder of prefix length 0, since
-/// every client could then name any user.
+/// every client could then name any user. Nor does it start with a forwarder
+/// whose host bits are set, such as `10.0.0.5/24`, since it could mean the
+/// network or the address.
 ///
 /// ```yaml
 /// access-rules:
