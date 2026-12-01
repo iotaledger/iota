@@ -4868,8 +4868,8 @@ mod tests {
     }
     /// The reason that the blocklist and the block line give a block after a
     /// breach of `limit`.
-    fn count_limit_reason(_limit: CountLimit) -> BlockReason {
-        BlockReason::Spam
+    fn count_limit_reason(limit: CountLimit) -> BlockReason {
+        limit.block_reason()
     }
 
     /// Charges `count` for `limit` in one request of `client`, which the
@@ -5100,6 +5100,63 @@ mod tests {
                 "{line}"
             );
             assert!(check_request_forwarded_for_client(&controller).is_err());
+        }
+    }
+
+    /// A request that breaches the request limit and a count limit blocks
+    /// with the reason `spam`. Of the count limits, the response-item limit
+    /// gives the reason when both breach. A breach of a count limit does not
+    /// give its reason to the block of a client behind a fullnode, which only
+    /// the request limit blocks.
+    #[tokio::test]
+    async fn a_request_that_breaches_several_limits_blocks_with_the_reason_of_the_first() {
+        let behind_a_fullnode = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        for (client_threshold, response_items, rendered_fields, reason) in [
+            (0, 1, 1, BlockReason::Spam),
+            (0, 0, 0, BlockReason::Spam),
+            (1_000_000, 1, 1, BlockReason::ResponseItems),
+            (1_000_000, 1, 0, BlockReason::ResponseItems),
+            (1_000_000, 0, 1, BlockReason::RenderedFields),
+        ] {
+            let context = format!("{client_threshold}, {response_items}, {rendered_fields}");
+            let controller = TrafficController::init_for_test(PolicyConfig {
+                spam_policy_type: PolicyType::FreqThreshold(FreqThresholdConfig {
+                    client_threshold,
+                    // Blocks every client behind a fullnode.
+                    proxied_client_threshold: 0,
+                    burst_secs: 10,
+                    response_items_threshold: Some(0),
+                    rendered_fields_threshold: Some(0),
+                    ..Default::default()
+                }),
+                ..policy_config(false, PolicyKind::Spam)
+            });
+            let mut tally =
+                TrafficTally::new(Some(CLIENT), Some(behind_a_fullnode), None, Weight::one());
+            tally.response_items = response_items;
+            tally.rendered_fields = rendered_fields;
+            let log = capture_plain(|| controller.tally(tally));
+            let [line] = log.block_lines().try_into().unwrap();
+            assert!(
+                line.ends_with(&format!(
+                    "client_blocked client=10.0.0.1 reason={reason} ttl_secs=120"
+                )),
+                "{context}: {line}"
+            );
+            let listed = controller
+                .blocklist(10)
+                .clients
+                .into_iter()
+                .map(|block| (block.client, block.proxied, block.reason))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                listed,
+                [
+                    ("10.0.0.1".to_string(), false, reason),
+                    ("192.0.2.1".to_string(), true, BlockReason::Spam),
+                ],
+                "{context}"
+            );
         }
     }
 
