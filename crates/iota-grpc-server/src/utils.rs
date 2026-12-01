@@ -104,10 +104,7 @@ pub(crate) fn render_json(
         .ok()
         .flatten()?;
 
-    iota_types::proto_value::ProtoVisitorBuilder::new(max_json_move_value_size)
-        .deserialize_value(contents, &layout)
-        .map_err(|e| tracing::debug!("unable to convert move value to JSON: {e}"))
-        .ok()
+    render_json_with_layout(max_json_move_value_size, &layout, contents)
 }
 
 pub(crate) fn render_json_with_layout(
