@@ -204,10 +204,14 @@ impl iota_node_storage::GrpcIndexes for RpcIndexesStore {
         let page = self
             .page_snapshots
             .acquire(snapshot, &self.tables.watermark)?;
-        let iter =
-            self.owned_objects_info_iter_at(owner, cursor, object_type, Some(page.snapshot))?;
+        let iter = self.owned_objects_info_iter_at(
+            owner,
+            cursor,
+            object_type,
+            Some(page.snapshot.clone()),
+        )?;
         Ok(PageIter {
-            iter: Box::new(iter),
+            iter: Box::new(page.holding_objects(iter)),
             snapshot: page.reference,
         })
     }
@@ -222,9 +226,9 @@ impl iota_node_storage::GrpcIndexes for RpcIndexesStore {
         let page = self
             .page_snapshots
             .acquire(snapshot, &self.tables.watermark)?;
-        let iter = self.dynamic_field_iter_at(parent, cursor, Some(page.snapshot))?;
+        let iter = self.dynamic_field_iter_at(parent, cursor, Some(page.snapshot.clone()))?;
         Ok(PageIter {
-            iter: Box::new(iter),
+            iter: Box::new(page.holding_objects(iter)),
             snapshot: page.reference,
         })
     }

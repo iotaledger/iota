@@ -82,6 +82,7 @@ use crate::{
     authority::{
         AuthorityStore,
         historic_objects::{get_transaction_input_objects, get_transaction_output_objects},
+        object_retention::ObjectRetention,
     },
     checkpoints::CheckpointStore,
     epoch_buckets::{
@@ -191,7 +192,8 @@ pub struct RpcIndexesStore {
     /// created in different checkpoints, so a checkpoint's row is merged onto
     /// a row staged before it, which the coin table does not show yet.
     staged_coin_rows: Mutex<HashMap<CoinIndexKey, (CheckpointSequenceNumber, CoinIndexInfo)>>,
-    /// The snapshots that paginated gRPC queries read their pages from.
+    /// The snapshots that paginated gRPC and JSON-RPC queries read their
+    /// pages from.
     page_snapshots: Arc<PageSnapshots>,
 }
 
@@ -1275,6 +1277,13 @@ impl RpcIndexesStore {
     /// committed.
     pub fn next_sequence_number(&self) -> TxSequenceNumber {
         self.next_sequence_number.load(Ordering::SeqCst)
+    }
+
+    /// Keeps the object versions that the rows of a paginated query's
+    /// snapshot name readable while the snapshot is held. Only the first call
+    /// has an effect.
+    pub(crate) fn set_object_retention(&self, object_retention: Arc<ObjectRetention>) {
+        self.page_snapshots.set_object_retention(object_retention);
     }
 
     /// The `max_type_length` this store was opened with, defaulting to 128.

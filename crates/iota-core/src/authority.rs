@@ -1302,7 +1302,7 @@ pub struct AuthorityState {
     authority_per_epoch_pruner: AuthorityPerEpochStorePruner,
     /// The checkpoints execution responses still read superseded object
     /// versions from; bucket expiry keeps their epochs.
-    object_retention: ObjectRetention,
+    object_retention: Arc<ObjectRetention>,
 
     /// Announces each epoch entered to the task that expires the historic
     /// buckets.
@@ -3788,13 +3788,16 @@ impl AuthorityState {
                 .num_latest_epoch_dbs_to_retain,
         )
         .await;
-        let object_retention = ObjectRetention::new(
+        let object_retention = Arc::new(ObjectRetention::new(
             checkpoint_store
                 .get_highest_executed_checkpoint_seq_number()
                 .ok()
                 .flatten()
                 .unwrap_or_default(),
-        );
+        ));
+        if let Some(indexes) = &rpc_indexes_store {
+            indexes.set_object_retention(object_retention.clone());
+        }
         let num_epochs_to_retain = config.authority_store_pruning_config.num_epochs_to_retain;
         if epoch_store.committee().authority_exists(&name)
             && num_epochs_to_retain > 0

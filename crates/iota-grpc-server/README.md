@@ -74,11 +74,11 @@ rpc-indexes-config:
     idle-timeout-ms: 10000
     # How long a snapshot is kept at most, however often it is used (at most 10 minutes).
     max-lifetime-ms: 300000
-    # How many snapshots are kept at most. Beyond that, new queries read the current state.
+    # How many snapshots are kept at most. Beyond that, new queries read the current state. 0 turns snapshots off.
     max-snapshots: 4096
 ```
 
-Each snapshot keeps RocksDB from compacting away the index rows overwritten or deleted since it was taken, so longer limits cost disk space. A page whose snapshot is gone reads from a new snapshot of the latest checkpoint.
+A snapshot is kept only once a page is followed by another one. Each snapshot keeps RocksDB from compacting away the index rows overwritten or deleted since it was taken, and keeps the object versions they name from being pruned, so longer limits cost disk space and can delay pruning by up to `max-lifetime-ms`. A page whose snapshot is gone reads from a new snapshot of the latest checkpoint.
 
 **Client Example:**
 
