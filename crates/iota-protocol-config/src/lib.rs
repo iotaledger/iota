@@ -2617,6 +2617,13 @@ impl ProtocolConfig {
                 self.enable_pcool_flow(),
                 "enable_claim_account_transaction requires enable_pcool_flow to be set"
             );
+            // Otherwise the key of a claimed address could still sign for it
+            // with a plain signature instead of through its account.
+            assert!(
+                self.reject_plain_signatures_for_explicit_accounts(),
+                "enable_claim_account_transaction requires \
+                 reject_plain_signatures_for_explicit_accounts to be set"
+            );
         }
         enable_claim_account_transaction
     }
@@ -4263,6 +4270,11 @@ impl ProtocolConfig {
                         // Set the cost for built-in Move authenticators to 0 for now.
                         cfg.public_key_verify_builtin_authenticator_signature_impl_cost_base =
                             Some(0);
+
+                        // Reject plain signatures for the addresses claims make
+                        // explicit.
+                        cfg.feature_flags
+                            .reject_plain_signatures_for_explicit_accounts = true;
                     }
 
                     cfg.ed25519_ed25519_validate_pubkey_cost_base = Some(170);
@@ -4284,13 +4296,6 @@ impl ProtocolConfig {
                     // first.
                     cfg.feature_flags
                         .consensus_commit_transactions_once_traversed = true;
-
-                    if chain != Chain::Testnet && chain != Chain::Mainnet {
-                        // Reject plain signatures for the addresses claims make
-                        // explicit.
-                        cfg.feature_flags
-                            .reject_plain_signatures_for_explicit_accounts = true;
-                    }
                 }
                 // Use this template when making changes:
                 //
@@ -5587,6 +5592,20 @@ mod test {
         config.set_claim_account_storage_bytes_bound_for_testing(2_000);
         config.set_enable_claim_account_transaction_for_testing(true);
         config.set_enable_pcool_flow_for_testing(false);
+        config.enable_claim_account_transaction();
+    }
+
+    /// A claimed address accepts no plain signature, so a configuration that
+    /// accepts claims without `reject_plain_signatures_for_explicit_accounts`
+    /// is rejected.
+    #[test]
+    #[should_panic(expected = "requires reject_plain_signatures_for_explicit_accounts to be set")]
+    fn claim_account_without_rejecting_plain_signatures_is_rejected() {
+        let mut config = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+        config.set_claim_account_max_computation_units_for_testing(5_000);
+        config.set_claim_account_storage_bytes_bound_for_testing(2_000);
+        config.set_enable_claim_account_transaction_for_testing(true);
+        config.set_reject_plain_signatures_for_explicit_accounts_for_testing(false);
         config.enable_claim_account_transaction();
     }
 }
