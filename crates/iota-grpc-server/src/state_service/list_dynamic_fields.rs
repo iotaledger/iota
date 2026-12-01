@@ -164,11 +164,113 @@ fn load_dynamic_field(
         None
     };
 
+    // Decode the index-derived fields first, so that a later failure to merge
+    // the nested `field_object` cannot drop fields that were already decoded:
+    // on error, `get_dynamic_field` keeps whatever this populated.
+    if let Some(layout) = field_layout.as_ref() {
+        let field = DFV::FieldVisitor::deserialize(move_object.contents(), layout)
+            .map_err(|e| RpcError::from(e).with_context("failed to deserialize dynamic field"))?;
+
+        if read_mask.contains(DynamicField::KIND_FIELD.name) {
+            use iota_grpc_types::v1::dynamic_field::dynamic_field::DynamicFieldKind;
+            let kind = match field.kind {
+                iota_types::dynamic_field::DynamicFieldType::DynamicField => {
+                    DynamicFieldKind::Field.into()
+                }
+                iota_types::dynamic_field::DynamicFieldType::DynamicObject => {
+                    DynamicFieldKind::Object.into()
+                }
+            };
+            message.kind = Some(kind);
+        }
+
+        if read_mask.contains(DynamicField::NAME_FIELD.name) {
+            message.name = Some(BcsData::default().with_data(field.name_bytes.to_vec()));
+        }
+
+        // The field's layout is already resolved above, so render the name's
+        // JSON directly from it rather than resolving the type again.
+        if crate::utils::mask_names_field(read_mask, DynamicField::JSON_NAME_FIELD.name) {
+            message.json_name = crate::utils::render_json_with_layout(
+                max_json_move_value_size,
+                field.name_layout,
+                field.name_bytes,
+            );
+        }
+
+        if read_mask.contains(DynamicField::VALUE_FIELD.name) {
+            message.value = Some(BcsData::default().with_data(field.value_bytes.to_vec()));
+        }
+
+        match field
+            .value_metadata()
+            .map_err(|e| RpcError::from(anyhow::Error::from(e)))?
+        {
+            DFV::ValueMetadata::DynamicField(type_tag) => {
+                if read_mask.contains(DynamicField::VALUE_TYPE_FIELD.name) {
+                    message.value_type = Some(type_tag.to_canonical_string(true));
+                }
+            }
+            DFV::ValueMetadata::DynamicObjectField(object_id) => {
+                if read_mask.contains(DynamicField::CHILD_ID_FIELD.name) {
+                    message.child_id = Some(crate::validation::object_id_proto(&object_id));
+                }
+
+                if read_mask.contains(DynamicField::VALUE_TYPE_FIELD.name)
+                    || read_mask.contains(DynamicField::CHILD_OBJECT_FIELD.name)
+                {
+                    // Missing child object is recoverable (eventually-consistent
+                    // index) — leave the child-dependent fields unset.
+                    if let Some(child_object) =
+                        reader.get_object(&object_id).map_err(RpcError::from)?
+                    {
+                        // For DynamicObjectField entries, `value` contains the
+                        // BCS-encoded ObjectId of the child (the on-chain
+                        // `Field<Name, ID>` wrapper), while `value_type` is set
+                        // to the child object's actual type (e.g.
+                        // `0x2::coin::Coin<0x2::iota::IOTA>`).
+                        //
+                        // Clients should use `child_object` to access the full
+                        // object, not BCS-decode `value` using `value_type`.
+                        if read_mask.contains(DynamicField::VALUE_TYPE_FIELD.name) {
+                            if let Some(struct_tag) = child_object.struct_tag() {
+                                let type_tag = TypeTag::from(struct_tag);
+                                message.value_type = Some(type_tag.to_canonical_string(true));
+                            }
+                        }
+
+                        if let Some(submask) =
+                            read_mask.subtree(DynamicField::CHILD_OBJECT_FIELD.name)
+                        {
+                            let merged = crate::merge::merge_object(
+                                child_object,
+                                reader,
+                                max_json_move_value_size,
+                                &submask,
+                            )
+                            .map_err(|e: RpcError| {
+                                e.with_context("failed to merge child object")
+                            })?;
+                            message.child_object = Some(merged);
+                        }
+                    } else {
+                        tracing::warn!(
+                            "child object {object_id} referenced by dynamic field {field_id} \
+                             not found, leaving child fields unset"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     // `field_object` is the `Field<Name, Value>` wrapper object itself. Its
     // reference and `bcs` fields render straight from the already-loaded object;
     // its `json`, when requested, reuses `field_layout` resolved above instead
     // of resolving the same type a second time (`None` falls back to resolving
     // on demand, which happens only when no decoded field pulled the layout in).
+    // Merged last so a failure here leaves the decoded fields above intact in
+    // the partial result.
     if let Some(submask) = read_mask.subtree(DynamicField::FIELD_OBJECT_FIELD.name) {
         let merged = crate::merge::merge_object_with_layout(
             field_object.clone(),
@@ -179,108 +281,6 @@ fn load_dynamic_field(
         )
         .map_err(|e: RpcError| e.with_context("failed to merge field object"))?;
         message.field_object = Some(merged);
-    }
-
-    if !needs_field {
-        return Ok(());
-    }
-
-    let Some(layout) = field_layout else {
-        // Layout resolution failed above (already logged); return with the
-        // fields populated so far.
-        return Ok(());
-    };
-
-    let field = DFV::FieldVisitor::deserialize(move_object.contents(), &layout)
-        .map_err(|e| RpcError::from(e).with_context("failed to deserialize dynamic field"))?;
-
-    if read_mask.contains(DynamicField::KIND_FIELD.name) {
-        use iota_grpc_types::v1::dynamic_field::dynamic_field::DynamicFieldKind;
-        let kind = match field.kind {
-            iota_types::dynamic_field::DynamicFieldType::DynamicField => {
-                DynamicFieldKind::Field.into()
-            }
-            iota_types::dynamic_field::DynamicFieldType::DynamicObject => {
-                DynamicFieldKind::Object.into()
-            }
-        };
-        message.kind = Some(kind);
-    }
-
-    if read_mask.contains(DynamicField::NAME_FIELD.name) {
-        message.name = Some(BcsData::default().with_data(field.name_bytes.to_vec()));
-    }
-
-    // The field's layout is already resolved above, so render the name's JSON
-    // directly from it rather than resolving the type again.
-    if crate::utils::mask_names_field(read_mask, DynamicField::JSON_NAME_FIELD.name) {
-        message.json_name = crate::utils::render_json_with_layout(
-            max_json_move_value_size,
-            field.name_layout,
-            field.name_bytes,
-        );
-    }
-
-    if read_mask.contains(DynamicField::VALUE_FIELD.name) {
-        message.value = Some(BcsData::default().with_data(field.value_bytes.to_vec()));
-    }
-
-    match field
-        .value_metadata()
-        .map_err(|e| RpcError::from(anyhow::Error::from(e)))?
-    {
-        DFV::ValueMetadata::DynamicField(type_tag) => {
-            if read_mask.contains(DynamicField::VALUE_TYPE_FIELD.name) {
-                message.value_type = Some(type_tag.to_canonical_string(true));
-            }
-        }
-        DFV::ValueMetadata::DynamicObjectField(object_id) => {
-            if read_mask.contains(DynamicField::CHILD_ID_FIELD.name) {
-                message.child_id = Some(crate::validation::object_id_proto(&object_id));
-            }
-
-            if read_mask.contains(DynamicField::VALUE_TYPE_FIELD.name)
-                || read_mask.contains(DynamicField::CHILD_OBJECT_FIELD.name)
-            {
-                // Missing child object is recoverable (eventually-consistent
-                // index) — return the item with whatever fields are already
-                // populated.
-                let Some(child_object) = reader.get_object(&object_id).map_err(RpcError::from)?
-                else {
-                    tracing::warn!(
-                        "child object {object_id} referenced by dynamic field {field_id} \
-                         not found, returning partial fields"
-                    );
-                    return Ok(());
-                };
-
-                // For DynamicObjectField entries, `value` contains the
-                // BCS-encoded ObjectId of the child (the on-chain
-                // `Field<Name, ID>` wrapper), while `value_type` is set to
-                // the child object's actual type (e.g.
-                // `0x2::coin::Coin<0x2::iota::IOTA>`).
-                //
-                // Clients should use `child_object` to access the full
-                // object, not BCS-decode `value` using `value_type`.
-                if read_mask.contains(DynamicField::VALUE_TYPE_FIELD.name) {
-                    if let Some(struct_tag) = child_object.struct_tag() {
-                        let type_tag = TypeTag::from(struct_tag);
-                        message.value_type = Some(type_tag.to_canonical_string(true));
-                    }
-                }
-
-                if let Some(submask) = read_mask.subtree(DynamicField::CHILD_OBJECT_FIELD.name) {
-                    let merged = crate::merge::merge_object(
-                        child_object,
-                        reader,
-                        max_json_move_value_size,
-                        &submask,
-                    )
-                    .map_err(|e: RpcError| e.with_context("failed to merge child object"))?;
-                    message.child_object = Some(merged);
-                }
-            }
-        }
     }
 
     Ok(())
