@@ -523,9 +523,8 @@ impl OptimisticWriteApi {
 
 /// The headers of `fullnode_grpc_client`, with `client_ip` named in the
 /// [`FORWARDED_CLIENT_IP_HEADER`] header. Use it for each call that the indexer
-/// makes to the fullnode for a user: a call with no such header is the
-/// indexer's own, which a fullnode that lists the indexer as a forwarder
-/// serves with no limits.
+/// makes to the fullnode for a user: the fullnode charges a call with no such
+/// header to the indexer itself, so that all its users share its limits.
 ///
 /// # Panics
 ///
