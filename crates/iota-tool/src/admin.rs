@@ -140,6 +140,23 @@ struct SetArgs {
     /// Sets `burst-gas` of the simulation gas limit.
     #[arg(long, group = "settings")]
     simulation_burst_gas: Option<u64>,
+    /// Sets the threshold of the response-item limit of a `freq-threshold`
+    /// spam policy: the items per second that a client may get. Also turns
+    /// the limit on, unless `--response-items-enabled false` is given.
+    #[arg(long, group = "settings")]
+    response_items_threshold: Option<u64>,
+    /// Turns the response-item limit on or off. Off keeps the threshold.
+    #[arg(long, action = ArgAction::Set, group = "settings")]
+    response_items_enabled: Option<bool>,
+    /// Sets the threshold of the rendered-field limit of a `freq-threshold`
+    /// spam policy: the fields per second that the node may render for a
+    /// client. Also turns the limit on, unless `--rendered-fields-enabled
+    /// false` is given.
+    #[arg(long, group = "settings")]
+    rendered_fields_threshold: Option<u64>,
+    /// Turns the rendered-field limit on or off. Off keeps the threshold.
+    #[arg(long, action = ArgAction::Set, group = "settings")]
+    rendered_fields_enabled: Option<bool>,
     /// Do not ask to confirm `--default-action deny`.
     #[arg(long)]
     yes: bool,
@@ -277,6 +294,10 @@ impl TrafficControlCommand {
                     simulation_gas_per_sec: args.simulation_gas_per_sec,
                     simulation_burst_gas: args.simulation_burst_gas,
                     default_action: args.default_action.map(DefaultAction::from),
+                    response_items_threshold: args.response_items_threshold,
+                    response_items_enabled: args.response_items_enabled,
+                    rendered_fields_threshold: args.rendered_fields_threshold,
+                    rendered_fields_enabled: args.rendered_fields_enabled,
                 };
                 if params.default_action == Some(DefaultAction::Deny)
                     && !args.yes
@@ -1309,11 +1330,34 @@ mod tests {
                 "62",
                 "--default-action",
                 "deny",
+                "--response-items-threshold",
+                "1001",
+                "--response-items-enabled",
+                "false",
+                "--rendered-fields-threshold",
+                "1002",
+                "--rendered-fields-enabled",
+                "true",
                 "--yes",
             ],
         )
         .await
         .unwrap();
+        let current = node
+            .state
+            .traffic_controller
+            .as_ref()
+            .expect("the policy config is set")
+            .get_current_state();
+        assert_eq!(
+            (
+                current.response_items_threshold,
+                current.response_items_enabled,
+                current.rendered_fields_threshold,
+                current.rendered_fields_enabled,
+            ),
+            (Some(1001), Some(false), Some(1002), Some(true))
+        );
         assert_eq!(
             node.status(),
             TrafficControlStatus {
