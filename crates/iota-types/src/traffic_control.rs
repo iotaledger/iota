@@ -285,7 +285,7 @@ pub enum PolicyType {
 /// limit as `burst-gas` and logs an error. The admin API refuses a lower
 /// `burst-gas`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SimulationGasLimitConfig {
     /// How much gas a client's balance refills by each second.
     pub gas_per_sec: u64,
@@ -589,6 +589,16 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_simulation_gas_limit_key_fails_to_load_and_names_it() {
+        let error = serde_json::from_str::<super::SimulationGasLimitConfig>(
+            r#"{"gas-per-sec": 1000000, "burst-gas": 20000000, "max-simulations": 4}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("unknown field `max-simulations`"), "{error}");
+    }
+
+    #[test]
     fn an_unknown_access_rules_key_fails_to_load() {
         let error = serde_json::from_str::<super::PolicyConfig>(
             r#"{"access-rules": {"default-action": "deny"}}"#,
@@ -668,11 +678,19 @@ mod tests {
                 "dry-run": false,
                 "allow-list": null,
                 "access-rules": {"allow": ["10.0.0.1"], "deny": [], "default": "limit"},
-                "ipv6-prefix-len": 64
+                "ipv6-prefix-len": 64,
+                "simulation-gas-limit": {"gas-per-sec": 1000000, "burst-gas": 20000000}
             }"#,
         )
         .unwrap();
         assert_eq!(config.access_rules.allow, ["10.0.0.1"]);
         assert_eq!(config.ipv6_prefix_len, 64);
+        assert_eq!(
+            config.simulation_gas_limit,
+            Some(super::SimulationGasLimitConfig {
+                gas_per_sec: 1_000_000,
+                burst_gas: 20_000_000,
+            })
+        );
     }
 }
