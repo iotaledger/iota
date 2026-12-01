@@ -421,6 +421,9 @@ fn save(
         .with_context(|| format!("cannot read the node config {}", path.display()))?;
     let Some(change) = PolicyConfigChange::new(path, &old, policy)? else {
         writeln!(out, "The node config already holds the settings in force.")?;
+        if let Some(output_path) = output_path {
+            write_output(path, output_path, &old, out)?;
+        }
         return Ok(());
     };
     let target = output_path.unwrap_or(path);
@@ -526,14 +529,7 @@ fn write_saved_config(
 ) -> Result<()> {
     let name = path.display();
     match output_path {
-        Some(output_path) => {
-            replace_file_atomically(output_path, &change.new_config, path)?;
-            writeln!(
-                out,
-                "Wrote {}. Move it over {name} for the node to read it at its next start.",
-                output_path.display()
-            )?;
-        }
+        Some(output_path) => write_output(path, output_path, &change.new_config, out)?,
         None => {
             let seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let backup = backup(path, &change.old_config, seconds)?;
@@ -545,6 +541,19 @@ fn write_saved_config(
             )?;
         }
     }
+    Ok(())
+}
+
+/// Writes `config`, a config for the node config at `path`, to
+/// `output_path`, and says where it went.
+fn write_output(path: &Path, output_path: &Path, config: &str, out: &mut dyn Write) -> Result<()> {
+    replace_file_atomically(output_path, config, path)?;
+    writeln!(
+        out,
+        "Wrote {}. Move it over {} for the node to read it at its next start.",
+        output_path.display(),
+        path.display()
+    )?;
     Ok(())
 }
 
@@ -1909,6 +1918,48 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             FULLNODE_CONFIG_TEMPLATE
         );
+    }
+
+    #[tokio::test]
+    async fn save_with_an_output_writes_it_also_when_the_config_holds_the_settings() {
+        let node = start_admin_server(policy()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fullnode.yaml");
+        let output_path = dir.path().join("new.yaml");
+        let mut config: serde_yaml::Mapping =
+            serde_yaml::from_str(FULLNODE_CONFIG_TEMPLATE).unwrap();
+        config.insert(
+            "policy-config".into(),
+            serde_yaml::to_value(policy()).unwrap(),
+        );
+        let config_text = serde_yaml::to_string(&config).unwrap();
+        std::fs::write(&path, &config_text).unwrap();
+
+        let out = run(
+            &node.url,
+            &[
+                "traffic-control",
+                "save",
+                "--config",
+                path.to_str().unwrap(),
+                "--output",
+                output_path.to_str().unwrap(),
+            ],
+        )
+        .await
+        .unwrap()
+        .out;
+        assert!(
+            out.starts_with("The node config already holds the settings in force.\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("Wrote {}.", output_path.display())),
+            "{out}"
+        );
+        assert_eq!(std::fs::read_to_string(&output_path).unwrap(), config_text);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), config_text);
+        assert_eq!(find_backups(dir.path()), Vec::<PathBuf>::new());
     }
 
     #[test]
