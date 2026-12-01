@@ -1185,6 +1185,43 @@ mod tests {
         assert_eq!(manager.check(&ip("10.0.0.2"), &None), ClientAccess::Limited);
     }
 
+    /// Rule changes at the same time each keep the rule they add, so that the
+    /// rule is in force when the change says it was added.
+    #[tokio::test]
+    async fn concurrent_rule_changes_keep_every_rule() {
+        const THREADS: u8 = 4;
+        const RULES_PER_THREAD: u8 = 200;
+        let manager = manager(base_policy_config(false, 120));
+        let start = std::sync::Barrier::new(THREADS.into());
+        let address = |thread, rule| IpAddr::V4(Ipv4Addr::new(10, 1, thread, rule));
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (manager, start) = (&manager, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for rule in 0..RULES_PER_THREAD {
+                        let rule = IpNet::from(address(thread, rule));
+                        assert_eq!(manager.add_rule(AccessRuleList::Allow, rule), Ok(true));
+                    }
+                });
+            }
+        });
+
+        let total = usize::from(THREADS) * usize::from(RULES_PER_THREAD);
+        assert_eq!(manager.rules.load().allow.len(), total);
+        for thread in 0..THREADS {
+            for rule in 0..RULES_PER_THREAD {
+                let client = address(thread, rule);
+                assert_eq!(
+                    manager.check(&Some(client), &None),
+                    ClientAccess::Allowed,
+                    "{client}"
+                );
+            }
+        }
+        assert_eq!(manager.metrics.allow_rules.get(), total as i64);
+    }
+
     #[test]
     fn rules_are_made_canonical() {
         let parse = |rule| parse_access_rule(rule).unwrap().to_string();
