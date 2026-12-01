@@ -4,7 +4,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    ops::Bound::Included,
+    ops::{Bound::Included, RangeInclusive},
 };
 
 use bytes::Bytes;
@@ -344,14 +344,18 @@ impl Store for MemStore {
         Ok(found)
     }
 
-    fn scan_block_references_at_slot(&self, slot: Slot) -> ConsensusResult<Vec<BlockRef>> {
+    fn scan_block_references_by_author_in_rounds(
+        &self,
+        author: AuthorityIndex,
+        rounds: RangeInclusive<Round>,
+    ) -> ConsensusResult<Vec<BlockRef>> {
         Ok(self
             .inner
             .read()
             .digests_by_authorities
             .range((
-                Included((slot.authority, slot.round, BlockHeaderDigest::MIN)),
-                Included((slot.authority, slot.round, BlockHeaderDigest::MAX)),
+                Included((author, *rounds.start(), BlockHeaderDigest::MIN)),
+                Included((author, *rounds.end(), BlockHeaderDigest::MAX)),
             ))
             .map(|&(author, round, digest)| BlockRef::new(round, author, digest))
             .collect())

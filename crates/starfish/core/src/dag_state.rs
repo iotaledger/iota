@@ -1110,32 +1110,12 @@ impl DagState {
             .collect();
 
         if !missing.is_empty() {
-            let refs_with_indices: Vec<_> = missing
-                .iter()
-                .flat_map(|(idx, tx)| {
-                    self.resolve_block_refs_with_store(tx)
-                        .into_iter()
-                        .map(move |br| (*idx, br))
-                })
-                .collect();
-
-            if !refs_with_indices.is_empty() {
-                // Batch: Check block headers exist in storage
-                let block_refs: Vec<_> = refs_with_indices.iter().map(|(_, br)| *br).collect();
-                let headers_exist = self
-                    .store
-                    .contains_block_headers(&block_refs)
-                    .unwrap_or_else(|e| {
-                        warn!("Failed to check block headers: {e:?}");
-                        vec![false; block_refs.len()]
-                    });
-
-                // Update results
-                for ((idx, _), exists) in refs_with_indices.iter().zip(headers_exist.iter()) {
-                    if *exists {
-                        results[*idx] = true;
-                    }
-                }
+            // Every resolved ref belongs to a stored header: an accepted header
+            // leaves memory only after `flush` has written it.
+            let missing_tx_refs: Vec<_> = missing.iter().map(|(_, tx_ref)| *tx_ref).collect();
+            let resolved = self.resolve_block_refs_with_store(&missing_tx_refs);
+            for ((idx, _), block_refs) in missing.iter().zip(resolved) {
+                results[*idx] = !block_refs.is_empty();
             }
         }
 
@@ -1280,37 +1260,80 @@ impl DagState {
             .collect()
     }
 
-    /// Like `resolve_block_refs`, but also finds the headers in the store at
-    /// or below the evicted transaction round of the author, where the
-    /// in-memory lookup can miss them, such as after a restart. A store error
-    /// is logged and finds nothing.
-    pub(crate) fn resolve_block_refs_with_store(&self, tx_ref: &TransactionRef) -> Vec<BlockRef> {
-        let block_refs = self.resolve_block_refs(tx_ref);
-        if !block_refs.is_empty() || tx_ref.round > self.evicted_transaction_rounds[tx_ref.author] {
-            return block_refs;
+    /// Like `resolve_block_refs` for each of `tx_refs`, but also finds the
+    /// headers in the store at or below the evicted transaction round of the
+    /// author, where the in-memory lookup can miss them, such as after a
+    /// restart. The store is read with one scan per author and one batched
+    /// header read. A store error is logged and finds nothing there.
+    pub(crate) fn resolve_block_refs_with_store(
+        &self,
+        tx_refs: &[TransactionRef],
+    ) -> Vec<Vec<BlockRef>> {
+        let mut resolved: Vec<_> = tx_refs
+            .iter()
+            .map(|tx_ref| self.resolve_block_refs(tx_ref))
+            .collect();
+        let mut rounds_by_author: BTreeMap<AuthorityIndex, BTreeSet<Round>> = BTreeMap::new();
+        for (tx_ref, block_refs) in tx_refs.iter().zip(&resolved) {
+            if block_refs.is_empty()
+                && tx_ref.round <= self.evicted_transaction_rounds[tx_ref.author]
+            {
+                rounds_by_author
+                    .entry(tx_ref.author)
+                    .or_default()
+                    .insert(tx_ref.round);
+            }
         }
+        if rounds_by_author.is_empty() {
+            return resolved;
+        }
+
         self.context
             .metrics
             .node_metrics
             .dag_state_store_read_count
             .with_label_values(&["resolve_block_refs_with_store"])
             .inc();
-        let headers = self
-            .store
-            .scan_block_references_at_slot(Slot::new(tx_ref.round, tx_ref.author))
-            .and_then(|slot_refs| self.store.read_verified_block_headers(&slot_refs));
-        match headers {
-            Ok(headers) => headers
-                .into_iter()
-                .flatten()
-                .filter(|header| header.transaction_ref() == *tx_ref)
-                .map(|header| header.reference())
-                .collect(),
+        let headers = rounds_by_author
+            .iter()
+            .filter_map(|(&author, rounds)| {
+                let scanned_rounds = *rounds.first()?..=*rounds.last()?;
+                Some(
+                    self.store
+                        .scan_block_references_by_author_in_rounds(author, scanned_rounds)
+                        .map(|block_refs| {
+                            block_refs
+                                .into_iter()
+                                .filter(|block_ref| rounds.contains(&block_ref.round))
+                                .collect::<Vec<_>>()
+                        }),
+                )
+            })
+            .collect::<ConsensusResult<Vec<_>>>()
+            .and_then(|block_refs| self.store.read_verified_block_headers(&block_refs.concat()));
+        let headers = match headers {
+            Ok(headers) => headers,
             Err(e) => {
-                warn!("Failed to read the block headers of {tx_ref:?}: {e:?}");
-                Vec::new()
+                warn!("Failed to read the block headers of evicted payloads: {e:?}");
+                return resolved;
+            }
+        };
+
+        let mut stored_block_refs: BTreeMap<TransactionRef, Vec<BlockRef>> = BTreeMap::new();
+        for header in headers.into_iter().flatten() {
+            stored_block_refs
+                .entry(header.transaction_ref())
+                .or_default()
+                .push(header.reference());
+        }
+        for (tx_ref, block_refs) in tx_refs.iter().zip(&mut resolved) {
+            if block_refs.is_empty() {
+                if let Some(stored) = stored_block_refs.get(tx_ref) {
+                    block_refs.clone_from(stored);
+                }
             }
         }
+        resolved
     }
 
     /// Gets cached block headers for a list of TransactionRefs by first looking
@@ -4436,30 +4459,39 @@ mod test {
         dag_state.update_last_solid_subdag_base(subdags_and_commits[18].0.base.clone());
         dag_state.flush();
 
-        let tx_refs = dag_builder
-            .block_headers(20..=20)
-            .iter()
-            .map(|header| header.transaction_ref())
-            .collect::<Vec<_>>();
-        let resolve_with_store = |state: &DagState| {
-            tx_refs
-                .iter()
-                .map(|tx_ref| state.resolve_block_refs_with_store(tx_ref))
-                .collect::<Vec<_>>()
+        // Rounds 18 and 20 but not 19, and a payload no header carries.
+        let unknown_tx_ref = TransactionRef {
+            round: 20,
+            author: AuthorityIndex::new_for_test(0),
+            transactions_commitment: TransactionsCommitment::MAX,
         };
-        let live_block_refs = tx_refs
+        let tx_refs = dag_builder
+            .block_headers(18..=18)
+            .iter()
+            .chain(&dag_builder.block_headers(20..=20))
+            .map(|header| header.transaction_ref())
+            .chain([unknown_tx_ref])
+            .collect::<Vec<_>>();
+        let mut live_block_refs = tx_refs
             .iter()
             .map(|tx_ref| dag_state.resolve_block_refs(tx_ref))
             .collect::<Vec<_>>();
+        assert!(live_block_refs.pop().unwrap().is_empty());
         assert!(
             live_block_refs
                 .iter()
                 .all(|block_refs| block_refs.len() == 1)
         );
-        assert_eq!(resolve_with_store(&dag_state), live_block_refs);
+        live_block_refs.push(Vec::new());
+        let mut found = vec![true; 8];
+        found.push(false);
+        assert_eq!(
+            dag_state.resolve_block_refs_with_store(&tx_refs),
+            live_block_refs
+        );
         assert_eq!(
             dag_state.contains_verified_block_headers_for_transaction_refs(&tx_refs),
-            vec![true; 4]
+            found
         );
         assert_eq!(store_reads(&dag_state, "resolve_block_refs_with_store"), 0);
 
@@ -4469,10 +4501,13 @@ mod test {
                 .iter()
                 .all(|tx_ref| recovered.resolve_block_refs(tx_ref).is_empty())
         );
-        assert_eq!(resolve_with_store(&recovered), live_block_refs);
+        assert_eq!(
+            recovered.resolve_block_refs_with_store(&tx_refs),
+            live_block_refs
+        );
         assert_eq!(
             recovered.contains_verified_block_headers_for_transaction_refs(&tx_refs),
-            vec![true; 4]
+            found
         );
     }
 

@@ -9,7 +9,10 @@ pub(crate) mod rocksdb_store;
 #[cfg(test)]
 mod store_tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::RangeInclusive,
+};
 
 use bytes::Bytes;
 use starfish_config::AuthorityIndex;
@@ -95,10 +98,12 @@ pub(crate) trait Store: Send + Sync {
         start_round: Round,
     ) -> ConsensusResult<Vec<BlockRef>>;
 
-    /// Returns the refs of the block headers stored at `slot`.
-    fn scan_block_references_at_slot(
+    /// Returns the refs of the block headers stored by `author` in `rounds`,
+    /// in round order.
+    fn scan_block_references_by_author_in_rounds(
         &self,
-        slot: crate::block_header::Slot,
+        author: AuthorityIndex,
+        rounds: RangeInclusive<Round>,
     ) -> ConsensusResult<Vec<BlockRef>>;
 
     /// Returns the highest round of a stored block header by `author`.
