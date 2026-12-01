@@ -278,9 +278,8 @@ impl CheckpointReaderActor {
             .enumerate()
             .filter_map(|(index, metadata)| (index >= start_index).then_some(metadata))
         {
-            // We check capacity before downloading the file. This way, once its
-            // checkpoints are collected into memory we ensure that all will be
-            // sent through the channel.
+            // We check capacity before downloading the file, to avoid the operation
+            // on full capacity.
             if self.exceeds_capacity(self.current_checkpoint_number) {
                 return Err(IngestionError::MaxCheckpointsCapacityReached);
             }
@@ -295,29 +294,25 @@ impl CheckpointReaderActor {
                     "reading checkpoint {} exceeded the timeout",
                     metadata.file_path()
                 ))
-            })??
-            .filter(|c| c.checkpoint_summary.sequence_number >= self.current_checkpoint_number)
-            .collect::<Vec<CheckpointData>>();
-
-            // A file that fails to decode part way ends early, so check that it
-            // holds every checkpoint the manifest lists for it before sending any.
-            let expected = self.current_checkpoint_number..metadata.checkpoint_seq_range.end;
-            if !checkpoints
-                .iter()
-                .map(|c| c.checkpoint_summary.sequence_number)
-                .eq(expected.clone())
-            {
-                return Err(IngestionError::HistoryRead(format!(
-                    "checkpoint file {} does not hold checkpoints {expected:?}",
-                    metadata.file_path()
-                )));
-            }
+            })??;
 
             for checkpoint in checkpoints {
+                if checkpoint.checkpoint_summary.sequence_number < self.current_checkpoint_number {
+                    continue;
+                }
                 let size = bcs::serialized_size(&checkpoint)?;
-                self.data_limiter.add(&checkpoint, size);
-                self.send_checkpoint_to_channel(Arc::new(checkpoint))
+                self.send_remote_checkpoint_with_capacity_check(Arc::new(checkpoint), size)
                     .await?;
+            }
+
+            if self.current_checkpoint_number != metadata.checkpoint_seq_range.end {
+                return Err(IngestionError::HistoryRead(format!(
+                    "checkpoint file {} is decoded partially and ends before checkpoint {} \
+                     when the last expected checkpoint is {}",
+                    metadata.file_path(),
+                    self.current_checkpoint_number,
+                    metadata.checkpoint_seq_range.end.saturating_sub(1),
+                )));
             }
         }
 
