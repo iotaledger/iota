@@ -596,9 +596,10 @@ impl TransactionExecutionApi {
 
 #[async_trait]
 impl WriteApiServer for TransactionExecutionApi {
-    #[instrument(skip(self, tx_bytes, signatures))]
+    #[instrument(skip(self, _ext, tx_bytes, signatures))]
     async fn execute_transaction_block(
         &self,
+        _ext: &Extensions,
         tx_bytes: Base64,
         signatures: Vec<Base64>,
         opts: Option<IotaTransactionBlockResponseOptions>,

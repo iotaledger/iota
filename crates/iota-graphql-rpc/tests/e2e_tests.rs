@@ -733,8 +733,9 @@ mod tests {
         assert!(res.get("results").unwrap().is_array());
     }
 
-    /// GraphQL names the client of each dry run and view call to the
-    /// fullnode, which lists the GraphQL server as a forwarder, and passes a
+    /// GraphQL names the client of each call that it makes to the fullnode
+    /// for a client, such as a dry run, an execution or a lookup, to the
+    /// fullnode, which lists the GraphQL server as a forwarder. It passes a
     /// refusal of the fullnode on with the code `TOO_MANY_REQUESTS`. The
     /// fullnode denies `127.0.0.2`, so only a request from that address is
     /// refused.
@@ -743,7 +744,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     #[serial]
-    async fn test_simulations_name_their_client_to_the_fullnode() {
+    async fn test_calls_for_a_client_name_it_to_the_fullnode() {
         use std::net::IpAddr;
 
         use iota_json_rpc_types::ObjectChange;
@@ -813,6 +814,22 @@ mod tests {
                 r#"{{ moveViewCall(functionName: "{package_id}::counter::value", arguments: ["{counter_id}"]) {{ error }} }}"#
             ),
         });
+        let signed_tx = cluster.sign_transaction(&cluster.build_transfer_iota_for_test().await);
+        let (tx_bytes, sigs) = signed_tx.to_tx_bytes_and_signatures();
+        let execution = json!({
+            "query": "mutation ($tx: String!, $sigs: [String!]!) { \
+                executeTransactionBlock(txBytes: $tx, signatures: $sigs) { errors } }",
+            "variables": {
+                "tx": tx_bytes.encoded(),
+                "sigs": sigs.iter().map(|sig| sig.encoded()).collect::<Vec<_>>(),
+            },
+        });
+        let lookup = json!({
+            "query": format!(
+                r#"{{ isTransactionIndexedOnNode(digest: "{}") }}"#,
+                signed_tx.digest()
+            ),
+        });
         let url = format!(
             "http://{}:{}/",
             connection_config.host, connection_config.port
@@ -857,6 +874,8 @@ mod tests {
         for (query, request) in [
             ("dryRunTransactionBlock", &dry_run),
             ("moveViewCall", &view_call),
+            ("executeTransactionBlock", &execution),
+            ("isTransactionIndexedOnNode", &lookup),
         ] {
             let response = post(&denied_client, request).await;
             if response["errors"][0]["extensions"]["code"] != "TOO_MANY_REQUESTS" {
@@ -867,6 +886,16 @@ mod tests {
             not_refused.is_empty(),
             "queries of the denied client that were not refused: {not_refused:#?}"
         );
+        // The fullnode serves the same execution and lookup to a client that
+        // it does not deny.
+        let response = post(&other_client, &execution).await;
+        assert!(response.get("errors").is_none(), "{response}");
+        assert!(
+            response["data"]["executeTransactionBlock"]["errors"].is_null(),
+            "{response}"
+        );
+        let response = post(&other_client, &lookup).await;
+        assert!(response.get("errors").is_none(), "{response}");
     }
 
     /// A view call that fails in the indexer reaches the client with the
