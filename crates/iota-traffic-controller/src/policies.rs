@@ -21,7 +21,7 @@ use governor::{
     state::{InMemoryState, direct::NotKeyed},
 };
 use iota_common::fatal;
-use iota_types::traffic_control::{FreqThresholdConfig, PolicyType, Weight};
+use iota_types::traffic_control::{BlockReason, FreqThresholdConfig, PolicyType, Weight};
 use lru::LruCache;
 use parking_lot::Mutex;
 use prometheus_filtered::IntCounter;
@@ -145,6 +145,14 @@ impl CountLimit {
             Self::RenderedFields => "rendered-fields-threshold",
         }
     }
+
+    /// The reason of a block after a breach of the limit.
+    pub(super) fn block_reason(self) -> BlockReason {
+        match self {
+            Self::ResponseItems => BlockReason::ResponseItems,
+            Self::RenderedFields => BlockReason::RenderedFields,
+        }
+    }
 }
 
 /// The settings of a count limit in force.
@@ -159,6 +167,11 @@ pub(super) struct CountLimitSettings {
 #[derive(Debug, Default)]
 pub(super) struct PolicyResponse {
     pub block_client: Option<IpAddr>,
+    /// The reason of the block of `block_client`, when it is not the reason
+    /// of the policy: the client breached a count limit, and not the request
+    /// limit. Of the count limits, the first in [`CountLimit::ALL`] that the
+    /// client breached gives it.
+    pub block_client_reason: Option<BlockReason>,
     pub block_proxied_client: Option<IpAddr>,
 }
 
@@ -371,20 +384,31 @@ impl RateLimitPolicy {
 
     fn charge(&self, tally: &TrafficTally) -> PolicyResponse {
         let direct = self.direct.load();
-        PolicyResponse {
-            block_client: tally.direct.filter(|client| {
-                // Each limit is charged, also when another one breaches.
-                let requests = direct.limiter.breaches(*client);
-                let counts =
-                    CountLimit::ALL.map(|limit| self.breaches_count_limit(limit, *client, tally));
-                requests || counts.contains(&true)
-            }),
+        let mut response = PolicyResponse {
             block_proxied_client: tally.through_fullnode.filter(|client| {
                 self.proxied
                     .as_ref()
                     .is_some_and(|limiter| limiter.breaches(*client))
             }),
+            ..Default::default()
+        };
+        if let Some(client) = tally.direct {
+            // Each limit is charged, also when another one breaches.
+            let requests = direct.limiter.breaches(client);
+            let breached_count_limit = CountLimit::ALL
+                .map(|limit| {
+                    self.breaches_count_limit(limit, client, tally)
+                        .then_some(limit)
+                })
+                .into_iter()
+                .flatten()
+                .next();
+            response.block_client = (requests || breached_count_limit.is_some()).then_some(client);
+            response.block_client_reason = breached_count_limit
+                .filter(|_| !requests)
+                .map(CountLimit::block_reason);
         }
+        response
     }
 
     /// Whether charging the count of `limit` in `tally` to `client` breaches

@@ -187,9 +187,11 @@ impl Blocklist {
 
     /// Refuses each client that a policy reports as breaching it, except a
     /// direct client whose address `direct_client_address`, or whose whole
-    /// key, an allow rule decides for. The addresses in `response` must
-    /// already be cut by [`client_prefix`]; `direct_client_address` is the
-    /// address of the direct client before the cut.
+    /// key, an allow rule decides for, with `reason`, the reason of the
+    /// policy, unless `response` gives the direct client another one. The
+    /// addresses in `response` must already be cut by [`client_prefix`];
+    /// `direct_client_address` is the address of the direct client before the
+    /// cut.
     fn block(
         &self,
         response: PolicyResponse,
@@ -200,6 +202,7 @@ impl Blocklist {
         if let Some(client) = response.block_client {
             // A policy blocks only the direct client of the tally.
             let address = direct_client_address.unwrap_or(client);
+            let reason = response.block_client_reason.unwrap_or(reason);
             self.block_client(client, address, reason, rules);
         }
         if let Some(client) = response.block_proxied_client {
