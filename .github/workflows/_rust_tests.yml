@@ -69,6 +69,10 @@ jobs:
       POSTGRES_PASSWORD: postgrespw
       POSTGRES_HOST: localhost
       POSTGRES_PORT: 5432
+      # Full debug info for every linked test binary makes the build several
+      # times larger and slower to link. Limited debug info still gives file
+      # and line numbers in backtraces.
+      CARGO_PROFILE_TEST_DEBUG: limited
     # we always start the postgres container, even if not all tests need it
     services:
       postgres:
@@ -140,6 +144,10 @@ jobs:
       POSTGRES_PASSWORD: postgrespw
       POSTGRES_HOST: localhost
       POSTGRES_PORT: 5432
+      # Full debug info for every linked test binary makes the build several
+      # times larger and slower to link. Limited debug info still gives file
+      # and line numbers in backtraces.
+      CARGO_PROFILE_SIMULATOR_DEBUG: limited
     # we always start the postgres container, even if not all tests need it
     services:
       postgres:
