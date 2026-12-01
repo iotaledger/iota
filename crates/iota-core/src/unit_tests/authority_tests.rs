@@ -1574,13 +1574,6 @@ async fn test_simulate_rejects_a_system_transaction() {
     }
 }
 
-/// Turns the `ClaimAccount` kind on, with the bounds on a claim's cost that it
-/// needs.
-fn enable_claim_account(mut config: ProtocolConfig) -> ProtocolConfig {
-    config.enable_claim_account_for_testing();
-    config
-}
-
 /// A claim of a new Ed25519 key, and the address the key derives.
 fn ed25519_claim() -> (iota_sdk_types::SmartAccountClaim, Address) {
     let (sender, private_key): (Address, AccountPrivateKey) = get_key_pair();
@@ -1643,8 +1636,6 @@ fn simulate_claim_account(
 async fn test_simulate_bounds_a_claim_account_gas_budget_as_signing_does() {
     use iota_types::transaction::claim_account_min_gas_budget;
 
-    let _guard =
-        ProtocolConfig::apply_overrides_for_testing(|_, config| enable_claim_account(config));
     let (claim, sender) = ed25519_claim();
     let (_validator, fullnode, _object_basics) =
         init_state_with_ids_and_object_basics_with_fullnode(vec![]).await;
@@ -1759,10 +1750,7 @@ fn test_claim_account_gas_budget_is_checked_unless_the_budget_is_unbounded() {
         transaction_executor::InputCheckRules,
     };
 
-    let config = enable_claim_account(ProtocolConfig::get_for_version(
-        ProtocolVersion::MAX,
-        Chain::Unknown,
-    ));
+    let config = ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Unknown);
     let (claim, sender) = ed25519_claim();
     let gas_price = 1_000;
     let min_budget =
@@ -1833,8 +1821,6 @@ fn test_claim_account_gas_budget_is_checked_unless_the_budget_is_unbounded() {
 async fn test_simulate_runs_a_claim_account_at_and_below_its_minimum_gas_budget() {
     use iota_types::transaction::claim_account_min_gas_budget;
 
-    let _guard =
-        ProtocolConfig::apply_overrides_for_testing(|_, config| enable_claim_account(config));
     let (claim, sender) = ed25519_claim();
     let (_validator, fullnode, _object_basics) =
         init_state_with_ids_and_object_basics_with_fullnode(vec![]).await;
@@ -12778,8 +12764,6 @@ async fn served_checkpoint_contents_carry_the_pinned_signatures() {
 async fn test_simulate_rejects_a_claim_account_of_a_claimed_address() {
     use iota_types::transaction::TEST_ONLY_GAS_UNIT_FOR_HEAVY_COMPUTATION_STORAGE;
 
-    let _guard =
-        ProtocolConfig::apply_overrides_for_testing(|_, config| enable_claim_account(config));
     let (sender, sender_key): (Address, AccountPrivateKey) = get_key_pair();
     let claim = iota_sdk_types::SmartAccountClaim::new(
         &iota_sdk_types::crypto::PublicKey::Ed25519(sender_key.public_key()),

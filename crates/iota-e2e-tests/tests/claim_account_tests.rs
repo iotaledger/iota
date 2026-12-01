@@ -27,8 +27,6 @@ async fn test_claim_account_succeeds() {
 
     telemetry_subscribers::init_for_testing();
 
-    let _guard = enable_claim_account();
-
     let test_cluster = TestClusterBuilder::new()
         .with_epoch_duration_ms(20000)
         .build()
@@ -116,8 +114,6 @@ async fn test_claim_account_twice_is_rejected() {
 
     telemetry_subscribers::init_for_testing();
 
-    let _guard = enable_claim_account();
-
     let test_cluster = TestClusterBuilder::new()
         .with_epoch_duration_ms(20000)
         .build()
@@ -200,8 +196,7 @@ async fn test_claim_account_twice_is_rejected() {
 }
 
 /// Verify that a `ClaimAccountTransaction` is rejected at validity-check time
-/// with the default config of a local network, where
-/// `enable_claim_account_transaction` is disabled.
+/// when `enable_claim_account_transaction` is off, as on testnet and mainnet.
 #[cfg(msim)]
 #[sim_test]
 async fn test_claim_account_rejected_when_disabled() {
@@ -216,6 +211,7 @@ async fn test_claim_account_rejected_when_disabled() {
 
     telemetry_subscribers::init_for_testing();
 
+    let _guard = disable_claim_account();
     let test_cluster = TestClusterBuilder::new().build().await;
 
     let owner: Address = test_cluster
@@ -286,8 +282,6 @@ async fn test_claim_account_rejected_with_invalid_public_key() {
 
     telemetry_subscribers::init_for_testing();
 
-    let _guard = enable_claim_account();
-
     let test_cluster = TestClusterBuilder::new().build().await;
 
     let owner: Address = test_cluster
@@ -357,8 +351,6 @@ async fn test_claim_account_at_the_gas_floor_succeeds() {
     use rand::{SeedableRng, rngs::StdRng};
 
     telemetry_subscribers::init_for_testing();
-
-    let _guard = enable_claim_account();
 
     let test_cluster = TestClusterBuilder::new().build().await;
     let rgp = test_cluster.get_reference_gas_price().await;
@@ -448,8 +440,6 @@ async fn test_claim_account_rejected_when_key_does_not_derive_sender() {
 
     telemetry_subscribers::init_for_testing();
 
-    let _guard = enable_claim_account();
-
     let test_cluster = TestClusterBuilder::new().build().await;
 
     let mut addresses = test_cluster
@@ -535,6 +525,7 @@ async fn test_claim_account_from_a_faulty_validator_is_refused_when_disabled() {
 
     telemetry_subscribers::init_for_testing();
 
+    let _guard = disable_claim_account();
     let test_cluster = TestClusterBuilder::new().build().await;
     let mut addresses = test_cluster
         .wallet
@@ -808,8 +799,6 @@ async fn run_second_claim_after_account_mutations(second_claim_with_newer_gas: b
 
     telemetry_subscribers::init_for_testing();
 
-    let _guard = enable_claim_account();
-
     let test_cluster = TestClusterBuilder::new()
         .with_epoch_duration_ms(600_000)
         .build()
@@ -999,8 +988,6 @@ async fn test_claim_in_a_later_epoch_is_rejected() {
 
     telemetry_subscribers::init_for_testing();
 
-    let _guard = enable_claim_account();
-
     let test_cluster = TestClusterBuilder::new().build().await;
     let owner: Address = test_cluster
         .wallet
@@ -1076,8 +1063,6 @@ async fn test_plain_signature_for_a_claimed_address_is_rejected() {
     };
 
     telemetry_subscribers::init_for_testing();
-
-    let _guard = enable_claim_account();
 
     let test_cluster = TestClusterBuilder::new().build().await;
     let owner: Address = test_cluster
@@ -1179,13 +1164,13 @@ async fn test_plain_signature_for_a_claimed_address_is_rejected() {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Turn on `enable_claim_account_transaction`, which no protocol version
-/// enables yet, with the bounds on a claim's cost that it needs, until the
-/// returned guard is dropped.
+/// Turns `enable_claim_account_transaction` off until the returned guard is
+/// dropped. The override is thread-local, so it reaches the nodes only in the
+/// simulator, which runs them on the test's thread.
 #[cfg(msim)]
-fn enable_claim_account() -> iota_protocol_config::OverrideGuard {
+fn disable_claim_account() -> iota_protocol_config::OverrideGuard {
     iota_protocol_config::ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-        config.enable_claim_account_for_testing();
+        config.set_enable_claim_account_transaction_for_testing(false);
         config
     })
 }
@@ -1502,7 +1487,6 @@ async fn sponsored_claim_account_succeeds() {
     };
 
     telemetry_subscribers::init_for_testing();
-    let _guard = enable_claim_account();
     let test_cluster = TestClusterBuilder::new().build().await;
     let sender = test_cluster.get_address_0();
     let sponsor = test_cluster.get_address_1();
@@ -1566,7 +1550,6 @@ async fn claims_sent_to_two_validators_keep_one() {
     };
 
     telemetry_subscribers::init_for_testing();
-    let _guard = enable_claim_account();
     let test_cluster = TestClusterBuilder::new().build().await;
     let owner = test_cluster.get_address_0();
     let keypair = wallet_keypair(&test_cluster, owner);
@@ -1663,7 +1646,6 @@ async fn claim_racing_a_plain_signed_transfer_has_one_outcome_on_every_node() {
     };
 
     telemetry_subscribers::init_for_testing();
-    let _guard = enable_claim_account();
     let test_cluster = TestClusterBuilder::new().build().await;
     let rgp = test_cluster.get_reference_gas_price().await;
     let validators = test_cluster.get_validator_pubkeys();
@@ -1817,7 +1799,6 @@ async fn second_claim_admitted_by_a_faulty_validator_is_dropped_at_the_commit() 
     use iota_types::error::{IotaError, UserInputError};
 
     telemetry_subscribers::init_for_testing();
-    let _guard = enable_claim_account();
     let test_cluster = TestClusterBuilder::new().build().await;
     let owner = test_cluster.get_address_0();
     let keypair = wallet_keypair(&test_cluster, owner);
@@ -1889,7 +1870,6 @@ async fn plain_signature_admitted_by_a_faulty_validator_is_dropped_at_the_commit
     use iota_sdk_types::ObjectId;
 
     telemetry_subscribers::init_for_testing();
-    let _guard = enable_claim_account();
     let test_cluster = TestClusterBuilder::new().build().await;
     let owner = test_cluster.get_address_0();
     let keypair = wallet_keypair(&test_cluster, owner);
@@ -1972,7 +1952,6 @@ async fn claim_whose_key_does_not_derive_the_sender_from_a_faulty_validator_is_d
     use iota_types::error::{IotaError, UserInputError};
 
     telemetry_subscribers::init_for_testing();
-    let _guard = enable_claim_account();
     let test_cluster = TestClusterBuilder::new().build().await;
     let owner = test_cluster.get_address_0();
     let other = test_cluster.get_address_1();

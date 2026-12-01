@@ -21,13 +21,10 @@ use crate::{
     },
 };
 
-/// The latest version on a chain other than testnet and mainnet, which enables
-/// the built-in authenticators, with the claim kind turned on together with the
-/// bounds on a claim's cost that it needs.
+/// The latest version on a chain other than testnet and mainnet, which accepts
+/// the claim kind.
 fn config() -> ProtocolConfig {
-    let mut config = ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Unknown);
-    config.enable_claim_account_for_testing();
-    config
+    ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Unknown)
 }
 
 fn gas_ref() -> ObjectReference {

@@ -14009,22 +14009,6 @@ impl HandlerObjectStateSetup {
     }
 }
 
-/// [`setup_handler_object_state`] with the flags on and ClaimAccount accepted,
-/// which no protocol version enables, with the bounds on a claim's cost that it
-/// needs.
-async fn setup_claim_state(genesis_objects: Vec<Object>) -> HandlerObjectStateSetup {
-    let guard =
-        ProtocolConfig::apply_overrides_for_testing(|_, config| enable_claim_account(config));
-    setup_handler_object_state_with_config_guard(genesis_objects, Some(guard)).await
-}
-
-/// Turns the `ClaimAccount` kind on, with the bounds on a claim's cost that it
-/// needs.
-fn enable_claim_account(mut config: ProtocolConfig) -> ProtocolConfig {
-    config.enable_claim_account_for_testing();
-    config
-}
-
 /// The error a second claim of `address` is dropped with.
 fn already_explicit(address: Address) -> IotaError {
     UserInputError::AccountAlreadyExplicit { address }.into()
@@ -14081,10 +14065,11 @@ fn claim_execution_fault_reports_a_repeated_or_failed_claim() {
 async fn second_claim_executed_without_validation_is_reported() {
     let (sender, key): (Address, AccountPrivateKey) = get_key_pair();
     let gas = [ObjectId::random(), ObjectId::random()];
-    let s = setup_claim_state(
+    let s = setup_handler_object_state(
         gas.iter()
             .map(|id| Object::with_id_owner_for_testing(*id, sender))
             .collect(),
+        true,
     )
     .await;
     let first = s.build_claim(sender, &key, &gas[0]);
@@ -14108,10 +14093,11 @@ async fn second_claim_executed_without_validation_is_reported() {
 async fn claim_is_dropped_once_the_account_row_is_at_the_horizon() {
     let (sender, key): (Address, AccountPrivateKey) = get_key_pair();
     let gas = [ObjectId::random(), ObjectId::random()];
-    let s = setup_claim_state(
+    let s = setup_handler_object_state(
         gas.iter()
             .map(|id| Object::with_id_owner_for_testing(*id, sender))
             .collect(),
+        true,
     )
     .await;
     let first = s.build_claim(sender, &key, &gas[0]);
@@ -14149,7 +14135,9 @@ async fn never_claimed_address_reads_as_not_claimed() {
     let (sender, key): (Address, AccountPrivateKey) = get_key_pair();
     let never_claimed = Address::random();
     let gas = ObjectId::random();
-    let mut s = setup_claim_state(vec![Object::with_id_owner_for_testing(gas, sender)]).await;
+    let mut s =
+        setup_handler_object_state(vec![Object::with_id_owner_for_testing(gas, sender)], true)
+            .await;
     let claim = s.build_claim(sender, &key, &gas);
     let effects = s.execute_claim_with_assigned_commit(claim, 1);
     s.complete_commit(1, &[&effects]);
@@ -14200,10 +14188,13 @@ async fn claimed_address_reads_as_claimed_while_its_field_deletion_is_above_the_
     let (deleter, deleter_key): (Address, AccountPrivateKey) = get_key_pair();
     let gas = ObjectId::random();
     let deleter_gas = ObjectId::random();
-    let s = setup_claim_state(vec![
-        Object::with_id_owner_for_testing(gas, sender),
-        Object::with_id_owner_for_testing(deleter_gas, deleter),
-    ])
+    let s = setup_handler_object_state(
+        vec![
+            Object::with_id_owner_for_testing(gas, sender),
+            Object::with_id_owner_for_testing(deleter_gas, deleter),
+        ],
+        true,
+    )
     .await;
     let claim = s.build_claim(sender, &key, &gas);
     let claim_effects = s.execute_claim_with_assigned_commit(claim, 1);
@@ -14284,10 +14275,11 @@ async fn setup_claim_and_transfer() -> (
 ) {
     let (sender, key): (Address, AccountPrivateKey) = get_key_pair();
     let ids = [ObjectId::random(), ObjectId::random(), ObjectId::random()];
-    let s = setup_claim_state(
+    let s = setup_handler_object_state(
         ids.iter()
             .map(|id| Object::with_id_owner_for_testing(*id, sender))
             .collect(),
+        true,
     )
     .await;
     (s, sender, key, ids)
@@ -14337,10 +14329,13 @@ async fn claim_with_an_explicit_sponsor_is_dropped_for_good() {
     let (sponsor, sponsor_key): (Address, AccountPrivateKey) = get_key_pair();
     let (sender, sender_key): (Address, AccountPrivateKey) = get_key_pair();
     let [sponsor_claim_gas, gas] = [ObjectId::random(), ObjectId::random()];
-    let s = setup_claim_state(vec![
-        Object::with_id_owner_for_testing(sponsor_claim_gas, sponsor),
-        Object::with_id_owner_for_testing(gas, sponsor),
-    ])
+    let s = setup_handler_object_state(
+        vec![
+            Object::with_id_owner_for_testing(sponsor_claim_gas, sponsor),
+            Object::with_id_owner_for_testing(gas, sponsor),
+        ],
+        true,
+    )
     .await;
     let sponsor_claim = s.build_claim(sponsor, &sponsor_key, &sponsor_claim_gas);
     let mut tx = Transaction::new(
@@ -14392,10 +14387,11 @@ async fn claim_with_an_explicit_sponsor_is_dropped_for_good() {
 async fn claim_lock_counts_until_the_epoch_ends() {
     let (sender, key): (Address, AccountPrivateKey) = get_key_pair();
     let gas = [ObjectId::random(), ObjectId::random()];
-    let mut s = setup_claim_state(
+    let mut s = setup_handler_object_state(
         gas.iter()
             .map(|id| Object::with_id_owner_for_testing(*id, sender))
             .collect(),
+        true,
     )
     .await;
     let first = s.build_claim(sender, &key, &gas[0]);
@@ -14418,12 +14414,10 @@ async fn claim_lock_counts_until_the_epoch_ends() {
     assert_eq!(result.kept, vec![*retried.digest()]);
 }
 
-/// Turns claims on with an execution worker limit and no deferral allowance,
-/// under which congestion control cancels one of two claims kept at one
-/// commit.
+/// Sets an execution worker limit and no deferral allowance, under which
+/// congestion control cancels one of two claims kept at one commit.
 fn one_execution_worker_without_deferral() -> OverrideGuard {
-    ProtocolConfig::apply_overrides_for_testing(|_, config| {
-        let mut config = enable_claim_account(config);
+    ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
         config.set_per_object_congestion_control_mode_for_testing(
             iota_protocol_config::PerObjectCongestionControlMode::TotalTxCount,
         );
@@ -14535,10 +14529,13 @@ async fn transaction_naming_a_claim_lock_as_an_owned_input_never_takes_it() {
     let (victim, victim_key): (Address, AccountPrivateKey) = get_key_pair();
     let (attacker, attacker_key): (Address, AccountPrivateKey) = get_key_pair();
     let [claim_gas, attacker_gas] = [ObjectId::random(), ObjectId::random()];
-    let s = setup_claim_state(vec![
-        Object::with_id_owner_for_testing(claim_gas, victim),
-        Object::with_id_owner_for_testing(attacker_gas, attacker),
-    ])
+    let s = setup_handler_object_state(
+        vec![
+            Object::with_id_owner_for_testing(claim_gas, victim),
+            Object::with_id_owner_for_testing(attacker_gas, attacker),
+        ],
+        true,
+    )
     .await;
     let naming_the_lock = s
         .epoch_store
@@ -14682,10 +14679,11 @@ async fn claim_at_the_gas_floor_with_the_most_gas_coins_succeeds() {
     let gas: Vec<ObjectId> = (0..max_gas_payment_objects - 1)
         .map(|_| ObjectId::random())
         .collect();
-    let s = setup_claim_state(
+    let s = setup_handler_object_state(
         gas.iter()
             .map(|id| Object::with_id_owner_for_testing(*id, sender))
             .collect(),
+        true,
     )
     .await;
     let config = s.epoch_store.protocol_config();
@@ -15220,7 +15218,8 @@ async fn claimed_account_of_every_scheme_authenticates_once_its_claim_is_at_the_
     let others = KeyHolder::every_scheme(3);
     let (claim_gas, claim_coins) = gas_coins_for(keys.iter().map(KeyHolder::address));
     let (call_gas, call_coins) = gas_coins_for(keys.iter().map(KeyHolder::address));
-    let mut s = setup_claim_state(claim_coins.into_iter().chain(call_coins).collect()).await;
+    let mut s =
+        setup_handler_object_state(claim_coins.into_iter().chain(call_coins).collect(), true).await;
     let claims: Vec<_> = keys
         .iter()
         .zip(&claim_gas)
@@ -15405,7 +15404,7 @@ async fn every_key_the_validity_check_accepts_creates_its_account() {
         .unwrap();
     assert_eq!(longest, 353, "ten Passkey members make the longest key");
     let (gas, coins) = gas_coins_for(keys.iter().map(KeyHolder::address));
-    let s = setup_claim_state(coins).await;
+    let s = setup_handler_object_state(coins, true).await;
     let claims: Vec<_> = keys
         .iter()
         .zip(&gas)
@@ -15445,7 +15444,8 @@ async fn sponsored_claim_is_kept_and_creates_the_senders_account() {
     let sponsor = KeyHolder::every_scheme(21).swap_remove(0);
     let (sponsor_gas, sponsor_coins) = gas_coins_for(keys.iter().map(|_| sponsor.address()));
     let (own_gas, own_coins) = gas_coins_for([sponsor.address(), sponsor.address()]);
-    let s = setup_claim_state(sponsor_coins.into_iter().chain(own_coins).collect()).await;
+    let s = setup_handler_object_state(sponsor_coins.into_iter().chain(own_coins).collect(), true)
+        .await;
     let mut commit_one: Vec<_> = keys
         .iter()
         .zip(&sponsor_gas)
@@ -15505,7 +15505,7 @@ async fn claim_at_its_gas_floor_succeeds_for_every_scheme() {
         .chain(KeyHolder::every_scheme(31))
         .collect();
     let (gas, coins) = gas_coins_for(keys.iter().map(KeyHolder::address));
-    let s = setup_claim_state(coins).await;
+    let s = setup_handler_object_state(coins, true).await;
     let config = s.epoch_store.protocol_config();
     let schemes = keys.len() / 2;
     let prices: Vec<u64> = (0..keys.len())
@@ -15636,7 +15636,11 @@ async fn invalid_claims_are_dropped_at_the_commit_and_take_no_lock() {
     let (invalid_gas, invalid_coins) =
         gas_coins_for(cases.iter().map(|(_, sender, ..)| sender.address()));
     let (rightful_gas, rightful_coins) = gas_coins_for(keys.iter().map(KeyHolder::address));
-    let s = setup_claim_state(invalid_coins.into_iter().chain(rightful_coins).collect()).await;
+    let s = setup_handler_object_state(
+        invalid_coins.into_iter().chain(rightful_coins).collect(),
+        true,
+    )
+    .await;
     let invalid: Vec<_> = cases
         .iter()
         .zip(&invalid_gas)
@@ -16001,7 +16005,7 @@ async fn second_claim_gets_the_same_answer_wherever_the_first_is_recorded() {
         let key = KeyHolder::every_scheme(50).swap_remove(1);
         let address = key.address();
         let (gas, coins) = gas_coins_for([address, address]);
-        let mut s = setup_claim_state(coins).await;
+        let mut s = setup_handler_object_state(coins, true).await;
         let first = s.build_claim_of(&key, &gas[0]);
         let second = s.build_claim_of(&key, &gas[1]);
         let second_gas = s.latest_ref(&gas[1]);
@@ -16046,7 +16050,7 @@ async fn second_claim_gets_the_same_answer_wherever_the_first_is_recorded() {
 async fn second_claim_with_the_first_claims_gas_coin_is_dropped_on_the_coin() {
     let key = KeyHolder::every_scheme(51).swap_remove(0);
     let (gas, coins) = gas_coins_for([key.address()]);
-    let s = setup_claim_state(coins).await;
+    let s = setup_handler_object_state(coins, true).await;
     let first = s.build_claim_of(&key, &gas[0]);
     let mut tx = s.claim_transaction(&key, &gas[0]);
     tx.gas_data_mut().budget += 1;
@@ -16118,7 +16122,7 @@ async fn dropped_claim_leaves_its_address_claimable() {
 
     // Its gas coin is locked by an earlier transaction of the address.
     let (gas, coins) = gas_coins_for([address, address]);
-    let s = setup_claim_state(coins).await;
+    let s = setup_handler_object_state(coins, true).await;
     let earlier = s.sign_with(s.object_basics_create(address, &gas[0], 1), &[key]);
     assert_eq!(
         s.process_at_promptly(1, std::slice::from_ref(&earlier))
@@ -16142,7 +16146,7 @@ async fn dropped_claim_leaves_its_address_claimable() {
 
     // Its gas coin was consumed at a commit at the horizon.
     let (gas, coins) = gas_coins_for([address, address]);
-    let s = setup_claim_state(coins).await;
+    let s = setup_handler_object_state(coins, true).await;
     assert_eq!(s.horizon_distance(), k);
     let bad = s.build_claim_of(key, &gas[0]);
     let good = s.build_claim_of(key, &gas[1]);
@@ -16168,7 +16172,7 @@ async fn dropped_claim_leaves_its_address_claimable() {
     // Its gas coin is at a version produced above the horizon; once the
     // horizon has it, the same claim is kept.
     let (gas, coins) = gas_coins_for([address, address]);
-    let s = setup_claim_state(coins).await;
+    let s = setup_handler_object_state(coins, true).await;
     let spend = s.sign_with(s.object_basics_create(address, &gas[0], 1), &[key]);
     let spent = s.execute_with_assigned_commit(vec![spend], 1);
     s.complete_commit(1, &[&spent[0]]);
@@ -16193,7 +16197,7 @@ async fn dropped_claim_leaves_its_address_claimable() {
     // Its gas coin belongs to another address.
     let other = &keys[1];
     let (gas, coins) = gas_coins_for([other.address(), address]);
-    let s = setup_claim_state(coins).await;
+    let s = setup_handler_object_state(coins, true).await;
     let bad = s.build_claim_of(key, &gas[0]);
     let good = s.build_claim_of(key, &gas[1]);
     let (error, decision) = dropped_claim_leaves_the_address_claimable(&s, &bad, &good, 1).await;
@@ -16215,13 +16219,14 @@ async fn dropped_claim_leaves_its_address_claimable() {
     // Its gas coin holds less than the budget.
     let short_id = ObjectId::random();
     let (gas, coins) = gas_coins_for([address]);
-    let s = setup_claim_state(
+    let s = setup_handler_object_state(
         coins
             .into_iter()
             .chain([Object::with_id_owner_gas_for_testing(
                 short_id, address, 1_000,
             )])
             .collect(),
+        true,
     )
     .await;
     let bad = s.build_claim_of(key, &short_id);
@@ -16243,7 +16248,7 @@ async fn dropped_claim_leaves_its_address_claimable() {
     // Its sponsor is explicit.
     let sponsor = &keys[1];
     let (gas, coins) = gas_coins_for([sponsor.address(), sponsor.address(), address]);
-    let s = setup_claim_state(coins).await;
+    let s = setup_handler_object_state(coins, true).await;
     let sponsor_claim = s.build_claim_of(sponsor, &gas[0]);
     assert_eq!(
         s.process_at_promptly(1, std::slice::from_ref(&sponsor_claim))
@@ -16273,7 +16278,7 @@ async fn copy_of_a_kept_claim_is_not_a_second_claim() {
     let address = key.address();
     assert_eq!(signed_by(&[1, 2]).address(), address);
     let (gas, coins) = gas_coins_for([address]);
-    let s = setup_claim_state(coins).await;
+    let s = setup_handler_object_state(coins, true).await;
     let tx = s.claim_transaction(&key, &gas[0]);
     let claim = s.sign_with(tx.clone(), &[&key]);
     let other_copy = s.sign_with(tx, &[&signed_by(&[1, 2])]);
@@ -16313,7 +16318,7 @@ async fn copy_of_a_kept_claim_is_not_a_second_claim() {
 async fn claim_copy_with_a_move_authenticator_does_not_decide_the_claim() {
     let keys = KeyHolder::every_scheme(54);
     let (gas, coins) = gas_coins_for(keys.iter().take(2).map(KeyHolder::address));
-    let s = setup_claim_state(coins).await;
+    let s = setup_handler_object_state(coins, true).await;
     let copies = |key: &KeyHolder, gas: &ObjectId| {
         let tx = s.claim_transaction(key, gas);
         let made_up = VerifiedTransaction::new_unchecked(TransactionEnvelope::from_user_sig_data(
@@ -16372,7 +16377,7 @@ async fn executed_claim_sequenced_again_in_the_next_epoch_is_dropped() {
     let key = KeyHolder::every_scheme(55).swap_remove(2);
     let address = key.address();
     let (gas, coins) = gas_coins_for([address]);
-    let mut s = setup_claim_state(coins).await;
+    let mut s = setup_handler_object_state(coins, true).await;
     let claim = s.build_claim_of(&key, &gas[0]);
     assert_eq!(
         s.process_at_promptly(1, std::slice::from_ref(&claim)).await,
@@ -16410,7 +16415,7 @@ async fn claim_sequenced_after_the_final_round_takes_no_lock() {
     let key = KeyHolder::every_scheme(56).swap_remove(3);
     let address = key.address();
     let (gas, coins) = gas_coins_for([address]);
-    let mut s = setup_claim_state(coins).await;
+    let mut s = setup_handler_object_state(coins, true).await;
     let claim = s.build_claim_of(&key, &gas[0]);
     s.epoch_store
         .get_reconfig_state_write_lock_guard()
@@ -16479,7 +16484,7 @@ async fn plain_signature_gets_the_same_answer_wherever_the_claim_is_recorded() {
         let (key, other) = (&keys[0], &keys[1]);
         let address = key.address();
         let (gas, coins) = gas_coins_for([address, address, address, other.address()]);
-        let mut s = setup_claim_state(coins).await;
+        let mut s = setup_handler_object_state(coins, true).await;
         let claim = s.build_claim_of(key, &gas[0]);
         let (commit, before) = s.record_claim(&claim, record).await;
         let sent = s.sign_with(s.object_basics_create(address, &gas[1], 1), &[key]);
@@ -16580,7 +16585,7 @@ async fn move_authenticated_copy_is_kept_after_its_plain_signed_copy_is_dropped(
     let key = KeyHolder::every_scheme(61).swap_remove(1);
     let address = key.address();
     let (gas, coins) = gas_coins_for([address; 5]);
-    let mut s = setup_claim_state(coins).await;
+    let mut s = setup_handler_object_state(coins, true).await;
     let [version] = s.claim_at_commit_one(&[&key], &gas[..1]).await[..] else {
         unreachable!()
     };
@@ -16665,7 +16670,7 @@ async fn copies_of_a_just_claimed_accounts_transaction_take_the_decision_of_the_
     let key = KeyHolder::every_scheme(62).swap_remove(0);
     let address = key.address();
     let (gas, coins) = gas_coins_for([address; 3]);
-    let s = setup_claim_state(coins).await;
+    let s = setup_handler_object_state(coins, true).await;
     let [version] = s.claim_at_commit_one(&[&key], &gas[..1]).await[..] else {
         unreachable!()
     };
@@ -16731,7 +16736,7 @@ async fn signers_of_one_transaction_are_judged_one_by_one() {
         sponsor.address(),
         sponsor.address(),
     ]);
-    let s = setup_claim_state(coins).await;
+    let s = setup_handler_object_state(coins, true).await;
     let versions = s.claim_at_commit_one(&[sender, sponsor], &gas[..2]).await;
     let commit = 1 + s.horizon_distance();
 
@@ -16781,8 +16786,7 @@ async fn signers_of_one_transaction_are_judged_one_by_one() {
 /// covers the sponsor.
 #[tokio::test]
 async fn plain_signed_sponsor_drop_is_saved_as_a_copy_when_the_sponsor_cannot_authenticate() {
-    let guard = ProtocolConfig::apply_overrides_for_testing(|_, config| {
-        let mut config = enable_claim_account(config);
+    let guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
         config.set_enable_move_authentication_for_sponsor_for_testing(false);
         config
     });
@@ -16825,7 +16829,7 @@ async fn claim_sponsored_by_an_address_claimed_later_in_the_commit_is_kept() {
     let keys = KeyHolder::every_scheme(65);
     let (sender, sponsor) = (&keys[0], &keys[4]);
     let (gas, coins) = gas_coins_for([sponsor.address(), sponsor.address()]);
-    let s = setup_claim_state(coins).await;
+    let s = setup_handler_object_state(coins, true).await;
     let mut tx = s.claim_transaction(sender, &gas[0]);
     tx.gas_data_mut().owner = sponsor.address();
     let sponsored_claim = s.sign_with(tx, &[sender, sponsor]);
@@ -16851,7 +16855,7 @@ async fn plain_signed_transaction_kept_before_a_claim_executes_after_it() {
     let key = KeyHolder::every_scheme(66).swap_remove(3);
     let address = key.address();
     let (gas, coins) = gas_coins_for([address, address]);
-    let s = setup_claim_state(coins).await;
+    let s = setup_handler_object_state(coins, true).await;
     let plain = s.sign_with(s.object_basics_create(address, &gas[0], 1), &[&key]);
     let claim = s.build_claim_of(&key, &gas[1]);
 
@@ -16915,8 +16919,7 @@ async fn outcomes_at(
 /// are at the horizon, for the sender's claim.
 #[tokio::test]
 async fn transaction_failing_two_checks_is_dropped_for_the_first_one_in_the_loop() {
-    let guard = ProtocolConfig::apply_overrides_for_testing(|_, config| {
-        let mut config = enable_claim_account(config);
+    let guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
         config.set_enable_transaction_dependencies_for_testing(true);
         config
     });
@@ -17051,8 +17054,7 @@ async fn transaction_failing_two_checks_is_dropped_for_the_first_one_in_the_loop
 /// validator's copy of it is kept.
 #[tokio::test]
 async fn attested_claims_and_plain_copies_get_the_decisions_of_unattested_ones() {
-    let guard = ProtocolConfig::apply_overrides_for_testing(|_, config| {
-        let mut config = enable_claim_account(config);
+    let guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
         config.set_enable_validator_attestation_for_testing(true);
         config.set_checkpoint_summary_version_specific_data_for_testing(2);
         config.set_attestation_max_refuted_units_squared_for_testing(100);
@@ -17189,7 +17191,7 @@ async fn admission_never_rejects_what_the_commit_keeps() {
                 Version::from(1),
             ));
         }
-        let mut s = setup_claim_state(coins).await;
+        let mut s = setup_handler_object_state(coins, true).await;
         let claim = s.build_claim_of(&key, &gas[0]);
         let k = s.horizon_distance();
         let first_commit = match state {
@@ -17336,8 +17338,6 @@ async fn admission_never_rejects_what_the_commit_keeps() {
 /// ahead of the loop, and with one.
 #[tokio::test]
 async fn claim_decisions_do_not_depend_on_the_number_of_readers() {
-    let _guard =
-        ProtocolConfig::apply_overrides_for_testing(|_, config| enable_claim_account(config));
     let keys = KeyHolder::every_scheme(73);
     let (claimed_here, claimed_before, unclaimed) = (&keys[0], &keys[1], &keys[2]);
     let account_id = ObjectId::random();
@@ -17462,7 +17462,7 @@ async fn replayed_commit_repeats_its_claim_and_plain_signature_decisions() {
         let key = KeyHolder::every_scheme(81).swap_remove(1);
         let address = key.address();
         let (gas, coins) = gas_coins_for([address; 5]);
-        let mut s = setup_claim_state(coins).await;
+        let mut s = setup_handler_object_state(coins, true).await;
         let before = s.sign_with(s.object_basics_create(address, &gas[0], 1), &[&key]);
         let claim = s.build_claim_of(&key, &gas[1]);
         let second = s.build_claim_of(&key, &gas[2]);
@@ -17530,7 +17530,7 @@ async fn already_executed_claim_without_a_saved_decision_is_validated_like_any_o
     let key = KeyHolder::every_scheme(82).swap_remove(3);
     let address = key.address();
     let (gas, coins) = gas_coins_for([address]);
-    let s = setup_claim_state(coins).await;
+    let s = setup_handler_object_state(coins, true).await;
     let claim = s.build_claim_of(&key, &gas[0]);
     s.execute_claim_with_assigned_commit(claim.clone(), 1);
 
@@ -17549,7 +17549,7 @@ async fn replay_up_to_the_switch_repeats_a_kept_claim_without_its_lock() {
     let key = KeyHolder::every_scheme(83).swap_remove(2);
     let address = key.address();
     let (gas, coins) = gas_coins_for([address]);
-    let mut s = setup_claim_state(coins).await;
+    let mut s = setup_handler_object_state(coins, true).await;
     let claim = s.build_claim_of(&key, &gas[0]);
     let first = s.validate_at(1, std::slice::from_ref(&claim)).await;
     assert_eq!(first.kept, vec![*claim.digest()]);
@@ -17584,7 +17584,7 @@ async fn address_stays_claimed_through_a_rotation_of_its_authenticator() {
     let (gas, mut coins) = gas_coins_for([address; 4]);
     let publisher_gas = ObjectId::random();
     coins.push(Object::with_id_owner_for_testing(publisher_gas, publisher));
-    let mut s = setup_claim_state(coins).await;
+    let mut s = setup_handler_object_state(coins, true).await;
     let k = s.horizon_distance();
 
     // Commit 1 publishes the package with an authenticator for a

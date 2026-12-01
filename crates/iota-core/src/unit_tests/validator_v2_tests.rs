@@ -1567,9 +1567,8 @@ async fn test_submit_single_tx_rejects_a_second_claim_in_flight() {
     second_claim_in_flight_is_rejected(true).await;
 }
 
-/// A validator with `ClaimAccount` accepted, which no protocol version does
-/// yet, and validator attestation on or off, whose consensus client accepts a
-/// given number of submissions.
+/// A validator with validator attestation on or off, whose consensus client
+/// accepts a given number of submissions.
 struct ClaimSubmitter {
     authority_state: Arc<AuthorityState>,
     consensus_adapter: Arc<ConsensusAdapter>,
@@ -1585,7 +1584,6 @@ impl ClaimSubmitter {
     /// transactions.
     async fn new(attestation: bool, objects: &[Object], submissions: usize) -> Self {
         let guard = ProtocolConfig::apply_overrides_for_testing(move |_, mut config| {
-            config.enable_claim_account_for_testing();
             config.set_enable_validator_attestation_for_testing(attestation);
             config
         });
