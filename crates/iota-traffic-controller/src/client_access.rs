@@ -1215,15 +1215,18 @@ fn warn_about_rules(rules: &RuleSet, policy_config: &PolicyConfig) {
             }
         }
     }
-    let warn_about_entries_that_trust_the_header = |entries: &str| {
+    let warn_about_entries_that_trust_the_header = |entries: &str, what_a_spoofing_client_gets| {
         warn!(
             "The {entries} match the client that the x-forwarded-for header names. They hold \
              only if clients reach the node through its proxy alone, since a client that \
-             reaches the node directly writes the whole header"
+             reaches the node directly writes the whole header. {what_a_spoofing_client_gets}"
         );
     };
     if !rules.allow.is_empty() && client_from_x_forwarded_for {
-        warn_about_entries_that_trust_the_header("allow rules");
+        warn_about_entries_that_trust_the_header(
+            "allow rules",
+            "A client that names an allowed address there gets no limits",
+        );
     }
     if rules.default == DefaultAction::Deny && client_from_x_forwarded_for {
         warn!(
@@ -1234,7 +1237,11 @@ fn warn_about_rules(rules: &RuleSet, policy_config: &PolicyConfig) {
         );
     }
     if !rules.forwarders.is_empty() && client_from_x_forwarded_for {
-        warn_about_entries_that_trust_the_header("forwarders");
+        warn_about_entries_that_trust_the_header(
+            "forwarders",
+            "A client that names a forwarder there gets no limits for its requests that carry \
+             no client IP header, and can name any user",
+        );
     }
 }
 
@@ -2008,6 +2015,13 @@ mod tests {
         let warnings = startup_warnings(policy_config);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("The forwarders"), "{warnings:?}");
+        assert!(
+            warnings[0].contains(
+                "A client that names a forwarder there gets no limits for its requests that \
+                 carry no client IP header, and can name any user"
+            ),
+            "{warnings:?}"
+        );
     }
 
     /// A config with `forwarders` as its forwarders, no access rules and the
