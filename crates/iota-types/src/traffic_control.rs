@@ -423,6 +423,17 @@ pub struct TrafficControlStatus {
     /// reached the node through a fullnode, or as both.
     pub blocked_clients: usize,
     pub simulation_gas_limit: Option<SimulationGasLimitStatus>,
+    /// The threshold of the response-item limit of the spam policy, also
+    /// while the limit is off.
+    pub response_items_threshold: Option<u64>,
+    /// Whether the response-item limit of the spam policy is on. `None` for a
+    /// spam policy other than `freq-threshold`, and from a node of an older
+    /// version.
+    pub response_items_enabled: Option<bool>,
+    /// As `response_items_threshold`, for the rendered-field limit.
+    pub rendered_fields_threshold: Option<u64>,
+    /// As `response_items_enabled`, for the rendered-field limit.
+    pub rendered_fields_enabled: Option<bool>,
 }
 
 /// The simulation gas limit in force, as the admin API reports it.
