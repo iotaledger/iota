@@ -760,6 +760,9 @@ mod tests {
         use iota_types::traffic_control::{AccessRules, PolicyConfig};
 
         const DENIED_CLIENT: &str = "127.0.0.2";
+        // GraphQL names the address that connects to it, and the fullnode
+        // refuses a request that names a forwarder.
+        const OTHER_CLIENT: &str = "127.0.0.3";
         let _guard = telemetry_subscribers::TelemetryConfig::new()
             .with_env()
             .init();
@@ -846,7 +849,10 @@ mod tests {
             .local_address(DENIED_CLIENT.parse::<IpAddr>().unwrap())
             .build()
             .unwrap();
-        let other_client = reqwest::Client::new();
+        let other_client = reqwest::Client::builder()
+            .local_address(OTHER_CLIENT.parse::<IpAddr>().unwrap())
+            .build()
+            .unwrap();
         let post = async |client: &reqwest::Client, request: &serde_json::Value| {
             client
                 .post(&url)
