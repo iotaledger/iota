@@ -25,7 +25,7 @@ use iota_types::traffic_control::{
     DefaultAction, PolicyConfig,
 };
 use ipnet::{IpNet, Ipv4Net};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, ReentrantMutex};
 use prometheus_filtered::IntGauge;
 use tokio::time::{Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
@@ -105,6 +105,11 @@ struct Blocklist {
     ipv6_prefix_len: u8,
     metrics: Arc<TrafficControllerMetrics>,
     shutdown: CancellationToken,
+    /// Held while a block line or an unblock line is logged, together with
+    /// the change or the check of the blocklist that the line reports, so
+    /// that the lines come in the order of the changes. Reentrant, as code
+    /// that runs on a line, such as a tracing layer, can block a client.
+    log_lines: ReentrantMutex<()>,
 }
 
 impl Drop for Blocklist {
@@ -163,6 +168,7 @@ impl Blocklist {
             ipv6_prefix_len,
             metrics,
             shutdown,
+            log_lines: ReentrantMutex::new(()),
         }
     }
 
@@ -235,7 +241,15 @@ impl Blocklist {
             reason,
             || !rules.load().dry_run,
         ) {
-            log_block(client, self.ipv6_prefix_len, reason, ttl_secs);
+            let _log_lines = self.log_lines.lock();
+            // An unblock may have dropped the block since, and logged its line.
+            let line_due = self
+                .clients
+                .get(&client)
+                .is_some_and(|block| block.logged_until.is_some());
+            if line_due {
+                log_block(client, self.ipv6_prefix_len, reason, ttl_secs);
+            }
         }
     }
 
@@ -284,6 +298,7 @@ impl Blocklist {
     /// force. Logs the unblock line for a direct block whose block line was
     /// logged.
     fn unblock(&self, client: IpAddr) -> bool {
+        let _log_lines = self.log_lines.lock();
         let now = SystemTime::now();
         let mut in_force = false;
         if let Some((_, block)) = self.clients.remove(&client) {
@@ -368,6 +383,7 @@ impl Blocklist {
     /// Logs the blocks that dry run kept from being logged, now that the node
     /// refuses those clients.
     fn log_unlogged_blocks(&self) {
+        let _log_lines = self.log_lines.lock();
         let now = SystemTime::now();
         // Logged once the shard locks are released, so that requests checked
         // meanwhile do not wait on the log.
