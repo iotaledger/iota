@@ -6503,7 +6503,6 @@ dependencies = [
  "iota-indexer-streaming",
  "iota-json",
  "iota-json-rpc",
- "iota-json-rpc-api",
  "iota-json-rpc-types",
  "iota-metrics",
  "iota-names",

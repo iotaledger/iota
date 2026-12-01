@@ -1,7 +1,7 @@
 // Copyright (c) 2025 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, net::IpAddr, time::Duration};
 
 use diesel::{
     PgConnection, QueryableByName, RunQueryDsl, result::DatabaseErrorKind, sql_query, sql_types,
@@ -20,6 +20,7 @@ use iota_types::{
 };
 
 use crate::{
+    apis::forwarded_client_headers,
     errors::IndexerError,
     ingestion::{
         common::{
@@ -234,10 +235,13 @@ impl OptimisticTransactionExecutor {
         Ok(optimistic_tx)
     }
 
-    /// Execute the signed transaction on the fullnode through gRPC.
+    /// Execute the signed transaction on the fullnode through gRPC, for the
+    /// user at `client_ip`. The fullnode charges the execution to that user
+    /// when it lists this service as a forwarder.
     pub async fn execute_transaction(
         &self,
         signed_transaction: TransactionEnvelope,
+        client_ip: Option<IpAddr>,
     ) -> Result<ExecutedTransaction, IndexerError> {
         let node_timer = self
             .metrics
@@ -246,6 +250,8 @@ impl OptimisticTransactionExecutor {
 
         let response = self
             .rpc_client
+            .clone()
+            .with_headers(forwarded_client_headers(&self.rpc_client, client_ip))
             .execute_transaction(signed_transaction.into())
             .read_mask(EXECUTE_TRANSACTION_READ_MASK)
             .await;
@@ -263,10 +269,13 @@ impl OptimisticTransactionExecutor {
         }
     }
 
+    /// Executes the transaction for the user at `client_ip`, as
+    /// [`Self::execute_transaction`] does, and indexes it.
     pub async fn execute_and_index_transaction(
         &self,
         tx_bytes: Base64,
         signatures: Vec<Base64>,
+        client_ip: Option<IpAddr>,
     ) -> Result<IngestionPath, IndexerError> {
         let _total_execution_time = self
             .metrics
@@ -286,7 +295,9 @@ impl OptimisticTransactionExecutor {
         let transaction = TransactionEnvelope::from_user_sig_data(tx, sigs);
         let tx_digest = *transaction.digest();
 
-        let executed_transaction = self.execute_transaction(transaction.clone()).await?;
+        let executed_transaction = self
+            .execute_transaction(transaction.clone(), client_ip)
+            .await?;
 
         let optimistic_tx = self
             .maybe_index_executed_transaction(transaction, executed_transaction)
