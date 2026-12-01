@@ -54,11 +54,8 @@ struct Policies {
 /// request, with dry run considered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClientAccess {
-    /// An allow rule decides for the client, or the client is a forwarder
-    /// that sends the request for itself with no client IP header, and that no
-    /// rule or block refuses:
-    /// serve the request, and do not tally it, so that no policy counts or
-    /// blocks the client.
+    /// An allow rule decides for the client: serve the request, and do not
+    /// tally it, so that no policy counts or blocks the client.
     Allowed,
     /// Serve the request, and tally it.
     Limited,
@@ -93,18 +90,15 @@ impl CheckedClient {
         self.ip
     }
 
-    /// Whether the check served the client with no limits: an allow rule
-    /// decides for it, or it is a forwarder that sent the request for itself
-    /// with no client IP header.
+    /// Whether an allow rule serves the client.
     pub fn is_allowed(&self) -> bool {
         self.allowed
     }
 
     /// Charges one request of the client against the spam policy with
     /// `spam_weight`, and against the error policy with the weight and the
-    /// type of its error, if it failed. Does nothing when the check served the
-    /// client with no limits (see [`Self::is_allowed`]), so that no policy
-    /// counts or blocks it.
+    /// type of its error, if it failed. Does nothing when an allow rule served
+    /// the client at its check, so that no policy counts or blocks it.
     pub fn tally(&self, spam_weight: Weight, error_info: Option<(Weight, String)>) {
         if self.allowed {
             return;
@@ -119,11 +113,10 @@ impl CheckedClient {
     }
 
     /// Reserves gas for one simulation of the client. Returns `None` when
-    /// there is nothing to reserve: simulations have no gas limit, the check
-    /// served the client with no limits (see [`Self::is_allowed`]), or the
-    /// node could not resolve the address of the client, as the policies
-    /// charge nobody for such a request. In dry run a client over the limit is
-    /// served, and counted.
+    /// there is nothing to reserve: simulations have no gas limit, an allow
+    /// rule served the client at its check, or the node could not resolve the
+    /// address of the client, as the policies charge nobody for such a
+    /// request. In dry run a client over the limit is served, and counted.
     ///
     /// # Errors
     ///
@@ -316,10 +309,7 @@ impl TrafficController {
     /// forwarder then refuses the request, unless an allow rule decides for the
     /// forwarder. Otherwise the user is checked as [`Self::check`] checks a
     /// client, and is the client returned. Any other request is `client`'s
-    /// own. A forwarder's own request with no such header is checked as
-    /// [`Self::check`] does, except that the default action does not apply to
-    /// it: when no rule matches and no block refuses it, it is served with no
-    /// limits. Any other request is checked as [`Self::check`] does.
+    /// own, checked as [`Self::check`] does.
     pub fn resolve_forwarded_client_and_check(
         &self,
         client: Option<IpAddr>,
@@ -1312,13 +1302,18 @@ mod tests {
         );
     }
 
+    /// A forwarder's request with no client IP header is decided as the
+    /// request of any client: it is tallied, its gas is limited, and under the
+    /// default action `deny` only an allow rule of the forwarder serves it.
+    /// The users that the forwarder names are still decided on their own.
     #[tokio::test]
-    async fn the_own_requests_of_a_forwarder_are_not_tallied_and_have_no_gas_limit() {
+    async fn the_own_requests_of_a_forwarder_are_decided_as_for_any_client() {
         // The spam policy blocks on every tally, and one reservation takes the
         // whole gas balance.
-        let controller_with = |default| {
+        let controller_with = |default, allow: &[IpAddr]| {
             let mut policy_config = policy_config_with_a_forwarder(false);
             policy_config.access_rules.default = default;
+            policy_config.access_rules.allow = allow.iter().map(IpAddr::to_string).collect();
             policy_config.simulation_gas_limit = Some(SimulationGasLimitConfig {
                 gas_per_sec: 1,
                 burst_gas: 100,
@@ -1327,70 +1322,30 @@ mod tests {
             controller.set_max_simulation_computation(100);
             controller
         };
-        for default in [DefaultAction::Limit, DefaultAction::Deny] {
-            let controller = controller_with(default);
-            for _ in 0..3 {
-                let forwarder = controller
-                    .resolve_forwarded_client_and_check(Some(FORWARDER), &http::HeaderMap::new())
-                    .expect("a forwarder with no rule and no block is served");
-                assert!(forwarder.is_allowed(), "{default:?}");
-                assert!(matches!(forwarder.reserve_simulation_gas(), Ok(None)));
-                forwarder.tally(Weight::one(), None);
-            }
-            assert_eq!(controller.metrics.connection_ip_blocklist_len.get(), 0);
-        }
-        // A user that the forwarder names is limited.
-        let controller = controller_with(DefaultAction::Limit);
-        let user = check_request_forwarded_for_client(&controller).unwrap();
-        assert!(!user.is_allowed());
-        let _held = user
+        let own_request = |controller: &TrafficController| {
+            controller.resolve_forwarded_client_and_check(Some(FORWARDER), &http::HeaderMap::new())
+        };
+
+        let controller = controller_with(DefaultAction::Limit, &[]);
+        let forwarder = own_request(&controller).expect("the forwarder is served");
+        assert!(!forwarder.is_allowed());
+        let _held = forwarder
             .reserve_simulation_gas()
             .unwrap()
             .expect("the limit is on");
-        assert!(user.reserve_simulation_gas().is_err());
-        user.tally(Weight::one(), None);
-        assert!(check_request_forwarded_for_client(&controller).is_err());
-    }
+        assert!(forwarder.reserve_simulation_gas().is_err());
+        forwarder.tally(Weight::one(), None);
+        assert!(own_request(&controller).is_err());
 
-    /// Under dry run a deny rule or a block of a forwarder is counted, and its
-    /// own requests are served. They are not tallied and reserve no gas, as
-    /// enforcement never tallies them, so a busy forwarder gets no policy
-    /// block that renews itself.
-    #[tokio::test]
-    async fn under_dry_run_the_own_requests_of_a_refused_forwarder_are_not_tallied_and_have_no_gas_limit()
-     {
-        for manual_block in [false, true] {
-            let mut policy_config = policy_config_with_a_forwarder(true);
-            if !manual_block {
-                policy_config.access_rules.deny = vec![FORWARDER.to_string()];
-            }
-            policy_config.simulation_gas_limit = Some(SimulationGasLimitConfig {
-                gas_per_sec: 1,
-                burst_gas: 100,
-            });
-            let controller = TrafficController::init_for_test(policy_config);
-            controller.set_max_simulation_computation(100);
-            if manual_block {
-                controller
-                    .block_client_manually(&FORWARDER.to_string(), 300)
-                    .unwrap();
-            }
-            for _ in 0..3 {
-                let forwarder = controller
-                    .resolve_forwarded_client_and_check(Some(FORWARDER), &http::HeaderMap::new())
-                    .expect("dry run serves the forwarder");
-                assert!(forwarder.is_allowed(), "manual block: {manual_block}");
-                assert!(matches!(forwarder.reserve_simulation_gas(), Ok(None)));
-                forwarder.tally(Weight::one(), None);
-            }
-            assert_eq!(controller.metrics.tallies.get(), 0);
-            let refusals = if manual_block {
-                &controller.metrics.num_dry_run_blocked_requests
-            } else {
-                &controller.metrics.num_dry_run_deny_rule_requests
-            };
-            assert_eq!(refusals.get(), 3);
-        }
+        let controller = controller_with(DefaultAction::Deny, &[]);
+        assert!(own_request(&controller).is_err());
+
+        let controller = controller_with(DefaultAction::Deny, &[FORWARDER]);
+        let forwarder = own_request(&controller).expect("an allow rule serves the forwarder");
+        assert!(forwarder.is_allowed());
+        assert!(matches!(forwarder.reserve_simulation_gas(), Ok(None)));
+        // The allow rule of the forwarder does not serve the user it names.
+        assert!(check_request_forwarded_for_client(&controller).is_err());
     }
 
     /// A service behind a proxy on its host names the proxy, `127.0.0.1`,
