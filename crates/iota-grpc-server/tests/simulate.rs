@@ -13,7 +13,10 @@ mod common;
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::ThreadId,
     time::Duration,
 };
@@ -36,7 +39,7 @@ use iota_grpc_types::{
 use iota_move_build::BuildConfig;
 use iota_sdk_types::{MovePackage, Transaction, TransactionDigest};
 use iota_types::{
-    error::IotaError,
+    error::{IotaError, UserInputError},
     messages_checkpoint::CheckpointSequenceNumber,
     object::Object,
     quorum_driver_types::{
@@ -112,6 +115,47 @@ impl TransactionExecutor for PanickingExecutor {
         _checks: VmChecks,
     ) -> Result<SimulateTransactionResult, IotaError> {
         panic!("test simulations panic")
+    }
+
+    async fn wait_for_checkpoint_inclusion(
+        &self,
+        _digests: &[TransactionDigest],
+        _timeout: Duration,
+    ) -> Result<BTreeMap<TransactionDigest, (CheckpointSequenceNumber, u64)>, IotaError> {
+        unreachable!("test requests only simulate transactions")
+    }
+}
+
+/// A `TransactionExecutor` whose first simulation panics, as those of
+/// [`PanickingExecutor`] do, and whose later simulations fail with a user
+/// input error.
+#[derive(Default)]
+struct FirstSimulationPanicsExecutor {
+    panicked: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl TransactionExecutor for FirstSimulationPanicsExecutor {
+    async fn execute_transaction(
+        &self,
+        _request: ExecuteTransactionRequestV1,
+        _skip_certification: bool,
+        _client_addr: Option<std::net::SocketAddr>,
+    ) -> Result<ExecuteTransactionResponseV1, QuorumDriverError> {
+        unreachable!("test requests only simulate transactions")
+    }
+
+    fn simulate_transaction(
+        &self,
+        transaction: Transaction,
+        checks: VmChecks,
+    ) -> Result<SimulateTransactionResult, IotaError> {
+        if !self.panicked.swap(true, Ordering::Relaxed) {
+            return PanickingExecutor.simulate_transaction(transaction, checks);
+        }
+        Err(IotaError::UserInput {
+            error: UserInputError::MissingGasPayment,
+        })
     }
 
     async fn wait_for_checkpoint_inclusion(
@@ -229,8 +273,9 @@ async fn a_simulation_does_not_run_on_the_thread_serving_requests() {
 /// server goes on to serve the other items and the next request.
 #[tokio::test(flavor = "current_thread")]
 async fn a_panicking_simulation_fails_its_item_and_the_server_keeps_serving() {
-    let (_handle, mut client) = connect(Arc::new(PanickingExecutor)).await;
+    let (_handle, mut client) = connect(Arc::new(FirstSimulationPanicsExecutor::default())).await;
 
+    let mut errors = Vec::new();
     for n in [2, 1] {
         let results = client
             .simulate_transactions(simulate_request(n))
@@ -243,15 +288,27 @@ async fn a_panicking_simulation_fails_its_item_and_the_server_keeps_serving() {
             let Some(simulate_transaction_result::Result::Error(error)) = result.result else {
                 panic!("expected an item error, got {result:?}");
             };
-            assert_eq!(Code::from(error.code), Code::Internal);
-            assert!(
-                error
-                    .message
-                    .starts_with("transaction simulation task failed"),
-                "unexpected message: {}",
-                error.message
-            );
+            errors.push(error);
         }
+    }
+    let [panicked, second_item, next_request] = errors.as_slice() else {
+        unreachable!("three items were simulated")
+    };
+    assert_eq!(Code::from(panicked.code), Code::Internal);
+    assert!(
+        panicked
+            .message
+            .starts_with("transaction simulation task failed"),
+        "unexpected message: {}",
+        panicked.message
+    );
+    // These simulations ran, and failed with their own error.
+    for error in [second_item, next_request] {
+        assert_eq!(
+            Code::from(error.code),
+            Code::InvalidArgument,
+            "unexpected error: {error:?}"
+        );
     }
 }
 
