@@ -326,17 +326,21 @@ A manual block (`POST /traffic-control/blocklist`) and an unblock (`DELETE /traf
 - A manual block of an IPv6 address blocks its whole `ipv6-prefix-len` prefix.
 - A manual block refuses the requests whose client is the blocked address or prefix: the address that connects to the node, or the one that `client-id-source` names. Like the access rules, it does not refuse requests that reach the node through a fullnode.
 - A manual block never shortens a block in force. When it outlasts a block whose line the node logged, the node logs the block line again.
-- The node rejects a manual block of a client that an allow rule serves, since a firewall that acts on the block line would ban that client.
+- The node rejects a manual block when an allow rule decides for the address or the prefix as you write it: for an address, the rule that decides for that address; for an IPv6 prefix, the longest rule that holds the whole prefix. A firewall that acts on the block line would ban that client. An allow rule for another address of the prefix does not count, as described below.
 - Under dry run the node keeps the block, but still serves the client.
 - An unblock also removes the block of the client where it reached the node through a fullnode. It resets what the spam and error policies counted for the client, and its gas balance, also when the client had no block; otherwise the next request of the client would block it again.
 - For a block whose block line it logged, the node logs a `client_unblocked client=<client>` line under the same log target, `iota_node::client_blocked`, so a firewall that acts on the block line can lift its ban.
 
-The node keeps no block of a client that an allow rule decides for, since a firewall that acts on the block line would ban that client:
+The node keeps no block of a client that an allow rule decides for, since a firewall that acts on the block line would ban that client. The node decides on the address or the network at hand:
 
-- When a rule change makes an allow rule decide for a client with a block, such as a new allow rule or the removal of a longer deny rule, the node drops the block. For a block whose block line it logged, it logs the `client_unblocked` line, as an unblock does. Unlike an unblock, this keeps what the spam and error policies counted for the client, and its gas balance.
-- A breach of a client that an allow rule decides for blocks nothing. This also holds for a request that the node checked before the rule went in.
-- When dry run goes off, the node logs no block line for a client that an allow rule decides for.
-- For an IPv6 prefix in the blocklist, it is enough that an allow rule decides for one address of the prefix.
+- A breach blocks nothing when an allow rule decides for the address that breached the policy. This also holds for a request that the node checked before the rule went in.
+- When a rule change makes an allow rule decide for a blocked client as a whole, such as a new allow rule or the removal of a longer deny rule, the node drops the block. For an IPv6 prefix, the allow rule must hold the whole prefix, and no longer rule may hold it. For a block whose block line it logged, the node logs the `client_unblocked` line, as an unblock does. Unlike an unblock, this keeps what the spam and error policies counted for the client, and its gas balance.
+
+An allow rule can serve only part of an IPv6 prefix that the policies count as one client (`ipv6-prefix-len`), such as an allow rule for one address of the prefix. The node does not treat such a prefix in a special way:
+
+- A breach of another address of the prefix blocks the whole prefix, and the node logs its block line. So does a manual block of the prefix, or of another address in it.
+- The node itself still serves the addresses that the allow rule decides for, since the allow rules decide before the blocklist. A firewall that acts on the block line bans the whole prefix, so it also cuts off these addresses.
+- An allow rule for part of a blocked prefix does not lift the block, nor the firewall ban. An allow rule that holds the whole prefix lifts both.
 
 Outside dry run, `default_action=deny` refuses every client that no allow rule names. On a validator this also refuses the other nodes that send it requests. With `client-id-source: socket-addr`, add allow rules for them first. With `x-forwarded-for`, allow rules cannot admit them, as [Proxy Mode Configuration](#proxy-mode-configuration) explains.
 

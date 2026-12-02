@@ -1296,6 +1296,52 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
+    /// The node refuses a manual block only where an allow rule decides for
+    /// the address or the IPv6 prefix as written. An allow rule for one
+    /// address of a prefix does not refuse a block of the prefix, nor of
+    /// another address in it.
+    #[tokio::test]
+    async fn the_admin_router_refuses_a_manual_block_only_where_an_allow_rule_decides_for_it() {
+        let state = authority(Some(PolicyConfig {
+            access_rules: AccessRules {
+                allow: vec!["2001:db8:1:2::7".to_string(), "2001:db8:2::/48".to_string()],
+                ..Default::default()
+            },
+            dry_run: false,
+            ..Default::default()
+        }))
+        .await;
+        for (uri, answer) in [
+            (
+                "/traffic-control/blocklist?client=2001:db8:1:2::5&ttl_sec=60",
+                (
+                    StatusCode::OK,
+                    "Blocked 2001:db8:1:2::/64 for 60 seconds.\nThe change lasts until the node \
+                     restarts.\n",
+                ),
+            ),
+            (
+                "/traffic-control/blocklist?client=2001:db8:1:2::7&ttl_sec=60",
+                (
+                    StatusCode::BAD_REQUEST,
+                    "Invalid admin request: The allow rule 2001:db8:1:2::7/128 serves \
+                     2001:db8:1:2::7; remove the rule first\n",
+                ),
+            ),
+            (
+                "/traffic-control/blocklist?client=2001:db8:2:2::/64&ttl_sec=60",
+                (
+                    StatusCode::BAD_REQUEST,
+                    "Invalid admin request: The allow rule 2001:db8:2::/48 serves \
+                     2001:db8:2:2::/64; remove the rule first\n",
+                ),
+            ),
+        ] {
+            let (status, body) = send_to_traffic_control_router(&state, "POST", uri).await;
+            assert_eq!((status, body.as_str()), answer, "{uri}");
+        }
+    }
+
     /// A validator serves no simulations, so it refuses each simulation gas
     /// setting with 400 and changes nothing.
     #[tokio::test]
