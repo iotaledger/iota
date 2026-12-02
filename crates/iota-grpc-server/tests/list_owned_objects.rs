@@ -12,6 +12,7 @@ mod common;
 use std::{collections::HashMap, sync::Arc};
 
 use common::{MockGrpcStateReader, connect_state_client, owner_proto, start_test_server};
+use iota_grpc_server::constants::MAX_ROWS_READ_PER_PAGE;
 use iota_grpc_types::{
     field::FieldMaskUtil,
     v1::state_service::{
@@ -667,4 +668,49 @@ async fn cursor_row_removed_between_pages_loses_no_object() {
         [index_ids[1].as_bytes().to_vec()],
         "the unchanged second row must not be skipped when the cursor row is gone",
     );
+}
+
+/// A page skips objects that are gone, and stops after a bounded number of
+/// index rows with a token to continue from, so missing objects cannot make
+/// one page read the whole index.
+#[tokio::test]
+async fn missing_objects_are_skipped_within_a_bounded_read() {
+    let owner = Address::random();
+    let coin_type: MoveObjectType = StructTag::new_gas_coin().into();
+    let mut ids: Vec<ObjectId> = (0..MAX_ROWS_READ_PER_PAGE + 1)
+        .map(|_| ObjectId::random())
+        .collect();
+    ids.sort();
+    // The mock holds no objects for the rows.
+    let mock = MockGrpcStateReader {
+        owned_objects: ids
+            .iter()
+            .map(|&id| make_owned_entry(owner, id, coin_type.clone(), 42, 99, None))
+            .collect(),
+        ..Default::default()
+    };
+
+    let (handle, _reader) = start_test_server(Arc::new(mock), |_| {}).await;
+    let mut client = connect_state_client(&handle).await;
+    let base = ListOwnedObjectsRequest::default()
+        .with_owner(owner_proto(owner))
+        .with_read_mask(FieldMask::from_str("reference.object_id"));
+
+    let page1 = client
+        .list_owned_objects(base.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(page1.objects.is_empty());
+    let token = page1
+        .next_page_token
+        .expect("a page that stops at the read limit continues");
+
+    let page2 = client
+        .list_owned_objects(base.with_page_token(token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(page2.objects.is_empty());
+    assert_eq!(page2.next_page_token, None);
 }

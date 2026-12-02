@@ -186,7 +186,9 @@ pub trait GrpcIndexes: Send + Sync {
 
     /// Keeps `snapshot` for another idle period, up to its maximum lifetime.
     /// Call it only when a page is followed by another one, so that a query
-    /// that has reached its last page does not hold the snapshot any longer.
+    /// that has reached its last page does not hold the snapshot any longer,
+    /// and before the page's iterator is dropped, so that the snapshot is
+    /// still kept however long the page took.
     fn extend_page_snapshot(&self, _snapshot: PageSnapshotRef) {}
 }
 

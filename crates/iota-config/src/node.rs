@@ -520,12 +520,13 @@ pub struct PageSnapshotConfig {
     /// How long a snapshot is kept after its last page that was followed by
     /// another one. A client that takes longer for its next page gets that
     /// page from a new snapshot. A snapshot no next page follows is dropped
-    /// once its page is built.
+    /// once its page is built. `0` turns snapshots off.
     #[serde(default = "default_page_snapshot_idle_timeout_ms")]
     pub idle_timeout_ms: u64,
 
     /// How long a snapshot is kept at most after it was taken, however often
-    /// it is used. At most [`MAX_PAGE_SNAPSHOT_LIFETIME`].
+    /// it is used. At most [`MAX_PAGE_SNAPSHOT_LIFETIME`]. `0` turns
+    /// snapshots off.
     #[serde(default = "default_page_snapshot_max_lifetime_ms")]
     pub max_lifetime_ms: u64,
 

@@ -5175,6 +5175,7 @@ impl AuthorityState {
         snapshot: Option<PageSnapshotRef>,
         coin_type: Option<TypeTag>,
         limit: usize,
+        max_read: usize,
     ) -> IotaResult<OwnedCoinsPage> {
         let indexes = self.require_jsonrpc_indexes()?;
         indexes.get_owned_coins(
@@ -5183,6 +5184,7 @@ impl AuthorityState {
             snapshot,
             coin_type,
             limit,
+            max_read,
             &self.object_store_with_historic_fallback(),
         )
     }

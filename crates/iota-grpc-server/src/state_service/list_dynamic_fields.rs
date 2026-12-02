@@ -19,7 +19,7 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    constants::validate_max_message_size,
+    constants::{MAX_ROWS_READ_PER_PAGE, validate_max_message_size},
     error::RpcError,
     metrics::{RequestMetrics, ResponseItemKind},
     types::GrpcReader,
@@ -30,10 +30,6 @@ use crate::{
 };
 
 const DEFAULT_PAGE_SIZE: u32 = 50;
-/// The most index rows one page reads, counting the fields it skips because
-/// they were removed since the page's snapshot was taken. A page that reaches
-/// it ends early with a token to continue from.
-const MAX_ROWS_READ_PER_PAGE: usize = 10_000;
 const MAX_PAGE_SIZE: u32 = 1000;
 
 #[derive(Serialize, Deserialize)]

@@ -52,7 +52,8 @@ use crate::ObjectProvider;
 pub type StateReadResult<T = ()> = Result<T, StateReadError>;
 
 /// Maximum number of owner index rows one page of `get_owner_objects_page`
-/// reads, whether their objects match the filter or not.
+/// or `get_owned_coins` reads, whether their objects match the filter or can
+/// be read or not.
 const MAX_OWNED_OBJECTS_READ_PER_PAGE: usize = 10_000;
 
 /// Trait for AuthorityState methods commonly used by at least two api.
@@ -174,9 +175,11 @@ pub trait StateRead: Send + Sync {
 
     // coin_api
     fn find_publish_txn_digest(&self, package_id: ObjectId) -> StateReadResult<TransactionDigest>;
-    /// The page reads from a snapshot as in [`Self::get_owner_objects_page`];
-    /// the returned cursors name the one the next page reads from, which is
-    /// kept only when the page is full.
+    /// One page of the owner's coins, of `coin_type` alone when it is given.
+    /// `cursor` is exclusive. As in [`Self::get_owner_objects_page`], a page
+    /// reads a limited number of rows, so it can hold fewer than `limit`
+    /// coins, even none, while `has_next_page` is set, and it reads from the
+    /// snapshot `snapshot` names while this node keeps it.
     fn get_owned_coins(
         &self,
         owner: Address,
@@ -184,7 +187,7 @@ pub trait StateRead: Send + Sync {
         snapshot: Option<PageSnapshotRef>,
         coin_type: Option<TypeTag>,
         limit: usize,
-    ) -> StateReadResult<Vec<(IotaCoin, OwnedObjectCursor)>>;
+    ) -> StateReadResult<Page<IotaCoin, OwnedObjectCursor>>;
 
     /// The cursors of `owner`'s next `limit` rows of `Coin<coin_type>` after
     /// `cursor`, largest balance first, each carrying the balance its row was
@@ -489,25 +492,34 @@ impl StateRead for AuthorityState {
         snapshot: Option<PageSnapshotRef>,
         coin_type: Option<TypeTag>,
         limit: usize,
-    ) -> StateReadResult<Vec<(IotaCoin, OwnedObjectCursor)>> {
-        let page = self.get_owned_coins_page(owner, cursor.as_ref(), snapshot, coin_type, limit)?;
-        Ok(page
-            .coins
-            .into_iter()
-            .map(|(coin_type, coin_object_id, coin, cursor)| {
-                (
-                    IotaCoin {
-                        coin_type: coin_type.to_string(),
-                        coin_object_id,
-                        version: coin.version,
-                        digest: coin.digest,
-                        balance: coin.balance,
-                        previous_transaction: coin.previous_transaction,
-                    },
-                    OwnedObjectCursor::from_position(cursor).with_snapshot(page.snapshot),
-                )
-            })
-            .collect())
+    ) -> StateReadResult<Page<IotaCoin, OwnedObjectCursor>> {
+        let page = self.get_owned_coins_page(
+            owner,
+            cursor.as_ref(),
+            snapshot,
+            coin_type,
+            limit,
+            MAX_OWNED_OBJECTS_READ_PER_PAGE,
+        )?;
+        Ok(Page {
+            data: page
+                .coins
+                .into_iter()
+                .map(|(coin_type, coin_object_id, coin, _)| IotaCoin {
+                    coin_type: coin_type.to_string(),
+                    coin_object_id,
+                    version: coin.version,
+                    digest: coin.digest,
+                    balance: coin.balance,
+                    previous_transaction: coin.previous_transaction,
+                })
+                .collect(),
+            has_next_page: page.next_cursor.is_some(),
+            next_cursor: page.next_cursor.map(|cursor| {
+                OwnedObjectCursor::from_position(cursor).with_snapshot(page.snapshot)
+            }),
+            oldest_available_checkpoint: None,
+        })
     }
 
     async fn get_executed_transaction_and_effects(

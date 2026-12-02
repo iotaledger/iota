@@ -25,15 +25,18 @@ fn open_store(path: &std::path::Path) -> RpcIndexesStore {
 }
 
 fn page_snapshots(store: &RpcIndexesStore, max_snapshots: usize) -> Arc<PageSnapshots> {
-    PageSnapshots::new(
-        store.tables.watermark.db.clone(),
-        &PageSnapshotConfig {
+    page_snapshots_with(
+        store,
+        PageSnapshotConfig {
             idle_timeout_ms: IDLE_TIMEOUT.as_millis() as u64,
             max_lifetime_ms: MAX_LIFETIME.as_millis() as u64,
             max_snapshots,
         },
-        &Registry::new(),
     )
+}
+
+fn page_snapshots_with(store: &RpcIndexesStore, config: PageSnapshotConfig) -> Arc<PageSnapshots> {
+    PageSnapshots::new(store.tables.watermark.db.clone(), &config, &Registry::new())
 }
 
 /// Writes `fields` of `parent` and moves the watermark to `checkpoint` in one
@@ -174,7 +177,7 @@ async fn an_extended_snapshot_expires_after_the_idle_timeout() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn reusing_a_snapshot_restarts_its_idle_timeout() {
+async fn a_page_built_after_the_idle_timeout_still_extends_its_snapshot() {
     let dir = iota_common::tempdir();
     let store = open_store(dir.path());
     let snapshots = page_snapshots(&store, 16);
@@ -184,15 +187,16 @@ async fn reusing_a_snapshot_restarts_its_idle_timeout() {
     snapshots.extend(reference.unwrap());
     index_checkpoint(&store, 2, parent, &[ObjectId::random()]);
 
-    // The next page is asked for just before the idle timeout and extends
-    // the snapshot only once it is built, after the idle timeout.
-    let step = IDLE_TIMEOUT - Duration::from_secs(1);
-    tokio::time::advance(step).await;
-    assert_eq!(
-        checkpoint_of(&acquire(&store, &snapshots, reference)),
-        Some(1)
-    );
-    tokio::time::advance(step).await;
+    // The next page is asked for just before the idle timeout and is built
+    // only after it.
+    tokio::time::advance(IDLE_TIMEOUT - Duration::from_secs(1)).await;
+    let page = acquire(&store, &snapshots, reference);
+    assert_eq!(checkpoint_of(&page), Some(1));
+    tokio::time::sleep(SWEEP_WAIT).await;
+    snapshots.extend(reference.unwrap());
+    drop(page);
+
+    tokio::time::sleep(SWEEP_WAIT).await;
     assert_eq!(
         checkpoint_of(&acquire(&store, &snapshots, reference)),
         Some(1)
@@ -200,10 +204,69 @@ async fn reusing_a_snapshot_restarts_its_idle_timeout() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_shared_snapshot_is_kept_for_a_first_page_built_after_the_idle_timeout() {
+    let dir = iota_common::tempdir();
+    let store = open_store(dir.path());
+    let snapshots = page_snapshots(&store, 16);
+    index_checkpoint(&store, 1, ObjectId::random(), &[ObjectId::random()]);
+    let reference = acquire(&store, &snapshots, None).reference;
+    snapshots.extend(reference.unwrap());
+
+    // Another query starts just before the idle timeout, shares the
+    // snapshot and is built only after it.
+    tokio::time::advance(IDLE_TIMEOUT - Duration::from_secs(1)).await;
+    let other = acquire(&store, &snapshots, None);
+    assert_eq!(other.reference, reference);
+    tokio::time::sleep(SWEEP_WAIT).await;
+    snapshots.extend(other.reference.unwrap());
+    drop(other);
+
+    tokio::time::sleep(SWEEP_WAIT).await;
+    assert_eq!(snapshots.kept_checkpoints(), vec![1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_last_page_does_not_keep_its_snapshot_longer() {
+    let dir = iota_common::tempdir();
+    let store = open_store(dir.path());
+    let snapshots = page_snapshots(&store, 16);
+    index_checkpoint(&store, 1, ObjectId::random(), &[ObjectId::random()]);
+    let reference = acquire(&store, &snapshots, None).reference;
+    snapshots.extend(reference.unwrap());
+
+    // The last page reads the snapshot and is followed by none.
+    tokio::time::advance(IDLE_TIMEOUT - Duration::from_secs(2)).await;
+    drop(acquire(&store, &snapshots, reference));
+
+    tokio::time::sleep(SWEEP_WAIT * 2).await;
+    assert!(snapshots.kept_checkpoints().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn no_snapshot_is_taken_when_none_may_be_kept() {
     let dir = iota_common::tempdir();
     let store = open_store(dir.path());
     let snapshots = page_snapshots(&store, 0);
+    index_checkpoint(&store, 1, ObjectId::random(), &[ObjectId::random()]);
+
+    let page = acquire(&store, &snapshots, None);
+    assert!(page.snapshot.is_none());
+    assert_eq!(page.reference, None);
+    assert!(snapshots.kept_checkpoints().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_snapshot_is_taken_when_it_would_expire_at_once() {
+    let dir = iota_common::tempdir();
+    let store = open_store(dir.path());
+    let snapshots = page_snapshots_with(
+        &store,
+        PageSnapshotConfig {
+            idle_timeout_ms: 0,
+            max_lifetime_ms: MAX_LIFETIME.as_millis() as u64,
+            max_snapshots: 16,
+        },
+    );
     index_checkpoint(&store, 1, ObjectId::random(), &[ObjectId::random()]);
 
     let page = acquire(&store, &snapshots, None);
@@ -294,7 +357,16 @@ async fn at_the_cap_a_new_query_reads_the_latest_state_without_keeping_it() {
 
     let page = acquire(&store, &snapshots, None);
     assert_eq!(page.reference, None);
-    assert_eq!(fields(&store, &page, parent), BTreeSet::from([a, b]));
+    assert!(page.snapshot.is_none(), "the page reads the current state");
+    assert_eq!(
+        store
+            .dynamic_field_page_iter(parent, None, None)
+            .unwrap()
+            .iter
+            .map(|key| key.unwrap().field_id)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([a, b])
+    );
     assert_eq!(snapshots.kept_checkpoints(), vec![1]);
 }
 
@@ -372,10 +444,13 @@ async fn a_held_snapshot_keeps_the_object_versions_its_rows_name() {
         .iter;
     assert_eq!(object_retention.lowest_retained(), Some(5));
 
+    // A page still reading the snapshot keeps it, and the object versions,
+    // past its idle timeout.
     tokio::time::sleep(IDLE_TIMEOUT * 2).await;
-    assert!(store.page_snapshots.kept_checkpoints().is_empty());
-    // A page still reading the snapshot holds the object versions too.
+    assert_eq!(store.page_snapshots.kept_checkpoints(), vec![1]);
     assert_eq!(object_retention.lowest_retained(), Some(5));
     drop(rows);
+    tokio::time::sleep(SWEEP_WAIT).await;
+    assert!(store.page_snapshots.kept_checkpoints().is_empty());
     assert_eq!(object_retention.lowest_retained(), None);
 }

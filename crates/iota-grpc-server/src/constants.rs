@@ -21,6 +21,11 @@ pub const X_IOTA_SDK_GRPC_CLIENT_VERSION_MIN: &str = "x-iota-sdk-grpc-client-ver
 /// to the proto definitions is not checked and has to be raised by hand.
 pub const IOTA_SDK_GRPC_CLIENT_VERSION_MIN: &str = "1.0.0";
 
+/// The most index rows one page of `ListOwnedObjects` or `ListDynamicFields`
+/// reads, counting the rows it skips because their object is gone. A page
+/// that reaches it ends early with a token to continue from.
+pub const MAX_ROWS_READ_PER_PAGE: usize = 10_000;
+
 /// Maximum number of nested `All`, `Any` and `Not` filters in a transaction or
 /// event filter. The event filter of a transaction filter adds one level.
 pub const MAX_FILTER_DEPTH: usize = 10;

@@ -11,6 +11,7 @@ mod common;
 use std::sync::Arc;
 
 use common::{MockGrpcStateReader, connect_state_client, object_id_proto, start_test_server};
+use iota_grpc_server::constants::MAX_ROWS_READ_PER_PAGE;
 use iota_grpc_types::{
     field::FieldMaskUtil,
     v1::state_service::{ListDynamicFieldsRequest, ListDynamicFieldsResponse},
@@ -168,7 +169,6 @@ async fn cursor_row_removed_between_pages_loses_no_field() {
 /// so removed fields cannot make one page read the whole index.
 #[tokio::test]
 async fn removed_fields_are_skipped_within_a_bounded_read() {
-    const MAX_ROWS_READ_PER_PAGE: usize = 10_000;
     let parent = ObjectId::random();
     // The mock holds no field objects, as if every field had been removed
     // since the page's snapshot was taken.

@@ -324,6 +324,8 @@ pub struct OwnedObjectsPage {
 /// node keeps none for it.
 pub struct OwnedCoinsPage {
     pub coins: Vec<(TypeTag, ObjectId, CoinInfo, OwnedObjectCursor)>,
+    /// Where the next page starts, `None` when there is no next page.
+    pub next_cursor: Option<OwnedObjectCursor>,
     pub snapshot: Option<PageSnapshotRef>,
 }
 
@@ -964,9 +966,10 @@ impl RpcIndexesStore {
     /// Each row carries the coin's `T`, which the JSON-RPC `coinType` field
     /// reports, not the object's `Coin<T>` type.
     ///
-    /// The rows are read from a snapshot as in [`Self::get_owner_objects`],
-    /// which is kept for the next page when this one is full, so ask for one
-    /// coin more than a page shows to tell whether another page follows.
+    /// Like [`Self::get_owner_objects`], a page reads at most `max_read` rows,
+    /// so it can hold fewer than `limit` coins, or none, and still have a next
+    /// one, and it reads from a snapshot that is kept for the next page when
+    /// there is one.
     pub fn get_owned_coins(
         &self,
         owner: Address,
@@ -974,6 +977,7 @@ impl RpcIndexesStore {
         snapshot: Option<PageSnapshotRef>,
         coin_type: Option<TypeTag>,
         limit: usize,
+        max_read: usize,
         object_store: &dyn ObjectStore,
     ) -> IotaResult<OwnedCoinsPage> {
         self.require_jsonrpc()?;
@@ -984,6 +988,7 @@ impl RpcIndexesStore {
         if limit == 0 {
             return Ok(OwnedCoinsPage {
                 coins: results,
+                next_cursor: None,
                 snapshot: None,
             });
         }
@@ -994,14 +999,18 @@ impl RpcIndexesStore {
             .acquire(snapshot, &self.tables.watermark)?;
         let mut rows =
             self.owner_iter_at(owner, cursor_key.as_ref(), filter, page.snapshot.clone())?;
+        let mut read = 0;
+        let mut last_read = None;
         loop {
             // The rows the page still needs, then their coins in one read.
             let mut batch = Vec::new();
-            while batch.len() < limit - results.len() {
+            while batch.len() < limit - results.len() && read < max_read {
                 let Some(row) = rows.next() else {
                     break;
                 };
                 let (key, info) = row?;
+                read += 1;
+                last_read = Some(OwnedObjectCursor::from(&key));
                 if Some(key.object_id) != cursor.map(|cursor| cursor.object_id) {
                     batch.push((key, info));
                 }
@@ -1029,16 +1038,24 @@ impl RpcIndexesStore {
                 };
                 results.push((coin_type, key.object_id, coin, OwnedObjectCursor::from(key)));
             }
-            if results.len() >= limit {
+            if results.len() == limit || read == max_read {
                 break;
             }
         }
-        let snapshot = page.reference.filter(|_| results.len() >= limit);
+        let next_cursor = match rows.next() {
+            None => None,
+            Some(row) => {
+                row?;
+                last_read
+            }
+        };
+        let snapshot = page.reference.filter(|_| next_cursor.is_some());
         if let Some(snapshot) = snapshot {
             self.page_snapshots.extend(snapshot);
         }
         Ok(OwnedCoinsPage {
             coins: results,
+            next_cursor,
             snapshot,
         })
     }

@@ -1970,6 +1970,7 @@ async fn test_owned_coins_pages_follow_the_unified_key_order() {
             None,
             Some(TypeTag::from(StructTag::new_gas())),
             10,
+            100,
             &object_store,
         )
         .unwrap()
@@ -1997,7 +1998,7 @@ async fn test_owned_coins_pages_follow_the_unified_key_order() {
         .cloned()
         .collect();
     let page_types: BTreeSet<TypeTag> = index_store
-        .get_owned_coins(owner, None, None, None, 4, &object_store)
+        .get_owned_coins(owner, None, None, None, 4, 100, &object_store)
         .unwrap()
         .coins
         .into_iter()
@@ -2009,18 +2010,18 @@ async fn test_owned_coins_pages_follow_the_unified_key_order() {
     );
 
     let full = index_store
-        .get_owned_coins(owner, None, None, None, 4, &object_store)
+        .get_owned_coins(owner, None, None, None, 4, 100, &object_store)
         .unwrap()
         .coins;
     assert_eq!(full.len(), 4, "all four seeded coins must resolve");
 
     let page_1 = index_store
-        .get_owned_coins(owner, None, None, None, 2, &object_store)
+        .get_owned_coins(owner, None, None, None, 2, 100, &object_store)
         .unwrap()
         .coins;
     let cursor = page_1.last().unwrap().3;
     let page_2 = index_store
-        .get_owned_coins(owner, Some(&cursor), None, None, 2, &object_store)
+        .get_owned_coins(owner, Some(&cursor), None, None, 2, 100, &object_store)
         .unwrap()
         .coins;
 
@@ -2038,12 +2039,38 @@ async fn test_owned_coins_pages_follow_the_unified_key_order() {
 
     assert_eq!(
         index_store
-            .get_owned_coins(owner, None, None, None, 0, &object_store)
+            .get_owned_coins(owner, None, None, None, 0, 100, &object_store)
             .unwrap()
             .coins,
         vec![],
         "a zero limit must return no rows, not the first matching one"
     );
+}
+
+/// A coin page stops after `max_read` rows even when none of them names a
+/// coin it can read, and the next page continues after the last row read.
+#[tokio::test]
+async fn test_owned_coins_pages_read_a_bounded_number_of_rows() {
+    let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
+    let owner = Address::random();
+    let mut object_store = BTreeMap::new();
+    seed_owner_objects_of_two_types(&index_store, &mut object_store, owner);
+    // None of the four coin rows names an object the page can read.
+    let no_objects = BTreeMap::<ObjectId, Object>::new();
+
+    let first = index_store
+        .get_owned_coins(owner, None, None, None, 10, 3, &no_objects)
+        .unwrap();
+    assert!(first.coins.is_empty());
+    let cursor = first
+        .next_cursor
+        .expect("a page that stops at the read limit continues");
+
+    let last = index_store
+        .get_owned_coins(owner, Some(&cursor), None, None, 10, 3, &no_objects)
+        .unwrap();
+    assert!(last.coins.is_empty());
+    assert_eq!(last.next_cursor, None, "only one coin row was left to read");
 }
 
 /// The later pages of an owner query and of a coin query read the index as
@@ -2062,7 +2089,7 @@ async fn test_owner_and_coin_pages_read_from_the_snapshot_of_their_first_page() 
         .unwrap();
     assert_eq!(objects.snapshot.map(|s| s.checkpoint), Some(1));
     let coins = index_store
-        .get_owned_coins(owner, None, None, None, 2, &object_store)
+        .get_owned_coins(owner, None, None, None, 2, 100, &object_store)
         .unwrap();
     assert_eq!(coins.snapshot, objects.snapshot);
 
@@ -2100,6 +2127,7 @@ async fn test_owner_and_coin_pages_read_from_the_snapshot_of_their_first_page() 
             coins.snapshot,
             None,
             2,
+            100,
             &object_store,
         )
         .unwrap();
@@ -2137,7 +2165,7 @@ async fn test_owned_coin_rows_hold_one_coin_type_with_balances() {
         "only the IOTA coins, largest first, each with its row's balance"
     );
     let coins = index_store
-        .get_owned_coins(owner, None, None, Some(gas.clone()), 10, &object_store)
+        .get_owned_coins(owner, None, None, Some(gas.clone()), 10, 100, &object_store)
         .unwrap()
         .coins;
     assert_eq!(
