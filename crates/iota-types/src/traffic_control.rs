@@ -324,6 +324,12 @@ pub struct BlockedClient {
     pub proxied: bool,
     pub reason: BlockReason,
     pub seconds_left: u64,
+    /// The seconds left of the manual block of an operator that is part of
+    /// this block, while it is in force. A breach can make the block last
+    /// longer than the manual block. Only the manual block stops the requests
+    /// in which a forwarder names a user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_seconds_left: Option<u64>,
 }
 
 /// Part of the blocklist: `omitted` clients were left out to keep the list
