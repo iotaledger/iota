@@ -225,6 +225,10 @@ pub enum BlockReason {
     Error,
     /// An operator blocked the client through the admin API.
     Manual,
+    /// A reason that a later version of the node gives, which this version
+    /// does not know. The node never gives it.
+    #[serde(other)]
+    Unknown,
 }
 
 impl std::fmt::Display for BlockReason {
@@ -233,6 +237,7 @@ impl std::fmt::Display for BlockReason {
             Self::Spam => "spam",
             Self::Error => "error",
             Self::Manual => "manual",
+            Self::Unknown => "unknown",
         })
     }
 }
@@ -786,5 +791,70 @@ mod tests {
         let config: super::FreqThresholdConfig =
             serde_json::from_str(r#"{"window-size-secs": 7}"#).unwrap();
         assert_eq!(config.burst_secs, 7);
+    }
+
+    /// A blocklist answer of a later node can hold a reason that this version
+    /// does not know. It still reads, and the reason shows as `unknown`.
+    #[test]
+    fn a_blocklist_with_a_reason_of_a_later_version_reads() {
+        let blocklist: super::BlockedClients = serde_json::from_str(
+            r#"{"clients": [
+                {"client": "203.0.113.9", "proxied": false, "reason": "manual", "seconds_left": 60},
+                {"client": "203.0.113.10", "proxied": false, "reason": "a-later-reason", "seconds_left": 30}
+            ], "omitted": 0}"#,
+        )
+        .unwrap();
+        let reasons = blocklist
+            .clients
+            .iter()
+            .map(|block| block.reason)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reasons,
+            [super::BlockReason::Manual, super::BlockReason::Unknown]
+        );
+        assert_eq!(super::BlockReason::Unknown.to_string(), "unknown");
+    }
+
+    #[test]
+    fn a_config_with_every_key_loads() {
+        let config: super::PolicyConfig = serde_json::from_str(
+            r#"{
+                "client-id-source": "socket-addr",
+                "connection-blocklist-ttl-sec": 60,
+                "proxy-blocklist-ttl-sec": 60,
+                "spam-policy-type": {"freq-threshold": {
+                    "client-threshold": 100,
+                    "proxied-client-threshold": 10,
+                    "burst-secs": 30
+                }},
+                "error-policy-type": "NoOp",
+                "spam-sample-rate": 0.2,
+                "dry-run": false,
+                "allow-list": null,
+                "access-rules": {
+                    "rules": [{"action": "allow", "network": "10.0.0.1"}],
+                    "default": "limit"
+                },
+                "ipv6-prefix-len": 64,
+                "simulation-gas-limit": {"gas-per-sec": 1000000, "burst-gas": 20000000}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.access_rules.rules,
+            [super::AccessRule {
+                action: super::AccessRuleAction::Allow,
+                network: "10.0.0.1".to_string(),
+            }]
+        );
+        assert_eq!(config.ipv6_prefix_len, 64);
+        assert_eq!(
+            config.simulation_gas_limit,
+            Some(super::SimulationGasLimitConfig {
+                gas_per_sec: 1_000_000,
+                burst_gas: 20_000_000,
+            })
+        );
     }
 }
