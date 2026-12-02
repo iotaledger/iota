@@ -1972,6 +1972,92 @@ mod tests {
         }
     }
 
+    /// Only a change of the allow or the deny rules can make an allow rule
+    /// decide for more clients, so only such a change lifts blocks. Here the
+    /// manual block of a denied address inside an allowed IPv6 prefix logs its
+    /// line for the whole prefix, and an allow rule holds that prefix.
+    #[tokio::test]
+    async fn only_a_change_of_the_allow_or_deny_rules_lifts_a_block() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            access_rules: AccessRules {
+                allow: vec!["2001:db8::/32".to_string()],
+                deny: vec!["2001:db8:1:2::5".to_string()],
+                ..Default::default()
+            },
+            ..policy_config(false, PolicyKind::Spam)
+        });
+        let blocked_keys = || {
+            controller
+                .blocklist(10)
+                .clients
+                .into_iter()
+                .map(|block| block.client)
+                .collect::<Vec<_>>()
+        };
+        let log = capture_plain(|| {
+            controller
+                .block_client_manually("2001:db8:1:2::5", 600)
+                .unwrap();
+            assert_eq!(blocked_keys(), ["2001:db8:1:2::/64"]);
+            let reconfigure = |params| controller.admin_reconfigure(params);
+            reconfigure(TrafficControlReconfigParams {
+                dry_run: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+            reconfigure(TrafficControlReconfigParams {
+                default_action: Some(DefaultAction::Deny),
+                ..Default::default()
+            })
+            .unwrap();
+            reconfigure(TrafficControlReconfigParams {
+                default_action: Some(DefaultAction::Limit),
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(
+                !controller
+                    .add_access_rule(AccessRuleList::Deny, "2001:db8:1:2::5")
+                    .unwrap()
+            );
+            assert!(
+                controller
+                    .add_access_rule(AccessRuleList::Deny, "2001:db8::/32")
+                    .is_err()
+            );
+            assert!(
+                !controller
+                    .remove_access_rule(AccessRuleList::Allow, "2001:db8:1::/48")
+                    .unwrap()
+            );
+        });
+        assert_eq!(blocked_keys(), ["2001:db8:1:2::/64"]);
+        let lines = log
+            .lines()
+            .into_iter()
+            .filter(|line| line.contains("client_blocked ") || line.contains("client_unblocked "))
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(
+            lines[0].contains("client_blocked client=2001:db8:1:2::/64 reason=manual ttl_secs="),
+            "{lines:#?}"
+        );
+
+        let log = capture_plain(|| {
+            assert!(
+                controller
+                    .remove_access_rule(AccessRuleList::Deny, "2001:db8:1:2::5")
+                    .unwrap()
+            );
+        });
+        assert_eq!(blocked_keys(), Vec::<String>::new());
+        let [line] = log.lines().try_into().unwrap();
+        assert!(
+            line.ends_with("client_unblocked client=2001:db8:1:2::/64"),
+            "{line}"
+        );
+    }
+
     #[tokio::test]
     async fn an_ipv6_client_is_blocked_and_unblocked_by_the_name_the_blocklist_gives() {
         let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
