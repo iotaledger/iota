@@ -8,7 +8,7 @@ use enum_dispatch::enum_dispatch;
 use fastcrypto::encoding::{Base64, Encoding};
 use futures::{Stream, StreamExt, stream::FuturesOrdered};
 use iota_json::{IotaJsonValue, primitive_type};
-use iota_package_resolver::{CleverError, ErrorConstants, PackageStore, Resolver};
+use iota_package_resolver::{CleverError, ErrorConstants, Limits, PackageStore, Resolver};
 use iota_sdk_types::{
     AccountClaimKind, Address, Argument, CanceledTransaction, ChangeEpoch, ChangeEpochV2,
     ChangeEpochV3, ChangeEpochV4, Command, ConsensusCommitDigest,
@@ -1433,7 +1433,7 @@ impl IotaMoveViewCallResults {
             return Ok(Self::Error("multiple transactions executed".into()));
         }
         let mut move_call_results = Vec::with_capacity(execution_results.return_values.len());
-        let package_resolver = Resolver::new(package_store);
+        let package_resolver = Resolver::new_with_limits(package_store, Limits::default());
         let mut execution_results =
             execution_results.into_stream_return_value_layouts(&package_resolver);
         while let Some(result) = execution_results.next().await {

@@ -23,7 +23,7 @@ use iota_json_rpc_types::{
 use iota_metrics::spawn_monitored_task;
 use iota_open_rpc::Module;
 use iota_package_resolver::{
-    Package, PackageStore, Resolver, error::Error as PackageResolverError,
+    Limits, Package, PackageStore, Resolver, error::Error as PackageResolverError,
 };
 use iota_sdk_types::{
     Address, GasPayment, ObjectId, Transaction, TransactionDigest, TransactionExpiration,
@@ -286,7 +286,7 @@ impl TransactionExecutionApi {
         } else {
             vec![]
         };
-        let resolver = Resolver::new(self.clone());
+        let resolver = Resolver::new_with_limits(self.clone(), Limits::default());
 
         let effects = if opts.show_effects {
             Some(
@@ -450,7 +450,7 @@ impl TransactionExecutionApi {
         )
         .await?;
 
-        let resolver = Resolver::new(self.clone());
+        let resolver = Resolver::new_with_limits(self.clone(), Limits::default());
         let effects = IotaTransactionBlockEffects::from_native_with_clever_error(
             simulation.effects,
             &resolver,
