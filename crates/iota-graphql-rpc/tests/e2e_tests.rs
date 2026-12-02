@@ -753,7 +753,7 @@ mod tests {
 
         const DENIED_CLIENT: &str = "127.0.0.2";
         // GraphQL names the address that connects to it, and the fullnode
-        // refuses a request that names a forwarder.
+        // takes a request that names a forwarder as the forwarder's own.
         const OTHER_CLIENT: &str = "127.0.0.3";
         let _guard = telemetry_subscribers::TelemetryConfig::new()
             .with_env()

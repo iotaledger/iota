@@ -605,7 +605,7 @@ mod traffic_tally_tests {
             .expect("the client is not blocked yet");
         assert_eq!(
             traffic_controller.check(&Some(client), &None).unwrap_err(),
-            ClientRefused::RulesOrBlocklist
+            ClientRefused
         );
     }
 
@@ -644,7 +644,7 @@ mod traffic_tally_tests {
         assert_eq!(status.code(), tonic::Code::Internal, "{status}");
         assert_eq!(
             traffic_controller.check(&Some(client), &None).unwrap_err(),
-            ClientRefused::RulesOrBlocklist
+            ClientRefused
         );
     }
 
@@ -690,7 +690,7 @@ mod traffic_tally_tests {
         );
         assert_eq!(
             traffic_controller.check(&Some(CLIENT), &None).unwrap_err(),
-            ClientRefused::RulesOrBlocklist
+            ClientRefused
         );
     }
 }

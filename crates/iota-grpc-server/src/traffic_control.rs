@@ -124,14 +124,8 @@ where
         let mut inner = std::mem::replace(&mut self.inner, cloned);
 
         Box::pin(async move {
-            let checked_client = match checked_client {
-                Ok(checked_client) => checked_client,
-                Err(refused) => {
-                    let message = refused
-                        .answer_text()
-                        .unwrap_or_else(|| "Too many requests".to_string());
-                    return Ok(Status::resource_exhausted(message).into_http());
-                }
+            let Ok(checked_client) = checked_client else {
+                return Ok(Status::resource_exhausted("Too many requests").into_http());
             };
 
             // Created after the check, so a refused request is not charged.
@@ -411,43 +405,38 @@ mod tests {
         Status::from_header_map(response.headers())
     }
 
-    /// A forwarder request whose client IP header names no usable user is
-    /// refused with a text of its own, so that the operator of the service
-    /// sees the cause. Every other refusal keeps the text "Too many requests".
-    /// Both have the code `RESOURCE_EXHAUSTED`.
+    /// A forwarder request whose client IP header names no usable user is the
+    /// forwarder's own request: it reaches the handler, and a deny rule for
+    /// the forwarder refuses it with the text of every refusal.
     #[tokio::test]
-    async fn a_forwarder_request_naming_no_usable_user_is_refused_with_its_own_text() {
+    async fn a_forwarder_request_naming_no_usable_user_is_its_own() {
         let mut header_naming_no_user = http::HeaderMap::new();
         header_naming_no_user.insert(
             iota_types::traffic_control::FORWARDED_CLIENT_IP_HEADER,
             http::HeaderValue::from_static("not-an-address"),
         );
-        for (access_rules, headers, message) in [
-            (
-                AccessRules {
-                    forwarders: vec![CLIENT.ip().to_string()],
-                    ..Default::default()
-                },
-                header_naming_no_user,
-                "The x-iota-client-ip header names no usable client; a proxy in front of the \
-                 service is not supported",
-            ),
-            (
-                AccessRules {
-                    deny: vec![CLIENT.ip().to_string()],
-                    ..Default::default()
-                },
-                http::HeaderMap::new(),
-                "Too many requests",
-            ),
-        ] {
-            let status = refusal_status(access_rules, headers)
+        let forwarder = AccessRules {
+            forwarders: vec![CLIENT.ip().to_string()],
+            ..Default::default()
+        };
+        assert!(
+            refusal_status(forwarder.clone(), header_naming_no_user.clone())
                 .await
-                .expect("the layer refuses the request");
-            assert_eq!(
-                (status.code(), status.message()),
-                (Code::ResourceExhausted, message)
-            );
-        }
+                .is_none(),
+            "the request reaches the handler"
+        );
+        let status = refusal_status(
+            AccessRules {
+                deny: vec![CLIENT.ip().to_string()],
+                ..forwarder
+            },
+            header_naming_no_user,
+        )
+        .await
+        .expect("the layer refuses the request");
+        assert_eq!(
+            (status.code(), status.message()),
+            (Code::ResourceExhausted, "Too many requests")
+        );
     }
 }
