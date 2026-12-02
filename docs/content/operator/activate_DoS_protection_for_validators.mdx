@@ -123,7 +123,7 @@ A rule that several earlier rules hold only together, such as a `/24` after its 
 
 An unknown key inside `access-rules` makes the node refuse to start, because a misspelled `rules` would drop every rule. A key that `policy-config` does not know elsewhere has no effect.
 
-A deny rule refuses the request in the node only. The spam and error policies then no longer count the client, so the node logs no `client_blocked` line for it, and a host firewall that acts on these lines no longer bans it. To keep an attacking network out at the host, add the network to the host firewall.
+A deny rule refuses the request in the node only. The spam and error policies then no longer count the client, so the node logs no `client_blocked` line for it, and a host firewall that acts on these lines no longer bans it. To keep an attacking network out at the host, add the network to the host firewall. For a few attacking addresses, you can also block each one manually through the admin API (see [Change Traffic Control at Runtime](#change-traffic-control-at-runtime)), which logs the block line. A manual block covers one address, or one IPv6 prefix of `ipv6-prefix-len` bits, so it does not fit a whole network.
 
 In dry run mode the node serves the requests that a deny rule, the blocklist or `default: deny` refuse, and only counts them. The node logs a warning at startup when it has deny rules or `default: deny` in dry run mode. When dry run goes off, the node logs the `client_blocked` line of each block that it found under dry run and that is still in force.
 
