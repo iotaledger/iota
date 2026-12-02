@@ -388,24 +388,29 @@ pub(crate) fn merge_object_with_layout(
     Ok(object)
 }
 
-impl Merge<Option<Vec<iota_types::object::Object>>> for Objects {
-    type Error = RpcError;
-
-    fn merge(
-        &mut self,
-        source: Option<Vec<iota_types::object::Object>>,
-        mask: &FieldMaskTree,
-    ) -> Result<(), Self::Error> {
-        // Use mask directly — Objects is a transparent wrapper
-        if let Some(objects) = source {
-            self.objects = objects
-                .into_iter()
-                .map(|obj| Object::merge_from(obj, mask))
-                .collect::<Result<Vec<_>, _>>()?;
-        }
-
-        Ok(())
+/// Builds a proto [`Objects`] from owned objects, rendering each through
+/// [`merge_object`] so their object fields are populated the same way as a
+/// direct object read, including any server-rendered field a reader-less
+/// conversion cannot produce.
+///
+/// The transaction and checkpoint paths hold their objects as
+/// `iota_types::object::Object` and carry the reader needed to resolve them,
+/// so they render here instead of through a reader-less conversion that could
+/// only fill `reference`/`bcs`.
+pub(crate) fn merge_objects(
+    source: Option<Vec<iota_types::object::Object>>,
+    reader: &Arc<GrpcReader>,
+    max_json_move_value_size: usize,
+    mask: &FieldMaskTree,
+) -> Result<Objects, RpcError> {
+    let mut objects = Objects::default();
+    if let Some(source) = source {
+        objects.objects = source
+            .into_iter()
+            .map(|obj| merge_object(obj, reader, max_json_move_value_size, mask))
+            .collect::<Result<Vec<_>, _>>()?;
     }
+    Ok(objects)
 }
 
 impl Merge<&Objects> for Objects {

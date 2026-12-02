@@ -10,7 +10,7 @@ use iota_grpc_types::{
     v1::{
         bcs::{self as grpc_bcs, BcsData},
         command::{CommandOutput, CommandOutputs, CommandResult, CommandResults},
-        event as grpc_event, object as grpc_obj, signatures as grpc_sig, transaction as grpc_tx,
+        event as grpc_event, signatures as grpc_sig, transaction as grpc_tx,
     },
 };
 use iota_sdk_types::{Transaction, TransactionEffects, TransactionEvents, TypeTag, UserSignature};
@@ -87,16 +87,20 @@ impl Merge<&TransactionReadSource<'_>> for grpc_tx::ExecutedTransaction {
 
         // Handle input_objects if requested
         if let Some(input_objects_mask) = mask.subtree(Self::INPUT_OBJECTS_FIELD.name) {
-            self.input_objects = Some(grpc_obj::Objects::merge_from(
+            self.input_objects = Some(crate::merge::merge_objects(
                 source.input_objects.clone(),
+                &source.reader,
+                source.config.max_json_move_value_size,
                 &input_objects_mask,
             )?);
         }
 
         // Handle output_objects if requested
         if let Some(output_objects_mask) = mask.subtree(Self::OUTPUT_OBJECTS_FIELD.name) {
-            self.output_objects = Some(grpc_obj::Objects::merge_from(
+            self.output_objects = Some(crate::merge::merge_objects(
                 source.output_objects.clone(),
+                &source.reader,
+                source.config.max_json_move_value_size,
                 &output_objects_mask,
             )?);
         }

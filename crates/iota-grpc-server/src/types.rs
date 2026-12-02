@@ -403,12 +403,14 @@ impl GrpcReader {
 
     /// Get a single checkpoint as chunked messages stream
     pub(crate) fn get_checkpoint_data(
-        &self,
+        self: &Arc<Self>,
         sequence_number: u64,
         masks_and_filters: Arc<CheckpointMasksAndFilters>,
         max_message_size_bytes: u32,
+        max_json_move_value_size: usize,
         metrics: RequestMetrics,
     ) -> std::pin::Pin<Box<dyn futures::Stream<Item = CheckpointStreamResult> + Send>> {
+        let reader = self.clone();
         let state_reader = self.state_reader.clone();
         match checkpoint_summary_and_contents(&*state_reader, sequence_number) {
             Ok(Some((checkpoint_summary, checkpoint_contents))) => {
@@ -420,6 +422,8 @@ impl GrpcReader {
                         transaction_stream,
                         masks_and_filters,
                         max_message_size_bytes as usize,
+                        max_json_move_value_size,
+                        reader,
                         metrics,
                     ));
 
@@ -454,6 +458,8 @@ impl GrpcReader {
         transaction_stream: S,
         masks_and_filters: Arc<CheckpointMasksAndFilters>,
         max_message_size_bytes: usize,
+        max_json_move_value_size: usize,
+        reader: Arc<GrpcReader>,
         metrics: RequestMetrics,
     ) -> impl futures::Stream<Item = Result<grpc_ledger_service::CheckpointData, Status>> + Send
     where
@@ -563,6 +569,8 @@ impl GrpcReader {
                                     checkpoint_transaction,
                                     Some(sequence_number),
                                     Some(checkpoint_summary.data().timestamp_ms),
+                                    reader.clone(),
+                                    max_json_move_value_size,
                                 );
                                 let executed_tx = grpc_transaction::ExecutedTransaction::merge_from(
                                     checkpoint_tx_ctx,
@@ -988,12 +996,13 @@ impl GrpcReader {
 
     /// Create a checkpoint stream implementation
     pub(crate) fn create_checkpoint_data_stream(
-        &self,
+        self: &Arc<Self>,
         subscription: SubscribedReceiver,
         start_sequence_number: Option<u64>,
         end_sequence_number: Option<u64>,
         masks_and_filters: Arc<CheckpointMasksAndFilters>,
         max_message_size_bytes: u32,
+        max_json_move_value_size: usize,
         cancellation_token: CancellationToken,
         filter_checkpoints: bool,
         progress_interval: std::time::Duration,
@@ -1030,9 +1039,11 @@ impl GrpcReader {
                 let state_reader_historical = state_reader_clone.clone();
                 let last_message_time_historical = last_message_time.clone();
                 let metrics = metrics.clone();
+                let reader_historical = reader.clone();
                 move |item: Arc<(CertifiedCheckpointSummary, CheckpointContents)>| {
                     let metrics = metrics.clone();
                     let state_reader_inner = state_reader_historical.clone();
+                    let reader_inner = reader_historical.clone();
                     let checkpoint_summary = item.0.clone();
                     let checkpoint_contents = item.1.clone();
                     let masks_and_filters = masks_and_filters_historical.clone();
@@ -1072,6 +1083,8 @@ impl GrpcReader {
                                 transaction_stream,
                                 masks_and_filters,
                                 max_message_size_bytes as usize,
+                                max_json_move_value_size,
+                                reader_inner,
                                 metrics,
                             ));
 
@@ -1085,10 +1098,12 @@ impl GrpcReader {
             // Live data processor - extracts transactions from CheckpointData
             {
                 let last_message_time_live = last_message_time;
+                let reader_live = reader.clone();
                 move |item: Arc<IotaTypesCheckpointData>| {
                     let metrics = metrics.clone();
                     let masks_and_filters = masks_and_filters.clone();
                     let last_msg_time = last_message_time_live.clone();
+                    let reader_inner = reader_live.clone();
                     Box::pin(async_stream::stream! {
                         let seq = item.checkpoint_summary.sequence_number();
 
@@ -1132,6 +1147,8 @@ impl GrpcReader {
                             transaction_stream,
                             masks_and_filters,
                             max_message_size_bytes as usize,
+                            max_json_move_value_size,
+                            reader_inner,
                             metrics,
                         ));
 
@@ -2051,11 +2068,14 @@ pub struct TransactionReadData {
 }
 
 /// Wrapper type that includes checkpoint context for a CheckpointTransaction.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CheckpointTransactionWithContext {
     pub transaction: iota_types::full_checkpoint_content::CheckpointTransaction,
     pub checkpoint_sequence_number: Option<u64>,
     pub checkpoint_timestamp_ms: Option<u64>,
+    /// Reader used to render the transaction's objects (`json`/`display`).
+    pub reader: Arc<GrpcReader>,
+    pub max_json_move_value_size: usize,
 }
 
 impl CheckpointTransactionWithContext {
@@ -2063,11 +2083,15 @@ impl CheckpointTransactionWithContext {
         transaction: iota_types::full_checkpoint_content::CheckpointTransaction,
         checkpoint_sequence_number: Option<u64>,
         checkpoint_timestamp_ms: Option<u64>,
+        reader: Arc<GrpcReader>,
+        max_json_move_value_size: usize,
     ) -> Self {
         Self {
             transaction,
             checkpoint_sequence_number,
             checkpoint_timestamp_ms,
+            reader,
+            max_json_move_value_size,
         }
     }
 }
@@ -2171,15 +2195,19 @@ impl Merge<CheckpointTransactionWithContext>
         }
 
         if let Some(submask) = mask.subtree(Self::INPUT_OBJECTS_FIELD.name) {
-            self.input_objects = Some(iota_grpc_types::v1::object::Objects::merge_from(
+            self.input_objects = Some(crate::merge::merge_objects(
                 Some(source.transaction.input_objects),
+                &source.reader,
+                source.max_json_move_value_size,
                 &submask,
             )?);
         }
 
         if let Some(submask) = mask.subtree(Self::OUTPUT_OBJECTS_FIELD.name) {
-            self.output_objects = Some(iota_grpc_types::v1::object::Objects::merge_from(
+            self.output_objects = Some(crate::merge::merge_objects(
                 Some(source.transaction.output_objects),
+                &source.reader,
+                source.max_json_move_value_size,
                 &submask,
             )?);
         }
