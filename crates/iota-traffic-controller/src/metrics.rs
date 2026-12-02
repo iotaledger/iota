@@ -161,7 +161,9 @@ impl TrafficControllerMetrics {
                 "traffic_control_forwarder_requests_naming_no_user",
                 "Number of requests from a forwarder whose client IP header names no user that \
                     the node takes: the header is repeated or not one IP address, or it names a \
-                    forwarder or an unspecified address. The node refuses them outside dry run",
+                    forwarder, an unspecified address, or a loopback address while the forwarder \
+                    does not connect over loopback. The node takes them as the forwarder's own \
+                    requests",
                 registry
             )
             .unwrap(),
