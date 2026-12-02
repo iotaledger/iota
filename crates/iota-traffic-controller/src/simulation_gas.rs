@@ -94,7 +94,7 @@ impl std::error::Error for SimulationGasRefusal {}
 /// settled. Dropping it unsettled gives all of it back.
 pub struct SimulationGasReservation {
     limiter: Arc<SimulationGasLimiter>,
-    client: Option<IpAddr>,
+    client: IpAddr,
     reserved: u64,
     settled: bool,
 }
@@ -102,11 +102,7 @@ pub struct SimulationGasReservation {
 impl SimulationGasReservation {
     /// Holds `reserved` gas, which [`SimulationGasLimiter::reserve`] took
     /// from the balance of `client`.
-    pub(crate) fn new(
-        limiter: Arc<SimulationGasLimiter>,
-        client: Option<IpAddr>,
-        reserved: u64,
-    ) -> Self {
+    pub(crate) fn new(limiter: Arc<SimulationGasLimiter>, client: IpAddr, reserved: u64) -> Self {
         Self {
             limiter,
             client,
@@ -152,9 +148,8 @@ impl std::fmt::Debug for SimulationGasReservation {
 pub(crate) struct SimulationGasLimiter {
     settings: ArcSwapOption<SimulationGasLimitConfig>,
     max_computation: AtomicU64,
-    /// Keyed by the client as `client_prefix` gives it. The clients whose IP
-    /// the node could not resolve share the `None` entry.
-    balances: Mutex<LruCache<Option<IpAddr>, GasBalance>>,
+    /// Keyed by the client as `client_prefix` gives it.
+    balances: Mutex<LruCache<IpAddr, GasBalance>>,
     metrics: Arc<TrafficControllerMetrics>,
 }
 
@@ -226,7 +221,7 @@ impl SimulationGasLimiter {
     /// values of one moment.
     pub(crate) fn reserve(
         &self,
-        client: Option<IpAddr>,
+        client: IpAddr,
         dry_run: bool,
         now: Instant,
     ) -> Result<Option<u64>, SimulationGasRefusal> {
@@ -260,7 +255,7 @@ impl SimulationGasLimiter {
     /// used `charged`, and gives back the difference. Reads the settings
     /// after it takes the lock of the balances, so it uses the values of one
     /// moment.
-    fn settle(&self, client: Option<IpAddr>, reserved: u64, charged: u64, now: Instant) {
+    fn settle(&self, client: IpAddr, reserved: u64, charged: u64, now: Instant) {
         self.metrics.simulation_gas_charged.inc_by(charged);
         let mut balances = self.balances.lock();
         let Some(configured) = self.settings.load_full() else {
@@ -421,7 +416,7 @@ mod tests {
 
     use super::*;
 
-    const CLIENT: Option<IpAddr> = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+    const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
     const MAX_COMPUTATION: u64 = 100;
     /// The values of the `dry_run` argument of `reserve`.
     const ENFORCED: bool = false;
@@ -455,7 +450,7 @@ mod tests {
         assert_eq!(limiter.metrics.simulation_gas_refusals.get(), 1);
         // Another client has a balance of its own.
         assert_eq!(
-            limiter.reserve(Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))), ENFORCED, now),
+            limiter.reserve(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), ENFORCED, now),
             Ok(Some(100))
         );
     }
@@ -537,14 +532,6 @@ mod tests {
         assert_eq!(limiter.balances.lock().len(), 1);
         limiter.settle(CLIENT, reserved, 0, now);
         assert_eq!(limiter.balances.lock().len(), 0);
-    }
-
-    #[test]
-    fn unresolved_clients_share_one_balance() {
-        let limiter = limiter(1, 100);
-        let now = Instant::now();
-        assert_eq!(limiter.reserve(None, ENFORCED, now), Ok(Some(100)));
-        assert!(limiter.reserve(None, ENFORCED, now).is_err());
     }
 
     #[test]
@@ -690,8 +677,8 @@ mod tests {
     }
 
     /// The `n`-th client of `10.0.0.0/8`, for tests that need many clients.
-    fn nth_client(n: u32) -> Option<IpAddr> {
-        Some(IpAddr::V4(Ipv4Addr::from(0x0A00_0000 + n)))
+    fn nth_client(n: u32) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::from(0x0A00_0000 + n))
     }
 
     /// Many threads reserve for one client at the same time. Its balance
@@ -825,11 +812,9 @@ mod tests {
         const BURST: u64 = 1_000_000;
         let clients = [
             CLIENT,
-            Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
-            Some(IpAddr::V6(std::net::Ipv6Addr::new(
-                0x2001, 0xdb8, 0, 0, 0, 0, 0, 1,
-            ))),
-            None,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
         ];
         let charge_of = |index: usize| index as u64 + 1;
         let limiter = limiter(1, BURST);
