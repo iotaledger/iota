@@ -679,6 +679,27 @@ fn set_policy_config_metrics(
     }
 }
 
+/// `policy_config` with each threshold that the node clamps at start clamped
+/// as the node clamps it: the `client-threshold` and the
+/// `proxied-client-threshold` of a `freq-threshold` policy, to 10^9.
+pub fn with_thresholds_clamped(policy_config: &PolicyConfig) -> PolicyConfig {
+    let mut policy_config = policy_config.clone();
+    for policy_type in [
+        &mut policy_config.spam_policy_type,
+        &mut policy_config.error_policy_type,
+    ] {
+        if let PolicyType::FreqThreshold(config) = policy_type {
+            for threshold in [
+                &mut config.client_threshold,
+                &mut config.proxied_client_threshold,
+            ] {
+                *threshold = (*threshold).min(MAX_CLIENT_THRESHOLD);
+            }
+        }
+    }
+    policy_config
+}
+
 /// `rules` with each rule in the form that the admin API reports it in, such
 /// as `203.0.113.7/32` for `203.0.113.7`.
 ///
@@ -3272,6 +3293,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The thresholds that the node clamps at start are the ones that
+    /// `with_thresholds_clamped` clamps, to the same value.
+    #[tokio::test]
+    async fn thresholds_are_clamped_as_the_node_clamps_them() {
+        let high = |threshold| {
+            PolicyType::FreqThreshold(FreqThresholdConfig {
+                client_threshold: threshold,
+                proxied_client_threshold: threshold,
+                burst_secs: 5,
+                ..Default::default()
+            })
+        };
+        let policy_config = PolicyConfig {
+            spam_policy_type: high(5_000_000_000),
+            error_policy_type: high(MAX_CLIENT_THRESHOLD - 1),
+            ..Default::default()
+        };
+        let clamped = with_thresholds_clamped(&policy_config);
+        let thresholds = |policy_type: &PolicyType| match policy_type {
+            PolicyType::FreqThreshold(config) => {
+                (config.client_threshold, config.proxied_client_threshold)
+            }
+            _ => panic!("the policies of the test are freq-threshold"),
+        };
+        assert_eq!(
+            thresholds(&clamped.spam_policy_type),
+            (MAX_CLIENT_THRESHOLD, MAX_CLIENT_THRESHOLD)
+        );
+        assert_eq!(
+            thresholds(&clamped.error_policy_type),
+            (MAX_CLIENT_THRESHOLD - 1, MAX_CLIENT_THRESHOLD - 1)
+        );
+        let node = TrafficController::init_for_test(policy_config).runtime_policy_config();
+        assert_eq!(
+            thresholds(&node.spam_policy_type).0,
+            thresholds(&clamped.spam_policy_type).0
+        );
+        let test_policy = PolicyConfig {
+            spam_policy_type: PolicyType::TestNConnIP(5_000_000_000),
+            ..Default::default()
+        };
+        assert!(matches!(
+            with_thresholds_clamped(&test_policy).spam_policy_type,
+            PolicyType::TestNConnIP(5_000_000_000)
+        ));
     }
 
     #[tokio::test]
