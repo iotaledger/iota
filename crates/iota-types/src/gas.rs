@@ -200,6 +200,10 @@ pub mod checked {
     /// becomes `reference_gas_price`, and a zero budget as much as the gas
     /// coins can back, up to the protocol maximum and never below the minimum
     /// the transaction may declare.
+    ///
+    /// Callers must run the transaction's validity check first, as
+    /// `check_user_transaction_validity` does: a `ClaimAccount` with an
+    /// `AccountClaimKind` this node does not know gets no claim minimum here.
     pub fn fill_in_unset_simulation_gas(
         transaction: &mut Transaction,
         input_objects: &InputObjects,
@@ -213,8 +217,9 @@ pub mod checked {
             let min_gas_budget = protocol_config
                 .base_tx_cost_fixed()
                 .saturating_mul(transaction.gas_price());
-            // A claim has a minimum budget of its own. An unknown claim kind
-            // gets none here: the validity check, which runs first, rejects it.
+            // A claim has a minimum budget of its own. An unknown
+            // `AccountClaimKind` gets none: the caller's validity check has
+            // already rejected it.
             let min_gas_budget =
                 claim_account_min_gas_budget_of_transaction(transaction, protocol_config)
                     .ok()

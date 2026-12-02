@@ -2574,9 +2574,9 @@ mod checked {
     ) -> Result<(), ExecutionError> {
         let claim = match &claim_tx.kind {
             AccountClaimKind::SmartAccount(claim) => claim,
-            // `TransactionKind::validity_check` rejects an unknown claim kind
-            // before the transaction is signed.
-            _ => invariant_violation!("Unknown claim account kind in a `ClaimAccount` transaction"),
+            // `TransactionKind::validity_check` rejects an unknown
+            // `AccountClaimKind` before the transaction is signed.
+            _ => invariant_violation!("unknown claim account kind in a `ClaimAccount` transaction"),
         };
 
         let pt = {

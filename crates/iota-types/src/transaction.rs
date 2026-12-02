@@ -3039,6 +3039,11 @@ pub(crate) fn claim_account_min_gas_budget_of_transaction(
 ///
 /// Reads the gas price and the gas budget, so a simulation can only run it
 /// once it has filled in the ones its caller left unset.
+///
+/// # Errors
+///
+/// - [`UserInputError::GasBudgetTooLow`] when the budget does not cover the claim.
+/// - [`UserInputError::Unsupported`] for an `AccountClaimKind` this node does not know.
 pub fn check_claim_account_gas_budget(
     data: &Transaction,
     config: &ProtocolConfig,
