@@ -4602,6 +4602,48 @@
       ]
     },
     {
+      "name": "iotax_getSmartAccounts",
+      "tags": [
+        {
+          "name": "Extended API"
+        }
+      ],
+      "description": "Return the ids of the `SmartAccount` objects that have the public key with the given `key_id` attached.",
+      "params": [
+        {
+          "name": "key_id",
+          "description": "The hash of the public key: blake2b256(scheme flag || raw public key bytes).",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/Base58"
+          }
+        },
+        {
+          "name": "cursor",
+          "description": "An optional paging cursor. If provided, the query will start from the next item after the specified cursor. Default to start from the first item if not specified.",
+          "schema": {
+            "$ref": "#/components/schemas/ObjectID"
+          }
+        },
+        {
+          "name": "limit",
+          "description": "Maximum item returned per page, default to [QUERY_MAX_RESULT_LIMIT] if not specified.",
+          "schema": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          }
+        }
+      ],
+      "result": {
+        "name": "Page<ObjectIdSchema,ObjectIdSchema>",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/Page_for_ObjectID_and_ObjectID"
+        }
+      }
+    },
+    {
       "name": "iotax_getStakes",
       "tags": [
         {
@@ -11037,6 +11079,42 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/OwnedObjectCursor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "oldestAvailableCheckpoint": {
+            "description": "The oldest checkpoint this response can contain data from.\n\nAnything before it has been pruned and may be missing from the response.\n\nAbsent for methods that do not return historical data, and for servers that do not report it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "Page_for_ObjectID_and_ObjectID": {
+        "description": "`next_cursor` points to the last item in the page; Reading with `next_cursor` will start from the next item after `next_cursor` if `next_cursor` is `Some`, otherwise it will start from the first item.",
+        "type": "object",
+        "required": [
+          "data",
+          "hasNextPage"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ObjectID"
+            }
+          },
+          "hasNextPage": {
+            "type": "boolean"
+          },
+          "nextCursor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ObjectID"
               },
               {
                 "type": "null"
