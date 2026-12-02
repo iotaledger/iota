@@ -89,10 +89,10 @@ impl<'a> LiveObjectSetIndexer<'a> {
     }
 
     /// Ingests the partitions' SST files, writes the coin and display metadata
-    /// gathered across them, and removes the `account_key` rows whose account
-    /// is not a `SmartAccount` in `live_objects`, the live object set that was
-    /// scanned. Setting `cancelled` makes it fail early with a cancellation
-    /// error.
+    /// gathered across them, and, when this store maintains the `account_key`
+    /// index, removes the `account_key` rows whose account is not a
+    /// `SmartAccount` in `live_objects`, the live object set that was scanned.
+    /// Setting `cancelled` makes it fail early with a cancellation error.
     pub(super) fn finish(
         self,
         live_objects: &dyn ObjectStore,
@@ -101,7 +101,9 @@ impl<'a> LiveObjectSetIndexer<'a> {
         self.sst_files.ingest(self.tables)?;
         write_coin_metadata(self.tables, self.coin_metadata)?;
         write_display_metadata(self.tables, self.display_metadata)?;
-        remove_account_keys_of_other_objects(self.tables, live_objects, cancelled)?;
+        if super::schema::maintains_account_key(self.groups) {
+            remove_account_keys_of_other_objects(self.tables, live_objects, cancelled)?;
+        }
         Ok(())
     }
 }

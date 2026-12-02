@@ -485,7 +485,7 @@ impl IndexStoreTables {
             // table, and `account_key` when it serves gRPC, so the backfill
             // from the live set at startup has nothing left to do.
             self.display_backfilled.insert(&(), &highest_executed)?;
-            if groups.contains(&IndexGroup::Grpc) {
+            if schema::maintains_account_key(groups) {
                 self.account_key_backfilled.insert(&(), &highest_executed)?;
             }
         }
@@ -513,6 +513,10 @@ impl IndexStoreTables {
         let mut package_versions: Vec<(PackageVersionKey, PackageVersionInfo)> = Vec::new();
 
         for tx in transactions {
+            // Built once per transaction, and only when a key field needs it,
+            // to look up a key field's parent account without rescanning the
+            // transaction's outputs for each field.
+            let mut outputs_by_id: Option<HashMap<_, _>> = None;
             for removed_object in tx.removed_objects_pre_version() {
                 match removed_object.owner {
                     Owner::Address(address) => {
@@ -601,11 +605,10 @@ impl IndexStoreTables {
                                 // Attaching or rotating a key takes the
                                 // account's `&mut UID`, so the account is among
                                 // this transaction's outputs.
-                                if tx
-                                    .output_objects
-                                    .iter()
-                                    .any(|output| output.id() == parent && is_smart_account(output))
-                                {
+                                let outputs = outputs_by_id.get_or_insert_with(|| {
+                                    tx.output_objects.iter().map(|o| (o.id(), o)).collect()
+                                });
+                                if outputs.get(&parent).is_some_and(|o| is_smart_account(o)) {
                                     batch.insert_batch(&self.account_key, [(key, ())])?;
                                 }
                             }
@@ -954,8 +957,8 @@ impl RpcIndexesStore {
             Some(watermark),
         );
         // `account_key` is gRPC-only, unlike the shared `display` table, so a
-        // store that does not serve gRPC neither fills nor marks it.
-        let fill_account_key = self.serves(IndexGroup::Grpc)
+        // store that does not maintain it neither fills nor marks it.
+        let fill_account_key = self.maintains_account_key()
             && !is_current(
                 self.tables
                     .account_key_backfilled
@@ -1007,7 +1010,7 @@ impl RpcIndexesStore {
             store.display_current.store(true, Ordering::Relaxed);
             store
                 .account_key_current
-                .store(store.serves(IndexGroup::Grpc), Ordering::Relaxed);
+                .store(store.maintains_account_key(), Ordering::Relaxed);
             Ok(())
         })
         .await
@@ -1193,6 +1196,11 @@ impl RpcIndexesStore {
         schema::maintains_display(&self.groups)
     }
 
+    /// Whether this store maintains the gRPC-only `account_key` table.
+    pub fn maintains_account_key(&self) -> bool {
+        schema::maintains_account_key(&self.groups)
+    }
+
     /// Fails when no index group that keeps the `display` table is enabled.
     fn require_display(&self) -> Result<(), StorageError> {
         if self.maintains_display() {
@@ -1265,9 +1273,9 @@ impl RpcIndexesStore {
         let jsonrpc_metrics = JsonRpcMetrics::new(registry);
         let indexed_at_open = tables.watermark.get(&())?;
         let display_current = is_current(tables.display_backfilled.get(&())?, indexed_at_open);
-        // `account_key` is gRPC-only, so a store that does not serve gRPC
+        // `account_key` is gRPC-only, so a store that does not maintain it
         // never treats it as current, even if it carries an old marker.
-        let account_key_current = groups.contains(&IndexGroup::Grpc)
+        let account_key_current = schema::maintains_account_key(&groups)
             && is_current(tables.account_key_backfilled.get(&())?, indexed_at_open);
 
         Ok(Self {
@@ -1565,9 +1573,9 @@ impl RpcIndexesStore {
             if self.display_current.load(Ordering::Relaxed) {
                 batch.insert_batch(&self.tables.display_backfilled, [((), checkpoint_seq)])?;
             }
-            if self.account_key_current.load(Ordering::Relaxed) {
-                batch.insert_batch(&self.tables.account_key_backfilled, [((), checkpoint_seq)])?;
-            }
+        }
+        if self.maintains_account_key() && self.account_key_current.load(Ordering::Relaxed) {
+            batch.insert_batch(&self.tables.account_key_backfilled, [((), checkpoint_seq)])?;
         }
         batch.insert_batch(&self.tables.watermark, [((), checkpoint_seq)])?;
 

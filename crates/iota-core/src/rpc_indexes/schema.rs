@@ -65,6 +65,13 @@ pub(super) fn maintains_display(groups: &BTreeSet<IndexGroup>) -> bool {
     groups.contains(&IndexGroup::JsonRpc) || groups.contains(&IndexGroup::Grpc)
 }
 
+/// Whether a store serving `groups` maintains the gRPC-only `account_key`
+/// table. Only the gRPC group does, so every write path that fills
+/// `account_key` gates on this rather than on the shared-table predicate.
+pub(super) fn maintains_account_key(groups: &BTreeSet<IndexGroup>) -> bool {
+    groups.contains(&IndexGroup::Grpc)
+}
+
 /// A singleton stored in the `meta` table.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct MetadataInfo {
