@@ -4286,9 +4286,11 @@ mod tests {
 
     /// A block of the key of a forwarder under dry run gets no block line when
     /// dry run goes off, also when an allow rule for another address of the
-    /// key went in meanwhile. An unblock then logs no line either.
+    /// key went in meanwhile. An unblock still logs its unblock line, as every
+    /// unblock does, so that a firewall can lift a ban from before the
+    /// forwarder was listed.
     #[tokio::test]
-    async fn dry_run_going_off_and_an_unblock_log_no_line_for_the_key_of_a_forwarder() {
+    async fn dry_run_going_off_logs_no_line_for_the_key_of_a_forwarder_and_an_unblock_logs_one() {
         for (row, forwarder, add_allow_rule) in [
             (ipv6_key_with_a_forwarder_inside(), false),
             (ipv6_key_with_a_forwarder_inside(), true),
@@ -4340,7 +4342,7 @@ mod tests {
                 NOT_BLOCKED,
                 false,
             );
-            assert_eq!(unblock_lines_of(row.key, &log.lines()), 0, "{}", row.key);
+            assert_eq!(unblock_lines_of(row.key, &log.lines()), 1, "{}", row.key);
         }
     }
 
