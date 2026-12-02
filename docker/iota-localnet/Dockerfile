@@ -12,7 +12,7 @@ ENV GIT_REVISION=$GIT_REVISION
 WORKDIR "/iota"
 
 # Install build dependencies, including clang and lld for faster linking
-RUN apt update && apt install -y cmake clang lld protobuf-compiler
+RUN apt update && apt install -y cmake clang lld protobuf-compiler jq
 
 # Configure Rust to use clang and lld as the linker
 RUN mkdir -p ~/.cargo && \
@@ -21,17 +21,23 @@ RUN mkdir -p ~/.cargo && \
 # Install additional dependencies
 RUN apt install -y ca-certificates libpq5 libpq-dev
 
-# Copy in all crates, Cargo.toml, and Cargo.lock
+# Copy in all crates, Cargo.toml, Cargo.lock, and binary build list
 COPY crates crates
 COPY external-crates external-crates
 COPY iota-execution iota-execution
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock binary-build-list.json ./
 
-# Build the binaries and copy them to the working directory
-RUN cargo build --profile ${PROFILE} \
+# Build the binaries with the features binary-build-list.json lists for them, plus
+# CARGO_BUILD_FEATURES, and copy them to the working directory
+RUN features=$(jq -r --argjson bins '["iota-localnet","iota-tool"]' \
+      '[.release_binaries | to_entries[] | select(.key | IN($bins[])) | .key + "/" + .value[]] | join(",")' \
+      binary-build-list.json) && \
+    features="${features}${CARGO_BUILD_FEATURES:+${features:+,}${CARGO_BUILD_FEATURES}}" && \
+    echo ">>> Building with features: ${features}" && \
+    cargo build --profile ${PROFILE} \
       -p iota-localnet --bin iota-localnet \
       -p iota-tool --bin iota-tool \
-      ${CARGO_BUILD_FEATURES:+--features ${CARGO_BUILD_FEATURES}} && \
+      ${features:+--features "${features}"} && \
     cp $TARGET_FOLDER/iota-localnet ./iota-localnet && \
     cp $TARGET_FOLDER/iota-tool ./iota-tool
 

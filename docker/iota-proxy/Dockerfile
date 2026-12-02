@@ -31,7 +31,7 @@ COPY Cargo.toml Cargo.lock ./
 # Build the binaries and copy them to the working directory
 RUN cargo build --profile ${PROFILE} \
       -p iota-proxy --bin iota-proxy \
-      ${CARGO_BUILD_FEATURES:+--features ${CARGO_BUILD_FEATURES}} && \
+      ${CARGO_BUILD_FEATURES:+--features "${CARGO_BUILD_FEATURES}"} && \
     cp $TARGET_FOLDER/iota-proxy ./iota-proxy
 
 # Production image

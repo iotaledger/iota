@@ -31,7 +31,7 @@ COPY Cargo.toml Cargo.lock ./
 # Build the binaries and copy them to the working directory
 RUN cargo build --profile ${PROFILE} \
       -p iota-source-validation-service --bin iota-source-validation-service \
-      ${CARGO_BUILD_FEATURES:+--features ${CARGO_BUILD_FEATURES}} && \
+      ${CARGO_BUILD_FEATURES:+--features "${CARGO_BUILD_FEATURES}"} && \
     cp $TARGET_FOLDER/iota-source-validation-service ./iota-source-validation-service
 
 # Production image
