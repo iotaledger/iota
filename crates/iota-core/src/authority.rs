@@ -2740,6 +2740,27 @@ impl AuthorityState {
             .remove_access_rule(list, rule)
     }
 
+    /// The name of the access rule `rule` as the node holds it, such as
+    /// `198.51.100.0/24` for `::ffff:198.51.100.0/120`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidAdminRequest` when traffic control is off on this node, or when
+    /// `rule` is neither an IP address nor a CIDR network, or has host bits
+    /// set.
+    pub fn traffic_control_access_rule_name(&self, rule: &str) -> IotaResult<String> {
+        self.traffic_controller_for_admin()?.access_rule_name(rule)
+    }
+
+    /// The traffic control settings in force, in the shape of a change.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidAdminRequest` when traffic control is off on this node.
+    pub fn traffic_control_settings(&self) -> IotaResult<TrafficControlReconfigParams> {
+        Ok(self.traffic_controller_for_admin()?.get_current_state())
+    }
+
     /// The clients that traffic control refuses, at most `limit` of them.
     ///
     /// # Errors
