@@ -317,6 +317,8 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             besides its base cost, a cost per byte of the signature before
 //             decoding it, and a cost per signature it carries, by scheme
 //             (Ed25519, Secp256k1, Secp256r1, Passkey), before verifying them.
+//             Limit the input objects that post-consensus validation reads
+//             per commit on devnet.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -1847,6 +1849,13 @@ pub struct ProtocolConfig {
     /// from protocol version 39. Required by `enable_pcool_flow` from that
     /// version.
     pcool_deterministic_validation_horizon_distance: Option<u64>,
+
+    /// Maximum number of input objects that post-consensus validation reads
+    /// for the user transactions of one consensus commit. A transaction whose
+    /// declared inputs do not fit in what is left of it is dropped at that
+    /// commit and can be kept when sequenced again. Unset means no limit. Set
+    /// on Devnet from protocol version 41.
+    pcool_max_input_objects_validated_per_commit: Option<u64>,
 
     /// Scorer version. When set to `None`, MisbehaviorReports are not sent nor
     /// considered valid. When set to `Some(version)`, scores are included in
@@ -3406,6 +3415,7 @@ impl ProtocolConfig {
             max_concurrent_execution_workers: None,
 
             pcool_deterministic_validation_horizon_distance: None,
+            pcool_max_input_objects_validated_per_commit: None,
 
             scorer_version: None,
 
@@ -4306,6 +4316,10 @@ impl ProtocolConfig {
                         // explicit.
                         cfg.feature_flags
                             .reject_plain_signatures_for_explicit_accounts = true;
+
+                        // Limit the input objects that post-consensus validation
+                        // reads per commit.
+                        cfg.pcool_max_input_objects_validated_per_commit = Some(8_192);
                     }
 
                     // The signature check of the built-in Move authenticators: a base
