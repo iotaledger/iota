@@ -278,12 +278,14 @@ impl Blocklist {
         ) {
             let _log_lines = self.log_lines.lock();
             // An unblock may have dropped the block since, and logged its line.
-            let line_due = self
-                .clients
-                .get(&client)
-                .is_some_and(|block| block.logged_until.is_some());
-            if line_due {
-                log_block(client, self.ipv6_prefix_len, reason, ttl_secs);
+            // A longer block that was in force keeps its reason and expiration,
+            // so the line gives the block in force, not this one.
+            let line = self.clients.get(&client).and_then(|block| {
+                let seconds_left = seconds_left(block.logged_until?, SystemTime::now())?;
+                Some((block.reason, seconds_left))
+            });
+            if let Some((line_reason, line_ttl_secs)) = line {
+                log_block(client, self.ipv6_prefix_len, line_reason, line_ttl_secs);
             }
         }
     }
@@ -1177,7 +1179,7 @@ mod tests {
     use iota_types::traffic_control::{AccessRule, AccessRules};
 
     use super::*;
-    use crate::block_log::tests::capture_plain;
+    use crate::block_log::tests::{CapturedLog, capture_plain, capture_plain_into};
 
     const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
 
@@ -1271,6 +1273,68 @@ mod tests {
             manager.client_block_expiration(CLIENT),
             Some(first_expiration)
         );
+    }
+
+    /// The block line gives the block that the node keeps. Here a manual block
+    /// that dry run kept from the log is in force when dry run goes off. A
+    /// breach comes after the new rules are in force, and before the blocks
+    /// that dry run kept from the log are logged. The breach is shorter, so
+    /// the node keeps the manual block, and the breach logs the line: with the
+    /// reason and the seconds left of the manual block, as the listing gives
+    /// them.
+    #[tokio::test]
+    async fn a_shorter_breach_logs_the_line_of_the_block_that_the_node_keeps() {
+        for (manual_target, breaching, key) in [
+            ("10.0.0.1", CLIENT, "10.0.0.1"),
+            (
+                "2001:db8:1:2::5",
+                v6([0x2001, 0xdb8, 1, 2, 0, 0, 0, 9]),
+                "2001:db8:1:2::/64",
+            ),
+        ] {
+            let manager = manager(base_policy_config(true, 120));
+            manager
+                .block_manually(parse_access_rule(manual_target).unwrap(), 300)
+                .unwrap();
+            let log = CapturedLog::default();
+            std::thread::scope(|scope| {
+                // Held, so that dry run going off waits once its rules are in force.
+                let log_lines = manager.blocklist.log_lines.lock();
+                let dry_run_off = scope.spawn(|| {
+                    capture_plain_into(&log, || manager.reconfigure(Some(false), None, None));
+                });
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while manager.dry_run() {
+                    assert!(std::time::Instant::now() < deadline, "dry run stays on");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                capture_plain_into(&log, || {
+                    manager.block_client(breaching, BlockReason::Error);
+                });
+                drop(log_lines);
+                dry_run_off.join().unwrap();
+            });
+
+            let [listed] = manager.blocklist(10).clients.try_into().unwrap();
+            assert_eq!(
+                (listed.client.as_str(), listed.reason),
+                (key, BlockReason::Manual)
+            );
+            assert!((299..=300).contains(&listed.seconds_left), "{listed:?}");
+            let [line] = log.block_lines().try_into().unwrap();
+            let (_, ttl_secs) = line
+                .split_once(&format!(
+                    "client_blocked client={key} reason=manual ttl_secs="
+                ))
+                .unwrap_or_else(|| panic!("{line}"));
+            assert!(["299", "300"].contains(&ttl_secs), "{line}");
+            assert!(!manager.check(&Some(breaching), &None).is_served());
+            assert!(
+                !log.lines().iter().any(|line| line.contains(" WARN ")),
+                "{:#?}",
+                log.lines()
+            );
+        }
     }
 
     #[tokio::test]
