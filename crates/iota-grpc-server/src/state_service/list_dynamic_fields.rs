@@ -65,7 +65,8 @@ fn should_load_field(mask: &FieldMaskTree) -> bool {
 ///
 /// `parent` and `field_id` are set from the index key.  All other fields
 /// (kind, name, value, child_id, etc.) are populated by loading the actual
-/// field object when the read mask requests them.
+/// field object when the read mask requests them; `None` when that object is
+/// gone.
 fn get_dynamic_field(
     reader: &Arc<GrpcReader>,
     parent: &ObjectId,
@@ -89,13 +90,14 @@ fn get_dynamic_field(
     // deserialization error) the item is still returned with whatever fields
     // were populated before the failure — the index fields and, when requested,
     // `field_object` — so clients see every item and can detect partial data
-    // from the absence of the fields they asked for.
+    // from the absence of the fields they asked for. A field whose object is
+    // gone is skipped.
     if load_field {
         let field_object = match reader.get_object(field_id) {
             Ok(Some(field_object)) => field_object,
             Ok(None) => {
-                // Removed since the snapshot the page reads was taken, so it
-                // has nothing left to show.
+                // Removed since the index row was read, so it has nothing
+                // left to show.
                 tracing::debug!(
                     "dynamic field object {field_id} referenced by index but not found in object store"
                 );

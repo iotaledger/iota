@@ -580,7 +580,8 @@ impl PageSnapshotConfig {
                 MAX_PAGE_SNAPSHOT_LIFETIME.as_millis()
             );
         }
-        if self.idle_timeout_ms > self.max_lifetime_ms {
+        // Either being 0 turns snapshots off, whatever the other one is.
+        if self.max_lifetime_ms != 0 && self.idle_timeout_ms > self.max_lifetime_ms {
             anyhow::bail!(
                 "`rpc-indexes-config.page-snapshots.idle-timeout-ms` is {}, more than \
                  `max-lifetime-ms` ({})",
@@ -2272,6 +2273,10 @@ mod tests {
         snapshots.idle_timeout_ms = 1_001;
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("idle-timeout-ms"), "{err}");
+
+        // A zero lifetime turns snapshots off, whatever the idle timeout.
+        config.rpc_indexes_config.page_snapshots.max_lifetime_ms = 0;
+        config.validate().unwrap();
     }
 
     #[test]

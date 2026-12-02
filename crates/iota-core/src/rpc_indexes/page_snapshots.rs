@@ -166,13 +166,17 @@ impl PageSnapshots {
         }
         let now = Instant::now();
         if let Some(requested) = requested {
-            if requested.node == self.node {
-                if let Some(page) = self.kept_page(requested.checkpoint, now) {
-                    self.metrics.requests.with_label_values(&["reused"]).inc();
-                    return Ok(page);
-                }
+            if requested.node != self.node {
+                self.metrics
+                    .requests
+                    .with_label_values(&["other_node"])
+                    .inc();
+            } else if let Some(page) = self.kept_page(requested.checkpoint, now) {
+                self.metrics.requests.with_label_values(&["reused"]).inc();
+                return Ok(page);
+            } else {
+                self.metrics.requests.with_label_values(&["expired"]).inc();
             }
-            self.metrics.requests.with_label_values(&["expired"]).inc();
         }
 
         if let Some(checkpoint) = watermark.get(&())? {
@@ -335,7 +339,9 @@ impl PageSnapshotMetrics {
             requests: register_int_counter_vec_with_registry!(
                 "rpc_index_page_snapshot_requests",
                 "Pages of paginated queries by the snapshot they read from: `reused` the one \
-                 their token names, `expired` a new one because that one is gone, `shared` \
+                 their token names, `expired` a new one because that one is gone, \
+                 `other_node` a new one because their token names a snapshot of another node \
+                 or an earlier run of this one, `shared` \
                  one another query took at the same checkpoint, `taken` a new one, `full` the \
                  current state because the node keeps as many snapshots as it may",
                 &["result"],
