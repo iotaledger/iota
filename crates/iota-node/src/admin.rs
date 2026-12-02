@@ -1094,6 +1094,14 @@ mod tests {
         .await
     }
 
+    async fn fullnode_authority(policy_config: PolicyConfig) -> Arc<AuthorityState> {
+        TestAuthorityBuilder::new()
+            .with_policy_config(policy_config)
+            .as_fullnode()
+            .build()
+            .await
+    }
+
     #[test]
     fn the_traffic_control_routes_read_their_queries() {
         let change: AccessRuleChangeQuery =
@@ -1248,20 +1256,21 @@ mod tests {
         );
     }
 
-    /// The admin router changes the response-item and the rendered-field
-    /// limits, and answers with the settings in force. A refused change
-    /// answers 400 and applies nothing.
+    /// The admin router of a fullnode changes the response-item and the
+    /// rendered-field limits, and answers with the settings in force. A
+    /// refused change answers 400 and applies nothing.
     #[tokio::test]
     async fn the_admin_router_changes_the_response_item_and_rendered_field_limits() {
-        let state = authority(Some(PolicyConfig {
+        let state = fullnode_authority(PolicyConfig {
             spam_policy_type: PolicyType::FreqThreshold(FreqThresholdConfig {
                 client_threshold: 100,
                 ..Default::default()
             }),
             dry_run: false,
             ..Default::default()
-        }))
+        })
         .await;
+        assert!(!state.config.is_validator());
         let (status, body) = send_to_traffic_control_router(
             &state,
             "POST",
@@ -1561,6 +1570,66 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let status: TrafficControlStatus = serde_json::from_str(&body).unwrap();
         assert_eq!(status.simulation_gas_limit, None);
+    }
+
+    /// A validator serves none of the reads that the response-item and the
+    /// rendered-field limits count, so it refuses a threshold of either limit,
+    /// and turning either limit on, with 400, and changes nothing. Turning a
+    /// limit off is accepted.
+    #[tokio::test]
+    async fn the_admin_router_refuses_the_response_item_and_rendered_field_limits_on_a_validator() {
+        let state = authority(Some(PolicyConfig {
+            spam_policy_type: PolicyType::FreqThreshold(FreqThresholdConfig {
+                client_threshold: 100,
+                ..Default::default()
+            }),
+            dry_run: false,
+            ..Default::default()
+        }))
+        .await;
+        assert!(state.config.is_validator());
+        for uri in [
+            "/traffic-control?response_items_threshold=1000",
+            "/traffic-control?rendered_fields_threshold=1000",
+            "/traffic-control?response_items_enabled=true",
+            "/traffic-control?rendered_fields_enabled=true",
+            "/traffic-control?spam_threshold=200&response_items_threshold=1000",
+        ] {
+            let (status, body) = send_to_traffic_control_router(&state, "POST", uri).await;
+            assert_eq!(
+                (status, body.as_str()),
+                (
+                    StatusCode::BAD_REQUEST,
+                    "Invalid admin request: `response_items_threshold` or \
+                     `rendered_fields_threshold` is set, or `response_items_enabled` or \
+                     `rendered_fields_enabled` is true, but validators serve none of the reads \
+                     that these limits count; set the limits on a fullnode\n"
+                ),
+                "{uri}"
+            );
+        }
+        let (status, body) = send_to_traffic_control_router(
+            &state,
+            "POST",
+            "/traffic-control?response_items_enabled=false&rendered_fields_enabled=false",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, body) =
+            send_to_traffic_control_router(&state, "GET", "/traffic-control").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let status: TrafficControlStatus = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (
+                status.spam_threshold,
+                status.response_items_threshold,
+                status.response_items_enabled,
+                status.rendered_fields_threshold,
+                status.rendered_fields_enabled,
+            ),
+            (Some(100), None, Some(false), None, Some(false))
+        );
     }
 
     /// The node raises a configured `burst-gas` below the computation limit of

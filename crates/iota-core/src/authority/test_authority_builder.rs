@@ -74,6 +74,7 @@ pub struct TestAuthorityBuilder<'a> {
     num_epochs_to_retain_for_indexes: Option<u64>,
     post_consensus_validation_readers: Option<NonZeroUsize>,
     policy_config: Option<PolicyConfig>,
+    fullnode: bool,
 }
 
 /// The readers a test authority validates a commit with unless a test sets
@@ -99,6 +100,13 @@ impl<'a> TestAuthorityBuilder<'a> {
     /// `policy_config`.
     pub fn with_policy_config(mut self, policy_config: PolicyConfig) -> Self {
         assert!(self.policy_config.replace(policy_config).is_none());
+        self
+    }
+
+    /// Builds the state of a fullnode: its node config has no consensus
+    /// config, so `NodeConfig::is_validator` is false.
+    pub fn as_fullnode(mut self) -> Self {
+        self.fullnode = true;
         self
     }
 
@@ -428,6 +436,9 @@ impl<'a> TestAuthorityBuilder<'a> {
         );
         if let Some(policy_config) = self.policy_config {
             config.policy_config = Some(policy_config);
+        }
+        if self.fullnode {
+            config.consensus_config = None;
         }
 
         let chain_identifier = ChainIdentifier::from(*genesis.checkpoint().digest());
