@@ -57,19 +57,21 @@ struct Block {
     /// forwarders named never connects to this node, so a host firewall
     /// cannot act on its block, and the block logs no line.
     connects_to_this_node: bool,
-    /// Whether an operator blocked the client. It stays set when a later
-    /// breach extends the block and gives it its own reason, until the block
-    /// ends or an unblock drops it.
-    manual: bool,
+    /// When the manual block of an operator that is part of this block ends,
+    /// if one is: at the end of the TTL that the operator gave, also when a
+    /// breach makes the block last longer, or the block lasted longer
+    /// already. Only a manual block stops the requests in which a forwarder
+    /// names a user.
+    manual_until: Option<SystemTime>,
 }
 
 impl Block {
-    /// The reason that the admin API and the block lines show: `manual` while
-    /// an operator's block is part of this block, also after a breach
-    /// extended it, since it then acts as a manual block. Otherwise the reason
-    /// of the block that sets the expiration.
-    fn listed_reason(&self) -> BlockReason {
-        if self.manual {
+    /// The reason that the admin API and the block lines show at `now`:
+    /// `manual` while the manual block of an operator is in force, also when
+    /// a breach makes the block last longer. Otherwise the reason of the block
+    /// that sets the expiration.
+    fn listed_reason(&self, now: SystemTime) -> BlockReason {
+        if self.manual_until.is_some_and(|until| now < until) {
             BlockReason::Manual
         } else {
             self.reason
@@ -203,12 +205,13 @@ impl Blocklist {
             || blocked(&prefix(proxied_client), &self.proxied_clients)
     }
 
-    /// Whether the direct client `client` has a block in force that an
-    /// operator set, also one that a breach extended later.
+    /// Whether the direct client `client` has a manual block of an operator
+    /// in force. A breach does not make the manual block last longer.
     fn blocks_manually(&self, client: IpAddr) -> bool {
+        let now = SystemTime::now();
         self.clients
             .get(&client_prefix(client, self.ipv6_prefix_len))
-            .is_some_and(|block| block.manual && SystemTime::now() < block.expiration)
+            .is_some_and(|block| block.manual_until.is_some_and(|until| now < until))
     }
 
     /// Refuses each client that a policy reports as breaching it, except a
@@ -285,8 +288,9 @@ impl Blocklist {
         self.describe(
             client,
             proxied,
-            block.listed_reason(),
+            block.reason,
             block.expiration,
+            block.manual_until,
             SystemTime::now(),
         )
     }
@@ -326,8 +330,9 @@ impl Blocklist {
             // A longer block that was in force keeps its reason and expiration,
             // so the line gives the block in force, not this one.
             let line = self.clients.get(&client).and_then(|block| {
-                let seconds_left = seconds_left(block.logged_until?, SystemTime::now())?;
-                Some((block.listed_reason(), seconds_left))
+                let now = SystemTime::now();
+                let seconds_left = seconds_left(block.logged_until?, now)?;
+                Some((block.listed_reason(now), seconds_left))
             });
             if let Some((line_reason, line_ttl_secs)) = line {
                 log_block(client, self.ipv6_prefix_len, line_reason, line_ttl_secs);
@@ -478,22 +483,27 @@ impl Blocklist {
                 .filter(|entry| now < entry.value().expiration)
                 .map(|entry| {
                     let block = entry.value();
-                    (*entry.key(), block.listed_reason(), block.expiration)
+                    (
+                        *entry.key(),
+                        block.listed_reason(now),
+                        block.expiration,
+                        block.manual_until,
+                    )
                 })
                 .collect::<Vec<_>>();
             blocks_in_map.sort_unstable_by_key(|(client, ..)| *client);
-            blocks.extend(
-                blocks_in_map
-                    .into_iter()
-                    .map(|(client, reason, expiration)| (client, proxied, reason, expiration)),
-            );
+            blocks.extend(blocks_in_map.into_iter().map(
+                |(client, reason, expiration, manual_until)| {
+                    (client, proxied, reason, expiration, manual_until)
+                },
+            ));
         }
         let omitted = blocks.len().saturating_sub(limit);
         blocks.truncate(limit);
         let clients = blocks
             .into_iter()
-            .filter_map(|(client, proxied, reason, expiration)| {
-                self.describe(client, proxied, reason, expiration, now)
+            .filter_map(|(client, proxied, reason, expiration, manual_until)| {
+                self.describe(client, proxied, reason, expiration, manual_until, now)
             })
             .collect();
         BlockedClients { clients, omitted }
@@ -507,6 +517,7 @@ impl Blocklist {
         proxied: bool,
         reason: BlockReason,
         expiration: SystemTime,
+        manual_until: Option<SystemTime>,
         now: SystemTime,
     ) -> Option<BlockedClient> {
         Some(BlockedClient {
@@ -514,6 +525,7 @@ impl Blocklist {
             proxied,
             reason,
             seconds_left: seconds_left(expiration, now)?,
+            manual_seconds_left: manual_until.and_then(|until| seconds_left(until, now)),
         })
     }
 
@@ -543,7 +555,7 @@ impl Blocklist {
             block.logged_until = Some(block.expiration);
             unlogged.push((
                 client,
-                block.listed_reason(),
+                block.listed_reason(now),
                 remaining.as_secs_f64().ceil() as u64,
             ));
         }
@@ -1431,14 +1443,27 @@ fn insert_block(
                 reason,
                 logged_until: log.then_some(expiration),
                 connects_to_this_node,
-                manual: reason == BlockReason::Manual,
+                manual_until: (reason == BlockReason::Manual).then_some(expiration),
             });
             log
         }
         Entry::Occupied(mut entry) => {
             let block = entry.get_mut();
             let active = now < block.expiration;
-            let manual = reason == BlockReason::Manual || (active && block.manual);
+            let manual_until = if reason == BlockReason::Manual {
+                // The TTL that the operator gave sets the end of the manual
+                // block, also under a longer block. A longer manual block in
+                // force keeps its end.
+                Some(
+                    block
+                        .manual_until
+                        .filter(|until| active && *until > expiration)
+                        .unwrap_or(expiration),
+                )
+            } else {
+                // A breach does not make the manual block last longer.
+                block.manual_until.filter(|_| active)
+            };
             // A breach never shortens an active block, so that the block lasts
             // at least as long as its log line told the firewall. The block
             // that sets the expiration gives the reason.
@@ -1453,7 +1478,7 @@ fn insert_block(
                 logged_until: block.logged_until.filter(|_| active),
                 connects_to_this_node: connects_to_this_node
                     || (active && block.connects_to_this_node),
-                manual,
+                manual_until,
             };
             let log = log && block.needs_log_line();
             if log {

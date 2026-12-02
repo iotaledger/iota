@@ -349,8 +349,10 @@ impl TrafficController {
     /// blocklist names it; an IPv6 address is blocked with its whole
     /// `ipv6-prefix-len` prefix. Logs the block line outside dry run, unless
     /// `client` holds a listed forwarder. A block in force that lasts longer
-    /// keeps its expiration and its reason. The block lasts until it expires or
-    /// the node restarts. Under dry run the node still serves the client.
+    /// keeps its expiration and its reason; the returned block then gives that
+    /// reason, and the end of the manual block apart. The block lasts until it
+    /// expires or the node restarts. Under dry run the node still serves the
+    /// client.
     ///
     /// # Errors
     ///
@@ -1545,6 +1547,60 @@ mod tests {
         assert_eq!(metrics.num_dry_run_default_deny_requests.get(), 1);
     }
 
+    /// A manual block of a forwarder stops the requests in which it names a
+    /// user for the time that the operator set, and no longer. A breach of
+    /// the own requests of the forwarder refuses those longer, in both orders:
+    /// a breach after the manual block, through a request checked before it,
+    /// and a manual block on top of a longer breach. The block gets no block
+    /// line, since its key holds a forwarder.
+    #[tokio::test]
+    async fn a_breach_does_not_make_a_manual_block_of_a_forwarder_last_longer_for_its_users() {
+        let own_request = |controller: &TrafficController| {
+            controller.resolve_forwarded_client_and_check(Some(FORWARDER), &http::HeaderMap::new())
+        };
+        for breach_first in [false, true] {
+            // The spam policy blocks on every tally, for 120 seconds.
+            let controller =
+                TrafficController::init_for_test(policy_config_with_a_forwarder(false));
+            let log = capture_plain(|| {
+                let in_flight = own_request(&controller).unwrap();
+                if breach_first {
+                    in_flight.tally(Weight::one(), None);
+                }
+                let block = controller
+                    .block_client_manually(&FORWARDER.to_string(), 1)
+                    .unwrap();
+                if breach_first {
+                    assert_eq!(block.reason, BlockReason::Spam);
+                    assert!((119..=120).contains(&block.seconds_left), "{block:?}");
+                    assert_eq!(block.manual_seconds_left, Some(1));
+                } else {
+                    assert_eq!(block.reason, BlockReason::Manual);
+                    assert_eq!(block.seconds_left, 1);
+                    assert_eq!(block.manual_seconds_left, Some(1));
+                    in_flight.tally(Weight::one(), None);
+                }
+            });
+            assert_eq!(log.block_lines(), Vec::<String>::new());
+            let [block] = controller.blocklist(10).clients.try_into().unwrap();
+            assert_eq!(block.reason, BlockReason::Manual, "{block:?}");
+            assert!(check_request_forwarded_for_client(&controller).is_err());
+            assert!(own_request(&controller).is_err());
+
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            let user = check_request_forwarded_for_client(&controller)
+                .expect("the manual block ended, so the user is served");
+            assert_eq!(user.ip(), Some(CLIENT));
+            assert!(
+                own_request(&controller).is_err(),
+                "the breach still refuses the own requests of the forwarder"
+            );
+            let [block] = controller.blocklist(10).clients.try_into().unwrap();
+            assert_eq!(block.reason, BlockReason::Spam, "{block:?}");
+            assert_eq!(block.manual_seconds_left, None, "{block:?}");
+        }
+    }
+
     /// A forwarder's request with no client IP header is decided as the
     /// request of any client, except that the default action does not apply:
     /// it is tallied and its gas is limited, also under the default action
@@ -2571,9 +2627,11 @@ mod tests {
         let log = capture_plain(|| {
             controller.tally(breach(PolicyKind::Spam));
             let shorter = controller.block_client_manually("10.0.0.1", 60).unwrap();
-            // The block is manual now, with the expiration of the breach.
-            assert_eq!(shorter.reason, BlockReason::Manual);
+            // The block of the breach stays in force, with its reason, and the
+            // manual block ends earlier.
+            assert_eq!(shorter.reason, BlockReason::Spam);
             assert!((119..=120).contains(&shorter.seconds_left), "{shorter:?}");
+            assert_eq!(shorter.manual_seconds_left, Some(60));
             let longer = controller.block_client_manually("10.0.0.1", 3600).unwrap();
             assert_eq!(longer.reason, BlockReason::Manual);
             assert!((3599..=3600).contains(&longer.seconds_left), "{longer:?}");
