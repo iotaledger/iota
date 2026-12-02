@@ -203,7 +203,7 @@ The two limits work as `client-threshold` does, with these points:
 - A threshold of 0 blocks every client that gets an item or a rendered field. Values above 10^9 are clamped.
 - Only the client of a request is charged: the address that connects to the node, the one that `client-id-source` names, or a user that a trusted forwarder names. Clients behind a fullnode and clients whose IP the node cannot resolve are not charged. An IPv6 client is charged for its `ipv6-prefix-len` prefix.
 - A client that an allow rule serves is not charged.
-- The own requests of a trusted forwarder, such as the reads of an indexer for itself, are charged to the forwarder. Give a forwarder an allow rule for them, or set the limits high enough for its own reads. Otherwise a block of the forwarder also stops its own work for its users.
+- The own requests of a trusted forwarder, such as the reads of an indexer for itself, are charged to the forwarder, under either default action. Set the limits high enough for its own reads: a block of the forwarder stops its own work for its users. An allow rule for the forwarder frees its own requests from every limit, and, while the service names no users, the requests of all its users.
 - A client over a limit is blocked as for a breach of `client-threshold`: all of its requests are refused for `connection-blocklist-ttl-sec`. The block line and the blocklist give the reason `response-items` or `rendered-fields`. When one request breaches more than one limit, the reason is `spam` if it breached `client-threshold`, otherwise `response-items` before `rendered-fields`.
 - Dry run serves a client over a limit, and counts it in `traffic_control_num_dry_run_blocked_requests`.
 - An unblock resets the counts of the client for both limits too.
