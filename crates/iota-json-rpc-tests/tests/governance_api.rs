@@ -265,6 +265,11 @@ async fn get_stakes_with_new_validator() {
         }
     ));
 
+    // A validator without a committed header in the epoch can score 0 and earn
+    // no reward.
+    test_cluster
+        .wait_for_committed_header_of_each_committee_member(2)
+        .await;
     test_cluster.force_new_epoch().await;
 
     let stakes = client.get_stakes(address).await.unwrap();
