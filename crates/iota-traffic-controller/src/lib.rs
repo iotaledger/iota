@@ -99,9 +99,10 @@ impl CheckedClient {
     }
 
     /// Reserves gas for one simulation of the client. Returns `None` when
-    /// there is nothing to reserve: simulations have no gas limit, or an allow
-    /// rule served the client at its check. In dry run a client over the limit
-    /// is served, and counted.
+    /// there is nothing to reserve: simulations have no gas limit, an allow
+    /// rule served the client at its check, or the node could not resolve the
+    /// address of the client, as the policies charge nobody for such a
+    /// request. In dry run a client over the limit is served, and counted.
     ///
     /// # Errors
     ///
@@ -249,10 +250,10 @@ impl TrafficController {
         client: Option<IpAddr>,
         access: ClientAccess,
     ) -> Result<Option<SimulationGasReservation>, SimulationGasRefusal> {
-        if access == ClientAccess::Allowed {
+        let Some(client) = client.filter(|_| access != ClientAccess::Allowed) else {
             return Ok(None);
-        }
-        let client = client.map(|client| client_prefix(client, self.policy_config.ipv6_prefix_len));
+        };
+        let client = client_prefix(client, self.policy_config.ipv6_prefix_len);
         let Some(reserved) =
             self.simulation_gas
                 .reserve(client, self.client_access.dry_run(), Instant::now())?
@@ -1224,6 +1225,37 @@ mod tests {
                 .reserve_simulation_gas(Some(CLIENT), ClientAccess::Limited)
                 .is_ok()
         );
+    }
+
+    /// The policies charge nobody for a request whose client IP the node
+    /// could not resolve, so the gas limit does not either, also while the
+    /// balance of a resolved client is used up.
+    #[tokio::test]
+    async fn a_client_with_no_resolved_address_has_no_gas_limit() {
+        for dry_run in [false, true] {
+            let controller = gas_limited(dry_run, vec![]);
+            let resolved = controller
+                .check(&Some(CLIENT), &None)
+                .expect("the traffic controller serves the client");
+            let _held = resolved
+                .reserve_simulation_gas()
+                .unwrap()
+                .expect("the limit is on");
+            let unresolved = controller
+                .check(&None, &None)
+                .expect("the default action limit serves a client with no address");
+            for _ in 0..3 {
+                assert!(matches!(unresolved.reserve_simulation_gas(), Ok(None)));
+            }
+            // The resolved client is limited, as a positive control.
+            assert!(matches!(resolved.reserve_simulation_gas(), Ok(Some(_))) == dry_run);
+            let refusals = if dry_run {
+                &controller.metrics.num_dry_run_simulation_gas_refusals
+            } else {
+                &controller.metrics.simulation_gas_refusals
+            };
+            assert_eq!(refusals.get(), 1);
+        }
     }
 
     #[tokio::test]
