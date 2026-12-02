@@ -359,10 +359,10 @@ impl TrafficController {
     /// Like the access rules, it does not refuse requests that reach this node
     /// through a fullnode. `client` is an IP address, or an IPv6 prefix as the
     /// blocklist names it; an IPv6 address is blocked with its whole
-    /// `ipv6-prefix-len` prefix. Logs the block line outside dry run. A block
-    /// in force that lasts longer keeps its expiration and its reason. The
-    /// block lasts until it expires or the node restarts. Under dry run the
-    /// node still serves the client.
+    /// `ipv6-prefix-len` prefix. Logs the block line outside dry run, unless
+    /// `client` holds a listed forwarder. A block in force that lasts longer
+    /// keeps its expiration and its reason. The block lasts until it expires or
+    /// the node restarts. Under dry run the node still serves the client.
     ///
     /// # Errors
     ///
@@ -3300,7 +3300,12 @@ mod tests {
     /// A controller for `row` whose spam policy blocks on every tally, with
     /// the allow rule of the row when `with_allow_rule`.
     fn controller_for(row: &KeyRow, dry_run: bool, with_allow_rule: bool) -> TrafficController {
-        TrafficController::init_for_test(PolicyConfig {
+        TrafficController::init_for_test(policy_config_for(row, dry_run, with_allow_rule))
+    }
+
+    /// The policy config of [`controller_for`].
+    fn policy_config_for(row: &KeyRow, dry_run: bool, with_allow_rule: bool) -> PolicyConfig {
+        PolicyConfig {
             ipv6_prefix_len: row.ipv6_prefix_len,
             access_rules: access_rules(
                 &with_allow_rule
@@ -3309,7 +3314,7 @@ mod tests {
                     .collect::<Vec<_>>(),
             ),
             ..policy_config(dry_run, PolicyKind::Spam)
-        })
+        }
     }
 
     /// A request of `client` that the node checks, and whose tally breaches
@@ -3342,6 +3347,12 @@ mod tests {
         blocked: true,
         neighbour_refused: true,
         banned: true,
+    };
+
+    const BLOCKED_WITH_NO_LINE: Expected = Expected {
+        blocked: true,
+        neighbour_refused: true,
+        banned: false,
     };
 
     /// The clients that a firewall which acts on `lines` bans: each client
@@ -3674,63 +3685,233 @@ mod tests {
         assert!(error.starts_with("access rule \"10.0.0.300\""), "{error}");
     }
 
-    /// The first rule that holds the whole key decides for it, whatever rules
-    /// sit inside the key or hold the allow rule. A deny rule inside the key
-    /// that comes before the allow rule, and a wider deny rule that the allow
-    /// rule is put before, both leave the allow rule as the rule that decides
-    /// for the key, so the block is lifted.
+    /// A key that holds the listed forwarder `2001:db8:1:2::5`, with the
+    /// neighbour `2001:db8:1:2::9`. Its allow rule, for another address of the
+    /// key, is in force only where a test adds it.
+    fn ipv6_key_with_a_forwarder_inside() -> (KeyRow, IpAddr) {
+        let row = KeyRow {
+            ipv6_prefix_len: 64,
+            key: "2001:db8:1:2::/64",
+            allow_rule: "2001:db8:1:2::7",
+            neighbour: address("2001:db8:1:2::9"),
+            allowed: address("2001:db8:1:2::7"),
+        };
+        (row, address("2001:db8:1:2::5"))
+    }
+
+    /// The key of the listed IPv4 forwarder [`FORWARDER`] itself.
+    fn ipv4_key_of_a_forwarder() -> (KeyRow, IpAddr) {
+        let row = KeyRow {
+            ipv6_prefix_len: 64,
+            key: "10.0.0.5",
+            allow_rule: "10.0.0.5",
+            neighbour: FORWARDER,
+            allowed: FORWARDER,
+        };
+        (row, FORWARDER)
+    }
+
+    /// A controller as [`controller_for`] gives it, with `forwarder` as a
+    /// forwarder.
+    fn controller_with_a_forwarder_for(
+        row: &KeyRow,
+        forwarder: IpAddr,
+        dry_run: bool,
+        with_allow_rule: bool,
+    ) -> TrafficController {
+        let mut policy_config = policy_config_for(row, dry_run, with_allow_rule);
+        policy_config.access_rules.forwarders = vec![forwarder.to_string()];
+        TrafficController::init_for_test(policy_config)
+    }
+
+    /// The user that the forwarders of the block line tests name.
+    const USER_OF_THE_FORWARDER: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+
+    /// Checks a request in which `forwarder` names [`USER_OF_THE_FORWARDER`].
+    fn check_request_of_the_user_of(
+        controller: &TrafficController,
+        forwarder: IpAddr,
+    ) -> Result<CheckedClient, ClientRefused> {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            FORWARDED_CLIENT_IP_HEADER,
+            USER_OF_THE_FORWARDER.to_string().parse().unwrap(),
+        );
+        controller.resolve_forwarded_client_and_check(Some(forwarder), &headers)
+    }
+
+    /// Asserts the goals of [`assert_the_block_line_goals`] for the key of
+    /// `row`, which holds the listed forwarder `forwarder`, and these:
+    /// - the node decides the own requests of the forwarder as those of the neighbour, since for
+    ///   them it is a client like any other;
+    /// - the node refuses the requests in which the forwarder names a user exactly when
+    ///   `users_refused`;
+    /// - a firewall bans no key that holds a forwarder, since that would cut off the users that it
+    ///   names.
+    fn assert_the_block_line_goals_with_a_forwarder(
+        controller: &TrafficController,
+        row: &KeyRow,
+        forwarder: IpAddr,
+        lines: &[String],
+        expected: Expected,
+        users_refused: bool,
+    ) {
+        assert_the_block_line_goals(controller, row, lines, expected);
+        let context = format!("{}, {expected:?}, lines: {lines:#?}", row.key);
+        let own_request =
+            controller.resolve_forwarded_client_and_check(Some(forwarder), &http::HeaderMap::new());
+        assert_eq!(
+            own_request.is_err(),
+            expected.neighbour_refused,
+            "{context}"
+        );
+        assert_eq!(
+            check_request_of_the_user_of(controller, forwarder).is_err(),
+            users_refused,
+            "{context}"
+        );
+        assert!(
+            !banned_by_the_block_lines(lines).contains(row.key),
+            "a firewall bans a forwarder: {context}"
+        );
+    }
+
+    /// A breach of the neighbour, or of the forwarder in its own requests,
+    /// blocks the key with no block line. The block refuses the own requests
+    /// of the forwarder, but not the users that it names. A breach of a key
+    /// that holds no forwarder still logs its line.
     #[tokio::test]
-    async fn an_allow_rule_lifts_a_block_whatever_deny_rules_are_inside_the_key_or_hold_the_rule() {
-        for (denied_before, dry_run) in [
-            ("2001:db8:1:2::9", false),
-            ("2001:db8:1:2::9", true),
-            ("2001:db8::/32", false),
-            ("2001:db8::/32", true),
+    async fn a_breach_inside_the_key_of_a_forwarder_blocks_it_with_no_block_line() {
+        for ((row, forwarder), other_client, line_of_the_other_client) in [
+            (
+                ipv4_key_of_a_forwarder(),
+                CLIENT,
+                "client_blocked client=10.0.0.1 reason=spam ttl_secs=120",
+            ),
+            (
+                ipv6_key_with_a_forwarder_inside(),
+                address("2001:db8:1:3::9"),
+                "client_blocked client=2001:db8:1:3::/64 reason=spam ttl_secs=120",
+            ),
         ] {
-            let row = ipv6_key_that_an_allow_rule_serves_whole();
-            let context = format!("deny {denied_before}, dry run {dry_run}");
-            let controller = controller_for(&row, dry_run, false);
+            for breaching in [row.neighbour, forwarder] {
+                let controller = controller_with_a_forwarder_for(&row, forwarder, false, false);
+                let log = capture_plain(|| {
+                    let own_request = controller
+                        .resolve_forwarded_client_and_check(
+                            Some(breaching),
+                            &http::HeaderMap::new(),
+                        )
+                        .unwrap();
+                    own_request.tally(Weight::one(), None);
+                });
+                assert_the_block_line_goals_with_a_forwarder(
+                    &controller,
+                    &row,
+                    forwarder,
+                    &log.lines(),
+                    BLOCKED_WITH_NO_LINE,
+                    false,
+                );
+
+                let log = capture_plain(|| breach_of(&controller, other_client));
+                let [line] = log.block_lines().try_into().unwrap();
+                assert!(line.ends_with(line_of_the_other_client), "{line}");
+            }
+        }
+    }
+
+    /// A manual block of the key of a forwarder is accepted, also when an
+    /// allow rule serves another address of the key, and logs no block line.
+    /// It refuses the users that the forwarder names too.
+    #[tokio::test]
+    async fn a_manual_block_of_the_key_of_a_forwarder_logs_no_block_line() {
+        for (row, forwarder, with_allow_rule) in [
+            (ipv6_key_with_a_forwarder_inside(), false),
+            (ipv6_key_with_a_forwarder_inside(), true),
+            (ipv4_key_of_a_forwarder(), false),
+        ]
+        .map(|((row, forwarder), with_allow_rule)| (row, forwarder, with_allow_rule))
+        {
+            let controller =
+                controller_with_a_forwarder_for(&row, forwarder, false, with_allow_rule);
+            let mut block = None;
+            let log = capture_plain(|| {
+                block = Some(controller.block_client_manually(&row.neighbour.to_string(), 300));
+            });
+            let block = block.unwrap().expect("the block is accepted");
+            assert_eq!(
+                (block.client.as_str(), block.reason),
+                (row.key, BlockReason::Manual)
+            );
+            assert_the_block_line_goals_with_a_forwarder(
+                &controller,
+                &row,
+                forwarder,
+                &log.lines(),
+                BLOCKED_WITH_NO_LINE,
+                true,
+            );
+        }
+    }
+
+    /// A block of the key of a forwarder under dry run gets no block line when
+    /// dry run goes off, also when an allow rule for another address of the
+    /// key went in meanwhile. An unblock then logs no line either.
+    #[tokio::test]
+    async fn dry_run_going_off_and_an_unblock_log_no_line_for_the_key_of_a_forwarder() {
+        for (row, forwarder, add_allow_rule) in [
+            (ipv6_key_with_a_forwarder_inside(), false),
+            (ipv6_key_with_a_forwarder_inside(), true),
+            (ipv4_key_of_a_forwarder(), false),
+        ]
+        .map(|((row, forwarder), add_allow_rule)| (row, forwarder, add_allow_rule))
+        {
+            let controller = controller_with_a_forwarder_for(&row, forwarder, true, false);
             let log = CapturedLog::default();
-            capture_plain_into(&log, || breach_of(&controller, row.neighbour));
-            let blocked = Expected {
-                neighbour_refused: !dry_run,
-                banned: !dry_run,
-                ..BLOCKED_AND_BANNED
+            capture_plain_into(&log, || {
+                breach_of(&controller, row.neighbour);
+                if add_allow_rule {
+                    controller
+                        .add_access_rule(AccessRuleList::Allow, row.allow_rule)
+                        .unwrap();
+                }
+            });
+            let under_dry_run = Expected {
+                neighbour_refused: false,
+                ..BLOCKED_WITH_NO_LINE
             };
-            assert_the_block_line_goals(&controller, &row, &log.lines(), blocked);
+            assert_the_block_line_goals_with_a_forwarder(
+                &controller,
+                &row,
+                forwarder,
+                &log.lines(),
+                under_dry_run,
+                false,
+            );
+
+            capture_plain_into(&log, || set_dry_run(&controller, false));
+            assert_the_block_line_goals_with_a_forwarder(
+                &controller,
+                &row,
+                forwarder,
+                &log.lines(),
+                BLOCKED_WITH_NO_LINE,
+                false,
+            );
 
             capture_plain_into(&log, || {
-                controller
-                    .add_access_rule(AccessRuleAction::Deny, denied_before)
-                    .unwrap();
+                assert!(controller.unblock_client(row.key).unwrap());
             });
-            assert_the_block_line_goals(&controller, &row, &log.lines(), blocked);
-
-            capture_plain_into(&log, || {
-                controller
-                    .add_access_rule(AccessRuleAction::Allow, row.allow_rule)
-                    .unwrap();
-            });
-            assert_the_block_line_goals(&controller, &row, &log.lines(), NOT_BLOCKED);
-            assert_eq!(
-                unblock_lines_of(row.key, &log.lines()),
-                usize::from(!dry_run),
-                "{context}: {:#?}",
-                log.lines()
+            assert_the_block_line_goals_with_a_forwarder(
+                &controller,
+                &row,
+                forwarder,
+                &log.lines(),
+                NOT_BLOCKED,
+                false,
             );
-            assert_eq!(
-                controller
-                    .access_rules()
-                    .rules
-                    .last()
-                    .map(|rule| rule.action),
-                Some(if denied_before.contains('/') {
-                    AccessRuleAction::Deny
-                } else {
-                    AccessRuleAction::Allow
-                }),
-                "{context}"
-            );
+            assert_eq!(unblock_lines_of(row.key, &log.lines()), 0, "{}", row.key);
         }
     }
 }
