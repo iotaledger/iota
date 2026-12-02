@@ -70,7 +70,7 @@ pub(crate) fn list_owned_objects(
         })
         .transpose()?;
 
-    let page_size = validate_page_size(page_size, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
+    let page_size = validate_page_size(page_size, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE)?;
     let max_message_size = validate_max_message_size(max_message_size_bytes)?;
 
     let page_token: Option<PageToken> = decode_page_token(&page_token)?;
