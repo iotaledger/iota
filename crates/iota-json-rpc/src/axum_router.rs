@@ -258,9 +258,11 @@ fn handle_traffic_req(
 ) -> Result<CheckedClient, MethodResponse> {
     traffic_controller
         .resolve_forwarded_client_and_check(client, headers)
-        .map_err(|_| {
-            let err_obj =
-                ErrorObject::borrowed(ErrorCode::ServerIsBusy.code(), TOO_MANY_REQUESTS_MSG, None);
+        .map_err(|refused| {
+            let message = refused
+                .answer_text()
+                .unwrap_or_else(|| TOO_MANY_REQUESTS_MSG.to_string());
+            let err_obj = ErrorObject::owned(ErrorCode::ServerIsBusy.code(), message, None::<()>);
             MethodResponse::error(Id::Null, err_obj)
         })
 }
@@ -540,7 +542,7 @@ mod tests {
         assert_eq!(request_client(&router, &[]).await, "127.0.0.1");
         // A repeated header names no single user, so the node refuses the
         // forwarder's request.
-        assert_refused_by_traffic_control(
+        assert_refused_for_naming_no_usable_user(
             &call_test_client(&router, &["198.51.100.7", "198.51.100.8"]).await,
         );
 
@@ -607,6 +609,38 @@ mod tests {
         assert_eq!(
             request_client(&router, &["198.51.100.8"]).await,
             "198.51.100.8"
+        );
+    }
+
+    /// A forwarder request whose client IP header names no usable user is
+    /// refused as busy with a text of its own, so that the operator of the
+    /// service sees the cause. Every other refusal keeps the text "Too many
+    /// requests".
+    #[tokio::test]
+    async fn a_forwarder_request_naming_no_usable_user_is_refused_with_its_own_text() {
+        let (router, _) = router_with_policy_config_and_methods(
+            with_the_test_client_as_forwarder(&["198.51.100.7"]),
+            client_methods(),
+        );
+        assert_refused_for_naming_no_usable_user(
+            &call_test_client(&router, &["not-an-address"]).await,
+        );
+        assert_refused_by_traffic_control(&call_test_client(&router, &["198.51.100.7"]).await);
+    }
+
+    /// Asserts that `response` refuses a forwarder request whose client IP
+    /// header names no usable user: `ServerIsBusy` with a message of its own.
+    fn assert_refused_for_naming_no_usable_user(response: &serde_json::Value) {
+        assert_eq!(
+            response["error"]["code"],
+            ErrorCode::ServerIsBusy.code(),
+            "{response}"
+        );
+        assert_eq!(
+            response["error"]["message"],
+            "The x-iota-client-ip header names no usable client; a proxy in front of the service \
+             is not supported",
+            "{response}"
         );
     }
 
