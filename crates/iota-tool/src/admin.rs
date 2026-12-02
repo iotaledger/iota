@@ -2412,6 +2412,12 @@ mod tests {
             config.client_threshold = 5_000_000_000;
             config.proxied_client_threshold = 5_000_000_000;
         }
+        // Only the spam policy takes the response limits.
+        let PolicyType::FreqThreshold(spam) = &mut high_thresholds.spam_policy_type else {
+            panic!("the spam policy of the test is freq-threshold");
+        };
+        spam.response_items_threshold = Some(5_000_000_000);
+        spam.rendered_fields_threshold = Some(5_000_000_000);
         let node = start_admin_server(high_thresholds.clone()).await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fullnode.yaml");
