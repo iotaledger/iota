@@ -607,9 +607,15 @@ impl RuleSet {
     /// `deny`, if these rules are such.
     fn no_allow_rule_left_note(&self) -> Option<String> {
         (self.allow.is_empty() && self.default == DefaultAction::Deny).then(|| {
-            "No allow rule is left, and the default action is deny. Outside dry run, the node \
-             refuses every client."
-                .to_string()
+            let refused = if self.forwarders.is_empty() {
+                "every client"
+            } else {
+                "every client except the listed forwarders and the users that they name"
+            };
+            format!(
+                "No allow rule is left, and the default action is deny. Outside dry run, the \
+                 node refuses {refused}."
+            )
         })
     }
 
@@ -3422,6 +3428,24 @@ pub(crate) mod tests {
         assert_eq!(
             default_limit.remove_rule(AccessRuleList::Allow, rule("10.0.0.1")),
             change_with_notes(true, &[])
+        );
+
+        // The default action does not apply to the listed forwarders and the
+        // users that they name, so the node still serves them.
+        let with_a_forwarder = manager(add_forwarders(
+            &["10.0.0.5"],
+            with_rules(&["10.0.0.1"], &[], DefaultAction::Deny),
+        ));
+        assert_eq!(
+            with_a_forwarder.remove_rule(AccessRuleList::Allow, rule("10.0.0.1")),
+            change_with_notes(
+                true,
+                &[
+                    "No allow rule is left, and the default action is deny. Outside dry run, the \
+                   node refuses every client except the listed forwarders and the users that \
+                   they name."
+                ]
+            )
         );
     }
 
