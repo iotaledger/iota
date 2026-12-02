@@ -27,11 +27,7 @@ use jsonrpsee::{
 };
 use tap::TapFallible;
 
-use crate::{
-    apis::{common, error::Error},
-    errors::IndexerError,
-    read::IndexerReader,
-};
+use crate::{apis::common, errors::IndexerError, read::IndexerReader};
 
 pub(crate) struct IndexerApi {
     inner: IndexerReader,
@@ -360,11 +356,25 @@ impl IndexerApiServer for IndexerApi {
 
     async fn get_smart_accounts(
         &self,
-        _key_id: Digest,
-        _cursor: Option<ObjectId>,
-        _limit: Option<usize>,
+        key_id: Digest,
+        cursor: Option<ObjectId>,
+        limit: Option<usize>,
     ) -> RpcResult<SmartAccountsPage> {
-        Err(Error::UnsupportedFeature("getSmartAccounts is not implemented yet".to_string()).into())
+        let limit = cap_page_limit(limit);
+        let mut results = self
+            .inner
+            .get_smart_accounts_in_blocking_task(key_id, cursor, limit + 1)
+            .await?;
+
+        let has_next_page = results.len() > limit;
+        results.truncate(limit);
+        let next_cursor = results.last().copied();
+        Ok(Page {
+            data: results,
+            next_cursor,
+            has_next_page,
+            oldest_available_checkpoint: None,
+        })
     }
 
     async fn get_dynamic_field_object(
