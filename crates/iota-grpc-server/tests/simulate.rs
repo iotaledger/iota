@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Tests that the gRPC server runs simulations off the threads that serve
-//! requests, and that a simulation batch cut short still counts its items for
-//! traffic control.
+//! requests, that it does not start a queued simulation whose request ended,
+//! and that a simulation batch cut short still counts its items for traffic
+//! control.
 
 // Not under the simulator: it runs blocking tasks on its one thread and cannot
 // build a runtime of its own, and these tests need both.
@@ -177,17 +178,20 @@ impl TransactionExecutor for FirstSimulationPanicsExecutor {
     }
 }
 
-/// A `TransactionExecutor` whose simulations fail, and whose third
-/// simulation first waits until the sender of its gate sends or is dropped.
+/// A `TransactionExecutor` whose simulations fail, and whose simulation
+/// number `waiting_simulation`, counted from 0, first waits until the sender of
+/// its gate sends or is dropped.
 struct GatedExecutor {
     simulations: AtomicUsize,
+    waiting_simulation: usize,
     gate: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 impl GatedExecutor {
-    fn new(gate: mpsc::Receiver<()>) -> Self {
+    fn new(waiting_simulation: usize, gate: mpsc::Receiver<()>) -> Self {
         Self {
             simulations: AtomicUsize::new(0),
+            waiting_simulation,
             gate: Mutex::new(Some(gate)),
         }
     }
@@ -209,7 +213,7 @@ impl TransactionExecutor for GatedExecutor {
         _transaction: Transaction,
         _checks: VmChecks,
     ) -> Result<SimulateTransactionResult, IotaError> {
-        if self.simulations.fetch_add(1, Ordering::Relaxed) == 2 {
+        if self.simulations.fetch_add(1, Ordering::Relaxed) == self.waiting_simulation {
             let gate = self.gate.lock().unwrap().take();
             if let Some(gate) = gate {
                 // Either a send or a dropped sender opens the gate.
@@ -444,7 +448,7 @@ async fn assert_the_items_that_ended_accrue_spam(
 ) {
     let (open_gate, gate) = mpsc::channel();
     let (handle, mut client) = connect_with_policy(
-        Arc::new(GatedExecutor::new(gate)),
+        Arc::new(GatedExecutor::new(2, gate)),
         reader,
         PolicyConfig {
             connection_blocklist_ttl_sec: 120,
@@ -496,6 +500,80 @@ async fn the_items_that_ended_before_a_view_function_call_batch_is_cut_short_acc
         4
     ]);
     assert_the_items_that_ended_accrue_spam(reader, VIEW_FUNCTION_CALLS_PATH, &request).await;
+}
+
+/// Sends a request whose simulation takes the only thread of the blocking pool
+/// and waits there. Then sends `request_of_one_item` to the method at `path`,
+/// with a `grpc-timeout` that ends it while its simulation waits in the queue
+/// of the pool. The queued simulation must not start once the thread is free.
+/// The pool runs its queue in order, so a task spawned after the queued
+/// simulation ends after it would have run.
+fn assert_a_queued_simulation_whose_request_ended_does_not_start(
+    reader: MockGrpcStateReader,
+    path: &str,
+    request_of_one_item: &impl prost::Message,
+) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (open_gate, gate) = mpsc::channel();
+        let executor = Arc::new(GatedExecutor::new(0, gate));
+        let (handle, mut client) = connect_with_reader(executor.clone(), reader).await;
+        let holding_the_thread = tokio::spawn(async move { simulate(&mut client, 1).await });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while executor.simulations.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the simulation that takes the only thread of the pool must start");
+
+        assert_eq!(
+            call_with_grpc_timeout(
+                handle.address(),
+                path,
+                request_of_one_item,
+                Duration::from_millis(500)
+            )
+            .await,
+            Code::DeadlineExceeded
+        );
+        // Time for the server to drop the handler of the ended request.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        open_gate.send(()).unwrap();
+        assert_eq!(holding_the_thread.await.unwrap().unwrap(), [Code::Internal]);
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        assert_eq!(
+            executor.simulations.load(Ordering::Relaxed),
+            1,
+            "the simulation of the ended request started"
+        );
+    });
+}
+
+#[test]
+fn a_queued_simulation_whose_request_ended_does_not_start() {
+    assert_a_queued_simulation_whose_request_ended_does_not_start(
+        MockGrpcStateReader::default(),
+        SIMULATE_TRANSACTIONS_PATH,
+        &simulate_request(1),
+    );
+}
+
+#[test]
+fn a_queued_view_function_call_whose_request_ended_does_not_start() {
+    let (reader, function) = reader_with_view_function();
+    let request = ViewFunctionCallsRequest::default().with_view_function_calls(vec![
+        ViewFunctionCallItem::default().with_fq_function_name(function),
+    ]);
+    assert_a_queued_simulation_whose_request_ended_does_not_start(
+        reader,
+        VIEW_FUNCTION_CALLS_PATH,
+        &request,
+    );
 }
 
 /// A batch that the handler rejects as a whole, here an empty one, is tallied
