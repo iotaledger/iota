@@ -1041,7 +1041,7 @@ mod tests {
     use iota_core::authority::test_authority_builder::TestAuthorityBuilder;
     use iota_types::traffic_control::{
         AccessRules, BlockedClients, PolicyConfig, SimulationGasBalances, SimulationGasLimitConfig,
-        TrafficControlStatus,
+        SimulationGasLimitStatus, TrafficControlStatus,
     };
     use serde::de::DeserializeOwned;
     use tower::ServiceExt;
@@ -1477,7 +1477,7 @@ mod tests {
         let status: TrafficControlStatus = serde_json::from_str(&body).unwrap();
         assert_eq!(
             status.simulation_gas_limit,
-            Some(SimulationGasLimitConfig {
+            Some(SimulationGasLimitStatus {
                 gas_per_sec: 1,
                 burst_gas: computation_limit,
             })
@@ -1487,6 +1487,57 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let config: PolicyConfig = serde_json::from_str(&body).unwrap();
         assert_eq!(config.simulation_gas_limit, Some(configured));
+    }
+
+    /// The keys of every object in `value`, at every level.
+    fn json_keys(value: &serde_json::Value) -> Vec<String> {
+        match value {
+            serde_json::Value::Object(map) => map
+                .iter()
+                .flat_map(|(key, value)| std::iter::once(key.clone()).chain(json_keys(value)))
+                .collect(),
+            serde_json::Value::Array(items) => items.iter().flat_map(json_keys).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The status names every key in snake_case, also inside
+    /// `simulation_gas_limit`, unlike the kebab-case keys of `policy-config`.
+    #[tokio::test]
+    async fn the_status_names_every_key_in_snake_case() {
+        let state = authority(Some(PolicyConfig {
+            simulation_gas_limit: Some(SimulationGasLimitConfig {
+                gas_per_sec: 1,
+                burst_gas: 100,
+            }),
+            ..Default::default()
+        }))
+        .await;
+        let computation_limit = state
+            .load_epoch_store_one_call_per_task()
+            .protocol_config()
+            .max_gas_computation_bucket();
+
+        let (status, body) =
+            send_to_traffic_control_router(&state, "GET", "/traffic-control").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let other_keys = json_keys(&answer)
+            .into_iter()
+            .filter(|key| {
+                !key.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(other_keys, Vec::<String>::new(), "{body}");
+        assert_eq!(
+            answer["simulation_gas_limit"],
+            serde_json::json!({
+                "gas_per_sec": 1,
+                "burst_gas": computation_limit,
+            }),
+            "{body}"
+        );
     }
 
     #[tokio::test]

@@ -26,7 +26,8 @@ use iota_types::{
     traffic_control::{
         AccessRuleAction, AccessRules, BlockReason, BlockedClient, BlockedClients, ClientGasBalance,
         ClientIdSource, DEFAULT_DENY_WARNING, DefaultAction, PolicyConfig, PolicyType,
-        SimulationGasBalances, TrafficControlReconfigParams, TrafficControlStatus, Weight,
+        SimulationGasBalances, SimulationGasLimitStatus, TrafficControlReconfigParams,
+        TrafficControlStatus, Weight,
     },
 };
 use ipnet::IpNet;
@@ -256,7 +257,12 @@ impl TrafficController {
             allow_rules: rules.allow.len(),
             deny_rules: rules.deny.len(),
             blocked_clients: self.client_access.blocked_len(),
-            simulation_gas_limit: self.simulation_gas.settings_in_force(),
+            simulation_gas_limit: self.simulation_gas.settings_in_force().map(|limit| {
+                SimulationGasLimitStatus {
+                    gas_per_sec: limit.gas_per_sec,
+                    burst_gas: limit.burst_gas,
+                }
+            }),
         }
     }
 
@@ -2355,7 +2361,7 @@ mod tests {
         );
         assert_eq!(
             limits,
-            [Some(SimulationGasLimitConfig {
+            [Some(SimulationGasLimitStatus {
                 gas_per_sec: 1_000,
                 burst_gas: 200,
             })]
