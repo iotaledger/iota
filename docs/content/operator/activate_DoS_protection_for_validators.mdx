@@ -517,6 +517,13 @@ An allow rule can serve only part of an IPv6 prefix that the policies count as o
 
 Outside dry run, `default_action=deny` refuses every client that no allow rule names, also each user that a forwarder names and each request of a forwarder that names no usable user, unless an allow rule names the forwarder. On a validator, the other nodes that send it requests need allow rules too.
 
+The answer to a change of the access rules or the blocklist adds a note, on a line of its own, when the change may not do what you expect:
+
+- A removal that leaves no allow rule while the default action is `deny`: outside dry run, the node refuses every client.
+- An unblock of a client that a deny rule still refuses: the note names the deny rule.
+- A new deny rule that holds longer allow rules: these still serve their addresses. The note lists them, or gives their number when there are more than five.
+- A new IPv6 allow rule that is longer than the prefix that the policies count as one client (`ipv6-prefix-len`): a block of that prefix logs a block line for the whole prefix, so a firewall that acts on the line also cuts off the addresses of the rule. The node itself still serves them.
+
 A rejected request answers `400 Bad Request` with the reason. The node also rejects a request with a query parameter that the route does not take, and the answer names that parameter. A `DELETE` of a rule or a block that does not exist answers `200 OK` and says so.
 
 ## Monitoring and Tuning
