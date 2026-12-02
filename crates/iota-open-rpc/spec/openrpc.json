@@ -1371,6 +1371,7 @@
                 "reject_immutable_account_creation": true,
                 "reject_immutable_account_objects": true,
                 "reject_partially_signed_mixed_ed25519_multisig": true,
+                "reject_plain_signatures_for_explicit_accounts": true,
                 "relocate_event_module": true,
                 "report_move_authentication_error": true,
                 "rethrow_serialization_type_layout_errors": true,
@@ -2187,7 +2188,22 @@
                   "u64": "341"
                 },
                 "public_key_verify_builtin_authenticator_signature_impl_cost_base": {
-                  "u64": "0"
+                  "u64": "500"
+                },
+                "public_key_verify_builtin_authenticator_signature_impl_cost_per_byte": {
+                  "u64": "1"
+                },
+                "public_key_verify_builtin_authenticator_signature_impl_ed25519_cost": {
+                  "u64": "2600"
+                },
+                "public_key_verify_builtin_authenticator_signature_impl_passkey_cost": {
+                  "u64": "5000"
+                },
+                "public_key_verify_builtin_authenticator_signature_impl_secp256k1_cost": {
+                  "u64": "2100"
+                },
+                "public_key_verify_builtin_authenticator_signature_impl_secp256r1_cost": {
+                  "u64": "4900"
                 },
                 "public_key_verify_personal_message_signature_impl_cost_base": {
                   "u64": "4225"

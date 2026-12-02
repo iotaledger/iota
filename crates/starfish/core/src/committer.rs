@@ -3,19 +3,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::{BTreeMap, HashSet, hash_map::Entry},
-    fmt::Display,
+    collections::{BTreeMap, HashSet, VecDeque, hash_map::Entry},
     sync::Arc,
 };
 
 use ahash::AHashMap;
 use parking_lot::RwLock;
 use starfish_config::{AuthorityIndex, Committee, Stake};
-use tracing::warn;
 
+#[cfg(test)]
+use crate::leader_schedule::LeaderSwapTable;
 use crate::{
-    block_header::{BlockHeaderAPI, BlockRef, Round, Slot, VerifiedBlockHeader},
-    commit::{CommitMetastate, LeaderStatus, WAVE_LENGTH, WaveNumber},
+    block_header::{BlockHeaderAPI, BlockRef, GENESIS_ROUND, Round, Slot, VerifiedBlockHeader},
+    commit::{CommitMetastate, DecidedLeader, Decision, LeaderStatus, WAVE_LENGTH},
     context::Context,
     dag_state::DagState,
     leader_schedule::LeaderSchedule,
@@ -23,34 +23,15 @@ use crate::{
 };
 
 #[cfg(test)]
-#[path = "tests/base_committer_tests.rs"]
-mod base_committer_tests;
+#[path = "tests/committer_tests.rs"]
+mod committer_tests;
 
 #[cfg(test)]
-#[path = "tests/base_committer_declarative_tests.rs"]
-mod base_committer_declarative_tests;
+#[path = "tests/committer_metastate_tests.rs"]
+mod committer_metastate_tests;
 
-#[cfg(test)]
-#[path = "tests/base_committer_metastate_tests.rs"]
-mod base_committer_metastate_tests;
-
-#[derive(Default)]
-pub(crate) struct BaseCommitterOptions {
-    /// The offset used in the leader-election protocol. This is used by the
-    /// multi-committer to ensure that each [`BaseCommitter`] instance elects
-    /// a different leader.
-    pub leader_offset: u32,
-    /// The offset of the first wave. This is used by the pipelined committer to
-    /// ensure that each[`BaseCommitter`] instances operates on a different
-    /// view of the dag.
-    pub round_offset: u32,
-}
-
-/// The [`BaseCommitter`] contains the bare bone commit logic. Once
-/// instantiated, the method `try_direct_decide` and `try_indirect_decide` can
-/// be called at any time and any number of times (it is idempotent) to
-/// determine whether a leader can be committed or skipped.
-pub(crate) struct BaseCommitter {
+/// Elects one leader for every round and decides whether to commit or skip it.
+pub(crate) struct Committer {
     /// The per-epoch configuration of this authority.
     context: Arc<Context>,
     /// The consensus leader schedule to be used to resolve the leader for a
@@ -58,8 +39,6 @@ pub(crate) struct BaseCommitter {
     leader_schedule: Arc<LeaderSchedule>,
     /// In memory block store representing the dag state
     dag_state: Arc<RwLock<DagState>>,
-    /// The options used by this committer
-    options: BaseCommitterOptions,
     /// Certificate classification per (certifying block, leader block), keyed
     /// by the certifying block's round. The answer depends only on accepted
     /// blocks (the certifier's ancestors and, through them, the voting-round
@@ -68,18 +47,16 @@ pub(crate) struct BaseCommitter {
     certificates: BTreeMap<Round, AHashMap<(BlockRef, BlockRef), (bool, bool)>>,
 }
 
-impl BaseCommitter {
-    pub fn new(
+impl Committer {
+    pub(crate) fn new(
         context: Arc<Context>,
         leader_schedule: Arc<LeaderSchedule>,
         dag_state: Arc<RwLock<DagState>>,
-        options: BaseCommitterOptions,
     ) -> Self {
         Self {
             context,
             leader_schedule,
             dag_state,
-            options,
             certificates: BTreeMap::new(),
         }
     }
@@ -87,14 +64,14 @@ impl BaseCommitter {
     /// Drops the cached classifications of certifying blocks below `round`.
     /// Call once the committer can no longer be asked about slots whose
     /// certifying round is below it.
-    pub(crate) fn evict_cache_below(&mut self, round: Round) {
+    fn evict_cache_below(&mut self, round: Round) {
         self.certificates = self.certificates.split_off(&round);
     }
 
     /// Apply the direct decision rule to the specified leader to see whether we
     /// can direct-commit or direct-skip it.
     #[tracing::instrument(skip_all, fields(leader = %leader))]
-    pub fn try_direct_decide(&mut self, leader: Slot) -> LeaderStatus {
+    fn try_direct_decide(&mut self, leader: Slot) -> LeaderStatus {
         // Check whether the leader has enough blame. That is, whether there are 2f+1
         // non-votes for that leader (which ensure there will never be a
         // certificate for that leader).
@@ -118,8 +95,7 @@ impl BaseCommitter {
             return LeaderStatus::Undecided(leader);
         }
 
-        let wave = self.wave_number(leader.round);
-        let certifying_round = self.certifying_round(wave);
+        let certifying_round = leader.round + 2;
         let decision_blocks = self
             .dag_state
             .read()
@@ -152,7 +128,7 @@ impl BaseCommitter {
         // There can be at most one leader with enough support for each round, otherwise
         // it means the BFT assumption is broken.
         if leaders_with_enough_support.len() > 1 {
-            panic!("[{self}] More than one certified block for {leader}")
+            panic!("More than one certified block for {leader}")
         }
 
         leaders_with_enough_support
@@ -163,7 +139,7 @@ impl BaseCommitter {
     /// Apply the indirect rule; return `current` unchanged if no committed
     /// anchor is reachable.
     #[tracing::instrument(skip_all, fields(leader = %current))]
-    pub fn try_indirect_decide<'a>(
+    fn try_indirect_decide<'a>(
         &mut self,
         current: LeaderStatus,
         leaders: impl Iterator<Item = &'a LeaderStatus>,
@@ -171,7 +147,7 @@ impl BaseCommitter {
         let slot = current.slot();
         let anchors = leaders.filter(|x| slot.round + WAVE_LENGTH <= x.round());
         for anchor in anchors {
-            tracing::trace!("[{self}] Trying to indirect-decide {slot} using anchor {anchor}",);
+            tracing::trace!("Trying to indirect-decide {slot} using anchor {anchor}",);
             match anchor {
                 LeaderStatus::Commit(anchor, _, _) => {
                     return self.decide_leader_from_anchor(anchor, slot);
@@ -183,44 +159,9 @@ impl BaseCommitter {
         current
     }
 
-    pub fn elect_leader(&self, round: Round) -> Option<Slot> {
-        let wave = self.wave_number(round);
-        tracing::trace!(
-            "elect_leader: round={}, wave={}, leader_round={}, leader_offset={}",
-            round,
-            wave,
-            self.leader_round(wave),
-            self.options.leader_offset
-        );
-        if self.leader_round(wave) != round {
-            return None;
-        }
-
-        Some(Slot::new(
-            round,
-            self.leader_schedule
-                .elect_leader(round, self.options.leader_offset),
-        ))
-    }
-
-    /// Return the leader round of the specified wave. The leader round is
-    /// always the first round of the wave. This takes into account round
-    /// offset for when pipelining is enabled.
-    pub(crate) fn leader_round(&self, wave_number: WaveNumber) -> Round {
-        (wave_number * WAVE_LENGTH) + self.options.round_offset
-    }
-
-    /// Return the certifying round of the specified wave. The certifying round
-    /// is always the last round of the wave. This takes into account round
-    /// offset for when pipelining is enabled.
-    pub(crate) fn certifying_round(&self, wave_number: WaveNumber) -> Round {
-        (wave_number * WAVE_LENGTH) + WAVE_LENGTH - 1 + self.options.round_offset
-    }
-
-    /// Return the wave in which the specified round belongs. This takes into
-    /// account the round offset for when pipelining is enabled.
-    pub(crate) fn wave_number(&self, round: Round) -> WaveNumber {
-        round.saturating_sub(self.options.round_offset) / WAVE_LENGTH
+    /// The leader slot of `round`.
+    pub(crate) fn elect_leader(&self, round: Round) -> Slot {
+        Slot::new(round, self.leader_schedule.elect_leader(round))
     }
 
     /// Check whether the specified block (`potential_vote`) is a vote for
@@ -261,8 +202,7 @@ impl BaseCommitter {
         // Get all blocks that could be potential certificates for the target leader.
         // These blocks are in the certifying round of the target leader and are
         // linked to the anchor.
-        let wave = self.wave_number(leader_slot.round);
-        let certifying_round = self.certifying_round(wave);
+        let certifying_round = leader_slot.round + 2;
         let potential_certificates = self
             .dag_state
             .read()
@@ -315,7 +255,7 @@ impl BaseCommitter {
         // There can be at most one certified leader, otherwise it means the BFT
         // assumption is broken.
         if certified_leader_blocks.len() > 1 {
-            panic!("More than one certified block at wave {wave} from leader {leader_slot}")
+            panic!("More than one certified block for {leader_slot}")
         }
 
         match certified_leader_blocks.pop() {
@@ -343,7 +283,7 @@ impl BaseCommitter {
                 .all(|ancestor| ancestor.author != leader)
             {
                 tracing::trace!(
-                    "[{self}] {voting_block} is a blame for leader {}",
+                    "{voting_block} is a blame for leader {}",
                     Slot::new(voting_round - 1, leader)
                 );
                 if blame_stake_aggregator.add(voter, &self.context.committee) {
@@ -351,7 +291,7 @@ impl BaseCommitter {
                 }
             } else {
                 tracing::trace!(
-                    "[{self}] {voting_block} is not a blame for leader {}",
+                    "{voting_block} is not a blame for leader {}",
                     Slot::new(voting_round - 1, leader)
                 );
             }
@@ -525,69 +465,114 @@ impl BaseCommitter {
         }
         false
     }
-}
 
-impl Display for BaseCommitter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Committer-L{}-R{}",
-            self.options.leader_offset, self.options.round_offset
-        )
-    }
-}
+    /// Try to decide part of the dag. This function is idempotent and returns
+    /// an ordered list of decided leaders.
+    #[tracing::instrument(skip_all, fields(last_finalized = %last_finalized))]
+    pub(crate) fn try_decide(&mut self, last_finalized: Slot) -> Vec<DecidedLeader> {
+        // Slots up to `last_finalized` are never examined again; the next
+        // slot's certifying round is `last_finalized.round + WAVE_LENGTH`.
+        self.evict_cache_below(last_finalized.round + WAVE_LENGTH);
+        let highest_accepted_round = self.dag_state.read().highest_accepted_round();
 
-/// A builder for the base committer. By default, the builder creates a base
-/// committer that has no leader or round offset. Which indicates single leader
-/// & pipelining disabled.
-#[cfg(test)]
-mod base_committer_builder {
-    use super::*;
-    use crate::leader_schedule::LeaderSwapTable;
+        // Try to decide as many leaders as possible, starting with the highest round.
+        let mut leaders: VecDeque<(LeaderStatus, Decision)> = VecDeque::new();
 
-    pub(crate) struct BaseCommitterBuilder {
-        context: Arc<Context>,
-        dag_state: Arc<RwLock<DagState>>,
-        leader_offset: u32,
-        round_offset: u32,
-    }
+        let last_round = last_finalized.round + 1;
 
-    impl BaseCommitterBuilder {
-        pub(crate) fn new(context: Arc<Context>, dag_state: Arc<RwLock<DagState>>) -> Self {
-            Self {
-                context,
-                dag_state,
-                leader_offset: 0,
-                round_offset: 0,
+        // try to commit a leader up to the highest_accepted_round - 2. There is no
+        // reason to try and iterate on higher rounds as in order to make a direct
+        // decision for a leader at round R we need blocks from round R+2 to figure
+        // out that enough certificates and support exist to commit a leader.
+        for round in (last_round..=highest_accepted_round.saturating_sub(2)).rev() {
+            let slot = self.elect_leader(round);
+            tracing::trace!("Trying to decide {slot}");
+
+            let mut status = self.try_direct_decide(slot);
+            let mut decision = Decision::Direct;
+            tracing::debug!("Outcome of direct rule: {status}");
+
+            // If the direct result is not resolved (Commit(Pending) or
+            // Undecided), run the indirect rule. For Pending, a
+            // committed anchor's path can upgrade the metastate; for
+            // Undecided, indirect may resolve the slot entirely.
+            if !status.is_resolved() {
+                let indirect =
+                    self.try_indirect_decide(status.clone(), leaders.iter().map(|(x, _)| x));
+                if indirect != status {
+                    tracing::debug!("Outcome of indirect rule: {indirect}");
+                    decision = match (&status, &indirect) {
+                        (
+                            LeaderStatus::Commit(_, CommitMetastate::Pending, _),
+                            LeaderStatus::Commit(_, m, _),
+                        ) if *m != CommitMetastate::Pending => Decision::Upgraded,
+                        _ => Decision::Indirect,
+                    };
+                    status = indirect;
+                }
             }
+            leaders.push_front((status, decision));
         }
 
-        #[expect(unused)]
-        pub(crate) fn with_leader_offset(mut self, leader_offset: u32) -> Self {
-            self.leader_offset = leader_offset;
-            self
+        // The decided sequence is the longest prefix where every leader is
+        // resolved. Commit(Pending) is decided but not resolved — its metastate
+        // is still pending — so sequencing stops there until a later commit pass
+        // upgrades it.
+        let mut decided_leaders = Vec::new();
+        for (leader, decision) in leaders {
+            if leader.round() == GENESIS_ROUND {
+                continue;
+            }
+            if !leader.is_resolved() {
+                break;
+            }
+            let decided_leader = leader
+                .into_decided_leader()
+                .expect("is_resolved implies a DecidedLeader");
+            self.update_metrics(&decided_leader, decision);
+            decided_leaders.push(decided_leader);
         }
+        if !decided_leaders.is_empty() {
+            tracing::debug!("Decided {decided_leaders:?}");
+        }
+        decided_leaders
+    }
 
-        #[expect(unused)]
-        pub(crate) fn with_round_offset(mut self, round_offset: u32) -> Self {
-            self.round_offset = round_offset;
-            self
-        }
+    /// Counts the decided leader in `decided_leaders_total`.
+    fn update_metrics(&self, decided_leader: &DecidedLeader, decision: Decision) {
+        let decision_str = match decision {
+            Decision::Direct => "direct",
+            Decision::Upgraded => "upgraded",
+            Decision::Indirect => "indirect",
+        };
+        let status = match decided_leader {
+            DecidedLeader::Commit(_, metastate, _) => {
+                format!("{decision_str}-commit-{metastate}")
+            }
+            DecidedLeader::Skip(..) => format!("{decision_str}-skip"),
+        };
+        let leader_host = &self
+            .context
+            .committee
+            .authority(decided_leader.slot().authority)
+            .hostname;
+        self.context
+            .metrics
+            .node_metrics
+            .decided_leaders_total
+            .with_label_values(&[leader_host, &status])
+            .inc();
+    }
+}
 
-        pub(crate) fn build(self) -> BaseCommitter {
-            let options = BaseCommitterOptions {
-                leader_offset: self.leader_offset,
-                round_offset: self.round_offset,
-            };
-            BaseCommitter::new(
-                self.context.clone(),
-                Arc::new(LeaderSchedule::new(
-                    self.context,
-                    LeaderSwapTable::default(),
-                )),
-                self.dag_state,
-                options,
-            )
-        }
+#[cfg(test)]
+impl Committer {
+    /// A committer with the default leader schedule.
+    pub(crate) fn new_for_test(context: Arc<Context>, dag_state: Arc<RwLock<DagState>>) -> Self {
+        let leader_schedule = Arc::new(LeaderSchedule::new(
+            context.clone(),
+            LeaderSwapTable::default(),
+        ));
+        Self::new(context, leader_schedule, dag_state)
     }
 }

@@ -7,7 +7,7 @@ use iota_sdk_types::{Address as IotaAddress, SignatureScheme, crypto::MultisigCo
 use iota_types::{
     crypto::PublicKey,
     move_public_key::{
-        MovePublicKey, verify_builtin_authenticator_signature, verify_personal_message_signature,
+        BuiltinAuthenticatorSignature, MovePublicKey, verify_personal_message_signature,
     },
 };
 use move_binary_format::errors::{PartialVMError, PartialVMResult};
@@ -177,7 +177,58 @@ pub fn verify_personal_message_signature_impl(
 #[derive(Clone)]
 pub struct PublicKeyVerifyBuiltinAuthenticatorSignatureImplCostParams {
     pub public_key_verify_builtin_authenticator_signature_impl_cost_base: Option<InternalGas>,
+    pub public_key_verify_builtin_authenticator_signature_impl_cost_per_byte: Option<InternalGas>,
+    pub public_key_verify_builtin_authenticator_signature_impl_ed25519_cost: Option<InternalGas>,
+    pub public_key_verify_builtin_authenticator_signature_impl_secp256k1_cost: Option<InternalGas>,
+    pub public_key_verify_builtin_authenticator_signature_impl_secp256r1_cost: Option<InternalGas>,
+    pub public_key_verify_builtin_authenticator_signature_impl_passkey_cost: Option<InternalGas>,
 }
+
+impl PublicKeyVerifyBuiltinAuthenticatorSignatureImplCostParams {
+    /// The cost charged before the signature is decoded: the base, and a cost
+    /// per byte of a signature of `signature_len` bytes.
+    fn decoding_cost(&self, signature_len: usize) -> PartialVMResult<InternalGas> {
+        let cost_base = self
+            .public_key_verify_builtin_authenticator_signature_impl_cost_base
+            .ok_or_else(|| missing_builtin_authenticator_cost("base"))?;
+        let cost_per_byte = self
+            .public_key_verify_builtin_authenticator_signature_impl_cost_per_byte
+            .ok_or_else(|| missing_builtin_authenticator_cost("per byte"))?;
+        Ok(cost_base + cost_per_byte * u64::try_from(signature_len).unwrap_or(u64::MAX).into())
+    }
+
+    /// The cost of checking signatures of `schemes`, one cost per signature by
+    /// its scheme.
+    fn signatures_cost(&self, schemes: &[SignatureScheme]) -> PartialVMResult<InternalGas> {
+        schemes
+            .iter()
+            .try_fold(InternalGas::zero(), |total, scheme| {
+                let cost =
+                    match scheme {
+                        SignatureScheme::Ed25519 => {
+                            self.public_key_verify_builtin_authenticator_signature_impl_ed25519_cost
+                        }
+                        SignatureScheme::Secp256k1 => self
+                            .public_key_verify_builtin_authenticator_signature_impl_secp256k1_cost,
+                        SignatureScheme::Secp256r1 => self
+                            .public_key_verify_builtin_authenticator_signature_impl_secp256r1_cost,
+                        SignatureScheme::PasskeyAuthenticator => {
+                            self.public_key_verify_builtin_authenticator_signature_impl_passkey_cost
+                        }
+                        _ => None,
+                    };
+                cost.map(|cost| total + cost)
+                    .ok_or_else(|| missing_builtin_authenticator_cost(&format!("{scheme:?}")))
+            })
+    }
+}
+
+fn missing_builtin_authenticator_cost(cost: &str) -> PartialVMError {
+    PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR).with_message(format!(
+        "Gas cost {cost} for built-in authenticators not available"
+    ))
+}
+
 /// Implementation of the Move native function
 /// `public_key::verify_builtin_authenticator_signature_impl(public_key: &PublicKey,
 /// signature: &vector<u8>): bool`
@@ -189,6 +240,14 @@ pub struct PublicKeyVerifyBuiltinAuthenticatorSignatureImplCostParams {
 /// `AuthenticationContext`.
 ///
 /// gas cost: public_key_verify_builtin_authenticator_signature_impl_cost_base
+///  + public_key_verify_builtin_authenticator_signature_impl_cost_per_byte * signature length
+///  + for each signature the decoded signature carries, the cost of its scheme:
+///    public_key_verify_builtin_authenticator_signature_impl_{ed25519, secp256k1, secp256r1,
+///    passkey}_cost
+///
+/// The first two are charged before the signature is decoded, and the rest
+/// before it is verified, so a signature that decodes but fails verification
+/// costs what a valid one does.
 pub fn verify_builtin_authenticator_signature_impl(
     context: &mut NativeContext,
     ty_args: Vec<Type>,
@@ -197,37 +256,144 @@ pub fn verify_builtin_authenticator_signature_impl(
     debug_assert!(ty_args.is_empty());
     debug_assert!(args.len() == 2);
 
-    let cost_base = get_extension!(context, NativesCostTable)?
+    let cost_params = get_extension!(context, NativesCostTable)?
         .public_key_verify_builtin_authenticator_signature_impl_cost_params
-        .public_key_verify_builtin_authenticator_signature_impl_cost_base
-        .ok_or_else(|| {
-            PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
-                .with_message("Gas cost for built-in authenticators not available".to_string())
-        })?;
-    native_charge_gas_early_exit!(context, cost_base);
+        .clone();
 
     let signature = pop_arg!(args, VectorRef);
+    let signature_bytes = signature.as_bytes_ref();
+
+    native_charge_gas_early_exit!(context, cost_params.decoding_cost(signature_bytes.len())?);
+
     let public_key: MovePublicKey = utils::from_value(
         pop_arg!(args, StructRef).read_ref()?,
         &MovePublicKey::layout(),
     )?;
 
+    let Ok(builtin_signature) =
+        BuiltinAuthenticatorSignature::decode(&public_key, &signature_bytes)
+    else {
+        return Ok(NativeResult::ok(
+            context.gas_used(),
+            smallvec![Value::bool(false)],
+        ));
+    };
+
+    native_charge_gas_early_exit!(
+        context,
+        cost_params.signatures_cost(&builtin_signature.signature_schemes())?
+    );
+
     let protocol_config = get_extension!(context, ObjectRuntime)?.protocol_config;
 
-    let auth_context = get_extension!(context, AuthenticationContext)?
+    let tx_signing_digest = get_extension!(context, AuthenticationContext)?
         .auth_context
-        .borrow();
+        .borrow_mut()
+        .tx_signing_digest();
 
-    let is_valid = verify_builtin_authenticator_signature(
-        protocol_config,
-        &public_key,
-        &signature.as_bytes_ref(),
-        auth_context.tx_data_bytes(),
-    )
-    .is_ok();
+    let is_valid = builtin_signature
+        .verify(protocol_config, &tx_signing_digest)
+        .is_ok();
 
     Ok(NativeResult::ok(
         context.gas_used(),
         smallvec![Value::bool(is_valid)],
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cost_params() -> PublicKeyVerifyBuiltinAuthenticatorSignatureImplCostParams {
+        PublicKeyVerifyBuiltinAuthenticatorSignatureImplCostParams {
+            public_key_verify_builtin_authenticator_signature_impl_cost_base: Some(500.into()),
+            public_key_verify_builtin_authenticator_signature_impl_cost_per_byte: Some(1.into()),
+            public_key_verify_builtin_authenticator_signature_impl_ed25519_cost: Some(2_600.into()),
+            public_key_verify_builtin_authenticator_signature_impl_secp256k1_cost: Some(
+                2_100.into(),
+            ),
+            public_key_verify_builtin_authenticator_signature_impl_secp256r1_cost: Some(
+                4_900.into(),
+            ),
+            public_key_verify_builtin_authenticator_signature_impl_passkey_cost: Some(5_000.into()),
+        }
+    }
+
+    #[test]
+    fn decoding_cost_is_the_base_plus_the_cost_per_byte() {
+        assert_eq!(
+            cost_params().decoding_cost(0).unwrap(),
+            InternalGas::new(500)
+        );
+        assert_eq!(
+            cost_params().decoding_cost(97).unwrap(),
+            InternalGas::new(500 + 97)
+        );
+    }
+
+    #[test]
+    fn signatures_cost_is_the_sum_of_the_cost_of_each_scheme() {
+        let params = cost_params();
+        assert_eq!(
+            params.signatures_cost(&[SignatureScheme::Ed25519]).unwrap(),
+            InternalGas::new(2_600)
+        );
+        assert_eq!(
+            params
+                .signatures_cost(&[
+                    SignatureScheme::Ed25519,
+                    SignatureScheme::Secp256k1,
+                    SignatureScheme::Secp256r1,
+                    SignatureScheme::PasskeyAuthenticator,
+                ])
+                .unwrap(),
+            InternalGas::new(2_600 + 2_100 + 4_900 + 5_000)
+        );
+        assert_eq!(
+            params
+                .signatures_cost(&[SignatureScheme::Secp256r1; 10])
+                .unwrap(),
+            InternalGas::new(10 * 4_900)
+        );
+    }
+
+    #[test]
+    fn signatures_cost_of_no_signature_is_zero() {
+        assert_eq!(
+            cost_params().signatures_cost(&[]).unwrap(),
+            InternalGas::zero()
+        );
+    }
+
+    #[test]
+    fn signatures_cost_without_the_cost_of_a_scheme_is_an_invariant_violation() {
+        let mut params = cost_params();
+        params.public_key_verify_builtin_authenticator_signature_impl_passkey_cost = None;
+        let error = params
+            .signatures_cost(&[SignatureScheme::PasskeyAuthenticator])
+            .unwrap_err();
+        assert_eq!(
+            error.major_status(),
+            StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR
+        );
+
+        let error = cost_params()
+            .signatures_cost(&[SignatureScheme::Multisig])
+            .unwrap_err();
+        assert_eq!(
+            error.major_status(),
+            StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR
+        );
+    }
+
+    #[test]
+    fn decoding_cost_without_the_cost_per_byte_is_an_invariant_violation() {
+        let mut params = cost_params();
+        params.public_key_verify_builtin_authenticator_signature_impl_cost_per_byte = None;
+        assert_eq!(
+            params.decoding_cost(1).unwrap_err().major_status(),
+            StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR
+        );
+    }
 }

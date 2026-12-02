@@ -304,11 +304,19 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             Introduce the Move native functions that return the nonce of the
 //             transaction and the text a key holder signs to approve attaching
 //             their key to a SmartAccount.
-//             Set the gas costs of those natives on all networks, and of the
-//             built-in Move authenticators in devnet.
+//             Set the gas costs of those natives and of the built-in Move
+//             authenticators on all networks.
 //             Add `tx_context::chain_identifier`, which returns the digest of
 //             the genesis checkpoint, and set the gas cost of its native on
 //             all networks.
+//             Commit a block's transactions once its header is traversed even
+//             if its acknowledgment quorum was reached first, on Mainnet.
+//             Reject plain signatures for the addresses claims make explicit,
+//             in devnet.
+//             The signature check of the built-in Move authenticators charges,
+//             besides its base cost, a cost per byte of the signature before
+//             decoding it, and a cost per signature it carries, by scheme
+//             (Ed25519, Secp256k1, Secp256r1, Passkey), before verifying them.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -903,6 +911,14 @@ struct FeatureFlags {
     // `SmartAccount`; otherwise they abort.
     #[serde(skip_serializing_if = "is_false")]
     enable_smart_accounts: bool,
+
+    // If true, post-consensus validation and admission reject a transaction in
+    // which an address that a `ClaimAccount` made explicit signs with a plain
+    // signature rather than a `MoveAuthenticator`. Once on, it stays on in every
+    // later version, also if claims are turned off, so that a claimed address
+    // never accepts plain signatures again.
+    #[serde(skip_serializing_if = "is_false")]
+    reject_plain_signatures_for_explicit_accounts: bool,
 }
 
 fn is_true(b: &bool) -> bool {
@@ -1817,7 +1833,11 @@ pub struct ProtocolConfig {
     /// `Some` activates execution-worker congestion control, under which
     /// owned-object-only transactions are also scheduled, deferred and shed
     /// by the congestion tracker; `None` disables it. Must be positive when
-    /// set. Requires `enable_pcool_flow`.
+    /// set. Requires `enable_pcool_flow`. A version that sets it where
+    /// `ClaimAccount` is accepted must first make sure that a cancelled claim
+    /// cannot leave its address locked until the epoch ends: either the limit
+    /// never cancels a claim, or the address of a cancelled claim can be
+    /// claimed again in the same epoch.
     max_concurrent_execution_workers: Option<u16>,
 
     /// How many consensus commits back post-consensus validation reads object
@@ -1910,6 +1930,15 @@ pub struct ProtocolConfig {
     // authenticators. It runs only while a built-in authenticator authenticates a
     // transaction.
     public_key_verify_builtin_authenticator_signature_impl_cost_base: Option<u64>,
+    // Cost param for the same native, per byte of the signature. It is charged with the base
+    // cost, before the signature is decoded.
+    public_key_verify_builtin_authenticator_signature_impl_cost_per_byte: Option<u64>,
+    // Cost params for the same native, per signature the decoded signature carries, by its
+    // scheme: one for a single key, and one per member signature for a MultiSig.
+    public_key_verify_builtin_authenticator_signature_impl_ed25519_cost: Option<u64>,
+    public_key_verify_builtin_authenticator_signature_impl_secp256k1_cost: Option<u64>,
+    public_key_verify_builtin_authenticator_signature_impl_secp256r1_cost: Option<u64>,
+    public_key_verify_builtin_authenticator_signature_impl_passkey_cost: Option<u64>,
 
     // Cost param for the Move native function `ed25519::ed25519_validate_pubkey(public_key:
     // &vector<u8>): bool`
@@ -2566,6 +2595,23 @@ impl ProtocolConfig {
                     .is_some(),
                 "enable_builtin_move_authenticators requires public_key_verify_builtin_authenticator_signature_impl_cost_base to be set"
             );
+            assert!(
+                self.public_key_verify_builtin_authenticator_signature_impl_cost_per_byte
+                    .is_some()
+                    && self
+                        .public_key_verify_builtin_authenticator_signature_impl_ed25519_cost
+                        .is_some()
+                    && self
+                        .public_key_verify_builtin_authenticator_signature_impl_secp256k1_cost
+                        .is_some()
+                    && self
+                        .public_key_verify_builtin_authenticator_signature_impl_secp256r1_cost
+                        .is_some()
+                    && self
+                        .public_key_verify_builtin_authenticator_signature_impl_passkey_cost
+                        .is_some(),
+                "enable_builtin_move_authenticators requires the per-byte and per-scheme costs of public_key_verify_builtin_authenticator_signature_impl to be set"
+            );
         }
         enable_builtin_move_authenticators
     }
@@ -2588,6 +2634,26 @@ impl ProtocolConfig {
                 "enable_claim_account_transaction requires claim_account_max_computation_units \
                  and claim_account_storage_bytes_bound to be set"
             );
+            // A claim creates a `SmartAccount`, which aborts while SmartAccounts
+            // are off, and a kept claim that creates no account keeps its
+            // address locked until the epoch ends.
+            assert!(
+                self.enable_smart_accounts(),
+                "enable_claim_account_transaction requires enable_smart_accounts to be set"
+            );
+            // Only post-consensus validation orders two claims of one address,
+            // which share no input, and keeps the second out.
+            assert!(
+                self.enable_pcool_flow(),
+                "enable_claim_account_transaction requires enable_pcool_flow to be set"
+            );
+            // Otherwise the key of a claimed address could still sign for it
+            // with a plain signature instead of through its account.
+            assert!(
+                self.reject_plain_signatures_for_explicit_accounts(),
+                "enable_claim_account_transaction requires \
+                 reject_plain_signatures_for_explicit_accounts to be set"
+            );
         }
         enable_claim_account_transaction
     }
@@ -2599,6 +2665,11 @@ impl ProtocolConfig {
             "enable_smart_accounts requires enable_move_authentication to be set"
         );
         enable_smart_accounts
+    }
+
+    pub fn reject_plain_signatures_for_explicit_accounts(&self) -> bool {
+        self.feature_flags
+            .reject_plain_signatures_for_explicit_accounts
     }
 }
 
@@ -3362,6 +3433,11 @@ impl ProtocolConfig {
 
             // Built-in Move authenticators
             public_key_verify_builtin_authenticator_signature_impl_cost_base: None,
+            public_key_verify_builtin_authenticator_signature_impl_cost_per_byte: None,
+            public_key_verify_builtin_authenticator_signature_impl_ed25519_cost: None,
+            public_key_verify_builtin_authenticator_signature_impl_secp256k1_cost: None,
+            public_key_verify_builtin_authenticator_signature_impl_secp256r1_cost: None,
+            public_key_verify_builtin_authenticator_signature_impl_passkey_cost: None,
 
             ed25519_ed25519_validate_pubkey_cost_base: None,
             ecdsa_k1_secp256k1_validate_pubkey_cost_base: None,
@@ -4226,10 +4302,27 @@ impl ProtocolConfig {
                         // Enable creating smart accounts in devnet only.
                         cfg.feature_flags.enable_smart_accounts = true;
 
-                        // Set the cost for built-in Move authenticators to 0 for now.
-                        cfg.public_key_verify_builtin_authenticator_signature_impl_cost_base =
-                            Some(0);
+                        // Reject plain signatures for the addresses claims make
+                        // explicit.
+                        cfg.feature_flags
+                            .reject_plain_signatures_for_explicit_accounts = true;
                     }
+
+                    // The signature check of the built-in Move authenticators: a base
+                    // and a cost per signature byte before decoding, then a cost per
+                    // signature carried, by its scheme.
+                    cfg.public_key_verify_builtin_authenticator_signature_impl_cost_base =
+                        Some(500);
+                    cfg.public_key_verify_builtin_authenticator_signature_impl_cost_per_byte =
+                        Some(1);
+                    cfg.public_key_verify_builtin_authenticator_signature_impl_ed25519_cost =
+                        Some(2_600);
+                    cfg.public_key_verify_builtin_authenticator_signature_impl_secp256k1_cost =
+                        Some(2_100);
+                    cfg.public_key_verify_builtin_authenticator_signature_impl_secp256r1_cost =
+                        Some(4_900);
+                    cfg.public_key_verify_builtin_authenticator_signature_impl_passkey_cost =
+                        Some(5_000);
 
                     cfg.ed25519_ed25519_validate_pubkey_cost_base = Some(170);
                     cfg.ecdsa_k1_secp256k1_validate_pubkey_cost_base = Some(176);
@@ -4244,6 +4337,12 @@ impl ProtocolConfig {
                     cfg.tx_context_chain_identifier_cost_base = Some(30);
                     cfg.tx_context_tx_nonce_cost_base = Some(30);
                     cfg.smart_account_builtin_authenticator_key_proof_message_cost_base = Some(52);
+
+                    // Commit a block's transactions once its header is
+                    // traversed, also when their acknowledgment quorum came
+                    // first.
+                    cfg.feature_flags
+                        .consensus_commit_transactions_once_traversed = true;
                 }
                 // Use this template when making changes:
                 //
@@ -4733,6 +4832,11 @@ impl ProtocolConfig {
     pub fn set_enable_smart_accounts_for_testing(&mut self, val: bool) {
         self.feature_flags.enable_smart_accounts = val;
     }
+
+    pub fn set_reject_plain_signatures_for_explicit_accounts_for_testing(&mut self, val: bool) {
+        self.feature_flags
+            .reject_plain_signatures_for_explicit_accounts = val;
+    }
 }
 
 type OverrideFn = dyn Fn(ProtocolVersion, ProtocolConfig) -> ProtocolConfig + Send + Sync;
@@ -4863,7 +4967,7 @@ mod test {
                 let config = ProtocolConfig::get_for_version(ProtocolVersion::new(version), chain);
                 assert_eq!(
                     config.consensus_commit_transactions_once_traversed(),
-                    version >= 41 && chain != Chain::Mainnet,
+                    version >= if chain == Chain::Mainnet { 42 } else { 41 },
                     "unexpected activation for {chain:?} at version {version}"
                 );
             }
@@ -5383,5 +5487,172 @@ mod test {
             check_limit!(2550000u64, high),
             LimitThresholdCrossed::Hard(2550000, 10000)
         ));
+    }
+
+    /// Every version and chain that accepts `ClaimAccount` runs the P-COOL
+    /// flow, whose post-consensus validation is what keeps a second claim of
+    /// an address from being kept.
+    #[test]
+    fn every_version_with_claim_account_runs_the_pcool_flow() {
+        for chain in [Chain::Unknown, Chain::Mainnet, Chain::Testnet] {
+            for version in MIN_PROTOCOL_VERSION..=MAX_PROTOCOL_VERSION {
+                let config = ProtocolConfig::get_for_version(ProtocolVersion::new(version), chain);
+                assert!(
+                    !config.enable_claim_account_transaction() || config.enable_pcool_flow(),
+                    "version {version} on {chain:?} accepts ClaimAccount without the P-COOL flow"
+                );
+            }
+        }
+    }
+
+    /// No version and chain accepts `ClaimAccount` together with the execution
+    /// worker limit, and every one that accepts it sets the costs of the
+    /// natives the claim calls. A claim has no shared input, so only that limit
+    /// can defer or cancel it, and a kept claim that does not create its
+    /// account would leave the address unable to claim again or to sign with a
+    /// plain signature until the epoch ends. Overrides in tests are not
+    /// covered.
+    #[test]
+    fn every_kept_claim_account_can_execute() {
+        for chain in [Chain::Unknown, Chain::Mainnet, Chain::Testnet] {
+            for version in MIN_PROTOCOL_VERSION..=MAX_PROTOCOL_VERSION {
+                let config = ProtocolConfig::get_for_version(ProtocolVersion::new(version), chain);
+                if !config.enable_claim_account_transaction() {
+                    continue;
+                }
+                assert!(
+                    config.concurrent_execution_workers().is_none(),
+                    "version {version} on {chain:?} accepts ClaimAccount with an execution \
+                     worker limit, which can cancel a kept claim"
+                );
+                for (name, cost) in [
+                    (
+                        "ed25519_ed25519_validate_pubkey_cost_base",
+                        config.ed25519_ed25519_validate_pubkey_cost_base_as_option(),
+                    ),
+                    (
+                        "ecdsa_k1_secp256k1_validate_pubkey_cost_base",
+                        config.ecdsa_k1_secp256k1_validate_pubkey_cost_base_as_option(),
+                    ),
+                    (
+                        "ecdsa_r1_secp256r1_validate_pubkey_cost_base",
+                        config.ecdsa_r1_secp256r1_validate_pubkey_cost_base_as_option(),
+                    ),
+                    (
+                        "multisig_multisig_validate_pubkey_cost_base",
+                        config.multisig_multisig_validate_pubkey_cost_base_as_option(),
+                    ),
+                    (
+                        "public_key_to_iota_address_impl_cost_base",
+                        config.public_key_to_iota_address_impl_cost_base_as_option(),
+                    ),
+                ] {
+                    assert!(
+                        cost.is_some(),
+                        "version {version} on {chain:?} accepts ClaimAccount without {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every version and chain that accepts `ClaimAccount` rejects plain
+    /// signatures for the addresses claims make explicit, and once a version
+    /// rejects them, every later version does too, whether or not it still
+    /// accepts claims. Otherwise a claimed address would accept plain
+    /// signatures again.
+    #[test]
+    fn plain_signatures_for_explicit_accounts_stay_rejected() {
+        for chain in [Chain::Unknown, Chain::Mainnet, Chain::Testnet] {
+            let mut rejected_since = None;
+            for version in MIN_PROTOCOL_VERSION..=MAX_PROTOCOL_VERSION {
+                let config = ProtocolConfig::get_for_version(ProtocolVersion::new(version), chain);
+                let rejects = config.reject_plain_signatures_for_explicit_accounts();
+                assert!(
+                    !config.enable_claim_account_transaction() || rejects,
+                    "version {version} on {chain:?} accepts ClaimAccount but not the rule \
+                     that rejects plain signatures for claimed addresses"
+                );
+                if let Some(since) = rejected_since {
+                    assert!(
+                        rejects,
+                        "version {version} on {chain:?} accepts plain signatures for claimed \
+                         addresses again, although version {since} rejected them"
+                    );
+                } else if rejects {
+                    rejected_since = Some(version);
+                }
+            }
+        }
+    }
+
+    /// Every version and chain that accepts `ClaimAccount` has the built-in
+    /// Move authenticators on, and so does every later version, whether or not
+    /// it still accepts claims. A claimed account authenticates with them and
+    /// its address accepts no plain signature, so without them it could not
+    /// send a transaction, not even the one that rotates its authenticator.
+    #[test]
+    fn builtin_move_authenticators_stay_enabled_after_claims() {
+        for chain in [Chain::Unknown, Chain::Mainnet, Chain::Testnet] {
+            let mut claims_since = None;
+            for version in MIN_PROTOCOL_VERSION..=MAX_PROTOCOL_VERSION {
+                let config = ProtocolConfig::get_for_version(ProtocolVersion::new(version), chain);
+                if claims_since.is_none() && config.enable_claim_account_transaction() {
+                    claims_since = Some(version);
+                }
+                if let Some(since) = claims_since {
+                    assert!(
+                        config.enable_builtin_move_authenticators(),
+                        "version {version} on {chain:?} turns the built-in Move authenticators \
+                         off, although version {since} accepted ClaimAccount"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A claim creates a `SmartAccount`, so a configuration that accepts claims
+    /// with SmartAccounts off is rejected.
+    #[test]
+    #[should_panic(
+        expected = "enable_claim_account_transaction requires enable_smart_accounts to be set"
+    )]
+    fn claim_account_without_smart_accounts_is_rejected() {
+        let mut config = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+        config.set_claim_account_max_computation_units_for_testing(5_000);
+        config.set_claim_account_storage_bytes_bound_for_testing(2_000);
+        config.set_enable_claim_account_transaction_for_testing(true);
+        config.set_enable_smart_accounts_for_testing(false);
+        config.enable_claim_account_transaction();
+    }
+
+    /// Only post-consensus validation keeps a second claim of an address out,
+    /// so a configuration that accepts claims with the P-COOL flow off is
+    /// rejected.
+    #[test]
+    #[should_panic(
+        expected = "enable_claim_account_transaction requires enable_pcool_flow to be set"
+    )]
+    fn claim_account_without_pcool_flow_is_rejected() {
+        let mut config = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+        config.set_claim_account_max_computation_units_for_testing(5_000);
+        config.set_claim_account_storage_bytes_bound_for_testing(2_000);
+        config.set_enable_claim_account_transaction_for_testing(true);
+        config.set_enable_pcool_flow_for_testing(false);
+        config.enable_claim_account_transaction();
+    }
+
+    /// A claimed address accepts no plain signature, so a configuration that
+    /// accepts claims without `reject_plain_signatures_for_explicit_accounts`
+    /// is rejected.
+    #[test]
+    #[should_panic(expected = "requires reject_plain_signatures_for_explicit_accounts to be set")]
+    fn claim_account_without_rejecting_plain_signatures_is_rejected() {
+        let mut config = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+        config.set_claim_account_max_computation_units_for_testing(5_000);
+        config.set_claim_account_storage_bytes_bound_for_testing(2_000);
+        config.set_enable_claim_account_transaction_for_testing(true);
+        config.set_reject_plain_signatures_for_explicit_accounts_for_testing(false);
+        config.enable_claim_account_transaction();
     }
 }
