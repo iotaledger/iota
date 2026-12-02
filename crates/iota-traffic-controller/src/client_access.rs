@@ -332,32 +332,41 @@ impl Blocklist {
 
     /// Drops the blocks of `client`, as a direct client and as one that
     /// reached this node through a fullnode, and returns whether it had one in
-    /// force. Logs the unblock line for a direct block whose block line was
-    /// logged.
+    /// force. Logs the unblock line, also when the node holds no block for
+    /// `client`: a firewall ban from a block line outlives a restart of the
+    /// node, and a firewall ignores the unban of an address that it does not
+    /// ban.
     fn unblock(&self, client: IpAddr) -> bool {
         let _log_lines = self.log_lines.lock();
         let now = SystemTime::now();
-        let mut in_force = self.unblock_direct_client(client, now);
+        let mut in_force = self
+            .drop_direct_block(client)
+            .is_some_and(|block| now < block.expiration);
         if let Some((_, block)) = self.proxied_clients.remove(&client) {
             self.metrics.proxy_ip_blocklist_len.dec();
             in_force |= now < block.expiration;
         }
+        log_unblock(client, self.ipv6_prefix_len);
         in_force
     }
 
-    /// Drops the block of the direct client `client`, and returns whether it
-    /// was in force at `now`. Logs the unblock line for a block whose block
-    /// line was logged. Call it with `log_lines` held.
-    fn unblock_direct_client(&self, client: IpAddr, now: SystemTime) -> bool {
-        let Some((_, block)) = self.clients.remove(&client) else {
-            return false;
-        };
-        self.metrics.connection_ip_blocklist_len.dec();
-        let in_force = now < block.expiration;
-        if in_force && block.logged_until.is_some() {
+    /// Drops the block of the direct client `client`, and logs the unblock
+    /// line when the block was in force at `now` and its block line was
+    /// logged. Call it with `log_lines` held.
+    fn unblock_direct_client(&self, client: IpAddr, now: SystemTime) {
+        if self
+            .drop_direct_block(client)
+            .is_some_and(|block| now < block.expiration && block.logged_until.is_some())
+        {
             log_unblock(client, self.ipv6_prefix_len);
         }
-        in_force
+    }
+
+    /// Drops the block of the direct client `client`, and returns it.
+    fn drop_direct_block(&self, client: IpAddr) -> Option<Block> {
+        let (_, block) = self.clients.remove(&client)?;
+        self.metrics.connection_ip_blocklist_len.dec();
+        Some(block)
     }
 
     /// Drops the block of each direct client that an allow rule of `rules`
