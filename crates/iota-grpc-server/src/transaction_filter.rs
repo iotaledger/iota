@@ -858,6 +858,21 @@ mod tests {
     }
 
     #[test]
+    fn test_every_proto_transaction_kind_converts_with_its_number() {
+        for value in 0..256_i32 {
+            let Ok(proto_kind) = proto_filter::TransactionKind::try_from(value) else {
+                continue;
+            };
+            let kind = TransactionKind::try_from(proto_kind)
+                .unwrap_or_else(|error| panic!("{proto_kind:?} does not convert: {error}"));
+            assert_eq!(
+                kind as i32, value,
+                "{proto_kind:?} converts to another number"
+            );
+        }
+    }
+
+    #[test]
     fn test_proto_claim_account_kind_matches_claims_only() {
         let mut kinds = proto_filter::TransactionKindsFilter::default();
         kinds.kinds = vec![proto_filter::TransactionKind::ClaimAccount as i32];
