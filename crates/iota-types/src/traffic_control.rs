@@ -322,7 +322,17 @@ pub struct TrafficControlStatus {
     /// The clients with a block in force, as direct clients, as clients that
     /// reached the node through a fullnode, or as both.
     pub blocked_clients: usize,
-    pub simulation_gas_limit: Option<SimulationGasLimitConfig>,
+    pub simulation_gas_limit: Option<SimulationGasLimitStatus>,
+}
+
+/// The simulation gas limit in force, as the admin API reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SimulationGasLimitStatus {
+    /// How much gas a client's balance refills by each second.
+    pub gas_per_sec: u64,
+    /// The largest balance a client can save up: the computation limit of one
+    /// transaction when the configured `burst-gas` is lower.
+    pub burst_gas: u64,
 }
 
 /// A client on the blocklist. `client` is an IP address, or an IPv6 prefix
