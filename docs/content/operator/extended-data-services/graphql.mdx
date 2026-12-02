@@ -229,6 +229,12 @@ The `[limits]` table controls how heavy a single query can be.
 | `max-subscription-recovery-checkpoints` | `20000` | Maximum number of checkpoints a subscription replays from the database when resuming from `startAfter`. An older item is rejected. |
 | `max-active-subscriptions` | `1000` | Maximum number of subscriptions active at the same time across all connections. |
 
+:::note
+
+Use the default values in the table for `max-query-depth` and `max-query-nodes` as the minimum values. With lower values, the server can reject the standard introspection query (for example, from GraphiQL).
+
+:::
+
 ### TOML — other tables
 
 | Key                                  | Default                  | Description                                                                                |

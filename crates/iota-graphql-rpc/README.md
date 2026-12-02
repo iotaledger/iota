@@ -78,7 +78,7 @@ An example `.toml` configuration could look like this:
 
 ```toml
 [limits]
-max-query-depth = 15
+max-query-depth = 20
 max-query-nodes = 500
 max-output-nodes = 100000
 max-query-payload-size = 5000
@@ -94,6 +94,8 @@ max-move-value-depth = 128
 [background-tasks]
 watermark-update-ms = 500
 ```
+
+Use the default values for `max-query-depth` (20) and `max-query-nodes` (300) as the minimum values. With lower values, the server can reject the standard introspection query (for example, from GraphiQL).
 
 See [ServiceConfig](src/config.rs) for more available service options.
 
