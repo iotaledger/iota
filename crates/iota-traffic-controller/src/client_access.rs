@@ -1039,7 +1039,10 @@ impl ClientAccessManager {
             return (RequestClient::Own(None), ClientAccess::Limited);
         }
         self.metrics.requests_blocked_at_protocol.inc();
-        (RequestClient::Own(Some(forwarder)), ClientAccess::Refused)
+        (
+            RequestClient::Own(Some(forwarder)),
+            ClientAccess::RefusedForwarderNamingNoUser,
+        )
     }
 
     /// Whether to serve a request in which `forwarder` names `user`, under
@@ -2163,7 +2166,10 @@ mod tests {
         ] {
             assert_eq!(
                 manager.resolve_forwarded_client_and_check(ip("10.0.0.5"), &[header]),
-                (RequestClient::Own(ip("10.0.0.5")), ClientAccess::Refused)
+                (
+                    RequestClient::Own(ip("10.0.0.5")),
+                    ClientAccess::RefusedForwarderNamingNoUser
+                )
             );
         }
         // A repeated header names no single user.
@@ -2172,7 +2178,10 @@ mod tests {
                 ip("10.0.0.5"),
                 &[b"198.51.100.7", b"198.51.100.8"]
             ),
-            (RequestClient::Own(ip("10.0.0.5")), ClientAccess::Refused)
+            (
+                RequestClient::Own(ip("10.0.0.5")),
+                ClientAccess::RefusedForwarderNamingNoUser
+            )
         );
         assert_eq!(manager.metrics.forwarded_requests.get(), 0);
         // The request with no header is not counted.
@@ -2239,7 +2248,10 @@ mod tests {
             let (request, warnings) = client_and_warnings(&manager, "10.0.0.5", forwarded);
             assert_eq!(
                 request,
-                (RequestClient::Own(ip("10.0.0.5")), ClientAccess::Refused)
+                (
+                    RequestClient::Own(ip("10.0.0.5")),
+                    ClientAccess::RefusedForwarderNamingNoUser
+                )
             );
             let [warning] = warnings.try_into().unwrap();
             assert!(
@@ -2267,7 +2279,10 @@ mod tests {
             let (request, warnings) = forwarded_client_and_warnings(&manager, "10.0.0.5", user);
             assert_eq!(
                 request,
-                (RequestClient::Own(ip("10.0.0.5")), ClientAccess::Refused),
+                (
+                    RequestClient::Own(ip("10.0.0.5")),
+                    ClientAccess::RefusedForwarderNamingNoUser
+                ),
                 "{user}"
             );
             let [warning] = warnings.try_into().unwrap();
@@ -2308,7 +2323,10 @@ mod tests {
         // node refuses the request.
         assert_eq!(
             manager.resolve_forwarded_client_and_check(ip("::1"), &[b"127.0.0.1"]),
-            (RequestClient::Own(ip("::1")), ClientAccess::Refused)
+            (
+                RequestClient::Own(ip("::1")),
+                ClientAccess::RefusedForwarderNamingNoUser
+            )
         );
     }
 
@@ -2724,7 +2742,10 @@ mod tests {
                 for forwarded in HEADERS_NAMING_NO_USER {
                     assert_eq!(
                         manager.resolve_forwarded_client_and_check(ip("127.0.0.1"), forwarded),
-                        (RequestClient::Own(ip("127.0.0.1")), ClientAccess::Refused),
+                        (
+                            RequestClient::Own(ip("127.0.0.1")),
+                            ClientAccess::RefusedForwarderNamingNoUser
+                        ),
                         "{allow:?} {default:?} {forwarded:?}"
                     );
                 }
