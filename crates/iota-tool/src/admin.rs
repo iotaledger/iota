@@ -838,10 +838,12 @@ impl AdminClient {
             .await
             .with_context(|| self.no_answer())?;
         let response = require_success(response).await?;
-        response
-            .json()
-            .await
-            .with_context(|| format!("cannot read the answer of the node to {path}"))
+        response.json().await.with_context(|| {
+            format!(
+                "cannot read the answer of the node to {path}; use the iota-tool of the same \
+                     version as the node"
+            )
+        })
     }
 
     /// Sends a change with `method`, and returns what the node answers.
@@ -1537,9 +1539,10 @@ mod tests {
             .get::<serde_json::Value>("/text", &())
             .await
             .unwrap_err();
-        assert!(
-            text.to_string().contains("cannot read the answer"),
-            "{text}"
+        assert_eq!(
+            text.to_string(),
+            "cannot read the answer of the node to /text; use the iota-tool of the same version \
+             as the node"
         );
         // Nothing listens on port 1.
         let down = AdminClient::new("127.0.0.1:1")
