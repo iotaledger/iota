@@ -317,6 +317,8 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             besides its base cost, a cost per byte of the signature before
 //             decoding it, and a cost per signature it carries, by scheme
 //             (Ed25519, Secp256k1, Secp256r1, Passkey), before verifying them.
+//             Bump the scorer version to 3 on devnet: it also counts rounds
+//             without a committed header and scores at the EndOfPublish quorum.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -4323,6 +4325,11 @@ impl ProtocolConfig {
                         // explicit.
                         cfg.feature_flags
                             .reject_plain_signatures_for_explicit_accounts = true;
+
+                        // Gaps of 60 or more rounds without a committed header
+                        // count in full as absences.
+                        cfg.scorer_version = Some(3);
+                        cfg.consensus_absent_rounds_min_gap = Some(60);
                     }
 
                     // The signature check of the built-in Move authenticators: a base
@@ -5224,6 +5231,7 @@ mod test {
     fn scorer_version_3_without_absences_is_rejected() {
         let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
             config.set_scorer_version_for_testing(3);
+            config.disable_consensus_absent_rounds_min_gap_for_testing();
             config
         });
         let _ = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);

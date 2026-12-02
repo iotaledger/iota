@@ -1910,9 +1910,7 @@ async fn test_validator_scores_reach_their_validator_after_join() {
     // Joining takes two epochs: activation first, committee membership once
     // the new validator has announced its capabilities.
     test_cluster.force_new_epoch().await;
-    test_cluster.wait_for_epoch_all_nodes(1).await;
     test_cluster.force_new_epoch().await;
-    test_cluster.wait_for_epoch_all_nodes(2).await;
 
     let (consensus_order, move_order) = new_validator_handle.with(|node| {
         let epoch_store = node.state().epoch_store_for_testing();
@@ -1946,34 +1944,73 @@ async fn test_validator_scores_reach_their_validator_after_join() {
         "the newcomer's key must not sort last, or both orders coincide"
     );
 
-    // Give the newcomer a zero score on every validator the way real reports
-    // would: each committee member reports one equivocation at the newcomer's
-    // consensus index. Equivocation is the major metric, so the score is 0.
     let handles = test_cluster.swarm.validator_node_handles();
+    assert_eq!(handles.len(), committee_size);
+
+    // A second zero would hide the newcomer's.
+    test_cluster
+        .wait_for_committed_header_of_each_committee_member(2)
+        .await;
+
+    // Give the newcomer a zero score on every validator the way real reports
+    // would: each committee member reports three equivocations at the
+    // newcomer's consensus index, more than any scorer version lets through.
+    let epoch_stores: Vec<_> = handles
+        .iter()
+        .map(|handle| {
+            handle.with(|node| {
+                let epoch_store = node.state().epoch_store_for_testing().clone();
+                assert_eq!(epoch_store.epoch(), 2);
+                let committee = epoch_store.committee().clone();
+                let scorer_version = epoch_store.protocol_config().scorer_version_as_option();
+                for reporter in committee.names() {
+                    let report = equivocation_report(
+                        *reporter,
+                        committee_size,
+                        newcomer_index,
+                        scorer_version,
+                    );
+                    epoch_store.process_misbehavior_report_for_testing(
+                        committee.authority_index(reporter).unwrap(),
+                        &report,
+                    );
+                }
+                epoch_store
+            })
+        })
+        .collect();
+
+    test_cluster.force_new_epoch().await;
+
+    // Scorer 3 fixes the scores only when EndOfPublish reaches a quorum, so
+    // read them once the epoch has ended, from the validators that built its
+    // last checkpoint: building it needs those scores. A validator that synced
+    // it instead may never have reached that commit.
     let mut scoreboard: Option<Vec<u64>> = None;
-    for handle in &handles {
-        let scores = handle.with(|node| {
-            let epoch_store = node.state().epoch_store_for_testing();
-            assert_eq!(epoch_store.epoch(), 2);
-            let committee = epoch_store.committee().clone();
-            let scorer_version = epoch_store.protocol_config().scorer_version_as_option();
-            for reporter in committee.names() {
-                let report =
-                    equivocation_report(*reporter, committee_size, newcomer_index, scorer_version);
-                epoch_store.process_misbehavior_report_for_testing(
-                    committee.authority_index(reporter).unwrap(),
-                    &report,
-                );
-            }
-            epoch_store.current_scores_for_testing()
+    for (handle, epoch_store) in handles.iter().zip(&epoch_stores) {
+        let built_last_checkpoint = handle.with(|node| {
+            let state = node.state();
+            let store = state.get_checkpoint_store();
+            store
+                .get_epoch_last_checkpoint_seq_number(2)
+                .unwrap()
+                .is_some_and(|last| {
+                    store
+                        .get_locally_computed_checkpoint(last)
+                        .unwrap()
+                        .is_some()
+                })
         });
+        if !built_last_checkpoint {
+            continue;
+        }
+        let scores = epoch_store.current_scores_for_testing();
         match &scoreboard {
             None => scoreboard = Some(scores),
             Some(previous) => assert_eq!(previous, &scores, "validators disagree on scores"),
         }
     }
-    assert_eq!(handles.len(), committee_size);
-    let scoreboard = scoreboard.unwrap();
+    let scoreboard = scoreboard.expect("a validator must have built the epoch's last checkpoint");
     for (index, score) in scoreboard.iter().enumerate() {
         assert_eq!(
             *score == 0,
@@ -1981,9 +2018,6 @@ async fn test_validator_scores_reach_their_validator_after_join() {
             "scoreboard {scoreboard:?} must be zero only at the newcomer's index {newcomer_index}"
         );
     }
-
-    test_cluster.force_new_epoch().await;
-    test_cluster.wait_for_epoch_all_nodes(3).await;
 
     let published = validator_epoch_scores(&test_cluster, 3).await;
     assert_eq!(
@@ -2033,8 +2067,8 @@ fn authority_key_pair_sorting_first<R: rand::CryptoRng>(rng: &mut R) -> Authorit
     }
 }
 
-/// A report from `reporter` that observes one equivocation by the authority at
-/// consensus index `offender` and nothing else, in the wire format of
+/// A report from `reporter` that observes three equivocations by the authority
+/// at consensus index `offender` and nothing else, in the wire format of
 /// `scorer_version`.
 fn equivocation_report(
     reporter: AuthorityName,
@@ -2044,7 +2078,7 @@ fn equivocation_report(
 ) -> VersionedMisbehaviorReport {
     let zeros = || vec![0; committee_size];
     let mut equivocations = zeros();
-    equivocations[offender] = 1;
+    equivocations[offender] = 3;
     match scorer_version {
         Some(2) | Some(3) => VersionedMisbehaviorReport::new_v2(
             reporter,

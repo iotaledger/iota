@@ -1536,7 +1536,9 @@
                 "config_read_setting_impl_cost_per_byte": {
                   "u64": "40"
                 },
-                "consensus_absent_rounds_min_gap": null,
+                "consensus_absent_rounds_min_gap": {
+                  "u64": "60"
+                },
                 "consensus_bad_nodes_stake_threshold": {
                   "u64": "20"
                 },
@@ -2234,7 +2236,7 @@
                   "u64": "10000"
                 },
                 "scorer_version": {
-                  "u16": "2"
+                  "u16": "3"
                 },
                 "smart_account_builtin_authenticator_key_proof_message_cost_base": {
                   "u64": "52"
