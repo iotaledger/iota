@@ -1163,7 +1163,7 @@ mod tests {
         next.run(request).await
     }
 
-    /// Starts the real traffic control routes of a node that runs
+    /// Starts the real traffic control routes of a validator that runs
     /// `policy_config`, with one more route, `/text`, that answers text that
     /// is not JSON.
     async fn start_admin_server(policy_config: PolicyConfig) -> AdminServer {
@@ -1171,6 +1171,22 @@ mod tests {
             .with_policy_config(policy_config)
             .build()
             .await;
+        serve_traffic_control_routes(state).await
+    }
+
+    /// As [`start_admin_server`], for a fullnode.
+    async fn start_fullnode_admin_server(policy_config: PolicyConfig) -> AdminServer {
+        let state = TestAuthorityBuilder::new()
+            .with_policy_config(policy_config)
+            .as_fullnode()
+            .build()
+            .await;
+        serve_traffic_control_routes(state).await
+    }
+
+    /// Serves the real traffic control routes of `state`, with one more
+    /// route, `/text`, that answers text that is not JSON.
+    async fn serve_traffic_control_routes(state: Arc<AuthorityState>) -> AdminServer {
         let requests = Requests::default();
         let router = traffic_control_router(state.clone())
             .route("/text", get(|| async { "not JSON" }))
@@ -1302,7 +1318,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_passes_each_setting_to_the_node() {
-        let node = start_admin_server(policy()).await;
+        let node = start_fullnode_admin_server(policy()).await;
         run(
             &node.url,
             &[
@@ -1353,33 +1369,44 @@ mod tests {
             }
         );
 
-        // The test node is a validator, which refuses the simulation gas
-        // settings, so the request shows how set passes them.
-        let error = run(
-            &node.url,
-            &[
-                "traffic-control",
-                "set",
-                "--simulation-gas-per-sec",
-                "1000001",
-                "--simulation-burst-gas",
-                "20000001",
-            ],
-        )
-        .await
-        .err()
-        .unwrap()
-        .to_string();
-        assert!(
-            error.starts_with("the node answered 400 Bad Request: "),
-            "{error}"
-        );
-        assert!(error.contains("validators serve no simulations"), "{error}");
+        // A validator refuses the simulation gas settings and the response
+        // limits, so these requests show how set passes them.
+        let validator = start_admin_server(policy()).await;
+        for (settings, query, refusal) in [
+            (
+                [
+                    "--simulation-gas-per-sec",
+                    "1000001",
+                    "--simulation-burst-gas",
+                    "20000001",
+                ]
+                .as_slice(),
+                "simulation_gas_per_sec=1000001&simulation_burst_gas=20000001",
+                "validators serve no simulations",
+            ),
+            (
+                ["--response-items-threshold", "1001"].as_slice(),
+                "response_items_threshold=1001",
+                "validators serve none of the reads that these limits count",
+            ),
+        ] {
+            let args = [["traffic-control", "set"].as_slice(), settings].concat();
+            let error = run(&validator.url, &args).await.err().unwrap().to_string();
+            assert!(
+                error.starts_with("the node answered 400 Bad Request: "),
+                "{error}"
+            );
+            assert!(error.contains(refusal), "{error}");
+            assert_eq!(
+                validator.requests().last().unwrap(),
+                &format!("POST /traffic-control?{query}")
+            );
+        }
+        let status = validator.status();
         assert_eq!(
-            node.requests().last().unwrap(),
-            "POST /traffic-control?simulation_gas_per_sec=1000001&simulation_burst_gas=20000001"
+            (status.simulation_gas_limit, status.response_items_threshold),
+            (None, None)
         );
-        assert_eq!(node.status().simulation_gas_limit, None);
     }
 
     #[tokio::test]
@@ -2274,7 +2301,7 @@ mod tests {
             panic!("the spam policy rate limits");
         };
         spam.rendered_fields_threshold = Some(3000);
-        let node = start_admin_server(started_with).await;
+        let node = start_fullnode_admin_server(started_with).await;
         run(
             &node.url,
             &[
