@@ -2342,6 +2342,44 @@ mod tests {
         assert_eq!(listed.reason, BlockReason::Spam);
     }
 
+    /// The block line that dry run going off logs gives the reason that the
+    /// listing gives: `manual` for a manual block that a breach extended
+    /// under dry run.
+    #[tokio::test]
+    async fn dry_run_going_off_logs_a_manual_block_that_a_breach_extended_as_manual() {
+        for (manual_target, breaching, key) in [
+            ("10.0.0.1", CLIENT, "10.0.0.1"),
+            (
+                "2001:db8:1:2::5",
+                address("2001:db8:1:2::9"),
+                "2001:db8:1:2::/64",
+            ),
+        ] {
+            let controller =
+                TrafficController::init_for_test(policy_config(true, PolicyKind::Spam));
+            let log = capture_plain(|| {
+                controller.block_client_manually(manual_target, 60).unwrap();
+                // The breach extends the block to the connection TTL, 120 seconds.
+                breach_of(&controller, breaching);
+                set_dry_run(&controller, false);
+            });
+            let [listed] = controller.blocklist(10).clients.try_into().unwrap();
+            assert_eq!(
+                (listed.client.as_str(), listed.reason),
+                (key, BlockReason::Manual)
+            );
+            assert!((119..=120).contains(&listed.seconds_left), "{listed:?}");
+            let [line] = log.block_lines().try_into().unwrap();
+            let (_, ttl_secs) = line
+                .split_once(&format!(
+                    "client_blocked client={key} reason=manual ttl_secs="
+                ))
+                .unwrap_or_else(|| panic!("{line}"));
+            assert!(["119", "120"].contains(&ttl_secs), "{line}");
+            assert!(controller.check(&Some(breaching), &None).is_err());
+        }
+    }
+
     /// Sets dry run through the admin API.
     fn set_dry_run(controller: &TrafficController, dry_run: bool) {
         controller
