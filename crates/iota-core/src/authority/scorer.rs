@@ -116,12 +116,17 @@ impl Scoreboard {
         self.final_scores.store(Some(Arc::new(scores)));
     }
 
+    /// The final scores, once computed.
+    pub(crate) fn final_scores(&self) -> Option<Arc<Vec<u64>>> {
+        self.final_scores.load_full()
+    }
+
     /// The latest published scores: the entry at position `i` is the score of
     /// the authority whose [`Committee::authority_index()`] is `i`.
     ///
     /// [`Committee::authority_index()`]: iota_types::committee::Committee::authority_index
     pub(crate) fn current_scores(&self) -> Vec<u64> {
-        match self.final_scores.load_full() {
+        match self.final_scores() {
             Some(scores) => scores.as_ref().clone(),
             None => self.current_scores.load().as_ref().clone(),
         }
