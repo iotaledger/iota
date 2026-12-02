@@ -211,6 +211,22 @@ pub fn account_authenticator(account: ObjectReference, call_args: Vec<CallArg>) 
     )
 }
 
+/// Returns `tx`, sent by `account`, authenticated by the built-in
+/// authenticator with `key`'s signature.
+pub fn account_signed_tx(
+    account: ObjectReference,
+    key: &SimpleKeypair,
+    tx: Transaction,
+) -> TransactionEnvelope {
+    let signature: SimpleSignature = key.sign(&tx.signing_digest());
+    let signature = UserSignature::Simple(signature).to_bytes();
+    let authenticator = account_authenticator(
+        account,
+        vec![CallArg::Pure(bcs::to_bytes(&signature).unwrap())],
+    );
+    TransactionEnvelope::from_user_sig_data(tx, vec![authenticator])
+}
+
 /// Executes `tx`, sent by `account` and authenticated by the built-in
 /// authenticator with `key`'s signature, and returns its effects.
 pub async fn execute_from_account(
@@ -219,17 +235,8 @@ pub async fn execute_from_account(
     key: &SimpleKeypair,
     tx: Transaction,
 ) -> TransactionEffects {
-    let signature: SimpleSignature = key.sign(&tx.signing_digest());
-    let signature = UserSignature::Simple(signature).to_bytes();
-    let authenticator = account_authenticator(
-        account,
-        vec![CallArg::Pure(bcs::to_bytes(&signature).unwrap())],
-    );
     cluster
-        .execute_transaction(TransactionEnvelope::from_user_sig_data(
-            tx,
-            vec![authenticator],
-        ))
+        .execute_transaction(account_signed_tx(account, key, tx))
         .await
 }
 
@@ -250,20 +257,16 @@ pub async fn send_from_account(
     execute_from_account(cluster, account, key, tx).await
 }
 
-/// Replaces the key of `account`, `account_key`, with `new_key` through
-/// `rotate_public_key`, with `new_key`'s proof, and returns the effects.
-pub async fn rotate_public_key(
-    cluster: &TestCluster,
+/// Returns the transaction of `account` that replaces its key with `new_key`
+/// through `rotate_public_key`, with `new_key`'s proof, paid with `gas`.
+pub fn rotate_public_key_tx(
     chain_identifier: &[u8; 32],
     account: ObjectReference,
-    account_key: &SimpleKeypair,
+    gas: ObjectReference,
+    rgp: u64,
     new_key: &SimpleKeypair,
-) -> TransactionEffects {
+) -> Transaction {
     let sender = Address::from(account.object_id);
-    let rgp = cluster.get_reference_gas_price().await;
-    let gas = cluster
-        .fund_address_and_return_gas(rgp, Some(20_000_000_000), sender)
-        .await;
     let tx = |proof| {
         let mut builder = ProgrammableTransactionBuilder::new();
         let arguments = vec![
@@ -296,26 +299,39 @@ pub async fn rotate_public_key(
             .expect("a transaction with a gas coin has a nonce"),
         VALID_UNTIL_EPOCH,
     );
-    let tx = tx(sign_personal_message(new_key, &message));
+    tx(sign_personal_message(new_key, &message))
+}
+
+/// Replaces the key of `account`, `account_key`, with `new_key` through
+/// `rotate_public_key`, with `new_key`'s proof, and returns the effects.
+pub async fn rotate_public_key(
+    cluster: &TestCluster,
+    chain_identifier: &[u8; 32],
+    account: ObjectReference,
+    account_key: &SimpleKeypair,
+    new_key: &SimpleKeypair,
+) -> TransactionEffects {
+    let rgp = cluster.get_reference_gas_price().await;
+    let gas = cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), Address::from(account.object_id))
+        .await;
+    let tx = rotate_public_key_tx(chain_identifier, account, gas, rgp, new_key);
     execute_from_account(cluster, account, account_key, tx).await
 }
 
-/// Rotates `account` from the built-in authenticator, with its key `key`, to
-/// the authenticator function `module::function` of the package `package_id`,
-/// which detaches the key, and returns the effects.
-pub async fn rotate_to_custom_authenticator(
+/// Returns the transaction of `account` that rotates it from the built-in
+/// authenticator to the authenticator function `module::function` of the
+/// package `package_id`, which detaches the key, paid with `gas`.
+pub async fn rotate_to_custom_authenticator_tx(
     cluster: &TestCluster,
     account: ObjectReference,
-    key: &SimpleKeypair,
+    gas: ObjectReference,
+    rgp: u64,
     package_id: ObjectId,
     module: &str,
     function: &str,
-) -> TransactionEffects {
+) -> Transaction {
     let sender = Address::from(account.object_id);
-    let rgp = cluster.get_reference_gas_price().await;
-    let gas = cluster
-        .fund_address_and_return_gas(rgp, Some(20_000_000_000), sender)
-        .await;
     let package_metadata = cluster
         .get_latest_object_ref(&move_package::derive_package_metadata_id(package_id))
         .await;
@@ -344,13 +360,33 @@ pub async fn rotate_to_custom_authenticator(
         vec![],
         vec![account_input, authenticator],
     );
-    let tx = Transaction::new_programmable(
+    Transaction::new_programmable(
         sender,
         vec![gas],
         builder.finish(),
         rgp * TEST_ONLY_GAS_UNIT_FOR_HEAVY_COMPUTATION_STORAGE,
         rgp,
-    );
+    )
+}
+
+/// Rotates `account` from the built-in authenticator, with its key `key`, to
+/// the authenticator function `module::function` of the package `package_id`,
+/// which detaches the key, and returns the effects.
+pub async fn rotate_to_custom_authenticator(
+    cluster: &TestCluster,
+    account: ObjectReference,
+    key: &SimpleKeypair,
+    package_id: ObjectId,
+    module: &str,
+    function: &str,
+) -> TransactionEffects {
+    let rgp = cluster.get_reference_gas_price().await;
+    let gas = cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), Address::from(account.object_id))
+        .await;
+    let tx =
+        rotate_to_custom_authenticator_tx(cluster, account, gas, rgp, package_id, module, function)
+            .await;
     execute_from_account(cluster, account, key, tx).await
 }
 
