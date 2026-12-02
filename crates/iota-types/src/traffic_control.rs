@@ -79,18 +79,18 @@ pub struct TrafficControlReconfigParams {
     /// transaction when the configured value is lower.
     pub simulation_burst_gas: Option<u64>,
     /// Sets the default action of the access rules. Outside dry run, `deny`
-    /// refuses every client that no allow rule names. On a validator this also
-    /// refuses the other nodes that send it requests.
+    /// refuses every client that no allow rule names, except the listed
+    /// forwarders and the users that they name. On a validator, the other
+    /// nodes that send it requests need allow rules too.
     pub default_action: Option<DefaultAction>,
 }
 
 /// What the default action `deny`, set at runtime, refuses. The admin API
 /// answer and the node log give it.
 pub const DEFAULT_DENY_WARNING: &str = "Outside dry run, the default action deny refuses every \
-    client that no allow rule names. On a validator this also refuses the other nodes that send \
-    it requests. With `client-id-source: socket-addr`, add allow rules for them first. With \
-    `x-forwarded-for`, allow rules cannot admit them: their requests carry no x-forwarded-for \
-    header, so the node resolves no client to match.";
+    client that no allow rule names, except the listed forwarders and the users that they name. \
+    On a validator, the other nodes that send it requests need allow rules too. With \
+    `x-forwarded-for`, a request without that header matches no allow rule.";
 
 /// The query of the admin API routes `POST` and `DELETE
 /// /traffic-control/access-rules`.
@@ -431,7 +431,8 @@ pub enum DefaultAction {
 ///    node refuses the client.
 /// 2. The blocklist: when no rule matches, the node refuses a client that a policy blocked, until
 ///    the block expires.
-/// 3. `default`: what the node does with every other client.
+/// 3. `default`: what the node does with every other client. It does not apply to a listed
+///    forwarder or to a user that a forwarder names: the node limits them, also under `deny`.
 ///
 /// A rule is an IP address, or a network in CIDR notation such as
 /// `198.51.100.0/24`. It matches the full address of the client that connects
@@ -456,12 +457,13 @@ pub enum DefaultAction {
 /// forwarder refuses such a request, unless an allow rule decides for the
 /// forwarder; a block that a policy gave the forwarder does not. Otherwise
 /// the fullnode takes the user as the client of the request, for the rules
-/// and every policy, and does not count the forwarder.
+/// and every policy, and does not count the forwarder. The default action
+/// does not apply to the user: a user that no rule decides for is limited.
 /// The header is ignored from any other client. A forwarder's request with no
 /// such header is the forwarder's own, and the fullnode checks it as the
-/// request of any client. The fullnode refuses a forwarder's request whose
-/// header does not hold exactly one IP address, or names a forwarder or an
-/// unspecified address. Under dry run it serves such a request as one of no
+/// request of any client, except that the default action does not apply. The fullnode refuses a
+/// forwarder's request whose header does not hold exactly one IP address, or names a forwarder or
+/// an unspecified address. Under dry run it serves such a request as one of no
 /// client.
 /// Validators do not apply `forwarders`, and a validator does not start with
 /// them set. A node does not start with a forwarder of prefix length 0, since

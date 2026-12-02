@@ -348,7 +348,8 @@ impl TrafficController {
     /// [`FORWARDED_CLIENT_IP_HEADER`] header. A deny rule or a manual block of
     /// the forwarder then refuses the request, unless an allow rule decides for
     /// the forwarder; a block that a policy gave the forwarder does not. Otherwise the user is
-    /// checked as [`Self::check`] checks a client, and is the client returned. A forwarder's
+    /// checked as [`Self::check`] checks a client, except that the default action does not
+    /// apply, and is the client returned. A forwarder's
     /// request whose header is there but names no user is refused before the access rules, with
     /// [`ClientRefused::ForwarderNamedNoUsableUser`];
     /// under dry run it is served as the request of no client. Any other request is
@@ -1293,10 +1294,252 @@ mod tests {
         );
     }
 
+    /// The client of a request in the case table of the default action for
+    /// listed forwarders.
+    #[derive(Clone, Copy, Debug)]
+    enum CaseRequest {
+        /// The own request of this address, with no client IP header.
+        Own(Option<&'static str>),
+        /// [`FORWARDER`] names this user.
+        NamedBy(&'static str),
+    }
+
+    /// What the node does with the request of a case.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum CaseOutcome {
+        Refused,
+        /// Served, and limited by the policies and the gas limit.
+        Limited,
+        /// Served, and limited by nothing.
+        Allowed,
+    }
+
+    /// A row of the case table of the default action for listed forwarders:
+    /// the name of the case, the default action, the allow rules, the deny
+    /// rules, the request, and what the node does with it.
+    type Case = (
+        &'static str,
+        DefaultAction,
+        &'static [&'static str],
+        &'static [&'static str],
+        CaseRequest,
+        CaseOutcome,
+    );
+
+    /// Checks `request` with `controller`.
+    fn check_case_request(
+        controller: &TrafficController,
+        request: CaseRequest,
+    ) -> Result<CheckedClient, ClientRefused> {
+        match request {
+            CaseRequest::Own(client) => controller.resolve_forwarded_client_and_check(
+                client.map(|client| client.parse().unwrap()),
+                &http::HeaderMap::new(),
+            ),
+            CaseRequest::NamedBy(user) => {
+                let mut headers = http::HeaderMap::new();
+                headers.insert(
+                    FORWARDED_CLIENT_IP_HEADER,
+                    http::HeaderValue::from_static(user),
+                );
+                controller.resolve_forwarded_client_and_check(Some(FORWARDER), &headers)
+            }
+        }
+    }
+
+    /// The default action decides only for direct clients that are not listed
+    /// forwarders. For the own requests of a listed forwarder, and for the
+    /// users that it names, a request that no rule decides for is limited,
+    /// also under `default: deny`. Rules and blocks decide as for any client.
+    /// Each row asserts what the request does after the decision: a limited
+    /// request is charged to the gas limit and tallied, so that the spam
+    /// policy blocks its client; an allowed one is charged nothing.
+    #[tokio::test]
+    async fn the_default_action_limits_a_listed_forwarder_and_the_users_it_names() {
+        use CaseOutcome::*;
+        use CaseRequest::*;
+        use DefaultAction::{Deny, Limit};
+        const USER: &str = "198.51.100.7";
+        let cases: [Case; 16] = [
+            (
+                "own request",
+                Deny,
+                &[],
+                &[],
+                Own(Some("10.0.0.5")),
+                Limited,
+            ),
+            (
+                "own request, IPv4-mapped",
+                Deny,
+                &[],
+                &[],
+                Own(Some("::ffff:10.0.0.5")),
+                Limited,
+            ),
+            ("named user", Deny, &[], &[], NamedBy(USER), Limited),
+            (
+                "unlisted direct client",
+                Deny,
+                &[],
+                &[],
+                Own(Some("203.0.113.9")),
+                Refused,
+            ),
+            ("no resolved client", Deny, &[], &[], Own(None), Refused),
+            (
+                "deny rule on the user",
+                Deny,
+                &[],
+                &[USER],
+                NamedBy(USER),
+                Refused,
+            ),
+            (
+                "allow rule on the user",
+                Deny,
+                &[USER],
+                &[],
+                NamedBy(USER),
+                Allowed,
+            ),
+            (
+                "deny rule on the forwarder",
+                Deny,
+                &[],
+                &["10.0.0.5"],
+                Own(Some("10.0.0.5")),
+                Refused,
+            ),
+            (
+                "deny rule on the forwarder",
+                Deny,
+                &[],
+                &["10.0.0.5"],
+                NamedBy(USER),
+                Refused,
+            ),
+            (
+                "allow rule on the forwarder",
+                Deny,
+                &["10.0.0.5"],
+                &[],
+                Own(Some("10.0.0.5")),
+                Allowed,
+            ),
+            (
+                "allow rule on the forwarder",
+                Deny,
+                &["10.0.0.5"],
+                &[],
+                NamedBy(USER),
+                Limited,
+            ),
+            (
+                "deny rule on the network",
+                Deny,
+                &[],
+                &["198.51.100.0/24"],
+                NamedBy(USER),
+                Refused,
+            ),
+            (
+                "own request",
+                Limit,
+                &[],
+                &[],
+                Own(Some("10.0.0.5")),
+                Limited,
+            ),
+            ("named user", Limit, &[], &[], NamedBy(USER), Limited),
+            (
+                "unlisted direct client",
+                Limit,
+                &[],
+                &[],
+                Own(Some("203.0.113.9")),
+                Limited,
+            ),
+            (
+                "deny rule on the user",
+                Limit,
+                &[],
+                &[USER],
+                NamedBy(USER),
+                Refused,
+            ),
+        ];
+        for (case, default, allow, deny, request, expected) in cases {
+            let context = format!("{case}, default {default:?}, {request:?}");
+            let mut policy_config = policy_config_with_a_forwarder(false);
+            policy_config.access_rules.default = default;
+            policy_config.access_rules.allow = allow.iter().map(|rule| rule.to_string()).collect();
+            policy_config.access_rules.deny = deny.iter().map(|rule| rule.to_string()).collect();
+            // One reservation takes the whole gas balance.
+            policy_config.simulation_gas_limit = Some(SimulationGasLimitConfig {
+                gas_per_sec: 1,
+                burst_gas: 100,
+            });
+            let controller = TrafficController::init_for_test(policy_config);
+            controller.set_max_simulation_computation(100);
+
+            let checked = check_case_request(&controller, request);
+            let outcome = match &checked {
+                Err(_) => Refused,
+                Ok(client) if client.is_allowed() => Allowed,
+                Ok(_) => Limited,
+            };
+            assert_eq!(outcome, expected, "{context}");
+            let Ok(client) = checked else {
+                continue;
+            };
+            let reservation = client.reserve_simulation_gas().unwrap();
+            assert_eq!(reservation.is_some(), expected == Limited, "{context}");
+            // The spam policy blocks on the first tally.
+            let log = capture_plain(|| client.tally(Weight::one(), None));
+            assert_eq!(
+                check_case_request(&controller, request).is_err(),
+                expected == Limited,
+                "{context}"
+            );
+            // Only a client that connects to the node and is no forwarder gets
+            // a block line.
+            let block_lines =
+                usize::from(expected == Limited && matches!(request, Own(Some("203.0.113.9"))));
+            assert_eq!(log.block_lines().len(), block_lines, "{context}");
+        }
+    }
+
+    /// Dry run counts the requests that the default action, a rule or a block
+    /// would refuse, as before. The own requests of a listed forwarder and the
+    /// users that it names are not refused under `default: deny`, so dry run
+    /// counts nothing for them.
+    #[tokio::test]
+    async fn dry_run_counts_no_default_deny_for_a_listed_forwarder_and_its_users() {
+        let mut policy_config = policy_config_with_a_forwarder(true);
+        policy_config.access_rules.default = DefaultAction::Deny;
+        policy_config.access_rules.deny = vec!["198.51.100.8".to_string()];
+        let controller = TrafficController::init_for_test(policy_config);
+        let metrics = &controller.metrics;
+        for request in [
+            CaseRequest::Own(Some("10.0.0.5")),
+            CaseRequest::NamedBy("198.51.100.7"),
+        ] {
+            assert!(check_case_request(&controller, request).is_ok());
+        }
+        assert_eq!(metrics.num_dry_run_default_deny_requests.get(), 0);
+        assert!(check_case_request(&controller, CaseRequest::Own(Some("203.0.113.9"))).is_ok());
+        assert_eq!(metrics.num_dry_run_default_deny_requests.get(), 1);
+        assert!(check_case_request(&controller, CaseRequest::NamedBy("198.51.100.8")).is_ok());
+        assert_eq!(metrics.num_dry_run_deny_rule_requests.get(), 1);
+        assert_eq!(metrics.num_dry_run_default_deny_requests.get(), 1);
+    }
+
     /// A forwarder's request with no client IP header is decided as the
-    /// request of any client: it is tallied, its gas is limited, and under the
-    /// default action `deny` only an allow rule of the forwarder serves it.
-    /// The users that the forwarder names are still decided on their own.
+    /// request of any client, except that the default action does not apply:
+    /// it is tallied and its gas is limited, also under the default action
+    /// `deny`, and an allow rule of the forwarder frees it. The users that the
+    /// forwarder names are still decided on their own.
     #[tokio::test]
     async fn the_own_requests_of_a_forwarder_are_decided_as_for_any_client() {
         // The spam policy blocks on every tally, and one reservation takes the
@@ -1329,14 +1572,17 @@ mod tests {
         assert!(own_request(&controller).is_err());
 
         let controller = controller_with(DefaultAction::Deny, &[]);
-        assert!(own_request(&controller).is_err());
+        let forwarder = own_request(&controller).expect("the default action does not apply");
+        assert!(!forwarder.is_allowed());
 
         let controller = controller_with(DefaultAction::Deny, &[FORWARDER]);
         let forwarder = own_request(&controller).expect("an allow rule serves the forwarder");
         assert!(forwarder.is_allowed());
         assert!(matches!(forwarder.reserve_simulation_gas(), Ok(None)));
-        // The allow rule of the forwarder does not serve the user it names.
-        assert!(check_request_forwarded_for_client(&controller).is_err());
+        // The allow rule of the forwarder does not free the user it names.
+        let user = check_request_forwarded_for_client(&controller)
+            .expect("the default action does not apply to the user");
+        assert!(!user.is_allowed());
     }
 
     /// A service behind a proxy on its host names the proxy, `127.0.0.1`,

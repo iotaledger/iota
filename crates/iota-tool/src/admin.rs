@@ -141,7 +141,8 @@ struct SetArgs {
     #[arg(long, group = "settings")]
     proxy_blocklist_ttl_sec: Option<u64>,
     /// Sets the default action of the access rules. Outside dry run, `deny`
-    /// refuses every client that no allow rule names. On a validator, the other
+    /// refuses every client that no allow rule names, except the listed
+    /// forwarders and the users that they name. On a validator, the other
     /// nodes that send it requests need allow rules too.
     #[arg(long, group = "settings")]
     default_action: Option<DefaultActionArg>,
