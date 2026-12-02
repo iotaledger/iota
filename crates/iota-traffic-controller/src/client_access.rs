@@ -676,21 +676,10 @@ pub(crate) enum RequestClient {
     NamedByForwarder(IpAddr),
 }
 
-/// What a request names in the client IP header, as
-/// [`ClientAccessManager::user_named_by_forwarder_or_warn`] reads it.
-enum ForwardedUser {
-    /// The request is the client's own: the client is no forwarder, or it
-    /// sent no header.
-    NotNamed,
-    /// A forwarder named this user.
-    User(IpAddr),
-    /// A forwarder sent the header, but it names no user that the node takes.
-    NoUsableUser,
-}
-
 /// The end of the warning on a forwarder request whose header names no user.
-const FORWARDER_REQUEST_NAMING_NO_USER: &str = "The node refuses the request outside dry run. \
-     A proxy in front of a forwarder is not supported, since the forwarder then names the proxy";
+const FORWARDER_REQUEST_NAMING_NO_USER: &str = "The node takes the request as the forwarder's \
+     own. A proxy in front of a forwarder is not supported, since the forwarder then names the \
+     proxy";
 
 impl RequestClient {
     pub(crate) fn ip(self) -> Option<IpAddr> {
@@ -997,11 +986,9 @@ impl ClientAccessManager {
     /// considered. When `client` is a forwarder and the header names one IP
     /// address that the node takes as a user, the client is that user. The
     /// request is then checked as [`Self::check_forwarder_then_user`] does.
-    /// When the forwarder's header names no such user, the request is refused
-    /// as [`Self::refuse_forwarder_request_naming_no_user`] does. Any other
-    /// request is `client`'s own: a forwarder's request with no header, or the
-    /// request of a client that is no forwarder. It is checked as
-    /// [`Self::check`] does.
+    /// Any other request is `client`'s own: a forwarder's request with no
+    /// header, or whose header names no such user, or the request of a client
+    /// that is no forwarder. It is checked as [`Self::check`] does.
     pub(crate) fn resolve_forwarded_client_and_check(
         &self,
         client: Option<IpAddr>,
@@ -1020,39 +1007,15 @@ impl ClientAccessManager {
     ) -> (RequestClient, ClientAccess) {
         let forwarded_user = self.user_named_by_forwarder_or_warn(rules, client, forwarded);
         match (client, forwarded_user) {
-            (Some(forwarder), ForwardedUser::User(user)) => (
+            (Some(forwarder), Some(user)) => (
                 RequestClient::NamedByForwarder(user),
                 self.check_forwarder_then_user(rules, forwarder, user),
             ),
-            (Some(forwarder), ForwardedUser::NoUsableUser) => {
-                self.refuse_forwarder_request_naming_no_user(rules, forwarder)
-            }
             _ => (
                 RequestClient::Own(client),
                 self.check_with_rules(rules, &client, &None),
             ),
         }
-    }
-
-    /// The client and the decision for a request in which `forwarder` sent the
-    /// client IP header, but named no user that the node takes. The node
-    /// refuses the request before the access rules, so that no allow rule of
-    /// the forwarder serves it. Under dry run it serves the request as one of
-    /// no client, so that no tally lands on the forwarder and no policy blocks
-    /// it for such requests.
-    fn refuse_forwarder_request_naming_no_user(
-        &self,
-        rules: &RuleSet,
-        forwarder: IpAddr,
-    ) -> (RequestClient, ClientAccess) {
-        if rules.dry_run {
-            return (RequestClient::Own(None), ClientAccess::Limited);
-        }
-        self.metrics.requests_blocked_at_protocol.inc();
-        (
-            RequestClient::Own(Some(forwarder)),
-            ClientAccess::RefusedForwarderNamingNoUser,
-        )
     }
 
     /// Whether to serve a request in which `forwarder` names `user`, under
@@ -1114,15 +1077,15 @@ impl ClientAccessManager {
         rules: &RuleSet,
         client: Option<IpAddr>,
         forwarded: &[&[u8]],
-    ) -> ForwardedUser {
+    ) -> Option<IpAddr> {
         if forwarded.is_empty() {
-            return ForwardedUser::NotNamed;
+            return None;
         }
         let Some(direct) = client.filter(|client| rules.lists_as_forwarder(*client)) else {
             self.metrics
                 .client_ip_header_requests_from_non_forwarders
                 .inc();
-            return ForwardedUser::NotNamed;
+            return None;
         };
         let user = match forwarded {
             [forwarded] => std::str::from_utf8(forwarded)
@@ -1141,7 +1104,7 @@ impl ClientAccessManager {
                  {FORWARDED_CLIENT_IP_HEADER} {values}. {FORWARDER_REQUEST_NAMING_NO_USER}"
             );
             self.metrics.forwarder_requests_naming_no_user.inc();
-            return ForwardedUser::NoUsableUser;
+            return None;
         };
         if user.is_unspecified() || rules.lists_as_forwarder(user) {
             warn!(
@@ -1149,9 +1112,17 @@ impl ClientAccessManager {
                  its client. {FORWARDER_REQUEST_NAMING_NO_USER}"
             );
             self.metrics.forwarder_requests_naming_no_user.inc();
-            return ForwardedUser::NoUsableUser;
+            return None;
         }
-        ForwardedUser::User(user)
+        if user.is_loopback() && !direct.to_canonical().is_loopback() {
+            warn!(
+                "The forwarder {direct} named {user}, a loopback address, as its client, but it \
+                 does not connect over loopback itself. {FORWARDER_REQUEST_NAMING_NO_USER}"
+            );
+            self.metrics.forwarder_requests_naming_no_user.inc();
+            return None;
+        }
+        Some(user)
     }
 
     /// Puts `default` in force as the default action, from the next check on,
@@ -2216,10 +2187,7 @@ mod tests {
         ] {
             assert_eq!(
                 manager.resolve_forwarded_client_and_check(ip("10.0.0.5"), &[header]),
-                (
-                    RequestClient::Own(ip("10.0.0.5")),
-                    ClientAccess::RefusedForwarderNamingNoUser
-                )
+                (RequestClient::Own(ip("10.0.0.5")), ClientAccess::Limited)
             );
         }
         // A repeated header names no single user.
@@ -2228,10 +2196,7 @@ mod tests {
                 ip("10.0.0.5"),
                 &[b"198.51.100.7", b"198.51.100.8"]
             ),
-            (
-                RequestClient::Own(ip("10.0.0.5")),
-                ClientAccess::RefusedForwarderNamingNoUser
-            )
+            (RequestClient::Own(ip("10.0.0.5")), ClientAccess::Limited)
         );
         assert_eq!(manager.metrics.forwarded_requests.get(), 0);
         // The request with no header is not counted.
@@ -2298,17 +2263,14 @@ mod tests {
             let (request, warnings) = client_and_warnings(&manager, "10.0.0.5", forwarded);
             assert_eq!(
                 request,
-                (
-                    RequestClient::Own(ip("10.0.0.5")),
-                    ClientAccess::RefusedForwarderNamingNoUser
-                )
+                (RequestClient::Own(ip("10.0.0.5")), ClientAccess::Limited)
             );
             let [warning] = warnings.try_into().unwrap();
             assert!(
                 warning.contains(&format!(
                     "The forwarder 10.0.0.5 did not name one client IP address: \
-                     x-iota-client-ip {values}. The node refuses the request outside dry run. \
-                     A proxy in front of a forwarder is not supported"
+                     x-iota-client-ip {values}. The node takes the request as the forwarder's \
+                     own. A proxy in front of a forwarder is not supported"
                 )),
                 "{warning}"
             );
@@ -2329,10 +2291,7 @@ mod tests {
             let (request, warnings) = forwarded_client_and_warnings(&manager, "10.0.0.5", user);
             assert_eq!(
                 request,
-                (
-                    RequestClient::Own(ip("10.0.0.5")),
-                    ClientAccess::RefusedForwarderNamingNoUser
-                ),
+                (RequestClient::Own(ip("10.0.0.5")), ClientAccess::Limited),
                 "{user}"
             );
             let [warning] = warnings.try_into().unwrap();
@@ -2340,8 +2299,8 @@ mod tests {
             assert!(
                 warning.contains(&format!(
                     "The forwarder 10.0.0.5 named {named}, a forwarder or an unspecified \
-                     address, as its client. The node refuses the request outside dry run. A \
-                     proxy in front of a forwarder is not supported"
+                     address, as its client. The node takes the request as the forwarder's own. \
+                     A proxy in front of a forwarder is not supported"
                 )),
                 "{warning}"
             );
@@ -2369,14 +2328,20 @@ mod tests {
             manager.resolve_forwarded_client_and_check(ip("127.0.0.1"), &[b"127.0.0.2"]),
             (named_by_forwarder("127.0.0.2"), ClientAccess::Refused)
         );
+        // A forwarder that connects over loopback, also as an IPv4-mapped
+        // address, may name a loopback address.
+        for forwarder in ["::1", "::ffff:127.0.0.1"] {
+            assert_eq!(
+                manager.resolve_forwarded_client_and_check(ip(forwarder), &[b"127.0.0.3"]),
+                (named_by_forwarder("127.0.0.3"), ClientAccess::Limited),
+                "{forwarder}"
+            );
+        }
         // `127.0.0.1` is a forwarder, so the header names no user, and the
-        // node refuses the request.
+        // request is the forwarder's own.
         assert_eq!(
             manager.resolve_forwarded_client_and_check(ip("::1"), &[b"127.0.0.1"]),
-            (
-                RequestClient::Own(ip("::1")),
-                ClientAccess::RefusedForwarderNamingNoUser
-            )
+            (RequestClient::Own(ip("::1")), ClientAccess::Limited)
         );
     }
 
@@ -2782,35 +2747,41 @@ mod tests {
         &[b"198.51.100.7", b"198.51.100.8"],
     ];
 
-    /// The node refuses such a request before the access rules, so that no
-    /// allow rule of the forwarder serves it.
+    /// Such a request is the forwarder's own, as a request with no header:
+    /// the rules decide it for the forwarder, and an allow rule of the
+    /// forwarder serves it.
     #[tokio::test]
-    async fn a_forwarder_request_whose_header_names_no_user_is_refused() {
+    async fn a_forwarder_request_whose_header_names_no_user_is_its_own() {
         for allow in [&["198.51.100.7"][..], &["198.51.100.7", "127.0.0.1"]] {
             for default in [DefaultAction::Limit, DefaultAction::Deny] {
                 let manager = self::manager(add_forwarders(
                     &["127.0.0.1", "::1", "10.0.0.0/24"],
                     with_rules(allow, &[], default),
                 ));
+                let own_access = if allow.contains(&"127.0.0.1") {
+                    ClientAccess::Allowed
+                } else {
+                    ClientAccess::Limited
+                };
                 for forwarded in HEADERS_NAMING_NO_USER {
                     assert_eq!(
                         manager.resolve_forwarded_client_and_check(ip("127.0.0.1"), forwarded),
-                        (
-                            RequestClient::Own(ip("127.0.0.1")),
-                            ClientAccess::RefusedForwarderNamingNoUser
-                        ),
+                        (RequestClient::Own(ip("127.0.0.1")), own_access),
                         "{allow:?} {default:?} {forwarded:?}"
                     );
                 }
                 assert_eq!(manager.metrics.forwarder_requests_naming_no_user.get(), 9);
-                assert_eq!(manager.metrics.requests_blocked_at_protocol.get(), 9);
-                assert_eq!(manager.metrics.allow_rule_requests.get(), 0);
-                // The forwarder's requests with no header are decided as for any
-                // client, and a user that it names is served.
+                assert_eq!(manager.metrics.requests_blocked_at_protocol.get(), 0);
                 assert_eq!(
-                    own_request(&manager, "127.0.0.1"),
-                    manager.check(&ip("127.0.0.1"), &None)
+                    manager.metrics.allow_rule_requests.get(),
+                    if own_access == ClientAccess::Allowed {
+                        9
+                    } else {
+                        0
+                    }
                 );
+                assert_eq!(manager.metrics.forwarded_requests.get(), 0);
+                // A user that the forwarder names is served.
                 assert_eq!(
                     forwarded_request(&manager, "127.0.0.1", "198.51.100.7"),
                     ClientAccess::Allowed
@@ -2824,10 +2795,9 @@ mod tests {
         }
     }
 
-    /// Under dry run the node serves such a request as one of no client, so
-    /// that no tally lands on the forwarder.
+    /// Under dry run such a request is the forwarder's own too.
     #[tokio::test]
-    async fn under_dry_run_a_forwarder_request_whose_header_names_no_user_is_counted_and_served() {
+    async fn under_dry_run_a_forwarder_request_whose_header_names_no_user_is_its_own() {
         let manager = manager(PolicyConfig {
             dry_run: true,
             ..add_forwarders(
@@ -2838,13 +2808,13 @@ mod tests {
         for forwarded in HEADERS_NAMING_NO_USER {
             assert_eq!(
                 manager.resolve_forwarded_client_and_check(ip("127.0.0.1"), forwarded),
-                (RequestClient::Own(None), ClientAccess::Limited),
+                (RequestClient::Own(ip("127.0.0.1")), ClientAccess::Allowed),
                 "{forwarded:?}"
             );
         }
         assert_eq!(manager.metrics.forwarder_requests_naming_no_user.get(), 9);
         assert_eq!(manager.metrics.requests_blocked_at_protocol.get(), 0);
-        assert_eq!(manager.metrics.allow_rule_requests.get(), 0);
+        assert_eq!(manager.metrics.allow_rule_requests.get(), 9);
     }
 
     #[tokio::test]
