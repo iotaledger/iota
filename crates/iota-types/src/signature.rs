@@ -171,6 +171,8 @@ impl AuthenticatorTrait for SimpleSignature {
                 error: format!("Incorrect signer, expected {author}, got {address}"),
             });
         }
+        // TODO(https://github.com/iotaledger/iota-rust-sdk/issues/1880): remove
+        // once the SDK verifiers take the strict secp256r1 option.
         aux_verify_data.reject_compact_signature_key(self)?;
 
         SimpleVerifier

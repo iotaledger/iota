@@ -42,6 +42,8 @@ impl AuthenticatorTrait for MultisigAggregatedSignature {
         multisig_address: Address,
         verify_params: &VerifyParams,
     ) -> Result<(), IotaError> {
+        // TODO(https://github.com/iotaledger/iota-rust-sdk/issues/1880): remove
+        // once the SDK verifiers take the strict secp256r1 option.
         // Only the members that sign are checked. An invalid bitmap or member
         // index is left to the verifier, which rejects it.
         if let Ok(indices) = self.indices() {
