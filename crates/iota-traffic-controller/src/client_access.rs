@@ -224,9 +224,10 @@ impl Blocklist {
     }
 
     /// Refuses `client`, the key of `address`, for the connection TTL, and
-    /// logs the block line when this starts a block outside dry run and
-    /// `client` connects to this node. No-op while the TTL is zero, and when
-    /// an allow rule decides for `address` or for the whole key `client`.
+    /// logs the block line when this starts a block outside dry run, `client`
+    /// connects to this node, and [`Self::may_log_block_line`] holds. No-op
+    /// while the TTL is zero, and when an allow rule decides for `address` or
+    /// for the whole key `client`.
     fn block_client(
         &self,
         client: IpAddr,
@@ -301,12 +302,11 @@ impl Blocklist {
             connects_to_this_node,
             || {
                 let rules = rules.load();
-                // The address at hand decides, not the other addresses of the key.
-                // A rule change lifts a block of a key that an allow rule decides for as a
-                // whole, so a breach must not make it again.
-                let allowed = rules.allow_rule_deciding_for(&address).is_some()
-                    || self.allow_rule_decides_for(&rules, client);
-                (!allowed).then_some(!rules.dry_run)
+                // The address or the network at hand decides, not the other addresses of the key.
+                let allowed = rules.allow_rule_deciding_for(&decided_for).is_some()
+                    // A rule change lifts such a block, so a breach must not make it again.
+                    || (reason != BlockReason::Manual && self.allow_rule_decides_for(&rules, client));
+                (!allowed).then(|| !rules.dry_run && self.may_log_block_line(&rules, client))
             },
         ) {
             let _log_lines = self.log_lines.lock();
@@ -427,6 +427,15 @@ impl Blocklist {
             .is_some()
     }
 
+    /// Whether the node may log a block line for the blocklist key `client`
+    /// under `rules`: when no listed forwarder matches an address of it.
+    /// Forwarders change only with the config, so a key never gets a line
+    /// while it holds a forwarder, and never needs an unblock line.
+    fn may_log_block_line(&self, rules: &RuleSet, client: IpAddr) -> bool {
+        // No block line for a forwarder, so that a firewall does not cut off all its users.
+        !rules.lists_a_forwarder_in(&blocklist_key_network(client, self.ipv6_prefix_len))
+    }
+
     /// How many clients have a block in force, as a direct client, as one
     /// that reached this node through a fullnode, or as both.
     fn len_in_force(&self) -> usize {
@@ -492,7 +501,8 @@ impl Blocklist {
 
     /// Logs the blocks that dry run kept from being logged, now that the node
     /// refuses those clients, except those of clients that an allow rule of
-    /// `rules` decides for as a whole.
+    /// `rules` decides for as a whole, and those that
+    /// [`Self::may_log_block_line`] keeps from the log.
     fn log_unlogged_blocks(&self, rules: &ArcSwap<RuleSet>) {
         let _log_lines = self.log_lines.lock();
         let rules = rules.load();
@@ -506,7 +516,10 @@ impl Blocklist {
             let Ok(remaining) = block.expiration.duration_since(now) else {
                 continue;
             };
-            if block.logged || self.allow_rule_decides_for(&rules, client) {
+            if !block.needs_log_line()
+                || self.allow_rule_decides_for(&rules, client)
+                || !self.may_log_block_line(&rules, client)
+            {
                 continue;
             }
             block.logged = true;
@@ -565,6 +578,13 @@ impl RuleSet {
         self.forwarders
             .iter()
             .any(|forwarder| forwarder.contains(&client))
+    }
+
+    /// Whether a forwarder matches an address of `network`.
+    fn lists_a_forwarder_in(&self, network: &IpNet) -> bool {
+        self.forwarders
+            .iter()
+            .any(|forwarder| forwarder.contains(network) || network.contains(forwarder))
     }
 
     /// The first problem that makes the list hold a rule that can never
@@ -3215,6 +3235,42 @@ mod tests {
             }
         }
         assert_eq!(manager.metrics.allow_rules.get(), total as i64);
+    }
+
+    /// A blocklist key that a forwarder matches an address of may get no
+    /// block line, whether the forwarder is an address or a network, inside
+    /// the key or around it, and in whichever form it is written. A forwarder
+    /// is no allow rule, so it never keeps the key from a block.
+    #[tokio::test]
+    async fn a_key_that_holds_a_forwarder_may_get_no_block_line() {
+        let manager = manager(with_forwarders(&[
+            "10.0.0.5",
+            "10.0.1.0/24",
+            "::ffff:192.0.2.0/120",
+            "2001:db8:1:2::5",
+            "2001:db8:5::/48",
+        ]));
+        let rules = manager.rules.load();
+        for (key, may_log) in [
+            ("10.0.0.5", false),
+            ("10.0.0.6", true),
+            ("10.0.1.7", false),
+            ("192.0.2.9", false),
+            ("2001:db8:1:2::", false),
+            ("2001:db8:1:3::", true),
+            ("2001:db8:5:1::", false),
+        ] {
+            let key = key.parse().unwrap();
+            assert_eq!(
+                manager.blocklist.may_log_block_line(&rules, key),
+                may_log,
+                "{key}"
+            );
+            assert!(
+                !manager.blocklist.allow_rule_decides_for(&rules, key),
+                "{key}"
+            );
+        }
     }
 
     #[test]
