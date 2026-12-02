@@ -6,7 +6,10 @@ mod simulate;
 mod transaction;
 mod view;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use futures::stream::{FuturesUnordered, StreamExt as _};
 use iota_grpc_types::{
@@ -27,6 +30,7 @@ use iota_grpc_types::{
 };
 use iota_node_transaction_builder::NodeTransactionBuilderLedgerClient;
 use iota_sdk_types::TransactionDigest;
+use iota_traffic_controller::SimulationGasReservation;
 use iota_types::{
     effects::TransactionEffectsAPI,
     error::IotaError,
@@ -145,20 +149,27 @@ impl grpc_tx_service::transaction_execution_service_server::TransactionExecution
 /// Refused with `RESOURCE_EXHAUSTED` while the client of `tally_handle` is over
 /// its simulation gas limit. The refusal does not count as a client error.
 /// When the returned future is dropped, a simulation that waits for a thread
-/// of the pool does not start, and gives its reservation back. A running
-/// simulation runs to its end.
+/// of the pool does not start, and gives its reservation back at once. A
+/// running simulation runs to its end.
 async fn run_simulation(
     executor: &Arc<dyn TransactionExecutor>,
     tally_handle: Option<&TallyHandle>,
     transaction: iota_sdk_types::Transaction,
     checks: VmChecks,
 ) -> Result<SimulateTransactionResult, RpcError> {
-    let reservation = match tally_handle {
+    let reservation = ReservationUntilStart::new(match tally_handle {
         Some(tally_handle) => tally_handle.reserve_simulation_gas()?,
         None => None,
-    };
+    });
+    let start = reservation.start();
     let executor = executor.clone();
     let simulation_task = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+        let Some(reservation) = start() else {
+            // Nobody reads this: the request ended before the simulation started.
+            return Err(IotaError::Unknown(
+                "the request ended before the simulation started".to_string(),
+            ));
+        };
         let simulation = executor.simulate_transaction(transaction, checks);
         // A simulation that returns an error did not execute, so it gets its
         // whole reservation back when the reservation is dropped.
@@ -188,6 +199,39 @@ async fn run_simulation(
                 format!("transaction simulation failed: {e}"),
             )
         })
+}
+
+/// Holds the gas reservation of a simulation until the simulation starts on
+/// the blocking pool. Dropped before that, as when the request ends while the
+/// simulation waits for a thread, it drops the reservation, which gives the gas
+/// back at once, and the simulation does not start. A reservation inside the
+/// closure of the task would stay held until a thread takes the aborted task.
+struct ReservationUntilStart(Arc<Mutex<Option<Option<SimulationGasReservation>>>>);
+
+impl ReservationUntilStart {
+    fn new(reservation: Option<SimulationGasReservation>) -> Self {
+        Self(Arc::new(Mutex::new(Some(reservation))))
+    }
+
+    /// The function that the simulation calls when it starts. It returns the
+    /// reservation, or `None` when this was dropped before: the simulation
+    /// then must not run.
+    fn start(&self) -> impl FnOnce() -> Option<Option<SimulationGasReservation>> {
+        let reservation = self.0.clone();
+        move || {
+            reservation
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        }
+    }
+}
+
+impl Drop for ReservationUntilStart {
+    fn drop(&mut self) {
+        let reservation = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        drop(reservation);
+    }
 }
 
 /// Validate that a batch is non-empty and within the size limit.

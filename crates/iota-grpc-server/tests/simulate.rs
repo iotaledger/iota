@@ -11,6 +11,7 @@ mod common;
 
 use std::{
     collections::BTreeMap,
+    net::{IpAddr, Ipv4Addr},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -665,6 +666,68 @@ fn a_queued_view_function_call_whose_request_ended_does_not_start() {
         VIEW_FUNCTION_CALLS_PATH,
         &request,
     );
+}
+
+/// A simulation whose request ends while it waits for a thread of the
+/// blocking pool gives its gas back at once, before a thread takes its task.
+#[test]
+fn a_queued_simulation_whose_request_ended_gives_its_gas_back_at_once() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // The balance holds two reservations.
+        let traffic_controller = Arc::new(TrafficController::init_for_test(PolicyConfig {
+            simulation_gas_limit: Some(SimulationGasLimitConfig {
+                gas_per_sec: 1,
+                burst_gas: 2 * MAX_COMPUTATION,
+            }),
+            dry_run: false,
+            ..Default::default()
+        }));
+        traffic_controller.set_max_simulation_computation(MAX_COMPUTATION);
+        let (open_gate, gate) = mpsc::channel();
+        let executor = Arc::new(GatedExecutor::new(0, gate));
+        let (handle, _reader) = start_test_server_with_traffic_controller(
+            Arc::new(MockGrpcStateReader::default()),
+            traffic_controller.clone(),
+            Some(executor.clone()),
+            ClientIdSource::SocketAddr,
+        )
+        .await;
+        let mut client = connect_client(&handle).await;
+        let holding_the_thread = tokio::spawn(async move { simulate(&mut client, 1).await });
+        while executor.simulations.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(
+            call_with_grpc_timeout(
+                handle.address(),
+                SIMULATE_TRANSACTIONS_PATH,
+                &simulate_request(1),
+                Duration::from_millis(500)
+            )
+            .await,
+            Code::DeadlineExceeded
+        );
+        // Time for the server to drop the handler of the ended request.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let same_client = traffic_controller
+            .check(&Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), &None)
+            .expect("the traffic controller serves the client");
+        assert!(
+            matches!(same_client.reserve_simulation_gas(), Ok(Some(_))),
+            "the queued simulation of the ended request still holds its gas"
+        );
+
+        open_gate.send(()).unwrap();
+        assert_eq!(holding_the_thread.await.unwrap().unwrap(), [Code::Internal]);
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        assert_eq!(executor.simulations.load(Ordering::Relaxed), 1);
+    });
 }
 
 /// A batch that the handler rejects as a whole, here an empty one, is tallied
