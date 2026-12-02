@@ -266,6 +266,8 @@ pub fn secp256r1_verify(
     };
 
     // Earlier protocol versions accept the SEC1 compact encoding.
+    // TODO: when the fastcrypto dependency is updated to a version with
+    // `Secp256r1PublicKey::from_bytes_strict`, parse with it here instead.
     let strict = get_extension!(context, ObjectRuntime)?
         .protocol_config
         .secp256r1_strict_public_keys();
@@ -322,6 +324,8 @@ pub fn secp256r1_validate_pubkey(
     let pubkey_ref = pubkey.as_bytes_ref();
     let cost = context.gas_used();
 
+    // TODO: when the fastcrypto dependency is updated to a version with
+    // `Secp256r1PublicKey::from_bytes_strict`, parse with it here instead.
     let is_valid = !is_secp256r1_compact_encoding(&pubkey_ref)
         && Secp256r1PublicKey::from_bytes(&pubkey_ref).is_ok();
     Ok(NativeResult::ok(cost, smallvec![Value::bool(is_valid)]))

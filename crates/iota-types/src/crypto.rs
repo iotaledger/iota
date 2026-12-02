@@ -156,6 +156,8 @@ pub fn network_pubkey_from_bytes(
 /// Whether `bytes`, the bytes of a secp256r1 public key, are in the SEC1
 /// compact encoding (first byte `0x05`). It does not check that the bytes
 /// are a valid key.
+// TODO: when the fastcrypto dependency is updated to a version with
+// `Secp256r1PublicKey::from_bytes_strict`, use it instead of this function.
 pub fn is_secp256r1_compact_encoding(bytes: &[u8]) -> bool {
     const SEC1_COMPACT_TAG: u8 = 0x05;
     bytes.first() == Some(&SEC1_COMPACT_TAG)
