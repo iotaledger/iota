@@ -355,6 +355,19 @@ impl TrafficController {
         Ok(self.client_access.unblock(client))
     }
 
+    /// The name of the access rule `rule` as the node holds it: its canonical
+    /// form, such as `198.51.100.0/24` for `::ffff:198.51.100.0/120`.
+    ///
+    /// # Errors
+    ///
+    /// [`IotaError::InvalidAdminRequest`] if `rule` is neither an IP address
+    /// nor a CIDR network, or if it has host bits set.
+    pub fn access_rule_name(&self, rule: &str) -> Result<String, IotaError> {
+        parse_access_rule(rule)
+            .map(|network| network.to_string())
+            .map_err(|err| IotaError::InvalidAdminRequest(format!("{rule:?}: {err}")))
+    }
+
     /// The name that the blocklist gives `client`, an IP address or an IPv6
     /// prefix as the blocklist names it. An IPv6 address is named by its
     /// `ipv6-prefix-len` prefix, such as `2001:db8:1:2::/64`, and an
