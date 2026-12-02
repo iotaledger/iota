@@ -33,6 +33,7 @@ use iota_types::{
     quorum_driver_types::{ExecuteTransactionRequestV1, ExecuteTransactionResponseV1},
     transaction_executor::{SimulateTransactionResult, TransactionExecutor, VmChecks},
 };
+use tokio_util::task::AbortOnDropHandle;
 use tonic::{Request, Response};
 pub(crate) use transaction::CommandOutputsReadSource;
 pub use transaction::{CommandResultsReadSource, TransactionReadSource};
@@ -141,13 +142,18 @@ impl grpc_tx_service::transaction_execution_service_server::TransactionExecution
 
 /// Simulates `transaction` on the blocking thread pool, as a simulation can
 /// run long enough to stall the requests that share a serving thread with it.
+/// When the returned future is dropped, a simulation that waits for a thread
+/// of the pool does not start. A running simulation runs to its end.
 async fn run_simulation(
     executor: &Arc<dyn TransactionExecutor>,
     transaction: iota_sdk_types::Transaction,
     checks: VmChecks,
 ) -> Result<SimulateTransactionResult, RpcError> {
     let executor = executor.clone();
-    tokio::task::spawn_blocking(move || executor.simulate_transaction(transaction, checks))
+    let simulation_task = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+        executor.simulate_transaction(transaction, checks)
+    }));
+    simulation_task
         .await
         .map_err(|e| {
             // A panic message can hold internal state, so only the node log
