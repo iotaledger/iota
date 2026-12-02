@@ -103,7 +103,9 @@ The more specific rule wins, whichever list holds it:
 
 A network cannot be both an `allow` rule and a `deny` rule. The node compares rules in their canonical form, so `10.0.0.1`, `10.0.0.1/32` and `::ffff:10.0.0.1` are the same rule. A configuration with the same network in both lists makes the node refuse to start, with the error `Invalid traffic control config: <network> is both an allow rule and a deny rule`.
 
-In dry run mode the node serves the requests that a deny rule, the blocklist or `default: deny` refuse, and only counts them. The node logs a warning at startup when it has deny rules or `default: deny` in dry run mode.
+A deny rule refuses the request in the node only. The spam and error policies then no longer count the client, so the node logs no `client_blocked` line for it, and a host firewall that acts on these lines no longer bans it. To keep an attacking network out at the host, add the network to the host firewall.
+
+In dry run mode the node serves the requests that a deny rule, the blocklist or `default: deny` refuse, and only counts them. The node logs a warning at startup when it has deny rules or `default: deny` in dry run mode. When dry run goes off, the node logs the `client_blocked` line of each block that it found under dry run and that is still in force.
 
 The policies count an IPv6 client by the first `ipv6-prefix-len` bits of its address, but the rules match its full address. A client can thus avoid a deny rule longer than `ipv6-prefix-len`: it moves to another address in its own prefix. The node logs a warning at startup for such a rule.
 
@@ -117,6 +119,8 @@ policy-config:
     allow: ["10.0.0.1", "10.0.0.2"]
     default: deny
 ```
+
+Without a `dry-run` key the node runs in dry run, and refuses no client. Add `dry-run: false` to make the rules refuse clients.
 
 ## Non-Proxy Mode Configuration
 
