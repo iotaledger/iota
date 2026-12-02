@@ -283,6 +283,7 @@ impl TrafficControlPolicy {
                 client_threshold,
                 proxied_client_threshold,
                 burst_secs,
+                ..
             }) => {
                 if *burst_secs == 0 {
                     fatal!("freq-threshold burst-secs must be more than zero");
@@ -366,6 +367,7 @@ mod tests {
                 client_threshold,
                 proxied_client_threshold,
                 burst_secs,
+                ..Default::default()
             }),
             0,
             evictions(),

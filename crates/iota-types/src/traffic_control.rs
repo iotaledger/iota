@@ -3,7 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use rand::distr::Distribution;
-use serde::{Deserialize, Serialize, de::Deserializer};
+use serde::{
+    Deserialize, Serialize,
+    de::{Deserializer, IgnoredAny},
+};
 use serde_with::serde_as;
 
 /// The source that should be used to identify the client's
@@ -142,6 +145,42 @@ pub struct FreqThresholdConfig {
     /// deprecated, but the node continues to accept it.
     #[serde(default = "default_burst_secs", alias = "window-size-secs")]
     pub burst_secs: u64,
+    /// Whether the config holds `update-interval-secs`, a key that earlier
+    /// versions read. The node ignores it, and does not write it back.
+    #[serde(
+        default,
+        rename = "update-interval-secs",
+        deserialize_with = "key_present",
+        skip_serializing
+    )]
+    pub removed_update_interval_secs_present: bool,
+    /// Whether the config holds `sketch-capacity`, a key that earlier
+    /// versions read. The node ignores it, and does not write it back.
+    #[serde(
+        default,
+        rename = "sketch-capacity",
+        deserialize_with = "key_present",
+        skip_serializing
+    )]
+    pub removed_sketch_capacity_present: bool,
+    /// Whether the config holds `sketch-probability`, a key that earlier
+    /// versions read. The node ignores it, and does not write it back.
+    #[serde(
+        default,
+        rename = "sketch-probability",
+        deserialize_with = "key_present",
+        skip_serializing
+    )]
+    pub removed_sketch_probability_present: bool,
+    /// Whether the config holds `sketch-tolerance`, a key that earlier
+    /// versions read. The node ignores it, and does not write it back.
+    #[serde(
+        default,
+        rename = "sketch-tolerance",
+        deserialize_with = "key_present",
+        skip_serializing
+    )]
+    pub removed_sketch_tolerance_present: bool,
 }
 
 impl Default for FreqThresholdConfig {
@@ -150,8 +189,40 @@ impl Default for FreqThresholdConfig {
             client_threshold: default_client_threshold(),
             proxied_client_threshold: default_proxied_client_threshold(),
             burst_secs: default_burst_secs(),
+            removed_update_interval_secs_present: false,
+            removed_sketch_capacity_present: false,
+            removed_sketch_probability_present: false,
+            removed_sketch_tolerance_present: false,
         }
     }
+}
+
+impl FreqThresholdConfig {
+    /// The keys that earlier versions read, which this config holds.
+    fn removed_keys_present(&self) -> impl Iterator<Item = &'static str> {
+        [
+            (
+                self.removed_update_interval_secs_present,
+                "update-interval-secs",
+            ),
+            (self.removed_sketch_capacity_present, "sketch-capacity"),
+            (
+                self.removed_sketch_probability_present,
+                "sketch-probability",
+            ),
+            (self.removed_sketch_tolerance_present, "sketch-tolerance"),
+        ]
+        .into_iter()
+        .filter_map(|(present, key)| present.then_some(key))
+    }
+}
+
+/// Reads any value of a key, and tells that the key is present.
+fn key_present<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
 fn default_client_threshold() -> u64 {
@@ -327,6 +398,15 @@ pub struct PolicyConfig {
     /// client is always its full address.
     #[serde(default = "default_ipv6_prefix_len")]
     pub ipv6_prefix_len: u8,
+    /// Whether the config holds `channel-capacity`, a key that earlier
+    /// versions read. The node ignores it, and does not write it back.
+    #[serde(
+        default,
+        rename = "channel-capacity",
+        deserialize_with = "key_present",
+        skip_serializing
+    )]
+    pub removed_channel_capacity_present: bool,
 }
 
 impl Default for PolicyConfig {
@@ -342,11 +422,35 @@ impl Default for PolicyConfig {
             allow_list: None,
             access_rules: AccessRules::default(),
             ipv6_prefix_len: default_ipv6_prefix_len(),
+            removed_channel_capacity_present: false,
         }
     }
 }
 
 impl PolicyConfig {
+    /// The keys that earlier versions read, which this config holds, each
+    /// with its path in `policy-config`. Tools of those versions wrote them
+    /// into saved configs. The node ignores them, and does not write them back.
+    pub fn removed_keys_present(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        if self.removed_channel_capacity_present {
+            keys.push("channel-capacity".to_string());
+        }
+        for (policy_type, policy_key) in [
+            (&self.spam_policy_type, "spam-policy-type"),
+            (&self.error_policy_type, "error-policy-type"),
+        ] {
+            if let PolicyType::FreqThreshold(config) = policy_type {
+                keys.extend(
+                    config
+                        .removed_keys_present()
+                        .map(|key| format!("{policy_key}.freq-threshold.{key}")),
+                );
+            }
+        }
+        keys
+    }
+
     pub fn default_dos_protection_policy() -> Self {
         Self {
             client_id_source: ClientIdSource::SocketAddr,
