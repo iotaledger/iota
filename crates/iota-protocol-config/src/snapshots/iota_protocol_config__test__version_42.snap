@@ -120,6 +120,8 @@ binary_function_defs: 1000
 binary_field_handles: 500
 binary_field_instantiations: 250
 binary_friend_decls: 100
+binary_enum_defs: 200
+binary_enum_def_instantiations: 100
 max_move_object_size: 256000
 max_move_package_size: 102400
 max_publish_or_upgrade_per_ptb: 5
@@ -421,3 +423,5 @@ tx_context_chain_identifier_cost_base: 30
 claim_account_max_computation_units: 5000
 claim_account_storage_bytes_bound: 2000
 object_runtime_max_loaded_child_value_size: 5000000
+max_generic_instantiation_type_nodes_per_function: 10000
+max_generic_instantiation_type_nodes_per_module: 500000
