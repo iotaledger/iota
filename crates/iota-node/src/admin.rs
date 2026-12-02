@@ -692,11 +692,15 @@ async fn traffic_control_response(
     params: TrafficControlReconfigParams,
 ) -> (StatusCode, String) {
     let sets_default_deny = params.default_action == Some(DefaultAction::Deny);
+    let settings_before = state.traffic_control_settings().ok();
     match state
         .reconfigure_traffic_control(params.clone())
         .await
-        .inspect(|_| info!(settings =? params, "Traffic control settings updated"))
-    {
+        .inspect(|settings| {
+            if settings_before.as_ref() != Some(settings) {
+                info!(settings =? params, "Traffic control settings updated");
+            }
+        }) {
         Ok(updated_state) => (
             StatusCode::OK,
             format!(
@@ -839,7 +843,8 @@ fn add_traffic_control_access_rule_response(
     change_response(
         state
             .add_traffic_control_access_rule(list, &client)
-            .inspect(|added| {
+            .and_then(|added| Ok((added, state.traffic_control_access_rule_name(&client)?)))
+            .inspect(|(added, client)| {
                 if *added {
                     info!(
                         list =% list_name,
@@ -848,7 +853,7 @@ fn add_traffic_control_access_rule_response(
                     );
                 }
             })
-            .map(|added| match added {
+            .map(|(added, client)| match added {
                 true => format!("Added {client} to the {list_name} rules."),
                 false => format!("The {list_name} rules already hold {client}."),
             }),
@@ -870,7 +875,8 @@ fn remove_traffic_control_access_rule_response(
     change_response(
         state
             .remove_traffic_control_access_rule(list, &client)
-            .inspect(|removed| {
+            .and_then(|removed| Ok((removed, state.traffic_control_access_rule_name(&client)?)))
+            .inspect(|(removed, client)| {
                 if *removed {
                     info!(
                         list =% list_name,
@@ -879,7 +885,7 @@ fn remove_traffic_control_access_rule_response(
                     );
                 }
             })
-            .map(|removed| match removed {
+            .map(|(removed, client)| match removed {
                 true => format!("Removed {client} from the {list_name} rules."),
                 false => format!("The {list_name} rules do not hold {client}."),
             }),
@@ -1600,6 +1606,36 @@ mod tests {
         }
     }
 
+    /// The answers to a change of the access rules name the rule as the node
+    /// holds it, as the list of the rules does.
+    #[tokio::test]
+    async fn the_admin_router_names_an_access_rule_as_the_node_holds_it() {
+        let state = authority(Some(PolicyConfig::default())).await;
+        let change = "/?list=allow&client=::ffff:198.51.100.0/120";
+        for (response, expected) in [
+            (
+                add_traffic_control_access_rule_response(&state, query(change)),
+                "Added 198.51.100.0/24 to the allow rules.",
+            ),
+            (
+                add_traffic_control_access_rule_response(&state, query(change)),
+                "The allow rules already hold 198.51.100.0/24.",
+            ),
+            (
+                remove_traffic_control_access_rule_response(&state, query(change)),
+                "Removed 198.51.100.0/24 from the allow rules.",
+            ),
+            (
+                remove_traffic_control_access_rule_response(&state, query(change)),
+                "The allow rules do not hold 198.51.100.0/24.",
+            ),
+        ] {
+            let (status, body) = response;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body, format!("{expected}\n{UNTIL_RESTART_NOTE}"));
+        }
+    }
+
     /// Each change of traffic control through the admin API logs one info
     /// line with what it changed. A refused request logs no line, and neither
     /// does a request that changes nothing.
@@ -1636,6 +1672,14 @@ mod tests {
                      simulation_burst_gas: None, default_action: None }",
                 ),
             ),
+            // The values in force change nothing.
+            (
+                "POST",
+                "/traffic-control?connection_blocklist_ttl_sec=300&dry_run=false",
+                StatusCode::OK,
+                None,
+            ),
+            ("POST", "/traffic-control", StatusCode::OK, None),
             // A validator refuses the simulation gas settings.
             (
                 "POST",
@@ -1649,7 +1693,7 @@ mod tests {
                 StatusCode::OK,
                 Some(
                     "INFO iota_node::admin: Traffic control access rule added list=allow \
-                     network=10.0.0.1",
+                     network=10.0.0.1/32",
                 ),
             ),
             // The allow rules hold it already.
@@ -1672,7 +1716,7 @@ mod tests {
                 StatusCode::OK,
                 Some(
                     "INFO iota_node::admin: Traffic control access rule removed list=allow \
-                     network=10.0.0.1",
+                     network=10.0.0.1/32",
                 ),
             ),
             // The allow rules no longer hold it.
@@ -1681,6 +1725,25 @@ mod tests {
                 "/traffic-control/access-rules?list=allow&client=10.0.0.1",
                 StatusCode::OK,
                 None,
+            ),
+            // The node holds the rule as the IPv4 network.
+            (
+                "POST",
+                "/traffic-control/access-rules?list=allow&client=::ffff:198.51.100.0/120",
+                StatusCode::OK,
+                Some(
+                    "INFO iota_node::admin: Traffic control access rule added list=allow \
+                     network=198.51.100.0/24",
+                ),
+            ),
+            (
+                "DELETE",
+                "/traffic-control/access-rules?list=allow&client=::ffff:198.51.100.0/120",
+                StatusCode::OK,
+                Some(
+                    "INFO iota_node::admin: Traffic control access rule removed list=allow \
+                     network=198.51.100.0/24",
+                ),
             ),
             (
                 "POST",
@@ -1935,7 +1998,7 @@ mod tests {
         );
         assert_eq!(status, StatusCode::OK);
         assert!(
-            body.starts_with("Added 198.51.100.7 to the allow rules."),
+            body.starts_with("Added 198.51.100.7/32 to the allow rules."),
             "{body}"
         );
         assert!(body.ends_with(UNTIL_RESTART_NOTE), "{body}");
@@ -1946,7 +2009,7 @@ mod tests {
             query("/?list=allow&client=198.51.100.7"),
         );
         assert!(
-            body.starts_with("Removed 198.51.100.7 from the allow rules."),
+            body.starts_with("Removed 198.51.100.7/32 from the allow rules."),
             "{body}"
         );
 
