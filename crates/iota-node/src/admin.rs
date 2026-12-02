@@ -950,15 +950,20 @@ fn unblock_traffic_control_client_response(
     state: &AuthorityState,
     UnblockQuery { client }: UnblockQuery,
 ) -> (StatusCode, String) {
-    change_response(state.unblock_traffic_control_client(&client).map(
-        |unblocked| match unblocked {
-            true => format!("Unblocked {client}."),
-            false => format!(
-                "{client} had no block in force; what the spam and error policies counted \
-                     for it and its simulation gas balance were reset."
-            ),
-        },
-    ))
+    change_response(
+        state
+            .unblock_traffic_control_client(&client)
+            .and_then(|unblocked| {
+                let client = state.traffic_control_blocklist_name_of_client(&client)?;
+                Ok(match unblocked {
+                    true => format!("Unblocked {client}."),
+                    false => format!(
+                        "{client} had no block in force; what the spam and error policies \
+                         counted for it and its simulation gas balance were reset."
+                    ),
+                })
+            }),
+    )
 }
 
 /// The query of `GET /traffic-control/simulation-gas-balances`.
@@ -1340,6 +1345,75 @@ mod tests {
             let (status, body) = send_to_traffic_control_router(&state, "POST", uri).await;
             assert_eq!((status, body.as_str()), answer, "{uri}");
         }
+    }
+
+    /// The answers to a block and an unblock name the client as the blocklist
+    /// names it: the IPv6 prefix of an address, and the IPv4 address of an
+    /// IPv4-mapped address. An unblock of another address of a blocked prefix
+    /// lifts the block of the prefix.
+    #[tokio::test]
+    async fn the_admin_router_names_the_client_as_the_blocklist_does_in_block_and_unblock_answers()
+    {
+        let state = authority(Some(PolicyConfig {
+            dry_run: false,
+            ..Default::default()
+        }))
+        .await;
+        for (method, uri, answer) in [
+            (
+                "POST",
+                "/traffic-control/blocklist?client=2001:db8:1:2::5&ttl_sec=60",
+                "Blocked 2001:db8:1:2::/64 for 60 seconds.",
+            ),
+            (
+                "POST",
+                "/traffic-control/blocklist?client=2001:db8:1:2::9&ttl_sec=30",
+                "2001:db8:1:2::/64 keeps the longer block in force: 60 seconds left, with the \
+                 reason manual.",
+            ),
+            (
+                "DELETE",
+                "/traffic-control/blocklist?client=2001:db8:1:2::9",
+                "Unblocked 2001:db8:1:2::/64.",
+            ),
+            (
+                "DELETE",
+                "/traffic-control/blocklist?client=2001:db8:1:2::5",
+                "2001:db8:1:2::/64 had no block in force; what the spam and error policies \
+                 counted for it and its simulation gas balance were reset.",
+            ),
+            (
+                "POST",
+                "/traffic-control/blocklist?client=::ffff:203.0.113.9&ttl_sec=60",
+                "Blocked 203.0.113.9 for 60 seconds.",
+            ),
+            (
+                "DELETE",
+                "/traffic-control/blocklist?client=::ffff:203.0.113.9",
+                "Unblocked 203.0.113.9.",
+            ),
+            (
+                "DELETE",
+                "/traffic-control/blocklist?client=::ffff:203.0.113.9",
+                "203.0.113.9 had no block in force; what the spam and error policies counted \
+                 for it and its simulation gas balance were reset.",
+            ),
+        ] {
+            let (status, body) = send_to_traffic_control_router(&state, method, uri).await;
+            assert_eq!(
+                (status, body.as_str()),
+                (
+                    StatusCode::OK,
+                    format!("{answer}\nThe change lasts until the node restarts.\n").as_str()
+                ),
+                "{method} {uri}"
+            );
+        }
+        let (status, body) =
+            send_to_traffic_control_router(&state, "GET", "/traffic-control/blocklist").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let blocklist: BlockedClients = serde_json::from_str(&body).unwrap();
+        assert_eq!(blocklist, BlockedClients::default());
     }
 
     /// A validator serves no simulations, so it refuses each simulation gas
