@@ -692,7 +692,11 @@ async fn traffic_control_response(
     params: TrafficControlReconfigParams,
 ) -> (StatusCode, String) {
     let sets_default_deny = params.default_action == Some(DefaultAction::Deny);
-    match state.reconfigure_traffic_control(params).await {
+    match state
+        .reconfigure_traffic_control(params.clone())
+        .await
+        .inspect(|_| info!(settings =? params, "Traffic control settings updated"))
+    {
         Ok(updated_state) => (
             StatusCode::OK,
             format!(
@@ -835,6 +839,15 @@ fn add_traffic_control_access_rule_response(
     change_response(
         state
             .add_traffic_control_access_rule(list, &client)
+            .inspect(|added| {
+                if *added {
+                    info!(
+                        list =% list_name,
+                        network =% client,
+                        "Traffic control access rule added"
+                    );
+                }
+            })
             .map(|added| match added {
                 true => format!("Added {client} to the {list_name} rules."),
                 false => format!("The {list_name} rules already hold {client}."),
@@ -857,6 +870,15 @@ fn remove_traffic_control_access_rule_response(
     change_response(
         state
             .remove_traffic_control_access_rule(list, &client)
+            .inspect(|removed| {
+                if *removed {
+                    info!(
+                        list =% list_name,
+                        network =% client,
+                        "Traffic control access rule removed"
+                    );
+                }
+            })
             .map(|removed| match removed {
                 true => format!("Removed {client} from the {list_name} rules."),
                 false => format!("The {list_name} rules do not hold {client}."),
@@ -917,6 +939,7 @@ fn block_traffic_control_client_response(
                 let new_block_is_in_force =
                     block.reason == BlockReason::Manual && block.seconds_left <= ttl_sec;
                 if new_block_is_in_force {
+                    info!(client =% block.client, ttl_sec, "Traffic control client blocked");
                     format!(
                         "Blocked {} for {} seconds.{dry_run_note}",
                         block.client, block.seconds_left
@@ -955,6 +978,7 @@ fn unblock_traffic_control_client_response(
             .unblock_traffic_control_client(&client)
             .and_then(|unblocked| {
                 let client = state.traffic_control_blocklist_name_of_client(&client)?;
+                info!(client =% client, "Traffic control client unblocked");
                 Ok(match unblocked {
                     true => format!("Unblocked {client}."),
                     false => format!(
@@ -1538,6 +1562,180 @@ mod tests {
             }),
             "{body}"
         );
+    }
+
+    /// What a subscriber wrote, as the node writes its log in plain text
+    /// without `RUST_LOG_JSON`, but without the time.
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CapturedLog {
+        /// The lines of this module, each with its level first.
+        fn admin_lines(&self) -> Vec<String> {
+            String::from_utf8(self.0.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains(" iota_node::admin: "))
+                .map(|line| line.trim().to_owned())
+                .collect()
+        }
+    }
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Each change of traffic control through the admin API logs one info
+    /// line with what it changed. A refused request logs no line, and neither
+    /// does a request that changes nothing.
+    #[tokio::test]
+    async fn the_admin_router_logs_each_change_of_traffic_control() {
+        let state = authority(Some(PolicyConfig {
+            access_rules: AccessRules {
+                deny: vec!["192.0.2.0/24".to_string()],
+                ..Default::default()
+            },
+            dry_run: false,
+            ..Default::default()
+        }))
+        .await;
+        assert!(state.config.is_validator());
+        let log = CapturedLog::default();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .without_time()
+                .with_writer(log.clone())
+                .finish(),
+        );
+        for (method, uri, status, line) in [
+            (
+                "POST",
+                "/traffic-control?connection_blocklist_ttl_sec=300&dry_run=false",
+                StatusCode::OK,
+                Some(
+                    "INFO iota_node::admin: Traffic control settings updated \
+                     settings=TrafficControlReconfigParams { error_threshold: None, \
+                     spam_threshold: None, dry_run: Some(false), connection_blocklist_ttl_sec: \
+                     Some(300), proxy_blocklist_ttl_sec: None, simulation_gas_per_sec: None, \
+                     simulation_burst_gas: None, default_action: None }",
+                ),
+            ),
+            // A validator refuses the simulation gas settings.
+            (
+                "POST",
+                "/traffic-control?simulation_gas_per_sec=1",
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
+            (
+                "POST",
+                "/traffic-control/access-rules?list=allow&client=10.0.0.1",
+                StatusCode::OK,
+                Some(
+                    "INFO iota_node::admin: Traffic control access rule added list=allow \
+                     network=10.0.0.1",
+                ),
+            ),
+            // The allow rules hold it already.
+            (
+                "POST",
+                "/traffic-control/access-rules?list=allow&client=10.0.0.1",
+                StatusCode::OK,
+                None,
+            ),
+            // The deny rules hold it.
+            (
+                "POST",
+                "/traffic-control/access-rules?list=allow&client=192.0.2.0/24",
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
+            (
+                "DELETE",
+                "/traffic-control/access-rules?list=allow&client=10.0.0.1",
+                StatusCode::OK,
+                Some(
+                    "INFO iota_node::admin: Traffic control access rule removed list=allow \
+                     network=10.0.0.1",
+                ),
+            ),
+            // The allow rules no longer hold it.
+            (
+                "DELETE",
+                "/traffic-control/access-rules?list=allow&client=10.0.0.1",
+                StatusCode::OK,
+                None,
+            ),
+            (
+                "POST",
+                "/traffic-control/blocklist?client=2001:db8:1:2::5&ttl_sec=60",
+                StatusCode::OK,
+                Some(
+                    "INFO iota_node::admin: Traffic control client blocked \
+                     client=2001:db8:1:2::/64 ttl_sec=60",
+                ),
+            ),
+            // The longer block of the prefix stays in force.
+            (
+                "POST",
+                "/traffic-control/blocklist?client=2001:db8:1:2::9&ttl_sec=30",
+                StatusCode::OK,
+                None,
+            ),
+            (
+                "POST",
+                "/traffic-control/blocklist?client=203.0.113.9&ttl_sec=0",
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
+            (
+                "DELETE",
+                "/traffic-control/blocklist?client=2001:db8:1:2::9",
+                StatusCode::OK,
+                Some(
+                    "INFO iota_node::admin: Traffic control client unblocked \
+                     client=2001:db8:1:2::/64",
+                ),
+            ),
+            // An unblock also resets the counts of a client with no block.
+            (
+                "DELETE",
+                "/traffic-control/blocklist?client=203.0.113.9",
+                StatusCode::OK,
+                Some("INFO iota_node::admin: Traffic control client unblocked client=203.0.113.9"),
+            ),
+            (
+                "DELETE",
+                "/traffic-control/blocklist?client=no-address",
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
+        ] {
+            let logged = log.admin_lines().len();
+            let (answer_status, body) = send_to_traffic_control_router(&state, method, uri).await;
+            assert_eq!(answer_status, status, "{method} {uri}: {body}");
+            assert_eq!(
+                log.admin_lines()[logged..],
+                Vec::from_iter(line.map(str::to_owned)),
+                "{method} {uri}"
+            );
+        }
     }
 
     #[tokio::test]
