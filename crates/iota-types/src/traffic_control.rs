@@ -296,6 +296,10 @@ pub enum BlockReason {
     Error,
     /// An operator blocked the client through the admin API.
     Manual,
+    /// A reason that a later version of the node gives, which this version
+    /// does not know. The node never gives it.
+    #[serde(other)]
+    Unknown,
 }
 
 impl std::fmt::Display for BlockReason {
@@ -304,6 +308,7 @@ impl std::fmt::Display for BlockReason {
             Self::Spam => "spam",
             Self::Error => "error",
             Self::Manual => "manual",
+            Self::Unknown => "unknown",
         })
     }
 }
@@ -758,6 +763,29 @@ mod tests {
     fn an_unknown_freq_threshold_key_fails_to_load_and_names_it() {
         let error = load_error(r#"{"spam-policy-type": {"freq-threshold": {"client-limit": 5}}}"#);
         assert!(error.contains("unknown field `client-limit`"), "{error}");
+    }
+
+    /// A blocklist answer of a later node can hold a reason that this version
+    /// does not know. It still reads, and the reason shows as `unknown`.
+    #[test]
+    fn a_blocklist_with_a_reason_of_a_later_version_reads() {
+        let blocklist: super::BlockedClients = serde_json::from_str(
+            r#"{"clients": [
+                {"client": "203.0.113.9", "proxied": false, "reason": "manual", "seconds_left": 60},
+                {"client": "203.0.113.10", "proxied": false, "reason": "a-later-reason", "seconds_left": 30}
+            ], "omitted": 0}"#,
+        )
+        .unwrap();
+        let reasons = blocklist
+            .clients
+            .iter()
+            .map(|block| block.reason)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reasons,
+            [super::BlockReason::Manual, super::BlockReason::Unknown]
+        );
+        assert_eq!(super::BlockReason::Unknown.to_string(), "unknown");
     }
 
     #[test]
