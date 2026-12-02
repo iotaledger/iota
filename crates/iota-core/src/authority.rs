@@ -2603,6 +2603,20 @@ impl AuthorityState {
         self.traffic_controller_for_admin()?.unblock_client(client)
     }
 
+    /// The name that the blocklist gives `client`, an IP address or an IPv6
+    /// prefix as the blocklist names it: an IPv6 address is named by its
+    /// prefix, such as `2001:db8:1:2::/64`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidAdminRequest` when traffic control is off on this node, or when
+    /// `client` is neither an IP address nor an IPv6 prefix as the blocklist
+    /// names it.
+    pub fn traffic_control_blocklist_name_of_client(&self, client: &str) -> IotaResult<String> {
+        self.traffic_controller_for_admin()?
+            .blocklist_name_of_client(client)
+    }
+
     /// The `top` clients with the lowest simulation gas balances, lowest
     /// first.
     ///
