@@ -136,12 +136,17 @@ pub(crate) mod tests {
     /// without `RUST_LOG_JSON`, and returns what it wrote.
     pub(crate) fn capture_plain(f: impl FnOnce()) -> CapturedLog {
         let log = CapturedLog::default();
+        capture_plain_into(&log, f);
+        log
+    }
+
+    /// Runs `f` as [`capture_plain`] does, and adds what it writes to `log`.
+    pub(crate) fn capture_plain_into(log: &CapturedLog, f: impl FnOnce()) {
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .with_writer(log.clone())
             .finish();
         tracing::subscriber::with_default(subscriber, f);
-        log
     }
 
     /// Runs `f` with a subscriber that writes JSON as the node does with
