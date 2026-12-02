@@ -1189,6 +1189,45 @@ pub mod tests {
         assert_eq!(errs, vec!["Query nesting is over 5".to_string()]);
     }
 
+    pub async fn test_introspection_output_node_limit_impl() {
+        let service_config = ServiceConfig {
+            limits: Limits {
+                max_output_nodes: 500,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // The query has depth 19, so it is in the default depth limit. Each
+        // `fields { type {` pair multiplies the size of the response.
+        const QUERY: &str = "{ __schema { types { \
+            fields { type { fields { type { fields { type { fields { type { \
+            fields { type { fields { type { fields { type { fields { type { \
+            name \
+            } } } } } } } } } } } } } } } } } } }";
+
+        let schema = prep_schema(None, Some(service_config))
+            .await
+            .context_data(PayloadSize(QUERY.len() as u64))
+            .extension(QueryLimitsChecker)
+            .build_schema();
+
+        let response = schema.execute(QUERY).await;
+        assert!(response.is_err(), "the query should fail");
+        let mut errs: Vec<_> = response
+            .into_result()
+            .unwrap_err()
+            .into_iter()
+            .map(|e| e.message)
+            .collect();
+        // Each field that resolves after the limit adds the same error.
+        errs.dedup();
+        assert_eq!(
+            errs,
+            vec!["Introspection output has over 500 nodes".to_string()]
+        );
+    }
+
     pub async fn test_standard_introspection_query_impl() {
         // The query of `getIntrospectionQuery()` in graphql-js 16.15.0, with all
         // boolean options set to `true` and the default `typeDepth` of 9.
