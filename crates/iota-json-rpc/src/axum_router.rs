@@ -326,13 +326,12 @@ mod tests {
     }
 
     /// A JSON-RPC router serving `methods`, whose traffic controller runs
-    /// `policy_config` without dry run, reading the client from the socket.
+    /// `policy_config` without dry run.
     fn router_with_policy_config_and_methods(
         policy_config: PolicyConfig,
         methods: Methods,
     ) -> (axum::Router, Arc<TrafficController>) {
         let policy_config = PolicyConfig {
-            client_id_source: ClientIdSource::SocketAddr,
             connection_blocklist_ttl_sec: 120,
             spam_sample_rate: Weight::one(),
             dry_run: false,
@@ -520,6 +519,32 @@ mod tests {
             body.contains(r#""result":false"#),
             "with an allow rule the request reserves no gas and is not refused: {body}"
         );
+    }
+
+    /// The policies charge nobody for a request whose client IP the node
+    /// cannot resolve, so it reserves no simulation gas either. With
+    /// `x-forwarded-for` and no header, the node resolves no client.
+    #[tokio::test]
+    async fn a_client_with_no_resolved_address_reserves_no_simulation_gas() {
+        let (router, traffic_controller) = router_with_policy_config_and_methods(
+            PolicyConfig {
+                client_id_source: ClientIdSource::XForwardedFor(1),
+                ..gas_limited(AccessRules::default())
+            },
+            simulating_methods(),
+        );
+        // The balance of a resolved client is used up meanwhile.
+        let _held = traffic_controller
+            .check(&Some(CLIENT.ip()), &None)
+            .unwrap()
+            .reserve_simulation_gas()
+            .unwrap()
+            .expect("the limit is on");
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"test_simulate"}"#;
+        for _ in 0..2 {
+            let (_, body) = send(&router, Some("application/json"), request).await;
+            assert!(body.contains(r#""result":false"#), "{body}");
+        }
     }
 
     /// A body the `Json` extractor rejects keeps its status and is tallied, and
