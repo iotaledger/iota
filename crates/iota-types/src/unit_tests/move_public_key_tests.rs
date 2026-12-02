@@ -394,6 +394,64 @@ fn address_error_on_wrong_length_bytes() {
     );
 }
 
+// === key_id() ===
+
+#[test]
+fn key_id_ed25519() {
+    assert_eq!(
+        key_id_hex(SignatureScheme::Ed25519, ED25519_PK_HEX),
+        "43541042c153e0e498a08a8db868f1614c9366694fa730bd8a07fc5d7c931f0d"
+    );
+}
+
+#[test]
+fn key_id_secp256k1() {
+    assert_eq!(
+        key_id_hex(SignatureScheme::Secp256k1, SECP256K1_PK_HEX),
+        "2fecbdf2652b089c64d127158d388621fdbbd156533fbcca5a0082aa0d2939fa"
+    );
+}
+
+#[test]
+fn key_id_secp256r1() {
+    assert_eq!(
+        key_id_hex(SignatureScheme::Secp256r1, SECP256R1_PK_HEX),
+        "318f591092f10b67a81963954fb9539ea3919444417726be4e1b95ce44fe2fc0"
+    );
+}
+
+#[test]
+fn key_id_passkey() {
+    assert_eq!(
+        key_id_hex(SignatureScheme::PasskeyAuthenticator, SECP256R1_PK_HEX),
+        "a2f90cd2552d45ab5ba157dacf19597e2018108c6a80e4d7a4a5680d1542a7e8"
+    );
+}
+
+#[test]
+fn key_id_multisig() {
+    let (_, committee) = multisig_committee();
+    assert_eq!(
+        hex::encode(multisig_public_key(&committee).key_id()),
+        "7fb2f7fa92b6253f80e47fb799de337c124d0ce2032d3a4118fd99970f337052"
+    );
+}
+
+#[test]
+fn key_id_differs_between_schemes_of_the_same_bytes() {
+    assert_ne!(
+        key_id_hex(SignatureScheme::Secp256r1, SECP256R1_PK_HEX),
+        key_id_hex(SignatureScheme::PasskeyAuthenticator, SECP256R1_PK_HEX)
+    );
+}
+
+/// Returns the hex encoded key id of the public key with the raw bytes
+/// `raw_hex` under `scheme`.
+fn key_id_hex(scheme: SignatureScheme, raw_hex: &str) -> String {
+    let public_key = MovePublicKey::new(scheme, hex::decode(raw_hex).unwrap()).unwrap();
+    hex::encode(public_key.key_id())
+}
+
 // === Cross-language pin tests (Move ↔ Rust address parity) ===
 
 // Key material shared with the Move test vectors in public_key_tests.move.
