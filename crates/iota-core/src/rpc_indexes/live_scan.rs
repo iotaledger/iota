@@ -350,16 +350,16 @@ impl<'a> RpcIndexesPartitionIndexer<'a> {
             if let Some((key, info)) = try_create_package_version_info(object) {
                 self.buffers.package_version.insert(&key, &info)?;
             }
+            // Staged for every parent: the rows of parents that are not a
+            // `SmartAccount` are removed once the whole set is ingested.
+            if let Some(key) = try_create_account_key(object) {
+                self.buffers.account_key.insert(&key, &())?;
+            }
         }
         // `display` is shared by both API groups, unlike `package_version`.
         if super::schema::maintains_display(self.groups) {
             if let Some((key, info)) = try_create_display_index_info_from_object(object) {
                 merge_display_into(&mut self.display_metadata.lock(), key, info);
-            }
-            // Staged for every parent: the rows of parents that are not a
-            // `SmartAccount` are removed once the whole set is ingested.
-            if let Some(key) = try_create_account_key(object) {
-                self.buffers.account_key.insert(&key, &())?;
             }
         }
 
@@ -648,6 +648,7 @@ impl RpcIndexesRestorer {
             coin_metadata,
             display_metadata,
             sst_files,
+            groups,
             ..
         } = self;
         sst_files.ingest(&tables)?;
@@ -655,7 +656,7 @@ impl RpcIndexesRestorer {
         write_display_metadata(&tables, display_metadata)?;
         // A restore offers no way to cancel it part way.
         remove_account_keys_of_other_objects(&tables, live_objects, &AtomicBool::new(false))?;
-        tables.adopt_bulk_ingestion(Some(restore_checkpoint))?;
+        tables.adopt_bulk_ingestion(Some(restore_checkpoint), &groups)?;
 
         let weak_db = tables.meta.db.close_handle();
         drop(tables);

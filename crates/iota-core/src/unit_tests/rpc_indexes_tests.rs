@@ -2917,7 +2917,10 @@ async fn test_restore_seeds_display_for_a_jsonrpc_only_store() {
         partition.index_object(object).unwrap();
         partition.finish().unwrap();
     }
-    restorer.finalize(0).await.unwrap();
+    restorer
+        .finalize(0, &InMemoryStorage::new(objects.to_vec()))
+        .await
+        .unwrap();
     let restored = RpcIndexesStore::new_without_init(restored_dir, None, groups);
 
     assert_eq!(

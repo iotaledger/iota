@@ -471,6 +471,7 @@ impl IndexStoreTables {
     fn adopt_bulk_ingestion(
         &self,
         highest_executed: Option<CheckpointSequenceNumber>,
+        groups: &BTreeSet<IndexGroup>,
     ) -> Result<(), TypedStoreError> {
         // Flush before writing the WAL-durable watermarks, or a crash could
         // leave them over unflushed data. Flushing one table flushes every
@@ -480,11 +481,13 @@ impl IndexStoreTables {
             .insert(&(), &highest_executed.map_or(0, |c| c.saturating_add(1)))?;
         if let Some(highest_executed) = highest_executed {
             self.watermark.insert(&(), &highest_executed)?;
-            // The live object scan of this build seeded `display` and
-            // `account_key`, so the backfill from the live set at startup
-            // has nothing left to do.
+            // The live object scan of this build seeded the shared `display`
+            // table, and `account_key` when it serves gRPC, so the backfill
+            // from the live set at startup has nothing left to do.
             self.display_backfilled.insert(&(), &highest_executed)?;
-            self.account_key_backfilled.insert(&(), &highest_executed)?;
+            if groups.contains(&IndexGroup::Grpc) {
+                self.account_key_backfilled.insert(&(), &highest_executed)?;
+            }
         }
         Ok(())
     }
@@ -801,7 +804,7 @@ impl RpcIndexesStore {
 
             match initialized {
                 Ok(indexed_through) => init_tables
-                    .adopt_bulk_ingestion(indexed_through)
+                    .adopt_bulk_ingestion(indexed_through, &groups)
                     .map_err(StorageError::custom)?,
                 // Keyed on the error, not on the flag: a real failure that
                 // races the shutdown must stay a failure.
@@ -920,10 +923,11 @@ impl RpcIndexesStore {
     /// node can no longer fill the tables from the checkpoints it has pruned,
     /// so this recovers them without a full re-index.
     ///
-    /// A no-op unless the store serves gRPC and one of the tables misses
-    /// checkpoints. `account_key` is cleared before it is filled, and each
-    /// table it fills is marked with the watermark once filled, so an
-    /// interrupted run re-runs in full on the next open.
+    /// A no-op unless a table it maintains misses checkpoints: `display` is
+    /// shared by both API groups, `account_key` is gRPC-only. `account_key` is
+    /// cleared before it is filled, and each table it fills is marked with the
+    /// watermark once filled, so an interrupted run re-runs in full on the next
+    /// open.
     async fn backfill_from_live_set(
         self: &Arc<Self>,
         authority_store: &Arc<AuthorityStore>,
@@ -949,13 +953,16 @@ impl RpcIndexesStore {
                 .map_err(StorageError::custom)?,
             Some(watermark),
         );
-        let fill_account_key = !is_current(
-            self.tables
-                .account_key_backfilled
-                .get(&())
-                .map_err(StorageError::custom)?,
-            Some(watermark),
-        );
+        // `account_key` is gRPC-only, unlike the shared `display` table, so a
+        // store that does not serve gRPC neither fills nor marks it.
+        let fill_account_key = self.serves(IndexGroup::Grpc)
+            && !is_current(
+                self.tables
+                    .account_key_backfilled
+                    .get(&())
+                    .map_err(StorageError::custom)?,
+                Some(watermark),
+            );
         if !fill_display && !fill_account_key {
             return Ok(());
         }
@@ -998,7 +1005,9 @@ impl RpcIndexesStore {
                     .map_err(StorageError::custom)?;
             }
             store.display_current.store(true, Ordering::Relaxed);
-            store.account_key_current.store(true, Ordering::Relaxed);
+            store
+                .account_key_current
+                .store(store.serves(IndexGroup::Grpc), Ordering::Relaxed);
             Ok(())
         })
         .await
@@ -1256,8 +1265,10 @@ impl RpcIndexesStore {
         let jsonrpc_metrics = JsonRpcMetrics::new(registry);
         let indexed_at_open = tables.watermark.get(&())?;
         let display_current = is_current(tables.display_backfilled.get(&())?, indexed_at_open);
-        let account_key_current =
-            is_current(tables.account_key_backfilled.get(&())?, indexed_at_open);
+        // `account_key` is gRPC-only, so a store that does not serve gRPC
+        // never treats it as current, even if it carries an old marker.
+        let account_key_current = groups.contains(&IndexGroup::Grpc)
+            && is_current(tables.account_key_backfilled.get(&())?, indexed_at_open);
 
         Ok(Self {
             tables,
