@@ -7376,6 +7376,7 @@ dependencies = [
  "tonic-health",
  "tower 0.4.13",
  "tracing",
+ "tracing-subscriber",
  "typed-store",
  "url",
 ]
