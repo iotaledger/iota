@@ -60,8 +60,8 @@ use iota_types::{
     programmable_transaction_builder::ProgrammableTransactionBuilder,
     quorum_driver_types::QuorumDriverResponse,
     transaction::{
-        CallArg, TEST_ONLY_GAS_UNIT_FOR_HEAVY_COMPUTATION_STORAGE, TransactionAPI,
-        TransactionEnvelope,
+        CallArg, DEFAULT_VALIDATOR_GAS_PRICE, TEST_ONLY_GAS_UNIT_FOR_HEAVY_COMPUTATION_STORAGE,
+        TransactionAPI, TransactionEnvelope,
     },
 };
 use move_command_line_common::error_bitset::ErrorBitset;
@@ -4820,6 +4820,331 @@ async fn test_builtin_ed25519_authenticator() -> Result<(), anyhow::Error> {
     let sig = builtin_sig_for_keypair(&kp, &tx_data, aa_ref)?;
     let aa_tx = TransactionEnvelope::new(SenderSignedTransaction::new(tx_data, vec![sig]));
     test_env.execute_and_check_tx_correctness(aa_tx).await
+}
+
+/// Test that the built-in authenticator charges the cost of an Ed25519
+/// signature within `max_auth_gas`: an Ed25519 account is authenticated with
+/// `max_auth_gas` buying exactly what its authentication costs, and with one
+/// gas unit less runs out of gas inside the signature check.
+#[sim_test]
+async fn test_builtin_ed25519_authenticator_passes_at_max_auth_gas_and_fails_one_gas_unit_below()
+-> Result<(), anyhow::Error> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    const ED25519_COST_GAS_UNITS: u64 = 500;
+    // The Ed25519 signature and 3 gas units for the rest of the
+    // authentication, rounded up to a whole gas unit.
+    const AUTH_GAS_UNITS: u64 = ED25519_COST_GAS_UNITS + 3;
+
+    telemetry_subscribers::init_for_testing();
+    // The protocol config is read again at each epoch, so a new
+    // `max_auth_gas` takes effect from the next epoch.
+    let max_auth_gas = Arc::new(AtomicU64::new(AUTH_GAS_UNITS * DEFAULT_VALIDATOR_GAS_PRICE));
+    let _guard = ProtocolConfig::apply_overrides_for_testing({
+        let max_auth_gas = max_auth_gas.clone();
+        move |_, mut config| {
+            config
+                .set_public_key_verify_builtin_authenticator_signature_impl_ed25519_cost_for_testing(
+                    // The cost is in internal gas units, a thousand to a gas unit.
+                    ED25519_COST_GAS_UNITS * 1000,
+                );
+            config.set_max_auth_gas_for_testing(max_auth_gas.load(Ordering::SeqCst));
+            config
+        }
+    });
+
+    let mut test_env = TestEnvironment::new().await;
+    test_env.init_builtin_abstract_account_state().await;
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    assert_eq!(rgp, DEFAULT_VALIDATOR_GAS_PRICE);
+
+    let owner = test_env.owner.unwrap();
+    let key_pair = test_env
+        .test_cluster
+        .wallet
+        .config()
+        .keystore()
+        .get_key(&owner)?
+        .as_keypair()?
+        .clone();
+    test_env
+        .setup_builtin_account(
+            key_pair.public_key().scheme(),
+            key_pair.public_key().as_ref().to_vec(),
+        )
+        .await?;
+    let aa_ref = test_env.aa_ref.unwrap();
+    let aa_sender: Address = aa_ref.object_id.into();
+
+    let mut aa_txs = Vec::new();
+    for _ in 0..2 {
+        let aa_gas = test_env
+            .test_cluster
+            .fund_address_and_return_gas(rgp, Some(20_000_000_000), aa_sender)
+            .await;
+        let pt = test_env.craft_aa_simple_ptb(AA_MODULE_NAME)?;
+        let tx_data = test_env
+            .craft_tx_from_pt(pt, aa_gas, aa_sender, None)
+            .await?;
+        let sig = builtin_sig_for_keypair(&key_pair, &tx_data, aa_ref)?;
+        aa_txs.push(TransactionEnvelope::new(SenderSignedTransaction::new(
+            tx_data,
+            vec![sig],
+        )));
+    }
+    let [passing_tx, failing_tx] = <[_; 2]>::try_from(aa_txs).unwrap();
+
+    // `execute_transaction` panics unless the transaction is executed.
+    test_env.test_cluster.execute_transaction(passing_tx).await;
+
+    let smaller_max_auth_gas = (AUTH_GAS_UNITS - 1) * rgp;
+    max_auth_gas.store(smaller_max_auth_gas, Ordering::SeqCst);
+    test_env.test_cluster.force_new_epoch().await;
+
+    let err = test_env.admission_error(true, failing_tx).await;
+    let IotaError::MoveAuthenticatorExecutionFailure { error } = &err else {
+        panic!("Expected MoveAuthenticatorExecutionFailure, got: {err:?}");
+    };
+    assert!(
+        error.contains(&format!("ran out of max_auth_gas ({smaller_max_auth_gas})"))
+            && error.contains("OUT_OF_GAS"),
+        "Expected the authentication to run out of max_auth_gas ({smaller_max_auth_gas}), got: {error}"
+    );
+    assert!(
+        error.contains(r#"name: Identifier("public_key")"#),
+        "Expected the authentication to run out of gas in the `public_key` native, got: {error}"
+    );
+    Ok(())
+}
+
+/// Test that the built-in authenticator charges the cost of an Ed25519
+/// signature from the protocol config.
+#[sim_test]
+async fn test_builtin_ed25519_authenticator_charges_the_signature_cost() -> Result<(), anyhow::Error>
+{
+    // Far more than the rest of the transaction costs, so a wrong charge
+    // cannot go unnoticed.
+    const ED25519_COST_GAS_UNITS: u64 = 500;
+
+    telemetry_subscribers::init_for_testing();
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_public_key_verify_builtin_authenticator_signature_impl_ed25519_cost_for_testing(
+            // The cost is in internal gas units, a thousand to a gas unit.
+            ED25519_COST_GAS_UNITS * 1000,
+        );
+        // The computation cost is otherwise rounded up.
+        config.set_gas_rounding_step_for_testing(1);
+        config
+    });
+
+    let mut test_env = TestEnvironment::new().await;
+    test_env.init_builtin_abstract_account_state().await;
+
+    let owner = test_env.owner.unwrap();
+    let key_pair = test_env
+        .test_cluster
+        .wallet
+        .config()
+        .keystore()
+        .get_key(&owner)?
+        .as_keypair()?
+        .clone();
+    test_env
+        .setup_builtin_account(
+            key_pair.public_key().scheme(),
+            key_pair.public_key().as_ref().to_vec(),
+        )
+        .await?;
+    let aa_ref = test_env.aa_ref.unwrap();
+    let aa_sender: Address = aa_ref.object_id.into();
+
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    let aa_gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), aa_sender)
+        .await;
+
+    let pt = test_env.craft_aa_simple_ptb(AA_MODULE_NAME)?;
+    let tx_data = test_env
+        .craft_tx_from_pt(pt, aa_gas, aa_sender, None)
+        .await?;
+    let sig = builtin_sig_for_keypair(&key_pair, &tx_data, aa_ref)?;
+    let aa_tx = TransactionEnvelope::new(SenderSignedTransaction::new(tx_data, vec![sig]));
+    let effects = test_env.test_cluster.execute_transaction(aa_tx).await;
+
+    // The rest of the transaction, authentication included, costs 132 gas
+    // units.
+    assert_eq!(
+        effects.gas_cost_summary().computation_cost,
+        (ED25519_COST_GAS_UNITS + 132) * rgp,
+    );
+    Ok(())
+}
+
+/// Test that the built-in authenticator charges a MultiSig signature for the
+/// member signatures it carries, not for every member of its committee: a
+/// 2-of-3 Ed25519 MultiSig signed by two members pays for two Ed25519
+/// signatures.
+#[sim_test]
+async fn test_builtin_multisig_authenticator_charges_each_member_signature()
+-> Result<(), anyhow::Error> {
+    // Far more than the rest of the transaction costs, so the computation
+    // cost tells how many signatures were charged.
+    const ED25519_COST_GAS_UNITS: u64 = 500;
+
+    telemetry_subscribers::init_for_testing();
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_public_key_verify_builtin_authenticator_signature_impl_ed25519_cost_for_testing(
+            // The cost is in internal gas units, a thousand to a gas unit.
+            ED25519_COST_GAS_UNITS * 1000,
+        );
+        // Room for a signature of each committee member.
+        config
+            .set_max_auth_gas_for_testing(4 * ED25519_COST_GAS_UNITS * DEFAULT_VALIDATOR_GAS_PRICE);
+        // The computation cost is otherwise rounded up.
+        config.set_gas_rounding_step_for_testing(1);
+        config
+    });
+
+    let mut test_env = TestEnvironment::new().await;
+    test_env.init_builtin_abstract_account_state().await;
+
+    let keys =
+        [80u8, 81, 82].map(|seed| Ed25519PrivateKey::random_with(StdRng::from_seed([seed; 32])));
+    let committee = MultisigCommittee::new(
+        keys.iter()
+            .map(|key| MultisigMember::new(key.public_key(), 1))
+            .collect(),
+        2,
+    )?;
+    test_env
+        .setup_builtin_account(SignatureScheme::Multisig, bcs::to_bytes(&committee)?)
+        .await?;
+    let aa_ref = test_env.aa_ref.unwrap();
+    let aa_sender: Address = aa_ref.object_id.into();
+
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    assert_eq!(rgp, DEFAULT_VALIDATOR_GAS_PRICE);
+    let aa_gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), aa_sender)
+        .await;
+
+    let pt = test_env.craft_aa_simple_ptb(AA_MODULE_NAME)?;
+    let tx_data = test_env
+        .craft_tx_from_pt(pt, aa_gas, aa_sender, None)
+        .await?;
+
+    let signing_digest =
+        IntentMessage::new(Intent::iota_transaction(), tx_data.clone()).signing_digest();
+    let member_signatures = keys[..2]
+        .iter()
+        .map(|key| {
+            let signature: SimpleSignature = key.sign(&signing_digest);
+            signature.into()
+        })
+        .collect();
+    let multisig = MultisigAggregatedSignature::new(member_signatures, committee)?;
+    let wire_bytes = UserSignature::Multisig(multisig).to_bytes();
+    let aa_tx = builtin_authenticated_tx(
+        &tx_data,
+        aa_ref,
+        vec![CallArg::Pure(bcs::to_bytes(&wire_bytes)?)],
+        vec![],
+    );
+    let effects = test_env.test_cluster.execute_transaction(aa_tx).await;
+
+    // The rest of the transaction costs less than one signature.
+    let computation_cost_gas_units = effects.gas_cost_summary().computation_cost / rgp;
+    assert!(
+        (2 * ED25519_COST_GAS_UNITS..3 * ED25519_COST_GAS_UNITS)
+            .contains(&computation_cost_gas_units),
+        "Expected the cost of two Ed25519 signatures and less than one more, got \
+         {computation_cost_gas_units} gas units"
+    );
+    Ok(())
+}
+
+/// Test that a signature the built-in authenticator fails to decode pays only
+/// the base cost and the cost per byte of the signature, and not the cost of a
+/// signature of its scheme.
+///
+/// `max_auth_gas` is set below the cost of an Ed25519 signature, and the cost
+/// per byte to a gas unit. A signature with the Ed25519 flag that does not
+/// decode is then refused as invalid while its bytes fit in `max_auth_gas`,
+/// and runs out of `max_auth_gas` in the signature check once they do not.
+#[sim_test]
+async fn test_builtin_authenticator_charges_an_undecodable_signature_only_per_byte()
+-> Result<(), anyhow::Error> {
+    const ED25519_COST_GAS_UNITS: u64 = 500;
+    const MAX_AUTH_GAS_UNITS: u64 = 100;
+
+    telemetry_subscribers::init_for_testing();
+    let max_auth_gas = MAX_AUTH_GAS_UNITS * DEFAULT_VALIDATOR_GAS_PRICE;
+    let _guard = ProtocolConfig::apply_overrides_for_testing(move |_, mut config| {
+        // The costs are in internal gas units, a thousand to a gas unit.
+        config.set_public_key_verify_builtin_authenticator_signature_impl_ed25519_cost_for_testing(
+            ED25519_COST_GAS_UNITS * 1000,
+        );
+        config
+            .set_public_key_verify_builtin_authenticator_signature_impl_cost_per_byte_for_testing(
+                1000,
+            );
+        config.set_max_auth_gas_for_testing(max_auth_gas);
+        config
+    });
+
+    let (test_env, _, tx_data, aa_ref) = setup_builtin_ed25519_tx([83u8; 32]).await?;
+    assert_eq!(
+        test_env.test_cluster.get_reference_gas_price().await,
+        DEFAULT_VALIDATOR_GAS_PRICE
+    );
+    // The Ed25519 flag followed by zeros: an Ed25519 signature has a fixed
+    // length, which neither length below is.
+    let undecodable_signature_tx = |len: usize| -> anyhow::Result<TransactionEnvelope> {
+        let mut signature = vec![SignatureScheme::Ed25519.to_u8()];
+        signature.resize(len, 0);
+        Ok(builtin_authenticated_tx(
+            &tx_data,
+            aa_ref,
+            vec![CallArg::Pure(bcs::to_bytes(&signature)?)],
+            vec![],
+        ))
+    };
+
+    let err = test_env
+        .admission_error(true, undecodable_signature_tx(10)?)
+        .await;
+    let IotaError::MoveAuthenticatorExecutionFailure { error } = &err else {
+        panic!("Expected MoveAuthenticatorExecutionFailure, got: {err:?}");
+    };
+    assert_move_authentication_abort(
+        error,
+        BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME.as_str(),
+        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME,
+        INVALID_SIGNATURE_ERROR_CODE,
+    );
+
+    let err = test_env
+        .admission_error(
+            true,
+            undecodable_signature_tx(2 * MAX_AUTH_GAS_UNITS as usize)?,
+        )
+        .await;
+    let IotaError::MoveAuthenticatorExecutionFailure { error } = &err else {
+        panic!("Expected MoveAuthenticatorExecutionFailure, got: {err:?}");
+    };
+    assert!(
+        error.contains(&format!("ran out of max_auth_gas ({max_auth_gas})"))
+            && error.contains("OUT_OF_GAS")
+            && error.contains(r#"name: Identifier("public_key")"#),
+        "Expected the authentication to run out of max_auth_gas ({max_auth_gas}) in the \
+         `public_key` native, got: {error}"
+    );
+    Ok(())
 }
 
 /// Test that the built-in Secp256k1 authenticator lets a fresh Secp256k1

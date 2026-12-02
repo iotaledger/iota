@@ -141,28 +141,66 @@ impl From<&SimpleKeypair> for MovePublicKey {
     }
 }
 
-/// Verifies a built-in authenticator signature.
+/// A built-in authenticator signature, decoded for the public key it is
+/// checked against.
 ///
-/// `signature_bytes` is a `UserSignature` in wire format (`flag || payload`)
-/// whose scheme must be the scheme of `public_key`. This format is consistent
-/// for all schemes: Ed25519, Secp256k1, Secp256r1, MultiSig, and Passkey.
-///
-/// `tx_signing_digest` is the signing digest of the transaction: the digest of
-/// `IntentMessage(Intent::iota_transaction(), tx_data)`.
-///
-/// The multisig and passkey verification rules are taken from
-/// `protocol_config`.
-pub fn verify_builtin_authenticator_signature(
-    protocol_config: &ProtocolConfig,
-    public_key: &MovePublicKey,
-    signature_bytes: &[u8],
-    tx_signing_digest: &SigningDigest,
-) -> IotaResult<()> {
-    let (signature, address) = parse_signature_of_public_key(public_key, signature_bytes)?;
+/// It is decoded and verified in two steps, so that a caller can act between
+/// them, for example to charge for each signature it carries before verifying
+/// them.
+pub struct BuiltinAuthenticatorSignature {
+    signature: UserSignature,
+    address: Address,
+}
 
-    let verify_params = VerifyParams::from_protocol_config(protocol_config);
+impl BuiltinAuthenticatorSignature {
+    /// Decodes `signature_bytes`, a `UserSignature` in wire format
+    /// (`flag || payload`) whose scheme must be the scheme of `public_key`.
+    /// This format is consistent for all schemes: Ed25519, Secp256k1,
+    /// Secp256r1, MultiSig, and Passkey.
+    ///
+    /// A signature of another scheme is refused before it is decoded.
+    pub fn decode(public_key: &MovePublicKey, signature_bytes: &[u8]) -> IotaResult<Self> {
+        let (signature, address) = parse_signature_of_public_key(public_key, signature_bytes)?;
+        Ok(Self { signature, address })
+    }
 
-    signature.verify_signing_digest(tx_signing_digest, address, &verify_params)
+    /// The scheme of each signature it carries: its own for an Ed25519,
+    /// Secp256k1, Secp256r1 or Passkey signature, and that of each member
+    /// signature for a MultiSig signature. Committee members that did not
+    /// sign are not included.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: [`Self::decode`], the only way to build it, refuses
+    /// a signature of any other scheme by its flag byte before decoding it.
+    pub fn signature_schemes(&self) -> Vec<SignatureScheme> {
+        match &self.signature {
+            UserSignature::Simple(signature) => vec![signature.scheme()],
+            UserSignature::PasskeyAuthenticator(_) => vec![SignatureScheme::PasskeyAuthenticator],
+            UserSignature::Multisig(multisig) => multisig
+                .signatures()
+                .iter()
+                .map(|signature| signature.scheme())
+                .collect(),
+            _ => unreachable!("decode refuses every other scheme by its flag byte"),
+        }
+    }
+
+    /// Verifies that the signature signs `tx_signing_digest`, the signing
+    /// digest of the transaction: the digest of
+    /// `IntentMessage(Intent::iota_transaction(), tx_data)`.
+    ///
+    /// The multisig and passkey verification rules are taken from
+    /// `protocol_config`.
+    pub fn verify(
+        &self,
+        protocol_config: &ProtocolConfig,
+        tx_signing_digest: &SigningDigest,
+    ) -> IotaResult<()> {
+        let verify_params = VerifyParams::from_protocol_config(protocol_config);
+        self.signature
+            .verify_signing_digest(tx_signing_digest, self.address, &verify_params)
+    }
 }
 
 /// Verifies a signature, by `public_key`, of a personal message.

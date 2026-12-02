@@ -25,7 +25,7 @@ use crate::{
     crypto::PublicKey,
     error::IotaError,
     move_public_key::{
-        MovePublicKey, verify_builtin_authenticator_signature, verify_personal_message_signature,
+        BuiltinAuthenticatorSignature, MovePublicKey, verify_personal_message_signature,
     },
     signature::{AuthenticatorTrait, VerifyParams},
     transaction::{CallArg, TEST_ONLY_GAS_UNIT_FOR_TRANSFER, TransactionAPI},
@@ -460,7 +460,7 @@ fn address_multisig_secp256k1_secp256r1_matches_move_vector() {
     assert_eq!(move_pk.address().unwrap(), expected);
 }
 
-// === verify_builtin_authenticator_signature() happy path ===
+// === BuiltinAuthenticatorSignature decode() and verify() happy path ===
 
 #[test]
 fn verify_builtin_authenticator_signature_ok_ed25519() {
@@ -546,7 +546,83 @@ fn verify_builtin_authenticator_signature_ok_passkey() {
     assert!(verifier.verify().is_ok());
 }
 
-// === verify_builtin_authenticator_signature() errors ===
+// === BuiltinAuthenticatorSignature::signature_schemes() ===
+
+#[test]
+fn signature_schemes_of_a_single_key_is_its_scheme() {
+    for key_pair in [
+        SimpleKeypair::from(Ed25519PrivateKey::random_with(seeded_rng())),
+        SimpleKeypair::from(Secp256k1PrivateKey::random_with(seeded_rng())),
+        SimpleKeypair::from(Secp256r1PrivateKey::random_with(seeded_rng())),
+    ] {
+        let verifier = builtin_signature_verifier(&key_pair);
+        let signature =
+            BuiltinAuthenticatorSignature::decode(&verifier.public_key, &verifier.signature)
+                .unwrap();
+        assert_eq!(
+            signature.signature_schemes(),
+            vec![key_pair.public_key().scheme()]
+        );
+    }
+}
+
+#[test]
+fn signature_schemes_of_a_passkey_is_passkey() {
+    let key_pair = SimpleKeypair::from(Secp256r1PrivateKey::random_with(seeded_rng()));
+    let signature = passkey_signature(&key_pair, &[0; 32]);
+
+    let signature = BuiltinAuthenticatorSignature::decode(
+        &passkey_public_key(&key_pair),
+        &signature.to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        signature.signature_schemes(),
+        vec![SignatureScheme::PasskeyAuthenticator]
+    );
+}
+
+/// A MultiSig signature reports the schemes of the member signatures it
+/// carries, not the members of its committee.
+#[test]
+fn signature_schemes_of_a_multisig_are_those_of_its_member_signatures() {
+    let mut rng = seeded_rng();
+    let secp256k1_member = Secp256k1PrivateKey::random_with(&mut rng);
+    let secp256r1_member = Secp256r1PrivateKey::random_with(&mut rng);
+    let other_secp256r1_member = Secp256r1PrivateKey::random_with(&mut rng);
+    let committee = MultisigCommittee::new(
+        vec![
+            MultisigMember::new(secp256k1_member.public_key(), 1),
+            MultisigMember::new(secp256r1_member.public_key(), 1),
+            MultisigMember::new(other_secp256r1_member.public_key(), 1),
+        ],
+        2,
+    )
+    .unwrap();
+    let digest = [7u8; 32];
+    let multisig = UserSignature::Multisig(
+        MultisigAggregatedSignature::new(
+            vec![
+                UserSignature::Simple(secp256k1_member.sign(&digest)),
+                UserSignature::Simple(other_secp256r1_member.sign(&digest)),
+            ],
+            committee.clone(),
+        )
+        .unwrap(),
+    );
+
+    let signature = BuiltinAuthenticatorSignature::decode(
+        &multisig_public_key(&committee),
+        &multisig.to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        signature.signature_schemes(),
+        vec![SignatureScheme::Secp256k1, SignatureScheme::Secp256r1]
+    );
+}
+
+// === BuiltinAuthenticatorSignature decode() and verify() errors ===
 
 #[test]
 fn verify_builtin_authenticator_signature_error_invalid_sig_bytes() {
@@ -566,9 +642,9 @@ fn verify_builtin_authenticator_signature_error_invalid_sig_bytes() {
 fn verify_builtin_authenticator_signature_error_unsupported_sig_type() {
     let key_pair = SimpleKeypair::from(Ed25519PrivateKey::random_with(seeded_rng()));
     let mut verifier = builtin_signature_verifier(&key_pair);
-    // A MoveAuthenticator in wire format parses as
-    // UserSignature::MoveAuthenticator, which hits the unsupported branch in
-    // verify_builtin_authenticator_signature.
+    // The flag of a MoveAuthenticator in wire format is not a supported
+    // scheme, so BuiltinAuthenticatorSignature::decode refuses it before
+    // parsing it.
     verifier.signature = make_authenticator(vec![], vec![]).to_bytes();
 
     assert!(matches!(
@@ -890,8 +966,8 @@ fn seeded_rng() -> StdRng {
 
 const PERSONAL_MESSAGE: &[u8] = b"a personal message";
 
-/// Calls `verify_builtin_authenticator_signature` with the arguments for a signed
-/// transaction.
+/// Decodes and verifies a built-in authenticator signature with the arguments
+/// for a signed transaction.
 struct BuiltinSignatureVerifier {
     public_key: MovePublicKey,
     signature: Vec<u8>,
@@ -900,10 +976,8 @@ struct BuiltinSignatureVerifier {
 
 impl BuiltinSignatureVerifier {
     fn verify(&self) -> Result<(), IotaError> {
-        verify_builtin_authenticator_signature(
+        BuiltinAuthenticatorSignature::decode(&self.public_key, &self.signature)?.verify(
             &ProtocolConfig::get_for_max_version_UNSAFE(),
-            &self.public_key,
-            &self.signature,
             &self.tx_signing_digest,
         )
     }
