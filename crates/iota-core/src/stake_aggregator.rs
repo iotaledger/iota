@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::{BTreeMap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     hash::Hash,
     sync::Arc,
 };
@@ -262,10 +262,20 @@ impl<K, V, const STRENGTH: bool> MultiStakeAggregator<K, V, STRENGTH> {
         self.stake_maps.len()
     }
 
+    /// The stake of the authorities that voted for at least one value. An
+    /// authority that voted for several values counts once.
     pub fn total_votes(&self) -> StakeUnit {
+        // The usual case: with one value, no authority can count twice.
+        let mut values = self.stake_maps.values();
+        if let (Some((_, only)), None) = (values.next(), values.next()) {
+            return only.total_votes();
+        }
         self.stake_maps
             .values()
-            .map(|(_, stake_aggregator)| stake_aggregator.total_votes())
+            .flat_map(|(_, stake_aggregator)| stake_aggregator.keys())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .map(|authority| self.committee.weight(authority))
             .sum()
     }
 }
@@ -350,7 +360,7 @@ mod stake_aggregator_insert_tests {
     use iota_types::{
         base_types::AuthorityName,
         committee::Committee,
-        crypto::{AuthoritySignInfo, random_committee_key_pairs_of_size},
+        crypto::{AuthorityKeyPair, AuthoritySignInfo, random_committee_key_pairs_of_size},
         message_envelope::{Envelope, Message},
     };
     use serde::Serialize;
@@ -432,5 +442,148 @@ mod stake_aggregator_insert_tests {
             agg.insert(envelope_good).is_quorum_reached(),
             "valid sig with weight > quorum threshold must yield QuorumReached after bad sig eviction"
         );
+    }
+
+    type TestAggregator = MultiStakeAggregator<[u8; 32], TestMessage, true>;
+    type Member = (AuthorityName, AuthorityKeyPair);
+
+    /// A committee whose members have `weights` as shares of the total voting
+    /// power, and the members in the order of `weights`.
+    fn committee_with_weights(weights: &[u64]) -> (Arc<Committee>, Vec<Member>) {
+        let mut members: Vec<Member> = random_committee_key_pairs_of_size(weights.len())
+            .into_iter()
+            .map(|key| (AuthorityName::from(key.public()), key))
+            .collect();
+        members.sort_by_key(|(name, _)| *name);
+        let voting_rights = members
+            .iter()
+            .zip(weights)
+            .map(|((name, _), weight)| (*name, *weight))
+            .collect();
+        let committee = Committee::new_for_testing_with_normalized_voting_power(0, voting_rights);
+        (Arc::new(committee), members)
+    }
+
+    /// The vote of `member` for `value`.
+    fn vote(
+        agg: &mut TestAggregator,
+        (name, key): &Member,
+        value: &str,
+    ) -> InsertResult<AuthorityQuorumSignInfo<true>> {
+        let message = TestMessage {
+            value: value.to_string(),
+        };
+        agg.insert(
+            message.digest(),
+            Envelope::<TestMessage, AuthoritySignInfo>::new(0, message, key, *name),
+        )
+    }
+
+    /// A member that votes for many values counts once. So it cannot make a
+    /// quorum look unreachable while the other members agree.
+    #[test]
+    fn member_voting_for_many_values_counts_once() {
+        let (committee, members) = committee_with_weights(&[1, 1, 1, 1]);
+        let weight = committee.weight(&members[0].0);
+        let mut agg = TestAggregator::new(committee.clone());
+
+        for i in 0..8 {
+            assert!(matches!(
+                vote(&mut agg, &members[0], &format!("made up {i}")),
+                InsertResult::NotEnoughVotes { .. }
+            ));
+            assert_eq!(agg.total_votes(), weight);
+            assert_eq!(agg.uncommitted_stake(), committee.total_votes() - weight);
+            assert!(!agg.quorum_unreachable());
+        }
+
+        assert!(!vote(&mut agg, &members[1], "real").is_quorum_reached());
+        assert!(!vote(&mut agg, &members[2], "real").is_quorum_reached());
+        assert!(!agg.quorum_unreachable());
+        assert!(vote(&mut agg, &members[3], "real").is_quorum_reached());
+    }
+
+    /// The total is the stake of the voters, with one value and with several.
+    #[test]
+    fn total_is_the_stake_of_the_voters_for_one_value_and_for_several() {
+        let (committee, members) = committee_with_weights(&[4, 3, 2, 1]);
+        let weight = |i: usize| committee.weight(&members[i].0);
+        let mut agg = TestAggregator::new(committee.clone());
+        assert_eq!(agg.total_votes(), 0);
+
+        assert!(!vote(&mut agg, &members[3], "real").is_quorum_reached());
+        assert_eq!(agg.total_votes(), weight(3));
+        assert!(!vote(&mut agg, &members[2], "real").is_quorum_reached());
+        assert_eq!(agg.total_votes(), weight(3) + weight(2));
+
+        assert!(!vote(&mut agg, &members[1], "other").is_quorum_reached());
+        assert_eq!(agg.total_votes(), weight(3) + weight(2) + weight(1));
+        assert!(!vote(&mut agg, &members[2], "other").is_quorum_reached());
+        assert_eq!(agg.total_votes(), weight(3) + weight(2) + weight(1));
+    }
+
+    /// When the members disagree, no quorum is reachable, and it stays that
+    /// way when one of them votes for further values.
+    #[test]
+    fn real_split_stays_unreachable_when_a_member_votes_again() {
+        let (committee, members) = committee_with_weights(&[1, 1, 1, 1]);
+        let mut agg = TestAggregator::new(committee.clone());
+
+        for (i, member) in members.iter().enumerate() {
+            assert!(!vote(&mut agg, member, &format!("value {i}")).is_quorum_reached());
+        }
+        assert!(agg.quorum_unreachable());
+
+        for i in 0..8 {
+            assert!(!vote(&mut agg, &members[0], &format!("another {i}")).is_quorum_reached());
+            assert_eq!(agg.total_votes(), committee.total_votes());
+            assert_eq!(agg.uncommitted_stake(), 0);
+            assert!(agg.quorum_unreachable());
+        }
+    }
+
+    /// A signature evicted from the votes for a value no longer counts,
+    /// unless its signer still has a vote for another value.
+    #[test]
+    fn evicted_signer_counts_only_through_its_other_votes() {
+        let (committee, members) = committee_with_weights(&[7, 3]);
+        let (heavy, light) = (&members[0], &members[1]);
+        let real = TestMessage {
+            value: "real".to_string(),
+        };
+        let wrong = TestMessage {
+            value: "wrong".to_string(),
+        };
+
+        for votes_elsewhere in [false, true] {
+            let mut agg = TestAggregator::new(committee.clone());
+            // The light member's signature of another message, filed under
+            // the real one.
+            let invalid = Envelope::<TestMessage, AuthoritySignInfo>::new(
+                0,
+                wrong.clone(),
+                &light.1,
+                light.0,
+            );
+            assert!(matches!(
+                agg.insert(real.digest(), invalid),
+                InsertResult::NotEnoughVotes { .. }
+            ));
+            if votes_elsewhere {
+                assert!(!vote(&mut agg, light, "other").is_quorum_reached());
+            }
+            assert_eq!(agg.total_votes(), committee.weight(&light.0));
+
+            // The heavy member's vote reaches the threshold, and verifying
+            // the signatures evicts the invalid one.
+            assert!(vote(&mut agg, heavy, "real").is_quorum_reached());
+            let expected = if votes_elsewhere {
+                committee.total_votes()
+            } else {
+                committee.weight(&heavy.0)
+            };
+            assert_eq!(agg.total_votes(), expected);
+            assert!(!agg.quorum_unreachable());
+        }
     }
 }
