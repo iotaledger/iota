@@ -31,13 +31,13 @@ pub struct TrafficControlReconfigParams {
     pub default_action: Option<DefaultAction>,
     /// Sets `response-items-threshold` of the spam policy. Also turns the
     /// limit on, unless `response_items_enabled` is `false`. Refused for a
-    /// spam policy other than `freq-threshold`. In an answer, the threshold,
-    /// also while the limit is off.
+    /// spam policy other than `freq-threshold`, and on a validator. In an
+    /// answer, the threshold, also while the limit is off.
     pub response_items_threshold: Option<u64>,
     /// Turns the response-item limit of the spam policy on or off. Off keeps
-    /// the threshold. Refused when the limit has no threshold to turn on. In
-    /// an answer, whether the limit is on; `None` for a spam policy other
-    /// than `freq-threshold`.
+    /// the threshold. Refused when the limit has no threshold to turn on.
+    /// `true` is refused on a validator. In an answer, whether the limit is
+    /// on; `None` for a spam policy other than `freq-threshold`.
     pub response_items_enabled: Option<bool>,
     /// As `response_items_threshold`, for `rendered-fields-threshold`.
     pub rendered_fields_threshold: Option<u64>,
