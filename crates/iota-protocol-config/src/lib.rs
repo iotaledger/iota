@@ -304,12 +304,8 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             Introduce the Move native functions that return the nonce of the
 //             transaction and the text a key holder signs to approve attaching
 //             their key to a SmartAccount.
-//             Set the gas costs of those natives on all networks, and of the
-//             built-in Move authenticators in devnet.
-//             The signature check of the built-in Move authenticators charges,
-//             besides its base cost, a cost per byte of the signature before
-//             decoding it, and a cost per signature it carries, by scheme
-//             (Ed25519, Secp256k1, Secp256r1, Passkey), before verifying them.
+//             Set the gas costs of those natives and of the built-in Move
+//             authenticators on all networks.
 //             Add `tx_context::chain_identifier`, which returns the digest of
 //             the genesis checkpoint, and set the gas cost of its native on
 //             all networks.
@@ -317,6 +313,10 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             if its acknowledgment quorum was reached first, on Mainnet.
 //             Reject plain signatures for the addresses claims make explicit,
 //             in devnet.
+//             The signature check of the built-in Move authenticators charges,
+//             besides its base cost, a cost per byte of the signature before
+//             decoding it, and a cost per signature it carries, by scheme
+//             (Ed25519, Secp256k1, Secp256r1, Passkey), before verifying them.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
