@@ -444,7 +444,8 @@ impl Blocklist {
     /// Whether the node may log a block line for the blocklist key `client`
     /// under `rules`: when no listed forwarder matches an address of it.
     /// Forwarders change only with the config, so a key never gets a line
-    /// while it holds a forwarder, and never needs an unblock line.
+    /// while it holds a forwarder. An unblock still logs its unblock line, so
+    /// that a firewall can lift a ban from before the forwarder was listed.
     fn may_log_block_line(&self, rules: &RuleSet, client: IpAddr) -> bool {
         // No block line for a forwarder, so that a firewall does not cut off all its users.
         !rules.lists_a_forwarder_in(&blocklist_key_network(client, self.ipv6_prefix_len))
