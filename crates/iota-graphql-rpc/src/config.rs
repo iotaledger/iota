@@ -195,6 +195,9 @@ pub struct Limits {
     pub max_type_nodes: u32,
     /// Maximum deph of a move value.
     pub max_move_value_depth: u32,
+    /// Maximum cumulative number of layout nodes constructed or copied during
+    /// resolution.
+    pub max_layout_work: u32,
     /// Maximum number of transaction ids that can be passed to a
     /// `TransactionBlockFilter` or to `transactions_by_digests`.
     pub max_transaction_ids: u32,
@@ -520,6 +523,7 @@ impl Limits {
             max_type_argument_width: self.max_type_argument_width as usize,
             max_type_nodes: self.max_type_nodes as usize,
             max_move_value_depth: self.max_move_value_depth as usize,
+            max_layout_work: self.max_layout_work as usize,
         }
     }
 }
@@ -594,6 +598,7 @@ impl Default for Limits {
             max_type_nodes: 256,
             // <https://github.com/iotaledger/iota/blob/4b934f87acae862cecbcbefb3da34cabb79805aa/crates/iota-protocol-config/src/lib.rs#L1988>
             max_move_value_depth: 128,
+            max_layout_work: iota_package_resolver::DEFAULT_MAX_LAYOUT_WORK as u32,
             // Filter-specific limits, such as the number of transaction ids that can be specified
             // for the `TransactionBlockFilter`.
             max_transaction_ids: 1000,
@@ -691,6 +696,7 @@ mod tests {
                 max_type_argument_width: 64,
                 max_type_nodes: 128,
                 max_move_value_depth: 256,
+                max_layout_work: iota_package_resolver::DEFAULT_MAX_LAYOUT_WORK as u32,
                 max_transaction_ids: 11,
                 max_subscription_recovery_checkpoints: NonZeroU32::new(500).unwrap(),
                 max_active_subscriptions: NonZeroU32::new(20).unwrap(),
@@ -783,6 +789,7 @@ mod tests {
                 max_type_argument_width: 64,
                 max_type_nodes: 128,
                 max_move_value_depth: 256,
+                max_layout_work: iota_package_resolver::DEFAULT_MAX_LAYOUT_WORK as u32,
                 max_transaction_ids: 42,
                 max_subscription_recovery_checkpoints: NonZeroU32::new(4200).unwrap(),
                 max_active_subscriptions: NonZeroU32::new(42).unwrap(),

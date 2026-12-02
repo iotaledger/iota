@@ -24,7 +24,7 @@ use iota_json_rpc_types::{
 use iota_metrics::{add_server_timing, spawn_monitored_task};
 use iota_open_rpc::Module;
 use iota_package_resolver::{
-    Package, PackageStore, Resolver, error::Error as PackageResolverError,
+    Limits, Package, PackageStore, Resolver, error::Error as PackageResolverError,
 };
 use iota_protocol_config::{ProtocolConfig, ProtocolVersion};
 use iota_sdk_move_types::iota_framework::{display::VersionUpdated, vec_map::VecMap};
@@ -500,7 +500,7 @@ impl ReadApi {
         let module_cache = epoch_store
             .as_ref()
             .map(|epoch_store| epoch_store.module_cache());
-        let resolver = Resolver::new(self.clone());
+        let resolver = Resolver::new_with_limits(self.clone(), Limits::default());
 
         Ok(stream::iter(temp_response)
             .map(|(_, interim_response)| {
