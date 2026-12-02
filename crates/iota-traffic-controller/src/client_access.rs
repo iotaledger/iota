@@ -1209,21 +1209,63 @@ impl ClientAccessManager {
         outcome
     }
 
-    /// Drops the blocks of `client`, a blocklist key, and returns whether it
-    /// had one in force, with a note when a deny rule still refuses the
-    /// client.
-    pub(crate) fn unblock(&self, client: IpAddr) -> TrafficControlChange<bool> {
-        let unblocked = self.blocklist.unblock(client);
-        let ipv6_prefix_len = self.blocklist.ipv6_prefix_len;
-        let notes = self
-            .rules
-            .load()
-            .deny_rule_deciding_for_all_of(&blocklist_key_network(client, ipv6_prefix_len))
-            .map(|rule| {
+    /// Refuses the direct client that holds `target`, the IP address or the
+    /// IPv6 prefix as the blocklist names it that an operator named, for
+    /// `ttl_sec` seconds with the reason `manual`, and returns its block in
+    /// force. Logs the block line outside dry run. A block in force that lasts
+    /// longer keeps its expiration and its reason. Rejects a TTL of 0 or above
+    /// [`MAX_BLOCKLIST_TTL_SEC`], and a target that an allow rule decides for:
+    /// an address, or a prefix as a whole.
+    pub(crate) fn block_manually(
+        &self,
+        target: IpNet,
+        ttl_sec: u64,
+    ) -> Result<BlockedClient, String> {
+        if !(1..=MAX_BLOCKLIST_TTL_SEC).contains(&ttl_sec) {
+            return Err(format!(
+                "The TTL of a manual block must be between 1 and {MAX_BLOCKLIST_TTL_SEC} seconds"
+            ));
+        }
+        let client = client_prefix(target.addr(), self.blocklist.ipv6_prefix_len);
+        // Held until the block is in, so that no allow rule for the client is
+        // added in between.
+        let _update = self.rules_update.lock();
+        if let Some(rule) = self.rules.load().allow_rule_deciding_for(&target) {
+            return Err(format!(
+                "The allow rule {rule} serves {}; remove the rule first",
+                target_name(&target)
+            ));
+        }
+        self.blocklist
+            .block_manually(client, target, ttl_sec, &self.rules)
+            .ok_or_else(|| {
                 format!(
-                    "The deny rule {rule} still refuses {} outside dry run.",
-                    client_name(client, ipv6_prefix_len)
+                    "An unblock of {} at the same time dropped the block",
+                    client_name(client, self.blocklist.ipv6_prefix_len)
                 )
+            })
+    }
+
+    /// Drops the blocks of the client that holds `target`, the IP address or
+    /// the IPv6 prefix as the blocklist names it that an operator named, and
+    /// returns whether it had one in force. Notes a deny rule that still
+    /// refuses the whole client, or else the address or the prefix as the
+    /// operator wrote it, as a manual block checks it.
+    pub(crate) fn unblock(&self, target: IpNet) -> TrafficControlChange<bool> {
+        let ipv6_prefix_len = self.blocklist.ipv6_prefix_len;
+        let client = client_prefix(target.addr(), ipv6_prefix_len);
+        let unblocked = self.blocklist.unblock(client);
+        let rules = self.rules.load();
+        let notes = rules
+            .deny_rule_deciding_for_all_of(&blocklist_key_network(client, ipv6_prefix_len))
+            .map(|rule| (rule, client_name(client, ipv6_prefix_len)))
+            .or_else(|| {
+                rules
+                    .deny_rule_deciding_for_all_of(&target)
+                    .map(|rule| (rule, target_name(&target)))
+            })
+            .map(|(rule, name)| {
+                format!("The deny rule {rule} still refuses {name} outside dry run.")
             })
             .into_iter()
             .collect();
@@ -1723,6 +1765,16 @@ pub(crate) fn parse_forwarders(forwarders: &[Forwarder]) -> Result<Vec<Forwarder
         });
     }
     Ok(entries)
+}
+
+/// The name of `target`, an address or a network that an operator named: an
+/// address without a prefix length.
+fn target_name(target: &IpNet) -> String {
+    if target.prefix_len() == target.max_prefix_len() {
+        target.addr().to_string()
+    } else {
+        target.to_string()
+    }
 }
 
 /// Parses an access rule: an IP address, or a network in CIDR notation. The
@@ -4177,7 +4229,12 @@ pub(crate) mod tests {
     async fn an_unblock_of_a_client_that_a_deny_rule_refuses_names_the_rule() {
         let manager = manager(with_rules(
             &["192.0.2.9"],
-            &["192.0.2.0/24", "192.0.2.0/28", "2001:db8::/32"],
+            &[
+                "192.0.2.0/24",
+                "192.0.2.0/28",
+                "2001:db8::/32",
+                "2001:db9:1:2::5",
+            ],
             DefaultAction::Limit,
         ));
         let ipv6_client = client_prefix(v6([0x2001, 0xdb8, 1, 2, 0, 0, 0, 1]), 64);
@@ -4198,6 +4255,16 @@ pub(crate) mod tests {
                 true,
                 &["The deny rule 2001:db8::/32 still refuses 2001:db8:1:2::/64 outside dry run."][..],
             ),
+            // The deny rule holds the address as the operator wrote it, not
+            // its whole IPv6 prefix.
+            (
+                ip("2001:db9:1:2::5"),
+                false,
+                &[
+                    "The deny rule 2001:db9:1:2::5/128 still refuses 2001:db9:1:2::5 outside dry \
+                   run.",
+                ][..],
+            ),
             // An allow rule decides for the client.
             (ip("192.0.2.9"), false, &[][..]),
             // No rule decides for the client.
@@ -4205,7 +4272,7 @@ pub(crate) mod tests {
         ] {
             let client = client.unwrap();
             assert_eq!(
-                manager.unblock(client),
+                manager.unblock(IpNet::from(client)),
                 change_with_notes(unblocked, notes),
                 "{client}"
             );
