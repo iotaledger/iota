@@ -4130,4 +4130,80 @@ mod tests {
             assert_eq!(unblock_lines_of(row.key, &log.lines()), 0, "{}", row.key);
         }
     }
+
+    /// A manual block in the key of a forwarder stops the requests in which
+    /// the forwarder names a user, whoever the operator named: the forwarder,
+    /// another address of its IPv6 prefix, or the whole prefix, since the
+    /// policies count the prefix as one client. A block after a breach stops
+    /// only the own requests of the forwarder, also after a manual block
+    /// ended.
+    #[tokio::test]
+    async fn a_manual_block_in_the_key_of_a_forwarder_stops_its_users_and_a_breach_does_not() {
+        let (ipv6_row, ipv6_forwarder) = ipv6_key_with_a_forwarder_inside();
+        let (ipv4_row, ipv4_forwarder) = ipv4_key_of_a_forwarder();
+        let cases = [
+            (&ipv6_row, ipv6_forwarder, "2001:db8:1:2::9"),
+            (&ipv6_row, ipv6_forwarder, "2001:db8:1:2::5"),
+            (&ipv6_row, ipv6_forwarder, "2001:db8:1:2::/64"),
+            (&ipv4_row, ipv4_forwarder, "10.0.0.5"),
+            (&ipv4_row, ipv4_forwarder, "::ffff:10.0.0.5"),
+        ];
+        for (row, forwarder, target) in cases {
+            let controller = controller_with_a_forwarder_for(row, forwarder, false, false);
+            let log = capture_plain(|| {
+                controller.block_client_manually(target, 300).unwrap();
+            });
+            assert!(
+                check_request_of_the_user_of(&controller, forwarder).is_err(),
+                "{target}"
+            );
+            assert_the_block_line_goals_with_a_forwarder(
+                &controller,
+                row,
+                forwarder,
+                &log.lines(),
+                BLOCKED_WITH_NO_LINE,
+                true,
+            );
+        }
+
+        for (row, forwarder) in [(&ipv6_row, ipv6_forwarder), (&ipv4_row, ipv4_forwarder)] {
+            for breaching in [row.neighbour, forwarder] {
+                let controller = controller_with_a_forwarder_for(row, forwarder, false, false);
+                let log = capture_plain(|| {
+                    controller
+                        .resolve_forwarded_client_and_check(
+                            Some(breaching),
+                            &http::HeaderMap::new(),
+                        )
+                        .unwrap()
+                        .tally(Weight::one(), None);
+                });
+                assert_the_block_line_goals_with_a_forwarder(
+                    &controller,
+                    row,
+                    forwarder,
+                    &log.lines(),
+                    BLOCKED_WITH_NO_LINE,
+                    false,
+                );
+
+                // A breach after a manual block ended is not manual.
+                let controller = controller_with_a_forwarder_for(row, forwarder, false, false);
+                controller
+                    .block_client_manually(&forwarder.to_string(), 300)
+                    .unwrap();
+                controller.client_access.expire_client_blocks();
+                let log = capture_plain(|| breach_of(&controller, breaching));
+                assert_the_block_line_goals_with_a_forwarder(
+                    &controller,
+                    row,
+                    forwarder,
+                    &log.lines(),
+                    BLOCKED_WITH_NO_LINE,
+                    false,
+                );
+            }
+        }
+    }
 }
