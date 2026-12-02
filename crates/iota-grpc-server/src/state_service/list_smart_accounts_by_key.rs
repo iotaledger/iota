@@ -13,7 +13,10 @@ use iota_grpc_types::{
     },
 };
 use iota_sdk_types::{ObjectId, SignatureScheme};
-use iota_types::move_public_key::MovePublicKey;
+use iota_types::{
+    account_abstraction::builtin_authenticator_functions::PublicKeyFieldName,
+    dynamic_field::derive_dynamic_field_id, move_public_key::MovePublicKey,
+};
 use prost::Message;
 use serde::{Deserialize, Serialize};
 
@@ -104,6 +107,20 @@ pub(crate) fn list_smart_accounts_by_key(
 
     let mut iter = reader.account_key_iter(&public_key, page_token.map(|t| t.cursor))?;
 
+    // The object store is indexed ahead of the RPC index, so an index row can
+    // name an account that has since rotated or detached the key. When the
+    // index has caught up to the latest executed checkpoint every row is
+    // current; otherwise each returned account is re-checked below.
+    //
+    // The two reads are not atomic: a checkpoint committed between them can
+    // leave this `true` while the object store has already moved past the
+    // index, so a row at most one checkpoint stale may be returned without the
+    // re-check. That lag is within this endpoint's contract (the index follows
+    // the node's executed checkpoints) and self-corrects on the next request,
+    // so it is accepted rather than guarded against.
+    let index_current =
+        reader.indexed_checkpoint()? == reader.get_latest_checkpoint_sequence_number()?;
+
     let mut accounts = Vec::with_capacity(page_size);
     let mut size_bytes = 0usize;
     let mut last_cursor: Option<ObjectId> = None;
@@ -117,6 +134,13 @@ pub(crate) fn list_smart_accounts_by_key(
             tracing::debug!("account {account_id} not found while listing a key's accounts");
             continue;
         };
+
+        if !index_current && !account_still_holds_key(&reader, &account_id, &public_key)? {
+            // The index lags the object store, and this account has rotated or
+            // detached the key since it was indexed.
+            tracing::debug!("account {account_id} no longer holds the queried key; skipping");
+            continue;
+        }
 
         let merged =
             crate::merge::merge_object(account, &reader, max_json_move_value_size, &read_mask)
@@ -153,4 +177,33 @@ pub(crate) fn list_smart_accounts_by_key(
         }
     }
     Ok(response)
+}
+
+/// Whether the object store still shows `account_id`'s built-in authenticator
+/// key as `public_key`. The object store is indexed ahead of the RPC index, so
+/// this drops an index row for a key the account has since rotated or detached.
+///
+/// Reads the account's singleton `PublicKeyFieldName` dynamic field and
+/// compares its key: a missing field (detached) or a different key (rotated)
+/// both read as no longer held.
+fn account_still_holds_key(
+    reader: &GrpcReader,
+    account_id: &ObjectId,
+    public_key: &MovePublicKey,
+) -> Result<bool, RpcError> {
+    let field_id = derive_dynamic_field_id(
+        *account_id,
+        &PublicKeyFieldName::tag().into(),
+        &PublicKeyFieldName::default().to_bcs_bytes(),
+    )
+    .map_err(RpcError::from)?;
+    let Some(field) = reader.get_object(&field_id).map_err(RpcError::from)? else {
+        return Ok(false);
+    };
+    let Some(move_object) = field.data.as_opt_struct() else {
+        return Ok(false);
+    };
+    let decoded: Result<(ObjectId, PublicKeyFieldName, MovePublicKey), _> =
+        bcs::from_bytes(move_object.contents());
+    Ok(matches!(decoded, Ok((_, _, key)) if &key == public_key))
 }

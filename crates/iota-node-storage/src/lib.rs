@@ -134,6 +134,12 @@ pub trait GrpcIndexes: Send + Sync {
         cursor: Option<ObjectId>,
     ) -> Result<Box<dyn Iterator<Item = AccountKeyIteratorItem> + '_>>;
 
+    /// The highest checkpoint this index has processed, or `None` if it has
+    /// indexed nothing yet. Comparing it with the latest executed checkpoint
+    /// tells whether an index row (such as an `account_key_iter` row) may be
+    /// stale relative to the object store, which is indexed ahead of it.
+    fn indexed_checkpoint(&self) -> Result<Option<CheckpointSequenceNumber>>;
+
     /// Iterate over all versions of a package by its original package ID.
     ///
     /// The `cursor` is **exclusive**.

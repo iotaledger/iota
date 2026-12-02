@@ -78,6 +78,18 @@ impl RpcIndexesStore {
             .map(|r| r.map(|(key, ())| key.account_id)))
     }
 
+    /// The highest checkpoint this index has processed, `None` if it has
+    /// indexed nothing yet.
+    pub fn indexed_checkpoint(
+        &self,
+    ) -> Result<Option<iota_types::messages_checkpoint::CheckpointSequenceNumber>, StorageError>
+    {
+        self.tables
+            .watermark
+            .get(&())
+            .map_err(|e| StorageError::custom(e.to_string()))
+    }
+
     /// Regulated coin metadata for `coin_type`, `None` if the type has none.
     pub(crate) fn get_coin_info(
         &self,
@@ -157,6 +169,14 @@ impl iota_node_storage::GrpcIndexes for RpcIndexesStore {
     > {
         let iter = RpcIndexesStore::account_key_iter(self, public_key, cursor)?;
         Ok(Box::new(iter))
+    }
+
+    fn indexed_checkpoint(
+        &self,
+    ) -> iota_types::storage::error::Result<
+        Option<iota_types::messages_checkpoint::CheckpointSequenceNumber>,
+    > {
+        RpcIndexesStore::indexed_checkpoint(self)
     }
 
     fn get_coin_info(

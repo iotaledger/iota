@@ -446,6 +446,11 @@ pub struct MockGrpcStateReader {
 
     // -- Pruning --
     pub lowest_available_checkpoint: u64,
+
+    // -- Index freshness (for list_smart_accounts_by_key re-check tests) --
+    /// When set, the checkpoint `indexed_checkpoint` reports; otherwise it
+    /// reports the latest checkpoint, so the index reads as current.
+    pub indexed_checkpoint_override: Option<CheckpointSequenceNumber>,
 }
 
 /// Shared empty contents used when generating on-the-fly summaries.
@@ -794,6 +799,17 @@ impl iota_node_storage::GrpcIndexes for MockGrpcStateReader {
             .filter(move |(key, account)| *key == public_key && cursor.is_none_or(|c| *account > c))
             .map(|(_, account)| Ok(*account));
         Ok(Box::new(iter))
+    }
+
+    fn indexed_checkpoint(&self) -> StorageResult<Option<CheckpointSequenceNumber>> {
+        if let Some(seq) = self.indexed_checkpoint_override {
+            return Ok(Some(seq));
+        }
+        Ok(
+            iota_types::storage::ReadStore::try_get_latest_checkpoint(self)
+                .ok()
+                .map(|c| c.sequence_number()),
+        )
     }
 
     fn package_versions_iter(
