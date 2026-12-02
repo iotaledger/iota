@@ -64,10 +64,10 @@ struct Block {
 }
 
 impl Block {
-    /// The reason that the admin API shows: `manual` while an operator's
-    /// block is part of this block, also after a breach extended it, since it
-    /// then acts as a manual block. Otherwise the reason of the block that
-    /// sets the expiration.
+    /// The reason that the admin API and the block lines show: `manual` while
+    /// an operator's block is part of this block, also after a breach
+    /// extended it, since it then acts as a manual block. Otherwise the reason
+    /// of the block that sets the expiration.
     fn listed_reason(&self) -> BlockReason {
         if self.manual {
             BlockReason::Manual
@@ -324,8 +324,8 @@ impl Blocklist {
             let _log_lines = self.log_lines.lock();
             // An unblock may have dropped the block since, and logged its line.
             let line = self.clients.get(&client).and_then(|block| {
-                let seconds_left = seconds_left(block.expiration, SystemTime::now())?;
-                Some((block.reason, seconds_left))
+                let seconds_left = seconds_left(block.logged_until?, SystemTime::now())?;
+                Some((block.listed_reason(), seconds_left))
             });
             if let Some((line_reason, line_ttl_secs)) = line {
                 log_block(client, self.ipv6_prefix_len, line_reason, line_ttl_secs);
@@ -537,8 +537,12 @@ impl Blocklist {
             {
                 continue;
             }
-            block.logged = true;
-            unlogged.push((client, block.reason, remaining.as_secs_f64().ceil() as u64));
+            block.logged_until = Some(block.expiration);
+            unlogged.push((
+                client,
+                block.listed_reason(),
+                remaining.as_secs_f64().ceil() as u64,
+            ));
         }
         for (client, reason, ttl_secs) in unlogged {
             log_block(client, self.ipv6_prefix_len, reason, ttl_secs);
@@ -1632,39 +1636,51 @@ mod tests {
         );
     }
 
-    /// The block line gives the block that the node keeps. Here a spam block
-    /// that dry run kept from the log is in force, and a shorter TTL is set
-    /// since. When dry run goes off, a breach comes after the new rules are in
-    /// force, and before the blocks that dry run kept from the log are logged.
-    /// The breach is shorter, so the node keeps the spam block, and the breach
-    /// logs the line: with the reason and the seconds left of the spam block,
-    /// as the listing gives them.
+    /// Runs `act` while dry run goes off on another thread: after the rules
+    /// without dry run are in force, and before the node logs the blocks that
+    /// dry run kept from the log. Returns what both log.
+    fn act_while_dry_run_goes_off(
+        manager: &ClientAccessManager,
+        act: impl FnOnce(),
+    ) -> CapturedLog {
+        let log = CapturedLog::default();
+        std::thread::scope(|scope| {
+            // Held, so that dry run going off waits once its rules are in force.
+            let log_lines = manager.blocklist.log_lines.lock();
+            let dry_run_off = scope.spawn(|| {
+                capture_plain_into(&log, || manager.reconfigure(Some(false), None, None));
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while manager.dry_run() {
+                assert!(std::time::Instant::now() < deadline, "dry run stays on");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            capture_plain_into(&log, act);
+            drop(log_lines);
+            dry_run_off.join().unwrap();
+        });
+        log
+    }
+
+    /// The block line gives the block that the node keeps. Here a manual block
+    /// that dry run kept from the log is in force when dry run goes off. A
+    /// breach comes after the new rules are in force, and before the blocks
+    /// that dry run kept from the log are logged. The breach is shorter, so
+    /// the node keeps the manual block, and the breach logs the line: with the
+    /// reason and the seconds left of the manual block, as the listing gives
+    /// them.
     #[tokio::test]
     async fn a_shorter_breach_logs_the_line_of_the_block_that_the_node_keeps() {
         for (breaching, key) in [
             (CLIENT, "10.0.0.1"),
             (v6([0x2001, 0xdb8, 1, 2, 0, 0, 0, 9]), "2001:db8:1:2::/64"),
         ] {
-            let manager = manager(base_policy_config(true, 300));
-            manager.block_client(breaching, BlockReason::Spam);
-            manager.reconfigure(None, Some(120), None);
-            let log = CapturedLog::default();
-            std::thread::scope(|scope| {
-                // Held, so that dry run going off waits once its rules are in force.
-                let log_lines = manager.blocklist.log_lines.lock();
-                let dry_run_off = scope.spawn(|| {
-                    capture_plain_into(&log, || manager.reconfigure(Some(false), None, None));
-                });
-                let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                while manager.dry_run() {
-                    assert!(std::time::Instant::now() < deadline, "dry run stays on");
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                capture_plain_into(&log, || {
-                    manager.block_client(breaching, BlockReason::Error);
-                });
-                drop(log_lines);
-                dry_run_off.join().unwrap();
+            let manager = manager(base_policy_config(true, 120));
+            manager
+                .block_manually(parse_access_rule(manual_target).unwrap(), 300)
+                .unwrap();
+            let log = act_while_dry_run_goes_off(&manager, || {
+                manager.block_client(breaching, BlockReason::Error);
             });
 
             let [listed] = manager.blocklist(10).clients.try_into().unwrap();
@@ -1687,6 +1703,31 @@ mod tests {
                 log.lines()
             );
         }
+    }
+
+    /// The line that a breach logs while dry run goes off gives the reason
+    /// that the listing gives: `manual` for a manual block that a breach
+    /// extended under dry run.
+    #[tokio::test]
+    async fn a_breach_while_dry_run_goes_off_logs_the_listed_reason_of_the_block() {
+        let manager = manager(base_policy_config(true, 120));
+        manager.block_manually(IpNet::from(CLIENT), 60).unwrap();
+        // The breach extends the block to the connection TTL, 120 seconds.
+        manager.block_client(CLIENT, BlockReason::Spam);
+        let log = act_while_dry_run_goes_off(&manager, || {
+            manager.block_client(CLIENT, BlockReason::Error);
+        });
+
+        let [listed] = manager.blocklist(10).clients.try_into().unwrap();
+        assert_eq!(
+            (listed.client.as_str(), listed.reason),
+            ("10.0.0.1", BlockReason::Manual)
+        );
+        let [line] = log.block_lines().try_into().unwrap();
+        let (_, ttl_secs) = line
+            .split_once("client_blocked client=10.0.0.1 reason=manual ttl_secs=")
+            .unwrap_or_else(|| panic!("{line}"));
+        assert!(["119", "120"].contains(&ttl_secs), "{line}");
     }
 
     #[tokio::test]
