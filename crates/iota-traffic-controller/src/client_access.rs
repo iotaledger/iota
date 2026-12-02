@@ -182,23 +182,40 @@ impl Blocklist {
     }
 
     /// Refuses each client that a policy reports as breaching it, except a
-    /// direct client that an allow rule decides for. The addresses in
-    /// `response` must already be cut by [`client_prefix`].
-    fn block(&self, response: PolicyResponse, reason: BlockReason, rules: &ArcSwap<RuleSet>) {
+    /// direct client whose address `direct_client_address` an allow rule
+    /// decides for. The addresses in `response` must already be cut by
+    /// [`client_prefix`]; `direct_client_address` is the address of the
+    /// direct client before the cut.
+    fn block(
+        &self,
+        response: PolicyResponse,
+        reason: BlockReason,
+        direct_client_address: Option<IpAddr>,
+        rules: &ArcSwap<RuleSet>,
+    ) {
         if let Some(client) = response.block_client {
-            self.block_client(client, reason, rules);
+            // A policy blocks only the direct client of the tally.
+            let address = direct_client_address.unwrap_or(client);
+            self.block_client(client, address, reason, rules);
         }
         if let Some(client) = response.block_proxied_client {
             self.block_proxied_client(client, reason);
         }
     }
 
-    /// Refuses `client` for the connection TTL, and logs the block line when
-    /// this starts a block outside dry run. No-op while the TTL is zero, and
-    /// for a client that an allow rule decides for.
-    fn block_client(&self, client: IpAddr, reason: BlockReason, rules: &ArcSwap<RuleSet>) {
+    /// Refuses `client`, the key of `address`, for the connection TTL, and
+    /// logs the block line when this starts a block outside dry run. No-op
+    /// while the TTL is zero, and when an allow rule decides for `address`.
+    fn block_client(
+        &self,
+        client: IpAddr,
+        address: IpAddr,
+        reason: BlockReason,
+        rules: &ArcSwap<RuleSet>,
+    ) {
         self.block_client_for(
             client,
+            IpNet::from(address.to_canonical()),
             reason,
             self.ttls.connection_blocklist_ttl_sec(),
             rules,
@@ -206,16 +223,19 @@ impl Blocklist {
     }
 
     /// Refuses the direct client `client` for `ttl_secs` with the reason
-    /// `manual`, and returns its block in force, or `None` when an unblock at
-    /// the same time dropped it. Logs the block line outside dry run, also
-    /// when the block outlasts one whose line was logged.
+    /// `manual`, unless an allow rule decides for `target`, the address or
+    /// the prefix in `client` that the operator named. Returns its block in
+    /// force, or `None` when an unblock at the same time dropped it. Logs the
+    /// block line outside dry run, also when the block outlasts one whose line
+    /// was logged.
     fn block_manually(
         &self,
         client: IpAddr,
+        target: IpNet,
         ttl_secs: u64,
         rules: &ArcSwap<RuleSet>,
     ) -> Option<BlockedClient> {
-        self.block_client_for(client, BlockReason::Manual, ttl_secs, rules);
+        self.block_client_for(client, target, BlockReason::Manual, ttl_secs, rules);
         let block = self.clients.get(&client)?;
         let proxied = false;
         self.describe(
@@ -227,10 +247,13 @@ impl Blocklist {
         )
     }
 
-    /// Refuses `client` for `ttl_secs`, as [`Self::block_client`] does.
+    /// Refuses `client` for `ttl_secs`, as [`Self::block_client`] does, unless
+    /// an allow rule decides for `decided_for`: the address that breached a
+    /// policy, or the address or the prefix that an operator named.
     fn block_client_for(
         &self,
         client: IpAddr,
+        decided_for: IpNet,
         reason: BlockReason,
         ttl_secs: u64,
         rules: &ArcSwap<RuleSet>,
@@ -243,7 +266,11 @@ impl Blocklist {
             reason,
             || {
                 let rules = rules.load();
-                (!self.allow_rule_decides_for(&rules, client)).then_some(!rules.dry_run)
+                // The address or the network at hand decides, not the other addresses of the key.
+                rules
+                    .allow_rule_deciding_for(&decided_for)
+                    .is_none()
+                    .then_some(!rules.dry_run)
             },
         ) {
             let _log_lines = self.log_lines.lock();
@@ -329,7 +356,7 @@ impl Blocklist {
     }
 
     /// Drops the block of each direct client that an allow rule of `rules`
-    /// decides for, as [`Self::unblock`] does.
+    /// decides for as a whole, as [`Self::unblock`] does.
     fn unblock_clients_that_an_allow_rule_decides_for(&self, rules: &RuleSet) {
         let _log_lines = self.log_lines.lock();
         let now = SystemTime::now();
@@ -344,11 +371,12 @@ impl Blocklist {
         }
     }
 
-    /// Whether an allow rule of `rules` decides for an address of the
-    /// blocklist key `client`.
+    /// Whether an allow rule of `rules` decides for the blocklist key `client`
+    /// as a whole. A block of such a key refuses no address that the rules do
+    /// not decide for already.
     fn allow_rule_decides_for(&self, rules: &RuleSet, client: IpAddr) -> bool {
         rules
-            .allow_rule_deciding_inside(&blocklist_key_network(client, self.ipv6_prefix_len))
+            .allow_rule_deciding_for(&blocklist_key_network(client, self.ipv6_prefix_len))
             .is_some()
     }
 
@@ -417,7 +445,7 @@ impl Blocklist {
 
     /// Logs the blocks that dry run kept from being logged, now that the node
     /// refuses those clients, except those of clients that an allow rule of
-    /// `rules` decides for.
+    /// `rules` decides for as a whole.
     fn log_unlogged_blocks(&self, rules: &ArcSwap<RuleSet>) {
         let _log_lines = self.log_lines.lock();
         let rules = rules.load();
@@ -492,24 +520,26 @@ impl RuleSet {
             .copied()
     }
 
-    /// An allow rule that decides for at least one address of `network`, if
-    /// any: an allow rule that overlaps the network, unless one longer deny
-    /// rule holds all of the overlap. When several longer deny rules cover the
-    /// overlap only together, it still names the allow rule.
-    fn allow_rule_deciding_inside(&self, network: &IpNet) -> Option<IpNet> {
-        self.allow.iter().copied().find(|allow| {
-            let overlap = if allow.contains(network) {
-                *network
-            } else if network.contains(allow) {
-                *allow
-            } else {
-                return false;
-            };
-            !self
-                .deny
+    /// The allow rule that decides for `network` as a whole, if one does: of
+    /// the rules that hold all of the network, the one with the longest
+    /// prefix, when it is an allow rule. Rules inside the network do not
+    /// count. For an address, this is the rule that decides for it.
+    fn allow_rule_deciding_for(&self, network: &IpNet) -> Option<IpNet> {
+        let longest_holding_rule = |rules: &[IpNet]| {
+            rules
                 .iter()
-                .any(|deny| deny.prefix_len() > allow.prefix_len() && deny.contains(&overlap))
-        })
+                .filter(|rule| rule.contains(network))
+                .max_by_key(|rule| rule.prefix_len())
+                .copied()
+        };
+        match (
+            longest_holding_rule(&self.allow),
+            longest_holding_rule(&self.deny),
+        ) {
+            (Some(allow), None) => Some(allow),
+            (Some(allow), Some(deny)) if allow.prefix_len() > deny.prefix_len() => Some(allow),
+            _ => None,
+        }
     }
 
     fn list_mut(&mut self, list: AccessRuleList) -> &mut Vec<IpNet> {
@@ -644,9 +674,9 @@ impl ClientAccessManager {
 
     /// Adds `rule` to `list`, and returns whether it was not there already.
     /// The next check applies it. Drops the block of each client that an
-    /// allow rule then decides for, and logs its unblock line. Rejects a rule
-    /// that the other list holds, and then changes nothing. The error names
-    /// the list to remove the rule from first.
+    /// allow rule then decides for as a whole, and logs its unblock line.
+    /// Rejects a rule that the other list holds, and then changes nothing.
+    /// The error names the list to remove the rule from first.
     pub(crate) fn add_rule(&self, list: AccessRuleList, rule: IpNet) -> Result<bool, String> {
         self.update_rules(|rules| {
             let (list_name, other_rules, other_list_name) = match list {
@@ -670,7 +700,7 @@ impl ClientAccessManager {
 
     /// Removes `rule` from `list`, and returns whether it was there. The next
     /// check applies the change. Drops the block of each client that an allow
-    /// rule then decides for, and logs its unblock line.
+    /// rule then decides for as a whole, and logs its unblock line.
     pub(crate) fn remove_rule(&self, list: AccessRuleList, rule: IpNet) -> bool {
         self.update_rules(|rules| {
             let rules = rules.list_mut(list);
@@ -682,7 +712,7 @@ impl ClientAccessManager {
 
     /// Applies `update` to a copy of the rules in force, puts the copy in
     /// force, and returns what `update` returns. Then drops the block of each
-    /// client that an allow rule of the copy decides for.
+    /// client that an allow rule of the copy decides for as a whole.
     fn update_rules<T>(&self, update: impl FnOnce(&mut RuleSet) -> T) -> T {
         let _update = self.rules_update.lock();
         let mut rules = RuleSet::clone(&self.rules.load());
@@ -695,14 +725,16 @@ impl ClientAccessManager {
         outcome
     }
 
-    /// Refuses the direct client `client`, a blocklist key, for `ttl_sec`
-    /// seconds with the reason `manual`, and returns its block in force. Logs
-    /// the block line outside dry run. A block in force that lasts longer keeps
-    /// its expiration and its reason. Rejects a TTL of 0 or above
-    /// [`MAX_BLOCKLIST_TTL_SEC`], and a client that an allow rule serves.
+    /// Refuses the direct client that holds `target`, the IP address or the
+    /// IPv6 prefix as the blocklist names it that an operator named, for
+    /// `ttl_sec` seconds with the reason `manual`, and returns its block in
+    /// force. Logs the block line outside dry run. A block in force that lasts
+    /// longer keeps its expiration and its reason. Rejects a TTL of 0 or above
+    /// [`MAX_BLOCKLIST_TTL_SEC`], and a target that an allow rule decides for:
+    /// an address, or a prefix as a whole.
     pub(crate) fn block_manually(
         &self,
-        client: IpAddr,
+        target: IpNet,
         ttl_sec: u64,
     ) -> Result<BlockedClient, String> {
         if !(1..=MAX_BLOCKLIST_TTL_SEC).contains(&ttl_sec) {
@@ -710,18 +742,22 @@ impl ClientAccessManager {
                 "The TTL of a manual block must be between 1 and {MAX_BLOCKLIST_TTL_SEC} seconds"
             ));
         }
-        let network = blocklist_key_network(client, self.blocklist.ipv6_prefix_len);
+        let client = client_prefix(target.addr(), self.blocklist.ipv6_prefix_len);
         // Held until the block is in, so that no allow rule for the client is
         // added in between.
         let _update = self.rules_update.lock();
-        if let Some(rule) = self.rules.load().allow_rule_deciding_inside(&network) {
+        if let Some(rule) = self.rules.load().allow_rule_deciding_for(&target) {
+            let target_name = if target.prefix_len() == target.max_prefix_len() {
+                target.addr().to_string()
+            } else {
+                target.to_string()
+            };
             return Err(format!(
-                "The allow rule {rule} serves {}; remove the rule first",
-                client_name(client, self.blocklist.ipv6_prefix_len)
+                "The allow rule {rule} serves {target_name}; remove the rule first"
             ));
         }
         self.blocklist
-            .block_manually(client, ttl_sec, &self.rules)
+            .block_manually(client, target, ttl_sec, &self.rules)
             .ok_or_else(|| {
                 format!(
                     "An unblock of {} at the same time dropped the block",
@@ -770,8 +806,16 @@ impl ClientAccessManager {
 
     /// Refuses each client that a policy reports as breaching it. The
     /// addresses in `response` must already be cut by [`client_prefix`].
-    pub(crate) fn block(&self, response: PolicyResponse, reason: BlockReason) {
-        self.blocklist.block(response, reason, &self.rules);
+    /// `direct_client_address` is the address of the direct client before the
+    /// cut: an allow rule that decides for it keeps the client from a block.
+    pub(crate) fn block(
+        &self,
+        response: PolicyResponse,
+        reason: BlockReason,
+        direct_client_address: Option<IpAddr>,
+    ) {
+        self.blocklist
+            .block(response, reason, direct_client_address, &self.rules);
     }
 
     pub(crate) fn dry_run(&self) -> bool {
@@ -1093,13 +1137,14 @@ mod tests {
     const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
 
     impl ClientAccessManager {
-        /// Blocks the direct client `client`, as a policy response does.
+        /// Blocks the key of the direct client `client`, as a policy response
+        /// does after a breach of `client`.
         fn block_client(&self, client: IpAddr, reason: BlockReason) {
             let response = PolicyResponse {
-                block_client: Some(client),
+                block_client: Some(client_prefix(client, self.blocklist.ipv6_prefix_len)),
                 ..Default::default()
             };
-            self.block(response, reason);
+            self.block(response, reason, Some(client));
         }
 
         /// Blocks `client`, which reached this node through a fullnode, as a
@@ -1109,7 +1154,7 @@ mod tests {
                 block_proxied_client: Some(client),
                 ..Default::default()
             };
-            self.block(response, reason);
+            self.block(response, reason, None);
         }
 
         /// Moves the expiration of every direct client's block into the past,
