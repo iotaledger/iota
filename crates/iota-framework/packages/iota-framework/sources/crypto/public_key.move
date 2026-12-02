@@ -193,7 +193,8 @@ fun validate_public_key(scheme: SignatureScheme, raw_bytes: &vector<u8>) {
 ///              `scheme_flag || pk || weight` (Ed25519 omits its flag — IOTA legacy rule)
 ///   Passkey:   Blake2b256(0x06 || pk)
 ///
-/// Aborts if `flag` is not a recognized scheme or `raw_bytes` is not a valid public key for it.
+/// Aborts with code 3 if `flag` is not a recognized scheme or `raw_bytes` is not a valid public key
+/// for it. Not expected, since `create` checks the key first.
 native fun to_iota_address_impl(flag: u8, raw_bytes: &vector<u8>): address;
 
 /// Returns `true` if `signature` is a valid signature, by `public_key`, of `message` signed as an
@@ -211,10 +212,3 @@ native fun verify_builtin_authenticator_signature_impl(
     public_key: &PublicKey,
     signature: &vector<u8>,
 ): bool;
-
-// === Test Functions ===
-
-#[test_only]
-public fun derive_address_for_testing(prefixed_bytes: &vector<u8>): address {
-    from_prefixed_bytes(*prefixed_bytes).to_iota_address()
-}

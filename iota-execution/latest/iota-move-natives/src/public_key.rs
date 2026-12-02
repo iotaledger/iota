@@ -31,8 +31,9 @@ use crate::{
 /// Raised when the `(flag, raw_bytes)` pair does not form a public key whose
 /// address can be derived. `public_key::create` validates keys before calling
 /// this native, so this abort is not expected to be reachable for
-/// `public_key::PublicKey`-derived calls.
-const E_INVALID_PUBLIC_KEY: u64 = 0;
+/// `public_key::PublicKey`-derived calls. Its code differs from the codes 0 to
+/// 2 of the error constants in the Move module.
+const E_INVALID_PUBLIC_KEY: u64 = 3;
 
 #[derive(Clone)]
 pub struct PublicKeyToIotaAddressImplCostParams {
