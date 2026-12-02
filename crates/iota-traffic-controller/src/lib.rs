@@ -73,14 +73,16 @@ pub(crate) enum ClientAccess {
     Limited,
     /// Refuse the request without handling it, and do not tally it.
     Refused,
+    /// Refuse the request of a trusted forwarder whose client IP header names
+    /// no usable user, as [`Self::Refused`] does.
+    RefusedForwarderNamingNoUser,
 }
 
 impl ClientAccess {
-    /// Whether to handle the request. It is false only for
-    /// [`Self::Refused`]: the caller then sends the refusal and does not
-    /// tally the request.
+    /// Whether to handle the request. It is false only for the refusals: the
+    /// caller then sends the refusal and does not tally the request.
     pub(crate) fn is_served(self) -> bool {
-        self != Self::Refused
+        !matches!(self, Self::Refused | Self::RefusedForwarderNamingNoUser)
     }
 }
 
@@ -151,11 +153,37 @@ impl CheckedClient {
 /// [`TrafficController::check`] refuses the client: do not handle the
 /// request, and do not tally it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ClientRefused;
+pub enum ClientRefused {
+    /// An access rule, the blocklist or the default action refuses the
+    /// client.
+    RulesOrBlocklist,
+    /// A trusted forwarder sent a client IP header that names no usable
+    /// user.
+    ForwarderNamedNoUsableUser,
+}
+
+impl ClientRefused {
+    /// The text that the answer to the refused request gives in place of the
+    /// usual text of the server, if the refusal has one. It tells the
+    /// operator of a service that forwards requests the cause.
+    pub fn answer_text(self) -> Option<String> {
+        match self {
+            Self::RulesOrBlocklist => None,
+            Self::ForwarderNamedNoUsableUser => Some(self.to_string()),
+        }
+    }
+}
 
 impl std::fmt::Display for ClientRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("traffic control refuses the client")
+        match self {
+            Self::RulesOrBlocklist => f.write_str("traffic control refuses the client"),
+            Self::ForwarderNamedNoUsableUser => write!(
+                f,
+                "The {FORWARDED_CLIENT_IP_HEADER} header names no usable client; a proxy in \
+                 front of the service is not supported"
+            ),
+        }
     }
 }
 
@@ -321,7 +349,8 @@ impl TrafficController {
     /// the forwarder then refuses the request, unless an allow rule decides for
     /// the forwarder; a block that a policy gave the forwarder does not. Otherwise the user is
     /// checked as [`Self::check`] checks a client, and is the client returned. A forwarder's
-    /// request whose header is there but names no user is refused before the access rules;
+    /// request whose header is there but names no user is refused before the access rules, with
+    /// [`ClientRefused::ForwarderNamedNoUsableUser`];
     /// under dry run it is served as the request of no client. Any other request is
     /// `client`'s own, checked as [`Self::check`] does.
     pub fn resolve_forwarded_client_and_check(
@@ -711,7 +740,12 @@ impl TrafficController {
         access: ClientAccess,
     ) -> Result<CheckedClient, ClientRefused> {
         if !access.is_served() {
-            return Err(ClientRefused);
+            return Err(match access {
+                ClientAccess::RefusedForwarderNamingNoUser => {
+                    ClientRefused::ForwarderNamedNoUsableUser
+                }
+                _ => ClientRefused::RulesOrBlocklist,
+            });
         }
         Ok(CheckedClient {
             traffic_controller: self.clone(),
@@ -3088,7 +3122,7 @@ mod tests {
         controller.tally(breach(PolicyKind::Spam));
         assert_eq!(
             controller.check(&Some(CLIENT), &None).unwrap_err(),
-            ClientRefused
+            ClientRefused::RulesOrBlocklist
         );
 
         // A block the client got before its rule was added does not refuse it.
@@ -3140,7 +3174,7 @@ mod tests {
         );
         assert_eq!(
             controller.check(&Some(stranger), &None).unwrap_err(),
-            ClientRefused
+            ClientRefused::RulesOrBlocklist
         );
     }
 
@@ -3161,7 +3195,7 @@ mod tests {
         );
         assert_eq!(
             controller.check(&Some(stranger), &None).unwrap_err(),
-            ClientRefused
+            ClientRefused::RulesOrBlocklist
         );
 
         controller
@@ -3256,7 +3290,7 @@ mod tests {
             controller
                 .check(&Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))), &None)
                 .unwrap_err(),
-            ClientRefused
+            ClientRefused::RulesOrBlocklist
         );
         assert_eq!(controller.metrics.allow_rules.get(), 1);
         assert_eq!(controller.metrics.deny_rules.get(), 1);
@@ -3322,7 +3356,7 @@ mod tests {
             assert_eq!(controller.metrics.tallies.get(), 1);
             assert_eq!(
                 controller.check(&Some(CLIENT), &None).unwrap_err(),
-                ClientRefused
+                ClientRefused::RulesOrBlocklist
             );
             // The tally charged the client of the check and no other.
             assert!(
@@ -3353,7 +3387,7 @@ mod tests {
                 tally_breaching(&checked_client, PolicyKind::Spam);
                 assert_eq!(controller.metrics.tallies.get(), 1);
             } else {
-                assert_eq!(checked_client.unwrap_err(), ClientRefused);
+                assert_eq!(checked_client.unwrap_err(), ClientRefused::RulesOrBlocklist);
             }
         }
     }
