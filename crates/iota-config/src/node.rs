@@ -25,7 +25,7 @@ use iota_types::{
     },
     messages_checkpoint::CheckpointSequenceNumber,
     supported_protocol_versions::{Chain, SupportedProtocolVersions},
-    traffic_control::PolicyConfig,
+    traffic_control::{PolicyConfig, PolicyType},
 };
 use once_cell::sync::OnceCell;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
@@ -938,9 +938,9 @@ impl NodeConfig {
     /// start and ignore part of the config.
     pub fn validate(&self) -> Result<()> {
         // The settings a validator must not carry: it never starts the gRPC
-        // server, it serves no simulations, snapshot publication is a fullnode
-        // role, and only the APIs of a fullnode take the user that a forwarder
-        // names.
+        // server, it serves no simulations nor the reads that the response
+        // limits count, snapshot publication is a fullnode role, and only the
+        // APIs of a fullnode take the user that a forwarder names.
         if self.is_validator() {
             if self.enable_grpc_api {
                 anyhow::bail!(
@@ -957,6 +957,24 @@ impl NodeConfig {
                     "`policy-config.simulation-gas-limit` is set, but validators serve no \
                      simulations; remove it, or move the limit to a fullnode"
                 );
+            }
+            if let Some(PolicyType::FreqThreshold(spam)) = self
+                .policy_config
+                .as_ref()
+                .map(|policy_config| &policy_config.spam_policy_type)
+            {
+                for (threshold, key) in [
+                    (spam.response_items_threshold, "response-items-threshold"),
+                    (spam.rendered_fields_threshold, "rendered-fields-threshold"),
+                ] {
+                    if threshold.is_some() {
+                        anyhow::bail!(
+                            "`policy-config.spam-policy-type.freq-threshold.{key}` is set, but \
+                             validators serve none of the reads that it counts; remove it, or move \
+                             the limit to a fullnode"
+                        );
+                    }
+                }
             }
             if self
                 .state_snapshot_write_config
@@ -2202,6 +2220,36 @@ mod tests {
         // The same config is valid for a fullnode.
         config.consensus_config = None;
         config.validate().unwrap();
+    }
+
+    /// A validator serves none of the reads that the response-item and the
+    /// rendered-field limits count, so these limits in its config would load
+    /// and never apply.
+    #[test]
+    fn validate_rejects_the_response_item_and_rendered_field_limits_on_a_validator() {
+        let spam_policy = "spam-policy-type:\n  freq-threshold:\n    client-threshold: 100";
+        for key in ["response-items-threshold", "rendered-fields-threshold"] {
+            let mut config = template_config();
+            config.consensus_config = Some(consensus_config());
+            config.policy_config = Some(serde_yaml::from_str(spam_policy).unwrap());
+            config.validate().unwrap();
+
+            config.policy_config =
+                Some(serde_yaml::from_str(&format!("{spam_policy}\n    {key}: 1000")).unwrap());
+            let err = config.validate().unwrap_err().to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "`policy-config.spam-policy-type.freq-threshold.{key}` is set, but validators \
+                     serve none of the reads that it counts; remove it, or move the limit to a \
+                     fullnode"
+                )
+            );
+
+            // The same config is valid for a fullnode.
+            config.consensus_config = None;
+            config.validate().unwrap();
+        }
     }
 
     #[test]

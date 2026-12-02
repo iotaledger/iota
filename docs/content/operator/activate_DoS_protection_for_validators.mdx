@@ -67,8 +67,8 @@ policy-config:
       client-threshold: 1000  # Sustained tallies per second per direct client; requests are sampled by spam-sample-rate, so the tolerated request rate is proportionally higher
       proxied-client-threshold: 10  # Sustained tallies per second per proxied client
       burst-secs: 30  # Burst allowance: a client can send client-threshold * burst-secs tallies back to back
-      # response-items-threshold: 2000  # Optional: items per second per direct client, see "Response-Item and Rendered-Field Limits" below
-      # rendered-fields-threshold: 1000  # Optional: rendered fields per second per direct client
+      # response-items-threshold: 2000  # Optional, fullnode only: items per second per direct client, see "Response-Item and Rendered-Field Limits" below
+      # rendered-fields-threshold: 1000  # Optional, fullnode only: rendered fields per second per direct client
   
   # Policy for handling error traffic
   error-policy-type: NoOp  # NoOp, or a freq-threshold map like the spam policy above
@@ -198,6 +198,7 @@ policy-config:
 The two limits work as `client-threshold` does, with these points:
 
 - Only `spam-policy-type: freq-threshold` takes them. The node does not start when `error-policy-type` sets either key.
+- Only a fullnode takes them. A validator serves none of the reads that they count, so a validator configuration with either key fails to load.
 - Each limit has its own count for each client, and is charged with the count of a request, not with 1.
 - The node charges only the requests that `spam-sample-rate` samples, as for `client-threshold`. At the default rate of 0.2, a threshold of N tolerates about 5N items or fields per second.
 - The burst is `burst-secs` of the threshold. One request with a count above the whole burst, `threshold * burst-secs`, blocks its client at once, also a client that sent nothing before. Set the limits so that the largest response that you want to serve fits in the burst.
@@ -211,7 +212,7 @@ The two limits work as `client-threshold` does, with these points:
 
 `spam_response_items_threshold` and `spam_rendered_fields_threshold` show the threshold in force, or `-1` while the limit is off. A threshold of 0 shows `0`.
 
-The admin API changes the limits at runtime. A threshold alone also turns its limit on. `response_items_enabled=false` and `rendered_fields_enabled=false` turn a limit off and keep its threshold, and `true` turns it on again. The node refuses to turn on a limit that has no threshold, a threshold above 10^9, and either setting for a spam policy other than `freq-threshold`. A change of the threshold, or turning a limit on, resets the counts of every client for that limit. Blocks in force stay:
+The admin API changes the limits at runtime. A threshold alone also turns its limit on. `response_items_enabled=false` and `rendered_fields_enabled=false` turn a limit off and keep its threshold, and `true` turns it on again. The node refuses to turn on a limit that has no threshold, a threshold above 10^9, and either setting for a spam policy other than `freq-threshold`. On a validator it refuses a threshold, and turning a limit on. A change of the threshold, or turning a limit on, resets the counts of every client for that limit. Blocks in force stay:
 
 ```bash
 curl -X POST 'http://127.0.0.1:1337/traffic-control?response_items_threshold=2000&rendered_fields_threshold=1000'

@@ -2650,8 +2650,9 @@ impl AuthorityState {
     ///
     /// # Errors
     ///
-    /// `InvalidAdminRequest` when traffic control is off on this node, or when
-    /// a value of `params` is out of range.
+    /// `InvalidAdminRequest` when traffic control is off on this node, when
+    /// a value of `params` is out of range, or when a validator gets a setting
+    /// that only a fullnode takes.
     pub async fn reconfigure_traffic_control(
         &self,
         params: TrafficControlReconfigParams,
@@ -2663,6 +2664,19 @@ impl AuthorityState {
             return Err(IotaError::InvalidAdminRequest(
                 "`simulation_gas_per_sec` or `simulation_burst_gas` is set, but validators serve \
                  no simulations; set the simulation gas limit on a fullnode"
+                    .to_string(),
+            ));
+        }
+        if self.config.is_validator()
+            && (params.response_items_threshold.is_some()
+                || params.rendered_fields_threshold.is_some()
+                || params.response_items_enabled == Some(true)
+                || params.rendered_fields_enabled == Some(true))
+        {
+            return Err(IotaError::InvalidAdminRequest(
+                "`response_items_threshold` or `rendered_fields_threshold` is set, or \
+                 `response_items_enabled` or `rendered_fields_enabled` is true, but validators \
+                 serve none of the reads that these limits count; set the limits on a fullnode"
                     .to_string(),
             ));
         }
