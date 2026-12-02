@@ -300,7 +300,7 @@ policy-config:
 
 ## Change Traffic Control at Runtime
 
-The admin API of the node (`admin-interface-address`, `127.0.0.1:1337` by default) reads and changes traffic control while the node runs. Every change lasts until the node restarts. To keep a change, write it to the node configuration.
+The admin API of the node (`admin-interface-address`, `127.0.0.1:1337` by default) reads and changes traffic control while the node runs. Every change lasts until the node restarts. To keep a change, write it to the node configuration. A firewall ban that a block line caused outlives a restart of the node. To lift it after a restart, unblock the client, which logs the unblock line.
 
 A deny rule, `default_action=deny` or a block that the node adds at runtime applies to new calls only. It does not end a gRPC stream that is already open, such as a checkpoint subscription (`StreamCheckpoints`).
 
@@ -329,7 +329,7 @@ A manual block (`POST /traffic-control/blocklist`) and an unblock (`DELETE /traf
 - The node rejects a manual block when an allow rule decides for the address or the prefix as you write it: for an address, the rule that decides for that address; for an IPv6 prefix, the longest rule that holds the whole prefix. A firewall that acts on the block line would ban that client. An allow rule for another address of the prefix does not count, as described below.
 - Under dry run the node keeps the block, but still serves the client.
 - An unblock also removes the block of the client where it reached the node through a fullnode. It resets what the spam and error policies counted for the client, and its gas balance, also when the client had no block; otherwise the next request of the client would block it again.
-- For a block whose block line it logged, the node logs a `client_unblocked client=<client>` line under the same log target, `iota_node::client_blocked`, so a firewall that acts on the block line can lift its ban.
+- An unblock logs a `client_unblocked client=<client>` line under the same log target, `iota_node::client_blocked`, so a firewall that acts on the block line can lift its ban. The node logs it also when it holds no block for the client. A firewall ban outlives a restart of the node, while the blocklist does not, so an unblock after a restart still lifts the ban. A firewall ignores the unban of an address that it does not ban.
 
 The node keeps no block of a client that an allow rule decides for, since a firewall that acts on the block line would ban that client. The node decides on the address or the network at hand:
 
