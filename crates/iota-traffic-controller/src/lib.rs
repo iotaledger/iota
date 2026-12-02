@@ -345,7 +345,7 @@ impl TrafficController {
     /// names it. Also drops what the spam and error policies counted for
     /// the client, and its simulation gas balance, also when it had no block,
     /// so that its next request does not block it again at once. Logs the
-    /// unblock line for a block whose block line was logged.
+    /// unblock line, also when the node holds no block for the client.
     ///
     /// # Errors
     ///
@@ -1926,6 +1926,37 @@ mod tests {
         );
     }
 
+    /// A firewall ban from a block line outlives a restart of the node, while
+    /// the blocklist does not. So an unblock logs its line also when the node
+    /// holds no block for the client: a firewall lifts its ban, and ignores
+    /// the unban of an address that it does not ban.
+    #[tokio::test]
+    async fn an_unblock_logs_its_line_also_when_the_node_holds_no_block() {
+        for dry_run in [false, true] {
+            let controller =
+                TrafficController::init_for_test(policy_config(dry_run, PolicyKind::Spam));
+            let log = capture_plain(|| {
+                assert!(!controller.unblock_client("203.0.113.9").unwrap());
+                assert!(!controller.unblock_client("2001:db8:1:2::5").unwrap());
+                assert!(!controller.unblock_client("::ffff:198.51.100.7").unwrap());
+            });
+            let lines = log.lines();
+            assert_eq!(lines.len(), 3, "dry run {dry_run}: {lines:#?}");
+            for (line, client) in
+                lines
+                    .iter()
+                    .zip(["203.0.113.9", "2001:db8:1:2::/64", "198.51.100.7"])
+            {
+                assert!(
+                    line.ends_with(&format!(
+                        "iota_node::client_blocked: client_unblocked client={client}"
+                    )),
+                    "{line}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn an_ipv6_client_is_blocked_and_unblocked_by_the_name_the_blocklist_gives() {
         let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
@@ -2016,14 +2047,10 @@ mod tests {
         let log = capture_plain(|| assert!(controller.unblock_client("10.0.0.1").unwrap()));
         assert!(controller.check(&None, &Some(CLIENT)).is_ok());
         assert_eq!(controller.status().blocked_clients, 0);
-        // The node never logged a block line for it.
-        assert!(
-            !log.lines()
-                .iter()
-                .any(|line| line.contains("client_unblocked")),
-            "{:?}",
-            log.lines()
-        );
+        // The node never logged a block line for it, and an unblock logs its
+        // line anyway.
+        let [line] = log.lines().try_into().unwrap();
+        assert!(line.ends_with("client_unblocked client=10.0.0.1"), "{line}");
         // The policy forgot the tallies before the unblock.
         for _ in 1..burst {
             controller.tally(tally());
@@ -2044,7 +2071,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_manual_block_under_dry_run_is_kept_and_its_unblock_is_not_logged() {
+    async fn a_manual_block_under_dry_run_is_kept_and_logs_no_block_line() {
         let controller = TrafficController::init_for_test(policy_config(true, PolicyKind::Spam));
         let log = capture_plain(|| {
             controller.block_client_manually("10.0.0.1", 300).unwrap();
@@ -2053,7 +2080,9 @@ mod tests {
             assert_eq!(controller.blocklist(10).clients.len(), 1);
             assert!(controller.unblock_client("10.0.0.1").unwrap());
         });
-        assert_eq!(log.lines(), Vec::<String>::new());
+        // Only the unblock line, which the node logs for every unblock.
+        let [line] = log.lines().try_into().unwrap();
+        assert!(line.ends_with("client_unblocked client=10.0.0.1"), "{line}");
     }
 
     #[tokio::test]
