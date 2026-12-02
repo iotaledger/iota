@@ -25,7 +25,7 @@ use iota_types::{
         AccessRuleList, ClientIdSource, PolicyConfig, PolicyType, TrafficControlReconfigParams,
     },
 };
-use tracing::error;
+use tracing::{error, warn};
 
 use self::{
     block_log::BlockReason,
@@ -100,6 +100,7 @@ impl TrafficController {
     /// if a blocklist TTL exceeds the maximum, if `ipv6-prefix-len` is out of
     /// range, or if a `freq-threshold` policy has a `burst-secs` of 0.
     pub fn init(policy_config: PolicyConfig, metrics: Arc<TrafficControllerMetrics>) -> Self {
+        warn_about_removed_keys(&policy_config);
         let client_access = Arc::new(ClientAccessManager::new(&policy_config, metrics.clone()));
         let policies = Policies {
             spam: TrafficControlPolicy::from_policy_type(
@@ -276,6 +277,17 @@ fn validate_threshold(policy: &TrafficControlPolicy, threshold: u64) -> Result<(
         ));
     }
     Ok(())
+}
+
+/// Warns about each key of `policy_config` that earlier versions read, and
+/// that has no effect now.
+fn warn_about_removed_keys(policy_config: &PolicyConfig) {
+    for key in policy_config.removed_keys_present() {
+        warn!(
+            "The policy-config key {key} has no effect, and the node ignores it. Earlier \
+             versions read it. Remove it from the config"
+        );
+    }
 }
 
 /// Reports the thresholds the policies enforce.
@@ -509,6 +521,59 @@ mod tests {
         let error_info =
             matches!(kind, PolicyKind::Error).then(|| (Weight::one(), "error".to_string()));
         TrafficTally::new(Some(CLIENT), None, error_info, Weight::one())
+    }
+
+    /// Tools of earlier versions wrote the keys that later versions removed
+    /// into saved configs, so the operator may never have written them.
+    #[tokio::test]
+    async fn each_removed_policy_config_key_is_warned_about_at_startup() {
+        let policy_config: PolicyConfig = serde_json::from_str(
+            r#"{
+                "spam-policy-type": {"freq-threshold": {
+                    "client-threshold": 1000,
+                    "update-interval-secs": 1,
+                    "sketch-capacity": 50000,
+                    "sketch-probability": 0.999,
+                    "sketch-tolerance": 0.2
+                }},
+                "error-policy-type": {"freq-threshold": {"client-threshold": 50}},
+                "channel-capacity": 6000
+            }"#,
+        )
+        .unwrap();
+        let warnings = capture_plain(|| drop(TrafficController::init_for_test(policy_config)))
+            .lines()
+            .into_iter()
+            .filter(|line| line.contains("WARN"))
+            .collect::<Vec<_>>();
+        let keys = [
+            "channel-capacity",
+            "spam-policy-type.freq-threshold.update-interval-secs",
+            "spam-policy-type.freq-threshold.sketch-capacity",
+            "spam-policy-type.freq-threshold.sketch-probability",
+            "spam-policy-type.freq-threshold.sketch-tolerance",
+        ];
+        assert_eq!(warnings.len(), keys.len(), "{warnings:?}");
+        for (warning, key) in warnings.iter().zip(keys) {
+            assert!(
+                warning.ends_with(&format!(
+                    "The policy-config key {key} has no effect, and the node ignores it. Earlier \
+                     versions read it. Remove it from the config"
+                )),
+                "{warning}"
+            );
+        }
+
+        let warnings = capture_plain(|| {
+            drop(TrafficController::init_for_test(
+                PolicyConfig::default_dos_protection_policy(),
+            ))
+        })
+        .lines();
+        assert!(
+            warnings.iter().all(|line| !line.contains("WARN")),
+            "{warnings:?}"
+        );
     }
 
     #[tokio::test]
@@ -773,6 +838,7 @@ mod tests {
             client_threshold,
             proxied_client_threshold: client_threshold,
             burst_secs: 5,
+            ..Default::default()
         })
     }
 
