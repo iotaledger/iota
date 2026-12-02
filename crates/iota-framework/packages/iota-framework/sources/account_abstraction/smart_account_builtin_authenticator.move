@@ -9,16 +9,17 @@
 /// it keeps the key and the built-in authenticator together: an account has both or neither.
 ///
 /// - `builder_v1` and the `ClaimAccount` pipeline create an account with both;
-/// - `rotate_to_builtin_authenticator_v1` attaches a key and sets the built-in authenticator in
-///   one call;
-/// - `rotate_to_custom_authenticator_v1` replaces the built-in authenticator with a custom one and
-///   detaches the key in one call;
+/// - `rotate_to_builtin_authenticator_v1` attaches a key and sets the built-in authenticator;
+/// - `rotate_to_custom_authenticator_v1` detaches the key and sets a custom authenticator;
 /// - `rotate_public_key` replaces the key while the built-in authenticator is set. The built-in
 ///   authenticator uses the scheme of the attached key, so it stays as it is.
 ///
 /// `smart_account::build_v1` and `smart_account::rotate_auth_function_ref_v1` check the same
-/// pairing, so no `SmartAccount` can have the built-in authenticator without the key, or the key
-/// without the built-in authenticator.
+/// pairing, so no `SmartAccount` can have the key or the built-in authenticator without the other.
+///
+/// After a rotation that replaces or detaches the key, a transaction signed with the previous key
+/// fails. With validator attestation, a lagging or faulty validator can still make the account pay
+/// its gas, for at most `attestation_freshness_window_commits` commits, not past the epoch's end.
 ///
 /// `builder_v1`, `rotate_to_builtin_authenticator_v1` and `rotate_public_key` attach a key only
 /// with its holder's proof: a signature by the key, as an IOTA personal message, over a text that
@@ -125,8 +126,7 @@ public fun borrow_public_key(account: &SmartAccount): &PublicKey {
 /// `account::AuthenticatorFunctionRefV1Rotated` event on success.
 ///
 /// Aborts if the transaction sender is not the account.
-/// Aborts if the built-in authenticator is already set; use `rotate_public_key` to replace its
-/// key.
+/// Aborts if the built-in authenticator is already set; use `rotate_public_key` instead.
 /// Aborts if the current epoch is later than `valid_until_epoch`.
 /// Aborts if `key_proof` is not a valid proof by `public_key`.
 /// Aborts if `enable_builtin_move_authenticators` is not enabled in the protocol config.
