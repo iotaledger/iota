@@ -29,6 +29,7 @@ use iota_types::{
         SimulationGasBalances, TrafficControlReconfigParams, TrafficControlStatus, Weight,
     },
 };
+use ipnet::IpNet;
 use tracing::{error, warn};
 
 use self::{
@@ -309,15 +310,17 @@ impl TrafficController {
     ///
     /// `InvalidAdminRequest` when `client` is neither an IP address nor an
     /// IPv6 prefix as the blocklist names it, when `ttl_sec` is 0 or above the
-    /// longest blocklist TTL, or when an allow rule serves `client`.
+    /// longest blocklist TTL, or when an allow rule decides for `client` as
+    /// written: for an address, that address; for an IPv6 prefix, the whole
+    /// prefix.
     pub fn block_client_manually(
         &self,
         client: &str,
         ttl_sec: u64,
     ) -> Result<BlockedClient, IotaError> {
-        let client = self.parse_client(client)?;
+        let target = self.parse_client_network(client)?;
         self.client_access
-            .block_manually(client, ttl_sec)
+            .block_manually(target, ttl_sec)
             .map_err(IotaError::InvalidAdminRequest)
     }
 
@@ -366,24 +369,44 @@ impl TrafficController {
     /// The blocklist key of `client`: an IP address, or an IPv6 prefix with
     /// its length as the blocklist names it, such as `2001:db8:1:2::/64`.
     fn parse_client(&self, client: &str) -> Result<IpAddr, IotaError> {
+        let network = self.parse_client_network(client)?;
+        Ok(client_prefix(
+            network.addr(),
+            self.policy_config.ipv6_prefix_len,
+        ))
+    }
+
+    /// What `client` names, as [`Self::parse_client`] takes it: an IP address
+    /// as a network of one address, or an IPv6 prefix. An IPv4-mapped address
+    /// is its IPv4 address.
+    fn parse_client_network(&self, client: &str) -> Result<IpNet, IotaError> {
         let ipv6_prefix_len = self.policy_config.ipv6_prefix_len;
         let invalid = || {
             IotaError::InvalidAdminRequest(format!(
                 "{client:?} is not an IP address, nor an IPv6 prefix as the blocklist names it"
             ))
         };
-        let address = match client.split_once('/') {
-            None => client.parse::<IpAddr>().map_err(|_| invalid())?,
+        let (address, prefix_len) = match client.split_once('/') {
+            None => (client.parse::<IpAddr>().map_err(|_| invalid())?, None),
             Some((address, prefix_len)) => {
                 let address = address.parse::<Ipv6Addr>().map_err(|_| invalid())?;
                 let prefix_len = prefix_len.parse::<u8>().map_err(|_| invalid())?;
                 if prefix_len != ipv6_prefix_len_of(address, ipv6_prefix_len) {
                     return Err(invalid());
                 }
-                IpAddr::V6(address)
+                (
+                    IpAddr::V6(address),
+                    Some(prefix_len).filter(|len| *len < 128),
+                )
             }
         };
-        Ok(client_prefix(address, ipv6_prefix_len))
+        let network = match prefix_len {
+            Some(prefix_len) => IpNet::new(address, prefix_len)
+                .expect("the prefix length is below 128")
+                .trunc(),
+            None => IpNet::from(address.to_canonical()),
+        };
+        Ok(network)
     }
 
     /// Sets the computation limit of one transaction,
@@ -425,8 +448,8 @@ impl TrafficController {
     /// Adds an access rule, an IP address or a CIDR network, to `list`, and
     /// returns whether the list did not hold it already. The next check
     /// applies it. The rule lasts until the node restarts. Drops the block of
-    /// each client that an allow rule then decides for, and logs its unblock
-    /// line.
+    /// each client that an allow rule then decides for as a whole, and logs its
+    /// unblock line.
     ///
     /// # Errors
     ///
@@ -442,8 +465,8 @@ impl TrafficController {
     /// Removes an access rule from `list`, and returns whether the list held
     /// it. The rule is compared in its canonical form, so
     /// `::ffff:198.51.100.0/120` removes `198.51.100.0/24`. Drops the block of
-    /// each client that an allow rule then decides for, and logs its unblock
-    /// line.
+    /// each client that an allow rule then decides for as a whole, and logs
+    /// its unblock line.
     ///
     /// # Errors
     ///
@@ -527,12 +550,14 @@ impl TrafficController {
     /// Charges the tally against the spam and error policies, and has the
     /// client access manager refuse each client that breaches one, before
     /// returning. An IPv6 client is charged for the first `ipv6-prefix-len`
-    /// bits of its address. It charges a client that an allow rule serves
-    /// too, so tally through [`CheckedClient::tally`], which skips such a
-    /// client.
+    /// bits of its address. It counts a client that an allow rule serves too,
+    /// but refuses no client whose own address an allow rule decides for.
+    /// Tally through [`CheckedClient::tally`], which skips a client that an
+    /// allow rule served.
     pub(crate) fn tally(&self, mut tally: TrafficTally) {
         let policies = &self.policies;
         let ipv6_prefix_len = self.policy_config.ipv6_prefix_len;
+        let direct_client_address = tally.direct;
         tally.direct = tally
             .direct
             .map(|client| client_prefix(client, ipv6_prefix_len));
@@ -543,7 +568,8 @@ impl TrafficController {
         if tally.spam_weight.is_sampled() && self.policy_config.spam_sample_rate.is_sampled() {
             let response = policies.spam.charge(&tally);
             self.metrics.tally_handled.inc();
-            self.client_access.block(response, BlockReason::Spam);
+            self.client_access
+                .block(response, BlockReason::Spam, direct_client_address);
         }
         if let Some((error_weight, error_type)) = &tally.error_info {
             if error_weight.is_sampled() {
@@ -553,7 +579,8 @@ impl TrafficController {
                     .inc();
                 let response = policies.error.charge(&tally);
                 self.metrics.error_tally_handled.inc();
-                self.client_access.block(response, BlockReason::Error);
+                self.client_access
+                    .block(response, BlockReason::Error, direct_client_address);
             }
         }
     }
@@ -791,7 +818,7 @@ pub fn get_client_ip(
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::{collections::BTreeSet, net::Ipv4Addr};
 
     use iota_macros::sim_test;
     use iota_types::traffic_control::{
@@ -802,7 +829,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        block_log::tests::{CapturedLog, capture_plain},
+        block_log::tests::{CapturedLog, capture_plain, capture_plain_into},
         client_access::MAX_BLOCKLIST_TTL_SEC,
     };
 
@@ -1744,8 +1771,9 @@ mod tests {
     }
 
     /// The node rejects a manual block only where an allow rule decides for
-    /// an address of the block: a longer deny rule inside an allowed network
-    /// takes its addresses out of that network.
+    /// the address or the prefix as written: a longer deny rule that holds it
+    /// takes it out of an allowed network, and a rule inside a prefix does not
+    /// decide for the prefix.
     #[tokio::test]
     async fn a_manual_block_is_rejected_only_where_an_allow_rule_decides() {
         let controller = TrafficController::init_for_test(PolicyConfig {
@@ -1759,6 +1787,7 @@ mod tests {
                     "10.0.0.7".to_string(),
                     "2001:db8:1:2::/64".to_string(),
                     "2001:db8:1:3::/64".to_string(),
+                    "2001:db8:1:5::/80".to_string(),
                 ],
                 ..Default::default()
             },
@@ -1770,9 +1799,14 @@ mod tests {
             ("10.0.0.8", Some("10.0.0.0/24")),
             // The deny rule of the /64 is longer than the allow rule of the /48.
             ("2001:db8:1:3::5", None),
-            // The /64 holds an allowed address under its deny rule.
-            ("2001:db8:1:2::5", Some("2001:db8:1:2::7/128")),
+            // The allowed address in the /64 decides only for itself.
+            ("2001:db8:1:2::5", None),
+            ("2001:db8:1:2::/64", None),
+            ("2001:db8:1:2::7", Some("2001:db8:1:2::7/128")),
             ("2001:db8:1:4::5", Some("2001:db8:1::/48")),
+            ("2001:db8:1:4::/64", Some("2001:db8:1::/48")),
+            // The deny rule inside the /64 does not hold the whole /64.
+            ("2001:db8:1:5::/64", Some("2001:db8:1::/48")),
         ] {
             match (
                 controller.block_client_manually(client, 60),
@@ -1790,7 +1824,10 @@ mod tests {
             .into_iter()
             .map(|block| block.client)
             .collect::<Vec<_>>();
-        assert_eq!(blocked, ["10.0.0.7", "2001:db8:1:3::/64"]);
+        assert_eq!(
+            blocked,
+            ["10.0.0.7", "2001:db8:1:2::/64", "2001:db8:1:3::/64"]
+        );
     }
 
     #[tokio::test]
@@ -1803,7 +1840,7 @@ mod tests {
             ..policy_config(false, PolicyKind::Spam)
         });
         let log = capture_plain(|| {
-            for client in ["10.0.0.1", "2001:db8:1:2::5"] {
+            for client in ["10.0.0.1", "2001:db8:1:2::7"] {
                 let Err(IotaError::InvalidAdminRequest(message)) =
                     controller.block_client_manually(client, 60)
                 else {
@@ -2890,5 +2927,435 @@ mod tests {
         let log = capture_plain(|| tally_breaching(&checked_client, PolicyKind::Spam));
         assert_eq!(controller.blocklist(10), BlockedClients::default());
         assert_eq!(log.block_lines(), Vec::<String>::new());
+    }
+
+    /// A blocklist key for the tests of the block line goals, with an allow
+    /// rule that holds all of it or one part of it, and an address of each
+    /// role.
+    struct KeyRow {
+        ipv6_prefix_len: u8,
+        /// The key, as the blocklist and the block lines name it.
+        key: &'static str,
+        allow_rule: &'static str,
+        /// An address of the key that `allow_rule` does not serve, or another
+        /// address of the key when it holds the whole key.
+        neighbour: IpAddr,
+        /// An address of the key that `allow_rule` serves.
+        allowed: IpAddr,
+    }
+
+    fn address(address: &str) -> IpAddr {
+        address.parse().unwrap()
+    }
+
+    /// An IPv4 key, with its allow rule written as an IPv4-mapped address.
+    fn ipv4_key() -> KeyRow {
+        KeyRow {
+            ipv6_prefix_len: 64,
+            key: "10.0.0.1",
+            allow_rule: "::ffff:10.0.0.1",
+            neighbour: CLIENT,
+            allowed: CLIENT,
+        }
+    }
+
+    fn ipv6_key_that_an_allow_rule_serves_whole() -> KeyRow {
+        KeyRow {
+            ipv6_prefix_len: 64,
+            key: "2001:db8:1:2::/64",
+            allow_rule: "2001:db8:1::/48",
+            neighbour: address("2001:db8:1:2::5"),
+            allowed: address("2001:db8:1:2::7"),
+        }
+    }
+
+    fn ipv6_key_with_an_allowed_address_inside() -> KeyRow {
+        KeyRow {
+            ipv6_prefix_len: 64,
+            key: "2001:db8:1:2::/64",
+            allow_rule: "2001:db8:1:2::7",
+            neighbour: address("2001:db8:1:2::5"),
+            allowed: address("2001:db8:1:2::7"),
+        }
+    }
+
+    fn ipv6_56_key_with_an_allowed_60_inside() -> KeyRow {
+        KeyRow {
+            ipv6_prefix_len: 56,
+            key: "2001:db8:1::/56",
+            allow_rule: "2001:db8:1:20::/60",
+            neighbour: address("2001:db8:1:5::1"),
+            allowed: address("2001:db8:1:27::1"),
+        }
+    }
+
+    /// A controller for `row` whose spam policy blocks on every tally, with
+    /// the allow rule of the row when `with_allow_rule`.
+    fn controller_for(row: &KeyRow, dry_run: bool, with_allow_rule: bool) -> TrafficController {
+        TrafficController::init_for_test(PolicyConfig {
+            ipv6_prefix_len: row.ipv6_prefix_len,
+            access_rules: AccessRules {
+                allow: with_allow_rule
+                    .then(|| row.allow_rule.to_string())
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+            ..policy_config(dry_run, PolicyKind::Spam)
+        })
+    }
+
+    /// A request of `client` that the node checks, and whose tally breaches
+    /// the spam policy. The node tallies no request that it refuses, nor one
+    /// that an allow rule serves.
+    fn breach_of(controller: &TrafficController, client: IpAddr) {
+        if let Ok(checked_client) = controller.check(&Some(client), &None) {
+            tally_breaching(&checked_client, PolicyKind::Spam);
+        }
+    }
+
+    /// What the goals expect for the key of a row after an event.
+    #[derive(Clone, Copy, Debug)]
+    struct Expected {
+        /// The blocklist lists the key.
+        blocked: bool,
+        /// The node refuses the neighbour, with dry run considered.
+        neighbour_refused: bool,
+        /// A firewall that acts on the block lines bans the key.
+        banned: bool,
+    }
+
+    const NOT_BLOCKED: Expected = Expected {
+        blocked: false,
+        neighbour_refused: false,
+        banned: false,
+    };
+
+    const BLOCKED_AND_BANNED: Expected = Expected {
+        blocked: true,
+        neighbour_refused: true,
+        banned: true,
+    };
+
+    /// The clients that a firewall which acts on `lines` bans: each client
+    /// whose last line is `client_blocked`.
+    fn banned_by_the_block_lines(lines: &[String]) -> BTreeSet<String> {
+        let mut banned = BTreeSet::new();
+        for line in lines {
+            if let Some((_, block)) = line.split_once("client_blocked client=") {
+                let client = block.split(' ').next().expect("the line names the client");
+                banned.insert(client.to_string());
+            } else if let Some((_, client)) = line.split_once("client_unblocked client=") {
+                banned.remove(client);
+            }
+        }
+        banned
+    }
+
+    /// Asserts the goals of the block lines for the key of `row`, after the
+    /// node wrote `lines`:
+    /// - the blocklist lists the key, and the node refuses the neighbour, as `expected` says;
+    /// - while the allow rule of the row is in force, the node serves the allowed address by it,
+    ///   also while it blocks the key;
+    /// - a firewall that acts on `lines` bans the key as `expected` says, so a ban that an earlier
+    ///   line set ends with a `client_unblocked` line;
+    /// - in every case, the firewall bans no key that the blocklist does not list, nor a key that
+    ///   the allow rule of the row holds whole while it is in force;
+    /// - the node logged no warning.
+    ///
+    /// The events of these tests change no gas balance or answer of a request
+    /// that the node serves, so this does not read them.
+    fn assert_the_block_line_goals(
+        controller: &TrafficController,
+        row: &KeyRow,
+        lines: &[String],
+        expected: Expected,
+    ) {
+        let context = format!("{}, {expected:?}, lines: {lines:#?}", row.key);
+        let blocked = controller
+            .blocklist(100)
+            .clients
+            .into_iter()
+            .map(|block| block.client)
+            .collect::<BTreeSet<_>>();
+        let banned = banned_by_the_block_lines(lines);
+        let allow_rule = parse_access_rule(row.allow_rule).unwrap();
+        let allow_rule_in_force = controller
+            .access_rules()
+            .allow
+            .contains(&allow_rule.to_string());
+        let key = row
+            .key
+            .parse::<IpNet>()
+            .unwrap_or_else(|_| IpNet::from(address(row.key)));
+
+        assert_eq!(blocked.contains(row.key), expected.blocked, "{context}");
+        assert_eq!(
+            controller.check(&Some(row.neighbour), &None).is_err(),
+            expected.neighbour_refused,
+            "{context}"
+        );
+        if allow_rule_in_force {
+            assert!(
+                controller
+                    .check(&Some(row.allowed), &None)
+                    .is_ok_and(|client| client.is_allowed()),
+                "{context}"
+            );
+            assert!(
+                !(allow_rule.contains(&key) && banned.contains(row.key)),
+                "a firewall bans a key that an allow rule serves whole: {context}"
+            );
+        }
+        assert_eq!(banned.contains(row.key), expected.banned, "{context}");
+        assert!(
+            banned.is_subset(&blocked),
+            "a firewall bans a client that the node does not block: {context}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains(" WARN ")),
+            "{context}"
+        );
+    }
+
+    /// How many `client_unblocked` lines of `key` `lines` holds.
+    fn unblock_lines_of(key: &str, lines: &[String]) -> usize {
+        let line = format!("client_unblocked client={key}");
+        lines
+            .iter()
+            .filter(|logged| logged.ends_with(&line))
+            .count()
+    }
+
+    /// The address that breaches a policy decides: a breach blocks the whole
+    /// key, with its block line, unless an allow rule decides for that
+    /// address. An allow rule for another address of the key does not count.
+    /// The address is checked before the allow rule goes in and tallied
+    /// after, so the decision is the one at the tally. Under dry run, the
+    /// block gets its line when dry run goes off.
+    #[tokio::test]
+    async fn a_breach_blocks_the_key_unless_an_allow_rule_decides_for_the_breaching_address() {
+        let rows = [
+            (ipv4_key(), CLIENT, NOT_BLOCKED),
+            (
+                ipv6_key_that_an_allow_rule_serves_whole(),
+                address("2001:db8:1:2::5"),
+                NOT_BLOCKED,
+            ),
+            (
+                ipv6_key_with_an_allowed_address_inside(),
+                address("2001:db8:1:2::5"),
+                BLOCKED_AND_BANNED,
+            ),
+            (
+                ipv6_key_with_an_allowed_address_inside(),
+                address("2001:db8:1:2::7"),
+                NOT_BLOCKED,
+            ),
+            (
+                ipv6_56_key_with_an_allowed_60_inside(),
+                address("2001:db8:1:5::1"),
+                BLOCKED_AND_BANNED,
+            ),
+            (
+                ipv6_56_key_with_an_allowed_60_inside(),
+                address("2001:db8:1:27::1"),
+                NOT_BLOCKED,
+            ),
+        ];
+        for (row, breaching, expected) in rows {
+            for dry_run in [false, true] {
+                let context = format!("{breaching}, dry run {dry_run}");
+                let controller = controller_for(&row, dry_run, false);
+                let checked_client = controller.check(&Some(breaching), &None).unwrap();
+                let log = CapturedLog::default();
+                capture_plain_into(&log, || {
+                    controller
+                        .add_access_rule(AccessRuleList::Allow, row.allow_rule)
+                        .unwrap();
+                    tally_breaching(&checked_client, PolicyKind::Spam);
+                });
+                assert_eq!(controller.metrics.tallies.get(), 1, "{context}");
+                if dry_run {
+                    let under_dry_run = Expected {
+                        neighbour_refused: false,
+                        banned: false,
+                        ..expected
+                    };
+                    assert_the_block_line_goals(&controller, &row, &log.lines(), under_dry_run);
+                    capture_plain_into(&log, || set_dry_run(&controller, false));
+                }
+                assert_the_block_line_goals(&controller, &row, &log.lines(), expected);
+            }
+        }
+    }
+
+    /// A manual block is rejected only where an allow rule decides for the
+    /// address or the prefix as written: for an address, that address; for a
+    /// prefix, the prefix as a whole. Otherwise it blocks the key with its
+    /// block line, outside dry run, and under dry run once dry run goes off.
+    #[tokio::test]
+    async fn a_manual_block_is_rejected_only_where_an_allow_rule_decides_for_the_target_as_written()
+    {
+        let cases = [
+            (
+                ipv4_key(),
+                "10.0.0.1",
+                Some("The allow rule 10.0.0.1/32 serves 10.0.0.1; remove the rule first"),
+            ),
+            (
+                ipv4_key(),
+                "::ffff:10.0.0.1",
+                Some("The allow rule 10.0.0.1/32 serves 10.0.0.1; remove the rule first"),
+            ),
+            (
+                ipv6_key_that_an_allow_rule_serves_whole(),
+                "2001:db8:1:2::5",
+                Some(
+                    "The allow rule 2001:db8:1::/48 serves 2001:db8:1:2::5; remove the rule first",
+                ),
+            ),
+            (
+                ipv6_key_that_an_allow_rule_serves_whole(),
+                "2001:db8:1:2::/64",
+                Some(
+                    "The allow rule 2001:db8:1::/48 serves 2001:db8:1:2::/64; remove the rule \
+                     first",
+                ),
+            ),
+            (
+                ipv6_key_with_an_allowed_address_inside(),
+                "2001:db8:1:2::5",
+                None,
+            ),
+            (
+                ipv6_key_with_an_allowed_address_inside(),
+                "2001:db8:1:2::/64",
+                None,
+            ),
+            (
+                ipv6_key_with_an_allowed_address_inside(),
+                "2001:db8:1:2::7",
+                Some(
+                    "The allow rule 2001:db8:1:2::7/128 serves 2001:db8:1:2::7; remove the rule \
+                     first",
+                ),
+            ),
+            (
+                ipv6_56_key_with_an_allowed_60_inside(),
+                "2001:db8:1:5::1",
+                None,
+            ),
+            (
+                ipv6_56_key_with_an_allowed_60_inside(),
+                "2001:db8:1::/56",
+                None,
+            ),
+            (
+                ipv6_56_key_with_an_allowed_60_inside(),
+                "2001:db8:1:27::1",
+                Some(
+                    "The allow rule 2001:db8:1:20::/60 serves 2001:db8:1:27::1; remove the rule \
+                     first",
+                ),
+            ),
+        ];
+        for (row, target, rejection) in cases {
+            for dry_run in [false, true] {
+                let context = format!("{target}, dry run {dry_run}");
+                let controller = controller_for(&row, dry_run, true);
+                let log = CapturedLog::default();
+                let mut block = None;
+                capture_plain_into(&log, || {
+                    block = Some(controller.block_client_manually(target, 300));
+                });
+                let expected = match (block.unwrap(), rejection) {
+                    (Ok(block), None) => {
+                        assert_eq!(
+                            (block.client.as_str(), block.reason),
+                            (row.key, BlockReason::Manual),
+                            "{context}"
+                        );
+                        BLOCKED_AND_BANNED
+                    }
+                    (Err(err), Some(rejection)) => {
+                        assert_eq!(
+                            err.to_string(),
+                            format!("Invalid admin request: {rejection}"),
+                            "{context}"
+                        );
+                        NOT_BLOCKED
+                    }
+                    (block, _) => panic!("{context}: {block:?}"),
+                };
+                if dry_run {
+                    let under_dry_run = Expected {
+                        neighbour_refused: false,
+                        banned: false,
+                        ..expected
+                    };
+                    assert_the_block_line_goals(&controller, &row, &log.lines(), under_dry_run);
+                    capture_plain_into(&log, || set_dry_run(&controller, false));
+                }
+                assert_the_block_line_goals(&controller, &row, &log.lines(), expected);
+            }
+        }
+    }
+
+    /// A rule change lifts a block only where an allow rule then decides for
+    /// the whole key: an allow rule that holds the key lifts the block and
+    /// its ban with one `client_unblocked` line, while an allow rule for part
+    /// of the key leaves both. A block under dry run that the rule leaves gets
+    /// its line when dry run goes off. A later rule change changes neither.
+    #[tokio::test]
+    async fn an_allow_rule_lifts_a_block_only_when_it_decides_for_the_whole_key() {
+        for (row, lifted) in [
+            (ipv4_key(), true),
+            (ipv6_key_that_an_allow_rule_serves_whole(), true),
+            (ipv6_key_with_an_allowed_address_inside(), false),
+            (ipv6_56_key_with_an_allowed_60_inside(), false),
+        ] {
+            for dry_run in [false, true] {
+                let context = format!("{}, dry run {dry_run}", row.key);
+                let controller = controller_for(&row, dry_run, false);
+                let log = CapturedLog::default();
+                capture_plain_into(&log, || breach_of(&controller, row.neighbour));
+                let blocked = Expected {
+                    neighbour_refused: !dry_run,
+                    banned: !dry_run,
+                    ..BLOCKED_AND_BANNED
+                };
+                assert_the_block_line_goals(&controller, &row, &log.lines(), blocked);
+
+                capture_plain_into(&log, || {
+                    controller
+                        .add_access_rule(AccessRuleList::Allow, row.allow_rule)
+                        .unwrap();
+                });
+                let after_the_rule = if lifted { NOT_BLOCKED } else { blocked };
+                assert_the_block_line_goals(&controller, &row, &log.lines(), after_the_rule);
+
+                if dry_run {
+                    capture_plain_into(&log, || set_dry_run(&controller, false));
+                }
+                capture_plain_into(&log, || {
+                    controller
+                        .add_access_rule(AccessRuleList::Deny, "192.0.2.1")
+                        .unwrap();
+                });
+                let expected = if lifted {
+                    NOT_BLOCKED
+                } else {
+                    BLOCKED_AND_BANNED
+                };
+                assert_the_block_line_goals(&controller, &row, &log.lines(), expected);
+                assert_eq!(
+                    unblock_lines_of(row.key, &log.lines()),
+                    usize::from(lifted && !dry_run),
+                    "{context}: {:#?}",
+                    log.lines()
+                );
+            }
+        }
     }
 }
