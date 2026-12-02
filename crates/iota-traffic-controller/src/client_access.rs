@@ -1052,13 +1052,9 @@ impl ClientAccessManager {
         // added in between.
         let _update = self.rules_update.lock();
         if let Some(rule) = self.rules.load().allow_rule_deciding_for(&target) {
-            let target_name = if target.prefix_len() == target.max_prefix_len() {
-                target.addr().to_string()
-            } else {
-                target.to_string()
-            };
             return Err(format!(
-                "The allow rule {rule} serves {target_name}; remove the rule first"
+                "The allow rule {rule} serves {}; remove the rule first",
+                target_name(&target)
             ));
         }
         self.blocklist
@@ -1071,21 +1067,26 @@ impl ClientAccessManager {
             })
     }
 
-    /// Drops the blocks of `client`, a blocklist key, and returns whether it
-    /// had one in force, with a note when a deny rule still refuses the
-    /// client.
-    pub(crate) fn unblock(&self, client: IpAddr) -> TrafficControlChange<bool> {
-        let unblocked = self.blocklist.unblock(client);
+    /// Drops the blocks of the client that holds `target`, the IP address or
+    /// the IPv6 prefix as the blocklist names it that an operator named, and
+    /// returns whether it had one in force. Notes a deny rule that still
+    /// refuses the whole client, or else the address or the prefix as the
+    /// operator wrote it, as a manual block checks it.
+    pub(crate) fn unblock(&self, target: IpNet) -> TrafficControlChange<bool> {
         let ipv6_prefix_len = self.blocklist.ipv6_prefix_len;
-        let notes = self
-            .rules
-            .load()
+        let client = client_prefix(target.addr(), ipv6_prefix_len);
+        let unblocked = self.blocklist.unblock(client);
+        let rules = self.rules.load();
+        let notes = rules
             .deny_rule_deciding_for_all_of(&blocklist_key_network(client, ipv6_prefix_len))
-            .map(|rule| {
-                format!(
-                    "The deny rule {rule} still refuses {} outside dry run.",
-                    client_name(client, ipv6_prefix_len)
-                )
+            .map(|rule| (rule, client_name(client, ipv6_prefix_len)))
+            .or_else(|| {
+                rules
+                    .deny_rule_deciding_for_all_of(&target)
+                    .map(|rule| (rule, target_name(&target)))
+            })
+            .map(|(rule, name)| {
+                format!("The deny rule {rule} still refuses {name} outside dry run.")
             })
             .into_iter()
             .collect();
@@ -1354,6 +1355,16 @@ fn parse_forwarder(rule: &str) -> Result<IpNet, String> {
         );
     }
     Ok(network)
+}
+
+/// The name of `target`, an address or a network that an operator named: an
+/// address without a prefix length.
+fn target_name(target: &IpNet) -> String {
+    if target.prefix_len() == target.max_prefix_len() {
+        target.addr().to_string()
+    } else {
+        target.to_string()
+    }
 }
 
 /// Parses an access rule: an IP address, or a network in CIDR notation. The
@@ -2637,7 +2648,7 @@ mod tests {
             ClientAccess::Refused
         );
 
-        assert!(manager.unblock(forwarder).outcome);
+        assert!(manager.unblock(IpNet::from(forwarder)).outcome);
         manager.block_client(forwarder, BlockReason::Spam);
         assert_eq!(
             forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
@@ -3342,7 +3353,12 @@ mod tests {
     async fn an_unblock_of_a_client_that_a_deny_rule_refuses_names_the_rule() {
         let manager = manager(with_rules(
             &["192.0.2.9"],
-            &["192.0.2.0/24", "192.0.2.0/28", "2001:db8::/32"],
+            &[
+                "192.0.2.0/24",
+                "192.0.2.0/28",
+                "2001:db8::/32",
+                "2001:db9:1:2::5",
+            ],
             DefaultAction::Limit,
         ));
         let ipv6_client = client_prefix(v6([0x2001, 0xdb8, 1, 2, 0, 0, 0, 1]), 64);
@@ -3363,6 +3379,16 @@ mod tests {
                 true,
                 &["The deny rule 2001:db8::/32 still refuses 2001:db8:1:2::/64 outside dry run."][..],
             ),
+            // The deny rule holds the address as the operator wrote it, not
+            // its whole IPv6 prefix.
+            (
+                ip("2001:db9:1:2::5"),
+                false,
+                &[
+                    "The deny rule 2001:db9:1:2::5/128 still refuses 2001:db9:1:2::5 outside dry \
+                   run.",
+                ][..],
+            ),
             // An allow rule decides for the client.
             (ip("192.0.2.9"), false, &[][..]),
             // No rule decides for the client.
@@ -3370,7 +3396,7 @@ mod tests {
         ] {
             let client = client.unwrap();
             assert_eq!(
-                manager.unblock(client),
+                manager.unblock(IpNet::from(client)),
                 change_with_notes(unblocked, notes),
                 "{client}"
             );
