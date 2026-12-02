@@ -182,10 +182,10 @@ impl Blocklist {
     }
 
     /// Refuses each client that a policy reports as breaching it, except a
-    /// direct client whose address `direct_client_address` an allow rule
-    /// decides for. The addresses in `response` must already be cut by
-    /// [`client_prefix`]; `direct_client_address` is the address of the
-    /// direct client before the cut.
+    /// direct client whose address `direct_client_address`, or whose whole
+    /// key, an allow rule decides for. The addresses in `response` must
+    /// already be cut by [`client_prefix`]; `direct_client_address` is the
+    /// address of the direct client before the cut.
     fn block(
         &self,
         response: PolicyResponse,
@@ -205,7 +205,8 @@ impl Blocklist {
 
     /// Refuses `client`, the key of `address`, for the connection TTL, and
     /// logs the block line when this starts a block outside dry run. No-op
-    /// while the TTL is zero, and when an allow rule decides for `address`.
+    /// while the TTL is zero, and when an allow rule decides for `address` or
+    /// for the whole key `client`.
     fn block_client(
         &self,
         client: IpAddr,
@@ -249,7 +250,9 @@ impl Blocklist {
 
     /// Refuses `client` for `ttl_secs`, as [`Self::block_client`] does, unless
     /// an allow rule decides for `decided_for`: the address that breached a
-    /// policy, or the address or the prefix that an operator named.
+    /// policy, or the address or the prefix that an operator named. A breach
+    /// also blocks nothing when an allow rule decides for the whole key
+    /// `client`.
     fn block_client_for(
         &self,
         client: IpAddr,
@@ -267,10 +270,10 @@ impl Blocklist {
             || {
                 let rules = rules.load();
                 // The address or the network at hand decides, not the other addresses of the key.
-                rules
-                    .allow_rule_deciding_for(&decided_for)
-                    .is_none()
-                    .then_some(!rules.dry_run)
+                let allowed = rules.allow_rule_deciding_for(&decided_for).is_some()
+                    // A rule change lifts such a block, so a breach must not make it again.
+                    || (reason != BlockReason::Manual && self.allow_rule_decides_for(&rules, client));
+                (!allowed).then_some(!rules.dry_run)
             },
         ) {
             let _log_lines = self.log_lines.lock();
@@ -837,7 +840,8 @@ impl ClientAccessManager {
     /// Refuses each client that a policy reports as breaching it. The
     /// addresses in `response` must already be cut by [`client_prefix`].
     /// `direct_client_address` is the address of the direct client before the
-    /// cut: an allow rule that decides for it keeps the client from a block.
+    /// cut: an allow rule that decides for it, or for the whole key, keeps the
+    /// client from a block.
     pub(crate) fn block(
         &self,
         response: PolicyResponse,
