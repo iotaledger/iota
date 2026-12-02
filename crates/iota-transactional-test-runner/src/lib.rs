@@ -50,6 +50,9 @@ use test_adapter::{IotaTestAdapter, PRE_COMPILED};
 #[cfg_attr(not(msim), tokio::main)]
 #[cfg_attr(msim, msim::main)]
 pub async fn run_test(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    // Each test opens several databases and keeps them on disk afterwards, and
+    // each write-ahead log would otherwise take hundreds of MiB.
+    typed_store::rocks::disable_fallocate();
     let (_guard, _filter_handle) = telemetry_subscribers::TelemetryConfig::new()
         .with_env()
         .init();
