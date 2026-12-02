@@ -123,7 +123,6 @@ pub(crate) fn list_smart_accounts_by_key(
                 .map_err(|e| e.with_context("failed to merge object"))?;
 
         let item_size = merged.encoded_len();
-        metrics.record_response_item(ResponseItemKind::SmartAccount, item_size);
 
         if !accounts.is_empty() && size_bytes + item_size > max_message_size {
             return Ok(ListSmartAccountsByKeyResponse::default()
@@ -133,6 +132,9 @@ pub(crate) fn list_smart_accounts_by_key(
                 )));
         }
 
+        // Recorded only for items kept in this page, so the boundary item that
+        // rolls to the next page is not counted twice.
+        metrics.record_response_item(ResponseItemKind::SmartAccount, item_size);
         last_cursor = Some(account_id);
         accounts.push(merged);
         size_bytes += item_size;
