@@ -230,6 +230,7 @@ impl SimulationGasLimiter {
             return Ok(None);
         };
         let (settings, reservation) = apply_computation_limit(&configured, self.max_computation());
+        self.count_eviction_of_insert(&balances, client);
         let balance = balances.get_or_insert_mut(client, || GasBalance {
             gas: settings.burst_gas,
             refilled_at: now,
@@ -272,6 +273,7 @@ impl SimulationGasLimiter {
                 .filter(|&excess| excess > 0)
                 .map(|excess| settings.burst_gas.saturating_sub(excess))
             {
+                self.count_eviction_of_insert(&balances, client);
                 balances.put(
                     client,
                     GasBalance {
@@ -290,6 +292,15 @@ impl SimulationGasLimiter {
             .min(settings.burst_gas);
         if balance.gas == settings.burst_gas {
             balances.pop(&client);
+        }
+    }
+
+    /// Counts the eviction that an insert of `client` makes in `balances`: a
+    /// full cache that does not hold `client` drops its least recently used
+    /// entry.
+    fn count_eviction_of_insert(&self, balances: &LruCache<IpAddr, GasBalance>, client: IpAddr) {
+        if balances.len() == balances.cap().get() && !balances.contains(&client) {
+            self.metrics.rate_limiter_evictions.inc();
         }
     }
 
@@ -934,6 +945,8 @@ mod tests {
     /// client that the cache of balances evicts starts again with a full
     /// balance, and the reservation it held settles without a charge.
     /// Other clients reserve from many threads at once to fill the cache.
+    /// Each eviction counts in `rate_limiter_evictions`, as an eviction of
+    /// the caches of the policies does.
     #[test]
     fn an_evicted_drained_client_starts_again_with_a_full_balance() {
         const THREADS: usize = 8;
@@ -963,13 +976,41 @@ mod tests {
         });
         assert_eq!(limiter.balances.lock().len(), MAX_TRACKED_CLIENTS);
         assert!(limiter.balances.lock().peek(&CLIENT).is_none());
+        let evictions = &limiter.metrics.rate_limiter_evictions;
+        assert_eq!(evictions.get(), 1);
 
         limiter.settle(CLIENT, MAX_COMPUTATION, 30, now);
         assert!(limiter.balances.lock().peek(&CLIENT).is_none());
+        assert_eq!(evictions.get(), 1);
         assert_eq!(
             limiter.reserve(CLIENT, ENFORCED, now),
             Ok(Some(MAX_COMPUTATION))
         );
+        assert_eq!(evictions.get(), 2);
+        // A settle that charges more than the evicted reservation covered
+        // adds an entry, which evicts another client.
+        let evicted = (0..MAX_TRACKED_CLIENTS as u32)
+            .map(|n| nth_client(1_000_000 + n))
+            .find(|client| limiter.balances.lock().peek(client).is_none())
+            .expect("adding the balance of the client evicted another one");
+        limiter.settle(evicted, 0, 60, now);
+        assert_eq!(
+            limiter
+                .balances
+                .lock()
+                .peek(&evicted)
+                .map(|balance| balance.gas),
+            Some(MAX_COMPUTATION - 60)
+        );
+        assert_eq!(evictions.get(), 3);
+        // A client in the cache evicts nobody.
+        assert_eq!(
+            limiter.reserve(evicted, ENFORCED, now),
+            Err(SimulationGasRefusal {
+                retry_after: Duration::from_secs(60)
+            })
+        );
+        assert_eq!(evictions.get(), 3);
     }
 
     /// Starts `operation` on a thread while the test holds the lock of the
