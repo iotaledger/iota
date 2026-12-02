@@ -461,10 +461,10 @@ pub enum DefaultAction {
 /// does not apply to the user: a user that no rule decides for is limited.
 /// The header is ignored from any other client. A forwarder's request with no
 /// such header is the forwarder's own, and the fullnode checks it as the
-/// request of any client, except that the default action does not apply. The fullnode refuses a
-/// forwarder's request whose header does not hold exactly one IP address, or names a forwarder or
-/// an unspecified address. Under dry run it serves such a request as one of no
-/// client.
+/// request of any client, except that the default action does not apply. So
+/// is a forwarder's request whose header does not hold exactly one IP
+/// address, or names a forwarder, an unspecified address, or a loopback
+/// address while the forwarder does not connect over loopback.
 /// Validators do not apply `forwarders`, and a validator does not start with
 /// them set. A node does not start with a forwarder of prefix length 0, since
 /// every client could then name any user. Nor does it start with a forwarder

@@ -2038,7 +2038,7 @@ async fn calls_for_a_client_name_it_to_the_fullnode() -> Result<(), anyhow::Erro
     const DATABASE_NAME: &str = "write_api_calls_name_their_client";
     const DENIED_CLIENT: &str = "127.0.0.2";
     // The indexer names the address that connects to it, and the fullnode
-    // refuses a request that names a forwarder.
+    // takes a request that names a forwarder as the forwarder's own.
     const OTHER_CLIENT: &str = "127.0.0.3";
     let policy_config = PolicyConfig {
         access_rules: AccessRules {
