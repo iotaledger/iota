@@ -755,17 +755,23 @@ impl ClientAccessManager {
     }
 
     /// Applies `update` to a copy of the rules in force, puts the copy in
-    /// force, and returns what `update` returns. Then drops the block of each
-    /// client that an allow rule of the copy decides for as a whole.
+    /// force, and returns what `update` returns. When the allow or the deny
+    /// rules changed, then drops the block of each client that an allow rule
+    /// of the copy decides for as a whole. The default action and dry run do
+    /// not change what an allow rule decides for.
     fn update_rules<T>(&self, update: impl FnOnce(&mut RuleSet) -> T) -> T {
         let _update = self.rules_update.lock();
-        let mut rules = RuleSet::clone(&self.rules.load());
+        let old_rules = self.rules.load_full();
+        let mut rules = RuleSet::clone(&old_rules);
         let outcome = update(&mut rules);
         set_rule_metrics(&rules, &self.metrics);
+        let lists_changed = rules.allow != old_rules.allow || rules.deny != old_rules.deny;
         let rules = Arc::new(rules);
         self.rules.store(Arc::clone(&rules));
-        self.blocklist
-            .unblock_clients_that_an_allow_rule_decides_for(&rules);
+        if lists_changed {
+            self.blocklist
+                .unblock_clients_that_an_allow_rule_decides_for(&rules);
+        }
         outcome
     }
 
