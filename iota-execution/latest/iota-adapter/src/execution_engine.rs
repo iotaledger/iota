@@ -2574,9 +2574,9 @@ mod checked {
     ) -> Result<(), ExecutionError> {
         let claim = match &claim_tx.kind {
             AccountClaimKind::SmartAccount(claim) => claim,
-            _ => unimplemented!(
-                "a new AccountClaimKind enum variant was added and needs to be handled"
-            ),
+            // `TransactionKind::validity_check` rejects an unknown
+            // `AccountClaimKind` before the transaction is signed.
+            _ => invariant_violation!("unknown claim account kind in a `ClaimAccount` transaction"),
         };
 
         let pt = {
