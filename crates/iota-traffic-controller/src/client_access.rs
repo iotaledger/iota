@@ -769,8 +769,9 @@ impl ClientAccessManager {
     /// Whether to serve a request from `client`, with dry run considered. The
     /// access rules match `client` only, and the matching rule with the
     /// longest prefix decides. When no rule matches, the blocklist and then
-    /// the default action decide. A request whose client IP the node could not
-    /// resolve matches no rule.
+    /// the default action decide; the default action does not apply to a
+    /// listed forwarder, which is then limited. A request whose client IP the
+    /// node could not resolve matches no rule.
     pub(crate) fn check(
         &self,
         client: &Option<IpAddr>,
@@ -790,7 +791,11 @@ impl ClientAccessManager {
         if client.is_none() {
             self.metrics.unresolved_client_requests.inc();
         }
-        let decision = self.decide(rules, client, proxied_client);
+        let default = match client {
+            Some(client) if rules.lists_as_forwarder(*client) => DefaultAction::Limit,
+            _ => rules.default,
+        };
+        let decision = self.decide(rules, client, proxied_client, default);
         self.apply_decision(rules, client, decision)
     }
 
@@ -813,15 +818,15 @@ impl ClientAccessManager {
         }
     }
 
-    /// What the access rules, the blocklist and the default action decide for
-    /// `client` under `rules`, before dry run: the matching rule with the
-    /// longest prefix, and when no rule matches, the blocklist and then the
-    /// default action.
+    /// What the access rules, the blocklist and `default` decide for `client`
+    /// under `rules`, before dry run: the matching rule with the longest
+    /// prefix, and when no rule matches, the blocklist and then `default`.
     fn decide(
         &self,
         rules: &RuleSet,
         client: &Option<IpAddr>,
         proxied_client: &Option<IpAddr>,
+        default: DefaultAction,
     ) -> Decision {
         match rules.list_of_deciding_rule(client) {
             Some(AccessRuleList::Allow) => Decision::Allowed,
@@ -829,7 +834,7 @@ impl ClientAccessManager {
             None if self.blocklist.blocks(client, proxied_client) => {
                 Decision::Refused(Refusal::Blocklist)
             }
-            None if rules.default == DefaultAction::Deny => Decision::Refused(Refusal::Default),
+            None if default == DefaultAction::Deny => Decision::Refused(Refusal::Default),
             None => Decision::Limited,
         }
     }
@@ -1055,10 +1060,12 @@ impl ClientAccessManager {
     /// forwarder refuses the request, unless an allow rule decides for the
     /// forwarder. A block that a policy gave the forwarder for its own
     /// requests does not. Otherwise `user` is checked as [`Self::check`]
-    /// checks a client: an allow rule of the forwarder does not serve its
-    /// users. A request that the forwarder check does not refuse is counted as
-    /// forwarded. Under dry run, a request that the forwarder check would
-    /// refuse is counted once, as refused for the forwarder.
+    /// checks a client, except that the default action does not apply: a
+    /// user that no rule decides for is limited. An allow rule of the
+    /// forwarder does not serve its users. A request that the forwarder check
+    /// does not refuse is counted as forwarded. Under dry run, a request that
+    /// the forwarder check would refuse is counted once, as refused for the
+    /// forwarder.
     fn check_forwarder_then_user(
         &self,
         rules: &RuleSet,
@@ -1085,7 +1092,9 @@ impl ClientAccessManager {
             None => false,
         };
         self.metrics.forwarded_requests.inc();
-        let user_decision = match self.decide(rules, &user, &None) {
+        // The default action decides only for direct clients that are not
+        // listed forwarders, so a user that no rule decides for is limited.
+        let user_decision = match self.decide(rules, &user, &None, DefaultAction::Limit) {
             Decision::Refused(_) if refusal_counted_for_forwarder => Decision::Limited,
             decision => decision,
         };
@@ -2635,7 +2644,9 @@ mod tests {
                 .1
         };
         assert_eq!(user_access(b"198.51.100.7"), ClientAccess::Refused);
-        assert_eq!(user_access(b"198.51.100.8"), ClientAccess::Refused);
+        // No rule decides for this user, and the default action does not
+        // apply to a user that a forwarder names.
+        assert_eq!(user_access(b"198.51.100.8"), ClientAccess::Limited);
         manager
             .add_rule(
                 AccessRuleList::Allow,
@@ -2728,13 +2739,14 @@ mod tests {
     }
 
     /// A forwarder's request with no client IP header is decided as the
-    /// request of any client: the access rules, the blocklist, then the
-    /// default action.
+    /// request of any client, by the access rules and the blocklist. The
+    /// default action does not apply to a listed forwarder, so a request that
+    /// neither decides for is limited.
     #[tokio::test]
-    async fn a_forwarder_request_with_no_header_is_decided_as_for_any_client() {
+    async fn a_forwarder_request_with_no_header_is_decided_by_the_rules_and_the_blocklist() {
         for (allow, default, access) in [
             (&[][..], DefaultAction::Limit, ClientAccess::Limited),
-            (&[][..], DefaultAction::Deny, ClientAccess::Refused),
+            (&[][..], DefaultAction::Deny, ClientAccess::Limited),
             (
                 &["10.0.0.5"][..],
                 DefaultAction::Deny,
@@ -2856,7 +2868,7 @@ mod tests {
     {
         for (default, own_access) in [
             (DefaultAction::Limit, ClientAccess::Limited),
-            (DefaultAction::Deny, ClientAccess::Refused),
+            (DefaultAction::Deny, ClientAccess::Limited),
         ] {
             let manager = manager(add_forwarders(
                 &["10.0.0.5"],
@@ -2904,25 +2916,27 @@ mod tests {
         );
     }
 
+    /// The rules decide for a user that a forwarder names as for a direct
+    /// client. The default action decides only for the direct client.
     #[tokio::test]
-    async fn a_forwarded_user_is_decided_as_a_direct_client() {
+    async fn a_forwarded_user_is_decided_as_a_direct_client_but_for_the_default_action() {
         for forwarder_allow_rule in [&[][..], &["10.0.0.5"][..]] {
             let allow = [forwarder_allow_rule, &["198.51.100.7"][..]].concat();
             let manager = manager(add_forwarders(
                 &["10.0.0.5"],
                 with_rules(&allow, &["198.51.100.8"], DefaultAction::Deny),
             ));
-            for (user, access) in [
-                ("198.51.100.7", ClientAccess::Allowed),
-                ("198.51.100.8", ClientAccess::Refused),
-                ("198.51.100.9", ClientAccess::Refused),
+            for (user, forwarded_access, direct_access) in [
+                ("198.51.100.7", ClientAccess::Allowed, ClientAccess::Allowed),
+                ("198.51.100.8", ClientAccess::Refused, ClientAccess::Refused),
+                ("198.51.100.9", ClientAccess::Limited, ClientAccess::Refused),
             ] {
                 assert_eq!(
                     forwarded_request(&manager, "10.0.0.5", user),
-                    access,
+                    forwarded_access,
                     "{user}"
                 );
-                assert_eq!(manager.check(&ip(user), &None), access, "{user}");
+                assert_eq!(manager.check(&ip(user), &None), direct_access, "{user}");
             }
         }
     }
@@ -2933,13 +2947,14 @@ mod tests {
             dry_run: true,
             ..policy_config
         };
-        // No rule and no block: the default action decides.
+        // No rule and no block: the default action does not apply to a
+        // listed forwarder, so nothing would refuse the request.
         let manager = manager(dry_run(add_forwarders(
             &["10.0.0.5"],
             with_rules(&[], &[], DefaultAction::Deny),
         )));
         assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Limited);
-        assert_eq!(manager.metrics.num_dry_run_default_deny_requests.get(), 1);
+        assert_eq!(manager.metrics.num_dry_run_default_deny_requests.get(), 0);
 
         let manager = self::manager(dry_run(add_forwarders(
             &["10.0.0.5"],
