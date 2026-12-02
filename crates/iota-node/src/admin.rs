@@ -1615,6 +1615,13 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        // A validator has no response limits, so it gives no on or off state.
+        for line in [
+            "Response items enabled: None\n",
+            "Rendered fields enabled: None\n",
+        ] {
+            assert!(body.contains(line), "{body}");
+        }
 
         let (status, body) =
             send_to_traffic_control_router(&state, "GET", "/traffic-control").await;
@@ -1628,7 +1635,7 @@ mod tests {
                 status.rendered_fields_threshold,
                 status.rendered_fields_enabled,
             ),
-            (Some(100), None, Some(false), None, Some(false))
+            (Some(100), None, None, None, None)
         );
     }
 
