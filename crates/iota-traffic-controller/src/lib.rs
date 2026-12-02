@@ -273,8 +273,9 @@ impl TrafficController {
     /// Charges the tally against the spam and error policies, and has the
     /// client access manager refuse each client that breaches one, before
     /// returning. An IPv6 client is charged for the first `ipv6-prefix-len`
-    /// bits of its address. Do not tally a request that [`Self::check`]
-    /// decided as [`ClientAccess::Allowed`].
+    /// bits of its address. It charges a client that an allow rule serves
+    /// too, so tally through [`CheckedClient::tally`], which skips such a
+    /// client.
     pub(crate) fn tally(&self, mut tally: TrafficTally) {
         let policies = &self.policies;
         let ipv6_prefix_len = self.policy_config.ipv6_prefix_len;
