@@ -70,7 +70,7 @@ grpc-api-config:
 ```yaml
 rpc-indexes-config:
   page-snapshots:
-    # How long a snapshot is kept after a page that had a next page.
+    # How long a snapshot is kept after a page that had a next page. 0 turns snapshots off.
     idle-timeout-ms: 10000
     # How long a snapshot is kept at most, however often it is used (at most 10 minutes).
     max-lifetime-ms: 300000
@@ -79,6 +79,8 @@ rpc-indexes-config:
 ```
 
 A snapshot is kept only once a page is followed by another one. Each snapshot keeps RocksDB from compacting away the index rows overwritten or deleted since it was taken, and keeps the object versions they name from being pruned, so longer limits cost disk space and can delay pruning by up to `max-lifetime-ms`. A page whose snapshot is gone reads from a new snapshot of the latest checkpoint. Objects on later pages are the versions as of the first page's checkpoint, so a client that has changed its objects since, for example by merging coins, should start a new query without a page token to get their latest versions.
+
+`ListDynamicFields` takes only the field ids from the snapshot. A page whose read mask asks for more than `parent` and `field_id` reads each field's object at its latest version, and skips fields removed since the first page, which a page that asks only for `parent` and `field_id` still lists.
 
 **Client Example:**
 

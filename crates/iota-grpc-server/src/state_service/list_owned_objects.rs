@@ -19,7 +19,7 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    constants::validate_max_message_size,
+    constants::{MAX_ROWS_READ_PER_PAGE, validate_max_message_size},
     error::RpcError,
     metrics::{RequestMetrics, ResponseItemKind},
     types::{GrpcReader, OwnedObjectCursor},
@@ -108,10 +108,14 @@ pub(crate) fn list_owned_objects(
 
     let mut objects = Vec::with_capacity(page_size);
     let mut size_bytes = 0usize;
+    // The last row read, whether returned or skipped; the next page continues
+    // after it.
     let mut last_cursor: Option<OwnedObjectCursor> = None;
+    let mut read = 0usize;
 
     for result in iter.by_ref() {
         let (info, item_cursor) = result.map_err(RpcError::from)?;
+        read += 1;
 
         let object = match reader.get_object_by_key(&info.object_id, info.version) {
             Ok(Some(obj)) => obj,
@@ -124,6 +128,10 @@ pub(crate) fn list_owned_objects(
 
                 // Skip any object that is no longer found (e.g. transferred or deleted between
                 // the index scan and the fetch).
+                last_cursor = Some(item_cursor);
+                if read >= MAX_ROWS_READ_PER_PAGE {
+                    break;
+                }
                 continue;
             }
             Err(e) => Err(RpcError::from(e))?,
@@ -147,7 +155,7 @@ pub(crate) fn list_owned_objects(
         objects.push(merged);
         size_bytes += item_size;
 
-        if objects.len() >= page_size {
+        if objects.len() >= page_size || read >= MAX_ROWS_READ_PER_PAGE {
             break;
         }
     }
