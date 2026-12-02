@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use comfy_table::Table;
 use iota_config::{Config, NodeConfig, node::default_admin_interface_address};
-use iota_traffic_controller::canonical_access_rules;
+use iota_traffic_controller::{canonical_access_rules, with_thresholds_clamped};
 use iota_types::traffic_control::{
     AccessRuleChangeQuery, AccessRuleList, AccessRules, BlockedClients, BlocklistQuery,
     DEFAULT_DENY_WARNING, DefaultAction, ManualBlockQuery, PolicyConfig, SimulationGasBalances,
@@ -640,17 +640,18 @@ fn write_output(path: &Path, output_path: &Path, config: &str, out: &mut dyn Wri
 
 /// Whether `old`, the `policy-config` that the node loads from a config
 /// file, means the same as `policy`. Access rules that mean the same, such as
-/// `203.0.113.7` and `203.0.113.7/32`, count as the same.
+/// `203.0.113.7` and `203.0.113.7/32`, count as the same, and so do thresholds
+/// that the node clamps to the same value.
 fn same_policy(old: Option<&PolicyConfig>, policy: &PolicyConfig) -> bool {
     let Some(old) = old else {
         return false;
     };
-    let with_canonical_rules = |policy: &PolicyConfig| {
-        let mut policy = policy.clone();
+    let as_the_node_holds_it = |policy: &PolicyConfig| {
+        let mut policy = with_thresholds_clamped(policy);
         policy.access_rules = canonical_access_rules(&policy.access_rules).ok()?;
         serde_yaml::to_value(policy).ok()
     };
-    with_canonical_rules(old).is_some_and(|old| with_canonical_rules(policy) == Some(old))
+    as_the_node_holds_it(old).is_some_and(|old| as_the_node_holds_it(policy) == Some(old))
 }
 
 /// Writes `old`, the contents of `path`, to a new file next to it,
@@ -1030,8 +1031,8 @@ mod tests {
     use iota_core::authority::{AuthorityState, test_authority_builder::TestAuthorityBuilder};
     use iota_node::admin::traffic_control_router;
     use iota_types::traffic_control::{
-        ClientGasBalance, DEFAULT_DENY_WARNING, SimulationGasLimitConfig, SimulationGasLimitStatus,
-        Weight,
+        ClientGasBalance, DEFAULT_DENY_WARNING, PolicyType, SimulationGasLimitConfig,
+        SimulationGasLimitStatus, Weight,
     };
 
     use super::*;
@@ -1997,6 +1998,54 @@ mod tests {
         config.insert(
             "policy-config".into(),
             serde_yaml::to_value(&plain_rules).unwrap(),
+        );
+        let config_text = serde_yaml::to_string(&config).unwrap();
+        std::fs::write(&path, &config_text).unwrap();
+
+        let out = run_declining(
+            &node.url,
+            &[
+                "traffic-control",
+                "save",
+                "--config",
+                path.to_str().unwrap(),
+            ],
+        )
+        .await
+        .unwrap()
+        .out;
+        assert_eq!(
+            out,
+            "The node config already holds the settings in force.\n"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), config_text);
+    }
+
+    /// The node clamps a `client-threshold` and a `proxied-client-threshold`
+    /// above 10^9 at start, and the config that it saves holds the clamped
+    /// `client-threshold`. A file with a higher value holds the settings in
+    /// force.
+    #[tokio::test]
+    async fn save_finds_no_change_in_thresholds_that_the_node_clamps() {
+        let mut high_thresholds = policy();
+        for policy_type in [
+            &mut high_thresholds.spam_policy_type,
+            &mut high_thresholds.error_policy_type,
+        ] {
+            let PolicyType::FreqThreshold(config) = policy_type else {
+                panic!("the policies of the test are freq-threshold");
+            };
+            config.client_threshold = 5_000_000_000;
+            config.proxied_client_threshold = 5_000_000_000;
+        }
+        let node = start_admin_server(high_thresholds.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fullnode.yaml");
+        let mut config: serde_yaml::Mapping =
+            serde_yaml::from_str(FULLNODE_CONFIG_TEMPLATE).unwrap();
+        config.insert(
+            "policy-config".into(),
+            serde_yaml::to_value(&high_thresholds).unwrap(),
         );
         let config_text = serde_yaml::to_string(&config).unwrap();
         std::fs::write(&path, &config_text).unwrap();
