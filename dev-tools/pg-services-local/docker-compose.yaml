@@ -8,7 +8,7 @@ services:
         - RUST_IMAGE_VERSION=${RUST_IMAGE_VERSION:-trixie}
         - PROFILE=release
         - TARGET_FOLDER=target/release
-        - CARGO_BUILD_FEATURES=${CARGO_BUILD_FEATURES:-}
+        - CARGO_BUILD_FEATURES=${LOCALNET_CARGO_BUILD_FEATURES:-}
         - BUILD_DATE
         - GIT_REVISION
     container_name: local-network
@@ -52,7 +52,7 @@ services:
         - RUST_IMAGE_VERSION=${RUST_IMAGE_VERSION:-trixie}
         - PROFILE=dev
         - TARGET_FOLDER=target/debug
-        - CARGO_BUILD_FEATURES=${CARGO_BUILD_FEATURES:-}
+        - CARGO_BUILD_FEATURES=${INDEXER_CARGO_BUILD_FEATURES:-}
         - BUILD_DATE
         - GIT_REVISION
     container_name: indexer-sync
@@ -149,7 +149,7 @@ services:
         - RUST_IMAGE_VERSION=${RUST_IMAGE_VERSION:-trixie}
         - PROFILE=dev
         - TARGET_FOLDER=target/debug
-        - CARGO_BUILD_FEATURES=${CARGO_BUILD_FEATURES:-}
+        - CARGO_BUILD_FEATURES=${GRAPHQL_CARGO_BUILD_FEATURES:-}
         - BUILD_DATE
         - GIT_REVISION
     container_name: graphql-server

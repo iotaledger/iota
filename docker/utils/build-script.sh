@@ -85,9 +85,9 @@ echo "git revision:               $GIT_REVISION"
 echo
 
 # Each image builds only its own packages with `-p`, so every feature in
-# CARGO_BUILD_FEATURES must exist in at least one of the image's packages, or
-# cargo fails. When building several images, set it only for the images that
-# need it.
+# CARGO_BUILD_FEATURES must exist in the package of the image's main binary, or
+# cargo fails. Images that build several binaries apply it only to the first
+# one, and iota-tools does not use it.
 
 # Check if we should use cache mounts
 if [ "${DOCKER_BUILDKIT:-0}" = "1" ]; then
@@ -95,12 +95,11 @@ if [ "${DOCKER_BUILDKIT:-0}" = "1" ]; then
 	DOCKERFILE_TMP="${DOCKERFILE}.cache"
 
 	# Add BuildKit syntax and inject cache mounts into the RUN instruction
-	# that builds the binaries (`RUN cargo build ...`, the `RUN features=...`
-	# form that looks up features in binary-build-list.json, or the
-	# `RUN BINARIES=...` loop form).
+	# that builds the binaries (either `RUN cargo build ...` or the
+	# `RUN BINARIES=...` loop form used by multi-binary images).
 	{
 		echo "# syntax=docker/dockerfile:1"
-		sed -E 's/^RUN (cargo build --profile \$\{PROFILE\}|features=|BINARIES=)/RUN --mount=type=cache,target=\/usr\/local\/cargo\/registry \\\
+		sed -E 's/^RUN (cargo build --profile \$\{PROFILE\}|BINARIES=)/RUN --mount=type=cache,target=\/usr\/local\/cargo\/registry \\\
     --mount=type=cache,target=\/usr\/local\/cargo\/git \\\
     --mount=type=cache,target=\/iota\/target,sharing=locked \\\
     \1/' "$DOCKERFILE"

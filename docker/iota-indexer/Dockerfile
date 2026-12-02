@@ -15,8 +15,8 @@ WORKDIR "/iota"
 RUN apt update && apt install -y cmake clang lld protobuf-compiler
 
 # Configure Rust to use clang and lld as the linker
-RUN mkdir -p ~/.cargo && \
-    echo -e "[target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"\nrustflags = [\"-C\", \"link-arg=-fuse-ld=lld\"]" > ~/.cargo/config.toml
+ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld"
 
 # Install additional dependencies
 RUN apt install -y libpq5 libpq-dev ca-certificates
