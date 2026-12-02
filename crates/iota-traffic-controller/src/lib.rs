@@ -442,7 +442,8 @@ impl TrafficController {
 
     /// Drops the blocks of `client`, as a direct client and as one that
     /// reached this node through a fullnode, and returns whether it had one in
-    /// force, with a note when a deny rule still refuses the client. `client`
+    /// force, with a note when a deny rule still refuses the client, or the
+    /// address or the prefix as written. `client`
     /// is an IP address, or an IPv6 prefix as the blocklist names it. Also drops what the spam and
     /// error policies counted for the client, and its simulation gas balance, also when it had
     /// no block, so that its next request does not block it again at once. Logs the
@@ -453,11 +454,12 @@ impl TrafficController {
     /// `InvalidAdminRequest` when `client` is neither an IP address nor an
     /// IPv6 prefix as the blocklist names it.
     pub fn unblock_client(&self, client: &str) -> Result<TrafficControlChange<bool>, IotaError> {
-        let client = self.parse_client(client)?;
+        let target = self.parse_client_network(client)?;
+        let client = client_prefix(target.addr(), self.policy_config.ipv6_prefix_len);
         self.policies.spam.forget(client);
         self.policies.error.forget(client);
         self.simulation_gas.forget(client);
-        Ok(self.client_access.unblock(client))
+        Ok(self.client_access.unblock(target))
     }
 
     /// The name of the access rule `rule` as the node holds it: its canonical
@@ -2966,6 +2968,32 @@ mod tests {
             "{:?}",
             log.lines()
         );
+    }
+
+    /// An unblock notes a deny rule that still refuses the address as the
+    /// operator wrote it, also when the rule does not hold the whole IPv6
+    /// prefix that the blocklist holds, as a manual block checks the address
+    /// as written.
+    #[tokio::test]
+    async fn an_unblock_notes_a_deny_rule_of_the_address_as_written() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            access_rules: AccessRules {
+                deny: vec!["2001:db8:1:2::5".to_string()],
+                ..Default::default()
+            },
+            ..policy_config(false, PolicyKind::Spam)
+        });
+        assert_eq!(
+            controller.unblock_client("2001:db8:1:2::5").unwrap().notes,
+            ["The deny rule 2001:db8:1:2::5/128 still refuses 2001:db8:1:2::5 outside dry run."]
+        );
+        for client in ["2001:db8:1:2::6", "2001:db8:1:2::/64"] {
+            assert_eq!(
+                controller.unblock_client(client).unwrap().notes,
+                Vec::<String>::new(),
+                "{client}"
+            );
+        }
     }
 
     /// A firewall ban from a block line outlives a restart of the node, while
