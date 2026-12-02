@@ -459,6 +459,13 @@ impl AbstractAccountTestEnv {
         (first, second)
     }
 
+    /// Like [`Self::account_transaction()`], but sponsored by the funder: see
+    /// [`Self::sponsored_account_transaction_signed_with()`].
+    pub fn sponsored_account_transaction(&mut self) -> TransactionEnvelope {
+        let owner_key = self.owner_key.clone();
+        self.sponsored_account_transaction_signed_with(&owner_key)
+    }
+
     /// Like [`Self::account_transaction_signed_with()`], but sponsored by the
     /// funder, which signs with its key and pays with a coin of its own: the
     /// gas owner authorized the transaction whatever the account's
