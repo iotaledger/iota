@@ -564,10 +564,10 @@ impl TrafficController {
     /// Charges the tally against the spam and error policies, and has the
     /// client access manager refuse each client that breaches one, before
     /// returning. An IPv6 client is charged for the first `ipv6-prefix-len`
-    /// bits of its address. It counts a client that an allow rule serves too,
-    /// but refuses no client whose own address an allow rule decides for.
-    /// Tally through [`CheckedClient::tally`], which skips a client that an
-    /// allow rule served.
+    /// bits of its address. It counts a client that an allow rule serves too, but
+    /// no client is refused whose own address, or whose whole key, an allow rule
+    /// decides for. Tally through [`CheckedClient::tally`], which skips a client
+    /// that an allow rule served.
     pub(crate) fn tally(&self, mut tally: TrafficTally) {
         let policies = &self.policies;
         let ipv6_prefix_len = self.policy_config.ipv6_prefix_len;
@@ -3200,6 +3200,58 @@ mod tests {
                 }
                 assert_the_block_line_goals(&controller, &row, &log.lines(), expected);
             }
+        }
+    }
+
+    /// A rule change lifts the block of a key that an allow rule decides for
+    /// as a whole, so a breach makes no such block either: also one of an
+    /// address that a longer deny rule decides for, checked before the rules
+    /// go in and tallied after. A manual block of that address still blocks
+    /// the key, as it decides on the address as written.
+    #[tokio::test]
+    async fn a_breach_makes_no_block_of_a_key_that_an_allow_rule_decides_for_as_a_whole() {
+        let row = KeyRow {
+            ipv6_prefix_len: 64,
+            key: "2001:db8:1:2::/64",
+            allow_rule: "2001:db8:1:2::/64",
+            neighbour: address("2001:db8:1:2::9"),
+            allowed: address("2001:db8:1:2::9"),
+        };
+        let breaching = address("2001:db8:1:2::5");
+        for dry_run in [false, true] {
+            let context = format!("dry run {dry_run}");
+            let controller = controller_for(&row, dry_run, false);
+            let checked_client = controller.check(&Some(breaching), &None).unwrap();
+            let log = CapturedLog::default();
+            capture_plain_into(&log, || {
+                controller
+                    .add_access_rule(AccessRuleList::Allow, row.allow_rule)
+                    .unwrap();
+                controller
+                    .add_access_rule(AccessRuleList::Deny, "2001:db8:1:2::5")
+                    .unwrap();
+                tally_breaching(&checked_client, PolicyKind::Spam);
+            });
+            assert_eq!(controller.metrics.tallies.get(), 1, "{context}");
+            // Also under dry run: dry run going off would drop such a block.
+            assert_the_block_line_goals(&controller, &row, &log.lines(), NOT_BLOCKED);
+            if dry_run {
+                capture_plain_into(&log, || set_dry_run(&controller, false));
+            }
+            assert_the_block_line_goals(&controller, &row, &log.lines(), NOT_BLOCKED);
+            assert!(
+                controller.check(&Some(breaching), &None).is_err(),
+                "the deny rule refuses the address, {context}"
+            );
+
+            let block = controller
+                .block_client_manually("2001:db8:1:2::5", 60)
+                .unwrap();
+            assert_eq!(
+                (block.client.as_str(), block.reason),
+                (row.key, BlockReason::Manual),
+                "{context}"
+            );
         }
     }
 
