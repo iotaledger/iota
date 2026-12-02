@@ -334,6 +334,7 @@ A manual block (`POST /traffic-control/blocklist`) and an unblock (`DELETE /traf
 The node keeps no block of a client that an allow rule decides for, since a firewall that acts on the block line would ban that client. The node decides on the address or the network at hand:
 
 - A breach blocks nothing when an allow rule decides for the address that breached the policy. This also holds for a request that the node checked before the rule went in.
+- A breach also blocks nothing when an allow rule decides for its client as a whole, as for a rule change below. This holds also when a longer deny rule decides for the address that breached, such as a deny rule for one address of an allowed IPv6 prefix.
 - When a rule change makes an allow rule decide for a blocked client as a whole, such as a new allow rule or the removal of a longer deny rule, the node drops the block. For an IPv6 prefix, the allow rule must hold the whole prefix, and no longer rule may hold it. For a block whose block line it logged, the node logs the `client_unblocked` line, as an unblock does. Unlike an unblock, this keeps what the spam and error policies counted for the client, and its gas balance.
 
 An allow rule can serve only part of an IPv6 prefix that the policies count as one client (`ipv6-prefix-len`), such as an allow rule for one address of the prefix. The node does not treat such a prefix in a special way:
