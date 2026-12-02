@@ -353,6 +353,20 @@ impl TrafficController {
         Ok(self.client_access.unblock(client))
     }
 
+    /// The name that the blocklist gives `client`, an IP address or an IPv6
+    /// prefix as the blocklist names it. An IPv6 address is named by its
+    /// `ipv6-prefix-len` prefix, such as `2001:db8:1:2::/64`, and an
+    /// IPv4-mapped address by its IPv4 address.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidAdminRequest` when `client` is neither an IP address nor an
+    /// IPv6 prefix as the blocklist names it.
+    pub fn blocklist_name_of_client(&self, client: &str) -> Result<String, IotaError> {
+        let client = self.parse_client(client)?;
+        Ok(client_name(client, self.policy_config.ipv6_prefix_len))
+    }
+
     /// The `top` clients with the lowest simulation gas balances, lowest
     /// first. A client with a full balance is not listed.
     pub fn simulation_gas_balances(&self, top: usize) -> SimulationGasBalances {
