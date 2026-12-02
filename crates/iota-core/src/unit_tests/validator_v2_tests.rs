@@ -1694,10 +1694,10 @@ impl ClaimSubmitter {
 }
 
 /// [`test_submit_single_tx_rejects_a_second_claim_in_flight`] with validator
-/// attestation off, where the soft locks are taken after the dry run rather
-/// than inside the attestation.
+/// attestation off, where no dry run runs and the soft locks are taken after
+/// the validation checks rather than inside the attestation.
 #[tokio::test]
-async fn test_submit_single_tx_rejects_a_second_claim_in_flight_without_attestation() {
+async fn submit_single_tx_rejects_a_second_claim_in_flight_without_attestation() {
     second_claim_in_flight_is_rejected(false).await;
 }
 
@@ -1752,7 +1752,7 @@ async fn second_claim_in_flight_is_rejected(attestation: bool) {
 /// of the address is submitted: post-consensus validation decides between
 /// them.
 #[tokio::test]
-async fn test_submit_single_tx_admits_a_second_claim_once_the_first_left_the_soft_locks() {
+async fn submit_single_tx_admits_a_second_claim_once_the_first_left_the_soft_locks() {
     telemetry_subscribers::init_for_testing();
     let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
     let gas_ids = [ObjectId::random(), ObjectId::random()];
@@ -1782,7 +1782,7 @@ async fn test_submit_single_tx_admits_a_second_claim_once_the_first_left_the_sof
 /// it is rejected as a conflict on that reference, not as a pending claim,
 /// since it is no claim.
 #[tokio::test]
-async fn test_submit_single_tx_refuses_a_transaction_naming_a_pending_claims_lock() {
+async fn submit_single_tx_refuses_a_transaction_naming_a_pending_claims_lock() {
     telemetry_subscribers::init_for_testing();
     let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
     let gas_ids = [ObjectId::random(), ObjectId::random()];
@@ -1822,7 +1822,7 @@ async fn test_submit_single_tx_refuses_a_transaction_naming_a_pending_claims_loc
 /// rejected, since no object has that reference, and leaves no soft lock
 /// behind: a claim of the address sent next is submitted.
 #[tokio::test]
-async fn test_submit_single_tx_naming_a_claim_lock_does_not_block_a_claim() {
+async fn submit_single_tx_naming_a_claim_lock_does_not_block_a_claim() {
     telemetry_subscribers::init_for_testing();
     let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
     let gas_ids = [ObjectId::random(), ObjectId::random()];
@@ -1837,7 +1837,18 @@ async fn test_submit_single_tx_naming_a_claim_lock_does_not_block_a_claim() {
         .submit(submitter.transfer_of_the_claim_lock(sender, &sender_key, &gas_ids[1]))
         .await;
     assert!(
-        matches!(naming_the_lock, TxStatusUpdate::Rejected { .. }),
+        matches!(
+            &naming_the_lock,
+            TxStatusUpdate::Rejected {
+                error: IotaError::UserInput {
+                    error: UserInputError::ObjectNotFound {
+                        object_id,
+                        version: None,
+                    },
+                },
+            } if *object_id
+                == crate::post_consensus_validation::claim_lock_reference(sender).object_id
+        ),
         "{naming_the_lock:?}"
     );
     assert_eq!(submitter.soft_locks.lock_count(), 0);

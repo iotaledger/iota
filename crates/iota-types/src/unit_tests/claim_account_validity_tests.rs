@@ -15,7 +15,6 @@ use crate::{
     crypto::{AccountPrivateKey, get_key_pair},
     error::UserInputError,
     gas::fill_in_unset_simulation_gas,
-    move_public_key::MovePublicKey,
     object::Object,
     transaction::{
         InputObjectKind, InputObjects, ObjectReadResult, TransactionAPI, TransactionKind,
@@ -55,14 +54,7 @@ fn multisig_claim_of_size(size: usize) -> (SmartAccountClaim, Address, Address) 
     )
     .expect("a valid committee");
     let claim = SmartAccountClaim::new_multisig(&committee);
-    let sender = MovePublicKey::new(
-        SignatureScheme::Multisig,
-        claim.public_key_raw_bytes.clone(),
-    )
-    .expect("a valid multisig key")
-    .address()
-    .expect("a multisig key derives an address");
-    (claim, sender, keys[0].0)
+    (claim, committee.derive_address(), keys[0].0)
 }
 
 /// A MultiSig claim, the address its committee derives, and the address of
@@ -109,19 +101,6 @@ fn floor_for(
         Err(UserInputError::GasBudgetTooLow { min_budget, .. }) => min_budget,
         other => panic!("a zero budget must be rejected by the gas floor, got {other:?}"),
     }
-}
-
-#[test]
-fn claim_whose_key_derives_the_sender_passes() {
-    let (claim, sender) = ed25519_claim();
-    claim_tx(claim, sender)
-        .validity_check(&config())
-        .expect("an Ed25519 claim sent from the derived address must pass");
-
-    let (claim, sender, _) = multisig_claim();
-    claim_tx(claim, sender)
-        .validity_check(&config())
-        .expect("a MultiSig claim sent from the derived address must pass");
 }
 
 #[test]
@@ -288,11 +267,13 @@ fn committee_bytes(members: &[MultisigMember], threshold: u16) -> Vec<u8> {
     bytes
 }
 
-/// A key of every scheme a claim accepts passes when it derives the sender.
-/// A key the chain cannot hold, of a scheme without a public key or not in its
-/// compressed form, or a committee that fails the committee rules, is refused
-/// as unsupported before the sender is compared. The same Secp256r1 bytes
-/// under the Passkey flag derive another address.
+/// A key of every scheme a claim accepts passes when it derives the sender,
+/// with each sender derived from the typed key rather than from the claim's
+/// bytes. A key the chain cannot hold, of a scheme without a public key or not
+/// in its compressed form, or a committee that fails the committee rules, is
+/// refused as unsupported before the sender is compared, each with its own
+/// error. The same Secp256r1 bytes under the Passkey flag derive another
+/// address.
 #[test]
 fn claim_key_validity_for_every_scheme() {
     use iota_sdk_crypto::{
@@ -306,18 +287,19 @@ fn claim_key_validity_for_every_scheme() {
         public_key_raw_bytes: raw,
     };
     let bytes = |key: &dyn AsRef<[u8]>| key.as_ref().to_vec();
-    let derived = |scheme: SignatureScheme, raw: &[u8]| {
-        MovePublicKey::new(scheme, raw.to_vec())
-            .expect("a valid key")
-            .address()
-            .expect("a valid key derives an address")
-    };
 
     let k1 = Secp256k1PrivateKey::random().public_key();
     let r1 = Secp256r1PrivateKey::random().public_key();
     let other_r1 = Secp256r1PrivateKey::random().public_key();
     let ed25519 = Ed25519PrivateKey::random().public_key();
     let member = |public_key: PublicKey, weight| MultisigMember::new(public_key, weight);
+    let ed25519_members = [
+        member(PublicKey::Ed25519(ed25519), 1),
+        member(
+            PublicKey::Ed25519(Ed25519PrivateKey::random().public_key()),
+            1,
+        ),
+    ];
     let valid_members = [
         member(PublicKey::Secp256k1(k1), 1),
         member(PublicKey::Secp256r1(r1), 1),
@@ -328,30 +310,53 @@ fn claim_key_validity_for_every_scheme() {
         bcs::to_bytes(&MultisigCommittee::new(valid_members.to_vec(), 2).unwrap()).unwrap(),
         "the hand-built bytes must be those of a committee"
     );
-    for (scheme, raw) in [
-        (SignatureScheme::Ed25519, bytes(&ed25519)),
-        (SignatureScheme::Secp256k1, bytes(&k1)),
-        (SignatureScheme::Secp256r1, bytes(&r1)),
-        (SignatureScheme::PasskeyAuthenticator, bytes(&r1)),
-        (SignatureScheme::Multisig, valid_committee.clone()),
+    let passkey_address = PasskeyPublicKey::new(r1).derive_address();
+    for (scheme, raw, sender) in [
+        (
+            SignatureScheme::Ed25519,
+            bytes(&ed25519),
+            ed25519.derive_address(),
+        ),
+        (SignatureScheme::Secp256k1, bytes(&k1), k1.derive_address()),
+        (SignatureScheme::Secp256r1, bytes(&r1), r1.derive_address()),
+        (
+            SignatureScheme::PasskeyAuthenticator,
+            bytes(&r1),
+            passkey_address,
+        ),
+        (
+            SignatureScheme::Multisig,
+            valid_committee.clone(),
+            MultisigCommittee::new(valid_members.to_vec(), 2)
+                .unwrap()
+                .derive_address(),
+        ),
+        (
+            SignatureScheme::Multisig,
+            committee_bytes(&ed25519_members, 1),
+            MultisigCommittee::new(ed25519_members.to_vec(), 1)
+                .unwrap()
+                .derive_address(),
+        ),
     ] {
-        let sender = derived(scheme, &raw);
         claim_tx(claim(scheme.to_u8(), raw), sender)
             .validity_check(&config)
             .unwrap_or_else(|error| panic!("a {scheme:?} claim must pass: {error:?}"));
     }
+    assert_ne!(passkey_address, r1.derive_address());
     assert_eq!(
-        derived(SignatureScheme::PasskeyAuthenticator, &bytes(&r1)),
-        PasskeyPublicKey::new(r1).derive_address()
-    );
-    assert!(matches!(
         claim_tx(
             claim(SignatureScheme::PasskeyAuthenticator.to_u8(), bytes(&r1)),
-            derived(SignatureScheme::Secp256r1, &bytes(&r1)),
+            r1.derive_address(),
         )
         .validity_check(&config),
-        Err(UserInputError::IncorrectUserSignature { .. })
-    ));
+        Err(UserInputError::IncorrectUserSignature {
+            error: format!(
+                "claimed public key derives {passkey_address} but the sender is {}",
+                r1.derive_address()
+            ),
+        })
+    );
 
     let mut with_trailing_byte = valid_committee;
     with_trailing_byte.push(0);
@@ -371,19 +376,37 @@ fn claim_key_validity_for_every_scheme() {
             "uncompressed key",
             SignatureScheme::Secp256k1.to_u8(),
             uncompressed,
+            "invalid claim account public key: Invalid public key bytes: 65 bytes, expected 33",
         ),
-        ("BLS flag", SignatureScheme::Bls12381.to_u8(), bytes(&r1)),
-        ("zkLogin flag", 0x05, bytes(&r1)),
+        (
+            "BLS flag",
+            SignatureScheme::Bls12381.to_u8(),
+            bytes(&r1),
+            "invalid claim account public key: Unsupported signature scheme for account public key: Bls12381",
+        ),
+        (
+            "zkLogin flag",
+            0x05,
+            bytes(&r1),
+            "invalid claim account public key scheme: invalid signature scheme: 05",
+        ),
         (
             "MoveAuthenticator flag",
             SignatureScheme::MoveAuthenticator.to_u8(),
             bytes(&r1),
+            "invalid claim account public key: Unsupported signature scheme for account public key: MoveAuthenticator",
         ),
-        ("unknown flag", 0xff, bytes(&r1)),
+        (
+            "unknown flag",
+            0xff,
+            bytes(&r1),
+            "invalid claim account public key scheme: invalid signature scheme: ff",
+        ),
         (
             "Ed25519 key under the Secp256k1 flag",
             SignatureScheme::Secp256k1.to_u8(),
             bytes(&ed25519),
+            "invalid claim account public key: Invalid public key bytes: 32 bytes, expected 33",
         ),
         (
             "zero weight",
@@ -395,16 +418,19 @@ fn claim_key_validity_for_every_scheme() {
                 ],
                 1,
             ),
+            "invalid claim account public key: Invalid MultisigCommittee: Multisig committee contains a member with zero weight",
         ),
         (
             "threshold above the weights",
             SignatureScheme::Multisig.to_u8(),
             committee_bytes(&valid_members, 3),
+            "invalid claim account public key: Invalid MultisigCommittee: Insufficient total weight 2 for threshold 3",
         ),
         (
             "zero threshold",
             SignatureScheme::Multisig.to_u8(),
             committee_bytes(&valid_members, 0),
+            "invalid claim account public key: Invalid MultisigCommittee: Multisig threshold must be non-zero",
         ),
         (
             "duplicate member",
@@ -416,16 +442,19 @@ fn claim_key_validity_for_every_scheme() {
                 ],
                 1,
             ),
+            "invalid claim account public key: Invalid MultisigCommittee: Duplicate public key",
         ),
         (
             "eleven members",
             SignatureScheme::Multisig.to_u8(),
             committee_bytes(&eleven_members, 1),
+            "invalid claim account public key: Invalid MultisigCommittee: Multisig committee size 11 exceeds maximum size of 10 members",
         ),
         (
             "no member",
             SignatureScheme::Multisig.to_u8(),
             committee_bytes(&[], 1),
+            "invalid claim account public key: Invalid MultisigCommittee: Multisig committee must have at least one member",
         ),
         (
             "Ed25519 member mixed with another scheme",
@@ -437,19 +466,21 @@ fn claim_key_validity_for_every_scheme() {
                 ],
                 1,
             ),
+            "invalid claim account public key: Invalid MultisigCommittee: Multisig committee mixes Ed25519 with other key schemes",
         ),
         (
             "trailing byte",
             SignatureScheme::Multisig.to_u8(),
             with_trailing_byte,
+            "invalid claim account public key: Invalid MultisigCommittee: remaining input",
         ),
     ];
-    for (case, scheme, raw) in refused {
-        let (sender, _): (Address, AccountPrivateKey) = get_key_pair();
-        let result = claim_tx(claim(scheme, raw), sender).validity_check(&config);
-        assert!(
-            matches!(result, Err(UserInputError::Unsupported(_))),
-            "{case}: {result:?}"
+    let (sender, _): (Address, AccountPrivateKey) = get_key_pair();
+    for (case, scheme, raw, error) in refused {
+        assert_eq!(
+            claim_tx(claim(scheme, raw), sender).validity_check(&config),
+            Err(UserInputError::Unsupported(error.to_string())),
+            "{case}"
         );
     }
 }

@@ -4011,12 +4011,46 @@ impl HandlerObjectStateSetup {
         index: CommitIndex,
         transactions: &[VerifiedTransaction],
     ) -> (Vec<VerifiedExecutableTransaction>, AssignedTxAndVersions) {
+        self.process_copies_at(index, transactions, false).await
+    }
+
+    /// [`Self::process_at`], with each of `transactions` in this validator's
+    /// own block, so that the drop of a copy that may come from its signatures
+    /// is told to this validator.
+    async fn process_own_copies_at(
+        &self,
+        index: CommitIndex,
+        transactions: &[VerifiedTransaction],
+    ) -> Vec<VerifiedExecutableTransaction> {
+        self.process_copies_at(index, transactions, true).await.0
+    }
+
+    /// [`Self::process_at_with_versions`], with `transactions` in this
+    /// validator's own block when `own`, and in another block otherwise.
+    async fn process_copies_at(
+        &self,
+        index: CommitIndex,
+        transactions: &[VerifiedTransaction],
+        own: bool,
+    ) -> (Vec<VerifiedExecutableTransaction>, AssignedTxAndVersions) {
         let verified = transactions
             .iter()
             .cloned()
             .filter_map(|tx| {
+                let mut copy = make_user_tx_v1_verified(tx).0;
+                if own {
+                    copy.certificate_author = self.authority.name;
+                    let index = self
+                        .epoch_store
+                        .committee()
+                        .authority_index(&self.authority.name)
+                        .expect("the validator is in its committee");
+                    copy.certificate_author_index = u8::try_from(index)
+                        .expect("a test committee index fits in a byte")
+                        .into();
+                }
                 self.epoch_store.verify_consensus_transaction(
-                    make_user_tx_v1_verified(tx).0,
+                    copy,
                     &self.authority.metrics.skipped_consensus_txns,
                 )
             })
@@ -14005,15 +14039,6 @@ fn claim_lock(address: Address) -> ObjectReference {
     )
 }
 
-#[tokio::test]
-async fn claim_account_executes_and_creates_the_account() {
-    let (sender, key): (Address, AccountPrivateKey) = get_key_pair();
-    let gas = ObjectId::random();
-    let s = setup_claim_state(vec![Object::with_id_owner_for_testing(gas, sender)]).await;
-    let claim = s.build_claim(sender, &key, &gas);
-    s.execute_claim_with_assigned_commit(claim, 1);
-}
-
 /// After execution, a claim is reported when its address was claimed before
 /// it ran, whatever its status, and when it did not create its account,
 /// unless this node's own certificate deny list denied it.
@@ -14072,63 +14097,6 @@ async fn second_claim_executed_without_validation_is_reported() {
         &s.executable(second),
         ExecutionEnv::new(),
         &s.epoch_store,
-    );
-}
-
-/// Two claims of one address in one commit: the first is kept with the lock
-/// on the address, the second is dropped for good.
-#[tokio::test]
-async fn second_claim_in_the_same_commit_is_dropped() {
-    let (sender, key): (Address, AccountPrivateKey) = get_key_pair();
-    let gas = [ObjectId::random(), ObjectId::random()];
-    let s = setup_claim_state(
-        gas.iter()
-            .map(|id| Object::with_id_owner_for_testing(*id, sender))
-            .collect(),
-    )
-    .await;
-    let first = s.build_claim(sender, &key, &gas[0]);
-    let second = s.build_claim(sender, &key, &gas[1]);
-
-    let result = s.validate_at(1, &[first.clone(), second.clone()]).await;
-
-    assert_eq!(result.kept, vec![*first.digest()]);
-    assert_eq!(
-        result.dropped,
-        vec![(*second.digest(), already_explicit(sender))]
-    );
-    assert_eq!(result.locks.get(&claim_lock(sender)), Some(first.digest()));
-}
-
-/// A claim kept at commit 1 holds the lock in the quarantine, so a claim of
-/// the same address at commit 2 is dropped, although the horizon of commit 2
-/// does not see the first claim yet.
-#[tokio::test]
-async fn second_claim_within_the_horizon_is_dropped_by_the_lock() {
-    let (sender, key): (Address, AccountPrivateKey) = get_key_pair();
-    let gas = [ObjectId::random(), ObjectId::random()];
-    let s = setup_claim_state(
-        gas.iter()
-            .map(|id| Object::with_id_owner_for_testing(*id, sender))
-            .collect(),
-    )
-    .await;
-    let first = s.build_claim(sender, &key, &gas[0]);
-    let second = s.build_claim(sender, &key, &gas[1]);
-
-    let scheduled = s.process_at(1, std::slice::from_ref(&first)).await;
-    assert_eq!(scheduled.len(), 1);
-    assert_eq!(
-        s.epoch_store
-            .get_quarantined_owned_object_lock(&claim_lock(sender)),
-        Some(*first.digest())
-    );
-
-    let result = s.validate_at(2, std::slice::from_ref(&second)).await;
-    assert!(result.kept.is_empty());
-    assert_eq!(
-        result.dropped,
-        vec![(*second.digest(), already_explicit(sender))]
     );
 }
 
@@ -14300,101 +14268,6 @@ async fn claimed_address_reads_as_claimed_while_its_field_deletion_is_above_the_
     );
 }
 
-/// An account claimed in an earlier epoch is in the store with no row this
-/// epoch, so a new claim of its address is dropped at the first commit.
-#[tokio::test]
-async fn claim_of_an_account_from_an_earlier_epoch_is_dropped() {
-    let (sender, key): (Address, AccountPrivateKey) = get_key_pair();
-    let gas = [ObjectId::random(), ObjectId::random()];
-    let mut s = setup_claim_state(
-        gas.iter()
-            .map(|id| Object::with_id_owner_for_testing(*id, sender))
-            .collect(),
-    )
-    .await;
-    let first = s.build_claim(sender, &key, &gas[0]);
-    let first_effects = s.execute_claim_with_assigned_commit(first, 1);
-    s.complete_commit(1, &[&first_effects]);
-    s.advance_epoch().await;
-
-    let second = s.build_claim(sender, &key, &gas[1]);
-    let result = s.validate_at(1, std::slice::from_ref(&second)).await;
-    assert!(result.kept.is_empty());
-    assert_eq!(
-        result.dropped,
-        vec![(*second.digest(), already_explicit(sender))]
-    );
-}
-
-/// After a restart, the replay of the commit that kept an executed claim
-/// takes the claim's lock again from the transaction, so a later claim of
-/// the address is still dropped within the horizon.
-#[tokio::test]
-async fn replayed_executed_claim_takes_its_lock_again() {
-    let (sender, key): (Address, AccountPrivateKey) = get_key_pair();
-    let gas = [ObjectId::random(), ObjectId::random()];
-    let mut s = setup_claim_state(
-        gas.iter()
-            .map(|id| Object::with_id_owner_for_testing(*id, sender))
-            .collect(),
-    )
-    .await;
-    let first = s.build_claim(sender, &key, &gas[0]);
-    let second = s.build_claim(sender, &key, &gas[1]);
-    let scheduled = s.process_at(1, std::slice::from_ref(&first)).await;
-    assert_eq!(scheduled.len(), 1);
-    s.execute_executable(&scheduled[0], ExecutionEnv::new());
-
-    s.restart_epoch_store().await;
-    assert_eq!(
-        s.epoch_store
-            .get_quarantined_owned_object_lock(&claim_lock(sender)),
-        None,
-        "the restart must lose the quarantined lock"
-    );
-    let replayed = s.process_at(1, std::slice::from_ref(&first)).await;
-    assert_eq!(replayed.len(), 1);
-    assert_eq!(
-        s.epoch_store
-            .get_quarantined_owned_object_lock(&claim_lock(sender)),
-        Some(*first.digest())
-    );
-
-    let result = s.validate_at(2, std::slice::from_ref(&second)).await;
-    assert!(result.kept.is_empty());
-    assert_eq!(
-        result.dropped,
-        vec![(*second.digest(), already_explicit(sender))]
-    );
-}
-
-/// Admission answers early from the validator's latest state.
-#[tokio::test]
-async fn admission_rejects_a_claim_of_an_existing_account() {
-    let (sender, key): (Address, AccountPrivateKey) = get_key_pair();
-    let gas = [ObjectId::random(), ObjectId::random()];
-    let s = setup_claim_state(
-        gas.iter()
-            .map(|id| Object::with_id_owner_for_testing(*id, sender))
-            .collect(),
-    )
-    .await;
-    let first = s.build_claim(sender, &key, &gas[0]);
-    s.execute_claim_with_assigned_commit(first, 1);
-
-    let second = s.build_claim(sender, &key, &gas[1]);
-    let error = s
-        .authority
-        .handle_transaction_validation_checks(
-            &second,
-            &s.epoch_store,
-            &s.authority.config.transaction_deny_config,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error, already_explicit(sender));
-}
-
 /// The error a plain signature for the claimed address `address` is dropped
 /// with.
 fn plain_signature_for(address: Address) -> IotaError {
@@ -14418,172 +14291,6 @@ async fn setup_claim_and_transfer() -> (
     )
     .await;
     (s, sender, key, ids)
-}
-
-/// A plain-signed transaction of the claimed address in the same commit,
-/// after the claim, is dropped as a copy: a copy where the address signs with
-/// a Move authenticator could still be kept.
-#[tokio::test]
-async fn plain_signature_after_a_claim_in_the_same_commit_is_dropped() {
-    let (s, sender, key, [claim_gas, object, gas]) = setup_claim_and_transfer().await;
-    let claim = s.build_claim(sender, &key, &claim_gas);
-    let transfer = s.build_transfer(&object, &gas, sender, &key, Address::random());
-
-    let result = s.validate_at(1, &[claim.clone(), transfer.clone()]).await;
-
-    assert_eq!(result.kept, vec![*claim.digest()]);
-    assert_eq!(
-        result.dropped,
-        vec![(*transfer.digest(), plain_signature_for(sender))]
-    );
-    assert_eq!(
-        s.epoch_store
-            .post_consensus_decision(1, *transfer.digest())
-            .unwrap()
-            .map(|saved| saved.decision),
-        Some(PostConsensusDecision::DroppedCopy)
-    );
-}
-
-/// A plain-signed transaction sequenced before the claim proceeds as
-/// implicit.
-#[tokio::test]
-async fn plain_signature_before_a_claim_in_the_same_commit_is_kept() {
-    let (s, sender, key, [claim_gas, object, gas]) = setup_claim_and_transfer().await;
-    let claim = s.build_claim(sender, &key, &claim_gas);
-    let transfer = s.build_transfer(&object, &gas, sender, &key, Address::random());
-
-    let result = s.validate_at(1, &[transfer.clone(), claim.clone()]).await;
-
-    assert_eq!(result.kept, vec![*transfer.digest(), *claim.digest()]);
-    assert!(result.dropped.is_empty(), "{:?}", result.dropped);
-}
-
-/// A claim kept at commit 1 holds the lock, so a plain-signed transaction of
-/// the address at commit 2 is dropped before the horizon sees the account.
-#[tokio::test]
-async fn plain_signature_within_the_horizon_is_dropped_by_the_lock() {
-    let (s, sender, key, [claim_gas, object, gas]) = setup_claim_and_transfer().await;
-    let claim = s.build_claim(sender, &key, &claim_gas);
-    assert_eq!(s.process_at(1, std::slice::from_ref(&claim)).await.len(), 1);
-
-    let transfer = s.build_transfer(&object, &gas, sender, &key, Address::random());
-    let result = s.validate_at(2, std::slice::from_ref(&transfer)).await;
-
-    assert!(result.kept.is_empty());
-    assert_eq!(
-        result.dropped,
-        vec![(*transfer.digest(), plain_signature_for(sender))]
-    );
-}
-
-/// In a later epoch no lock remains, and the horizon read finds the account
-/// the epoch began with.
-#[tokio::test]
-async fn plain_signature_for_an_account_from_an_earlier_epoch_is_dropped() {
-    let (mut s, sender, key, [claim_gas, object, gas]) = setup_claim_and_transfer().await;
-    let claim = s.build_claim(sender, &key, &claim_gas);
-    let claim_effects = s.execute_claim_with_assigned_commit(claim, 1);
-    s.complete_commit(1, &[&claim_effects]);
-    s.advance_epoch().await;
-
-    let transfer = s.build_transfer(&object, &gas, sender, &key, Address::random());
-    let result = s.validate_at(1, std::slice::from_ref(&transfer)).await;
-
-    assert!(result.kept.is_empty());
-    assert_eq!(
-        result.dropped,
-        vec![(*transfer.digest(), plain_signature_for(sender))]
-    );
-}
-
-/// The rule covers the gas owner too: a claimed address cannot sponsor with a
-/// plain signature.
-#[tokio::test]
-async fn plain_signed_sponsor_of_a_claimed_address_is_dropped() {
-    let (sponsor, sponsor_key): (Address, AccountPrivateKey) = get_key_pair();
-    let (sender, sender_key): (Address, AccountPrivateKey) = get_key_pair();
-    let [claim_gas, gas, object] = [ObjectId::random(), ObjectId::random(), ObjectId::random()];
-    let s = setup_claim_state(vec![
-        Object::with_id_owner_for_testing(claim_gas, sponsor),
-        Object::with_id_owner_for_testing(gas, sponsor),
-        Object::with_id_owner_for_testing(object, sender),
-    ])
-    .await;
-    let claim = s.build_claim(sponsor, &sponsor_key, &claim_gas);
-    let mut tx = TestTransactionBuilder::new(sender, s.latest_ref(&gas), s.rgp)
-        .transfer(s.latest_ref(&object), Address::random())
-        .build();
-    tx.gas_data_mut().owner = sponsor;
-    let sponsored = s
-        .epoch_store
-        .verify_transaction(
-            iota_types::utils::to_sender_signed_transaction_with_multi_signers(
-                tx,
-                vec![&sender_key, &sponsor_key],
-            ),
-        )
-        .unwrap();
-
-    let result = s.validate_at(1, &[claim.clone(), sponsored.clone()]).await;
-
-    assert_eq!(result.kept, vec![*claim.digest()]);
-    assert_eq!(
-        result.dropped,
-        vec![(*sponsored.digest(), plain_signature_for(sponsor))]
-    );
-}
-
-/// Admission answers early for a plain signature too.
-#[tokio::test]
-async fn admission_rejects_a_plain_signature_for_a_claimed_address() {
-    let (s, sender, key, [claim_gas, object, gas]) = setup_claim_and_transfer().await;
-    let claim = s.build_claim(sender, &key, &claim_gas);
-    s.execute_claim_with_assigned_commit(claim, 1);
-
-    let transfer = s.build_transfer(&object, &gas, sender, &key, Address::random());
-    let error = s
-        .authority
-        .handle_transaction_validation_checks(
-            &transfer,
-            &s.epoch_store,
-            &s.authority.config.transaction_deny_config,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error, plain_signature_for(sender));
-}
-
-/// The claim is recorded by the account's authenticator function field, not
-/// by the account object. No claim leaves the field without the object today,
-/// but if one did, the address would stay claimed, so a new claim and a plain
-/// signature are both dropped.
-#[tokio::test]
-async fn orphaned_authenticator_field_keeps_the_address_claimed() {
-    let (sender, key): (Address, AccountPrivateKey) = get_key_pair();
-    let [claim_gas, object, gas] = [ObjectId::random(), ObjectId::random(), ObjectId::random()];
-    let account_id = ObjectId::from(sender);
-    let s = setup_claim_state(vec![
-        Object::with_id_owner_for_testing(claim_gas, sender),
-        Object::with_id_owner_for_testing(object, sender),
-        Object::with_id_owner_for_testing(gas, sender),
-        authenticator_function_ref_field(account_id, ObjectId::random(), Version::from(1)),
-    ])
-    .await;
-    assert!(s.authority.get_object(&account_id).is_none());
-
-    let claim = s.build_claim(sender, &key, &claim_gas);
-    let transfer = s.build_transfer(&object, &gas, sender, &key, Address::random());
-    let result = s.validate_at(1, &[claim.clone(), transfer.clone()]).await;
-
-    assert!(result.kept.is_empty(), "{:?}", result.kept);
-    assert_eq!(
-        result.dropped,
-        vec![
-            (*claim.digest(), already_explicit(sender)),
-            (*transfer.digest(), plain_signature_for(sender)),
-        ]
-    );
 }
 
 /// The plain-signature rule follows its own protocol flag, so a claimed
@@ -14678,55 +14385,6 @@ async fn claim_with_an_explicit_sponsor_is_dropped_for_good() {
     assert_eq!(saved.decision, PostConsensusDecision::Dropped);
 }
 
-/// A claim kept at commit 1 moves its lock to the lock table when commit 1
-/// flushes, where it still drops a second claim of the address that the
-/// horizon cannot see yet.
-#[tokio::test]
-async fn claim_lock_in_the_lock_table_drops_a_second_claim() {
-    let (sender, key): (Address, AccountPrivateKey) = get_key_pair();
-    let gas = [ObjectId::random(), ObjectId::random()];
-    let s = setup_claim_state(
-        gas.iter()
-            .map(|id| Object::with_id_owner_for_testing(*id, sender))
-            .collect(),
-    )
-    .await;
-    let first = s.build_claim(sender, &key, &gas[0]);
-    let scheduled = s.process_at(1, std::slice::from_ref(&first)).await;
-    assert_eq!(scheduled.len(), 1);
-    let effects = s.execute(first.clone());
-    let height = s
-        .checkpoint_roots()
-        .into_iter()
-        .map(|(height, _)| height)
-        .max()
-        .expect("commit 1 has a pending checkpoint");
-    s.epoch_store
-        .flush_pushed_commits_for_testing(height, 1, vec![*effects.transaction_digest()])
-        .unwrap();
-    assert_eq!(
-        s.epoch_store
-            .get_quarantined_owned_object_lock(&claim_lock(sender)),
-        None
-    );
-    assert_eq!(
-        s.epoch_store
-            .tables()
-            .unwrap()
-            .get_locked_transaction(&claim_lock(sender))
-            .unwrap(),
-        Some(*first.digest())
-    );
-
-    let second = s.build_claim(sender, &key, &gas[1]);
-    let result = s.validate_at(2, std::slice::from_ref(&second)).await;
-    assert!(result.kept.is_empty(), "{:?}", result.kept);
-    assert_eq!(
-        result.dropped,
-        vec![(*second.digest(), already_explicit(sender))]
-    );
-}
-
 /// A kept claim that has not executed keeps its lock however far the horizon
 /// moves, so a second claim of the address is dropped. The lock ends with the
 /// epoch: in the next one, the address, never claimed, can be claimed.
@@ -14760,14 +14418,11 @@ async fn claim_lock_counts_until_the_epoch_ends() {
     assert_eq!(result.kept, vec![*retried.digest()]);
 }
 
-/// With an execution worker limit and no deferral allowance, congestion
-/// control cancels one of two claims kept at a commit. Its lock still holds
-/// until the epoch ends, so its address cannot be claimed again in that
-/// epoch, which is why no version accepts claims together with that limit
-/// (see `every_kept_claim_account_can_execute` in `iota-protocol-config`).
-#[tokio::test]
-async fn claim_cancelled_by_worker_congestion_keeps_its_lock() {
-    let guard = ProtocolConfig::apply_overrides_for_testing(|_, config| {
+/// Turns claims on with an execution worker limit and no deferral allowance,
+/// under which congestion control cancels one of two claims kept at one
+/// commit.
+fn one_execution_worker_without_deferral() -> OverrideGuard {
+    ProtocolConfig::apply_overrides_for_testing(|_, config| {
         let mut config = enable_claim_account(config);
         config.set_per_object_congestion_control_mode_for_testing(
             iota_protocol_config::PerObjectCongestionControlMode::TotalTxCount,
@@ -14778,7 +14433,39 @@ async fn claim_cancelled_by_worker_congestion_keeps_its_lock() {
         config.set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
         config.set_max_deferral_rounds_for_congestion_control_for_testing(0);
         config
-    });
+    })
+}
+
+/// The claims of `claims` that congestion control cancelled, with the versions
+/// assigned to them.
+fn cancelled_claims(
+    claims: &[VerifiedTransaction],
+    assigned_versions: AssignedTxAndVersions,
+) -> Vec<(
+    VerifiedTransaction,
+    crate::authority::shared_object_version_manager::AssignedVersions,
+)> {
+    let mut assigned = assigned_versions.into_map();
+    claims
+        .iter()
+        .filter_map(|claim| {
+            let versions = assigned.remove(&TransactionKey::Digest(*claim.digest()))?;
+            versions
+                .iter()
+                .any(|assignment| assignment.version.is_congested())
+                .then(|| (claim.clone(), versions))
+        })
+        .collect()
+}
+
+/// With an execution worker limit and no deferral allowance, congestion
+/// control cancels one of two claims kept at a commit. Its lock still holds
+/// until the epoch ends, so its address cannot be claimed again in that
+/// epoch, which is why no version accepts claims together with that limit
+/// (see `every_kept_claim_account_can_execute` in `iota-protocol-config`).
+#[tokio::test]
+async fn claim_cancelled_by_worker_congestion_keeps_its_lock() {
+    let guard = one_execution_worker_without_deferral();
     let accounts: Vec<(Address, AccountPrivateKey, ObjectId, ObjectId)> = (0..2)
         .map(|_| {
             let (address, key): (Address, AccountPrivateKey) = get_key_pair();
@@ -14809,20 +14496,11 @@ async fn claim_cancelled_by_worker_congestion_keeps_its_lock() {
         2,
         "both claims are scheduled, one cancelled"
     );
-    let assigned_versions = assigned_versions.into_map();
-    let cancelled = claims
-        .iter()
-        .filter(|claim| {
-            assigned_versions
-                .get(&TransactionKey::Digest(*claim.digest()))
-                .is_some_and(|versions| {
-                    versions
-                        .iter()
-                        .any(|assignment| assignment.version.is_congested())
-                })
-        })
-        .count();
-    assert_eq!(cancelled, 1, "one claim is cancelled");
+    assert_eq!(
+        cancelled_claims(&claims, assigned_versions).len(),
+        1,
+        "one claim is cancelled"
+    );
     for ((address, ..), claim) in accounts.iter().zip(&claims) {
         assert_eq!(
             s.epoch_store
@@ -15526,41 +15204,10 @@ fn builtin_authenticator(
     )
 }
 
-/// A claim of each scheme is kept with the lock on its address, and creates a
-/// shared account at that address whose authenticator function field names
-/// the built-in authenticator and whose public key field holds the claimed
-/// key.
-#[tokio::test]
-async fn claim_of_every_scheme_is_kept_and_creates_its_account() {
-    let keys = KeyHolder::every_scheme(1);
-    let (gas, coins) = gas_coins_for(keys.iter().map(KeyHolder::address));
-    let s = setup_claim_state(coins).await;
-    let claims: Vec<_> = keys
-        .iter()
-        .zip(&gas)
-        .map(|(key, gas)| s.build_claim_of(key, gas))
-        .collect();
-
-    let result = s.validate_at(1, &claims).await;
-
-    assert_eq!(result.kept, digests_of(&claims), "{:?}", result.dropped);
-    for (key, claim) in keys.iter().zip(&claims) {
-        assert_eq!(
-            result.locks.get(&claim_lock(key.address())),
-            Some(claim.digest()),
-            "{:?}",
-            key.scheme()
-        );
-    }
-    let effects = s.execute_with_assigned_commit(claims, 1);
-    for (key, effects) in keys.iter().zip(&effects) {
-        s.assert_claimed_account(key, effects);
-    }
-}
-
 /// A claimed account of each scheme sends through its built-in authenticator,
 /// signed with the claimed key. Until the claim's commit is at the horizon,
-/// the account's transaction is reported missing, so it can be sent again;
+/// the account's transaction is dropped as a copy whose input is not visible
+/// yet, so it can be sent again;
 /// from then on it is kept and authenticates at execution, and in the next
 /// epoch it is kept at the first commit. One signed with another key of the
 /// same scheme is kept too, since the authenticator runs only at execution,
@@ -15607,7 +15254,7 @@ async fn claimed_account_of_every_scheme_authenticates_once_its_claim_is_at_the_
     for (key, call) in keys.iter().zip(&calls) {
         assert_eq!(
             s.saved_decision(k, call.digest()),
-            Some(PostConsensusDecision::DroppedInputNotVisibleYet),
+            Some(PostConsensusDecision::DroppedCopyInputNotVisibleYet),
             "{:?}",
             key.scheme()
         );
@@ -15909,13 +15556,15 @@ async fn claim_at_its_gas_floor_succeeds_for_every_scheme() {
 // ---------------------------------------------------------------------------
 
 /// A claim the validity check refuses is dropped at the commit for good, with
-/// the error admission gives, and takes no claim lock, on its sender or on the
-/// address its key derives. The claims are signed by their senders, as a block
-/// author can sequence them. The rightful claims of those addresses, later in
-/// the same commit, are kept.
+/// the error its case names, which admission gives too, and takes no claim
+/// lock, on its sender or on the address its key derives. The claims are
+/// signed by their senders, as a block author can sequence them. The rightful
+/// claims of those addresses, later in the same commit, are kept.
 #[tokio::test]
 async fn invalid_claims_are_dropped_at_the_commit_and_take_no_lock() {
-    use iota_sdk_types::{SignatureScheme, SmartAccountClaim};
+    use iota_sdk_types::{
+        PasskeyPublicKey, Secp256r1PublicKey, SignatureScheme, SmartAccountClaim,
+    };
 
     let keys = KeyHolder::every_scheme(40);
     let [ed25519, k1, r1, passkey, multisig] = &keys[..] else {
@@ -16011,15 +15660,59 @@ async fn invalid_claims_are_dropped_at_the_commit_and_take_no_lock() {
             )
         })
         .collect();
-    let admission_errors: Vec<IotaError> = cases
-        .iter()
-        .zip(&invalid)
-        .map(|((case, ..), claim)| {
+    let derives = |derived: Address, sender: &KeyHolder| -> IotaError {
+        UserInputError::IncorrectUserSignature {
+            error: format!(
+                "claimed public key derives {derived} but the sender is {}",
+                sender.address()
+            ),
+        }
+        .into()
+    };
+    let unsupported =
+        |error: &str| -> IotaError { UserInputError::Unsupported(error.to_string()).into() };
+    let passkey_flag_address = PasskeyPublicKey::new(Secp256r1PublicKey::new(
+        r1.raw_public_key()
+            .try_into()
+            .expect("a compressed Secp256r1 key"),
+    ))
+    .derive_address();
+    let passkey_floor = iota_types::transaction::claim_account_min_gas_budget(
+        s.epoch_store.protocol_config(),
+        s.rgp,
+        passkey.raw_public_key().len() as u64,
+    );
+    let expected_errors = vec![
+        derives(k1.address(), ed25519),
+        derives(member.address(), multisig),
+        derives(passkey_flag_address, r1),
+        unsupported(
+            "invalid claim account public key: Unsupported signature scheme for account public key: Bls12381",
+        ),
+        unsupported("invalid claim account public key scheme: invalid signature scheme: 05"),
+        unsupported(
+            "invalid claim account public key: Unsupported signature scheme for account public key: MoveAuthenticator",
+        ),
+        unsupported("invalid claim account public key scheme: invalid signature scheme: ff"),
+        unsupported(
+            "invalid claim account public key: Invalid public key bytes: 65 bytes, expected 33",
+        ),
+        UserInputError::GasBudgetTooLow {
+            gas_budget: passkey_floor - 1,
+            min_budget: passkey_floor,
+        }
+        .into(),
+    ];
+    assert_eq!(expected_errors.len(), cases.len());
+    for (((case, ..), claim), expected) in cases.iter().zip(&invalid).zip(&expected_errors) {
+        assert_eq!(
             claim
                 .validity_check(&s.epoch_store.tx_validity_check_context())
-                .expect_err(case)
-        })
-        .collect();
+                .as_ref(),
+            Err(expected),
+            "{case}"
+        );
+    }
     let rightful: Vec<_> = keys
         .iter()
         .zip(&rightful_gas)
@@ -16034,7 +15727,7 @@ async fn invalid_claims_are_dropped_at_the_commit_and_take_no_lock() {
         result.dropped,
         digests_of(&invalid)
             .into_iter()
-            .zip(admission_errors)
+            .zip(expected_errors)
             .collect::<Vec<_>>()
     );
     for ((case, ..), claim) in cases.iter().zip(&invalid) {
@@ -16145,6 +15838,24 @@ impl HandlerObjectStateSetup {
         tokio::time::timeout(
             Duration::from_secs(10),
             self.process_at(index, transactions),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("commit {index} must not wait"))
+        .iter()
+        .map(|tx| *tx.digest())
+        .collect()
+    }
+
+    /// [`Self::process_own_copies_at`], failing the test if the commit waits
+    /// for its horizon instead of being processed at once.
+    async fn process_own_copies_at_promptly(
+        &self,
+        index: CommitIndex,
+        transactions: &[VerifiedTransaction],
+    ) -> Vec<TransactionDigest> {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            self.process_own_copies_at(index, transactions),
         )
         .await
         .unwrap_or_else(|_| panic!("commit {index} must not wait"))
@@ -16486,7 +16197,17 @@ async fn dropped_claim_leaves_its_address_claimable() {
     let bad = s.build_claim_of(key, &gas[0]);
     let good = s.build_claim_of(key, &gas[1]);
     let (error, decision) = dropped_claim_leaves_the_address_claimable(&s, &bad, &good, 1).await;
-    assert!(matches!(error, IotaError::UserInput { .. }), "{error:?}");
+    assert_eq!(
+        error,
+        UserInputError::IncorrectUserSignature {
+            error: format!(
+                "Object {} is owned by account address {}, but given owner/signer address is {address}",
+                gas[0],
+                other.address()
+            ),
+        }
+        .into()
+    );
     assert_eq!(decision, PostConsensusDecision::Dropped);
 
     drop(s);
@@ -16715,18 +16436,7 @@ async fn claim_sequenced_after_the_final_round_takes_no_lock() {
 #[tokio::test]
 #[should_panic(expected = "did not create its account")]
 async fn cancelled_claim_is_reported_when_it_executes() {
-    let guard = ProtocolConfig::apply_overrides_for_testing(|_, config| {
-        let mut config = enable_claim_account(config);
-        config.set_per_object_congestion_control_mode_for_testing(
-            iota_protocol_config::PerObjectCongestionControlMode::TotalTxCount,
-        );
-        config.set_max_accumulated_txn_cost_per_object_in_mysticeti_commit_for_testing(1);
-        config.set_max_congestion_limit_overshoot_per_commit_for_testing(0);
-        config.set_max_concurrent_execution_workers_for_testing(1);
-        config.set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
-        config.set_max_deferral_rounds_for_congestion_control_for_testing(0);
-        config
-    });
+    let guard = one_execution_worker_without_deferral();
     let keys: Vec<_> = KeyHolder::every_scheme(57).into_iter().take(2).collect();
     let (gas, coins) = gas_coins_for(keys.iter().map(KeyHolder::address));
     let s = setup_handler_object_state_with_config_guard(coins, Some(guard)).await;
@@ -16741,21 +16451,13 @@ async fn cancelled_claim_is_reported_when_it_executes() {
         2,
         "both claims are scheduled, one cancelled"
     );
-    let mut assigned = assigned_versions.into_map();
-    let (cancelled, versions) = claims
-        .into_iter()
-        .find_map(|claim| {
-            let versions = assigned.remove(&TransactionKey::Digest(*claim.digest()))?;
-            versions
-                .iter()
-                .any(|assignment| assignment.version.is_congested())
-                .then_some((claim, versions))
-        })
-        .expect("one claim is cancelled");
+    let [(cancelled, versions)] = &cancelled_claims(&claims, assigned_versions)[..] else {
+        panic!("one claim is cancelled");
+    };
 
     s.execute_executable(
-        &s.executable(cancelled),
-        ExecutionEnv::new().with_assigned_versions(versions),
+        &s.executable(cancelled.clone()),
+        ExecutionEnv::new().with_assigned_versions(versions.clone()),
     );
 }
 
@@ -16767,9 +16469,9 @@ async fn cancelled_claim_is_reported_when_it_executes() {
 /// claim is recorded (see [`ClaimRecord`]), as the sender of a transaction
 /// and as its sponsor: dropped with `PlainSignatureForExplicitAccount`, saved
 /// as a dropped copy, since a copy signed with the account's authenticator
-/// can still be kept. Only the consensus adapter is told, not the client
-/// waiting for the transaction's status. The transaction locks none of its
-/// inputs.
+/// can still be kept. Only the consensus adapter of the validator whose block
+/// holds the copy is told, not the client waiting for the transaction's
+/// status. The transaction locks none of its inputs.
 #[tokio::test]
 async fn plain_signature_gets_the_same_answer_wherever_the_claim_is_recorded() {
     for record in ClaimRecord::ALL {
@@ -16791,7 +16493,7 @@ async fn plain_signature_gets_the_same_answer_wherever_the_claim_is_recorded() {
         ];
 
         let scheduled = s
-            .process_at_promptly(
+            .process_own_copies_at_promptly(
                 commit,
                 &[before.clone(), vec![sent.clone(), sponsored.clone()]].concat(),
             )
@@ -16868,7 +16570,7 @@ impl HandlerObjectStateSetup {
 /// One transaction of a claimed account, in two copies with the same digest:
 /// signed with the claimed key, and through the account's authenticator. The
 /// plain copy is dropped as a copy, and the authenticated copy after it is
-/// kept and executes, in the same commit and in a later one. Before the plain
+/// kept, in the same commit, where it also executes, and in a later one. Before the plain
 /// copy, the authenticated copy is kept and the plain one is removed without
 /// a check. In the next epoch, where only the account's field records the
 /// claim, the answer is the same, and a restart replays the commit to the
@@ -16954,10 +16656,10 @@ async fn move_authenticated_copy_is_kept_after_its_plain_signed_copy_is_dropped(
 /// In the K commits after a claim, before the horizon has the account, a
 /// transaction of the account is dropped in both of its copies: the plain one
 /// for the plain signature, the authenticated one because the account is not
-/// visible yet. The decision saved, and what the client hears, is that of the
-/// last copy in the commit: told that an input is not visible yet, and can
-/// send again, when the authenticated copy is last; told nothing when the
-/// plain copy is last.
+/// visible yet. The decision saved, and what the client hears from the
+/// validator whose block holds the copies, is that of the last copy in the
+/// commit: told that an input is not visible yet, and can send again, when the
+/// authenticated copy is last; told nothing when the plain copy is last.
 #[tokio::test]
 async fn copies_of_a_just_claimed_accounts_transaction_take_the_decision_of_the_last_copy() {
     let key = KeyHolder::every_scheme(62).swap_remove(0);
@@ -16978,13 +16680,13 @@ async fn copies_of_a_just_claimed_accounts_transaction_take_the_decision_of_the_
     let (plain, authenticated) = copies(&gas[1], 1);
     let waiters = s.drop_waiters(*plain.digest()).await;
     assert!(
-        s.process_at_promptly(2, &[plain.clone(), authenticated])
+        s.process_own_copies_at_promptly(2, &[plain.clone(), authenticated])
             .await
             .is_empty()
     );
     assert_eq!(
         s.saved_decision(2, plain.digest()),
-        Some(PostConsensusDecision::DroppedInputNotVisibleYet)
+        Some(PostConsensusDecision::DroppedCopyInputNotVisibleYet)
     );
     let (status, any_copy) = waiters.told().await;
     assert!(
@@ -17001,7 +16703,7 @@ async fn copies_of_a_just_claimed_accounts_transaction_take_the_decision_of_the_
     let (plain, authenticated) = copies(&gas[2], 2);
     let waiters = s.drop_waiters(*plain.digest()).await;
     assert!(
-        s.process_at_promptly(3, &[authenticated, plain.clone()])
+        s.process_own_copies_at_promptly(3, &[authenticated, plain.clone()])
             .await
             .is_empty()
     );
@@ -17070,48 +16772,48 @@ async fn signers_of_one_transaction_are_judged_one_by_one() {
 }
 
 /// A sponsor's plain signature for its claimed address is dropped as a copy
-/// whether or not the protocol lets a sponsor sign with a `MoveAuthenticator`.
-/// Without that, no copy of the transaction can be kept, but the drop is
-/// still not the transaction's status, so its client is not told.
+/// even where the protocol does not let a sponsor sign with a
+/// `MoveAuthenticator`, so that no copy of the transaction can be kept: the
+/// drop is still not the transaction's status, so its client is not told;
+/// only the consensus adapter of the validator whose block holds the copy is.
+/// Where a sponsor can sign with one,
+/// `plain_signature_gets_the_same_answer_wherever_the_claim_is_recorded`
+/// covers the sponsor.
 #[tokio::test]
-async fn plain_signed_sponsor_drop_is_saved_as_a_copy_whatever_the_sponsor_can_sign_with() {
-    for sponsor_can_authenticate in [true, false] {
-        let guard = ProtocolConfig::apply_overrides_for_testing(move |_, config| {
-            let mut config = enable_claim_account(config);
-            config.set_enable_move_authentication_for_sponsor_for_testing(sponsor_can_authenticate);
-            config
-        });
-        let keys = KeyHolder::every_scheme(64);
-        let (sponsor, sender) = (&keys[0], &keys[1]);
-        let (gas, coins) = gas_coins_for([sponsor.address(), sponsor.address()]);
-        let s = setup_handler_object_state_with_config_guard(coins, Some(guard)).await;
-        let claim = s.build_claim_of(sponsor, &gas[0]);
-        assert_eq!(
-            s.process_at_promptly(1, std::slice::from_ref(&claim)).await,
-            vec![*claim.digest()]
-        );
-        let mut tx = s.object_basics_create(sender.address(), &gas[1], 1);
-        tx.gas_data_mut().owner = sponsor.address();
-        let sponsored = s.sign_with(tx, &[sender, sponsor]);
-        let waiters = s.drop_waiters(*sponsored.digest()).await;
+async fn plain_signed_sponsor_drop_is_saved_as_a_copy_when_the_sponsor_cannot_authenticate() {
+    let guard = ProtocolConfig::apply_overrides_for_testing(|_, config| {
+        let mut config = enable_claim_account(config);
+        config.set_enable_move_authentication_for_sponsor_for_testing(false);
+        config
+    });
+    let keys = KeyHolder::every_scheme(64);
+    let (sponsor, sender) = (&keys[0], &keys[1]);
+    let (gas, coins) = gas_coins_for([sponsor.address(), sponsor.address()]);
+    let s = setup_handler_object_state_with_config_guard(coins, Some(guard)).await;
+    let claim = s.build_claim_of(sponsor, &gas[0]);
+    assert_eq!(
+        s.process_at_promptly(1, std::slice::from_ref(&claim)).await,
+        vec![*claim.digest()]
+    );
+    let mut tx = s.object_basics_create(sender.address(), &gas[1], 1);
+    tx.gas_data_mut().owner = sponsor.address();
+    let sponsored = s.sign_with(tx, &[sender, sponsor]);
+    let waiters = s.drop_waiters(*sponsored.digest()).await;
 
-        assert!(
-            s.process_at_promptly(2, std::slice::from_ref(&sponsored))
-                .await
-                .is_empty()
-        );
+    assert!(
+        s.process_own_copies_at_promptly(2, std::slice::from_ref(&sponsored))
+            .await
+            .is_empty()
+    );
 
-        assert_eq!(
-            s.saved_decision(2, sponsored.digest()),
-            Some(PostConsensusDecision::DroppedCopy),
-            "sponsor can authenticate: {sponsor_can_authenticate}"
-        );
-        assert_eq!(
-            waiters.told().await,
-            (None, Some(plain_signature_for(sponsor.address()))),
-            "sponsor can authenticate: {sponsor_can_authenticate}"
-        );
-    }
+    assert_eq!(
+        s.saved_decision(2, sponsored.digest()),
+        Some(PostConsensusDecision::DroppedCopy)
+    );
+    assert_eq!(
+        waiters.told().await,
+        (None, Some(plain_signature_for(sponsor.address())))
+    );
 }
 
 /// A claim paid by an address that a claim later in the same commit makes
@@ -17404,8 +17106,8 @@ async fn attested_claims_and_plain_copies_get_the_decisions_of_unattested_ones()
         }
     );
 
-    // Commit 1 refutes attestor 0 with 10 units, 100 squared, its whole
-    // score. From the commit whose horizon is commit 1, its copies drop.
+    // Commit 2 refutes attestor 0 with 10 units, 100 squared, its whole
+    // score. From the commit whose horizon is commit 2, its copies drop.
     let refuted = s.build_transfer(
         &refuted_object,
         &refuted_gas,
@@ -17441,10 +17143,18 @@ async fn attested_claims_and_plain_copies_get_the_decisions_of_unattested_ones()
 /// keeps, and where it rejects, the commit drops with the same error. It
 /// accepts what the commit drops while the claim is kept but has not executed
 /// on this validator, and while the address's field is deleted above the
-/// horizon, which no transaction can do today.
+/// horizon, which no transaction can do today. The outcome of each state is
+/// pinned.
 #[tokio::test]
 async fn admission_never_rejects_what_the_commit_keeps() {
     use crate::transaction_outputs::TransactionOutputs;
+
+    #[derive(Debug, PartialEq)]
+    enum Outcome {
+        AdmittedAndKept,
+        RejectedAndDropped(IotaError),
+        AdmittedAndDropped(IotaError),
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum State {
@@ -17456,7 +17166,7 @@ async fn admission_never_rejects_what_the_commit_keeps() {
         OrphanedField,
         FieldDeletedAboveTheHorizon,
     }
-    let mut accepted_and_dropped = vec![];
+    let mut outcomes = vec![];
     for state in [
         State::Unclaimed,
         State::KeptNotExecuted,
@@ -17560,31 +17270,61 @@ async fn admission_never_rejects_what_the_commit_keeps() {
                 )
                 .await;
             let result = s.validate_at(commit, std::slice::from_ref(tx)).await;
-            match (&admitted, result.dropped.first()) {
-                (Ok(_), None) => assert_eq!(result.kept, vec![*tx.digest()]),
+            let outcome = match (admitted, result.dropped.first()) {
+                (Ok(_), None) => {
+                    assert_eq!(result.kept, vec![*tx.digest()], "{state:?}: {kind}");
+                    Outcome::AdmittedAndKept
+                }
                 (Err(rejected), Some((_, dropped))) => {
-                    assert_eq!(rejected, dropped, "{state:?}: {kind}")
+                    assert_eq!(&rejected, dropped, "{state:?}: {kind}");
+                    Outcome::RejectedAndDropped(rejected)
                 }
-                (Ok(_), Some((_, dropped))) => {
-                    accepted_and_dropped.push((state, kind, dropped.clone()))
-                }
+                (Ok(_), Some((_, dropped))) => Outcome::AdmittedAndDropped(dropped.clone()),
                 (Err(rejected), None) => {
                     panic!("{state:?}: {kind} rejected with {rejected:?} but kept")
                 }
-            }
+            };
+            outcomes.push((state, kind, outcome));
         }
     }
 
     let address = KeyHolder::every_scheme(72).swap_remove(0).address();
+    let expected = |state: State| -> [Outcome; 2] {
+        match state {
+            State::Unclaimed => [Outcome::AdmittedAndKept, Outcome::AdmittedAndKept],
+            State::KeptNotExecuted | State::FieldDeletedAboveTheHorizon => [
+                Outcome::AdmittedAndDropped(already_explicit(address)),
+                Outcome::AdmittedAndDropped(plain_signature_for(address)),
+            ],
+            State::ExecutedAboveTheHorizon
+            | State::AtTheHorizon
+            | State::NextEpoch
+            | State::OrphanedField => [
+                Outcome::RejectedAndDropped(already_explicit(address)),
+                Outcome::RejectedAndDropped(plain_signature_for(address)),
+            ],
+        }
+    };
     assert_eq!(
-        accepted_and_dropped,
-        [State::KeptNotExecuted, State::FieldDeletedAboveTheHorizon]
-            .into_iter()
-            .flat_map(|state| [
-                (state, "second claim", already_explicit(address)),
-                (state, "plain signature", plain_signature_for(address)),
-            ])
-            .collect::<Vec<_>>()
+        outcomes,
+        [
+            State::Unclaimed,
+            State::KeptNotExecuted,
+            State::ExecutedAboveTheHorizon,
+            State::AtTheHorizon,
+            State::NextEpoch,
+            State::OrphanedField,
+            State::FieldDeletedAboveTheHorizon,
+        ]
+        .into_iter()
+        .flat_map(|state| {
+            let [second, plain] = expected(state);
+            [
+                (state, "second claim", second),
+                (state, "plain signature", plain),
+            ]
+        })
+        .collect::<Vec<_>>()
     );
 }
 
@@ -17706,56 +17446,22 @@ async fn claim_decisions_do_not_depend_on_the_number_of_readers() {
 // ClaimAccount: replay after a restart
 // ---------------------------------------------------------------------------
 
-/// A kept claim that has not executed when the validator restarts is
-/// validated again at the replay of its commit and takes its lock again, so a
-/// later claim of the address is still dropped.
-/// `replayed_executed_claim_takes_its_lock_again` covers an executed claim.
-#[tokio::test]
-async fn replayed_kept_claim_that_has_not_executed_takes_its_lock_again() {
-    let key = KeyHolder::every_scheme(80).swap_remove(4);
-    let address = key.address();
-    let (gas, coins) = gas_coins_for([address, address]);
-    let mut s = setup_claim_state(coins).await;
-    let claim = s.build_claim_of(&key, &gas[0]);
-    let second = s.build_claim_of(&key, &gas[1]);
-    assert_eq!(
-        s.process_at_promptly(1, std::slice::from_ref(&claim)).await,
-        vec![*claim.digest()]
-    );
-
-    s.restart_epoch_store().await;
-    assert_eq!(
-        s.claim_lock_holder(address),
-        None,
-        "the restart loses the lock"
-    );
-    assert_eq!(
-        s.process_at_promptly(1, std::slice::from_ref(&claim)).await,
-        vec![*claim.digest()]
-    );
-
-    assert_eq!(s.claim_lock_holder(address), Some(*claim.digest()));
-    let result = s.validate_at(2, std::slice::from_ref(&second)).await;
-    assert_eq!(
-        result.dropped,
-        vec![(*second.digest(), already_explicit(address))]
-    );
-}
-
 /// What a commit decided for a plain-signed transaction kept before a claim
 /// of its address, the claim, a second claim and a plain-signed transaction
 /// after the claim, is repeated when the commit is replayed after a restart:
 /// before anything executed, after the claim executed, and after both kept
-/// transactions executed. The kept plain-signed transaction is validated
-/// again while the claim's account is in the latest state: the account is
-/// above the horizon, as its rows show, so it is kept again. The rows are
-/// written before the restart, as a node writes them before the outputs.
+/// transactions executed. The restart loses the claim's lock, the replay takes
+/// it again, and a claim of the address at the next commit is dropped. The
+/// kept plain-signed transaction is validated again while the claim's account
+/// is in the latest state: the account is above the horizon, as its rows show,
+/// so it is kept again. The rows are written before the restart, as a node
+/// writes them before the outputs.
 #[tokio::test]
 async fn replayed_commit_repeats_its_claim_and_plain_signature_decisions() {
     for executed in 0..3 {
         let key = KeyHolder::every_scheme(81).swap_remove(1);
         let address = key.address();
-        let (gas, coins) = gas_coins_for([address; 4]);
+        let (gas, coins) = gas_coins_for([address; 5]);
         let mut s = setup_claim_state(coins).await;
         let before = s.sign_with(s.object_basics_create(address, &gas[0], 1), &[&key]);
         let claim = s.build_claim_of(&key, &gas[1]);
@@ -17790,7 +17496,11 @@ async fn replayed_commit_repeats_its_claim_and_plain_signature_decisions() {
             .persist_checkpoint_bookkeeping(&effects)
             .unwrap();
         s.restart_epoch_store().await;
-
+        assert_eq!(
+            s.claim_lock_holder(address),
+            None,
+            "{executed} executed: the restart loses the lock"
+        );
         assert_eq!(
             s.process_at_promptly(1, &commit).await,
             first_run,
@@ -17800,6 +17510,12 @@ async fn replayed_commit_repeats_its_claim_and_plain_signature_decisions() {
         assert_eq!(
             s.claim_lock_holder(address),
             Some(*claim.digest()),
+            "{executed} executed"
+        );
+        let later = s.build_claim_of(&key, &gas[4]);
+        assert_eq!(
+            s.validate_at(2, std::slice::from_ref(&later)).await.dropped,
+            vec![(*later.digest(), already_explicit(address))],
             "{executed} executed"
         );
     }

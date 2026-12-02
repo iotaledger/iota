@@ -2265,14 +2265,13 @@ fn claim_of(
 /// refuse one of them for another: commits carry second claims and plain
 /// signatures racing claims, which post-consensus validation must decide the
 /// same way on every validator. `current_seed` holds the seed of the address
-/// being claimed. Returns the seeds of the keys of the addresses claimed, and
-/// how many claims a validator reported as dropped at a commit with
-/// `AccountAlreadyExplicit`.
+/// being claimed. Returns the addresses claimed, and how many claims a
+/// validator reported as dropped at a commit with `AccountAlreadyExplicit`.
 fn spawn_claim_traffic(
     test_cluster: Arc<TestCluster>,
     stop: Arc<AtomicBool>,
     current_seed: Arc<AtomicU32>,
-) -> JoinHandle<(Vec<u32>, usize)> {
+) -> JoinHandle<(Vec<ClaimedAddress>, usize)> {
     use iota_types::{
         error::{IotaError, UserInputError},
         messages_grpc::TxStatusUpdate,
@@ -2327,7 +2326,11 @@ fn spawn_claim_traffic(
             if !account_created {
                 continue;
             }
-            claimed.push(seed);
+            claimed.push(ClaimedAddress {
+                seed,
+                claims: [*claims[0].digest(), *claims[1].digest()],
+                gas: [coins[0], coins[1]],
+            });
             let already_explicit: IotaError =
                 UserInputError::AccountAlreadyExplicit { address }.into();
             for (validator, claim, answer) in [
@@ -2406,10 +2409,23 @@ async fn status_of(
     answers.into_iter().next().map(|(_, status)| status)
 }
 
-/// Stops the claim traffic and returns the seeds of the keys of the addresses
-/// it claimed, asserting that it claimed some and that a validator reported a
-/// second claim dropped at a commit.
-async fn stop_claim_traffic(traffic: JoinHandle<(Vec<u32>, usize)>, stop: &AtomicBool) -> Vec<u32> {
+/// An address the claim traffic claimed.
+struct ClaimedAddress {
+    /// The seed of the address's key, for [`claim_traffic_key`].
+    seed: u32,
+    /// The digests of the two claims of the address submitted.
+    claims: [iota_sdk_types::TransactionDigest; 2],
+    /// The gas coins of the two claims, as they were sent.
+    gas: [ObjectReference; 2],
+}
+
+/// Stops the claim traffic and returns the addresses it claimed, asserting
+/// that it claimed some and that a validator reported a second claim dropped
+/// at a commit.
+async fn stop_claim_traffic(
+    traffic: JoinHandle<(Vec<ClaimedAddress>, usize)>,
+    stop: &AtomicBool,
+) -> Vec<ClaimedAddress> {
     stop.store(true, Ordering::SeqCst);
     let (claimed, dropped_claims) = traffic.await.unwrap();
     assert!(!claimed.is_empty(), "the traffic claimed no address");
@@ -2420,25 +2436,43 @@ async fn stop_claim_traffic(traffic: JoinHandle<(Vec<u32>, usize)>, stop: &Atomi
     claimed
 }
 
-/// Every node holds the same account at each address of `claimed`: one claim
-/// created it, and no node executed another.
-fn assert_one_account_per_address(test_cluster: &TestCluster, claimed: &[u32]) {
-    for seed in claimed {
+/// Every node holds the same account at each address of `claimed`, last
+/// written by one of the address's two claims, and only that claim's gas coin
+/// moved: no node executed the other. Object state is read rather than
+/// effects, which a node prunes after its epoch.
+fn assert_one_account_per_address(test_cluster: &TestCluster, claimed: &[ClaimedAddress]) {
+    for ClaimedAddress { seed, claims, gas } in claimed {
         let account_id = ObjectId::from(address_of(&claim_traffic_key(*seed)));
-        let accounts: Vec<_> = test_cluster
+        let states: Vec<_> = test_cluster
             .all_node_handles()
             .iter()
             .map(|handle| {
                 handle.with(|node| {
-                    node.state()
-                        .get_object(&account_id)
-                        .map(|account| (account.object_ref(), account.owner.clone()))
+                    let state = node.state();
+                    let account = state.get_object(&account_id).map(|account| {
+                        (
+                            account.object_ref(),
+                            account.owner.clone(),
+                            account.previous_transaction,
+                        )
+                    });
+                    let gas_moved = gas.map(|gas| {
+                        state
+                            .get_object(&gas.object_id)
+                            .is_none_or(|coin| coin.version() != gas.version)
+                    });
+                    (account, gas_moved)
                 })
             })
             .collect();
+        let (account, gas_moved) = &states[0];
+        let creator = account
+            .as_ref()
+            .and_then(|(.., previous)| claims.iter().position(|claim| claim == previous));
         assert!(
-            accounts[0].is_some() && accounts.iter().all(|account| *account == accounts[0]),
-            "account {account_id}: {accounts:?}"
+            creator.is_some_and(|creator| *gas_moved == [creator == 0, creator == 1])
+                && states.iter().all(|node| node == &states[0]),
+            "claims {claims:?} of account {account_id}, per node: {states:?}"
         );
     }
 }
@@ -2464,13 +2498,13 @@ async fn run_crashes_at_fail_point_under_claims(fail_point: &'static str, kills:
 /// several times while claims race second claims and plain signatures,
 /// replays each commit from the saved decisions, the claims' locks included.
 #[sim_test]
-async fn test_crashes_after_post_consensus_decisions_under_claims() {
+async fn crashes_after_post_consensus_decisions_under_claims() {
     run_crashes_at_fail_point_under_claims("crash-after-post-consensus-decisions", 3).await;
 }
 
 /// As above, at the shared `crash` fail points.
 #[sim_test]
-async fn test_crashes_at_shared_crash_points_under_claims() {
+async fn crashes_at_shared_crash_points_under_claims() {
     run_crashes_at_fail_point_under_claims("crash", 3).await;
 }
 
@@ -2479,7 +2513,7 @@ async fn test_crashes_at_shared_crash_points_under_claims() {
 /// a second claim and a plain signature of an address claimed while it was
 /// stopped.
 #[sim_test]
-async fn test_stopped_validator_catches_up_across_claims_without_fork() {
+async fn stopped_validator_catches_up_across_claims_without_fork() {
     use iota_types::{
         error::{IotaError, UserInputError},
         messages_grpc::TxStatusUpdate,
@@ -2498,7 +2532,8 @@ async fn test_stopped_validator_catches_up_across_claims_without_fork() {
     // Every later seed is claimed after the stop.
     let seed_at_stop = current_seed.load(Ordering::SeqCst);
     sleep(Duration::from_secs(10)).await;
-    // Wait until the traffic has gone through two more seeds.
+    // Wait until the traffic has finished the two seeds after the one at the
+    // stop.
     timeout(Duration::from_secs(120), async {
         while current_seed.load(Ordering::SeqCst) < seed_at_stop + 3 {
             sleep(Duration::from_millis(100)).await;
@@ -2512,9 +2547,10 @@ async fn test_stopped_validator_catches_up_across_claims_without_fork() {
     assert_validators_reach_the_same_checkpoints(&test_cluster).await;
     assert_one_account_per_address(&test_cluster, &claimed);
 
-    let seed = *claimed
+    let seed = claimed
         .iter()
-        .find(|seed| (seed_at_stop + 1..seed_at_restart).contains(*seed))
+        .map(|claimed| claimed.seed)
+        .find(|seed| (seed_at_stop + 1..seed_at_restart).contains(seed))
         .expect("an address must be claimed while the validator is stopped");
     let keypair = claim_traffic_key(seed);
     let address = address_of(&keypair);
@@ -2548,18 +2584,24 @@ async fn test_stopped_validator_catches_up_across_claims_without_fork() {
 /// then restarted with the delay still in place. Every validator must reach
 /// the same checkpoints, with one account at each claimed address.
 #[sim_test]
-async fn test_execution_stall_on_one_validator_under_claims_does_not_fork() {
+async fn execution_stall_on_one_validator_under_claims_does_not_fork() {
     telemetry_subscribers::init_for_testing();
     let _guard = enable_claim_account();
     let test_cluster = build_cluster(600_000).await;
     let stalled = test_cluster.get_validator_pubkeys()[2];
-    let stalled_sim_id = sim_node_id(&test_cluster, &stalled);
+    // A restarted node runs under a new simulator node id.
+    let stalled_sim_id = Arc::new(Mutex::new(sim_node_id(&test_cluster, &stalled)));
     let stall = Arc::new(AtomicBool::new(true));
+    let delays = Arc::new(AtomicUsize::new(0));
     {
-        let stall = stall.clone();
+        let (stalled_sim_id, stall, delays) =
+            (stalled_sim_id.clone(), stall.clone(), delays.clone());
         register_fail_point_async("transaction_execution_delay", move || {
-            let stall = iota_simulator::current_simnode_id() == stalled_sim_id
+            let stall = iota_simulator::current_simnode_id() == *stalled_sim_id.lock().unwrap()
                 && stall.load(Ordering::SeqCst);
+            if stall {
+                delays.fetch_add(1, Ordering::SeqCst);
+            }
             async move {
                 if stall {
                     let delay = Uniform::new(0, 1_000).unwrap().sample(&mut rand::rng());
@@ -2573,24 +2615,34 @@ async fn test_execution_stall_on_one_validator_under_claims_does_not_fork() {
 
     sleep(Duration::from_secs(10)).await;
     assert_validators_reach_the_same_checkpoints(&test_cluster).await;
+    assert!(
+        delays.load(Ordering::SeqCst) > 0,
+        "the validator must be delayed"
+    );
     test_cluster.stop_node(&stalled);
     sleep(Duration::from_secs(5)).await;
     test_cluster.start_node(&stalled).await;
+    *stalled_sim_id.lock().unwrap() = sim_node_id(&test_cluster, &stalled);
+    let delays_at_restart = delays.load(Ordering::SeqCst);
     sleep(Duration::from_secs(5)).await;
 
     stall.store(false, Ordering::SeqCst);
+    assert!(
+        delays.load(Ordering::SeqCst) > delays_at_restart,
+        "the restarted validator must be delayed"
+    );
     let claimed = stop_claim_traffic(traffic, &stop).await;
     assert_validators_reach_the_same_checkpoints(&test_cluster).await;
     assert_one_account_per_address(&test_cluster, &claimed);
     clear_fail_point("transaction_execution_delay");
 }
 
-/// Claims across two epoch changes, with one validator stopped across the
-/// first. Every validator must reach the same checkpoints, with one account
+/// Claims across three epoch changes, with one validator stopped across the
+/// second. Every validator must reach the same checkpoints, with one account
 /// at each claimed address, and a claim of an address claimed in an earlier
 /// epoch is refused.
 #[sim_test]
-async fn test_claims_around_an_epoch_change_keep_one_account_per_address() {
+async fn claims_around_an_epoch_change_keep_one_account_per_address() {
     telemetry_subscribers::init_for_testing();
     let _guard = enable_claim_account();
     let test_cluster = build_cluster(15_000).await;
@@ -2608,7 +2660,7 @@ async fn test_claims_around_an_epoch_change_keep_one_account_per_address() {
     let claimed = stop_claim_traffic(traffic, &stop).await;
     assert_validators_reach_the_same_checkpoints(&test_cluster).await;
     assert_one_account_per_address(&test_cluster, &claimed);
-    let keypair = claim_traffic_key(claimed[0]);
+    let keypair = claim_traffic_key(claimed[0].seed);
     let rgp = test_cluster.get_reference_gas_price().await;
     let gas = test_cluster
         .fund_address_and_return_gas(rgp, Some(20_000_000_000), address_of(&keypair))

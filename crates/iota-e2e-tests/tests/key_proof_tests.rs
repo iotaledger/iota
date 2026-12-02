@@ -442,43 +442,7 @@ async fn simulation_without_gas_coins_reads_the_nonce_of_the_mock_gas_coin() {
 #[cfg(msim)]
 #[sim_test]
 async fn claim_account_needs_no_key_proof() {
-    let _guard = enable_claim_account();
-    let test_cluster = TestClusterBuilder::new().build().await;
-    let owner = test_cluster.get_address_0();
-    let keypair = test_cluster
-        .wallet
-        .config()
-        .keystore()
-        .get_key(&owner)
-        .unwrap()
-        .as_keypair()
-        .unwrap()
-        .clone();
-    let public_key = keypair.public_key();
-    let claim = SmartAccountClaim {
-        public_key_scheme: public_key.scheme().to_u8(),
-        public_key_raw_bytes: public_key.as_ref().to_vec(),
-    };
-
-    let rgp = test_cluster.get_reference_gas_price().await;
-    let gas = test_cluster
-        .fund_address_and_return_gas(rgp, Some(20_000_000_000), owner)
-        .await;
-    let tx = Transaction::new(
-        TransactionKind::new_claim_account(ClaimAccountTransaction::new_smart_account(claim)),
-        owner,
-        gas,
-        rgp * TEST_ONLY_GAS_UNIT_FOR_HEAVY_COMPUTATION_STORAGE,
-        rgp,
-    );
-    let effects = test_cluster.sign_and_execute_transaction(&tx).await;
-
-    send_from_account(
-        &test_cluster,
-        created_account(&effects),
-        &KeyHolder::Keypair(keypair),
-    )
-    .await;
+    claim_account_and_send_from_it(KeyHolder::ed25519(29)).await;
 }
 
 /// `ClaimAccount` of a Secp256k1 address, signed by its key: the claim

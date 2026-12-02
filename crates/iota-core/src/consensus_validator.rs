@@ -1289,7 +1289,8 @@ mod tests {
         let (_, _, validator) = self_identifier_fixture(None).await;
         let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
         let (_, other_key): (_, AccountPrivateKey) = get_key_pair();
-        let claim = SmartAccountClaim::new(&PublicKey::Ed25519(other_key.public_key()));
+        let other_key = PublicKey::Ed25519(other_key.public_key());
+        let claim = SmartAccountClaim::new(&other_key);
         let transaction = Transaction::new(
             TransactionKind::new_claim_account(ClaimAccountTransaction::new_smart_account(claim)),
             sender,
@@ -1298,13 +1299,18 @@ mod tests {
             1,
         );
         let mismatched = to_sender_signed_transaction(transaction, &sender_key);
-        assert!(matches!(
+        assert_eq!(
             mismatched
                 .data()
                 .transaction()
                 .validity_check(validator.epoch_store.protocol_config()),
-            Err(iota_types::error::UserInputError::IncorrectUserSignature { .. })
-        ));
+            Err(iota_types::error::UserInputError::IncorrectUserSignature {
+                error: format!(
+                    "claimed public key derives {} but the sender is {sender}",
+                    other_key.derive_address()
+                ),
+            })
+        );
 
         validator
             .validate_transactions(vec![user_transaction(mismatched)])
