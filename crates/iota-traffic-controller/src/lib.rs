@@ -909,8 +909,9 @@ fn set_policy_config_metrics(
 }
 
 /// `policy_config` with each threshold that the node clamps at start clamped
-/// as the node clamps it: the `client-threshold` and the
-/// `proxied-client-threshold` of a `freq-threshold` policy, to 10^9.
+/// as the node clamps it: the `client-threshold`, the
+/// `proxied-client-threshold`, the `response-items-threshold` and the
+/// `rendered-fields-threshold` of a `freq-threshold` policy, to 10^9.
 pub fn with_thresholds_clamped(policy_config: &PolicyConfig) -> PolicyConfig {
     let mut policy_config = policy_config.clone();
     for policy_type in [
@@ -919,9 +920,14 @@ pub fn with_thresholds_clamped(policy_config: &PolicyConfig) -> PolicyConfig {
     ] {
         if let PolicyType::FreqThreshold(config) = policy_type {
             for threshold in [
-                &mut config.client_threshold,
-                &mut config.proxied_client_threshold,
-            ] {
+                Some(&mut config.client_threshold),
+                Some(&mut config.proxied_client_threshold),
+                config.response_items_threshold.as_mut(),
+                config.rendered_fields_threshold.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 *threshold = (*threshold).min(MAX_CLIENT_THRESHOLD);
             }
         }
@@ -5378,12 +5384,28 @@ mod tests {
                 burst_secs: 5,
             })
         };
-        let policy_config = PolicyConfig {
+        let mut policy_config = PolicyConfig {
             spam_policy_type: high(5_000_000_000),
             error_policy_type: high(MAX_CLIENT_THRESHOLD - 1),
             ..Default::default()
         };
+        let PolicyType::FreqThreshold(spam) = &mut policy_config.spam_policy_type else {
+            unreachable!("the spam policy is freq-threshold");
+        };
+        spam.response_items_threshold = Some(5_000_000_000);
+        spam.rendered_fields_threshold = Some(MAX_CLIENT_THRESHOLD - 1);
         let clamped = with_thresholds_clamped(&policy_config);
+        let count_thresholds = |policy_type: &PolicyType| match policy_type {
+            PolicyType::FreqThreshold(config) => (
+                config.response_items_threshold,
+                config.rendered_fields_threshold,
+            ),
+            _ => panic!("the policies of the test are freq-threshold"),
+        };
+        assert_eq!(
+            count_thresholds(&clamped.spam_policy_type),
+            (Some(MAX_CLIENT_THRESHOLD), Some(MAX_CLIENT_THRESHOLD - 1))
+        );
         let thresholds = |policy_type: &PolicyType| match policy_type {
             PolicyType::FreqThreshold(config) => {
                 (config.client_threshold, config.proxied_client_threshold)
@@ -5402,6 +5424,10 @@ mod tests {
         assert_eq!(
             thresholds(&node.spam_policy_type).0,
             thresholds(&clamped.spam_policy_type).0
+        );
+        assert_eq!(
+            count_thresholds(&node.spam_policy_type),
+            count_thresholds(&clamped.spam_policy_type)
         );
         let test_policy = PolicyConfig {
             spam_policy_type: PolicyType::TestNConnIP(5_000_000_000),
