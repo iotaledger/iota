@@ -14,8 +14,7 @@ use async_graphql::{
     Name, Pos, Positioned, Response, ServerError, ServerResult, Variables,
     extensions::{Extension, ExtensionContext, ExtensionFactory, NextParseQuery, NextRequest},
     parser::types::{
-        DocumentOperations, ExecutableDocument, Field, FragmentDefinition, OperationDefinition,
-        Selection,
+        ExecutableDocument, Field, FragmentDefinition, OperationDefinition, Selection,
     },
     value,
 };
@@ -817,19 +816,6 @@ impl Extension for QueryLimitsCheckerExt {
 
         // Document layout of the query
         let doc = next.run(ctx, query, variables).await?;
-
-        // If the query is pure introspection, we don't need to check the limits. Pure
-        // introspection queries are queries that only have one operation with
-        // one field and that field is a `__schema` query
-        if let DocumentOperations::Single(op) = &doc.operations {
-            if let [field] = &op.node.selection_set.node.items[..] {
-                if let Selection::Field(f) = &field.node {
-                    if f.node.name.node == "__schema" {
-                        return Ok(doc);
-                    }
-                }
-            }
-        }
 
         let mut traversal =
             LimitsTraversal::new(*payload_size, &reporter, &doc.fragments, variables);
