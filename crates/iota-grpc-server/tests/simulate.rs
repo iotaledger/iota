@@ -591,7 +591,11 @@ async fn simulations_over_the_gas_limit_are_refused() {
     let retry_secs: i64 = refusal
         .message
         .strip_prefix("simulation gas limit reached, retry in ")
-        .and_then(|rest| rest.strip_suffix('s'))
+        .and_then(|rest| {
+            rest.strip_suffix(
+                "s, or earlier if simulations that share this gas balance are still running",
+            )
+        })
         .and_then(|secs| secs.parse().ok())
         .unwrap_or_else(|| panic!("no retry time in {:?}", refusal.message));
     // The client can read the same retry time without parsing the message.
