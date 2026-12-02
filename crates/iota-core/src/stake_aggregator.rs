@@ -12,7 +12,9 @@ use iota_sdk_types::crypto::Intent;
 use iota_types::{
     base_types::{AuthorityName, ConciseableName},
     committee::{Committee, CommitteeTrait, StakeUnit},
-    crypto::{AuthorityQuorumSignInfo, AuthoritySignInfo, AuthoritySignInfoTrait},
+    crypto::{
+        AuthorityQuorumSignInfo, AuthoritySignInfo, AuthoritySignInfoTrait, to_fastcrypto_signature,
+    },
     error::{IotaError, IotaResult},
     message_envelope::{Envelope, Message},
 };
@@ -137,6 +139,11 @@ impl<const STRENGTH: bool> StakeAggregator<AuthoritySignInfo, STRENGTH> {
                     actual_epoch: sig.epoch,
                 },
             };
+        }
+        // A signature that is not a curve point would make every aggregation of
+        // this quorum fail, so it is rejected before it is counted.
+        if let Err(error) = to_fastcrypto_signature(&sig.signature) {
+            return InsertResult::Failed { error };
         }
         match self.insert_generic(sig.authority, sig) {
             InsertResult::QuorumReached(_) => {
@@ -357,7 +364,10 @@ mod stake_aggregator_insert_tests {
     use iota_types::{
         base_types::AuthorityName,
         committee::Committee,
-        crypto::{AuthorityKeyPair, AuthoritySignInfo, random_committee_key_pairs_of_size},
+        crypto::{
+            AuthorityKeyPair, AuthoritySignInfo, AuthoritySignature,
+            random_committee_key_pairs_of_size,
+        },
         message_envelope::{Envelope, Message},
     };
     use serde::Serialize;
@@ -446,7 +456,7 @@ mod stake_aggregator_insert_tests {
     fn committee_with_weights(weights: &[u64]) -> (Arc<Committee>, Vec<Member>) {
         let mut members: Vec<Member> = random_committee_key_pairs_of_size(weights.len())
             .into_iter()
-            .map(|key| (AuthorityName::from(key.public()), key))
+            .map(|key| (AuthorityName::from(&key), key))
             .collect();
         members.sort_by_key(|(name, _)| *name);
         let voting_rights = members
@@ -579,5 +589,24 @@ mod stake_aggregator_insert_tests {
             assert_eq!(agg.total_votes(), expected);
             assert!(!agg.quorum_unreachable());
         }
+    }
+
+    #[test]
+    fn test_sig_that_is_not_a_curve_point_is_rejected() {
+        let (committee, key_pairs) = Committee::new_simple_test_committee_of_size(4);
+        let mut agg: StakeAggregator<AuthoritySignInfo, true> =
+            StakeAggregator::new(Arc::new(committee));
+
+        let envelope = Envelope::new_from_data_and_sig(
+            TestMessage {
+                value: "real".to_string(),
+            },
+            AuthoritySignInfo {
+                epoch: 0,
+                authority: (&key_pairs[0]).into(),
+                signature: AuthoritySignature::new([0xff; AuthoritySignature::LENGTH]),
+            },
+        );
+        assert!(matches!(agg.insert(envelope), InsertResult::Failed { .. }));
     }
 }
