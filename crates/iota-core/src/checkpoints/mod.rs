@@ -51,8 +51,8 @@ use iota_types::{
     messages_checkpoint::{
         CertifiedCheckpointSummary, CheckpointContentsExt, CheckpointRequest, CheckpointResponse,
         CheckpointSequenceNumber, CheckpointSignatureMessage, CheckpointSummaryExt,
-        CheckpointSummaryResponse, CheckpointTimestamp, FullCheckpointContents,
-        SignedCheckpointSummary, TrustedCheckpoint, VerifiedCheckpoint, VerifiedCheckpointContents,
+        CheckpointSummaryResponse, CheckpointTimestamp, FullCheckpointContents, TrustedCheckpoint,
+        VerifiedCheckpoint, VerifiedCheckpointContents,
     },
     messages_consensus::ConsensusTransactionKey,
     storage::EpochInfoV2,
@@ -1640,6 +1640,8 @@ pub struct CheckpointSignatureAggregator {
     other_digest_by_signer: HashMap<AuthorityName, CheckpointDigest>,
     /// Whether this aggregator already reported a split brain.
     split_brain_reported: bool,
+    /// The other summary that already reached a quorum, if any.
+    remote_fork_digest: Option<CheckpointDigest>,
     store: Arc<CheckpointStore>,
     state: Arc<AuthorityState>,
     metrics: Arc<CheckpointMetrics>,
@@ -2948,6 +2950,7 @@ impl CheckpointAggregator {
                     ),
                     other_digest_by_signer: HashMap::new(),
                     split_brain_reported: false,
+                    remote_fork_digest: None,
                     store: self.store.clone(),
                     state: self.state.clone(),
                     metrics: self.metrics.clone(),
@@ -3043,8 +3046,12 @@ impl CheckpointSignatureAggregator {
         data: CheckpointSignatureMessage,
     ) -> Result<AuthorityStrongQuorumSignInfo, ()> {
         let their_digest = *data.summary.digest();
-        let (_, signature) = data.summary.into_data_and_sig();
-        let author = signature.authority;
+        let author = data.summary.auth_sig().authority;
+        // Another signature of an already reported summary would only
+        // aggregate and verify the quorum again.
+        if self.remote_fork_digest == Some(their_digest) {
+            return Err(());
+        }
         // A validator that signs many summaries of one checkpoint must not
         // make this node aggregate them all. Its signature of the local
         // summary always counts, so it can still help certify. A dropped
@@ -3067,9 +3074,9 @@ impl CheckpointSignatureAggregator {
             );
             return Err(());
         }
-        let envelope =
-            SignedCheckpointSummary::new_from_data_and_sig(self.summary.clone(), signature);
-        let result = self.signatures_by_digest.insert(their_digest, envelope);
+        // The signature stays with the summary its signer signed, so that a
+        // quorum on another summary than the local one verifies and is found.
+        let result = self.signatures_by_digest.insert(their_digest, data.summary);
         if their_digest != self.digest && !matches!(result, InsertResult::Failed { .. }) {
             self.other_digest_by_signer
                 .entry(author)
@@ -3099,13 +3106,14 @@ impl CheckpointSignatureAggregator {
                 // we do verify the signature so we know that the author signed
                 // the message at some point.
                 if their_digest != self.digest {
+                    self.remote_fork_digest = Some(their_digest);
                     self.metrics.remote_checkpoint_forks.inc();
-                    warn!(
+                    error!(
                         checkpoint_seq = self.summary.sequence_number,
-                        "Validator {:?} has mismatching checkpoint digest {}, we have digest {}",
-                        author.concise(),
+                        "A quorum of validators signed checkpoint digest {}, this node has digest {}. Validator {:?} completed the quorum",
                         their_digest,
-                        self.digest
+                        self.digest,
+                        author.concise()
                     );
                     return Err(());
                 }
@@ -4110,8 +4118,8 @@ mod tests {
         );
     }
 
-    /// Validator 0 of a four-member committee under the P-COOL flow, with
-    /// checkpoint 0 built and its own signature of it submitted and stored.
+    /// Validator 0 of a committee under the P-COOL flow, with checkpoint 0
+    /// built and its own signature of it submitted and stored.
     struct ValidatorWithBuiltCheckpoint {
         network_config: iota_swarm_config::network_config::NetworkConfig,
         state: Arc<AuthorityState>,
@@ -4126,10 +4134,19 @@ mod tests {
         _kept_alive: Box<dyn std::any::Any>,
     }
 
+    /// [`ValidatorWithBuiltCheckpoint`] in a committee of four members.
     async fn validator_with_built_checkpoint() -> ValidatorWithBuiltCheckpoint {
+        validator_with_built_checkpoint_in_committee_of(4).await
+    }
+
+    /// As [`validator_with_built_checkpoint`], in a committee of
+    /// `committee_size` members.
+    async fn validator_with_built_checkpoint_in_committee_of(
+        committee_size: usize,
+    ) -> ValidatorWithBuiltCheckpoint {
         let network_config =
             iota_swarm_config::network_config_builder::ConfigBuilder::new_with_temp_dir()
-                .committee_size(std::num::NonZeroUsize::new(4).unwrap())
+                .committee_size(std::num::NonZeroUsize::new(committee_size).unwrap())
                 .build();
         let state = TestAuthorityBuilder::new()
             .with_network_config(&network_config, 0)
@@ -4440,6 +4457,50 @@ mod tests {
         assert_eq!(certified.len(), 1);
         assert_eq!(certified[0].digest(), &summary.digest());
         assert_eq!(conflicting_signatures(&validator, 1), 2);
+    }
+
+    /// A quorum of the other members signs another summary of the checkpoint
+    /// than the one this validator built. Their signatures are verified against
+    /// the summary they signed, so they stay, and the remote fork is counted
+    /// once. A further signature of that summary is not aggregated.
+    #[tokio::test]
+    async fn quorum_on_another_summary_is_counted_as_a_remote_fork() {
+        let mut validator = validator_with_built_checkpoint_in_committee_of(7).await;
+        let summary = validator.summary.clone();
+        let other = other_summaries(&summary, 1).remove(0);
+        let remote_forks = |validator: &ValidatorWithBuiltCheckpoint| {
+            validator.aggregator.metrics.remote_checkpoint_forks.get()
+        };
+        let signers_of_other = |validator: &ValidatorWithBuiltCheckpoint| {
+            let current = validator.aggregator.current.as_ref().unwrap();
+            current.signatures_by_digest.get_all_unique_values()[&other.digest()]
+                .0
+                .len()
+        };
+
+        // Four of seven members are below the quorum.
+        for signer in 1..=4 {
+            verify_block_of_checkpoint_signatures(&validator, signer, std::slice::from_ref(&other));
+        }
+        assert!(validator.aggregator.run_inner().unwrap().is_empty());
+        assert_eq!(remote_forks(&validator), 0);
+        assert_eq!(signers_of_other(&validator), 4);
+
+        // The fifth reaches it, and the sixth is skipped.
+        for signer in [5, 6] {
+            verify_block_of_checkpoint_signatures(&validator, signer, std::slice::from_ref(&other));
+            assert!(validator.aggregator.run_inner().unwrap().is_empty());
+            assert_eq!(remote_forks(&validator), 1);
+            assert_eq!(signers_of_other(&validator), 5);
+        }
+        assert!(
+            !validator
+                .aggregator
+                .current
+                .as_ref()
+                .unwrap()
+                .split_brain_reported
+        );
     }
 
     /// The fork diagnostics ask a validator that signed another summary for
