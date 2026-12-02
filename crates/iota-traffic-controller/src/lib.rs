@@ -1208,7 +1208,10 @@ mod tests {
         assert!((95..=100).contains(&retry_after_secs), "{retry_after_secs}");
         assert_eq!(
             refusal.to_string(),
-            format!("simulation gas limit reached, retry in {retry_after_secs}s")
+            format!(
+                "simulation gas limit reached, retry in {retry_after_secs}s, or earlier if \
+                 simulations that share this gas balance are still running"
+            )
         );
     }
 

@@ -81,7 +81,8 @@ impl std::fmt::Display for SimulationGasRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "simulation gas limit reached, retry in {}s",
+            "simulation gas limit reached, retry in {}s, or earlier if simulations that share \
+             this gas balance are still running",
             self.retry_after.as_secs()
         )
     }
