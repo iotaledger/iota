@@ -4422,7 +4422,7 @@ mod tests {
                         summary.epoch,
                         summary.clone(),
                         key,
-                        key.public().into(),
+                        key.into(),
                     ),
                 };
                 bcs::to_bytes(&ConsensusTransaction::new_checkpoint_signature_message(
@@ -4456,7 +4456,6 @@ mod tests {
     fn conflicting_signatures(validator: &ValidatorWithBuiltCheckpoint, signer: usize) -> u64 {
         let name: AuthorityName = validator.network_config.validator_configs()[signer]
             .authority_key_pair()
-            .public()
             .into();
         validator
             .aggregator
@@ -4560,7 +4559,7 @@ mod tests {
         let validator = validator_with_built_checkpoint().await;
         let summary = validator.summary.clone();
         let peer_config = &validator.network_config.validator_configs()[1];
-        let peer: AuthorityName = peer_config.authority_key_pair().public().into();
+        let peer: AuthorityName = peer_config.authority_key_pair().into();
         let peer_weight = validator.epoch_store.committee().weight(&peer);
         let peer_summary = &other_summaries(&summary, 1)[0];
 
