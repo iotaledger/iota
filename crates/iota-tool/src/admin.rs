@@ -1811,6 +1811,31 @@ mod tests {
     }
 
     #[test]
+    fn a_blocklist_with_a_reason_of_a_later_node_shows_it_as_unknown() {
+        let blocklist: BlockedClients = serde_json::from_str(
+            r#"{"clients": [{"client": "203.0.113.10", "proxied": false,
+                "reason": "a-later-reason", "seconds_left": 30}], "omitted": 0}"#,
+        )
+        .expect("the tool reads a reason that it does not know");
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+        print_blocklist(
+            &blocklist,
+            &mut Output {
+                out: &mut out,
+                notes: &mut notes,
+                json: false,
+            },
+        )
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let row = out
+            .lines()
+            .find(|line| line.contains("203.0.113.10"))
+            .unwrap_or_else(|| panic!("no row of the client: {out}"));
+        assert!(row.contains(" unknown "), "{row}");
+    }
+
+    #[test]
     fn the_gas_balances_name_the_client_and_count_the_entries_left_out() {
         let balances = SimulationGasBalances {
             balances: vec![ClientGasBalance {
