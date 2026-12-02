@@ -35,7 +35,8 @@ use iota_grpc_types::{
     v1::{
         ledger_service::{GetServiceInfoRequest, ledger_service_client::LedgerServiceClient},
         transaction_execution_service::{
-            ViewFunctionCallItem, ViewFunctionCallsRequest, simulate_transaction_result,
+            SimulateTransactionsResponse, ViewFunctionCallItem, ViewFunctionCallsRequest,
+            simulate_transaction_result,
             transaction_execution_service_client::TransactionExecutionServiceClient,
             view_function_call_result,
         },
@@ -323,7 +324,12 @@ async fn simulate(
     n: usize,
 ) -> Result<Vec<Code>, tonic::Status> {
     let response = client.simulate_transactions(simulate_request(n)).await?;
-    Ok(response
+    Ok(item_codes(response))
+}
+
+/// The status codes of the items of the answer to a simulation batch.
+fn item_codes(response: tonic::Response<SimulateTransactionsResponse>) -> Vec<Code> {
+    response
         .into_inner()
         .transaction_results
         .into_iter()
@@ -331,7 +337,7 @@ async fn simulate(
             Some(simulate_transaction_result::Result::Error(error)) => Code::from(error.code),
             _ => Code::Ok,
         })
-        .collect())
+        .collect()
 }
 
 /// Simulates one transaction that the server refuses, and returns the status
@@ -693,6 +699,48 @@ async fn simulations_over_the_gas_limit_are_refused() {
         .await
         .expect_err("the mock store has no checkpoints");
     assert_eq!(status.code(), Code::Internal, "{status:?}");
+}
+
+/// The policies charge nobody for a request whose client IP the node cannot
+/// resolve, so the gas limit does not either: such requests are served past
+/// any balance, and are charged nothing, also after the balance of a client
+/// that the node resolves is used up.
+#[tokio::test]
+async fn a_client_with_no_resolved_address_has_no_simulation_gas_limit() {
+    // Each simulation is charged the whole balance of its client.
+    let executor = Arc::new(SimulationExecutor::costing(10 * MAX_COMPUTATION, 10));
+    let traffic_controller = Arc::new(TrafficController::init_for_test(PolicyConfig {
+        simulation_gas_limit: Some(SimulationGasLimitConfig {
+            gas_per_sec: 1,
+            burst_gas: MAX_COMPUTATION,
+        }),
+        dry_run: false,
+        ..Default::default()
+    }));
+    traffic_controller.set_max_simulation_computation(MAX_COMPUTATION);
+    let (handle, _reader) = start_test_server_with_traffic_controller(
+        Arc::new(MockGrpcStateReader::default()),
+        traffic_controller,
+        Some(executor.clone()),
+        ClientIdSource::XForwardedFor(1),
+    )
+    .await;
+    let mut client = connect_client(&handle).await;
+
+    let mut named = tonic::Request::new(simulate_request(3));
+    named
+        .metadata_mut()
+        .insert("x-forwarded-for", "198.51.100.7".parse().unwrap());
+    assert_eq!(
+        item_codes(client.simulate_transactions(named).await.unwrap()),
+        [Code::Ok, Code::ResourceExhausted, Code::ResourceExhausted]
+    );
+    // Without the header the node resolves no client.
+    assert_eq!(
+        simulate(&mut client, 3).await.unwrap(),
+        [Code::Ok, Code::Ok, Code::Ok]
+    );
+    assert_eq!(executor.threads.lock().unwrap().len(), 4);
 }
 
 /// A simulation that panics gives back the gas it reserved, and the server
