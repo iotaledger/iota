@@ -3694,8 +3694,8 @@ type ServiceConfig {
 	"""
 	maxTypeArgumentWidth: Int!
 	"""
-	Maximum number of structs that need to be processed when calculating the
-	layout of a single Move Type.
+	Maximum number of datatypes processed and nodes in each type tag during
+	resolution.
 	"""
 	maxTypeNodes: Int!
 	"""
@@ -3703,6 +3703,11 @@ type ServiceConfig {
 	a single Move Type.
 	"""
 	maxMoveValueDepth: Int!
+	"""
+	Maximum cumulative number of layout and type-tag nodes constructed or
+	copied.
+	"""
+	maxTypeResolutionWork: Int!
 	"""
 	Maximum number of transaction ids that can be passed to a
 	`TransactionBlockFilter`.
