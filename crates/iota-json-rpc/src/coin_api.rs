@@ -673,7 +673,6 @@ mod tests {
         }
     }
 
-    /// Pairs a coin with the cursor naming it, the way the store returns it.
     /// A page of `coins`, followed by another one when `has_next_page`.
     fn page(coins: Vec<Coin>, has_next_page: bool) -> CoinPage {
         let next_cursor = has_next_page
