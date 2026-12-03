@@ -118,6 +118,28 @@ A call that passes validation but fails during execution (for example, a view th
 }
 ```
 
+A node can limit how much each client asks of it, and refuse a call for now. The node counts by IP address, so all callers behind one address share these limits. It answers with the error code -32009 in two forms:
+
+- `Too many requests`, with no `data`: the node refuses every request of your client for a while. The client sent too many requests or caused too many errors, or the operator blocked it. Back off: wait before you retry, and wait longer after each new refusal. A refusal by a rule of the operator does not end when you wait.
+- A refusal of a simulation: `iota_view`, `iota_dryRunTransactionBlock` and `iota_devInspectTransactionBlock` share one gas balance for each client. `data.reason` is `simulation_gas_limit_reached`, and `data.retry_after_secs` gives the seconds to wait. The message gives the same time. The node still serves the other requests of your client.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "error": {
+    "code": -32009,
+    "message": "too many simulations, retry in 5s, or earlier if your other simulations are still running",
+    "data": {
+      "reason": "simulation_gas_limit_reached",
+      "retry_after_secs": 5
+    }
+  }
+}
+```
+
+The simulations of one client share the gas balance also when they run at the same time. While a simulation runs, it holds the gas of a whole transaction. When it ends, it gives back what it did not use. So many simulations at once can be refused, although each one uses little gas. Run fewer of them at once, or retry when your other simulations end. The TypeScript SDK keeps the code and the message of the error, but not `data`, so read the retry time from the message there.
+
 ## Call over GraphQL
 
 The [GraphQL API](../../references/iota-graphql.mdx) exposes the same call as the `moveViewCall` query, with the same arguments and value encoding.
