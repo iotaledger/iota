@@ -6466,6 +6466,7 @@ dependencies = [
  "iota-transactional-test-runner",
  "msim",
  "tokio",
+ "typed-store",
 ]
 
 [[package]]
