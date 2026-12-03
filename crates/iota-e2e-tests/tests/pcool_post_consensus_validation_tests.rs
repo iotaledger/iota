@@ -20,7 +20,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -2192,4 +2192,483 @@ async fn test_drop_at_the_commit_fails_fast_through_the_fullnode() {
         "the drop took {:?} to reach the client",
         started.elapsed()
     );
+}
+
+// ---------------------------------------------------------------------------
+// ClaimAccount under crashes, catch-up and epoch changes
+// ---------------------------------------------------------------------------
+
+/// Turns on `enable_claim_account_transaction`, which no protocol version
+/// enables yet, with the bounds on a claim's cost that it needs.
+fn enable_claim_account() -> iota_protocol_config::OverrideGuard {
+    ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.enable_claim_account_for_testing();
+        config
+    })
+}
+
+/// The Ed25519 key, drawn from `seed`, of an address the claim traffic
+/// claims.
+fn claim_traffic_key(seed: u32) -> iota_sdk_crypto::simple::SimpleKeypair {
+    use rand::SeedableRng;
+
+    let mut bytes = [0xC1; 32];
+    bytes[..4].copy_from_slice(&seed.to_le_bytes());
+    iota_sdk_crypto::simple::SimpleKeypair::from(
+        iota_sdk_crypto::ed25519::Ed25519PrivateKey::random_with(rand::rngs::StdRng::from_seed(
+            bytes,
+        )),
+    )
+}
+
+fn address_of(keypair: &iota_sdk_crypto::simple::SimpleKeypair) -> Address {
+    Address::from(&keypair.public_key())
+}
+
+/// `tx` signed by `keypair`.
+fn signed(
+    tx: &Transaction,
+    keypair: &iota_sdk_crypto::simple::SimpleKeypair,
+) -> iota_types::transaction::TransactionEnvelope {
+    use iota_sdk_crypto::Signer;
+
+    let signature: iota_sdk_types::SimpleSignature = keypair.sign(&tx.signing_digest());
+    iota_types::transaction::TransactionEnvelope::from_user_sig_data(
+        tx.clone(),
+        vec![iota_sdk_types::UserSignature::Simple(signature)],
+    )
+}
+
+/// A `ClaimAccount` of `keypair`'s address paid with `gas`, unsigned.
+fn claim_of(
+    keypair: &iota_sdk_crypto::simple::SimpleKeypair,
+    gas: ObjectReference,
+    gas_price: u64,
+) -> Transaction {
+    use iota_sdk_types::{ClaimAccountTransaction, SmartAccountClaim, TransactionKind};
+    use iota_types::transaction::TransactionAPI;
+
+    Transaction::new(
+        TransactionKind::new_claim_account(ClaimAccountTransaction::new_smart_account(
+            SmartAccountClaim::new(&keypair.public_key()),
+        )),
+        address_of(keypair),
+        gas,
+        gas_price * iota_types::transaction::TEST_ONLY_GAS_UNIT_FOR_HEAVY_COMPUTATION_STORAGE,
+        gas_price,
+    )
+}
+
+/// Until `stop` is set, claims fresh addresses. Each one gets three gas coins,
+/// and then two claims of it and a plain-signed transfer of it are submitted
+/// at once, each to its own validator, so that no validator's soft locks
+/// refuse one of them for another: commits carry second claims and plain
+/// signatures racing claims, which post-consensus validation must decide the
+/// same way on every validator. `current_seed` holds the seed of the address
+/// being claimed. Returns the addresses claimed, and how many claims a
+/// validator reported as dropped at a commit with `AccountAlreadyExplicit`.
+fn spawn_claim_traffic(
+    test_cluster: Arc<TestCluster>,
+    stop: Arc<AtomicBool>,
+    current_seed: Arc<AtomicU32>,
+) -> JoinHandle<(Vec<ClaimedAddress>, usize)> {
+    use iota_types::{
+        error::{IotaError, UserInputError},
+        messages_grpc::TxStatusUpdate,
+        transaction::TransactionAPI,
+    };
+
+    tokio::spawn(async move {
+        let rgp = test_cluster.get_reference_gas_price().await;
+        let validators = test_cluster.get_validator_pubkeys();
+        let mut claimed = vec![];
+        let mut dropped_claims = 0;
+        for seed in 0.. {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            current_seed.store(seed, Ordering::SeqCst);
+            let keypair = claim_traffic_key(seed);
+            let address = address_of(&keypair);
+            let mut coins = vec![];
+            for _ in 0..3 {
+                coins.push(
+                    test_cluster
+                        .fund_address_and_return_gas(rgp, Some(20_000_000_000), address)
+                        .await,
+                );
+            }
+            let mut second = claim_of(&keypair, coins[1], rgp);
+            second.gas_data_mut().budget += 1;
+            let claims =
+                [claim_of(&keypair, coins[0], rgp), second].map(|tx| signed(&tx, &keypair));
+            let transfer = TestTransactionBuilder::new(address, coins[2], rgp)
+                .transfer_iota(Some(1), dbg_addr(2))
+                .build();
+            let [first_to, second_to, transfer_to] =
+                [0, 1, 2].map(|offset| validators[(seed as usize + offset) % validators.len()]);
+            let (first_answer, second_answer, _) = tokio::join!(
+                submit_to(&test_cluster, &first_to, claims[0].clone()),
+                submit_to(&test_cluster, &second_to, claims[1].clone()),
+                submit_to(&test_cluster, &transfer_to, signed(&transfer, &keypair)),
+            );
+            let account_created = timeout(Duration::from_secs(30), async {
+                while test_cluster
+                    .get_object_from_fullnode_store(&ObjectId::from(address))
+                    .await
+                    .is_none()
+                {
+                    sleep(Duration::from_millis(200)).await;
+                }
+            })
+            .await
+            .is_ok();
+            if !account_created {
+                continue;
+            }
+            claimed.push(ClaimedAddress {
+                seed,
+                claims: [*claims[0].digest(), *claims[1].digest()],
+                gas: [coins[0], coins[1]],
+            });
+            let already_explicit: IotaError =
+                UserInputError::AccountAlreadyExplicit { address }.into();
+            for (validator, claim, answer) in [
+                (first_to, &claims[0], first_answer),
+                (second_to, &claims[1], second_answer),
+            ] {
+                if !matches!(answer, Some(TxStatusUpdate::Submitted)) {
+                    continue;
+                }
+                if matches!(
+                    status_of(&test_cluster, &validator, *claim.digest()).await,
+                    Some(TxStatusUpdate::Rejected { error }) if error == already_explicit
+                ) {
+                    dropped_claims += 1;
+                }
+            }
+        }
+        (claimed, dropped_claims)
+    })
+}
+
+/// Submits `transaction` to `validator` and returns its answer; `None` if the
+/// validator does not answer within 10 s, as when it is stopped.
+async fn submit_to(
+    test_cluster: &TestCluster,
+    validator: &AuthorityName,
+    transaction: iota_types::transaction::TransactionEnvelope,
+) -> Option<iota_types::messages_grpc::TxStatusUpdate> {
+    use iota_core::authority_client::validator_v2::ValidatorV2API;
+
+    let client = test_cluster.authority_aggregator().authority_clients[validator]
+        .authority_client()
+        .clone();
+    let answers = timeout(
+        Duration::from_secs(10),
+        client.submit_tx(
+            vec![transaction],
+            Some(std::net::SocketAddr::new([127, 0, 0, 1].into(), 0)),
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    answers.into_iter().next().map(|(_, answer)| answer)
+}
+
+/// The final status `validator` reports for `digest`; `None` if it does not
+/// answer within 10 s.
+async fn status_of(
+    test_cluster: &TestCluster,
+    validator: &AuthorityName,
+    digest: iota_sdk_types::TransactionDigest,
+) -> Option<iota_types::messages_grpc::TxStatusUpdate> {
+    use iota_core::authority_client::validator_v2::ValidatorV2API;
+    use iota_types::messages_grpc::{GetTxStatusRequest, TxStatusQuery};
+
+    let client = test_cluster.authority_aggregator().authority_clients[validator]
+        .authority_client()
+        .clone();
+    let request = GetTxStatusRequest {
+        queries: vec![TxStatusQuery {
+            transaction_digest: digest,
+            include_details: false,
+        }],
+    };
+    let answers = timeout(
+        Duration::from_secs(10),
+        client.get_tx_status(
+            request,
+            Some(std::net::SocketAddr::new([127, 0, 0, 1].into(), 0)),
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    answers.into_iter().next().map(|(_, status)| status)
+}
+
+/// An address the claim traffic claimed.
+struct ClaimedAddress {
+    /// The seed of the address's key, for [`claim_traffic_key`].
+    seed: u32,
+    /// The digests of the two claims of the address submitted.
+    claims: [iota_sdk_types::TransactionDigest; 2],
+    /// The gas coins of the two claims, as they were sent.
+    gas: [ObjectReference; 2],
+}
+
+/// Stops the claim traffic and returns the addresses it claimed, asserting
+/// that it claimed some and that a validator reported a second claim dropped
+/// at a commit.
+async fn stop_claim_traffic(
+    traffic: JoinHandle<(Vec<ClaimedAddress>, usize)>,
+    stop: &AtomicBool,
+) -> Vec<ClaimedAddress> {
+    stop.store(true, Ordering::SeqCst);
+    let (claimed, dropped_claims) = traffic.await.unwrap();
+    assert!(!claimed.is_empty(), "the traffic claimed no address");
+    assert!(
+        dropped_claims > 0,
+        "no validator reported a second claim dropped at a commit"
+    );
+    claimed
+}
+
+/// Every node holds the same account at each address of `claimed`, last
+/// written by one of the address's two claims, and only that claim's gas coin
+/// moved: no node executed the other. Object state is read rather than
+/// effects, which a node prunes after its epoch.
+fn assert_one_account_per_address(test_cluster: &TestCluster, claimed: &[ClaimedAddress]) {
+    for ClaimedAddress { seed, claims, gas } in claimed {
+        let account_id = ObjectId::from(address_of(&claim_traffic_key(*seed)));
+        let states: Vec<_> = test_cluster
+            .all_node_handles()
+            .iter()
+            .map(|handle| {
+                handle.with(|node| {
+                    let state = node.state();
+                    let account = state.get_object(&account_id).map(|account| {
+                        (
+                            account.object_ref(),
+                            account.owner.clone(),
+                            account.previous_transaction,
+                        )
+                    });
+                    let gas_moved = gas.map(|gas| {
+                        state
+                            .get_object(&gas.object_id)
+                            .is_none_or(|coin| coin.version() != gas.version)
+                    });
+                    (account, gas_moved)
+                })
+            })
+            .collect();
+        let (account, gas_moved) = &states[0];
+        let creator = account
+            .as_ref()
+            .and_then(|(.., previous)| claims.iter().position(|claim| claim == previous));
+        assert!(
+            creator.is_some_and(|creator| *gas_moved == [creator == 0, creator == 1])
+                && states.iter().all(|node| node == &states[0]),
+            "claims {claims:?} of account {account_id}, per node: {states:?}"
+        );
+    }
+}
+
+/// Runs claim traffic while one validator is killed `kills` times at
+/// `fail_point` and restarts. Every validator must reach the same
+/// checkpoints, with one account at each claimed address.
+async fn run_crashes_at_fail_point_under_claims(fail_point: &'static str, kills: usize) {
+    telemetry_subscribers::init_for_testing();
+    let _guard = enable_claim_account();
+    let test_cluster = build_cluster(600_000).await;
+    let stop = Arc::new(AtomicBool::new(false));
+    let traffic = spawn_claim_traffic(test_cluster.clone(), stop.clone(), Arc::default());
+
+    kill_a_validator_at_fail_point(&test_cluster, fail_point, kills).await;
+
+    let claimed = stop_claim_traffic(traffic, &stop).await;
+    assert_validators_reach_the_same_checkpoints(&test_cluster).await;
+    assert_one_account_per_address(&test_cluster, &claimed);
+}
+
+/// A validator killed right after it saved a commit's validation decisions,
+/// several times while claims race second claims and plain signatures,
+/// replays each commit from the saved decisions, the claims' locks included.
+#[sim_test]
+async fn crashes_after_post_consensus_decisions_under_claims() {
+    run_crashes_at_fail_point_under_claims("crash-after-post-consensus-decisions", 3).await;
+}
+
+/// As above, at the shared `crash` fail points.
+#[sim_test]
+async fn crashes_at_shared_crash_points_under_claims() {
+    run_crashes_at_fail_point_under_claims("crash", 3).await;
+}
+
+/// A validator stopped while addresses are claimed catches up from the
+/// certified checkpoints without forking. Afterwards it refuses at admission
+/// a second claim and a plain signature of an address claimed while it was
+/// stopped.
+#[sim_test]
+async fn stopped_validator_catches_up_across_claims_without_fork() {
+    use iota_types::{
+        error::{IotaError, UserInputError},
+        messages_grpc::TxStatusUpdate,
+    };
+
+    telemetry_subscribers::init_for_testing();
+    let _guard = enable_claim_account();
+    let test_cluster = build_cluster(600_000).await;
+    let stop = Arc::new(AtomicBool::new(false));
+    let current_seed = Arc::new(AtomicU32::new(0));
+    let traffic = spawn_claim_traffic(test_cluster.clone(), stop.clone(), current_seed.clone());
+
+    let lagging = test_cluster.get_validator_pubkeys()[1];
+    sleep(Duration::from_secs(5)).await;
+    test_cluster.stop_node(&lagging);
+    // Every later seed is claimed after the stop.
+    let seed_at_stop = current_seed.load(Ordering::SeqCst);
+    sleep(Duration::from_secs(10)).await;
+    // Wait until the traffic has finished the two seeds after the one at the
+    // stop.
+    timeout(Duration::from_secs(120), async {
+        while current_seed.load(Ordering::SeqCst) < seed_at_stop + 3 {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the traffic must go on while a validator is stopped");
+    let seed_at_restart = current_seed.load(Ordering::SeqCst);
+    test_cluster.start_node(&lagging).await;
+    let claimed = stop_claim_traffic(traffic, &stop).await;
+    assert_validators_reach_the_same_checkpoints(&test_cluster).await;
+    assert_one_account_per_address(&test_cluster, &claimed);
+
+    let seed = claimed
+        .iter()
+        .map(|claimed| claimed.seed)
+        .find(|seed| (seed_at_stop + 1..seed_at_restart).contains(seed))
+        .expect("an address must be claimed while the validator is stopped");
+    let keypair = claim_traffic_key(seed);
+    let address = address_of(&keypair);
+    let rgp = test_cluster.get_reference_gas_price().await;
+    let gas = test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), address)
+        .await;
+    for (tx, expected) in [
+        (
+            claim_of(&keypair, gas, rgp),
+            IotaError::from(UserInputError::AccountAlreadyExplicit { address }),
+        ),
+        (
+            TestTransactionBuilder::new(address, gas, rgp)
+                .transfer_iota(Some(1), dbg_addr(2))
+                .build(),
+            IotaError::from(UserInputError::PlainSignatureForExplicitAccount { address }),
+        ),
+    ] {
+        let answer = submit_to(&test_cluster, &lagging, signed(&tx, &keypair)).await;
+        assert!(
+            matches!(&answer, Some(TxStatusUpdate::Rejected { error }) if *error == expected),
+            "{answer:?}"
+        );
+    }
+}
+
+/// One validator executes every transaction up to a second late while
+/// addresses are claimed, so its validation of a commit runs ahead of its
+/// execution of the claims the commit's horizon does not cover yet. It is
+/// then restarted with the delay still in place. Every validator must reach
+/// the same checkpoints, with one account at each claimed address.
+#[sim_test]
+async fn execution_stall_on_one_validator_under_claims_does_not_fork() {
+    telemetry_subscribers::init_for_testing();
+    let _guard = enable_claim_account();
+    let test_cluster = build_cluster(600_000).await;
+    let stalled = test_cluster.get_validator_pubkeys()[2];
+    // A restarted node runs under a new simulator node id.
+    let stalled_sim_id = Arc::new(Mutex::new(sim_node_id(&test_cluster, &stalled)));
+    let stall = Arc::new(AtomicBool::new(true));
+    let delays = Arc::new(AtomicUsize::new(0));
+    {
+        let (stalled_sim_id, stall, delays) =
+            (stalled_sim_id.clone(), stall.clone(), delays.clone());
+        register_fail_point_async("transaction_execution_delay", move || {
+            let stall = iota_simulator::current_simnode_id() == *stalled_sim_id.lock().unwrap()
+                && stall.load(Ordering::SeqCst);
+            if stall {
+                delays.fetch_add(1, Ordering::SeqCst);
+            }
+            async move {
+                if stall {
+                    let delay = Uniform::new(0, 1_000).unwrap().sample(&mut rand::rng());
+                    sleep(Duration::from_millis(delay)).await;
+                }
+            }
+        });
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let traffic = spawn_claim_traffic(test_cluster.clone(), stop.clone(), Arc::default());
+
+    sleep(Duration::from_secs(10)).await;
+    assert_validators_reach_the_same_checkpoints(&test_cluster).await;
+    assert!(
+        delays.load(Ordering::SeqCst) > 0,
+        "the validator must be delayed"
+    );
+    test_cluster.stop_node(&stalled);
+    sleep(Duration::from_secs(5)).await;
+    test_cluster.start_node(&stalled).await;
+    *stalled_sim_id.lock().unwrap() = sim_node_id(&test_cluster, &stalled);
+    let delays_at_restart = delays.load(Ordering::SeqCst);
+    sleep(Duration::from_secs(5)).await;
+
+    stall.store(false, Ordering::SeqCst);
+    assert!(
+        delays.load(Ordering::SeqCst) > delays_at_restart,
+        "the restarted validator must be delayed"
+    );
+    let claimed = stop_claim_traffic(traffic, &stop).await;
+    assert_validators_reach_the_same_checkpoints(&test_cluster).await;
+    assert_one_account_per_address(&test_cluster, &claimed);
+    clear_fail_point("transaction_execution_delay");
+}
+
+/// Claims across three epoch changes, with one validator stopped across the
+/// second. Every validator must reach the same checkpoints, with one account
+/// at each claimed address, and a claim of an address claimed in an earlier
+/// epoch is refused.
+#[sim_test]
+async fn claims_around_an_epoch_change_keep_one_account_per_address() {
+    telemetry_subscribers::init_for_testing();
+    let _guard = enable_claim_account();
+    let test_cluster = build_cluster(15_000).await;
+    let names = test_cluster.get_validator_pubkeys();
+    let stop = Arc::new(AtomicBool::new(false));
+    let traffic = spawn_claim_traffic(test_cluster.clone(), stop.clone(), Arc::default());
+
+    wait_for_validators_to_reach_epoch(&test_cluster, &names, 1).await;
+    let lagging = names[3];
+    test_cluster.stop_node(&lagging);
+    wait_for_validators_to_reach_epoch(&test_cluster, &names[..3], 2).await;
+    test_cluster.start_node(&lagging).await;
+    wait_for_validators_to_reach_epoch(&test_cluster, &names, 3).await;
+
+    let claimed = stop_claim_traffic(traffic, &stop).await;
+    assert_validators_reach_the_same_checkpoints(&test_cluster).await;
+    assert_one_account_per_address(&test_cluster, &claimed);
+    let keypair = claim_traffic_key(claimed[0].seed);
+    let rgp = test_cluster.get_reference_gas_price().await;
+    let gas = test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), address_of(&keypair))
+        .await;
+    let error = test_cluster
+        .wallet
+        .execute_transaction_may_fail(signed(&claim_of(&keypair, gas, rgp), &keypair))
+        .await
+        .expect_err("a claim of an address claimed in an earlier epoch must be refused");
+    assert!(error.to_string().contains("already explicit"), "{error}");
 }
