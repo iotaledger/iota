@@ -872,6 +872,8 @@ pub enum VMMemoryLimitExceededSubStatusCode {
     OBJECT_RUNTIME_CACHE_LIMIT_EXCEEDED = 5,
     OBJECT_RUNTIME_STORE_LIMIT_EXCEEDED = 6,
     TOTAL_EVENT_SIZE_LIMIT_EXCEEDED = 7,
+    // 8 and 9 are upstream codes that are not ported; later codes keep
+    // upstream's numbers.
     OBJECT_RUNTIME_LOADED_VALUE_SIZE_LIMIT_EXCEEDED = 10,
 }
 
