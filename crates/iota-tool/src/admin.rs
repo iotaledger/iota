@@ -892,6 +892,12 @@ fn value_or_dash(value: Option<impl ToString>) -> String {
     value.map_or_else(|| "-".to_string(), |value| value.to_string())
 }
 
+/// The threshold of a spam or error policy, or `off` for a policy that is
+/// off.
+fn threshold_or_off(threshold: Option<u64>) -> String {
+    threshold.map_or_else(|| "off".to_string(), |threshold| threshold.to_string())
+}
+
 fn print_status(status: &TrafficControlStatus, output: &mut Output<'_>) -> Result<()> {
     if output.json {
         return print_json(status, output.out);
@@ -899,8 +905,8 @@ fn print_status(status: &TrafficControlStatus, output: &mut Output<'_>) -> Resul
     let mut table = Table::new();
     table.set_header(["Setting", "Value"]);
     for (setting, value) in [
-        ("spam threshold", value_or_dash(status.spam_threshold)),
-        ("error threshold", value_or_dash(status.error_threshold)),
+        ("spam threshold", threshold_or_off(status.spam_threshold)),
+        ("error threshold", threshold_or_off(status.error_threshold)),
         ("dry run", status.dry_run.to_string()),
         (
             "connection blocklist TTL (s)",
@@ -1778,8 +1784,8 @@ mod tests {
             (
                 without_limits,
                 [
-                    ("spam threshold", "-"),
-                    ("error threshold", "-"),
+                    ("spam threshold", "off"),
+                    ("error threshold", "off"),
                     ("simulation gas per sec", "-"),
                     ("simulation burst gas", "-"),
                 ],
@@ -1807,6 +1813,39 @@ mod tests {
             ]) {
                 assert_eq!(status_row(&table, setting), value, "{table}");
             }
+        }
+    }
+
+    /// The status shows `off` for the threshold of a spam or error policy that
+    /// is off, as the node reports it, and the threshold of a policy that is
+    /// on.
+    #[tokio::test]
+    async fn the_status_shows_off_for_the_threshold_of_a_policy_that_is_off() {
+        for (spam_policy_type, error_policy_type, spam_threshold, error_threshold) in [
+            (PolicyType::NoOp, PolicyType::NoOp, "off", "off"),
+            (
+                policy().spam_policy_type,
+                policy().error_policy_type,
+                "1000",
+                "50",
+            ),
+        ] {
+            let node = start_admin_server(PolicyConfig {
+                spam_policy_type,
+                error_policy_type,
+                ..policy()
+            })
+            .await;
+            let out = run(&node.url, &["traffic-control", "status"])
+                .await
+                .unwrap()
+                .out;
+            assert_eq!(status_row(&out, "spam threshold"), spam_threshold, "{out}");
+            assert_eq!(
+                status_row(&out, "error threshold"),
+                error_threshold,
+                "{out}"
+            );
         }
     }
 
