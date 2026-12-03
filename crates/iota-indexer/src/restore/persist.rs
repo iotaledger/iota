@@ -39,7 +39,7 @@ use crate::{
         obj_indices::StoredObjectVersion,
         objects::StoredCheckpointedObject,
         packages::StoredPackage,
-        smart_account_keys::{StoredSmartAccountKey, public_key_field_tag, smart_account_tag},
+        smart_account_keys::{PUBLIC_KEY_FIELD_TAG, SMART_ACCOUNT_TAG, StoredSmartAccountKey},
     },
     pruning::pruner::PrunableTable,
     store::{IndexerStore, PgIndexerStore, diesel_macro::*},
@@ -85,17 +85,15 @@ type PartitionSmartAccountKeys = (Vec<StoredSmartAccountKey>, Vec<ObjectId>);
 fn smart_account_keys_of_partition<'a>(
     objects: impl IntoIterator<Item = &'a Object>,
 ) -> Result<PartitionSmartAccountKeys, IndexerError> {
-    let key_field_tag = public_key_field_tag();
-    let smart_account_tag = smart_account_tag();
     let mut rows = Vec::new();
     let mut account_ids = Vec::new();
     for object in objects {
         let Some(tag) = object.data.as_opt_struct().map(MoveStruct::struct_tag) else {
             continue;
         };
-        if *tag == smart_account_tag {
+        if *tag == *SMART_ACCOUNT_TAG {
             account_ids.push(object.id());
-        } else if *tag == key_field_tag {
+        } else if *tag == *PUBLIC_KEY_FIELD_TAG {
             rows.push(StoredSmartAccountKey::from_key_field(object)?);
         }
     }
@@ -500,7 +498,7 @@ mod tests {
             value: MovePublicKey::from(&ed25519_key(1)),
         };
         object(
-            public_key_field_tag(),
+            PUBLIC_KEY_FIELD_TAG.clone(),
             Owner::Object(parent_id),
             bcs::to_bytes(&field).unwrap(),
         )
@@ -519,7 +517,7 @@ mod tests {
         );
         let account_key = key_field(id("0xa1"), id("0xf3"));
         let holder_key = key_field(id("0xa2"), id("0xe0"));
-        let account = parent(smart_account_tag(), id("0xf3"));
+        let account = parent(SMART_ACCOUNT_TAG.clone(), id("0xf3"));
         let holder = parent(holder_type, id("0xe0"));
 
         let first = smart_account_keys_of_partition([&account_key, &holder_key]).unwrap();

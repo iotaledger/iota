@@ -1,19 +1,21 @@
 // Copyright (c) 2026 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::LazyLock};
 
 use diesel::prelude::*;
 use iota_sdk_move_types::iota_framework::dynamic_field::Field;
-use iota_sdk_types::{Address, Identifier, MoveStruct, Owner, StructTag};
+use iota_sdk_types::{Address, Identifier, MoveStruct, ObjectId, Owner, StructTag};
 use iota_types::{
     account_abstraction::builtin_authenticator_functions::PublicKeyFieldName,
     move_public_key::MovePublicKey, object::Object,
 };
 
 use crate::{
-    errors::IndexerError, ingestion::common::prepare::RemovedObject,
-    models::objects::StoredDeletedObject, schema::smart_account_keys,
+    errors::IndexerError,
+    ingestion::common::prepare::{LiveObject, RemovedObject},
+    models::objects::StoredDeletedObject,
+    schema::smart_account_keys,
 };
 
 /// A public key dynamic field `Field<PublicKeyFieldName, PublicKey>` that is
@@ -48,42 +50,12 @@ impl StoredSmartAccountKey {
     pub(crate) fn from_objects<'a>(
         objects: impl IntoIterator<Item = &'a Object>,
     ) -> Result<Vec<Self>, IndexerError> {
-        let key_field_tag = public_key_field_tag();
-        let smart_account_tag = smart_account_tag();
-        let mut smart_accounts = HashSet::new();
-        let mut key_fields = Vec::new();
-        for object in objects {
-            let Some(tag) = struct_tag(object) else {
-                continue;
-            };
-            if *tag == smart_account_tag {
-                smart_accounts.insert(object.id());
-            } else if *tag == key_field_tag {
-                key_fields.push(object);
-            }
-        }
-        key_fields
+        let objects: Vec<&Object> = objects.into_iter().collect();
+        let smart_accounts = smart_accounts_among(objects.iter().copied());
+        objects
             .into_iter()
-            .filter(|field| {
-                matches!(field.owner(), Owner::Object(account_id) if smart_accounts.contains(account_id))
-            })
+            .filter(|object| is_key_of_smart_account(object, &smart_accounts))
             .map(Self::from_key_field)
-            .collect()
-    }
-
-    /// Returns the rows to delete from `smart_account_keys` based on all `removed` objects in a
-    /// batch.
-    ///
-    /// Checking if parent is a `SmartAccount` is skipped, since deleting a nonexistent row is a
-    /// noop.
-    pub(crate) fn deletions<'a>(
-        removed: impl IntoIterator<Item = &'a RemovedObject>,
-    ) -> Vec<StoredDeletedObject> {
-        let key_field_tag = public_key_field_tag();
-        removed
-            .into_iter()
-            .filter(|object| object.struct_tag() == Some(&key_field_tag))
-            .map(StoredDeletedObject::from)
             .collect()
     }
 
@@ -118,22 +90,65 @@ impl StoredSmartAccountKey {
     }
 }
 
+/// Returns the ids of the `SmartAccount` objects among `objects`.
+pub(crate) fn smart_accounts_among<'a>(
+    objects: impl IntoIterator<Item = &'a Object>,
+) -> HashSet<ObjectId> {
+    objects
+        .into_iter()
+        .filter(|object| struct_tag(object) == Some(&*SMART_ACCOUNT_TAG))
+        .map(|object| object.id())
+        .collect()
+}
+
+/// Returns the rows to delete from `smart_account_keys` based on all `removed` objects in a
+/// batch.
+///
+/// Checking if parent is a `SmartAccount` is skipped, since deleting a nonexistent row is a
+/// noop.
+pub(crate) fn key_rows_to_delete<'a>(
+    removed: impl IntoIterator<Item = &'a RemovedObject>,
+) -> Vec<StoredDeletedObject> {
+    removed
+        .into_iter()
+        .filter(|object| object.struct_tag() == Some(&*PUBLIC_KEY_FIELD_TAG))
+        .map(StoredDeletedObject::from)
+        .collect()
+}
+
+/// Returns the public key dynamic fields among `objects` that are attached to
+/// one of `smart_accounts`.
+pub(crate) fn keys_of_smart_accounts<'a>(
+    objects: &'a [LiveObject],
+    smart_accounts: &'a HashSet<ObjectId>,
+) -> impl Iterator<Item = &'a LiveObject> {
+    objects
+        .iter()
+        .filter(move |live| is_key_of_smart_account(live.object(), smart_accounts))
+}
+
 fn struct_tag(object: &Object) -> Option<&StructTag> {
     object.data.as_opt_struct().map(MoveStruct::struct_tag)
 }
 
-/// Returns the struct tag of `Field<PublicKeyFieldName, PublicKey>`, the
-/// public key dynamic field of a `SmartAccount`.
-pub(crate) fn public_key_field_tag() -> StructTag {
-    StructTag::new_dynamic_field(PublicKeyFieldName::tag(), MovePublicKey::tag())
+/// Returns whether `object` is a public key dynamic field attached to one of
+/// `smart_accounts`.
+fn is_key_of_smart_account(object: &Object, smart_accounts: &HashSet<ObjectId>) -> bool {
+    struct_tag(object) == Some(&*PUBLIC_KEY_FIELD_TAG)
+        && matches!(object.owner(), Owner::Object(account_id) if smart_accounts.contains(account_id))
 }
 
-/// Returns the struct tag of `0x2::smart_account::SmartAccount`.
-pub(crate) fn smart_account_tag() -> StructTag {
+/// The struct tag of `Field<PublicKeyFieldName, PublicKey>`, the public key
+/// dynamic field of a `SmartAccount`.
+pub(crate) static PUBLIC_KEY_FIELD_TAG: LazyLock<StructTag> =
+    LazyLock::new(|| StructTag::new_dynamic_field(PublicKeyFieldName::tag(), MovePublicKey::tag()));
+
+/// The struct tag of `0x2::smart_account::SmartAccount`.
+pub(crate) static SMART_ACCOUNT_TAG: LazyLock<StructTag> = LazyLock::new(|| {
     StructTag::new(
         Address::FRAMEWORK,
         Identifier::from_static("smart_account"),
         Identifier::from_static("SmartAccount"),
         Vec::new(),
     )
-}
+});
