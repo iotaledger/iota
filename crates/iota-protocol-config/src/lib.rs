@@ -927,7 +927,8 @@ struct FeatureFlags {
     // If true, the gas owner of an attested transaction pays for a failed Move
     // authentication only when the judge finds the account at fault, also when
     // the gas owner authorized the transaction. Otherwise such a gas owner
-    // always pays. No effect without `enable_validator_attestation`.
+    // always pays, as it does for a cancellation or an invariant violation
+    // whatever the flag. No effect without `enable_validator_attestation`.
     #[serde(skip_serializing_if = "is_false")]
     refuted_attestation_charges_nobody: bool,
 }

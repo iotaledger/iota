@@ -12,12 +12,13 @@
 //! this epoch, or the re-run rejects; a deleted authenticator input is judged
 //! like a changed one. A refuted or undecided attestation charges nobody, and
 //! the gas owner pays only when the account is at fault, because
-//! authentication passes at the attested state. Most tests rotate the account
-//! after the transaction is built - its key or its authenticator function - so
-//! the same transaction authenticates differently at two versions of the same
-//! account. One test checks the attestor's dry run instead: a transaction
-//! whose gas coin and authenticator name one object at two versions is refused
-//! before any input is read.
+//! authentication passes at the attested state; a gas owner that authorized
+//! the transaction always pays without `refuted_attestation_charges_nobody`.
+//! Most tests rotate the account after the transaction is built - its key or
+//! its authenticator function - so the same transaction authenticates
+//! differently at two versions of the same account. One test checks the
+//! attestor's dry run instead: a transaction whose gas coin and authenticator
+//! name one object at two versions is refused before any input is read.
 
 use iota_protocol_config::{PerObjectCongestionControlMode, ProtocolConfig};
 use iota_sdk_types::{ExecutionError, ExecutionStatus, GasCostSummary, Owner, TransactionEffects};
@@ -58,6 +59,7 @@ fn attestation_config_with(
         config.set_enable_pcool_flow_for_testing(true);
         config.set_enable_validator_attestation_for_testing(true);
         config.set_checkpoint_summary_version_specific_data_for_testing(2);
+        config.set_refuted_attestation_charges_nobody_for_testing(true);
         // Every submission is a commit of its own, so the previous commit's
         // writes must already be visible to the next one.
         config.set_pcool_deterministic_validation_horizon_distance_for_testing(1);
