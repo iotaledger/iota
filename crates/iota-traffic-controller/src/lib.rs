@@ -532,17 +532,19 @@ impl TrafficController {
                 error_threshold,
                 &self.policies.error,
                 &self.metrics.error_client_threshold,
+                "error",
             ),
             (
                 spam_threshold,
                 &self.policies.spam,
                 &self.metrics.spam_client_threshold,
+                "spam",
             ),
         ];
         // Validate the whole request first, so a rejected one applies nothing.
-        for (threshold, policy, _) in updates {
+        for (threshold, policy, _, name) in updates {
             if let Some(threshold) = threshold {
-                validate_threshold(policy, threshold)?;
+                validate_threshold(name, policy, threshold)?;
             }
         }
         self.client_access
@@ -557,7 +559,7 @@ impl TrafficController {
         let turns_dry_run_on = dry_run.filter(|dry_run| *dry_run);
         let turns_dry_run_off = dry_run.filter(|dry_run| !*dry_run);
         self.client_access.reconfigure(turns_dry_run_on, None, None);
-        for (threshold, policy, gauge) in updates {
+        for (threshold, policy, gauge, _) in updates {
             if let Some(threshold) = threshold {
                 policy.set_client_threshold(threshold);
                 gauge.set(threshold as i64);
@@ -641,16 +643,24 @@ impl TrafficController {
     }
 }
 
-fn validate_threshold(policy: &TrafficControlPolicy, threshold: u64) -> Result<(), IotaError> {
+/// Rejects a change of the threshold of the `name` policy, `spam` or `error`,
+/// to `threshold`.
+fn validate_threshold(
+    name: &str,
+    policy: &TrafficControlPolicy,
+    threshold: u64,
+) -> Result<(), IotaError> {
     if threshold > MAX_CLIENT_THRESHOLD {
         return Err(IotaError::InvalidAdminRequest(format!(
             "Threshold {threshold} exceeds the maximum of {MAX_CLIENT_THRESHOLD}"
         )));
     }
     if policy.client_threshold().is_none() {
-        return Err(IotaError::InvalidAdminRequest(
-            "Unsupported prior policy type during traffic control reconfiguration".to_string(),
-        ));
+        return Err(IotaError::InvalidAdminRequest(format!(
+            "The {name} policy is off (NoOp), so it has no threshold. To use a threshold, set \
+             `{name}-policy-type: {{freq-threshold: {{client-threshold: {threshold}}}}}` in the \
+             node config and restart the node"
+        )));
     }
     Ok(())
 }
