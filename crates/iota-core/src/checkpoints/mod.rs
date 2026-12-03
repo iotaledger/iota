@@ -2474,7 +2474,6 @@ impl CheckpointBuilder {
                         max_refuted_units_squared,
                     );
                 }
-                self.report_advance_epoch_scores(&scores);
 
                 let (system_state_obj, system_epoch_info_event) = self
                     .augment_epoch_last_checkpoint(
@@ -2484,9 +2483,17 @@ impl CheckpointBuilder {
                         &mut signatures,
                         &mut attestations,
                         sequence_number,
-                        scores,
+                        scores.clone(),
                     )
                     .await?;
+                // Reported only for a transaction that was created and that
+                // carries the scores, which only `ChangeEpochV4` does.
+                let protocol_config = self.epoch_store.protocol_config();
+                if protocol_config.select_committee_from_eligible_validators()
+                    && protocol_config.pass_validator_scores_to_advance_epoch()
+                {
+                    self.report_advance_epoch_scores(&scores);
+                }
 
                 // The system epoch info event can be `None` in case if the `advance_epoch`
                 // Move function call failed and was executed in the safe mode.
