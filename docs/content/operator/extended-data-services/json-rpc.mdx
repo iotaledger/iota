@@ -16,7 +16,7 @@ The JSON-RPC service answers JSON-RPC requests by reading data from the IOTA Ind
 
 The full list of methods is in the [IOTA JSON-RPC API reference](/iota-api-ref).
 
-Two operations are not served from the database: `iota_executeTransactionBlock` and `iota_dryRunTransactionBlock`. Both are forwarded to a fullnode over gRPC.
+Some operations are not served from the database: `iota_executeTransactionBlock`, `iota_dryRunTransactionBlock`, `iota_devInspectTransactionBlock`, `iota_view` and `iota_isTransactionIndexedOnNode`. They go to a fullnode over gRPC.
 
 A transaction executed via `iota_executeTransactionBlock` is visible immediately on point-lookup endpoints — `iota_getTransactionBlock`, `iota_getEvents`, and current-version object reads such as `iota_getObject` — because the write path stages its data into the indexer database before the call returns. Query-style endpoints (`iotax_queryTransactionBlocks`, `iotax_queryEvents`) and historical-version object reads (`iota_tryGetPastObject`) only see the new transaction once the indexer writer has processed the checkpoint that contains it, typically a few hundred milliseconds later.
 
@@ -59,7 +59,16 @@ The JSON-RPC reader takes all configuration from CLI flags on the `iota-indexer`
 
 ### Fullnode endpoint
 
-`--rpc-client-url` is the gRPC URL of a fullnode that the JSON-RPC reader forwards `iota_executeTransactionBlock` and `iota_dryRunTransactionBlock` to. It is required at start-up.
+`--rpc-client-url` is the gRPC URL of a fullnode that the JSON-RPC reader forwards the operations of the [Scope](#scope) section to. It is required at start-up.
+
+### Limits of the fullnode
+
+The fullnode can limit how much each client asks of it (see [Activate DoS Protection](../activate_DoS_protection_for_validators.mdx)). Each call that the JSON-RPC service sends to the fullnode for a user names that user in the `x-iota-client-ip` header: the address that connects to the JSON-RPC service.
+
+- A fullnode that lists the JSON-RPC service in `access-rules.forwarders` limits each user on its own. A fullnode that does not list it limits all users of the service as one client: the service. See [Trusted Forwarders](../activate_DoS_protection_for_validators.mdx#trusted-forwarders).
+- Give the operator of the fullnode the address from which each instance of the service connects to the fullnode, as the fullnode sees it. For a service in a container, this is the address of the container on the network that reaches the fullnode, not a loopback address. The indexer writer can connect from another address. It names no users, so it needs no entry while the default action of the fullnode is `limit`. Under `default: deny` the fullnode refuses the writer, unless it is a listed forwarder or an allow rule names it.
+- A proxy or a load balancer in front of the service is not supported together with this. The service then names the proxy for all users behind it.
+- When the fullnode refuses a call, the user gets the error code -32009 and the message of the fullnode. A refusal of the simulation gas limit also carries `data.reason` and `data.retry_after_secs`. See [Call a View Function](../../developer/move/how-tos/call-a-view-function.mdx#error-cases) for what clients get.
 
 ### RPC endpoint
 

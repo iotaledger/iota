@@ -97,6 +97,10 @@ At least one source must be configured. The CLI accepts:
     - Testnet: `https://checkpoints.testnet.iota.cafe/ingestion/live`
     - Devnet: `https://checkpoints.devnet.iota.cafe/ingestion/live`
 
+### Limits of the fullnode
+
+A fullnode can limit how much each client asks of it (see [Activate DoS Protection](../activate_DoS_protection_for_validators.mdx)). It limits the writer as one client: the address from which the writer connects. The writer names no users. Under the default action `deny`, the fullnode refuses the writer, unless the address of the writer is a listed forwarder or an allow rule names it. The JSON-RPC reader names its users to the fullnode, and can connect from another address; see [JSON-RPC](./json-rpc.mdx#limits-of-the-fullnode).
+
 ### Colocated fullnode
 
 `--data-ingestion-path` requires a colocated fullnode dumping each executed checkpoint into a shared directory. Set `data-ingestion-dir` in the fullnode YAML and point the writer's `--data-ingestion-path` at the same path.

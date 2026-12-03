@@ -16,7 +16,7 @@ The GraphQL service answers GraphQL queries by reading data from the IOTA Indexe
 It exposes reads of checkpoints, transactions, events, objects (including past versions within the retained window), Move packages and types, balances, dynamic fields, and the on-chain name registry.
 GraphQL is ideal for applications that require rich query patterns over structured data.
 
-Two operations are not served from the database: `executeTransactionBlock` and `dryRunTransactionBlock`. Both are forwarded to a fullnode over gRPC.
+Some operations are not served from the database: `executeTransactionBlock`, `dryRunTransactionBlock`, `moveViewCall`, `isTransactionIndexedOnNode` and the `indexedOnNode` field of a transaction block. They go to a fullnode over gRPC.
 
 The GraphQL service holds no state of its own. Multiple instances can run in parallel against the same database.
 
@@ -70,7 +70,16 @@ The most important settings are covered in subsections below. All settings are l
 
 ### Fullnode endpoint
 
-`--node-rpc-url` is the gRPC URL of a fullnode that the GraphQL service forwards `executeTransactionBlock` and `dryRunTransactionBlock` to. It is required at start-up.
+`--node-rpc-url` is the gRPC URL of a fullnode that the GraphQL service forwards the operations of the [Scope](#scope) section to. It is required at start-up.
+
+### Limits of the fullnode
+
+The fullnode can limit how much each client asks of it (see [Activate DoS Protection](../activate_DoS_protection_for_validators.mdx)). Each call that the GraphQL service sends to the fullnode for a user names that user in the `x-iota-client-ip` header: the address that connects to the GraphQL service, over HTTP or WebSocket.
+
+- A fullnode that lists the GraphQL service in `access-rules.forwarders` limits each user on its own. A fullnode that does not list it limits all users of the service as one client: the service. See [Trusted Forwarders](../activate_DoS_protection_for_validators.mdx#trusted-forwarders).
+- Give the operator of the fullnode the address from which each instance of the service connects to the fullnode, as the fullnode sees it. For a service in a container, this is the address of the container on the network that reaches the fullnode, not a loopback address.
+- A proxy or a load balancer in front of the service is not supported together with this. The service then names the proxy for all users behind it.
+- When the fullnode refuses a call, the field gets an error with the code `TOO_MANY_REQUESTS` and the message of the fullnode. See [Limits of the fullnode](../../developer/graphql-rpc.mdx#limits-of-the-fullnode) for what clients get.
 
 ### Pruned data
 
