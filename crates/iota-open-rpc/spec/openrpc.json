@@ -1459,8 +1459,12 @@
                 "binary_constant_pool": {
                   "u16": "4000"
                 },
-                "binary_enum_def_instantiations": null,
-                "binary_enum_defs": null,
+                "binary_enum_def_instantiations": {
+                  "u16": "100"
+                },
+                "binary_enum_defs": {
+                  "u16": "200"
+                },
                 "binary_field_handles": {
                   "u16": "500"
                 },
@@ -1983,6 +1987,12 @@
                 },
                 "max_generic_instantiation_length": {
                   "u64": "32"
+                },
+                "max_generic_instantiation_type_nodes_per_function": {
+                  "u64": "10000"
+                },
+                "max_generic_instantiation_type_nodes_per_module": {
+                  "u64": "500000"
                 },
                 "max_input_objects": {
                   "u64": "2048"

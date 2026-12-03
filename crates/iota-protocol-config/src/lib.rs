@@ -325,6 +325,7 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             cost, in devnet.
 //             Limit the total size of the child values a metered
 //             transaction loads.
+//             Make some additional bounds to binary tables explicit.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -2004,6 +2005,12 @@ pub struct ProtocolConfig {
     /// Maximum total abstract size of child values loaded from storage in a
     /// transaction.
     object_runtime_max_loaded_child_value_size: Option<u64>,
+
+    /// Maximum number of "type nodes" that can be instantiated in a single function.
+    max_generic_instantiation_type_nodes_per_function: Option<u64>,
+
+    /// Maximum number of "type nodes" that can be instantiated in a module.
+    max_generic_instantiation_type_nodes_per_module: Option<u64>,
 }
 
 // feature flags
@@ -3494,6 +3501,8 @@ impl ProtocolConfig {
             claim_account_storage_bytes_bound: None,
 
             object_runtime_max_loaded_child_value_size: None,
+            max_generic_instantiation_type_nodes_per_function: None,
+            max_generic_instantiation_type_nodes_per_module: None,
 
             // When adding a new constant, set it to None in the earliest version, like this:
             // new_constant: None,
@@ -4406,6 +4415,11 @@ impl ProtocolConfig {
                         .consensus_commit_transactions_once_traversed = true;
 
                     cfg.object_runtime_max_loaded_child_value_size = Some(5_000_000);
+
+                    cfg.max_generic_instantiation_type_nodes_per_function = Some(10_000);
+                    cfg.max_generic_instantiation_type_nodes_per_module = Some(500_000);
+                    cfg.binary_enum_defs = Some(200);
+                    cfg.binary_enum_def_instantiations = Some(100);
                 }
                 // Use this template when making changes:
                 //
@@ -4508,6 +4522,12 @@ impl ProtocolConfig {
             meter_instantiation_loops,
             max_instantiation_loop_graph_edges,
             deprecate_global_storage_ops,
+            max_generic_instantiation_type_nodes_per_function: self
+                .max_generic_instantiation_type_nodes_per_function_as_option()
+                .map(|v| v as usize),
+            max_generic_instantiation_type_nodes_per_module: self
+                .max_generic_instantiation_type_nodes_per_module_as_option()
+                .map(|v| v as usize),
         }
     }
 
