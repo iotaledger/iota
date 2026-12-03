@@ -1191,8 +1191,8 @@ mod tests {
         assert_eq!(
             refusal.to_string(),
             format!(
-                "simulation gas limit reached, retry in {retry_after_secs}s, or earlier if \
-                 simulations that share this gas balance are still running"
+                "too many simulations, retry in {retry_after_secs}s, or earlier if your other \
+                 simulations are still running"
             )
         );
     }
