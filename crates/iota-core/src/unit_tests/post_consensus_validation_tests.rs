@@ -15689,11 +15689,11 @@ async fn invalid_claims_are_dropped_at_the_commit_and_take_no_lock() {
         unsupported(
             "invalid claim account public key: Unsupported signature scheme for account public key: Bls12381",
         ),
-        unsupported("invalid claim account public key scheme: invalid signature scheme: 05"),
+        unsupported("invalid claim account public key scheme: invalid signature scheme: 0x05"),
         unsupported(
             "invalid claim account public key: Unsupported signature scheme for account public key: MoveAuthenticator",
         ),
-        unsupported("invalid claim account public key scheme: invalid signature scheme: ff"),
+        unsupported("invalid claim account public key scheme: invalid signature scheme: 0xff"),
         unsupported(
             "invalid claim account public key: Invalid public key bytes: 65 bytes, expected 33",
         ),

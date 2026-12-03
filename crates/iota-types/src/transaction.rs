@@ -99,8 +99,9 @@ fn input_object_version_validity_check(version: Version) -> UserInputResult {
     Ok(())
 }
 
-/// Rejects an identifier that move-core rejects. The SDK `Identifier` also
-/// accepts `<SELF>`, which no module or type can be named.
+/// Rejects an identifier that move-core rejects. An SDK `Identifier` built
+/// without validation can hold one: the SDK does not validate the module name
+/// of a `MoveCall` that it decodes from BCS.
 pub fn move_core_identifier_validity_check(identifier: &Identifier) -> UserInputResult {
     fp_ensure!(
         move_core_types::identifier::Identifier::is_valid(identifier.as_str()),

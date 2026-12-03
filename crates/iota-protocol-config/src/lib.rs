@@ -4869,6 +4869,10 @@ impl ProtocolConfig {
         self.set_claim_account_storage_bytes_bound_for_testing(2_000);
         self.set_enable_claim_account_transaction_for_testing(true);
     }
+
+    pub fn set_validate_identifier_inputs_for_testing(&mut self, val: bool) {
+        self.feature_flags.validate_identifier_inputs = val;
+    }
 }
 
 type OverrideFn = dyn Fn(ProtocolVersion, ProtocolConfig) -> ProtocolConfig + Send + Sync;

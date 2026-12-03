@@ -388,7 +388,7 @@ fn claim_key_validity_for_every_scheme() {
             "zkLogin flag",
             0x05,
             bytes(&r1),
-            "invalid claim account public key scheme: invalid signature scheme: 05",
+            "invalid claim account public key scheme: invalid signature scheme: 0x05",
         ),
         (
             "MoveAuthenticator flag",
@@ -400,7 +400,7 @@ fn claim_key_validity_for_every_scheme() {
             "unknown flag",
             0xff,
             bytes(&r1),
-            "invalid claim account public key scheme: invalid signature scheme: ff",
+            "invalid claim account public key scheme: invalid signature scheme: 0xff",
         ),
         (
             "Ed25519 key under the Secp256k1 flag",
