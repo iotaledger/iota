@@ -4716,12 +4716,15 @@ impl ProtocolConfig {
     }
 
     /// Turning Move authentication off also turns off reporting Move
-    /// authentication errors and validator attestation, which require it.
+    /// authentication errors, validator attestation, the built-in
+    /// authenticators and SmartAccounts, which require it.
     pub fn set_enable_move_authentication_for_testing(&mut self, val: bool) {
         self.feature_flags.enable_move_authentication = val;
         if !val {
             self.set_report_move_authentication_error_for_testing(false);
             self.set_enable_validator_attestation_for_testing(false);
+            self.set_enable_builtin_move_authenticators_for_testing(false);
+            self.set_enable_smart_accounts_for_testing(false);
         }
     }
 
