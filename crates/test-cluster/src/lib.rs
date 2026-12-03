@@ -125,7 +125,7 @@ pub struct TestCluster {
     pub wallet: WalletContext,
     pub fullnode_handle: FullNodeHandle,
     faucet: Option<Faucet>,
-    _test_speed_overrides: Option<BaseOverrideGuard>,
+    _test_speed_overrides: TestSpeedOverridesGuard,
 }
 
 /// Sets environment variables while alive, and gives each the value it had
@@ -1223,7 +1223,7 @@ impl Drop for RandomNodeRestarter {
 
 /// Replacement protocol config values. Each value replaces the protocol config
 /// value only in versions where that value is set.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TestSpeedOverrides {
     /// Fewer threshold BLS shares make each randomness round cheaper.
     pub random_beacon_reduction_lower_bound: Option<u32>,
@@ -1259,6 +1259,60 @@ pub const DEFAULT_TEST_SPEED_OVERRIDES: TestSpeedOverrides = TestSpeedOverrides 
     random_beacon_reduction_lower_bound: Some(100),
     random_beacon_min_round_interval_ms: Some(2000),
 };
+
+/// The test speed overrides that the test clusters alive in this process run
+/// with, and the number of those clusters.
+static LIVE_CLUSTERS: Mutex<Option<(Option<TestSpeedOverrides>, usize)>> = Mutex::new(None);
+
+/// Keeps a test cluster's test speed overrides installed while the cluster is
+/// alive.
+struct TestSpeedOverridesGuard {
+    _base_override: Option<BaseOverrideGuard>,
+}
+
+impl TestSpeedOverridesGuard {
+    /// # Panics
+    ///
+    /// Panics if a test cluster with other test speed overrides is alive in
+    /// this process. The overrides apply to every node in the process, so the
+    /// nodes of both clusters would run with a mix of both.
+    fn install(overrides: Option<TestSpeedOverrides>) -> Self {
+        let mut live = LIVE_CLUSTERS
+            .lock()
+            .expect("no thread panics while holding the live cluster list");
+        match &mut *live {
+            None => *live = Some((overrides, 1)),
+            Some((live_overrides, count)) if *live_overrides == overrides => *count += 1,
+            Some((live_overrides, _)) => {
+                let live_overrides = *live_overrides;
+                drop(live);
+                panic!(
+                    "a test cluster with test speed overrides {live_overrides:?} is alive in this \
+                     process, so a cluster with {overrides:?} cannot be built"
+                );
+            }
+        }
+        Self {
+            _base_override: overrides.map(|overrides| {
+                ProtocolConfig::apply_base_overrides_for_testing(move |_, cfg| overrides.apply(cfg))
+            }),
+        }
+    }
+}
+
+impl Drop for TestSpeedOverridesGuard {
+    fn drop(&mut self) {
+        let mut live = LIVE_CLUSTERS
+            .lock()
+            .expect("no thread panics while holding the live cluster list");
+        if let Some((_, count)) = &mut *live {
+            *count -= 1;
+            if *count == 0 {
+                *live = None;
+            }
+        }
+    }
+}
 
 pub struct TestClusterBuilder {
     test_speed_overrides: Option<TestSpeedOverrides>,
@@ -1565,9 +1619,7 @@ impl TestClusterBuilder {
     pub async fn build(mut self) -> TestCluster {
         // Installed before any node starts so that every node sees the same
         // config.
-        let test_speed_overrides = self.test_speed_overrides.map(|overrides| {
-            ProtocolConfig::apply_base_overrides_for_testing(move |_, cfg| overrides.apply(cfg))
-        });
+        let test_speed_overrides = TestSpeedOverridesGuard::install(self.test_speed_overrides);
 
         // We can add a faucet account to the `GenesisConfig` if there was no
         // `NetworkConfig` provided. Only either a `GenesisConfig` or a
@@ -1781,7 +1833,26 @@ impl Default for TestClusterBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::{override_pcool_flow, override_validator_attestation};
+    use super::{
+        DEFAULT_TEST_SPEED_OVERRIDES, TestSpeedOverridesGuard, override_pcool_flow,
+        override_validator_attestation,
+    };
+
+    /// Test clusters with the same test speed overrides can be alive at the
+    /// same time, but not clusters with different ones.
+    #[test]
+    fn live_clusters_need_the_same_test_speed_overrides() {
+        let production = TestSpeedOverridesGuard::install(None);
+        let second_production = TestSpeedOverridesGuard::install(None);
+        let mixed = std::panic::catch_unwind(|| {
+            TestSpeedOverridesGuard::install(Some(DEFAULT_TEST_SPEED_OVERRIDES))
+        });
+        assert!(mixed.is_err());
+
+        drop(production);
+        drop(second_production);
+        let _faster = TestSpeedOverridesGuard::install(Some(DEFAULT_TEST_SPEED_OVERRIDES));
+    }
 
     /// Dropping an override leaves an older one that is still alive in force,
     /// also for the variables both of them set.
