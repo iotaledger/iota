@@ -53,7 +53,9 @@ use crate::{
             StoredObject, StoredObjects,
         },
         packages::StoredPackage,
-        smart_account_keys::{StoredSmartAccountKey, keys_of_smart_accounts},
+        smart_account_keys::{
+            StoredSmartAccountKey, key_rows_to_delete, keys_of_smart_accounts, smart_accounts_among,
+        },
         transactions::{OptimisticTransaction, StoredTransaction, TxGlobalOrder},
         tx_indices::TxIndexSplit,
         watermarks::StoredWatermark,
@@ -421,7 +423,7 @@ impl PgIndexerStore {
             .checkpoint_db_commit_latency_objects_chunks
             .start_timer();
         let len = objects.len();
-        let smart_account_key_deletions = StoredSmartAccountKey::deletions(&objects);
+        let smart_account_key_deletions = key_rows_to_delete(&objects);
         let raw_query = r#"
             DELETE FROM objects
             USING (
@@ -2388,7 +2390,7 @@ impl IndexerStore for PgIndexerStore {
         let deletion_len = deletions.len();
         // A key field and its SmartAccount can be in different chunks, so we collect accounts from
         // the whole batch first.
-        let smart_accounts = Arc::new(StoredSmartAccountKey::smart_account_ids(
+        let smart_accounts = Arc::new(smart_accounts_among(
             mutations.iter().map(LiveObject::object),
         ));
 

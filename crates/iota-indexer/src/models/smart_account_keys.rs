@@ -36,17 +36,6 @@ pub struct StoredSmartAccountKey {
 }
 
 impl StoredSmartAccountKey {
-    /// Returns the ids of the `SmartAccount` objects among `objects`.
-    pub(crate) fn smart_account_ids<'a>(
-        objects: impl IntoIterator<Item = &'a Object>,
-    ) -> HashSet<ObjectId> {
-        objects
-            .into_iter()
-            .filter(|object| struct_tag(object) == Some(&*SMART_ACCOUNT_TAG))
-            .map(|object| object.id())
-            .collect()
-    }
-
     /// Returns the rows for the public key dynamic fields in `objects` that
     /// are attached to a `SmartAccount` object.
     ///
@@ -62,26 +51,11 @@ impl StoredSmartAccountKey {
         objects: impl IntoIterator<Item = &'a Object>,
     ) -> Result<Vec<Self>, IndexerError> {
         let objects: Vec<&Object> = objects.into_iter().collect();
-        let smart_accounts = Self::smart_account_ids(objects.iter().copied());
+        let smart_accounts = smart_accounts_among(objects.iter().copied());
         objects
             .into_iter()
             .filter(|object| is_key_of_smart_account(object, &smart_accounts))
             .map(Self::from_key_field)
-            .collect()
-    }
-
-    /// Returns the rows to delete from `smart_account_keys` based on all `removed` objects in a
-    /// batch.
-    ///
-    /// Checking if parent is a `SmartAccount` is skipped, since deleting a nonexistent row is a
-    /// noop.
-    pub(crate) fn deletions<'a>(
-        removed: impl IntoIterator<Item = &'a RemovedObject>,
-    ) -> Vec<StoredDeletedObject> {
-        removed
-            .into_iter()
-            .filter(|object| object.struct_tag() == Some(&*PUBLIC_KEY_FIELD_TAG))
-            .map(StoredDeletedObject::from)
             .collect()
     }
 
@@ -114,6 +88,32 @@ impl StoredSmartAccountKey {
             key_id: field_contents.value.key_id().to_vec(),
         })
     }
+}
+
+/// Returns the ids of the `SmartAccount` objects among `objects`.
+pub(crate) fn smart_accounts_among<'a>(
+    objects: impl IntoIterator<Item = &'a Object>,
+) -> HashSet<ObjectId> {
+    objects
+        .into_iter()
+        .filter(|object| struct_tag(object) == Some(&*SMART_ACCOUNT_TAG))
+        .map(|object| object.id())
+        .collect()
+}
+
+/// Returns the rows to delete from `smart_account_keys` based on all `removed` objects in a
+/// batch.
+///
+/// Checking if parent is a `SmartAccount` is skipped, since deleting a nonexistent row is a
+/// noop.
+pub(crate) fn key_rows_to_delete<'a>(
+    removed: impl IntoIterator<Item = &'a RemovedObject>,
+) -> Vec<StoredDeletedObject> {
+    removed
+        .into_iter()
+        .filter(|object| object.struct_tag() == Some(&*PUBLIC_KEY_FIELD_TAG))
+        .map(StoredDeletedObject::from)
+        .collect()
 }
 
 /// Returns the public key dynamic fields among `objects` that are attached to
