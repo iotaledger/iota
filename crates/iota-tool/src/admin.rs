@@ -316,10 +316,17 @@ impl TrafficControlCommand {
                 change_rule(admin_api, Method::DELETE, change, output).await?;
             }
             Self::Blocklist { limit } => {
+                let dry_run = if output.json {
+                    false
+                } else {
+                    let status: TrafficControlStatus =
+                        admin_api.get(TRAFFIC_CONTROL_ROUTE, &()).await?;
+                    status.dry_run
+                };
                 let blocklist: BlockedClients = admin_api
                     .get(TRAFFIC_CONTROL_BLOCKLIST_ROUTE, &BlocklistQuery { limit })
                     .await?;
-                print_blocklist(&blocklist, output)?;
+                print_blocklist(&blocklist, dry_run, output)?;
             }
             Self::Block { client, ttl } => {
                 let answer = admin_api
@@ -987,9 +994,18 @@ fn blocklist_table(blocklist: &BlockedClients) -> Table {
     table
 }
 
-fn print_blocklist(blocklist: &BlockedClients, output: &mut Output<'_>) -> Result<()> {
+/// Prints `blocklist` as JSON, or as a table that starts with a line on dry
+/// run when `dry_run` is set.
+fn print_blocklist(
+    blocklist: &BlockedClients,
+    dry_run: bool,
+    output: &mut Output<'_>,
+) -> Result<()> {
     if output.json {
         return print_json(blocklist, output.out);
+    }
+    if dry_run {
+        writeln!(output.out, "Dry run is on: the node serves these clients")?;
     }
     writeln!(output.out, "{}", blocklist_table(blocklist))?;
     if blocklist.omitted > 0 {
@@ -1647,6 +1663,7 @@ mod tests {
             node.requests(),
             [
                 "POST /traffic-control/blocklist?client=203.0.113.9&ttl_sec=3600",
+                "GET /traffic-control?",
                 "GET /traffic-control/blocklist?limit=100",
                 "GET /traffic-control/simulation-gas-balances?top=5",
                 "GET /traffic-control/simulation-gas-balances?",
@@ -1849,6 +1866,57 @@ mod tests {
         }
     }
 
+    /// Under dry run, the blocklist table starts with a line that says that
+    /// the node serves the listed clients. The tool reads the dry run from
+    /// the status of the node. With `--json` it prints what the node answers
+    /// to the blocklist request, and asks for nothing else.
+    #[tokio::test]
+    async fn the_blocklist_says_when_dry_run_serves_the_listed_clients() {
+        for dry_run in [true, false] {
+            let node = start_admin_server(PolicyConfig {
+                dry_run,
+                ..policy()
+            })
+            .await;
+            run(
+                &node.url,
+                &["traffic-control", "block", "203.0.113.9", "--ttl", "3600"],
+            )
+            .await
+            .unwrap();
+            let out = run(&node.url, &["traffic-control", "blocklist"])
+                .await
+                .unwrap()
+                .out;
+            assert_eq!(
+                out.starts_with("Dry run is on: the node serves these clients\n"),
+                dry_run,
+                "{out}"
+            );
+            assert!(
+                out.lines()
+                    .any(|line| line.contains("203.0.113.9") && line.contains("manual")),
+                "{out}"
+            );
+            let out = run(&node.url, &["--json", "traffic-control", "blocklist"])
+                .await
+                .unwrap()
+                .out;
+            let blocklist = serde_json::from_str::<BlockedClients>(&out).unwrap();
+            assert_eq!(blocklist.clients.len(), 1, "{out}");
+            assert_eq!(
+                node.requests(),
+                [
+                    "POST /traffic-control/blocklist?client=203.0.113.9&ttl_sec=3600",
+                    "GET /traffic-control?",
+                    "GET /traffic-control/blocklist?",
+                    "GET /traffic-control/blocklist?",
+                ],
+                "dry run {dry_run}"
+            );
+        }
+    }
+
     #[test]
     fn a_blocklist_with_a_reason_of_a_later_node_shows_it_as_unknown() {
         let blocklist: BlockedClients = serde_json::from_str(
@@ -1859,6 +1927,7 @@ mod tests {
         let (mut out, mut notes) = (Vec::new(), Vec::new());
         print_blocklist(
             &blocklist,
+            false,
             &mut Output {
                 out: &mut out,
                 notes: &mut notes,
