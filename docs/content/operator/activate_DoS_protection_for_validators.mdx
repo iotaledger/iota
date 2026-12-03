@@ -204,6 +204,7 @@ The list:
 - The fullnode does not take an address that the list holds as a user. So a user inside a listed network counts as a forwarder, and the requests that name it are the forwarder's own.
 - For a service that connects over IPv6, list its IPv6 prefix of `ipv6-prefix-len` bits, as the policies count the prefix as one client. List its IPv4 address too when it can also connect over IPv4.
 - For a service on the host of the fullnode, list both `127.0.0.1` and `::1`. A loopback address that a remote service names is taken as the service's own request, so all such requests share the limits of the service.
+- List the address from which the service connects, as the fullnode sees it. A service in a container reaches the fullnode over the network of its container runtime, as in the Docker Compose setup of this repository. The fullnode then sees the address of the container on that network, not a loopback address.
 - Validators do not apply `forwarders`, so a validator does not start with `forwarders` set.
 
 The header:
@@ -217,6 +218,7 @@ The header:
 GraphQL and the indexer:
 
 - They name the address that connects to them. They send it to the fullnode they call, whether or not that fullnode lists them.
+- The indexer runs as two processes. The writer reads checkpoints and names no users. Under `default: limit` it needs no entry in the list. Under `default: deny` the fullnode refuses it, unless the list holds it or an allow rule names it. The JSON-RPC reader (`iota-indexer json-rpc-service`) names its users, and can run as several instances. List the address of each reader instance. It can differ from the address of the writer.
 - A proxy or a load balancer in front of GraphQL or the indexer is not supported together with traffic control. The service then names the proxy, not the user, so all users behind the proxy share one client: the proxy, or the service itself when the fullnode does not take the address of the proxy as a user.
 - When the fullnode refuses a call of the indexer (`RESOURCE_EXHAUSTED`), the indexer answers with the `ServerIsBusy` error code (-32009) and the message of the fullnode. This holds for every call of the indexer to the fullnode. GraphQL answers a refused call with the code `TOO_MANY_REQUESTS` and the message of the fullnode.
 
