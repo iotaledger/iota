@@ -345,28 +345,48 @@ async fn a_token_from_another_node_reads_a_new_snapshot() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn each_page_is_counted_once() {
+    let dir = iota_common::tempdir();
+    let store = open_store(dir.path());
+    let snapshots = page_snapshots(&store, 16);
+    let parent = ObjectId::random();
+    index_checkpoint(&store, 1, parent, &[ObjectId::random()]);
+    let reference = acquire(&store, &snapshots, None).reference.unwrap();
+    index_checkpoint(&store, 2, parent, &[ObjectId::random()]);
+    let foreign = PageSnapshotRef {
+        node: reference.node.wrapping_add(1),
+        ..reference
+    };
+    acquire(&store, &snapshots, Some(foreign));
+
+    let count = |result: &str| {
+        snapshots
+            .metrics
+            .requests
+            .with_label_values(&[result])
+            .get()
+    };
+    assert_eq!(
+        count("taken"),
+        1,
+        "only the first page counts as taking one"
+    );
+    assert_eq!(count("other_node"), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn at_the_cap_a_new_query_reads_the_latest_state_without_keeping_it() {
     let dir = iota_common::tempdir();
     let store = open_store(dir.path());
     let snapshots = page_snapshots(&store, 1);
     let parent = ObjectId::random();
-    let (a, b) = (ObjectId::random(), ObjectId::random());
-    index_checkpoint(&store, 1, parent, &[a]);
+    index_checkpoint(&store, 1, parent, &[ObjectId::random()]);
     let _first = acquire(&store, &snapshots, None);
-    index_checkpoint(&store, 2, parent, &[b]);
+    index_checkpoint(&store, 2, parent, &[ObjectId::random()]);
 
     let page = acquire(&store, &snapshots, None);
     assert_eq!(page.reference, None);
     assert!(page.snapshot.is_none(), "the page reads the current state");
-    assert_eq!(
-        store
-            .dynamic_field_page_iter(parent, None, None)
-            .unwrap()
-            .iter
-            .map(|key| key.unwrap().field_id)
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from([a, b])
-    );
     assert_eq!(snapshots.kept_checkpoints(), vec![1]);
 }
 

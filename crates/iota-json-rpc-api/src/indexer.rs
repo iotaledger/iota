@@ -22,10 +22,12 @@ use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 #[rpc(server, client, namespace = "iotax")]
 pub trait IndexerApi {
     /// Return the list of objects owned by an address.
-    /// Note that if the address owns more than `QUERY_MAX_RESULT_LIMIT` objects,
-    /// the pagination is not accurate, because previous page may have been updated
-    /// when the next page is fetched.
-    /// Please use iotax_queryObjects if this is a concern.
+    ///
+    /// A full node reads the pages that follow a cursor it returned from the
+    /// state of the first page, for a few minutes at most, so they show the
+    /// objects as they were then; query again without a cursor to see the
+    /// latest state. A cursor of another full node, or one used after that
+    /// time, reads the latest state instead.
     ///
     /// A full node reads a limited number of objects per page, so a page can
     /// hold fewer objects than `limit`, even none, while `hasNextPage` is
