@@ -988,13 +988,20 @@ fn print_rules(rules: &AccessRules, output: &mut Output<'_>) -> Result<()> {
 
 fn blocklist_table(blocklist: &BlockedClients) -> Table {
     let mut table = Table::new();
-    table.set_header(["Client", "Through a fullnode", "Reason", "Seconds left"]);
+    table.set_header([
+        "Client",
+        "Through a fullnode",
+        "Reason",
+        "Seconds left",
+        "Manual seconds left",
+    ]);
     for block in &blocklist.clients {
         table.add_row([
             block.client.clone(),
             block.proxied.to_string(),
             block.reason.to_string(),
             block.seconds_left.to_string(),
+            value_or_dash(block.manual_seconds_left),
         ]);
     }
     table
@@ -1763,8 +1770,8 @@ mod tests {
         );
     }
 
-    /// The value in the row of `setting` of the status table `table`.
-    fn status_row(table: &str, setting: &str) -> String {
+    /// The cells of the row of `table` whose first cell is `first`.
+    fn row_cells(table: &str, first: &str) -> Vec<String> {
         table
             .lines()
             .find_map(|line| {
@@ -1772,10 +1779,16 @@ mod tests {
                     .split(['|', '│'])
                     .map(str::trim)
                     .filter(|cell| !cell.is_empty())
+                    .map(str::to_string)
                     .collect::<Vec<_>>();
-                (cells.first() == Some(&setting)).then(|| cells[1].to_string())
+                (cells.first().map(String::as_str) == Some(first)).then_some(cells)
             })
-            .unwrap_or_else(|| panic!("no row {setting:?} in\n{table}"))
+            .unwrap_or_else(|| panic!("no row {first:?} in\n{table}"))
+    }
+
+    /// The value in the row of `setting` of the status table `table`.
+    fn status_row(table: &str, setting: &str) -> String {
+        row_cells(table, setting)[1].clone()
     }
 
     #[test]
@@ -1906,11 +1919,10 @@ mod tests {
                 dry_run,
                 "{out}"
             );
-            assert!(
-                out.lines()
-                    .any(|line| line.contains("203.0.113.9") && line.contains("manual")),
-                "{out}"
-            );
+            // The manual block is the whole block, so it ends with it.
+            let cells = row_cells(&out, "203.0.113.9");
+            assert_eq!(cells[2], "manual", "{out}");
+            assert_eq!(cells[4], cells[3], "{out}");
             let out = run(&node.url, &["--json", "traffic-control", "blocklist"])
                 .await
                 .unwrap()
@@ -1928,6 +1940,67 @@ mod tests {
                 "dry run {dry_run}"
             );
         }
+    }
+
+    /// The blocklist table shows the seconds left of a manual block in a
+    /// column of its own: a breach can make the block last longer than the
+    /// manual block. A block with no manual block in force shows `-` there.
+    #[test]
+    fn the_blocklist_table_shows_the_seconds_left_of_a_manual_block() {
+        use iota_types::traffic_control::{BlockReason, BlockedClient};
+
+        let blocklist = BlockedClients {
+            clients: vec![
+                BlockedClient {
+                    client: "203.0.113.9".to_string(),
+                    proxied: false,
+                    reason: BlockReason::Manual,
+                    seconds_left: 3000,
+                    manual_seconds_left: Some(600),
+                },
+                BlockedClient {
+                    client: "203.0.113.10".to_string(),
+                    proxied: true,
+                    reason: BlockReason::Spam,
+                    seconds_left: 50,
+                    manual_seconds_left: None,
+                },
+            ],
+            omitted: 0,
+        };
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+        print_blocklist(
+            &blocklist,
+            false,
+            &mut Output {
+                out: &mut out,
+                notes: &mut notes,
+                json: false,
+            },
+        )
+        .unwrap();
+        let table = String::from_utf8(out).unwrap();
+        assert_eq!(
+            row_cells(&table, "Client"),
+            [
+                "Client",
+                "Through a fullnode",
+                "Reason",
+                "Seconds left",
+                "Manual seconds left"
+            ],
+            "{table}"
+        );
+        assert_eq!(
+            row_cells(&table, "203.0.113.9"),
+            ["203.0.113.9", "false", "manual", "3000", "600"],
+            "{table}"
+        );
+        assert_eq!(
+            row_cells(&table, "203.0.113.10"),
+            ["203.0.113.10", "true", "spam", "50", "-"],
+            "{table}"
+        );
     }
 
     #[test]
