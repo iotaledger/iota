@@ -66,9 +66,11 @@ filter = '''
 
 [[profile.default.overrides]]
 # Fail on a busy runner (the traffic-control tests check 2-3 s time limits),
-# so they run alone.
+# so they run alone. They start last, so the runner doesn't have to empty for
+# them in the middle of the run.
 threads-required = "num-test-threads"
 retries = 4
+priority = -100
 filter = '''
 (package(iota-e2e-tests) and (test(test_validator_traffic_control_error_blocked) or test(test_fullnode_traffic_control_spam_blocked) or test(test_fullnode_traffic_control_error_blocked)))
 or (package(iota-grpc-server) and binary(traffic_control))
