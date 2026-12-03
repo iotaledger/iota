@@ -323,7 +323,7 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             gas owner authorized the transaction.
 //             Accept `ClaimAccount` transactions, with the bounds on a claim's
 //             cost, in devnet.
-//             Limit the total size of the child objects a metered
+//             Limit the total size of the child values a metered
 //             transaction loads.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
