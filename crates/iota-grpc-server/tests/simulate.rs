@@ -659,11 +659,9 @@ async fn simulations_over_the_gas_limit_are_refused() {
     assert_eq!(Code::from(refusal.code), Code::ResourceExhausted);
     let retry_secs: i64 = refusal
         .message
-        .strip_prefix("simulation gas limit reached, retry in ")
+        .strip_prefix("too many simulations, retry in ")
         .and_then(|rest| {
-            rest.strip_suffix(
-                "s, or earlier if simulations that share this gas balance are still running",
-            )
+            rest.strip_suffix("s, or earlier if your other simulations are still running")
         })
         .and_then(|secs| secs.parse().ok())
         .unwrap_or_else(|| panic!("no retry time in {:?}", refusal.message));
