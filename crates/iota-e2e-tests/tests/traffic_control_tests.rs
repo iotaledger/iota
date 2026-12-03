@@ -775,7 +775,7 @@ async fn test_fullnode_charges_a_forwarded_simulation_to_its_user() -> Result<()
         .await
         .expect_err("the second simulation of the user is over its limit");
     assert!(
-        error.to_string().contains("simulation gas limit reached"),
+        error.to_string().contains("too many simulations"),
         "{error}"
     );
     grpc_client_for(&test_cluster, "198.51.100.8")
@@ -812,7 +812,7 @@ async fn test_fullnode_ignores_the_client_ip_header_of_another_client() -> Resul
         .await
         .expect_err("naming another user does not give the client another balance");
     assert!(
-        error.to_string().contains("simulation gas limit reached"),
+        error.to_string().contains("too many simulations"),
         "{error}"
     );
     Ok(())
