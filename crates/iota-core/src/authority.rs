@@ -437,6 +437,9 @@ pub struct AuthorityMetrics {
     pub validator_scoreboard_scores: IntGaugeVec,
     pub validator_final_scores: IntGaugeVec,
     pub validator_final_scores_epoch: IntGauge,
+    pub validator_absent_rounds: IntGaugeVec,
+    pub validator_rounds_without_committed_header: IntGaugeVec,
+    pub validator_presence_credit: IntGaugeVec,
     pub invalid_misbehavior_reports_by_authority: IntGaugeVec,
 
     pub limits_metrics: Arc<LimitsMetrics>,
@@ -945,6 +948,27 @@ impl AuthorityMetrics {
                 gauge.set(-1);
                 gauge
             },
+            validator_absent_rounds: register_int_gauge_vec_with_registry!(
+                "validator_absent_rounds",
+                "Scorer version 3: rounds of the current epoch counted as absences of each authority, as if the epoch ended at the last commit. Compare with `consensus_handler_leader_round`.",
+                &["authority"],
+                registry;
+                MetricLevel::Warn,
+            ).unwrap(),
+            validator_rounds_without_committed_header: register_int_gauge_vec_with_registry!(
+                "validator_rounds_without_committed_header",
+                "Scorer version 3: rounds of the current epoch up to the last commit's leader round without a committed header of each authority. Compare with `consensus_handler_leader_round`.",
+                &["authority"],
+                registry;
+                MetricLevel::Warn,
+            ).unwrap(),
+            validator_presence_credit: register_int_gauge_vec_with_registry!(
+                "validator_presence_credit",
+                "Scorer version 3: presence credit of each authority, as if the epoch ended at the last commit. Range [0, MAX_SCORE]; the final score is this times the score from the reported faults.",
+                &["authority"],
+                registry;
+                MetricLevel::Warn,
+            ).unwrap(),
             invalid_misbehavior_reports_by_authority: register_int_gauge_vec_with_registry!(
                 "invalid_misbehavior_reports_by_authority",
                 "Cumulative count of invalid misbehavior reports received from each reporting authority in the current epoch. Bumped when a `MisbehaviorReport` consensus transaction fails sender/authority match or payload validation. Snapshot republished after each consensus commit.",
@@ -1086,6 +1110,9 @@ impl AuthorityMetrics {
         self.consensus_committed_messages.reset();
         self.consensus_handler_scores.reset();
         self.validator_scoreboard_scores.reset();
+        self.validator_absent_rounds.reset();
+        self.validator_rounds_without_committed_header.reset();
+        self.validator_presence_credit.reset();
         self.invalid_misbehavior_reports_by_authority.reset();
         self.consensus_committed_user_transactions.reset();
         self.cancelled_attested_transactions.reset();

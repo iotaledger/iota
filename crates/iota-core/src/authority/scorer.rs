@@ -121,6 +121,17 @@ impl Scoreboard {
         self.final_scores.load_full()
     }
 
+    /// For scorer version 3, the presence of each authority, by authority
+    /// index, as it would be if the epoch ended at the commit with leader
+    /// round `round` after which `stats` were taken. `None` for other scorer
+    /// versions and before the first commit of the epoch.
+    pub(crate) fn presence(&self, stats: &ConsensusStats, round: u64) -> Option<Vec<Presence>> {
+        let (VersionedScorer::V3(scorer), ConsensusStats::V2(stats)) = (&self.scorer, stats) else {
+            return None;
+        };
+        (round > 0).then(|| scorer.presence(stats, round))
+    }
+
     /// The latest published scores: the entry at position `i` is the score of
     /// the authority whose [`Committee::authority_index()`] is `i`.
     ///
@@ -683,13 +694,21 @@ impl ScorerV3 {
             self.baseline_score,
         );
 
+        fault_scores
+            .into_iter()
+            .zip(self.presence(stats, round))
+            .map(|(fault_score, presence)| presence.credit * fault_score / MAX_SCORE)
+            .collect()
+    }
+
+    /// The presence of each authority, by authority index, from the consensus
+    /// stats after a commit with leader round `round`, which must be above 0.
+    fn presence(&self, stats: &ConsensusStatsV2, round: u64) -> Vec<Presence> {
         // No later commit can add a header at or below this round, so the
         // last gap of each authority is closed here.
         let closed_round = round.saturating_sub(self.gc_depth);
-        fault_scores
-            .into_iter()
-            .enumerate()
-            .map(|(authority, fault_score)| {
+        (0..stats.absent_rounds.len())
+            .map(|authority| {
                 let last_gap =
                     closed_round.saturating_sub(stats.last_committed_header_round[authority]);
                 let absent_rounds = if last_gap >= stats.absent_rounds_min_gap {
@@ -699,14 +718,32 @@ impl ScorerV3 {
                 };
                 let rounds_without_committed_header =
                     round.saturating_sub(stats.num_committed_header_rounds[authority]);
-                let presence = self.absent_rounds.credit(share(absent_rounds, round)).min(
+                let credit = self.absent_rounds.credit(share(absent_rounds, round)).min(
                     self.rounds_without_committed_header
                         .credit(share(rounds_without_committed_header, round)),
                 );
-                presence * fault_score / MAX_SCORE
+                Presence {
+                    absent_rounds,
+                    rounds_without_committed_header,
+                    credit,
+                }
             })
             .collect()
     }
+}
+
+/// The presence of an authority under scorer version 3, as it would be if the
+/// epoch ended at a given commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Presence {
+    /// Rounds counted as absences, including a last gap that the commit
+    /// closes.
+    pub(crate) absent_rounds: u64,
+    /// Rounds up to the commit's leader round without a committed header.
+    pub(crate) rounds_without_committed_header: u64,
+    /// The lower of the two credits, up to `MAX_SCORE`; the score is this
+    /// times the score from the reported faults.
+    pub(crate) credit: u64,
 }
 
 /// Full credit (`MAX_SCORE`) up to `allowance`, none at `maximum`, linear in
@@ -941,8 +978,8 @@ mod tests {
         misbehavior::MisbehaviorReportVersion,
         report_aggregator::ReportAggregator,
         scorer::{
-            MAX_SCORE, Scoreboard, ScorerV1, ScorerV2, ScorerV3, VotingPower, quorum_values,
-            scores_by_committee_member_index,
+            MAX_SCORE, Presence, Scoreboard, ScorerV1, ScorerV2, ScorerV3, VotingPower,
+            quorum_values, scores_by_committee_member_index,
         },
     };
 
@@ -1693,6 +1730,63 @@ mod tests {
             );
             assert_eq!(scores, None, "scorer version {version}");
         }
+    }
+
+    #[test]
+    fn v3_presence_closes_only_the_last_gaps_below_the_gc_depth() {
+        let mut stats = v3_present_stats();
+        // A gap of 71 rounds in the middle of the epoch.
+        stats.absent_rounds[0] = 71;
+        stats.num_committed_header_rounds[0] = V3_ROUND - 71;
+        // Last headers at 900 and 995: the commit closes the rounds up to
+        // 1000 - 10, a gap of 90 for authority 1 and none for authority 2.
+        stats.last_committed_header_round[1] = 900;
+        stats.num_committed_header_rounds[1] = 900;
+        stats.last_committed_header_round[2] = 995;
+        stats.num_committed_header_rounds[2] = 995;
+        let presence = ScorerV3::v3_parameters(V3_GC_DEPTH).presence(&stats, V3_ROUND);
+        let expected = |absent_rounds, rounds_without_committed_header, credit| Presence {
+            absent_rounds,
+            rounds_without_committed_header,
+            credit,
+        };
+        assert_eq!(
+            presence,
+            vec![
+                // 65536 * (1_000_000 - 71_000) / 930_000
+                expected(71, 71, 65465),
+                // 65536 * (1_000_000 - 90_000) / 930_000
+                expected(90, 100, 64126),
+                expected(0, 5, MAX_SCORE),
+                expected(0, 0, MAX_SCORE),
+            ]
+        );
+    }
+
+    #[test]
+    fn scoreboard_presence_needs_scorer_3_and_a_commit() {
+        let stats = ConsensusStats::V2(v3_present_stats());
+        for version in [1, 2] {
+            let config = mock_protocol_config_with_scorer(version);
+            let scoreboard = Scoreboard::new(V3_VOTING_POWER.to_vec(), &config);
+            assert_eq!(
+                scoreboard.presence(&stats, V3_ROUND),
+                None,
+                "scorer version {version}"
+            );
+        }
+        let mut config = mock_protocol_config_with_scorer(3);
+        config.set_consensus_absent_rounds_min_gap_for_testing(V3_MIN_GAP);
+        let scoreboard = Scoreboard::new(V3_VOTING_POWER.to_vec(), &config);
+        assert_eq!(scoreboard.presence(&stats, 0), None);
+        assert_eq!(scoreboard.presence(&ConsensusStats::new(4), V3_ROUND), None);
+        let credits: Vec<u64> = scoreboard
+            .presence(&stats, V3_ROUND)
+            .unwrap()
+            .iter()
+            .map(|presence| presence.credit)
+            .collect();
+        assert_eq!(credits, vec![MAX_SCORE; 4]);
     }
 
     #[test]

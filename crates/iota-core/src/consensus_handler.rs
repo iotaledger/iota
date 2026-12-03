@@ -199,7 +199,7 @@ impl<C> ConsensusHandler<C> {
 
         // Seed the gauges so series exist from epoch start, not only after the
         // first commit.
-        publish_scoring_gauges(&epoch_store, &committee, &metrics);
+        publish_scoring_gauges(&epoch_store, &committee, &metrics, &last_consensus_stats);
 
         Self {
             epoch_store,
@@ -600,7 +600,12 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
             self.processed_cache.put(key, ());
         }
 
-        publish_scoring_gauges(&self.epoch_store, &self.committee, &self.metrics);
+        publish_scoring_gauges(
+            &self.epoch_store,
+            &self.committee,
+            &self.metrics,
+            &self.last_consensus_stats,
+        );
 
         fail_point_if!("correlated-crash-after-consensus-commit-boundary", || {
             let key = [commit_sub_dag_index, self.epoch_store.epoch()];
@@ -624,18 +629,23 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
 }
 
 /// Publishes the per-authority validator-scoring gauges sourced from
-/// `Scoreboard` and `ReportAggregator`. No-op when validator scores are
-/// disabled by protocol config.
+/// `Scoreboard`, `ReportAggregator` and the consensus stats after the last
+/// commit. No-op when validator scores are disabled by protocol config.
 fn publish_scoring_gauges(
     epoch_store: &AuthorityPerEpochStore,
     committee: &ConsensusCommittee,
     metrics: &AuthorityMetrics,
+    last_consensus_stats: &ExecutionIndicesWithStats,
 ) {
     if !epoch_store.protocol_config().calculate_validator_scores() {
         return;
     }
     let scores = epoch_store.scoreboard.current_scores();
     let invalid_reports = epoch_store.report_aggregator.invalid_reports_counts();
+    let presence = epoch_store.scoreboard.presence(
+        &last_consensus_stats.stats,
+        last_consensus_stats.index.last_committed_round,
+    );
     for (i, authority) in committee.authorities() {
         let labels = &[authority.hostname.as_str()];
         metrics
@@ -646,6 +656,21 @@ fn publish_scoring_gauges(
             .invalid_misbehavior_reports_by_authority
             .with_label_values(labels)
             .set(invalid_reports[i.value()] as i64);
+        if let Some(presence) = &presence {
+            let presence = presence[i.value()];
+            metrics
+                .validator_absent_rounds
+                .with_label_values(labels)
+                .set(presence.absent_rounds as i64);
+            metrics
+                .validator_rounds_without_committed_header
+                .with_label_values(labels)
+                .set(presence.rounds_without_committed_header as i64);
+            metrics
+                .validator_presence_credit
+                .with_label_values(labels)
+                .set(presence.credit as i64);
+        }
     }
     let epoch = epoch_store.epoch() as i64;
     if metrics.validator_final_scores_epoch.get() != epoch {
@@ -1951,6 +1976,26 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
+        let published = |gauge: &prometheus_filtered::IntGaugeVec| -> BTreeMap<String, i64> {
+            gauge
+                .collect()
+                .iter()
+                .flat_map(|family| family.get_metric())
+                .map(|metric| {
+                    (
+                        metric.get_label()[0].value().to_string(),
+                        metric.get_gauge().value() as i64,
+                    )
+                })
+                .collect()
+        };
+        let by_hostname = |values: [u64; 4]| -> BTreeMap<String, i64> {
+            consensus_committee
+                .authorities()
+                .map(|(i, authority)| (authority.hostname.clone(), values[i.value()] as i64))
+                .collect()
+        };
+
         // An authority of an earlier committee, dropped when the scores are final.
         metrics
             .validator_final_scores
@@ -1963,6 +2008,20 @@ mod tests {
                 .await;
         }
         assert_eq!(epoch_store.scoreboard.scores_for_change_epoch(), expected);
+        // The presence gauges show the parts of the score from the committed
+        // headers.
+        assert_eq!(
+            published(&metrics.validator_absent_rounds),
+            by_hostname([0; 4])
+        );
+        assert_eq!(
+            published(&metrics.validator_rounds_without_committed_header),
+            by_hostname([0, 0, 0, 1])
+        );
+        assert_eq!(
+            published(&metrics.validator_presence_credit),
+            by_hostname([MAX_SCORE, MAX_SCORE, MAX_SCORE, 40960])
+        );
         // Only that commit stores them.
         assert_eq!(
             epoch_store.queued_final_validator_scores_for_tests(),
@@ -1977,23 +2036,10 @@ mod tests {
         assert_eq!(epoch_store.scoreboard.scores_for_change_epoch(), expected);
         // The final scores stay published through the epoch change.
         metrics.reset_on_reconfigure();
-        let published: BTreeMap<String, u64> = metrics
-            .validator_final_scores
-            .collect()
-            .iter()
-            .flat_map(|family| family.get_metric())
-            .map(|metric| {
-                (
-                    metric.get_label()[0].value().to_string(),
-                    metric.get_gauge().value() as u64,
-                )
-            })
-            .collect();
-        let by_hostname: BTreeMap<String, u64> = consensus_committee
-            .authorities()
-            .map(|(i, authority)| (authority.hostname.clone(), expected[i.value()]))
-            .collect();
-        assert_eq!(published, by_hostname);
+        assert_eq!(
+            published(&metrics.validator_final_scores),
+            by_hostname(expected.clone().try_into().unwrap())
+        );
         assert_eq!(
             metrics.validator_final_scores_epoch.get(),
             epoch_store.epoch() as i64
