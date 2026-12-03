@@ -1070,8 +1070,8 @@ mod tests {
     use axum::{body::to_bytes, extract::Query, http::Uri};
     use iota_core::authority::test_authority_builder::TestAuthorityBuilder;
     use iota_types::traffic_control::{
-        AccessRules, BlockedClients, PolicyConfig, SimulationGasBalances, SimulationGasLimitConfig,
-        SimulationGasLimitStatus, TrafficControlStatus,
+        AccessRules, BlockedClients, PolicyConfig, PolicyType, SimulationGasBalances,
+        SimulationGasLimitConfig, SimulationGasLimitStatus, TrafficControlStatus,
     };
     use serde::de::DeserializeOwned;
     use tower::ServiceExt;
@@ -2094,6 +2094,62 @@ mod tests {
         assert!(
             body.contains("Dry run is on, so the node still serves it."),
             "{body}"
+        );
+    }
+
+    /// A threshold for a policy that is off answers 400. The answer names the
+    /// policy and the config that gives it the threshold of the request, and
+    /// that config loads. The request changes nothing, also not the dry run
+    /// that it sets as well.
+    #[tokio::test]
+    async fn a_threshold_for_a_policy_that_is_off_names_the_policy_and_its_config() {
+        let state = authority(Some(PolicyConfig {
+            spam_policy_type: PolicyType::NoOp,
+            error_policy_type: PolicyType::NoOp,
+            dry_run: false,
+            ..Default::default()
+        }))
+        .await;
+        for (parameter, policy) in [("spam_threshold", "spam"), ("error_threshold", "error")] {
+            let (status, body) = send_to_traffic_control_router(
+                &state,
+                "POST",
+                &format!("/traffic-control?dry_run=true&{parameter}=10"),
+            )
+            .await;
+            assert_eq!(
+                (status, body.as_str()),
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Invalid admin request: The {policy} policy is off (NoOp), so it has no \
+                         threshold. To use a threshold, set `{policy}-policy-type: \
+                         {{freq-threshold: {{client-threshold: 10}}}}` in the node config and \
+                         restart the node\n"
+                    )
+                    .as_str()
+                ),
+                "{parameter}"
+            );
+            let config: PolicyConfig = serde_yaml::from_str(body.split('`').nth(1).unwrap())
+                .unwrap_or_else(|err| panic!("{parameter}: the config in the answer: {err}"));
+            let policy_type = match policy {
+                "spam" => config.spam_policy_type,
+                _ => config.error_policy_type,
+            };
+            let PolicyType::FreqThreshold(freq_threshold) = policy_type else {
+                panic!("{parameter}: {policy_type:?}");
+            };
+            assert_eq!(freq_threshold.client_threshold, 10, "{parameter}");
+        }
+        let status = state.traffic_control_status().unwrap();
+        assert_eq!(
+            (
+                status.spam_threshold,
+                status.error_threshold,
+                status.dry_run
+            ),
+            (None, None, false)
         );
     }
 
