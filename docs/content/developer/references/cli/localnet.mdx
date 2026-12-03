@@ -135,7 +135,7 @@ The following are rejected:
 
 `metrics-address`, `admin-interface-address`, `json-rpc-address`, the gRPC settings and the database paths are freely overridable. `fullnode:enable-grpc-api=true` on its own serves the API at the default `0.0.0.0:50051`; add `fullnode:grpc-api-config={address: <HOST:PORT>}` to serve it elsewhere. Enabling the API on a validator is rejected, because a validator never starts the gRPC server.
 
-A field set inside a section the config leaves at its default starts from that section's own per-field defaults, which for `policy-config` are not the traffic control policy the node config defaults to. Set the whole section when the rest of it matters.
+A field set inside a section the config leaves at its default starts from that section's own per-field defaults. For `policy-config` these are the values of the traffic control policy that the node config defaults to.
 
 ### Node config files {#node-config-files}
 
