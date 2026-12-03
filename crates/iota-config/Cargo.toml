@@ -47,3 +47,6 @@ iota-multiaddr.workspace = true
 iota-names.workspace = true
 prometheus-filtered.workspace = true
 starfish-config.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
