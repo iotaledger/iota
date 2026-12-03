@@ -4172,39 +4172,54 @@ impl AuthorityState {
 
     /// How far this node's newest executed checkpoint is behind the local
     /// clock, `None` when nothing is executed yet.
-    fn execution_lag(&self) -> Option<Duration> {
-        let Ok(Some(executed)) = self.checkpoint_store.get_highest_executed_checkpoint() else {
-            return None;
+    ///
+    /// # Errors
+    ///
+    /// When the checkpoint store cannot be read.
+    fn execution_lag(&self) -> Result<Option<Duration>, TypedStoreError> {
+        let Some(executed) = self.checkpoint_store.get_highest_executed_checkpoint()? else {
+            return Ok(None);
         };
         let executed_at = UNIX_EPOCH + Duration::from_millis(executed.timestamp_ms);
-        Some(
+        Ok(Some(
             SystemTime::now()
                 .duration_since(executed_at)
                 .unwrap_or_default(),
-        )
+        ))
     }
 
     /// Whether this node is still catching up with the network: nothing is
     /// executed yet, or its newest executed checkpoint is more than
     /// [`CATCH_UP_LAG`] old.
     fn is_catching_up(&self) -> bool {
-        self.execution_lag().is_none_or(|lag| lag > CATCH_UP_LAG)
+        self.execution_lag()
+            .ok()
+            .flatten()
+            .is_none_or(|lag| lag > CATCH_UP_LAG)
     }
 
     /// Refuses a submission while this validator's newest executed checkpoint
     /// is more than [`ATTESTATION_MAX_EXECUTION_LAG`] old: its dry run would
     /// read object versions the network has replaced. A validator that has
-    /// executed no checkpoint yet is not refused.
+    /// executed no checkpoint yet is not refused, one that cannot read its
+    /// checkpoint store is.
     ///
     /// # Errors
     ///
     /// [`IotaError::ValidatorOverloadedRetryAfter`], so that the client
     /// submits through another validator.
     pub(crate) fn check_execution_lag_for_attestation(&self) -> IotaResult {
-        if self
-            .execution_lag()
-            .is_some_and(|lag| lag > ATTESTATION_MAX_EXECUTION_LAG)
-        {
+        let refuse = match self.execution_lag() {
+            Ok(lag) => lag.is_some_and(|lag| lag > ATTESTATION_MAX_EXECUTION_LAG),
+            Err(err) => {
+                error!(
+                    "Failed to read the newest executed checkpoint, refusing the submission: \
+                     {err:?}"
+                );
+                true
+            }
+        };
+        if refuse {
             self.update_overload_metrics("catching_up");
             return Err(IotaError::ValidatorOverloadedRetryAfter {
                 retry_after_secs: 10,
@@ -4296,7 +4311,7 @@ impl AuthorityState {
                          expiry of historic objects"
                     ),
                     (false, true) => info!(
-                        lag_s = this.execution_lag().map(|lag| lag.as_secs()),
+                        lag_s = this.execution_lag().ok().flatten().map(|lag| lag.as_secs()),
                         "Not compacting the buckets of closed epochs while the node catches up: \
                          its newest executed checkpoint is more than {} minutes old",
                         CATCH_UP_LAG.as_secs() / 60
