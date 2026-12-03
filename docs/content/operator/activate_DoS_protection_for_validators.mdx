@@ -372,6 +372,8 @@ After enabling the `TrafficController`, monitor your node's metrics to ensure le
 
 Start with `dry-run: true` to observe what would be blocked without actually blocking traffic, then adjust thresholds as needed before setting `dry-run: false`.
 
+Under dry run, the blocklist (`GET /traffic-control/blocklist`) lists the clients that a policy or a manual block would refuse, each for the TTL of its block. It does not list the clients that a deny rule or `default: deny` would refuse. On a node in dry run, check the blocklist before you turn dry run off: the node then logs the block line of each block still in force.
+
 ## Troubleshooting
 
 If legitimate traffic is being blocked:
