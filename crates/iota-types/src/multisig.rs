@@ -5,7 +5,7 @@
 pub use enum_dispatch::enum_dispatch;
 use iota_sdk_crypto::{Verifier, multisig::MultisigVerifier};
 use iota_sdk_types::{
-    Address, SigningDigest,
+    Address, PublicKey, SigningDigest,
     crypto::{IntentMessage, MultisigAggregatedSignature},
 };
 use serde::Serialize;
@@ -42,6 +42,29 @@ impl AuthenticatorTrait for MultisigAggregatedSignature {
         multisig_address: Address,
         verify_params: &VerifyParams,
     ) -> Result<(), IotaError> {
+        // TODO(https://github.com/iotaledger/iota-rust-sdk/issues/1880): remove
+        // once the SDK verifiers take the strict secp256r1 option.
+        // Only the members that sign are checked. An invalid bitmap or member
+        // index is left to the verifier, which rejects it.
+        if let Ok(indices) = self.indices() {
+            for (member_idx, _) in indices.into_iter().zip(self.signatures()) {
+                match self
+                    .committee()
+                    .members()
+                    .get(usize::from(member_idx))
+                    .map(|member| member.public_key())
+                {
+                    Some(PublicKey::Secp256r1(public_key)) => {
+                        verify_params.reject_compact_secp256r1_key(public_key)?
+                    }
+                    Some(PublicKey::Passkey(public_key)) => {
+                        verify_params.reject_compact_secp256r1_key(public_key.inner())?
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let verifier = MultisigVerifier::new()
             .with_address(multisig_address)
             .with_accept_passkey_in_multisig(verify_params.accept_passkey_in_multisig)

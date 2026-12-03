@@ -5,18 +5,22 @@
 use iota_protocol_config::ProtocolConfig;
 use iota_sdk_crypto::{Verifier, simple::SimpleVerifier};
 use iota_sdk_types::{
-    Address, SigningDigest, UserSignature,
+    Address, Secp256r1PublicKey, SigningDigest, UserSignature,
     crypto::{IntentMessage, SimpleSignature},
 };
 use serde::Serialize;
 
-use crate::error::{IotaError, IotaResult};
+use crate::{
+    crypto::is_secp256r1_compact_encoding,
+    error::{IotaError, IotaResult},
+};
 
 #[derive(Debug, Clone)]
 pub struct VerifyParams {
     pub accept_passkey_in_multisig: bool,
     pub additional_multisig_checks: bool,
     pub reject_partially_signed_mixed_ed25519_multisig: bool,
+    pub secp256r1_strict_public_keys: bool,
 }
 
 impl VerifyParams {
@@ -29,6 +33,7 @@ impl VerifyParams {
             accept_passkey_in_multisig,
             additional_multisig_checks,
             reject_partially_signed_mixed_ed25519_multisig,
+            secp256r1_strict_public_keys: false,
         }
     }
 
@@ -39,6 +44,37 @@ impl VerifyParams {
             config.additional_multisig_checks(),
             config.reject_partially_signed_mixed_ed25519_multisig(),
         )
+        .with_secp256r1_strict_public_keys(config.secp256r1_strict_public_keys())
+    }
+
+    /// Whether secp256r1 public keys in the SEC1 compact encoding are
+    /// rejected. Set from the `secp256r1_strict_public_keys` protocol flag.
+    pub fn with_secp256r1_strict_public_keys(mut self, strict: bool) -> Self {
+        self.secp256r1_strict_public_keys = strict;
+        self
+    }
+
+    /// If `secp256r1_strict_public_keys` is set, rejects `public_key` if it is
+    /// in the SEC1 compact encoding.
+    pub(crate) fn reject_compact_secp256r1_key(
+        &self,
+        public_key: &Secp256r1PublicKey,
+    ) -> IotaResult {
+        if self.secp256r1_strict_public_keys && is_secp256r1_compact_encoding(public_key.as_ref()) {
+            return Err(IotaError::InvalidSignature {
+                error: "secp256r1 public key in the SEC1 compact encoding".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// If `secp256r1_strict_public_keys` is set, rejects `signature` if it is a
+    /// secp256r1 signature whose public key is in the SEC1 compact encoding.
+    pub(crate) fn reject_compact_signature_key(&self, signature: &SimpleSignature) -> IotaResult {
+        if let SimpleSignature::Secp256r1 { public_key, .. } = signature {
+            self.reject_compact_secp256r1_key(public_key)?;
+        }
+        Ok(())
     }
 }
 
@@ -125,7 +161,7 @@ impl AuthenticatorTrait for SimpleSignature {
         &self,
         digest: &SigningDigest,
         author: Address,
-        _aux_verify_data: &VerifyParams,
+        aux_verify_data: &VerifyParams,
     ) -> IotaResult {
         // `SimpleVerifier` only checks the signature against its embedded public
         // key, so the signer/author binding is enforced here.
@@ -135,6 +171,9 @@ impl AuthenticatorTrait for SimpleSignature {
                 error: format!("Incorrect signer, expected {author}, got {address}"),
             });
         }
+        // TODO(https://github.com/iotaledger/iota-rust-sdk/issues/1880): remove
+        // once the SDK verifiers take the strict secp256r1 option.
+        aux_verify_data.reject_compact_signature_key(self)?;
 
         SimpleVerifier
             .verify(digest, self)

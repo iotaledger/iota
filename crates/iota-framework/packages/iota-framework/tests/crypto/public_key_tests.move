@@ -84,6 +84,18 @@ fun create_multisig_key_multiple_signers() {
 }
 
 #[test]
+fun create_multisig_key_secp256r1_member_in_compact_encoding() {
+    // Multisig with a Secp256r1 member in the SEC1 compact encoding (prefix 0x05). Member keys
+    // are not checked, so the key is created.
+    // vec_len(1) | tag(2=Secp256r1) | key(33B) | weight(1) | threshold_le(1)
+    let raw = x"0102056b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296010100";
+    let public_key = public_key::create(signature_scheme::multisig(), raw);
+
+    assert_eq(public_key.scheme(), signature_scheme::multisig());
+    assert_ref_eq(public_key.raw_bytes(), &raw);
+}
+
+#[test]
 fun create_multisig_key_secp256k1_member_not_on_curve() {
     // Multisig with a Secp256k1 member whose bytes are all-zero (prefix 0x00 is invalid). Member
     // keys are not checked against their curves, so the key is created.
@@ -239,6 +251,23 @@ fun create_secp256r1_uncompressed_key_aborts() {
 #[expected_failure(abort_code = iota::public_key::EInvalidPublicKeyBytes)]
 fun create_passkey_uncompressed_key_aborts() {
     public_key::create(signature_scheme::passkey(), SECP256R1_G_UNCOMPRESSED);
+}
+
+/// The secp256r1 generator point in the SEC1 compact encoding (prefix 0x05), which decodes to
+/// the generator point.
+const SECP256R1_G_COMPACT: vector<u8> =
+    x"056b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296";
+
+#[test]
+#[expected_failure(abort_code = iota::public_key::EInvalidPublicKeyBytes)]
+fun create_secp256r1_compact_key_aborts() {
+    public_key::create(signature_scheme::secp256r1(), SECP256R1_G_COMPACT);
+}
+
+#[test]
+#[expected_failure(abort_code = iota::public_key::EInvalidPublicKeyBytes)]
+fun create_passkey_compact_key_aborts() {
+    public_key::create(signature_scheme::passkey(), SECP256R1_G_COMPACT);
 }
 
 #[test]
