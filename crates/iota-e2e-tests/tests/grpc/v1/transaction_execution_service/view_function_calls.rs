@@ -393,9 +393,7 @@ async fn a_view_call_over_the_simulation_gas_limit_is_refused() {
         tonic::Code::ResourceExhausted
     );
     assert!(
-        error
-            .message
-            .starts_with("simulation gas limit reached, retry in "),
+        error.message.starts_with("too many simulations, retry in "),
         "{}",
         error.message
     );
