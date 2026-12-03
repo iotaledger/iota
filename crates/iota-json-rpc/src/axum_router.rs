@@ -478,11 +478,9 @@ mod tests {
         );
         let retry_secs: u64 = error["message"]
             .as_str()
-            .and_then(|message| message.strip_prefix("simulation gas limit reached, retry in "))
+            .and_then(|message| message.strip_prefix("too many simulations, retry in "))
             .and_then(|rest| {
-                rest.strip_suffix(
-                    "s, or earlier if simulations that share this gas balance are still running",
-                )
+                rest.strip_suffix("s, or earlier if your other simulations are still running")
             })
             .and_then(|secs| secs.parse().ok())
             .unwrap_or_else(|| panic!("no retry time in the message: {body}"));

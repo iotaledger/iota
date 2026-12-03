@@ -542,7 +542,7 @@ async fn test_fullnode_json_rpc_simulation_gas_limit() -> Result<(), anyhow::Err
     assert!(
         error
             .to_string()
-            .contains("simulation gas limit reached, retry in "),
+            .contains("too many simulations, retry in "),
         "{error}"
     );
     let _: IotaObjectResponse = jsonrpc_client
@@ -702,11 +702,9 @@ fn assert_simulation_gas_refusal(error: jsonrpsee::core::ClientError) {
     );
     let retry_secs: u64 = error
         .message()
-        .strip_prefix("simulation gas limit reached, retry in ")
+        .strip_prefix("too many simulations, retry in ")
         .and_then(|rest| {
-            rest.strip_suffix(
-                "s, or earlier if simulations that share this gas balance are still running",
-            )
+            rest.strip_suffix("s, or earlier if your other simulations are still running")
         })
         .and_then(|secs| secs.parse().ok())
         .unwrap_or_else(|| panic!("no retry time in the message: {error}"));
