@@ -1267,7 +1267,7 @@ static LIVE_CLUSTERS: Mutex<Option<(Option<TestSpeedOverrides>, usize)>> = Mutex
 /// Keeps a test cluster's test speed overrides installed while the cluster is
 /// alive.
 struct TestSpeedOverridesGuard {
-    _base_override: Option<BaseOverrideGuard>,
+    base_override: Option<BaseOverrideGuard>,
 }
 
 impl TestSpeedOverridesGuard {
@@ -1293,7 +1293,7 @@ impl TestSpeedOverridesGuard {
             }
         }
         Self {
-            _base_override: overrides.map(|overrides| {
+            base_override: overrides.map(|overrides| {
                 ProtocolConfig::apply_base_overrides_for_testing(move |_, cfg| overrides.apply(cfg))
             }),
         }
@@ -1305,6 +1305,9 @@ impl Drop for TestSpeedOverridesGuard {
         let mut live = LIVE_CLUSTERS
             .lock()
             .expect("no thread panics while holding the live cluster list");
+        // Remove the override while holding the lock, so that a cluster built
+        // once the count reaches zero never runs with it.
+        self.base_override.take();
         if let Some((_, count)) = &mut *live {
             *count -= 1;
             if *count == 0 {
