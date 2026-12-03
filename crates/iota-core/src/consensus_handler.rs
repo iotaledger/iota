@@ -1758,6 +1758,8 @@ mod tests {
             config.set_calculate_validator_scores_for_testing(true);
             config.set_pass_calculated_validator_scores_to_advance_epoch_for_testing(false);
             config.set_consensus_absent_rounds_min_gap_for_testing(10);
+            // The second commit waits for the first to execute.
+            config.set_pcool_deterministic_validation_horizon_distance_for_testing(1);
             config
         });
         let network_config =
@@ -1839,9 +1841,24 @@ mod tests {
         let stored = consensus_handler.last_consensus_stats.clone();
         authority_per_epoch_store_tests::store_last_consensus_stats(&epoch_store, &stored);
 
-        consensus_handler
-            .handle_consensus_output_for_test(commits[1].clone())
-            .await;
+        let authority =
+            consensus_committee.authority(consensus_committee.to_authority_index(1).unwrap());
+        let absent_rounds = |metrics: &AuthorityMetrics| {
+            metrics
+                .validator_absent_rounds
+                .with_label_values(&[authority.hostname.as_str()])
+                .get()
+        };
+        let metrics = consensus_handler.metrics.clone();
+        let mut second =
+            Box::pin(consensus_handler.handle_consensus_output_for_test(commits[1].clone()));
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(metrics.consensus_handler_leader_round.get(), 40);
+        assert_eq!(metrics.validator_presence_round.get(), 20);
+        assert_eq!(absent_rounds(&metrics), 19);
+        second.await;
+        assert_eq!(metrics.validator_presence_round.get(), 40);
+        assert_eq!(absent_rounds(&metrics), 38);
         // Authority 0: a gap of 18. Authority 1: a gap of 19 more. Authority 2:
         // a gap of exactly the minimum, with two headers at one round.
         // Authority 3: nothing committed yet.
@@ -1856,16 +1873,7 @@ mod tests {
         let mut consensus_handler = new_handler(reopened);
         assert_eq!(consensus_handler.last_consensus_stats, stored);
         assert_eq!(consensus_handler.metrics.validator_presence_round.get(), 20);
-        let authority =
-            consensus_committee.authority(consensus_committee.to_authority_index(1).unwrap());
-        assert_eq!(
-            consensus_handler
-                .metrics
-                .validator_absent_rounds
-                .with_label_values(&[authority.hostname.as_str()])
-                .get(),
-            19
-        );
+        assert_eq!(absent_rounds(&consensus_handler.metrics), 19);
         // The replay skips the first commit, which the stored stats include.
         for commit in &commits {
             consensus_handler
