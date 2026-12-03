@@ -2165,6 +2165,9 @@
                 "object_record_new_uid_cost_base": {
                   "u64": "52"
                 },
+                "object_runtime_max_loaded_child_value_size": {
+                  "u64": "5000000"
+                },
                 "object_runtime_max_num_cached_objects": {
                   "u64": "1000"
                 },

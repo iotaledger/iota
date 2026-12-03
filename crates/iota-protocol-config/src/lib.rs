@@ -323,6 +323,8 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             gas owner authorized the transaction.
 //             Accept `ClaimAccount` transactions, with the bounds on a claim's
 //             cost, in devnet.
+//             Limit the total size of the child values a metered
+//             transaction loads.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -1998,6 +2000,10 @@ pub struct ProtocolConfig {
     // Upper bound on the bytes a `ClaimAccount` stores beyond its raw public key bytes: the
     // account object, its authenticator function reference and the field holding the key.
     claim_account_storage_bytes_bound: Option<u64>,
+
+    /// Maximum total abstract size of child values loaded from storage in a
+    /// transaction.
+    object_runtime_max_loaded_child_value_size: Option<u64>,
 }
 
 // feature flags
@@ -3487,6 +3493,8 @@ impl ProtocolConfig {
             claim_account_max_computation_units: None,
             claim_account_storage_bytes_bound: None,
 
+            object_runtime_max_loaded_child_value_size: None,
+
             // When adding a new constant, set it to None in the earliest version, like this:
             // new_constant: None,
         };
@@ -4396,6 +4404,8 @@ impl ProtocolConfig {
                     // first.
                     cfg.feature_flags
                         .consensus_commit_transactions_once_traversed = true;
+
+                    cfg.object_runtime_max_loaded_child_value_size = Some(5_000_000);
                 }
                 // Use this template when making changes:
                 //
