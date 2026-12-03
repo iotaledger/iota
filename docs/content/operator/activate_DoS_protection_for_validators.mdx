@@ -298,6 +298,7 @@ A deny rule, `default_action=deny` or a block that the node adds at runtime appl
 `iota-tool admin traffic-control` calls these routes. Its commands are `status`, `set`, `access-rules list`, `access-rules add|remove allow|deny <client>`, `blocklist`, `block <client> --ttl <seconds>`, `unblock <client>` and `simulation-gas-balances`:
 
 - Listings print tables. With `--json`, the commands print JSON.
+- `status` shows `off` for the threshold of a spam or error policy that is off.
 - The changes print the answer of the node. `set` writes that answer to standard error, then prints the settings in force.
 - `set --default-action deny` shows the warning below and asks to confirm the change first. `--yes` skips the question.
 - The commands reach `http://127.0.0.1:1337` unless `--admin-url` names another address. Without `--admin-url`, `save` reaches the `admin-interface-address` of its `--config` file.
