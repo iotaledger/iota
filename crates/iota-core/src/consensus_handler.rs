@@ -642,10 +642,10 @@ fn publish_scoring_gauges(
     }
     let scores = epoch_store.scoreboard.current_scores();
     let invalid_reports = epoch_store.report_aggregator.invalid_reports_counts();
-    let presence = epoch_store.scoreboard.presence(
-        &last_consensus_stats.stats,
-        last_consensus_stats.index.last_committed_round,
-    );
+    let round = last_consensus_stats.index.last_committed_round;
+    let presence = epoch_store
+        .scoreboard
+        .presence(&last_consensus_stats.stats, round);
     for (i, authority) in committee.authorities() {
         let labels = &[authority.hostname.as_str()];
         metrics
@@ -671,6 +671,9 @@ fn publish_scoring_gauges(
                 .with_label_values(labels)
                 .set(presence.credit as i64);
         }
+    }
+    if presence.is_some() {
+        metrics.validator_presence_round.set(round as i64);
     }
     let epoch = epoch_store.epoch() as i64;
     if metrics.validator_final_scores_epoch.get() != epoch {
@@ -1751,6 +1754,9 @@ mod tests {
     async fn consensus_handler_counts_absent_rounds() {
         telemetry_subscribers::init_for_testing();
         let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+            config.set_scorer_version_for_testing(3);
+            config.set_calculate_validator_scores_for_testing(true);
+            config.set_pass_calculated_validator_scores_to_advance_epoch_for_testing(false);
             config.set_consensus_absent_rounds_min_gap_for_testing(10);
             config
         });
@@ -1849,6 +1855,17 @@ mod tests {
         let reopened = reopen_for_handler(&state, &network_config, &epoch_store).await;
         let mut consensus_handler = new_handler(reopened);
         assert_eq!(consensus_handler.last_consensus_stats, stored);
+        assert_eq!(consensus_handler.metrics.validator_presence_round.get(), 20);
+        let authority =
+            consensus_committee.authority(consensus_committee.to_authority_index(1).unwrap());
+        assert_eq!(
+            consensus_handler
+                .metrics
+                .validator_absent_rounds
+                .with_label_values(&[authority.hostname.as_str()])
+                .get(),
+            19
+        );
         // The replay skips the first commit, which the stored stats include.
         for commit in &commits {
             consensus_handler
@@ -1856,6 +1873,7 @@ mod tests {
                 .await;
         }
         assert_eq!(consensus_handler.last_consensus_stats, after_both);
+        assert_eq!(consensus_handler.metrics.validator_presence_round.get(), 40);
     }
 
     /// Scorer version 3 scores once, in the commit that completes the
@@ -2036,6 +2054,7 @@ mod tests {
         assert_eq!(epoch_store.scoreboard.scores_for_change_epoch(), expected);
         // The final scores stay published through the epoch change.
         metrics.reset_on_reconfigure();
+        assert_eq!(metrics.validator_presence_round.get(), 0);
         assert_eq!(
             published(&metrics.validator_final_scores),
             by_hostname(expected.clone().try_into().unwrap())

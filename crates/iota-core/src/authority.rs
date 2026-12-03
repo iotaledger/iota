@@ -437,6 +437,7 @@ pub struct AuthorityMetrics {
     pub validator_scoreboard_scores: IntGaugeVec,
     pub validator_final_scores: IntGaugeVec,
     pub validator_final_scores_epoch: IntGauge,
+    pub validator_presence_round: IntGauge,
     pub validator_absent_rounds: IntGaugeVec,
     pub validator_rounds_without_committed_header: IntGaugeVec,
     pub validator_presence_credit: IntGaugeVec,
@@ -948,16 +949,22 @@ impl AuthorityMetrics {
                 gauge.set(-1);
                 gauge
             },
+            validator_presence_round: register_int_gauge_with_registry!(
+                "validator_presence_round",
+                "Leader round used to calculate the scorer 3 presence metrics, or 0 before the first calculation in the epoch.",
+                registry;
+                MetricLevel::Warn,
+            ).unwrap(),
             validator_absent_rounds: register_int_gauge_vec_with_registry!(
                 "validator_absent_rounds",
-                "Scorer version 3: rounds of the current epoch counted as absences of each authority, as if the epoch ended at the last commit. Compare with `consensus_handler_leader_round`.",
+                "Scorer version 3: rounds of the current epoch counted as absences of each authority, as if the epoch ended at the last commit. Divide by `validator_presence_round` for the share.",
                 &["authority"],
                 registry;
                 MetricLevel::Warn,
             ).unwrap(),
             validator_rounds_without_committed_header: register_int_gauge_vec_with_registry!(
                 "validator_rounds_without_committed_header",
-                "Scorer version 3: rounds of the current epoch up to the last commit's leader round without a committed header of each authority. Compare with `consensus_handler_leader_round`.",
+                "Scorer version 3: rounds of the current epoch up to the last commit's leader round without a committed header of each authority. Divide by `validator_presence_round` for the share.",
                 &["authority"],
                 registry;
                 MetricLevel::Warn,
@@ -1113,6 +1120,7 @@ impl AuthorityMetrics {
         self.validator_absent_rounds.reset();
         self.validator_rounds_without_committed_header.reset();
         self.validator_presence_credit.reset();
+        self.validator_presence_round.set(0);
         self.invalid_misbehavior_reports_by_authority.reset();
         self.consensus_committed_user_transactions.reset();
         self.cancelled_attested_transactions.reset();
