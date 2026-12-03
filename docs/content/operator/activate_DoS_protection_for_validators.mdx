@@ -331,6 +331,12 @@ A manual block (`POST /traffic-control/blocklist`) and an unblock (`DELETE /traf
 - An unblock also removes the block of the client where it reached the node through a fullnode. It resets what the spam and error policies counted for the client, and its gas balance, also when the client had no block; otherwise the next request of the client would block it again.
 - An unblock logs a `client_unblocked client=<client>` line under the same log target, `iota_node::client_blocked`, so a firewall that acts on the block line can lift its ban. The node logs it also when it holds no block for the client. A firewall ban outlives a restart of the node, while the blocklist does not, so an unblock after a restart still lifts the ban. A firewall ignores the unban of an address that it does not ban.
 
+For a host firewall that acts on these lines:
+
+- Ban the client for `ttl_secs` seconds from the block line. The node logs no line when a block ends by itself, so a longer ban keeps out a client that the node serves again. Meanwhile every user behind the address of that client gets only connection errors.
+- Ban an IPv6 client as the line names it: its prefix of `ipv6-prefix-len` bits, such as `2001:db8:1:2::/64`.
+- Behind a proxy or a load balancer on another host, act at the proxy or the load balancer. The client that the line names does not connect to the host of the node, so a ban on that host does not stop it.
+
 The node keeps no block of a client that an allow rule decides for, since a firewall that acts on the block line would ban that client. The node decides on the address or the network at hand:
 
 - A breach blocks nothing when an allow rule decides for the address that breached the policy. This also holds for a request that the node checked before the rule went in.
