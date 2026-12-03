@@ -363,8 +363,8 @@ mod tests {
     /// `SimulationGasRefusal`: `RESOURCE_EXHAUSTED` with a `RetryInfo` detail.
     #[test]
     fn a_gas_refusal_of_the_fullnode_reaches_the_client_with_its_reason_and_retry_time() {
-        const MESSAGE: &str = "simulation gas limit reached, retry in 42s, or earlier if \
-                               simulations that share this gas balance are still running";
+        const MESSAGE: &str = "too many simulations, retry in 42s, or earlier if your other \
+                               simulations are still running";
         let mut retry_info = RetryInfo::default();
         retry_info.retry_delay = Some(prost_types::Duration {
             seconds: 42,
