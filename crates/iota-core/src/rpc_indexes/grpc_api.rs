@@ -87,10 +87,16 @@ impl RpcIndexesStore {
     ) -> Result<impl Iterator<Item = OwnedObjectIteratorItem> + '_, StorageError> {
         self.require_grpc()?;
         let cursor_key = cursor.map(|cursor| OwnerIndexKey::for_cursor(owner, cursor));
+        let cursor_object_id = cursor.map(|cursor| cursor.object_id);
         let type_filter = OwnerTypeFilter::from_struct_tag(object_type.as_ref());
         Ok(self
             .owner_iter_at(owner, cursor_key.as_ref(), type_filter, snapshot)
             .map_err(|e| StorageError::custom(e.to_string()))?
+            // The cursor's object moved to a later key because its balance
+            // changed; it was returned on the previous page.
+            .filter(move |result| {
+                !matches!(result, Ok((key, _)) if Some(key.object_id) == cursor_object_id)
+            })
             .map(|result| {
                 result.map(|(key, info)| {
                     let cursor = OwnedObjectCursor::from(&key);

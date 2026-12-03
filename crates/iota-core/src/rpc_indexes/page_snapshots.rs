@@ -165,30 +165,30 @@ impl PageSnapshots {
             });
         }
         let now = Instant::now();
+        // Why the snapshot the token names is not read, if a token names one;
+        // the page is counted under this instead of what it reads.
+        let mut missed = None;
         if let Some(requested) = requested {
             if requested.node != self.node {
-                self.metrics
-                    .requests
-                    .with_label_values(&["other_node"])
-                    .inc();
+                missed = Some("other_node");
             } else if let Some(page) = self.kept_page(requested.checkpoint, now) {
-                self.metrics.requests.with_label_values(&["reused"]).inc();
+                self.record_request(None, "reused");
                 return Ok(page);
             } else {
-                self.metrics.requests.with_label_values(&["expired"]).inc();
+                missed = Some("expired");
             }
         }
 
         if let Some(checkpoint) = watermark.get(&())? {
             if let Some(page) = self.kept_page(checkpoint, now) {
-                self.metrics.requests.with_label_values(&["shared"]).inc();
+                self.record_request(missed, "shared");
                 return Ok(page);
             }
         }
         // Full until the sweep drops expired snapshots, so a page does not
         // take a snapshot only to throw it away.
         if self.kept.lock().len() >= self.max_snapshots {
-            self.metrics.requests.with_label_values(&["full"]).inc();
+            self.record_request(missed, "full");
             return Ok(PageSnapshot {
                 snapshot: None,
                 reference: None,
@@ -218,19 +218,19 @@ impl PageSnapshots {
         // Another query may have taken one since the watermark was read.
         if let Some(existing) = kept.get(&checkpoint) {
             if now < self.expires_at(existing) {
-                self.metrics.requests.with_label_values(&["shared"]).inc();
+                self.record_request(missed, "shared");
                 return Ok(self.page_of(checkpoint, existing));
             }
         }
         if !kept.contains_key(&checkpoint) && kept.len() >= self.max_snapshots {
-            self.metrics.requests.with_label_values(&["full"]).inc();
+            self.record_request(missed, "full");
             return Ok(PageSnapshot {
                 snapshot: Some(snapshot),
                 reference: None,
                 object_retention,
             });
         }
-        self.metrics.requests.with_label_values(&["taken"]).inc();
+        self.record_request(missed, "taken");
         let new = KeptSnapshot {
             snapshot,
             object_retention,
@@ -306,6 +306,13 @@ impl PageSnapshots {
         self.metrics.kept.set(kept.len() as i64);
     }
 
+    fn record_request(&self, missed: Option<&'static str>, read: &'static str) {
+        self.metrics
+            .requests
+            .with_label_values(&[missed.unwrap_or(read)])
+            .inc();
+    }
+
     fn record_dropped(&self, kept: &KeptSnapshot) {
         if let Some(extended) = kept.extended {
             self.metrics
@@ -338,12 +345,12 @@ impl PageSnapshotMetrics {
             .expect("page snapshot metrics are registered once per registry"),
             requests: register_int_counter_vec_with_registry!(
                 "rpc_index_page_snapshot_requests",
-                "Pages of paginated queries by the snapshot they read from: `reused` the one \
-                 their token names, `expired` a new one because that one is gone, \
-                 `other_node` a new one because their token names a snapshot of another node \
-                 or an earlier run of this one, `shared` \
-                 one another query took at the same checkpoint, `taken` a new one, `full` the \
-                 current state because the node keeps as many snapshots as it may",
+                "Pages of paginated queries by the snapshot they read from, each counted once: \
+                 `reused` the one their token names, `shared` one another query took at the \
+                 same checkpoint, `taken` a new one, `full` the current state because the node \
+                 keeps as many snapshots as it may. A page whose token names a snapshot it \
+                 cannot read is counted instead as `expired` when that snapshot is gone, or \
+                 `other_node` when it is one of another node or an earlier run of this one",
                 &["result"],
                 registry;
                 MetricLevel::Info,

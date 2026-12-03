@@ -2541,6 +2541,68 @@ async fn test_account_owned_objects_info_iter_narrows_and_pages() {
     );
 }
 
+/// A page of the gRPC owned-objects iterator does not return the cursor's
+/// object again when its balance changed and moved its row to a later key.
+#[tokio::test]
+async fn test_account_owned_objects_info_iter_skips_the_cursor_object_after_it_moved() {
+    use iota_node_storage::GrpcIndexes;
+
+    let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
+    let owner = Address::random();
+    let gas_coin = |id, balance| {
+        Object::new_move(
+            MoveStruct::new_coin(
+                TypeTag::from(StructTag::new_gas()),
+                Version::MIN_VALID_INCL,
+                id,
+                balance,
+            ),
+            Owner::Address(owner),
+            TransactionDigest::GENESIS_MARKER,
+        )
+    };
+    let moved_id = ObjectId::random();
+    let mut ids = Vec::new();
+    for (id, balance) in [
+        (moved_id, 300u64),
+        (ObjectId::random(), 100),
+        (ObjectId::random(), 50),
+    ] {
+        let (key, info) = OwnerIndexKey::for_object(owner, &gas_coin(id, balance)).unwrap();
+        index_store.tables.owner.insert(&key, &info).unwrap();
+        ids.push(id);
+    }
+
+    let first = index_store
+        .account_owned_objects_info_iter(owner, None, None)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.0.object_id, moved_id);
+    let cursor = first.1;
+
+    let (old_key, _) = OwnerIndexKey::for_object(owner, &gas_coin(moved_id, 300)).unwrap();
+    index_store.tables.owner.remove(&old_key).unwrap();
+    let (new_key, new_info) = OwnerIndexKey::for_object(owner, &gas_coin(moved_id, 10)).unwrap();
+    index_store
+        .tables
+        .owner
+        .insert(&new_key, &new_info)
+        .unwrap();
+
+    let from_cursor: Vec<_> = index_store
+        .account_owned_objects_info_iter(owner, Some(&cursor), None)
+        .unwrap()
+        .map(|item| item.unwrap().0.object_id)
+        .collect();
+    assert_eq!(
+        from_cursor,
+        ids[1..].to_vec(),
+        "the cursor's object was returned on the previous page and must not be returned again"
+    );
+}
+
 /// A checkpoint indexed twice gets no new sequence numbers, no duplicate rows
 /// and no double-counted balances.
 #[tokio::test]
