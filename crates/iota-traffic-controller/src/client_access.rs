@@ -409,9 +409,12 @@ impl ClientAccessManager {
         }
         debug!("Blocked request from client {:?}", client);
         self.metrics.requests_blocked_at_protocol.inc();
-        if matches!(refusal, Refusal::DenyRule) {
-            self.metrics.deny_rule_requests.inc();
+        match refusal {
+            Refusal::DenyRule => &self.metrics.deny_rule_requests,
+            Refusal::Blocklist => &self.metrics.blocklist_requests,
+            Refusal::Default => &self.metrics.default_deny_requests,
         }
+        .inc();
         ClientAccess::Refused
     }
 
@@ -1081,6 +1084,57 @@ mod tests {
                 .get(),
             1
         );
+    }
+
+    /// A deny rule, the blocklist and the default action deny each count
+    /// their refusals in a counter of their own, outside dry run as under dry
+    /// run, and outside dry run each refusal also counts in
+    /// `requests_blocked_at_protocol`. Each refusal has its own number of
+    /// requests, so that a request counted under the wrong refusal shows. The
+    /// counts under dry run must equal the counts outside it.
+    #[tokio::test]
+    async fn each_refusal_has_its_own_counter_outside_dry_run_and_under_it() {
+        let refusals = |dry_run: bool| {
+            let manager = manager(PolicyConfig {
+                dry_run,
+                ..with_rules(&["198.51.100.0/24"], &["192.0.2.0/24"], DefaultAction::Deny)
+            });
+            manager.block_client(CLIENT, BlockReason::Spam);
+            for (client, requests) in [
+                ("192.0.2.7", 1),
+                ("10.0.0.1", 2),
+                ("203.0.113.9", 2),
+                ("198.51.100.7", 4),
+            ] {
+                for _ in 0..requests {
+                    manager.check(&ip(client), &None);
+                }
+            }
+            let access = manager.check(&None, &None);
+            assert_eq!(access.is_served(), dry_run, "dry run {dry_run}");
+            let metrics = &manager.metrics;
+            (
+                [
+                    metrics.deny_rule_requests.get(),
+                    metrics.blocklist_requests.get(),
+                    metrics.default_deny_requests.get(),
+                ],
+                [
+                    metrics.num_dry_run_deny_rule_requests.get(),
+                    metrics.num_dry_run_blocked_requests.get(),
+                    metrics.num_dry_run_default_deny_requests.get(),
+                ],
+                metrics.requests_blocked_at_protocol.get(),
+            )
+        };
+        let (enforced, dry_run_counts_while_enforcing, blocked) = refusals(false);
+        assert_eq!(enforced, [1, 2, 3]);
+        assert_eq!(dry_run_counts_while_enforcing, [0, 0, 0]);
+        assert_eq!(blocked, 6);
+        let (counts_under_dry_run, dry_run_counts, blocked) = refusals(true);
+        assert_eq!(counts_under_dry_run, [0, 0, 0]);
+        assert_eq!(dry_run_counts, enforced);
+        assert_eq!(blocked, 0);
     }
 
     #[tokio::test]
