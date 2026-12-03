@@ -1,9 +1,8 @@
 // Copyright (c) 2026 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-/// A typed cryptographic public key.
-///
-/// A `PublicKey` stores the signature scheme and the raw key material.
+/// A typed cryptographic public key: the signature scheme and the raw key material. Values are
+/// constructed only through `create`; once created, the inner fields are immutable.
 ///
 /// Raw-byte lengths by scheme:
 ///
@@ -14,9 +13,6 @@
 /// | Secp256r1  | 0x02 | 33 bytes (compressed) |
 /// | MultiSig   | 0x03 | variable (BCS)        |
 /// | Passkey    | 0x06 | 33 bytes (compressed) |
-///
-/// `PublicKey` values are constructed exclusively through `create`. Once created,
-/// the inner fields are immutable.
 ///
 /// **Validation scope**: `create` checks that the scheme is recognized, that the raw bytes form
 /// a valid curve point (which implicitly rejects wrong-length inputs), and — for MultiSig — that
@@ -39,6 +35,10 @@ const EPublicKeyBytesEmpty: vector<u8> = b"Public key bytes are empty.";
 const EUnknownPublicKeyScheme: vector<u8> = b"Unknown public key scheme.";
 #[error(code = 2)]
 const EInvalidPublicKeyBytes: vector<u8> = b"Public key bytes are not a valid key for the scheme.";
+#[test_only]
+/// The native `to_iota_address_impl` aborts with this code when `flag` is not a recognized scheme
+/// or `raw_bytes` is not a valid public key for it.
+const EAddressDerivationFailed: u64 = 3;
 
 // === Constants ===
 
@@ -214,11 +214,6 @@ native fun verify_builtin_authenticator_signature_impl(
 ): bool;
 
 // === Test Functions ===
-
-#[test_only]
-/// The native `to_iota_address_impl` aborts with this code when `flag` is not a recognized scheme
-/// or `raw_bytes` is not a valid public key for it.
-const EAddressDerivationFailed: u64 = 3;
 
 #[test_only]
 public fun to_iota_address_impl_for_testing(flag: u8, raw_bytes: &vector<u8>): address {
