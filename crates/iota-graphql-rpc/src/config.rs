@@ -414,8 +414,8 @@ impl ServiceConfig {
         try_into_int(self.limits.max_type_argument_width).extend()
     }
 
-    /// Maximum number of structs that need to be processed when calculating the
-    /// layout of a single Move Type.
+    /// Maximum number of datatypes processed and nodes in each type tag during
+    /// resolution.
     async fn max_type_nodes(&self) -> Result<i32> {
         try_into_int(self.limits.max_type_nodes).extend()
     }
@@ -424,6 +424,12 @@ impl ServiceConfig {
     /// a single Move Type.
     async fn max_move_value_depth(&self) -> Result<i32> {
         try_into_int(self.limits.max_move_value_depth).extend()
+    }
+
+    /// Maximum cumulative number of layout and type-tag nodes constructed or
+    /// copied.
+    async fn max_type_resolution_work(&self) -> Result<i32> {
+        try_into_int(self.limits.max_type_resolution_work).extend()
     }
 
     /// Maximum number of transaction ids that can be passed to a
@@ -674,6 +680,7 @@ mod tests {
                 max-type-argument-width = 64
                 max-type-nodes = 128
                 max-move-value-depth = 256
+                max-type-resolution-work = 5000
                 max-transaction-ids = 11
                 max-subscription-recovery-checkpoints = 500
                 max-active-subscriptions = 20
@@ -697,8 +704,7 @@ mod tests {
                 max_type_argument_width: 64,
                 max_type_nodes: 128,
                 max_move_value_depth: 256,
-                max_type_resolution_work: iota_package_resolver::DEFAULT_MAX_TYPE_RESOLUTION_WORK
-                    as u32,
+                max_type_resolution_work: 5000,
                 max_transaction_ids: 11,
                 max_subscription_recovery_checkpoints: NonZeroU32::new(500).unwrap(),
                 max_active_subscriptions: NonZeroU32::new(20).unwrap(),
@@ -765,6 +771,7 @@ mod tests {
                 max-type-argument-width = 64
                 max-type-nodes = 128
                 max-move-value-depth = 256
+                max-type-resolution-work = 4200
                 max-transaction-ids = 42
                 max-subscription-recovery-checkpoints = 4200
                 max-active-subscriptions = 42
@@ -791,8 +798,7 @@ mod tests {
                 max_type_argument_width: 64,
                 max_type_nodes: 128,
                 max_move_value_depth: 256,
-                max_type_resolution_work: iota_package_resolver::DEFAULT_MAX_TYPE_RESOLUTION_WORK
-                    as u32,
+                max_type_resolution_work: 4200,
                 max_transaction_ids: 42,
                 max_subscription_recovery_checkpoints: NonZeroU32::new(4200).unwrap(),
                 max_active_subscriptions: NonZeroU32::new(42).unwrap(),
