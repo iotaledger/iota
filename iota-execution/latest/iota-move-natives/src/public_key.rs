@@ -3,16 +3,23 @@
 
 use std::collections::VecDeque;
 
-use iota_sdk_types::{Address as IotaAddress, SignatureScheme, crypto::MultisigCommittee};
+use iota_protocol_config::ProtocolConfig;
+use iota_sdk_move_types::iota_framework::public_key::PublicKey as MovePublicKey;
+use iota_sdk_types::{
+    Address as IotaAddress, SignatureScheme, SigningDigest, UserSignature,
+    crypto::{Intent, IntentMessage, MultisigCommittee, PersonalMessage},
+};
 use iota_types::{
     crypto::PublicKey,
-    move_public_key::{
-        BuiltinAuthenticatorSignature, MovePublicKey, verify_personal_message_signature,
-    },
+    error::{IotaError, IotaResult},
+    signature::{AuthenticatorTrait, VerifyParams},
 };
 use move_binary_format::errors::{PartialVMError, PartialVMResult};
 use move_core_types::{
-    account_address::AccountAddress, gas_algebra::InternalGas, vm_status::StatusCode,
+    account_address::AccountAddress,
+    gas_algebra::InternalGas,
+    runtime_value::{MoveStructLayout, MoveTypeLayout},
+    vm_status::StatusCode,
 };
 use move_vm_runtime::{native_charge_gas_early_exit, native_functions::NativeContext};
 use move_vm_types::{
@@ -144,7 +151,7 @@ pub fn verify_personal_message_signature_impl(
     let signature_ref = signature.as_bytes_ref();
     let public_key: MovePublicKey = utils::from_value(
         pop_arg!(args, StructRef).read_ref()?,
-        &MovePublicKey::layout(),
+        &move_public_key_layout(),
     )?;
 
     native_charge_gas_early_exit!(
@@ -267,7 +274,7 @@ pub fn verify_builtin_authenticator_signature_impl(
 
     let public_key: MovePublicKey = utils::from_value(
         pop_arg!(args, StructRef).read_ref()?,
-        &MovePublicKey::layout(),
+        &move_public_key_layout(),
     )?;
 
     let Ok(builtin_signature) =
@@ -300,6 +307,184 @@ pub fn verify_builtin_authenticator_signature_impl(
         smallvec![Value::bool(is_valid)],
     ))
 }
+
+/// Returns the runtime layout of the Move `public_key::PublicKey` struct.
+fn move_public_key_layout() -> MoveTypeLayout {
+    let scheme = MoveTypeLayout::Struct(Box::new(MoveStructLayout(Box::new(vec![
+        MoveTypeLayout::U8,
+    ]))));
+    let raw_bytes = MoveTypeLayout::Vector(Box::new(MoveTypeLayout::U8));
+    MoveTypeLayout::Struct(Box::new(MoveStructLayout(Box::new(vec![
+        scheme, raw_bytes,
+    ]))))
+}
+
+/// A built-in authenticator signature, decoded for the public key it is
+/// checked against.
+///
+/// It is decoded and verified in two steps, so that a caller can act between
+/// them, for example to charge for each signature it carries before verifying
+/// them.
+struct BuiltinAuthenticatorSignature {
+    signature: UserSignature,
+    address: IotaAddress,
+}
+
+impl BuiltinAuthenticatorSignature {
+    /// Decodes `signature_bytes`, a `UserSignature` in wire format
+    /// (`flag || payload`) whose scheme must be the scheme of `public_key`.
+    /// This format is consistent for all schemes: Ed25519, Secp256k1,
+    /// Secp256r1, MultiSig, and Passkey.
+    ///
+    /// A signature of another scheme is refused before it is decoded.
+    fn decode(public_key: &MovePublicKey, signature_bytes: &[u8]) -> IotaResult<Self> {
+        let (signature, address) = parse_signature_of_public_key(public_key, signature_bytes)?;
+        Ok(Self { signature, address })
+    }
+
+    /// The scheme of each signature it carries: its own for an Ed25519,
+    /// Secp256k1, Secp256r1 or Passkey signature, and that of each member
+    /// signature for a MultiSig signature. Committee members that did not
+    /// sign are not included.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: [`Self::decode`], the only way to build it, refuses
+    /// a signature of any other scheme by its flag byte before decoding it.
+    fn signature_schemes(&self) -> Vec<SignatureScheme> {
+        match &self.signature {
+            UserSignature::Simple(signature) => vec![signature.scheme()],
+            UserSignature::PasskeyAuthenticator(_) => vec![SignatureScheme::PasskeyAuthenticator],
+            UserSignature::Multisig(multisig) => multisig
+                .signatures()
+                .iter()
+                .map(|signature| signature.scheme())
+                .collect(),
+            _ => unreachable!("decode refuses every other scheme by its flag byte"),
+        }
+    }
+
+    /// Verifies that the signature signs `tx_signing_digest`, the signing
+    /// digest of the transaction: the digest of
+    /// `IntentMessage(Intent::iota_transaction(), tx_data)`.
+    ///
+    /// The multisig and passkey verification rules are taken from
+    /// `protocol_config`.
+    fn verify(
+        &self,
+        protocol_config: &ProtocolConfig,
+        tx_signing_digest: &SigningDigest,
+    ) -> IotaResult<()> {
+        let verify_params = VerifyParams::from_protocol_config(protocol_config);
+        self.signature
+            .verify_signing_digest(tx_signing_digest, self.address, &verify_params)
+    }
+}
+
+/// Verifies a signature, by `public_key`, of a personal message.
+///
+/// `signature_bytes` is a `UserSignature` in wire format (`flag || payload`)
+/// whose scheme must be the scheme of `public_key`: Ed25519, Secp256k1,
+/// Secp256r1 or Passkey. A MultiSig `public_key` is refused.
+///
+/// `message` is the content of the personal message. The signing message is
+/// `IntentMessage(Intent::personal_message(), PersonalMessage(message))`.
+///
+/// The verification rules are taken from `protocol_config`. A MultiSig key is
+/// refused first, so the MultiSig rules have no effect here.
+fn verify_personal_message_signature(
+    protocol_config: &ProtocolConfig,
+    public_key: &MovePublicKey,
+    signature_bytes: &[u8],
+    message: &[u8],
+) -> IotaResult<()> {
+    if scheme_of_public_key(public_key)? == SignatureScheme::Multisig {
+        return Err(IotaError::InvalidSignature {
+            error: "A MultiSig public key is not accepted for a personal message".into(),
+        });
+    }
+
+    let (signature, address) = parse_signature_of_public_key(public_key, signature_bytes)?;
+
+    let intent_msg =
+        IntentMessage::new(Intent::personal_message(), PersonalMessage(message.into()));
+
+    let verify_params = VerifyParams::from_protocol_config(protocol_config);
+
+    signature.verify_claims(&intent_msg, address, &verify_params)
+}
+
+/// Parses `signature_bytes` as a `UserSignature` whose scheme is the scheme of
+/// `public_key`, and returns it with the address of `public_key`.
+///
+/// A signature of another scheme is refused before it is decoded.
+fn parse_signature_of_public_key(
+    public_key: &MovePublicKey,
+    signature_bytes: &[u8],
+) -> IotaResult<(UserSignature, IotaAddress)> {
+    let expected_scheme = scheme_of_public_key(public_key)?;
+
+    // The scheme is read from the flag byte, because decoding the whole
+    // signature costs more: for a Passkey signature it parses
+    // `clientDataJSON` as JSON.
+    let flag = signature_bytes
+        .first()
+        .ok_or_else(|| IotaError::InvalidSignature {
+            error: "Invalid signature bytes: missing signature scheme flag".into(),
+        })?;
+    let actual_scheme = match SignatureScheme::from_byte(*flag) {
+        Ok(
+            scheme @ (SignatureScheme::Ed25519
+            | SignatureScheme::Secp256k1
+            | SignatureScheme::Secp256r1
+            | SignatureScheme::Multisig
+            | SignatureScheme::PasskeyAuthenticator),
+        ) => scheme,
+        Ok(_) => {
+            return Err(IotaError::InvalidSignature {
+                error: "Unsupported signature type".into(),
+            });
+        }
+        Err(e) => {
+            return Err(IotaError::InvalidSignature {
+                error: format!("Invalid signature bytes: {e}"),
+            });
+        }
+    };
+    if actual_scheme != expected_scheme {
+        return Err(IotaError::InvalidSignature {
+            error: format!(
+                "Signature scheme mismatch: expected {expected_scheme:?}, got {actual_scheme:?}"
+            ),
+        });
+    }
+
+    let signature =
+        UserSignature::from_bytes(signature_bytes).map_err(|e| IotaError::InvalidSignature {
+            error: format!("Invalid signature bytes: {e}"),
+        })?;
+
+    let address = public_key
+        .derive_address()
+        .map_err(|e| IotaError::InvalidSignature {
+            error: format!("Invalid public key bytes: {e}"),
+        })?;
+
+    Ok((signature, address))
+}
+
+/// Returns the signature scheme of `public_key`.
+fn scheme_of_public_key(public_key: &MovePublicKey) -> IotaResult<SignatureScheme> {
+    public_key
+        .signature_scheme()
+        .map_err(|e| IotaError::InvalidSignature {
+            error: format!("Invalid public key scheme: {e}"),
+        })
+}
+
+#[cfg(test)]
+#[path = "unit_tests/public_key_tests.rs"]
+mod public_key_tests;
 
 #[cfg(test)]
 mod tests {

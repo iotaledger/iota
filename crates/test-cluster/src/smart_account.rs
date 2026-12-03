@@ -7,16 +7,16 @@
 use std::path::PathBuf;
 
 use iota_sdk_crypto::{Signer, ed25519::Ed25519PrivateKey, simple::SimpleKeypair};
+use iota_sdk_move_types::iota_framework::builtin_authenticator_functions::PublicKeyFieldName;
 use iota_sdk_types::{
     Address, Argument, Identifier, MoveAuthenticatorV1, ObjectId, ObjectReference, Owner,
-    ProgrammableTransaction, PublicKey, SharedObjectReference, SimpleSignature, Transaction,
-    TransactionEffects, TypeTag, UserSignature, crypto::PersonalMessage, hash::Hasher,
+    ProgrammableTransaction, PublicKey, SharedObjectReference, SimpleSignature, StructTag,
+    Transaction, TransactionEffects, TypeTag, UserSignature, crypto::PersonalMessage, hash::Hasher,
     key_proof::key_proof_message_v1,
 };
 use iota_test_transaction_builder::TestTransactionBuilder;
 use iota_types::{
     IOTA_FRAMEWORK_PACKAGE_ID,
-    account_abstraction::builtin_authenticator_functions::PublicKeyFieldName,
     dynamic_field::derive_dynamic_field_id,
     effects::TransactionEffectsAPI,
     move_package,
@@ -175,8 +175,8 @@ pub fn created_account(effects: &TransactionEffects) -> ObjectReference {
 pub fn created_key_field(effects: &TransactionEffects, account: ObjectId) -> ObjectReference {
     let field_id = derive_dynamic_field_id(
         account,
-        &TypeTag::from(PublicKeyFieldName::tag()),
-        &PublicKeyFieldName::default().to_bcs_bytes(),
+        &TypeTag::from(StructTag::new_public_key_field_name()),
+        &bcs::to_bytes(&PublicKeyFieldName::default()).unwrap(),
     )
     .unwrap();
     *effects

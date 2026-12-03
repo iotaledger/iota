@@ -721,10 +721,13 @@ impl KeyHolder {
     /// The address this key derives, which its claim claims.
     #[cfg(msim)]
     fn address(&self) -> Address {
-        iota_types::move_public_key::MovePublicKey::new(self.scheme(), self.raw_public_key())
-            .unwrap()
-            .address()
-            .unwrap()
+        iota_sdk_move_types::iota_framework::public_key::PublicKey::new(
+            self.scheme(),
+            self.raw_public_key(),
+        )
+        .unwrap()
+        .derive_address()
+        .unwrap()
     }
 
     fn scheme(&self) -> SignatureScheme {

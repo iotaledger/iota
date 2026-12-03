@@ -14645,6 +14645,7 @@ async fn deferred_plain_signed_transaction_is_kept_after_a_claim() {
 #[tokio::test]
 async fn claim_at_the_gas_floor_with_the_most_gas_coins_succeeds() {
     use iota_sdk_crypto::{Signer, secp256r1::Secp256r1PrivateKey, simple::SimpleKeypair};
+    use iota_sdk_move_types::iota_framework::public_key::PublicKey as MovePublicKey;
     use iota_sdk_types::{
         SignatureScheme, SmartAccountClaim,
         crypto::{
@@ -14652,7 +14653,6 @@ async fn claim_at_the_gas_floor_with_the_most_gas_coins_succeeds() {
             MultisigCommittee, MultisigMember, SimpleSignature,
         },
     };
-    use iota_types::move_public_key::MovePublicKey;
     use rand::{SeedableRng, rngs::StdRng};
 
     let mut rng = StdRng::from_seed([7; 32]);
@@ -14672,7 +14672,7 @@ async fn claim_at_the_gas_floor_with_the_most_gas_coins_succeeds() {
         claim.public_key_raw_bytes.clone(),
     )
     .unwrap()
-    .address()
+    .derive_address()
     .unwrap();
     let max_gas_payment_objects =
         ProtocolConfig::get_for_max_version_UNSAFE().max_gas_payment_objects() as usize;
@@ -14876,14 +14876,17 @@ impl KeyHolder {
         }
     }
 
-    fn public_key(&self) -> iota_types::move_public_key::MovePublicKey {
-        iota_types::move_public_key::MovePublicKey::new(self.scheme(), self.raw_public_key())
-            .unwrap()
+    fn public_key(&self) -> iota_sdk_move_types::iota_framework::public_key::PublicKey {
+        iota_sdk_move_types::iota_framework::public_key::PublicKey::new(
+            self.scheme(),
+            self.raw_public_key(),
+        )
+        .unwrap()
     }
 
     /// The address this key derives, which its claim claims.
     fn address(&self) -> Address {
-        self.public_key().address().unwrap()
+        self.public_key().derive_address().unwrap()
     }
 
     fn claim(&self) -> iota_sdk_types::SmartAccountClaim {
@@ -15179,8 +15182,11 @@ impl HandlerObjectStateSetup {
             Owner::Object(account_id),
             "{scheme:?}"
         );
-        let (_, _, public_key): (ObjectId, bool, iota_types::move_public_key::MovePublicKey) =
-            bcs::from_bytes(public_key_field.data.as_opt_struct().unwrap().contents()).unwrap();
+        let (_, _, public_key): (
+            ObjectId,
+            bool,
+            iota_sdk_move_types::iota_framework::public_key::PublicKey,
+        ) = bcs::from_bytes(public_key_field.data.as_opt_struct().unwrap().contents()).unwrap();
         assert_eq!(public_key, key.public_key(), "{scheme:?}");
 
         initial_shared_version
@@ -15691,15 +15697,15 @@ async fn invalid_claims_are_dropped_at_the_commit_and_take_no_lock() {
         derives(member.address(), multisig),
         derives(passkey_flag_address, r1),
         unsupported(
-            "invalid claim account public key: Unsupported signature scheme for account public key: Bls12381",
+            "invalid claim account public key: signature scheme flag 0x04 is not supported for account public keys",
         ),
         unsupported("invalid claim account public key scheme: invalid signature scheme: 0x05"),
         unsupported(
-            "invalid claim account public key: Unsupported signature scheme for account public key: MoveAuthenticator",
+            "invalid claim account public key: signature scheme flag 0x07 is not supported for account public keys",
         ),
         unsupported("invalid claim account public key scheme: invalid signature scheme: 0xff"),
         unsupported(
-            "invalid claim account public key: Invalid public key bytes: 65 bytes, expected 33",
+            "invalid claim account public key: Secp256k1 public key has 65 bytes, expected 33",
         ),
         UserInputError::GasBudgetTooLow {
             gas_budget: passkey_floor - 1,
