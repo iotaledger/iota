@@ -321,6 +321,8 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             without a committed header and scores at the EndOfPublish quorum.
 //             A refuted attestation charges nobody in devnet, also when the
 //             gas owner authorized the transaction.
+//             Accept `ClaimAccount` transactions, with the bounds on a claim's
+//             cost, in devnet.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -4350,6 +4352,13 @@ impl ProtocolConfig {
                         // A refuted attestation charges nobody, also when the
                         // gas owner authorized the transaction.
                         cfg.feature_flags.refuted_attestation_charges_nobody = true;
+
+                        // Accept ClaimAccount in devnet, with the bounds on a
+                        // claim's cost, so a claim cannot run out of gas at any
+                        // admissible gas price or key size.
+                        cfg.claim_account_max_computation_units = Some(5_000);
+                        cfg.claim_account_storage_bytes_bound = Some(2_000);
+                        cfg.feature_flags.enable_claim_account_transaction = true;
                     }
 
                     // The signature check of the built-in Move authenticators: a base
@@ -4707,12 +4716,15 @@ impl ProtocolConfig {
     }
 
     /// Turning Move authentication off also turns off reporting Move
-    /// authentication errors and validator attestation, which require it.
+    /// authentication errors, validator attestation, the built-in
+    /// authenticators and SmartAccounts, which require it.
     pub fn set_enable_move_authentication_for_testing(&mut self, val: bool) {
         self.feature_flags.enable_move_authentication = val;
         if !val {
             self.set_report_move_authentication_error_for_testing(false);
             self.set_enable_validator_attestation_for_testing(false);
+            self.set_enable_builtin_move_authenticators_for_testing(false);
+            self.set_enable_smart_accounts_for_testing(false);
         }
     }
 
@@ -4748,8 +4760,8 @@ impl ProtocolConfig {
     /// Turning the flow on also turns on the flags it requires, turns off
     /// `pre_consensus_sponsor_only_move_authentication`, which it excludes, and
     /// fills in the settings it requires when unset, whatever the version.
-    /// Turning the flow off also turns validator attestation off, since
-    /// attestation cannot run without the flow.
+    /// Turning the flow off also turns validator attestation and `ClaimAccount`
+    /// off, since neither can run without the flow.
     pub fn set_enable_pcool_flow_for_testing(&mut self, val: bool) {
         self.feature_flags.enable_pcool_flow = val;
         if val {
@@ -4765,6 +4777,7 @@ impl ProtocolConfig {
             self.deny_rule_update_max_entries_per_tx.get_or_insert(1000);
         } else {
             self.set_enable_validator_attestation_for_testing(false);
+            self.set_enable_claim_account_transaction_for_testing(false);
         }
     }
 
@@ -4865,29 +4878,37 @@ impl ProtocolConfig {
         }
     }
 
+    /// Turning the built-in authenticators off also turns `ClaimAccount` off,
+    /// since a claimed account could not send without them.
     pub fn set_enable_builtin_move_authenticators_for_testing(&mut self, val: bool) {
         self.feature_flags.enable_builtin_move_authenticators = val;
+        if !val {
+            self.set_enable_claim_account_transaction_for_testing(false);
+        }
     }
 
     pub fn set_enable_claim_account_transaction_for_testing(&mut self, val: bool) {
         self.feature_flags.enable_claim_account_transaction = val;
     }
 
+    /// Turning SmartAccounts off also turns `ClaimAccount` off, since a claim
+    /// creates a `SmartAccount`.
     pub fn set_enable_smart_accounts_for_testing(&mut self, val: bool) {
         self.feature_flags.enable_smart_accounts = val;
+        if !val {
+            self.set_enable_claim_account_transaction_for_testing(false);
+        }
     }
 
+    /// Turning the rule off also turns `ClaimAccount` off, since the key of a
+    /// claimed address could otherwise still sign for it with a plain
+    /// signature.
     pub fn set_reject_plain_signatures_for_explicit_accounts_for_testing(&mut self, val: bool) {
         self.feature_flags
             .reject_plain_signatures_for_explicit_accounts = val;
-    }
-
-    /// Turns `ClaimAccount` on, together with the bounds on a claim's cost
-    /// that it requires, set to values for tests.
-    pub fn enable_claim_account_for_testing(&mut self) {
-        self.set_claim_account_max_computation_units_for_testing(5_000);
-        self.set_claim_account_storage_bytes_bound_for_testing(2_000);
-        self.set_enable_claim_account_transaction_for_testing(true);
+        if !val {
+            self.set_enable_claim_account_transaction_for_testing(false);
+        }
     }
 
     pub fn set_validate_identifier_inputs_for_testing(&mut self, val: bool) {
@@ -5697,8 +5718,9 @@ mod test {
     )]
     fn claim_account_without_smart_accounts_is_rejected() {
         let mut config = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
-        config.enable_claim_account_for_testing();
         config.set_enable_smart_accounts_for_testing(false);
+        // Turning SmartAccounts off turns claims off too; turn them back on.
+        config.set_enable_claim_account_transaction_for_testing(true);
         config.enable_claim_account_transaction();
     }
 
@@ -5711,8 +5733,9 @@ mod test {
     )]
     fn claim_account_without_pcool_flow_is_rejected() {
         let mut config = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
-        config.enable_claim_account_for_testing();
         config.set_enable_pcool_flow_for_testing(false);
+        // Turning the flow off turns claims off too; turn them back on.
+        config.set_enable_claim_account_transaction_for_testing(true);
         config.enable_claim_account_transaction();
     }
 
@@ -5723,8 +5746,9 @@ mod test {
     #[should_panic(expected = "requires reject_plain_signatures_for_explicit_accounts to be set")]
     fn claim_account_without_rejecting_plain_signatures_is_rejected() {
         let mut config = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
-        config.enable_claim_account_for_testing();
         config.set_reject_plain_signatures_for_explicit_accounts_for_testing(false);
+        // Turning the rule off turns claims off too; turn them back on.
+        config.set_enable_claim_account_transaction_for_testing(true);
         config.enable_claim_account_transaction();
     }
 }

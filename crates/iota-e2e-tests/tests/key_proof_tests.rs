@@ -15,8 +15,6 @@ use std::path::PathBuf;
 
 use iota_keys::keystore::AccountKeystore;
 use iota_macros::sim_test;
-#[cfg(msim)]
-use iota_protocol_config::ProtocolConfig;
 use iota_sdk_crypto::{
     Signer, ed25519::Ed25519PrivateKey, secp256k1::Secp256k1PrivateKey,
     secp256r1::Secp256r1PrivateKey, simple::SimpleKeypair,
@@ -435,10 +433,6 @@ async fn simulation_without_gas_coins_reads_the_nonce_of_the_mock_gas_coin() {
 
 /// `ClaimAccount` creates an account without a key proof, and the account
 /// then sends a transaction with the built-in authenticator.
-///
-/// No protocol version enables `ClaimAccount` yet. The override that turns it
-/// on is thread-local, so it reaches the nodes only in the simulator, which
-/// runs them on the test's thread.
 #[cfg(msim)]
 #[sim_test]
 async fn claim_account_needs_no_key_proof() {
@@ -484,7 +478,6 @@ async fn multisig_claim_creates_an_account_that_sends() {
 
 #[cfg(msim)]
 async fn claim_account_and_send_from_it(key: KeyHolder) {
-    let _guard = enable_claim_account();
     let test_cluster = TestClusterBuilder::new().build().await;
     let account = claim_account(&test_cluster, &key).await;
     send_from_account(&test_cluster, account, &key).await;
@@ -497,7 +490,6 @@ async fn claim_account_and_send_from_it(key: KeyHolder) {
 #[cfg(msim)]
 #[sim_test]
 async fn claimed_account_rotates_its_key_and_sends_with_the_new_one() {
-    let _guard = enable_claim_account();
     let test_cluster = TestClusterBuilder::new().build().await;
     let key = KeyHolder::ed25519(33);
     let new_key = KeyHolder::Keypair(SimpleKeypair::from(Secp256k1PrivateKey::random_with(
@@ -545,18 +537,6 @@ async fn claimed_account_rotates_its_key_and_sends_with_the_new_one() {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/// Turns on `enable_claim_account_transaction`, which no protocol version
-/// enables yet, with the bounds on a claim's cost that it needs. The override
-/// is thread-local, so it reaches the nodes only in the simulator, which runs
-/// them on the test's thread.
-#[cfg(msim)]
-fn enable_claim_account() -> iota_protocol_config::OverrideGuard {
-    ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-        config.enable_claim_account_for_testing();
-        config
-    })
-}
 
 /// A `ClaimAccount` of the address `key` derives, paid with `gas` at
 /// `gas_price`, unsigned.

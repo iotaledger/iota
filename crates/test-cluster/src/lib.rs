@@ -181,7 +181,7 @@ impl Drop for ProtocolEnvOverride {
 
 /// Sets the P-COOL protocol flag for every node of a test cluster built while
 /// the returned guard is alive. Turning the flow off also turns validator
-/// attestation off, since attestation cannot run without the flow.
+/// attestation and `ClaimAccount` off, since neither can run without the flow.
 pub fn override_pcool_flow(enabled: bool) -> ProtocolEnvOverride {
     let flag = enabled.to_string();
     let mut overrides = vec![
@@ -194,6 +194,10 @@ pub fn override_pcool_flow(enabled: bool) -> ProtocolEnvOverride {
     if !enabled {
         overrides.push((
             "IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE_ENABLE_VALIDATOR_ATTESTATION",
+            "false",
+        ));
+        overrides.push((
+            "IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE_ENABLE_CLAIM_ACCOUNT_TRANSACTION",
             "false",
         ));
     }

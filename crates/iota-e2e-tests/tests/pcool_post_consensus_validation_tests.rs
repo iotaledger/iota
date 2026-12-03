@@ -2198,15 +2198,6 @@ async fn test_drop_at_the_commit_fails_fast_through_the_fullnode() {
 // ClaimAccount under crashes, catch-up and epoch changes
 // ---------------------------------------------------------------------------
 
-/// Turns on `enable_claim_account_transaction`, which no protocol version
-/// enables yet, with the bounds on a claim's cost that it needs.
-fn enable_claim_account() -> iota_protocol_config::OverrideGuard {
-    ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-        config.enable_claim_account_for_testing();
-        config
-    })
-}
-
 /// The Ed25519 key, drawn from `seed`, of an address the claim traffic
 /// claims.
 fn claim_traffic_key(seed: u32) -> iota_sdk_crypto::simple::SimpleKeypair {
@@ -2482,7 +2473,6 @@ fn assert_one_account_per_address(test_cluster: &TestCluster, claimed: &[Claimed
 /// checkpoints, with one account at each claimed address.
 async fn run_crashes_at_fail_point_under_claims(fail_point: &'static str, kills: usize) {
     telemetry_subscribers::init_for_testing();
-    let _guard = enable_claim_account();
     let test_cluster = build_cluster(600_000).await;
     let stop = Arc::new(AtomicBool::new(false));
     let traffic = spawn_claim_traffic(test_cluster.clone(), stop.clone(), Arc::default());
@@ -2520,7 +2510,6 @@ async fn stopped_validator_catches_up_across_claims_without_fork() {
     };
 
     telemetry_subscribers::init_for_testing();
-    let _guard = enable_claim_account();
     let test_cluster = build_cluster(600_000).await;
     let stop = Arc::new(AtomicBool::new(false));
     let current_seed = Arc::new(AtomicU32::new(0));
@@ -2586,7 +2575,6 @@ async fn stopped_validator_catches_up_across_claims_without_fork() {
 #[sim_test]
 async fn execution_stall_on_one_validator_under_claims_does_not_fork() {
     telemetry_subscribers::init_for_testing();
-    let _guard = enable_claim_account();
     let test_cluster = build_cluster(600_000).await;
     let stalled = test_cluster.get_validator_pubkeys()[2];
     // A restarted node runs under a new simulator node id.
@@ -2644,7 +2632,6 @@ async fn execution_stall_on_one_validator_under_claims_does_not_fork() {
 #[sim_test]
 async fn claims_around_an_epoch_change_keep_one_account_per_address() {
     telemetry_subscribers::init_for_testing();
-    let _guard = enable_claim_account();
     let test_cluster = build_cluster(15_000).await;
     let names = test_cluster.get_validator_pubkeys();
     let stop = Arc::new(AtomicBool::new(false));

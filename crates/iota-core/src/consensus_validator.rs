@@ -1226,9 +1226,7 @@ mod tests {
     fn claim_account_enabled(enabled: bool) -> OverrideGuard {
         ProtocolConfig::apply_overrides_for_testing(move |_, mut config| {
             config.set_enable_validator_attestation_for_testing(false);
-            if enabled {
-                config.enable_claim_account_for_testing();
-            } else {
+            if !enabled {
                 config.set_enable_claim_account_transaction_for_testing(false);
             }
             config
