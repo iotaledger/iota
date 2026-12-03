@@ -2153,6 +2153,70 @@ mod tests {
         );
     }
 
+    /// A manual block or an unblock of a network answers 400, with what a
+    /// manual block takes and how to refuse a network. Other text that is no
+    /// client answers as before. No request changes the blocklist.
+    #[tokio::test]
+    async fn a_manual_block_of_a_network_says_how_to_refuse_a_network() {
+        let state = authority(Some(PolicyConfig {
+            dry_run: false,
+            ..Default::default()
+        }))
+        .await;
+        let network = |client: &str| {
+            format!(
+                "Invalid admin request: {client:?} is a network. A manual block takes one IP \
+                 address, or one IPv6 prefix of 64 bits as the blocklist names it. To refuse a \
+                 network, add a deny rule, or block the network in the host firewall\n"
+            )
+        };
+        let no_client = |client: &str| {
+            format!(
+                "Invalid admin request: {client:?} is not an IP address, nor an IPv6 prefix as the \
+                 blocklist names it\n"
+            )
+        };
+        for (method, uri, answer) in [
+            (
+                "POST",
+                "/traffic-control/blocklist?client=203.0.113.0/24&ttl_sec=60",
+                network("203.0.113.0/24"),
+            ),
+            (
+                "POST",
+                "/traffic-control/blocklist?client=2001:db8:abcd::/48&ttl_sec=60",
+                network("2001:db8:abcd::/48"),
+            ),
+            (
+                "DELETE",
+                "/traffic-control/blocklist?client=203.0.113.0/24",
+                network("203.0.113.0/24"),
+            ),
+            (
+                "POST",
+                "/traffic-control/blocklist?client=not-an-address&ttl_sec=60",
+                no_client("not-an-address"),
+            ),
+            (
+                "DELETE",
+                "/traffic-control/blocklist?client=203.0.113.0/to",
+                no_client("203.0.113.0/to"),
+            ),
+        ] {
+            let (status, body) = send_to_traffic_control_router(&state, method, uri).await;
+            assert_eq!(
+                (status, body.as_str()),
+                (StatusCode::BAD_REQUEST, answer.as_str()),
+                "{method} {uri}"
+            );
+        }
+        let (status, body) =
+            send_to_traffic_control_router(&state, "GET", "/traffic-control/blocklist").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let blocklist: BlockedClients = serde_json::from_str(&body).unwrap();
+        assert_eq!(blocklist, BlockedClients::default());
+    }
+
     #[tokio::test]
     async fn a_rejected_change_answers_bad_request() {
         let state = authority(Some(PolicyConfig::default())).await;
