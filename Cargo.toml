@@ -207,8 +207,8 @@ opt-level = 2
 
 # Tests spend most of their time compiling, verifying and running Move code and
 # doing cryptography. Unoptimized, these crates make test runs much slower.
-# Set on the dev profile, which the test profile inherits, so that the
-# `cargo run` some tests do reuses what the test build already compiled.
+# Set on the dev profile, which the test profile inherits, so that test builds
+# and other dev builds (`cargo build`, `cargo run`) share compiled crates.
 [profile.dev.package.move-symbol-pool]
 opt-level = 2
 
