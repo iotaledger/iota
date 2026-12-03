@@ -13,7 +13,7 @@ Validator nodes are critical infrastructure in the IOTA network and should be pr
 :::warning
 
 This guide explains how to configure the TrafficController for your validator node.
-A node whose configuration has no `policy-config` runs the shipped default policy.
+A node whose configuration has no `policy-config` runs the default policy of [Defaults](#defaults).
 That default runs with `dry-run: true`, thus it refuses no client and logs no block line.
 Set `dry-run: false` to make the node block the clients that breach a policy, for `connection-blocklist-ttl-sec` seconds each.
 
@@ -82,6 +82,25 @@ policy-config:
 The `burst-secs` key had the name `window-size-secs` before. The node continues to accept the old name, but the old name is deprecated. Change your configuration to `burst-secs`.
 
 The node refuses to start with a key in `policy-config` that it does not know, such as a misspelled one. Five keys that earlier versions read are the exception: `channel-capacity`, and `update-interval-secs`, `sketch-capacity`, `sketch-probability` and `sketch-tolerance` in a `freq-threshold` policy. Tools of those versions wrote them into saved configurations. These keys have no effect. The node ignores them and logs a warning at startup for each one. A tool that saves the configuration does not write them back. Remove them from your configuration.
+
+### Defaults
+
+A key that `policy-config` does not set has the value that it has when the whole `policy-config` is missing. So a `policy-config` that sets only `dry-run: false` runs the default policy with dry run off. A `freq-threshold` policy with no keys, written as `freq-threshold: {}` or with an empty value, has the values of its row below. `NoOp` turns a policy off, and `policy-config: null` turns traffic control off.
+
+| Key | Default |
+| --- | --- |
+| `client-id-source` | `socket-addr` |
+| `connection-blocklist-ttl-sec` and `proxy-blocklist-ttl-sec` | `60` |
+| `spam-policy-type` | `freq-threshold` with `client-threshold: 1000` |
+| `error-policy-type` | `freq-threshold` with `client-threshold: 50` |
+| `proxied-client-threshold` of a `freq-threshold` policy | `10` |
+| `burst-secs` of a `freq-threshold` policy | `5` |
+| `response-items-threshold` and `rendered-fields-threshold` | none: the limit is off |
+| `spam-sample-rate` | `1.0` |
+| `dry-run` | `true` |
+| `access-rules` | no rules, `default: limit` |
+| `simulation-gas-limit` | none: no limit |
+| `ipv6-prefix-len` | `64` |
 
 ## Access Rules
 
@@ -178,7 +197,7 @@ The two limits work as `client-threshold` does, with these points:
 - Only `spam-policy-type: freq-threshold` takes them. The node does not start when `error-policy-type` sets either key.
 - Only a fullnode takes them. A validator serves none of the reads that they count, so a validator configuration with either key fails to load.
 - Each limit has its own count for each client, and is charged with the count of a request, not with 1.
-- The node charges only the requests that `spam-sample-rate` samples, as for `client-threshold`. At the default rate of 0.2, a threshold of N tolerates about 5N items or fields per second.
+- The node charges only the requests that `spam-sample-rate` samples, as for `client-threshold`. At a rate of 0.2, a threshold of N tolerates about 5N items or fields per second.
 - The burst is `burst-secs` of the threshold. One request with a count above the whole burst, `threshold * burst-secs`, blocks its client at once, also a client that sent nothing before. Set the limits so that the largest response that you want to serve fits in the burst.
 - A threshold of 0 blocks every client that gets an item or a rendered field. Values above 10^9 are clamped.
 - Only the client of a request is charged: the address that connects to the node, the one that `client-id-source` names, or a user that a trusted forwarder names. Clients behind a fullnode and clients whose IP the node cannot resolve are not charged. An IPv6 client is charged for its `ipv6-prefix-len` prefix.
