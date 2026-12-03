@@ -24,7 +24,7 @@ pub enum TransactionKind {
     ConsensusCommitPrologueV1 = 3,
     EndOfEpoch = 5,
     RandomnessStateUpdate = 6,
-    ClaimAccount = 7,
+    ClaimAccount = 8,
 }
 
 impl From<&iota_sdk_types::TransactionKind> for TransactionKind {
@@ -71,6 +71,7 @@ impl TryFrom<proto_filter::TransactionKind> for TransactionKind {
             proto_filter::TransactionKind::RandomnessStateUpdate => {
                 Ok(TransactionKind::RandomnessStateUpdate)
             }
+            proto_filter::TransactionKind::ClaimAccount => Ok(TransactionKind::ClaimAccount),
             _ => Err("Unsupported transaction kind".to_string()),
         }
     }
@@ -414,7 +415,8 @@ impl TransactionFilter {
 #[cfg(test)]
 mod tests {
     use iota_sdk_types::{
-        Argument, ClaimAccountTransaction, Command, Identifier, SmartAccountClaim,
+        Argument, ClaimAccountTransaction, Command, Identifier, ProgrammableTransaction,
+        SmartAccountClaim,
     };
     use iota_types::{
         base_types::random_object_ref, effects::TestEffectsBuilder,
@@ -827,14 +829,7 @@ mod tests {
         assert!(!is_system_transaction(&TransactionKind::ClaimAccount));
     }
 
-    #[test]
-    fn test_claim_account_matches_negated_system_but_not_system_or_programmable() {
-        let kind = iota_sdk_types::TransactionKind::new_claim_account(
-            ClaimAccountTransaction::new_smart_account(SmartAccountClaim {
-                public_key_scheme: 0,
-                public_key_raw_bytes: vec![7; 32],
-            }),
-        );
+    fn checkpoint_transaction(kind: iota_sdk_types::TransactionKind) -> CheckpointTransaction {
         let data = iota_sdk_types::Transaction::new(
             kind,
             Address::new([1; 32]),
@@ -844,13 +839,59 @@ mod tests {
         );
         let transaction = TransactionEnvelope::from_data(data, vec![]);
         let effects = TestEffectsBuilder::new(transaction.data()).build();
-        let claim = CheckpointTransaction {
+        CheckpointTransaction {
             transaction,
             effects,
             events: None,
             input_objects: vec![],
             output_objects: vec![],
-        };
+        }
+    }
+
+    fn claim_transaction() -> CheckpointTransaction {
+        checkpoint_transaction(iota_sdk_types::TransactionKind::new_claim_account(
+            ClaimAccountTransaction::new_smart_account(SmartAccountClaim {
+                public_key_scheme: 0,
+                public_key_raw_bytes: vec![7; 32],
+            }),
+        ))
+    }
+
+    #[test]
+    fn test_every_proto_transaction_kind_converts_with_its_number() {
+        for value in 0..256_i32 {
+            let Ok(proto_kind) = proto_filter::TransactionKind::try_from(value) else {
+                continue;
+            };
+            let kind = TransactionKind::try_from(proto_kind)
+                .unwrap_or_else(|error| panic!("{proto_kind:?} does not convert: {error}"));
+            assert_eq!(
+                kind as i32, value,
+                "{proto_kind:?} converts to another number"
+            );
+        }
+    }
+
+    #[test]
+    fn test_proto_claim_account_kind_matches_claims_only() {
+        let mut kinds = proto_filter::TransactionKindsFilter::default();
+        kinds.kinds = vec![proto_filter::TransactionKind::ClaimAccount as i32];
+        let filter =
+            TransactionFilter::try_from(proto(ProtoFilter::TransactionKinds(kinds))).unwrap();
+
+        let programmable = checkpoint_transaction(
+            iota_sdk_types::TransactionKind::new_programmable(ProgrammableTransaction {
+                inputs: vec![],
+                commands: vec![],
+            }),
+        );
+        assert!(filter.matches_transaction(&claim_transaction()));
+        assert!(!filter.matches_transaction(&programmable));
+    }
+
+    #[test]
+    fn test_claim_account_matches_negated_system_but_not_system_or_programmable() {
+        let claim = claim_transaction();
 
         let of_kind = |kind| TransactionFilter::TransactionKind(vec![kind]);
         assert!(!of_kind(TransactionKind::System).matches_transaction(&claim));
