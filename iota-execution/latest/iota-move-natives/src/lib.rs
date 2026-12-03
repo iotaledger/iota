@@ -942,6 +942,9 @@ pub fn make_stdlib_gas_params_for_protocol_config(
     GasParameters::new(
         MSN::bcs::GasParameters {
             to_bytes: MSN::bcs::ToBytesGasParameters {
+                per_input_abstract_unit: protocol_config
+                    .bcs_per_input_abstract_unit_cost_as_option()
+                    .map(Into::into),
                 per_byte_serialized: get_gas_cost_or_default!(
                     bcs_per_byte_serialized_cost_as_option
                 ),

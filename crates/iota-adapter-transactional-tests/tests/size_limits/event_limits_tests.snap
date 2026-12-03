@@ -30,8 +30,8 @@ task 3, lines 60-62:
 events: 50
 mutated: 1
 gas summary:
-├── Computation Cost: 53000000
-├── Computation Cost Burned: 53000000
+├── Computation Cost: 73000000
+├── Computation Cost Burned: 73000000
 ├── Storage Cost: 980400
 ├── Storage Rebate: 980400
 └── Non-Refundable Storage Fee: 0
@@ -51,8 +51,8 @@ task 6, lines 69-71:
 events: 1
 mutated: 1
 gas summary:
-├── Computation Cost: 1394000000
-├── Computation Cost Burned: 1394000000
+├── Computation Cost: 1398000000
+├── Computation Cost Burned: 1398000000
 ├── Storage Cost: 980400
 ├── Storage Rebate: 980400
 └── Non-Refundable Storage Fee: 0
@@ -62,8 +62,8 @@ task 7, lines 72-74:
 events: 1
 mutated: 1
 gas summary:
-├── Computation Cost: 1815000000
-├── Computation Cost Burned: 1815000000
+├── Computation Cost: 1820000000
+├── Computation Cost Burned: 1820000000
 ├── Storage Cost: 980400
 ├── Storage Rebate: 980400
 └── Non-Refundable Storage Fee: 0

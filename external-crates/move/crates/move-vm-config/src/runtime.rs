@@ -42,6 +42,7 @@ pub struct VMConfig {
     pub max_type_to_layout_nodes: Option<u64>,
     /// Count variants as nodes.
     pub variant_nodes: bool,
+    pub type_layout_cache_v2: bool,
 }
 
 impl Default for VMConfig {
@@ -58,6 +59,7 @@ impl Default for VMConfig {
             rethrow_serialization_type_layout_errors: false,
             max_type_to_layout_nodes: Some(512),
             variant_nodes: true,
+            type_layout_cache_v2: true,
         }
     }
 }
