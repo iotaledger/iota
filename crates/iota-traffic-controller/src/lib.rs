@@ -415,6 +415,13 @@ impl TrafficController {
     fn parse_client_network(&self, client: &str) -> Result<IpNet, IotaError> {
         let ipv6_prefix_len = self.policy_config.ipv6_prefix_len;
         let invalid = || {
+            if client.parse::<IpNet>().is_ok() {
+                return IotaError::InvalidAdminRequest(format!(
+                    "{client:?} is a network. A manual block takes one IP address, or one IPv6 \
+                     prefix of {ipv6_prefix_len} bits as the blocklist names it. To refuse a \
+                     network, add a deny rule, or block the network in the host firewall"
+                ));
+            }
             IotaError::InvalidAdminRequest(format!(
                 "{client:?} is not an IP address, nor an IPv6 prefix as the blocklist names it"
             ))
