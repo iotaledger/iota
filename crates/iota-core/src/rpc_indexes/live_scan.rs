@@ -352,16 +352,19 @@ impl<'a> RpcIndexesPartitionIndexer<'a> {
             if let Some((key, info)) = try_create_package_version_info(object) {
                 self.buffers.package_version.insert(&key, &info)?;
             }
-            // Staged for every parent: the rows of parents that are not a
-            // `SmartAccount` are removed once the whole set is ingested.
-            if let Some(key) = try_create_account_key(object) {
-                self.buffers.account_key.insert(&key, &())?;
-            }
         }
         // `display` is shared by both API groups, unlike `package_version`.
         if super::schema::maintains_display(self.groups) {
             if let Some((key, info)) = try_create_display_index_info_from_object(object) {
                 merge_display_into(&mut self.display_metadata.lock(), key, info);
+            }
+        }
+        // `account_key` is shared by both API groups, unlike `package_version`.
+        if super::schema::maintains_account_key(self.groups) {
+            // Staged for every parent: the rows of parents that are not a
+            // `SmartAccount` are removed once the whole set is ingested.
+            if let Some(key) = try_create_account_key(object) {
+                self.buffers.account_key.insert(&key, &())?;
             }
         }
 

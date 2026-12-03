@@ -64,11 +64,11 @@ pub(super) fn maintains_display(groups: &BTreeSet<IndexGroup>) -> bool {
     groups.contains(&IndexGroup::JsonRpc) || groups.contains(&IndexGroup::Grpc)
 }
 
-/// Whether a store serving `groups` maintains the gRPC-only `account_key`
-/// table. Only the gRPC group does, so every write path that fills
-/// `account_key` gates on this rather than on the shared-table predicate.
+/// Whether a store serving `groups` maintains the shared `account_key`
+/// table. Both the JSON-RPC and gRPC groups do, so every write path that
+/// fills `account_key` gates on this rather than on a single group.
 pub(super) fn maintains_account_key(groups: &BTreeSet<IndexGroup>) -> bool {
-    groups.contains(&IndexGroup::Grpc)
+    groups.contains(&IndexGroup::JsonRpc) || groups.contains(&IndexGroup::Grpc)
 }
 
 /// A singleton stored in the `meta` table.
@@ -999,7 +999,7 @@ pub struct IndexStoreTables {
 
     /// The `SmartAccount`s each built-in authenticator public key is attached
     /// to, keyed by the key's [`account_key_id`] and the account's id.
-    /// gRPC-only.
+    /// Shared by both API groups.
     ///
     /// Kept current from the key fields each indexed checkpoint writes or
     /// removes, and seeded from the live key fields: by the live object scan

@@ -28,7 +28,7 @@ use std::{
 };
 
 use iota_sdk_types::{
-    CheckpointContents, Owner, TransactionDigest, TransactionEffects, TransactionEvents,
+    CheckpointContents, ObjectId, Owner, TransactionDigest, TransactionEffects, TransactionEvents,
 };
 use iota_types::{
     base_types::TxSequenceNumber,
@@ -37,6 +37,7 @@ use iota_types::{
     error::{IotaError, IotaResult},
     full_checkpoint_content::{CheckpointData, CheckpointTransaction},
     messages_checkpoint::{CheckpointContentsExt, CheckpointSequenceNumber, VerifiedCheckpoint},
+    move_public_key::MovePublicKey,
     storage::{
         DynamicFieldKey, PackageVersionInfo, PackageVersionKey,
         error::{Error as StorageError, Kind as StorageErrorKind},
@@ -482,8 +483,8 @@ impl IndexStoreTables {
         if let Some(highest_executed) = highest_executed {
             self.watermark.insert(&(), &highest_executed)?;
             // The live object scan of this build seeded the shared `display`
-            // table, and `account_key` when it serves gRPC, so the backfill
-            // from the live set at startup has nothing left to do.
+            // and `account_key` tables, so the backfill from the live set at
+            // startup has nothing left to do.
             self.display_backfilled.insert(&(), &highest_executed)?;
             if schema::maintains_account_key(groups) {
                 self.account_key_backfilled.insert(&(), &highest_executed)?;
@@ -972,7 +973,7 @@ impl RpcIndexesStore {
 
         info!(
             fill_display,
-            fill_account_key, "Seeding gRPC indexes from the live object set"
+            fill_account_key, "Seeding the shared RPC index tables from the live object set"
         );
         let store = self.clone();
         let authority_store = authority_store.clone();
@@ -1196,7 +1197,8 @@ impl RpcIndexesStore {
         schema::maintains_display(&self.groups)
     }
 
-    /// Whether this store maintains the gRPC-only `account_key` table.
+    /// Whether this store maintains the shared `account_key` table, which both
+    /// the JSON-RPC and gRPC groups do.
     pub fn maintains_account_key(&self) -> bool {
         schema::maintains_account_key(&self.groups)
     }
@@ -1210,6 +1212,45 @@ impl RpcIndexesStore {
                 "no index group maintaining the display table is enabled",
             ))
         }
+    }
+
+    /// Fails when no index group that keeps the `account_key` table is enabled.
+    fn require_account_key(&self) -> Result<(), StorageError> {
+        if self.maintains_account_key() {
+            Ok(())
+        } else {
+            Err(StorageError::custom(
+                "no index group maintaining the account_key table is enabled",
+            ))
+        }
+    }
+
+    /// The `SmartAccount`s `key` is attached to, in object-id order, starting
+    /// after `cursor`.
+    ///
+    /// A row says the key was attached when the store last indexed the
+    /// account. Load the account to check that it still holds the key.
+    pub fn account_key_iter(
+        &self,
+        key: &MovePublicKey,
+        cursor: Option<ObjectId>,
+    ) -> Result<impl Iterator<Item = Result<ObjectId, TypedStoreError>> + '_, StorageError> {
+        self.account_key_iter_by_id(schema::account_key_id(key), cursor)
+    }
+
+    /// [`Self::account_key_iter`] for the key whose [`account_key_id`] is
+    /// `key_id`.
+    pub fn account_key_iter_by_id(
+        &self,
+        key_id: [u8; 32],
+        cursor: Option<ObjectId>,
+    ) -> Result<impl Iterator<Item = Result<ObjectId, TypedStoreError>> + '_, StorageError> {
+        self.require_account_key()?;
+        Ok(self
+            .tables
+            .account_key
+            .safe_iter_with_prefix_after(&key_id, cursor.as_ref())
+            .map(|r| r.map(|(key, ())| key.account_id)))
     }
 
     /// The published Display template of `object_type` as `(field, template)`

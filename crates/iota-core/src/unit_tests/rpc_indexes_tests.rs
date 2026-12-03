@@ -4044,10 +4044,10 @@ async fn test_coin_rows_merge_across_staged_checkpoints() {
     );
 }
 
-/// A JSON-RPC-only live scan fills the shared coin table and leaves the gRPC
-/// group's package and `account_key` tables empty.
+/// A JSON-RPC-only live scan fills the shared coin, `display` and `account_key`
+/// tables and leaves the gRPC group's package table empty.
 #[tokio::test]
-async fn test_live_scan_gates_the_grpc_tables() {
+async fn test_json_rpc_live_scan_fills_the_shared_tables() {
     use rand::SeedableRng;
 
     let dir = iota_common::tempdir();
@@ -4100,8 +4100,8 @@ async fn test_live_scan_gates_the_grpc_tables() {
         "the gRPC group's package table must stay empty"
     );
     assert!(
-        store.tables.account_key.safe_iter().next().is_none(),
-        "the gRPC group's account_key table must stay empty"
+        store.tables.account_key.safe_iter().next().is_some(),
+        "the account_key table is shared by both groups"
     );
 }
 
@@ -5783,9 +5783,48 @@ async fn test_live_scan_seeds_account_keys() {
 
 /// Opens a gRPC store over an authority store whose genesis holds `objects`,
 /// built by the live object scan, as a node's first start does.
+/// A JSON-RPC-only store seeds `account_key` from the live object set: on its
+/// first start, and again on a startup backfill after the table was cleared.
+#[tokio::test]
+async fn test_json_rpc_store_seeds_account_keys_from_the_live_set() {
+    use rand::SeedableRng;
+
+    let dir = iota_common::tempdir();
+    let key = ed25519_move_public_key(&mut rand::rngs::StdRng::seed_from_u64(10));
+    let (account, field, row) = live_smart_account_with_key(&key);
+    let (authority_state, store) = open_store_over_live_objects(
+        dir.path(),
+        &[account, field],
+        BTreeSet::from([IndexGroup::JsonRpc]),
+    )
+    .await;
+    assert_eq!(
+        accounts_of_key(&store, &key, None),
+        vec![row.account_id],
+        "the live object scan of the first start seeds the table"
+    );
+
+    store.tables.account_key.remove(&row).unwrap();
+    store.tables.account_key_backfilled.remove(&()).unwrap();
+    store
+        .backfill_from_live_set(
+            &authority_state.database_for_testing(),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(accounts_of_key(&store, &key, None), vec![row.account_id]);
+    assert_eq!(
+        store.tables.account_key_backfilled.get(&()).unwrap(),
+        Some(0)
+    );
+}
+
 async fn open_store_over_live_objects(
     dir: &std::path::Path,
     objects: &[Object],
+    groups: BTreeSet<IndexGroup>,
 ) -> (
     std::sync::Arc<crate::authority::AuthorityState>,
     std::sync::Arc<RpcIndexesStore>,
@@ -5807,7 +5846,7 @@ async fn open_store_over_live_objects(
         dir.join("index"),
         None,
         &Registry::default(),
-        BTreeSet::from([IndexGroup::Grpc]),
+        groups,
         Some(128),
         None,
         &authority_state.database_for_testing(),
@@ -5852,8 +5891,12 @@ async fn test_backfill_from_live_set_fills_only_the_tables_behind_the_watermark(
     let (account, field, row) = live_smart_account_with_key(&key);
     let displayed_type: StructTag = "0x2::hero::Hero".parse().unwrap();
     let display = display_object(&displayed_type, &[("name", "{name}")], 1);
-    let (authority_state, store) =
-        open_store_over_live_objects(dir.path(), &[account, field, display]).await;
+    let (authority_state, store) = open_store_over_live_objects(
+        dir.path(),
+        &[account, field, display],
+        BTreeSet::from([IndexGroup::Grpc]),
+    )
+    .await;
 
     // Only `display` is unmarked; `account_key` is marked but empty, so a scan
     // that also filled it would show.
