@@ -263,6 +263,15 @@ The GraphQL service for IOTA RPC is rate-limited on all available instances to k
 
 Queries are rate-limited at the number of attempts per minute to ensure high availability of the service to all users.
 
+### Limits of the fullnode
+
+Some fields call a fullnode for you: `dryRunTransactionBlock`, `moveViewCall`, `executeTransactionBlock`, `isTransactionIndexedOnNode` and the `indexedOnNode` field of a transaction block. The fullnode can limit how much each user asks of it, and refuse such a call for now. The field then has an error in `errors`, with the code `TOO_MANY_REQUESTS` in `extensions.code` and the message of the fullnode. The other fields of the query keep their answers. There are two kinds of message:
+
+- `Too many requests`: the fullnode refuses your calls for a while. You sent too many requests or caused too many errors, or the operator blocked you. Back off: wait before you retry, and wait longer after each new refusal. A refusal by a rule of the operator does not end when you wait.
+- `too many simulations, retry in 5s, or earlier if your other simulations are still running`: your simulations used up the gas that the fullnode gives one user. Wait the time that the message gives.
+
+The fullnode counts each user by the IP address that the GraphQL service names, so all users behind one address share these limits. A fullnode that does not take these addresses counts all users of the GraphQL service as one. All simulations of one user share one gas balance, also when they run at the same time: `dryRunTransactionBlock` and `moveViewCall`. A query with several of these fields runs them at the same time, and each one counts. While a simulation runs, it holds the gas of a whole transaction. When it ends, it gives back what it did not use. So a query with many simulation fields can get refusals, although each one uses little gas. Split such a query, or send the refused fields again when the others end.
+
 ### Query limits
 
 In addition to rate limits, queries are also validated against a number of rules on their complexity, such as the number of nodes, the depth of the query, or their payload size. Query the `serviceConfig` field to retrieve these limits. An example of how to query for some of the available limits follows:
