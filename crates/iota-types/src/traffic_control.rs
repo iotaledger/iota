@@ -209,23 +209,23 @@ impl PartialEq for Weight {
     }
 }
 
+/// A `freq-threshold` policy. A `policy-config` gives each key of the policy
+/// that it does not set the value of the default DoS protection policy for the
+/// role of the policy: see [`PolicyConfig::default_dos_protection_policy`].
 #[serde_as]
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct FreqThresholdConfig {
     /// Sustained tallies per second allowed from a single direct client. Zero
     /// blocks every client; values above 10^9 are clamped.
-    #[serde(default = "default_client_threshold")]
     pub client_threshold: u64,
     /// Sustained tallies per second allowed from a single proxied client.
-    #[serde(default = "default_proxied_client_threshold")]
     pub proxied_client_threshold: u64,
     /// The burst allowance, in seconds of the sustained rate. A client can
     /// send `threshold * burst_secs` tallies back to back before the node
     /// blocks it. The node limits the burst to `u32::MAX` tallies. A value of
     /// zero stops the node at startup. The former name `window-size-secs` is
     /// deprecated, but the node continues to accept it.
-    #[serde(default = "default_burst_secs", alias = "window-size-secs")]
     pub burst_secs: u64,
     /// Sustained response items per second allowed from a single direct
     /// client: the items, such as objects or transactions, that the node
@@ -235,12 +235,12 @@ pub struct FreqThresholdConfig {
     /// `client-threshold`. The burst is `burst-secs` of this rate, and one
     /// charge above the whole burst blocks the client at once. Zero blocks
     /// every client that gets an item; values above 10^9 are clamped.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub response_items_threshold: Option<u64>,
     /// Sustained rendered fields per second allowed from a single direct
     /// client: the fields that the node renders for it, such as the JSON or
     /// the Display of an object. Otherwise as `response-items-threshold`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rendered_fields_threshold: Option<u64>,
 }
 
@@ -252,6 +252,36 @@ impl Default for FreqThresholdConfig {
             burst_secs: default_burst_secs(),
             response_items_threshold: None,
             rendered_fields_threshold: None,
+        }
+    }
+}
+
+/// A `freq-threshold` policy as a `policy-config` writes it: a key that the
+/// config does not set is `None`.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct FreqThresholdInConfig {
+    client_threshold: Option<u64>,
+    proxied_client_threshold: Option<u64>,
+    #[serde(alias = "window-size-secs")]
+    burst_secs: Option<u64>,
+    response_items_threshold: Option<u64>,
+    rendered_fields_threshold: Option<u64>,
+}
+
+impl FreqThresholdInConfig {
+    /// The policy, with each key that the config does not set taken from the
+    /// default DoS protection policy for `role`.
+    fn with_defaults_of(self, role: PolicyRole) -> FreqThresholdConfig {
+        let default = role.default_freq_threshold();
+        FreqThresholdConfig {
+            client_threshold: self.client_threshold.unwrap_or(default.client_threshold),
+            proxied_client_threshold: self
+                .proxied_client_threshold
+                .unwrap_or(default.proxied_client_threshold),
+            burst_secs: self.burst_secs.unwrap_or(default.burst_secs),
+            response_items_threshold: self.response_items_threshold,
+            rendered_fields_threshold: self.rendered_fields_threshold,
         }
     }
 }
@@ -272,8 +302,9 @@ fn default_burst_secs() -> u64 {
 }
 
 // Serializable representation of policy types, used in config
-// in order to easily change in tests or to killswitch
-#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+// in order to easily change in tests or to killswitch. A `policy-config` reads
+// it through `PolicyTypeInConfig`.
+#[derive(Clone, Serialize, Debug, Default)]
 pub enum PolicyType {
     /// Does nothing
     #[default]
@@ -281,7 +312,7 @@ pub enum PolicyType {
 
     /// Rate limits each client IP to `threshold` tallies per second, tolerating
     /// a burst of `threshold * burst_secs` tallies.
-    #[serde(rename = "freq-threshold", alias = "FreqThreshold")]
+    #[serde(rename = "freq-threshold")]
     FreqThreshold(FreqThresholdConfig),
 
     // Below this point are test policies, and thus should not be used in production
@@ -293,6 +324,86 @@ pub enum PolicyType {
     /// tests that do not expect request errors in order to verify that the
     /// error policy is not invoked
     TestPanicOnInvocation,
+}
+
+/// A `spam-policy-type` or `error-policy-type` as a `policy-config` writes
+/// it. `freq-threshold` with no keys, or with an empty value, is the policy of
+/// the role in the default DoS protection policy.
+#[derive(Deserialize)]
+enum PolicyTypeInConfig {
+    NoOp,
+    #[serde(rename = "freq-threshold", alias = "FreqThreshold")]
+    FreqThreshold(Option<FreqThresholdInConfig>),
+    TestNConnIP(u64),
+    TestPanicOnInvocation,
+}
+
+impl PolicyTypeInConfig {
+    /// The policy, with each key that the config does not set taken from the
+    /// default DoS protection policy for `role`.
+    fn with_defaults_of(self, role: PolicyRole) -> PolicyType {
+        match self {
+            Self::NoOp => PolicyType::NoOp,
+            Self::FreqThreshold(config) => {
+                PolicyType::FreqThreshold(config.unwrap_or_default().with_defaults_of(role))
+            }
+            Self::TestNConnIP(threshold) => PolicyType::TestNConnIP(threshold),
+            Self::TestPanicOnInvocation => PolicyType::TestPanicOnInvocation,
+        }
+    }
+}
+
+/// What a policy of `policy-config` counts. The role decides the values of the
+/// default DoS protection policy.
+enum PolicyRole {
+    /// `spam-policy-type`: the requests of each client.
+    Spam,
+    /// `error-policy-type`: the errors of each client.
+    Error,
+}
+
+impl PolicyRole {
+    /// The `freq-threshold` policy of this role in the default DoS protection
+    /// policy.
+    fn default_freq_threshold(self) -> FreqThresholdConfig {
+        FreqThresholdConfig {
+            client_threshold: match self {
+                Self::Spam => 1000,
+                Self::Error => 50,
+            },
+            burst_secs: 5,
+            ..FreqThresholdConfig::default()
+        }
+    }
+
+    /// The policy of this role in the default DoS protection policy.
+    fn default_policy_type(self) -> PolicyType {
+        PolicyType::FreqThreshold(self.default_freq_threshold())
+    }
+}
+
+fn default_spam_policy_type() -> PolicyType {
+    PolicyRole::Spam.default_policy_type()
+}
+
+fn default_error_policy_type() -> PolicyType {
+    PolicyRole::Error.default_policy_type()
+}
+
+fn deserialize_spam_policy_type<'de, D>(deserializer: D) -> Result<PolicyType, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    PolicyTypeInConfig::deserialize(deserializer)
+        .map(|policy_type| policy_type.with_defaults_of(PolicyRole::Spam))
+}
+
+fn deserialize_error_policy_type<'de, D>(deserializer: D) -> Result<PolicyType, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    PolicyTypeInConfig::deserialize(deserializer)
+        .map(|policy_type| policy_type.with_defaults_of(PolicyRole::Error))
 }
 
 /// Why the node refuses a client on its blocklist.
@@ -588,12 +699,18 @@ pub struct PolicyConfig {
     pub connection_blocklist_ttl_sec: u64,
     #[serde(default = "default_blocklist_ttl_sec")]
     pub proxy_blocklist_ttl_sec: u64,
-    #[serde(default)]
+    #[serde(
+        default = "default_spam_policy_type",
+        deserialize_with = "deserialize_spam_policy_type"
+    )]
     pub spam_policy_type: PolicyType,
-    #[serde(default)]
+    #[serde(
+        default = "default_error_policy_type",
+        deserialize_with = "deserialize_error_policy_type"
+    )]
     pub error_policy_type: PolicyType,
     #[serde(
-        default = "default_spam_sample_rate",
+        default = "dos_protection_spam_sample_rate",
         deserialize_with = "validate_sample_rate"
     )]
     /// Note that this sample policy is applied on top of the
@@ -632,6 +749,9 @@ pub struct PolicyConfig {
     pub ipv6_prefix_len: u8,
 }
 
+/// No spam or error policy, and a sample rate of 0.2. This is not what a
+/// config loads when it does not set these keys: it gets the values of
+/// [`PolicyConfig::default_dos_protection_policy`].
 impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
@@ -651,20 +771,15 @@ impl Default for PolicyConfig {
 }
 
 impl PolicyConfig {
+    /// The policy of a node whose config has no `policy-config`. A key that a
+    /// `policy-config` does not set takes its value here, so a config without
+    /// any key loads this policy too.
     pub fn default_dos_protection_policy() -> Self {
         Self {
             client_id_source: ClientIdSource::SocketAddr,
-            spam_policy_type: PolicyType::FreqThreshold(FreqThresholdConfig {
-                client_threshold: 1000,
-                burst_secs: 5,
-                ..FreqThresholdConfig::default()
-            }),
-            error_policy_type: PolicyType::FreqThreshold(FreqThresholdConfig {
-                client_threshold: 50,
-                burst_secs: 5,
-                ..FreqThresholdConfig::default()
-            }),
-            spam_sample_rate: Weight::new(1.0).unwrap(),
+            spam_policy_type: default_spam_policy_type(),
+            error_policy_type: default_error_policy_type(),
+            spam_sample_rate: dos_protection_spam_sample_rate(),
             dry_run: true,
             ..Self::default()
         }
@@ -688,6 +803,10 @@ pub fn default_dry_run() -> bool {
 
 pub fn default_spam_sample_rate() -> Weight {
     Weight::new(0.2).unwrap()
+}
+
+fn dos_protection_spam_sample_rate() -> Weight {
+    Weight::one()
 }
 
 #[cfg(test)]
@@ -961,10 +1080,15 @@ mod tests {
         assert_eq!(spam.response_items_threshold, Some(100));
         assert_eq!(spam.rendered_fields_threshold, Some(200));
 
-        let config: super::FreqThresholdConfig =
-            serde_json::from_str(r#"{"client-threshold": 5}"#).unwrap();
-        assert_eq!(config.response_items_threshold, None);
-        assert_eq!(config.rendered_fields_threshold, None);
+        let config: super::PolicyConfig = serde_json::from_str(
+            r#"{"spam-policy-type": {"freq-threshold": {"client-threshold": 5}}}"#,
+        )
+        .unwrap();
+        let super::PolicyType::FreqThreshold(spam) = config.spam_policy_type else {
+            panic!("the spam policy rate limits");
+        };
+        assert_eq!(spam.response_items_threshold, None);
+        assert_eq!(spam.rendered_fields_threshold, None);
     }
 
     /// A limit that is off has no key in a saved config, so that the node
@@ -981,7 +1105,13 @@ mod tests {
             rendered_fields_threshold: Some(200),
             ..Default::default()
         };
-        let loaded: super::FreqThresholdConfig = serde_json::from_value(saved(&on)).unwrap();
+        let loaded: super::PolicyConfig = serde_json::from_value(
+            serde_json::json!({"spam-policy-type": {"freq-threshold": saved(&on)}}),
+        )
+        .unwrap();
+        let super::PolicyType::FreqThreshold(loaded) = loaded.spam_policy_type else {
+            panic!("the spam policy rate limits");
+        };
         assert_eq!(loaded.response_items_threshold, Some(100));
         assert_eq!(loaded.rendered_fields_threshold, Some(200));
     }
@@ -1012,9 +1142,14 @@ mod tests {
 
     #[test]
     fn the_former_burst_key_still_parses() {
-        let config: super::FreqThresholdConfig =
-            serde_json::from_str(r#"{"window-size-secs": 7}"#).unwrap();
-        assert_eq!(config.burst_secs, 7);
+        let config: super::PolicyConfig = serde_json::from_str(
+            r#"{"error-policy-type": {"freq-threshold": {"window-size-secs": 7}}}"#,
+        )
+        .unwrap();
+        let super::PolicyType::FreqThreshold(error) = config.error_policy_type else {
+            panic!("the error policy rate limits");
+        };
+        assert_eq!(error.burst_secs, 7);
     }
 
     /// A blocklist answer of a later node can hold a reason that this version

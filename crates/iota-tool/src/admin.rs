@@ -2807,6 +2807,41 @@ mod tests {
         assert_eq!(entries, ["fullnode.yaml", "new.yaml"]);
     }
 
+    /// A config that sets only some keys of `policy-config` holds the
+    /// settings in force of a node that runs the default policy with these
+    /// keys, so `save` finds no change, and the file stays as it is.
+    #[tokio::test]
+    async fn save_finds_no_change_for_a_policy_config_that_sets_only_some_keys() {
+        let node = start_fullnode_admin_server(PolicyConfig {
+            dry_run: false,
+            ..PolicyConfig::default_dos_protection_policy()
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fullnode.yaml");
+        let config_text = format!("{FULLNODE_CONFIG_TEMPLATE}\npolicy-config:\n  dry-run: false\n");
+        std::fs::write(&path, &config_text).unwrap();
+
+        let out = run(
+            &node.url,
+            &[
+                "traffic-control",
+                "save",
+                "--config",
+                path.to_str().unwrap(),
+            ],
+        )
+        .await
+        .unwrap()
+        .out;
+        assert_eq!(
+            out,
+            "The node config already holds the settings in force.\n"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), config_text);
+        assert_eq!(find_backups(dir.path()), Vec::<PathBuf>::new());
+    }
+
     #[test]
     fn save_leaves_a_config_that_takes_the_settings_in_force_by_default() {
         let dir = tempfile::tempdir().unwrap();
