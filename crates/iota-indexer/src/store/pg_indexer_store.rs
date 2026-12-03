@@ -288,17 +288,14 @@ impl PgIndexerStore {
         objects: Vec<LiveObject>,
         smart_accounts: &HashSet<ObjectId>,
     ) -> Result<(), IndexerError> {
-        let (smart_account_keys, key_tx_digests): (Vec<_>, Vec<_>) =
-            keys_of_smart_accounts(&objects, smart_accounts)
-                .map(|live| {
-                    Ok((
-                        StoredSmartAccountKey::from_key_field(live.object())?,
-                        live.transaction_digest.into_bytes().to_vec(),
-                    ))
-                })
-                .collect::<Result<Vec<_>, IndexerError>>()?
-                .into_iter()
-                .unzip();
+        let smart_account_keys = keys_of_smart_accounts(&objects, smart_accounts)
+            .map(|live| {
+                Ok((
+                    StoredSmartAccountKey::from_key_field(live.object())?,
+                    live.transaction_digest.into_bytes().to_vec(),
+                ))
+            })
+            .collect::<Result<Vec<_>, IndexerError>>()?;
         let guard = self
             .metrics
             .checkpoint_db_commit_latency_objects_chunks
@@ -402,11 +399,7 @@ impl PgIndexerStore {
             &self.blocking_cp,
             |conn| {
                 query.clone().execute(conn)?;
-                self.persist_checkpointed_smart_account_keys(
-                    conn,
-                    &smart_account_keys,
-                    &key_tx_digests,
-                )?;
+                self.persist_checkpointed_smart_account_keys(conn, &smart_account_keys)?;
                 Ok::<(), IndexerError>(())
             },
             PG_DB_COMMIT_SLEEP_DURATION
@@ -595,13 +588,11 @@ impl PgIndexerStore {
     /// optimistic path already wrote, analogous to [`Self::persist_live_objects`]. Like the
     /// `objects` upsert, a row is replaced only by a higher version.
     ///
-    /// `tx_digests` contains, for every key in `keys`, the digest of the transaction that wrote
-    /// it, in the same order.
+    /// Every key comes with the digest of the transaction that wrote it.
     fn persist_checkpointed_smart_account_keys(
         &self,
         conn: &mut PgConnection,
-        keys: &[StoredSmartAccountKey],
-        tx_digests: &[Vec<u8>],
+        keys: &[(StoredSmartAccountKey, Vec<u8>)],
     ) -> Result<(), IndexerError> {
         if keys.is_empty() {
             return Ok(());
@@ -629,18 +620,20 @@ impl PgIndexerStore {
         let mut object_versions = Vec::with_capacity(keys.len());
         let mut account_ids = Vec::with_capacity(keys.len());
         let mut key_ids = Vec::with_capacity(keys.len());
-        for key in keys {
+        let mut tx_digests = Vec::with_capacity(keys.len());
+        for (key, tx_digest) in keys {
             object_ids.push(key.object_id.clone());
             object_versions.push(key.object_version);
             account_ids.push(key.account_id.clone());
             key_ids.push(key.key_id.clone());
+            tx_digests.push(tx_digest.clone());
         }
         diesel::sql_query(raw_query)
             .bind::<Array<Bytea>, _>(object_ids)
             .bind::<Array<BigInt>, _>(object_versions)
             .bind::<Array<Bytea>, _>(account_ids)
             .bind::<Array<Bytea>, _>(key_ids)
-            .bind::<Array<Bytea>, _>(tx_digests.to_vec())
+            .bind::<Array<Bytea>, _>(tx_digests)
             .execute(conn)
             .map_err(IndexerError::from)
             .context("Failed to write smart account keys to PostgresDB")?;
