@@ -28,6 +28,10 @@ const operator = [
             },
             'operator/full-node/monitoring',
             'operator/full-node/troubleshooting',
+            {
+                type: 'ref',
+                id: 'operator/activate_DoS_protection_for_validators',
+            },
         ],
     },
     {
