@@ -319,6 +319,8 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             (Ed25519, Secp256k1, Secp256r1, Passkey), before verifying them.
 //             Bump the scorer version to 3 on devnet: it also counts rounds
 //             without a committed header and scores at the EndOfPublish quorum.
+//             A refuted attestation charges nobody in devnet, also when the
+//             gas owner authorized the transaction.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -921,6 +923,14 @@ struct FeatureFlags {
     // never accepts plain signatures again.
     #[serde(skip_serializing_if = "is_false")]
     reject_plain_signatures_for_explicit_accounts: bool,
+
+    // If true, the gas owner of an attested transaction pays for a failed Move
+    // authentication only when the judge finds the account at fault, also when
+    // the gas owner authorized the transaction. Otherwise such a gas owner
+    // always pays, as it does for a cancellation or an invariant violation
+    // whatever the flag. No effect without `enable_validator_attestation`.
+    #[serde(skip_serializing_if = "is_false")]
+    refuted_attestation_charges_nobody: bool,
 }
 
 fn is_true(b: &bool) -> bool {
@@ -2682,6 +2692,10 @@ impl ProtocolConfig {
         self.feature_flags
             .reject_plain_signatures_for_explicit_accounts
     }
+
+    pub fn refuted_attestation_charges_nobody(&self) -> bool {
+        self.feature_flags.refuted_attestation_charges_nobody
+    }
 }
 
 #[cfg(not(msim))]
@@ -4309,8 +4323,10 @@ impl ProtocolConfig {
                         // Ten minutes at devnet's 20 commits a second.
                         cfg.attestation_freshness_window_commits = Some(12_000);
 
-                        // Cuts an attestor off after no more than 100 refuted
-                        // attestations per epoch at the current `max_auth_gas`.
+                        // Cuts an attestor off after 25 to 100 refuted
+                        // attestations per epoch at the current `max_auth_gas`;
+                        // after as few as one until version 42, while a gas
+                        // owner that authorized the transaction pays for it.
                         cfg.attestation_max_refuted_units_squared = Some(100_000_000);
                     }
                 }
@@ -4330,6 +4346,10 @@ impl ProtocolConfig {
                         // count in full as absences.
                         cfg.scorer_version = Some(3);
                         cfg.consensus_absent_rounds_min_gap = Some(60);
+
+                        // A refuted attestation charges nobody, also when the
+                        // gas owner authorized the transaction.
+                        cfg.feature_flags.refuted_attestation_charges_nobody = true;
                     }
 
                     // The signature check of the built-in Move authenticators: a base
@@ -4873,6 +4893,10 @@ impl ProtocolConfig {
     pub fn set_validate_identifier_inputs_for_testing(&mut self, val: bool) {
         self.feature_flags.validate_identifier_inputs = val;
     }
+
+    pub fn set_refuted_attestation_charges_nobody_for_testing(&mut self, val: bool) {
+        self.feature_flags.refuted_attestation_charges_nobody = val;
+    }
 }
 
 type OverrideFn = dyn Fn(ProtocolVersion, ProtocolConfig) -> ProtocolConfig + Send + Sync;
@@ -5388,9 +5412,11 @@ mod test {
     /// The penalty's value is calibrated for refuted attestations of at most
     /// 2 × `gas_rounding_step` units, execution's run plus the judge's re-run.
     /// That holds while `max_auth_gas` buys no more than one step per run at a
-    /// gas price of 1,000.
+    /// gas price of 1,000, and while a refuted attestation charges nobody: a
+    /// gas owner that pays is also charged for reading the inputs. Version 41
+    /// set the penalty before that flag existed.
     #[test]
-    fn refuted_attestation_penalty_requires_max_auth_gas_within_one_rounding_step() {
+    fn refuted_attestation_penalty_requires_at_most_two_rounding_steps_per_attestation() {
         const GAS_PRICE: u64 = 1_000;
         for chain in [Chain::Unknown, Chain::Mainnet, Chain::Testnet] {
             for version in MIN_PROTOCOL_VERSION..=MAX_PROTOCOL_VERSION {
@@ -5403,6 +5429,11 @@ mod test {
                         config.max_auth_gas() <= config.gas_rounding_step() * GAS_PRICE,
                         "version {version} on {chain:?} penalizes refuted attestations while \
                          max_auth_gas buys more than one gas_rounding_step"
+                    );
+                    assert!(
+                        version == 41 || config.refuted_attestation_charges_nobody(),
+                        "version {version} on {chain:?} penalizes refuted attestations while \
+                         one can charge a gas owner that authorized the transaction"
                     );
                 }
             }

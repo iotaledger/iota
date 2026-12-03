@@ -4,11 +4,13 @@
 //! Judges the attestation of a transaction whose Move authentication failed at
 //! execution, by re-running authentication at the object versions the attestor
 //! recorded. The verdict is recorded as `AttestationRecord::verdict` and
-//! certified in the checkpoint summary unless `Valid`. When the gas owner's own
-//! authentication fails, the judge also decides who pays: it finds who is at
-//! fault, as an [`AuthenticationFailureBlame`], and the gas owner pays only when
-//! the account is, because authentication passes at the attested state. When
-//! the judge cannot decide, the record is
+//! certified in the checkpoint summary unless `Valid`. The judge also decides
+//! who pays: it finds who is at fault, as an [`AuthenticationFailureBlame`],
+//! and the gas owner pays only when the account is, because authentication
+//! passes at the attested state. A gas owner that authorized the transaction
+//! is judged only under `refuted_attestation_charges_nobody`, and never for a
+//! cancellation or an invariant violation: otherwise it pays. When the judge
+//! cannot decide, the record is
 //! [`attestation::AttestationVerdict::Undecided`], certified so that a node
 //! executing from a checkpoint charges nobody as well.
 
