@@ -336,6 +336,7 @@ async fn test_claim_account_at_the_gas_floor_succeeds() {
     use iota_json_rpc_types::IotaTransactionBlockEffectsAPI;
     use iota_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
     use iota_sdk_crypto::{Signer, ed25519::Ed25519PrivateKey, simple::SimpleKeypair};
+    use iota_sdk_move_types::iota_framework::public_key::PublicKey as MovePublicKey;
     use iota_sdk_types::{
         ClaimAccountTransaction, SignatureScheme, SmartAccountClaim, Transaction, TransactionKind,
         UserSignature,
@@ -344,9 +345,8 @@ async fn test_claim_account_at_the_gas_floor_succeeds() {
             MultisigCommittee, MultisigMember, SimpleSignature,
         },
     };
-    use iota_types::{
-        move_public_key::MovePublicKey,
-        transaction::{TransactionAPI, TransactionEnvelope, claim_account_min_gas_budget},
+    use iota_types::transaction::{
+        TransactionAPI, TransactionEnvelope, claim_account_min_gas_budget,
     };
     use rand::{SeedableRng, rngs::StdRng};
 
@@ -376,7 +376,7 @@ async fn test_claim_account_at_the_gas_floor_succeeds() {
         claim.public_key_raw_bytes.clone(),
     )
     .expect("a valid multisig key")
-    .address()
+    .derive_address()
     .expect("a multisig key derives an address");
     let budget = claim_account_min_gas_budget(
         &protocol_config,

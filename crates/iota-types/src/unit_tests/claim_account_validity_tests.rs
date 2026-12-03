@@ -373,13 +373,13 @@ fn claim_key_validity_for_every_scheme() {
             "uncompressed key",
             SignatureScheme::Secp256k1.to_u8(),
             uncompressed,
-            "invalid claim account public key: Invalid public key bytes: 65 bytes, expected 33",
+            "invalid claim account public key: Secp256k1 public key has 65 bytes, expected 33",
         ),
         (
             "BLS flag",
             SignatureScheme::Bls12381.to_u8(),
             bytes(&r1),
-            "invalid claim account public key: Unsupported signature scheme for account public key: Bls12381",
+            "invalid claim account public key: signature scheme flag 0x04 is not supported for account public keys",
         ),
         (
             "zkLogin flag",
@@ -391,7 +391,7 @@ fn claim_key_validity_for_every_scheme() {
             "MoveAuthenticator flag",
             SignatureScheme::MoveAuthenticator.to_u8(),
             bytes(&r1),
-            "invalid claim account public key: Unsupported signature scheme for account public key: MoveAuthenticator",
+            "invalid claim account public key: signature scheme flag 0x07 is not supported for account public keys",
         ),
         (
             "unknown flag",
@@ -403,7 +403,7 @@ fn claim_key_validity_for_every_scheme() {
             "Ed25519 key under the Secp256k1 flag",
             SignatureScheme::Secp256k1.to_u8(),
             bytes(&ed25519),
-            "invalid claim account public key: Invalid public key bytes: 32 bytes, expected 33",
+            "invalid claim account public key: Secp256k1 public key has 32 bytes, expected 33",
         ),
         (
             "zero weight",
@@ -415,19 +415,19 @@ fn claim_key_validity_for_every_scheme() {
                 ],
                 1,
             ),
-            "invalid claim account public key: Invalid MultisigCommittee: Multisig committee contains a member with zero weight",
+            "invalid claim account public key: invalid MultiSig committee: Multisig committee contains a member with zero weight",
         ),
         (
             "threshold above the weights",
             SignatureScheme::Multisig.to_u8(),
             committee_bytes(&valid_members, 3),
-            "invalid claim account public key: Invalid MultisigCommittee: Insufficient total weight 2 for threshold 3",
+            "invalid claim account public key: invalid MultiSig committee: Insufficient total weight 2 for threshold 3",
         ),
         (
             "zero threshold",
             SignatureScheme::Multisig.to_u8(),
             committee_bytes(&valid_members, 0),
-            "invalid claim account public key: Invalid MultisigCommittee: Multisig threshold must be non-zero",
+            "invalid claim account public key: invalid MultiSig committee: Multisig threshold must be non-zero",
         ),
         (
             "duplicate member",
@@ -439,19 +439,19 @@ fn claim_key_validity_for_every_scheme() {
                 ],
                 1,
             ),
-            "invalid claim account public key: Invalid MultisigCommittee: Duplicate public key",
+            "invalid claim account public key: invalid MultiSig committee: Duplicate public key",
         ),
         (
             "eleven members",
             SignatureScheme::Multisig.to_u8(),
             committee_bytes(&eleven_members, 1),
-            "invalid claim account public key: Invalid MultisigCommittee: Multisig committee size 11 exceeds maximum size of 10 members",
+            "invalid claim account public key: invalid MultiSig committee: Multisig committee size 11 exceeds maximum size of 10 members",
         ),
         (
             "no member",
             SignatureScheme::Multisig.to_u8(),
             committee_bytes(&[], 1),
-            "invalid claim account public key: Invalid MultisigCommittee: Multisig committee must have at least one member",
+            "invalid claim account public key: invalid MultiSig committee: Multisig committee must have at least one member",
         ),
         (
             "Ed25519 member mixed with another scheme",
@@ -463,13 +463,13 @@ fn claim_key_validity_for_every_scheme() {
                 ],
                 1,
             ),
-            "invalid claim account public key: Invalid MultisigCommittee: Multisig committee mixes Ed25519 with other key schemes",
+            "invalid claim account public key: invalid MultiSig committee: Multisig committee mixes Ed25519 with other key schemes",
         ),
         (
             "trailing byte",
             SignatureScheme::Multisig.to_u8(),
             with_trailing_byte,
-            "invalid claim account public key: Invalid MultisigCommittee: remaining input",
+            "invalid claim account public key: invalid MultiSig committee encoding: remaining input",
         ),
     ];
     let (sender, _): (Address, AccountPrivateKey) = get_key_pair();

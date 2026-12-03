@@ -16,6 +16,7 @@ use std::{
 use anyhow::bail;
 use fastcrypto::{encoding::Base64, hash::HashFunction};
 use iota_protocol_config::ProtocolConfig;
+use iota_sdk_move_types::iota_framework::public_key::PublicKey as MovePublicKey;
 use iota_sdk_types::{
     AccountClaimKind, Address, Argument, CanceledTransaction, CertificateDigest, Command,
     ConsensusCommitDigest, ConsensusCommitPrologueV1, ConsensusDeterminedVersionAssignments,
@@ -45,7 +46,6 @@ use crate::{
     message_envelope::{Envelope, Message, TrustedEnvelope, VerifiedEnvelope},
     messages_checkpoint::CheckpointTimestamp,
     move_authenticator::MoveAuthenticatorExt,
-    move_public_key::MovePublicKey,
     object::Object,
     programmable_transaction_builder::ProgrammableTransactionBuilder,
     signature::VerifyParams,
@@ -80,6 +80,10 @@ mod messages_tests;
 #[cfg(test)]
 #[path = "unit_tests/claim_account_validity_tests.rs"]
 mod claim_account_validity_tests;
+
+#[cfg(test)]
+#[path = "unit_tests/claim_account_public_key_tests.rs"]
+mod claim_account_public_key_tests;
 
 /// Type alias for the SDK's `Input` type, used as transaction call arguments.
 pub type CallArg = Input;
@@ -2958,11 +2962,12 @@ fn check_claimed_key_derives_sender(data: &Transaction) -> UserInputResult {
                 error: format!("invalid claimed public key: {error}"),
             }
         })?;
-    let derived = public_key
-        .address()
-        .map_err(|error| UserInputError::IncorrectUserSignature {
-            error: format!("invalid claimed public key: {error}"),
-        })?;
+    let derived =
+        public_key
+            .derive_address()
+            .map_err(|error| UserInputError::IncorrectUserSignature {
+                error: format!("invalid claimed public key: {error}"),
+            })?;
     fp_ensure!(
         derived == data.sender(),
         UserInputError::IncorrectUserSignature {

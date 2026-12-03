@@ -454,13 +454,12 @@ pub(crate) async fn populate_remaining_tables(
 
 #[cfg(test)]
 mod tests {
-    use iota_sdk_move_types::iota_framework::{dynamic_field::Field, object::UID};
-    use iota_sdk_types::{Address, Identifier, ObjectData, Owner, StructTag, TransactionDigest};
-    use iota_types::{
-        account_abstraction::builtin_authenticator_functions::PublicKeyFieldName,
-        move_public_key::MovePublicKey,
-        object::{MoveStructExt, ObjectInner},
+    use iota_sdk_move_types::iota_framework::{
+        builtin_authenticator_functions::PublicKeyFieldName, dynamic_field::Field, object::UID,
+        public_key::PublicKey,
     };
+    use iota_sdk_types::{Address, Identifier, ObjectData, Owner, StructTag, TransactionDigest};
+    use iota_types::object::{MoveStructExt, ObjectInner};
     use test_cluster::smart_account::ed25519_key;
 
     use super::*;
@@ -495,7 +494,7 @@ mod tests {
         let field = Field {
             id: UID::new(object_id),
             name: PublicKeyFieldName::default(),
-            value: MovePublicKey::from(&ed25519_key(1)),
+            value: PublicKey::from(ed25519_key(1).public_key()),
         };
         object(
             PUBLIC_KEY_FIELD_TAG.clone(),
