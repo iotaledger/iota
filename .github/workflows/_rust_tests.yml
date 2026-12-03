@@ -73,6 +73,8 @@ jobs:
       # times larger and slower to link. Limited debug info still gives file
       # and line numbers in backtraces.
       CARGO_PROFILE_TEST_DEBUG: limited
+      # The iota-indexer rpc-tests run with `cargo test --profile simulator`.
+      CARGO_PROFILE_SIMULATOR_DEBUG: limited
     # we always start the postgres container, even if not all tests need it
     services:
       postgres:
