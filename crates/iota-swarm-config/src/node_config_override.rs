@@ -215,9 +215,6 @@ impl NodeConfigOverride {
 ///   earlier `validator-0:` one.
 /// - The merge runs on the serialized config: a field set inside a section the config leaves at its
 ///   default starts from the section's own per-field serde defaults, not from the in-memory value.
-///   For example, setting a field inside an unset `policy-config` yields the no-op policy its field
-///   defaults compose to, not the DoS protection policy [`NodeConfig`] defaults to. Set the whole
-///   section to configure that one.
 /// - A section switched off with an explicit `null` is a scalar, so setting a field inside it is
 ///   rejected; set the whole section to switch it back on.
 /// - Unknown fields, type mismatches, and changes that would leave the node unable to run are
@@ -918,8 +915,8 @@ mod tests {
         // `NodeConfig` defaults `policy-config` to the DoS protection policy
         // and serializes that value by omitting the key. An edit inside the
         // section therefore merges onto an absent one. The fields it does not
-        // mention come from `PolicyConfig`'s own serde defaults, which compose
-        // to the no-op policy instead.
+        // mention come from `PolicyConfig`'s own serde defaults, which are the
+        // values of the DoS protection policy.
         let mut config = test_config();
         config.policy_config = Some(PolicyConfig::default_dos_protection_policy());
 
@@ -936,10 +933,13 @@ mod tests {
             "the edit did not start from `PolicyConfig`'s own field defaults"
         );
         assert_eq!(applied.get("dry-run"), Some(&Value::Bool(false)));
-        // The DoS protection policy the config carried set both policy
-        // types. The field defaults set neither.
-        assert_eq!(applied.get("spam-policy-type"), Some(&Value::from("NoOp")));
-        assert_eq!(applied.get("error-policy-type"), Some(&Value::from("NoOp")));
+        // The field defaults keep the rest of the DoS protection policy that
+        // the config carried, with both of its policies.
+        let expected = PolicyConfig {
+            dry_run: false,
+            ..PolicyConfig::default_dos_protection_policy()
+        };
+        assert_eq!(applied, serde_yaml::to_value(expected).unwrap());
     }
 
     #[test]
