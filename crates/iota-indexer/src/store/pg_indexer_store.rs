@@ -3,7 +3,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use core::result::Result::Ok;
-use std::{any::Any as StdAny, collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    any::Any as StdAny,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use diesel::{
@@ -263,15 +268,14 @@ impl PgIndexerStore {
         &self,
         objects: Vec<LiveObject>,
     ) -> Result<(), IndexerError> {
-        self.persist_live_objects_and_smart_account_keys(objects, Vec::new())
+        self.persist_live_objects_and_smart_account_keys(objects, &HashSet::new())
     }
 
-    /// Writes `objects` and the rows of `smart_account_keys`, in one
-    /// database transaction.
+    /// Writes `objects`, and the public key fields among them that are attached to one of
+    /// `smart_accounts` to `smart_account_keys`, in one database transaction.
     ///
-    /// It is expected that all elements of `smart_account_keys` are also present in `objects`. That
-    /// way the synchronization that we have for writing the `objects` table from optimistic and
-    /// checkpoint indexing also works for `smart_account_keys`.
+    /// Since the keys are picked from `objects`, the synchronization between optimistic and
+    /// checkpoint indexing that we have for `objects` also covers `smart_account_keys`.
     ///
     /// The rows/versions already written earlier by the optimistic path are skipped, for both
     /// tables.
@@ -282,19 +286,19 @@ impl PgIndexerStore {
     pub(crate) fn persist_live_objects_and_smart_account_keys(
         &self,
         objects: Vec<LiveObject>,
-        smart_account_keys: Vec<LiveObject>,
+        smart_accounts: &HashSet<ObjectId>,
     ) -> Result<(), IndexerError> {
-        let (smart_account_keys, key_tx_digests): (Vec<_>, Vec<_>) = smart_account_keys
-            .iter()
-            .map(|live| {
-                Ok((
-                    StoredSmartAccountKey::from_key_field(live.object())?,
-                    live.transaction_digest.into_bytes().to_vec(),
-                ))
-            })
-            .collect::<Result<Vec<_>, IndexerError>>()?
-            .into_iter()
-            .unzip();
+        let (smart_account_keys, key_tx_digests): (Vec<_>, Vec<_>) =
+            keys_of_smart_accounts(&objects, smart_accounts)
+                .map(|live| {
+                    Ok((
+                        StoredSmartAccountKey::from_key_field(live.object())?,
+                        live.transaction_digest.into_bytes().to_vec(),
+                    ))
+                })
+                .collect::<Result<Vec<_>, IndexerError>>()?
+                .into_iter()
+                .unzip();
         let guard = self
             .metrics
             .checkpoint_db_commit_latency_objects_chunks
@@ -2400,8 +2404,7 @@ impl IndexerStore for PgIndexerStore {
         let mutation_futures = mutation_chunks.into_iter().map(|chunk| {
             let smart_accounts = Arc::clone(&smart_accounts);
             self.spawn_blocking_task(move |this| {
-                let smart_account_keys = keys_of_smart_accounts(&chunk, &smart_accounts);
-                this.persist_live_objects_and_smart_account_keys(chunk, smart_account_keys)
+                this.persist_live_objects_and_smart_account_keys(chunk, &smart_accounts)
             })
         });
         let deletion_futures = deletion_chunks

@@ -118,15 +118,13 @@ impl StoredSmartAccountKey {
 
 /// Returns the public key dynamic fields among `objects` that are attached to
 /// one of `smart_accounts`.
-pub(crate) fn keys_of_smart_accounts(
-    objects: &[LiveObject],
-    smart_accounts: &HashSet<ObjectId>,
-) -> Vec<LiveObject> {
+pub(crate) fn keys_of_smart_accounts<'a>(
+    objects: &'a [LiveObject],
+    smart_accounts: &'a HashSet<ObjectId>,
+) -> impl Iterator<Item = &'a LiveObject> {
     objects
         .iter()
-        .filter(|live| is_key_of_smart_account(live.object(), smart_accounts))
-        .cloned()
-        .collect()
+        .filter(move |live| is_key_of_smart_account(live.object(), smart_accounts))
 }
 
 fn struct_tag(object: &Object) -> Option<&StructTag> {
