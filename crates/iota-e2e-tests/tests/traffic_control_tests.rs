@@ -424,7 +424,7 @@ async fn test_fullnode_simulation_gas_limit() -> Result<(), anyhow::Error> {
         .await
         .expect_err("the transfer left the balance below the computation limit");
     assert!(
-        error.to_string().contains("simulation gas limit reached"),
+        error.to_string().contains("too many simulations"),
         "{error}"
     );
     Ok(())
