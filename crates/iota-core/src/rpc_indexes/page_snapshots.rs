@@ -21,10 +21,11 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, OnceLock, Weak},
+    sync::{Arc, Weak},
     time::Duration,
 };
 
+use arc_swap::ArcSwapOption;
 use iota_config::node::PageSnapshotConfig;
 use iota_types::{messages_checkpoint::CheckpointSequenceNumber, storage::PageSnapshotRef};
 use parking_lot::Mutex;
@@ -86,7 +87,7 @@ pub(crate) struct PageSnapshots {
     max_lifetime: Duration,
     max_snapshots: usize,
     /// Unset until the authority state is created, and in tests without one.
-    object_retention: OnceLock<Arc<ObjectRetention>>,
+    object_retention: ArcSwapOption<ObjectRetention>,
     kept: Mutex<BTreeMap<CheckpointSequenceNumber, KeptSnapshot>>,
     metrics: PageSnapshotMetrics,
 }
@@ -120,7 +121,7 @@ impl PageSnapshots {
             } else {
                 config.max_snapshots
             },
-            object_retention: OnceLock::new(),
+            object_retention: ArcSwapOption::empty(),
             kept: Mutex::new(BTreeMap::new()),
             metrics: PageSnapshotMetrics::new(registry),
         });
@@ -132,10 +133,10 @@ impl PageSnapshots {
     }
 
     /// Keeps the object versions that the rows of each snapshot taken from
-    /// now on name readable while the snapshot is held. Only the first call
-    /// has an effect.
+    /// now on name readable while the snapshot is held, replacing the
+    /// retention of an earlier call for the snapshots taken after this one.
     pub(crate) fn set_object_retention(&self, object_retention: Arc<ObjectRetention>) {
-        let _ = self.object_retention.set(object_retention);
+        self.object_retention.store(Some(object_retention));
     }
 
     async fn sweep_periodically(snapshots: Weak<Self>) {
@@ -200,13 +201,15 @@ impl PageSnapshots {
         // snapshot's rows name is dropped in between.
         let object_retention = self
             .object_retention
-            .get()
+            .load()
+            .as_ref()
             .map(|object_retention| Arc::new(object_retention.retain()));
         let snapshot = Arc::new(self.db.shared_snapshot());
         // Every checkpoint's index rows are written in one batch together
         // with the watermark, so the snapshot holds exactly the checkpoints
         // up to the watermark it reads.
         let Some(checkpoint) = watermark.get_at_shared_snapshot(&snapshot, &())? else {
+            self.record_request(missed, "taken");
             return Ok(PageSnapshot {
                 snapshot: Some(snapshot),
                 reference: None,

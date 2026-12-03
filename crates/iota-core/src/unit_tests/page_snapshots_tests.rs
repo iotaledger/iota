@@ -375,6 +375,42 @@ async fn each_page_is_counted_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_page_of_a_store_without_a_watermark_is_counted() {
+    let dir = iota_common::tempdir();
+    let store = open_store(dir.path());
+    let snapshots = page_snapshots(&store, 16);
+
+    let page = acquire(&store, &snapshots, None);
+    assert_eq!(page.reference, None);
+    assert_eq!(
+        snapshots
+            .metrics
+            .requests
+            .with_label_values(&["taken"])
+            .get(),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn snapshots_hold_the_object_retention_set_last() {
+    let dir = iota_common::tempdir();
+    let store = open_store(dir.path());
+    let snapshots = page_snapshots(&store, 16);
+    let (first, second) = (
+        Arc::new(ObjectRetention::new(5)),
+        Arc::new(ObjectRetention::new(5)),
+    );
+    snapshots.set_object_retention(first.clone());
+    snapshots.set_object_retention(second.clone());
+    index_checkpoint(&store, 1, ObjectId::random(), &[ObjectId::random()]);
+
+    let _page = acquire(&store, &snapshots, None);
+    assert_eq!(second.lowest_retained(), Some(5));
+    assert_eq!(first.lowest_retained(), None);
+}
+
+#[tokio::test(start_paused = true)]
 async fn at_the_cap_a_new_query_reads_the_latest_state_without_keeping_it() {
     let dir = iota_common::tempdir();
     let store = open_store(dir.path());
