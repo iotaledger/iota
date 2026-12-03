@@ -33,7 +33,6 @@ move-vm-runtime = { path = "../../../external-crates/move/crates/move-vm-runtime
 move-vm-types = { path = "../../../external-crates/move/crates/move-vm-types" }
 
 [dev-dependencies]
-# internal dependencies
 iota-sdk-crypto = { workspace = true, features = ["ed25519", "rand", "secp256k1", "secp256r1"] }
 iota-sdk-move-types = { workspace = true, features = ["crypto"] }
 
