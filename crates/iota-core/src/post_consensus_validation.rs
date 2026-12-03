@@ -789,8 +789,8 @@ pub async fn validate_and_resolve_conflicts(
         // is read for the deny check of its package, both as of the
         // horizon. The coin deny list is read as of the horizon too. An
         // attested transaction runs the input checks execution runs, gas
-        // included, and the checks on receiving objects; the publish
-        // verifier stays at execution.
+        // included, the checks on receiving objects and, with
+        // `meter_packages_of_attested_transactions`, the publish verifier.
         let checked = checked.and_then(|verdict| {
             let verdicts = &authority_state
                 .metrics

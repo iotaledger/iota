@@ -1536,7 +1536,8 @@ impl AuthorityState {
     ///
     /// An attested transaction (`attested`) runs the input checks execution
     /// runs, so a kept one cannot fail them at execution. It also runs the
-    /// checks on receiving objects; the publish verifier stays at execution.
+    /// checks on receiving objects and, with
+    /// `meter_packages_of_attested_transactions`, the publish verifier.
     #[instrument(level = "trace", skip_all, fields(tx_digest = ?transaction.digest()))]
     pub(crate) fn handle_transaction_validation_checks_at_commit(
         &self,
@@ -1627,6 +1628,7 @@ impl AuthorityState {
                 &tx_receiving_objects,
                 &move_authenticators,
                 per_authenticator_inputs,
+                verifier_limits_source,
             )?
         } else {
             self.check_transaction_inputs_at_commit(

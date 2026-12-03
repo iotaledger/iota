@@ -91,6 +91,7 @@ feature_flags:
   reject_plain_signatures_for_explicit_accounts: true
   refuted_attestation_charges_nobody: true
   secp256r1_strict_public_keys: true
+  meter_packages_of_attested_transactions: true
 max_tx_size_bytes: 131072
 max_input_objects: 2048
 max_size_written_objects: 5000000

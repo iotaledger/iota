@@ -331,6 +331,8 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             with the penalty for refuted attestations, and adjust the
 //             validator rewards by score there.
 //             Raise `max_auth_gas` to 0.001 IOTA on testnet.
+//             Post-consensus validation meters the packages an attested
+//             transaction publishes, as it does for an unattested one.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -946,6 +948,13 @@ struct FeatureFlags {
     // 0x05) are rejected in signatures and in `ecdsa_r1::secp256r1_verify`.
     #[serde(skip_serializing_if = "is_false")]
     secp256r1_strict_public_keys: bool,
+
+    // If true, post-consensus validation meters the packages an attested
+    // transaction publishes with the protocol config's verifier limits, as it
+    // does for an unattested one. No effect without
+    // `enable_validator_attestation`.
+    #[serde(skip_serializing_if = "is_false")]
+    meter_packages_of_attested_transactions: bool,
 }
 
 fn is_true(b: &bool) -> bool {
@@ -2725,6 +2734,10 @@ impl ProtocolConfig {
     pub fn secp256r1_strict_public_keys(&self) -> bool {
         self.feature_flags.secp256r1_strict_public_keys
     }
+
+    pub fn meter_packages_of_attested_transactions(&self) -> bool {
+        self.feature_flags.meter_packages_of_attested_transactions
+    }
 }
 
 #[cfg(not(msim))]
@@ -4468,6 +4481,11 @@ impl ProtocolConfig {
                     // Reject secp256r1 public keys in the SEC1 compact
                     // encoding.
                     cfg.feature_flags.secp256r1_strict_public_keys = true;
+
+                    // Post-consensus validation meters the packages an
+                    // attested transaction publishes. Inert where validator
+                    // attestation is off.
+                    cfg.feature_flags.meter_packages_of_attested_transactions = true;
                 }
                 // Use this template when making changes:
                 //
