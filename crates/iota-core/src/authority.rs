@@ -4052,11 +4052,13 @@ impl AuthorityState {
                 .epoch_start_state()
                 .protocol_version(),
         );
-        self.metrics.reset_on_reconfigure();
         self.committee_store.insert_new_committee(&new_committee)?;
 
         // Wait until no transactions are being executed.
         let mut execution_lock = self.execution_lock_for_reconfiguration().await;
+        // Not before the lock: a transaction of the old epoch counts its
+        // attestation verdict while it holds the lock for reading.
+        self.metrics.reset_on_reconfigure();
 
         // Terminate all epoch-specific tasks (those started with within_alive_epoch).
         cur_epoch_store.epoch_terminated().await;
