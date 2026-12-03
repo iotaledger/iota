@@ -14,8 +14,8 @@ Validator nodes are critical infrastructure in the IOTA network and should be pr
 
 This guide explains how to configure the TrafficController for your validator node.
 A node whose configuration has no `policy-config` runs the shipped default policy.
-That default runs with `dry-run: true`, thus it only counts and logs the clients it would block.
-Set `dry-run: false` to make the node block them, for `connection-blocklist-ttl-sec` seconds each.
+That default runs with `dry-run: true`, thus it refuses no client and logs no block line.
+Set `dry-run: false` to make the node block the clients that breach a policy, for `connection-blocklist-ttl-sec` seconds each.
 
 :::
 
@@ -70,7 +70,7 @@ policy-config:
   # Sampling rate for spam detection (0.0 to 1.0)
   spam-sample-rate: 0.2
   
-  # Whether to run in dry-run mode (log but don't block)
+  # Whether to run in dry-run mode (refuse no client)
   dry-run: false
 ```
 
