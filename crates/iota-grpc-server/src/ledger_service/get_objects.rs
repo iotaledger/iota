@@ -77,6 +77,9 @@ pub(crate) fn validate_get_object_requests(
 /// - `json` - the object's Move contents rendered as JSON. Must be named explicitly in the read
 ///   mask; a bare `*` wildcard or parent does not pull it in, since rendering it requires Move
 ///   type-layout resolution.
+/// - `display` - the object's rendered Display template output. Must be named explicitly in the
+///   read mask; a bare `*` wildcard or parent does not pull it in, since rendering it requires Move
+///   type-layout resolution and a display-template lookup.
 #[tracing::instrument(
     skip(reader, metrics, requests),
     fields(batch_size = requests.as_ref().map_or(0, |r| r.requests.len()))
