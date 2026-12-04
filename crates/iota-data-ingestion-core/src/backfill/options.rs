@@ -18,8 +18,6 @@ pub struct BackfillOptions {
     pub(crate) backoff: ExponentialBackoff,
     /// Time the store may take to return the next checkpoint.
     pub(crate) timeout: Duration,
-    /// Number of downloads the store may run at once.
-    pub(crate) download_concurrency: usize,
 }
 
 impl BackfillOptions {
@@ -54,16 +52,6 @@ impl BackfillOptions {
         self.timeout = timeout;
         self
     }
-
-    /// Sets the number of downloads the store may run at once.
-    ///
-    /// Default: 10.
-    /// # Note
-    /// Only the historical store takes this value for now.
-    pub fn with_download_concurrency(mut self, download_concurrency: NonZeroUsize) -> Self {
-        self.download_concurrency = download_concurrency.get();
-        self
-    }
 }
 
 impl Default for BackfillOptions {
@@ -73,7 +61,6 @@ impl Default for BackfillOptions {
             worker_concurrency: 1,
             backoff: ExponentialBackoff::default(),
             timeout: Duration::from_secs(30),
-            download_concurrency: 10,
         }
     }
 }
