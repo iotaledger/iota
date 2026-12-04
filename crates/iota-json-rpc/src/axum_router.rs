@@ -16,9 +16,7 @@ use iota_json_rpc_api::{
     CLIENT_TARGET_API_VERSION_HEADER, TRANSACTION_EXECUTION_CLIENT_ERROR_CODE,
     TRANSACTION_NOT_FOUND_ERROR_CODE,
 };
-use iota_traffic_controller::{
-    ClientAccess, ClientIpStatus, TrafficController, get_client_ip, policies::TrafficTally,
-};
+use iota_traffic_controller::{CheckedClient, ClientIpStatus, TrafficController, get_client_ip};
 use iota_types::traffic_control::{ClientIdSource, PolicyConfig, Weight};
 use jsonrpsee::{
     ConnectionId, Extensions, MethodCallback, MethodKind, MethodResponse,
@@ -117,12 +115,12 @@ pub async fn json_rpc_handler<L: Logger>(
     };
     // Check whether the client may be served before reading the body, so a
     // refused client's body is neither read nor parsed.
-    let access = match &service.traffic_controller {
+    let checked_client = match &service.traffic_controller {
         Some(traffic_controller) => match handle_traffic_req(traffic_controller, &client) {
-            Ok(access) => access,
+            Ok(checked_client) => Some(checked_client),
             Err(blocked_response) => return ok_response(blocked_response.into_result()),
         },
-        None => ClientAccess::Limited,
+        None => None,
     };
     let raw_request = match Json::<Box<RawValue>>::from_request(request, &()).await {
         Ok(Json(raw_request)) => raw_request,
@@ -130,10 +128,10 @@ pub async fn json_rpc_handler<L: Logger>(
             // Any body the `Json` extractor rejects (not JSON, no JSON content
             // type, too large, or not fully received) is tallied like a request
             // the node cannot parse.
-            if let Some(traffic_controller) = &service.traffic_controller {
+            if let Some(checked_client) = &checked_client {
                 let parse_error =
                     MethodResponse::error(Id::Null, ErrorObject::from(ErrorCode::ParseError));
-                handle_traffic_resp(traffic_controller, client, access, &parse_error);
+                handle_traffic_resp(checked_client, &parse_error);
             }
             return rejection.into_response();
         }
@@ -142,8 +140,13 @@ pub async fn json_rpc_handler<L: Logger>(
     let api_version = headers
         .get(CLIENT_TARGET_API_VERSION_HEADER)
         .and_then(|h| h.to_str().ok());
-    let response =
-        process_raw_request(&service, api_version, raw_request.get(), client, access).await;
+    let response = process_raw_request(
+        &service,
+        api_version,
+        raw_request.get(),
+        checked_client.as_ref(),
+    )
+    .await;
 
     ok_response(response.into_result())
 }
@@ -179,8 +182,7 @@ async fn process_raw_request<L: Logger>(
     service: &JsonRpcService<L>,
     api_version: Option<&str>,
     raw_request: &str,
-    client: Option<IpAddr>,
-    access: ClientAccess,
+    checked_client: Option<&CheckedClient>,
 ) -> MethodResponse {
     let response = if let Ok(request) = serde_json::from_str::<Request>(raw_request) {
         process_request(request, api_version, service.call_data()).await
@@ -195,47 +197,29 @@ async fn process_raw_request<L: Logger>(
     };
     // A request the node cannot parse is tallied like any other request, so
     // that a client cannot send malformed requests without a limit.
-    if let Some(traffic_controller) = &service.traffic_controller {
-        handle_traffic_resp(traffic_controller, client, access, &response);
+    if let Some(checked_client) = checked_client {
+        handle_traffic_resp(checked_client, &response);
     }
     response
 }
 
-/// What the traffic controller decided for a request from `client`, or the
-/// response to send when it refuses the request.
+/// The client to tally a request from `client` through, or the response to
+/// send when the traffic controller refuses the request.
 fn handle_traffic_req(
     traffic_controller: &TrafficController,
     client: &Option<IpAddr>,
-) -> Result<ClientAccess, MethodResponse> {
-    let access = traffic_controller.check(client, &None);
-    if access.is_served() {
-        Ok(access)
-    } else {
+) -> Result<CheckedClient, MethodResponse> {
+    traffic_controller.check(client, &None).map_err(|_| {
         let err_obj =
             ErrorObject::borrowed(ErrorCode::ServerIsBusy.code(), TOO_MANY_REQUESTS_MSG, None);
-        Err(MethodResponse::error(Id::Null, err_obj))
-    }
+        MethodResponse::error(Id::Null, err_obj)
+    })
 }
 
 /// Tallies the request, unless an allow rule serves its client.
-fn handle_traffic_resp(
-    traffic_controller: &TrafficController,
-    client: Option<IpAddr>,
-    access: ClientAccess,
-    response: &MethodResponse,
-) {
-    if access == ClientAccess::Allowed {
-        return;
-    }
+fn handle_traffic_resp(checked_client: &CheckedClient, response: &MethodResponse) {
     let error = response.as_error_code().map(ErrorCode::from);
-    traffic_controller.tally(TrafficTally {
-        direct: client,
-        through_fullnode: None,
-        error_info: error.map(|e| {
-            let error_type = e.to_string();
-            let error_weight = normalize(e);
-            (error_weight, error_type)
-        }),
+    checked_client.tally(
         // For now, count everything as spam with equal weight
         // on the rpc node side, including gas-charging endpoints
         // such as `iota_executeTransactionBlock`, as this can enable
@@ -243,8 +227,13 @@ fn handle_traffic_resp(
         // traffic and incentivize high volume clients to choose a
         // suitable rpc provider (or run their own). Later we may want
         // to provide a weight distribution based on the method being called.
-        spam_weight: Weight::one(),
-    });
+        Weight::one(),
+        error.map(|e| {
+            let error_type = e.to_string();
+            let error_weight = normalize(e);
+            (error_weight, error_type)
+        }),
+    );
 }
 
 // TODO: refine error matching here
@@ -357,11 +346,7 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("Method not found"), "{body}");
-        assert!(
-            !traffic_controller
-                .check(&Some(CLIENT.ip()), &None)
-                .is_served()
-        );
+        assert!(!traffic_controller.check(&Some(CLIENT.ip()), &None).is_ok());
     }
 
     /// A request from a client that an allow rule serves is not tallied, so no
@@ -388,11 +373,7 @@ mod tests {
         traffic_controller
             .remove_access_rule(AccessRuleList::Allow, &CLIENT.ip().to_string())
             .unwrap();
-        assert!(
-            traffic_controller
-                .check(&Some(CLIENT.ip()), &None)
-                .is_served()
-        );
+        assert!(traffic_controller.check(&Some(CLIENT.ip()), &None).is_ok());
     }
 
     /// A body the `Json` extractor rejects keeps its status and is tallied, and
@@ -415,9 +396,7 @@ mod tests {
 
             assert_eq!(send(&router, content_type, body.clone()).await.0, status);
             assert!(
-                !traffic_controller
-                    .check(&Some(CLIENT.ip()), &None)
-                    .is_served(),
+                !traffic_controller.check(&Some(CLIENT.ip()), &None).is_ok(),
                 "{status}: the rejected request must be tallied"
             );
 
@@ -438,11 +417,7 @@ mod tests {
         let (status, _) = send(&router, Some("application/json"), "not-json").await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(
-            !traffic_controller
-                .check(&Some(CLIENT.ip()), &None)
-                .is_served()
-        );
+        assert!(!traffic_controller.check(&Some(CLIENT.ip()), &None).is_ok());
     }
 
     #[test]
