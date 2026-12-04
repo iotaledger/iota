@@ -3034,8 +3034,9 @@ async fn test_backfill_from_live_set_seeds_an_existing_store() {
 
 /// A store that already holds the template the event path published must keep
 /// it through a re-seed: the live `Display<T>` object's current fields can
-/// differ from the published template (an `edit` without `update_version`), so
-/// the scan fills only the types the table is missing, it never replaces a row.
+/// differ from the published template (an `edit` without `update_version`), and
+/// the scan advances a row only to a newer version, so at an equal version it
+/// keeps the published template.
 #[tokio::test]
 async fn test_display_backfill_keeps_a_current_event_row() {
     let dir = iota_common::tempdir();
@@ -3187,9 +3188,10 @@ async fn test_display_backfill_keeps_a_row_from_a_different_object() {
     );
 }
 
-/// When the events past a `Display<T>` object's stored version were pruned
-/// before this store indexed them, a re-seed advances that same object's row to
-/// the live object's current version.
+/// When a store stopped maintaining the display table (for example a binary
+/// built before it did) and so never indexed the events past a `Display<T>`
+/// object's stored version, a re-seed advances that same object's row to the
+/// live object's current version.
 #[tokio::test]
 async fn test_display_backfill_advances_the_same_object_to_a_newer_version() {
     let dir = iota_common::tempdir();
@@ -3228,8 +3230,8 @@ async fn test_display_backfill_advances_the_same_object_to_a_newer_version() {
     .unwrap();
     store.wait_for_history_backfill_for_testing().await;
 
-    // The same object's row at an older version, as if its later events were
-    // pruned before this store indexed them.
+    // The same object's row at an older version, as if the events that
+    // advanced it were never indexed by this store.
     let display_key = super::schema::DisplayIndexKey {
         object_type: displayed_type.clone(),
     };
@@ -3259,6 +3261,120 @@ async fn test_display_backfill_advances_the_same_object_to_a_newer_version() {
         store.get_display_fields(&displayed_type).unwrap(),
         Some(vec![("name".to_string(), "{v5}".to_string())]),
         "the re-seed must advance the same object's row to the live version"
+    );
+}
+
+/// A type can have several live `Display<T>` objects. A re-seed must advance the
+/// row of the object the stored row names, even when another object of the type
+/// is at a higher version: that other object is not the one the row tracks, so
+/// its version must not keep the stored object's advance from applying.
+#[tokio::test]
+async fn test_display_backfill_advances_the_stored_object_past_a_higher_other_object() {
+    let dir = iota_common::tempdir();
+    let owner = iota_types::base_types::dbg_addr(1);
+    let gas_object = Object::new_gas_with_balance_and_owner_for_testing(100, owner);
+    let displayed_type: StructTag = "0x2::hero::Hero".parse().unwrap();
+    // The object the stored row tracks, now at a newer version...
+    let stored_object = display_object(&displayed_type, &[("name", "{stored-v3}")], 3);
+    let stored_object_id = stored_object.id();
+    // ...and another object of the same type at a higher version still.
+    let other_object = display_object(&displayed_type, &[("name", "{other-v7}")], 7);
+    let objects = [gas_object, stored_object, other_object];
+
+    let authority_state = crate::authority::test_authority_builder::TestAuthorityBuilder::new()
+        .insert_genesis_checkpoint()
+        .build()
+        .await;
+    authority_state.insert_genesis_objects(&objects);
+    let checkpoint_store = &authority_state.checkpoint_store;
+    let genesis_checkpoint = checkpoint_store
+        .get_checkpoint_by_sequence_number(0)
+        .unwrap()
+        .unwrap();
+    checkpoint_store
+        .update_highest_executed_checkpoint(&genesis_checkpoint)
+        .unwrap();
+    let store = RpcIndexesStore::new(
+        dir.path().join("index"),
+        None,
+        &Registry::default(),
+        BTreeSet::from([IndexGroup::Grpc]),
+        Some(128),
+        None,
+        &authority_state.database_for_testing(),
+        checkpoint_store,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    store.wait_for_history_backfill_for_testing().await;
+
+    // The stored object's row at an older version, as if the events that
+    // advanced it were never indexed by this store.
+    let display_key = super::schema::DisplayIndexKey {
+        object_type: displayed_type.clone(),
+    };
+    store
+        .tables
+        .display
+        .insert(
+            &display_key,
+            &super::schema::DisplayIndexInfo {
+                object_id: stored_object_id,
+                version: 1,
+                fields: vec![("name".to_string(), "{stored-v1}".to_string())],
+            },
+        )
+        .unwrap();
+    store.tables.display_backfilled.remove(&()).unwrap();
+
+    store
+        .backfill_from_live_set(
+            &authority_state.database_for_testing(),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.get_display_fields(&displayed_type).unwrap(),
+        Some(vec![("name".to_string(), "{stored-v3}".to_string())]),
+        "the re-seed must advance the stored object's row even though another \
+         object of the type is at a higher version"
+    );
+}
+
+/// The event path records `DisplayVersionUpdated` events in order, so within a
+/// checkpoint the later event wins at an equal version, whatever `Display<T>`
+/// object it came from. The object id must not tie-break the event path.
+#[test]
+fn merge_display_keeps_the_last_event_at_an_equal_version() {
+    let key = super::schema::DisplayIndexKey {
+        object_type: "0x2::hero::Hero".parse().unwrap(),
+    };
+    let mut index = std::collections::HashMap::new();
+    super::schema::merge_display_into(
+        &mut index,
+        key.clone(),
+        super::schema::DisplayIndexInfo {
+            object_id: ObjectId::MAX,
+            version: 1,
+            fields: vec![("name".to_string(), "{first}".to_string())],
+        },
+    );
+    super::schema::merge_display_into(
+        &mut index,
+        key.clone(),
+        super::schema::DisplayIndexInfo {
+            object_id: ObjectId::ZERO,
+            version: 1,
+            fields: vec![("name".to_string(), "{second}".to_string())],
+        },
+    );
+    assert_eq!(
+        index[&key].fields,
+        vec![("name".to_string(), "{second}".to_string())],
+        "the later event at the same version wins, whatever its object id"
     );
 }
 
