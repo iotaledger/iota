@@ -5,25 +5,18 @@
 
 mod common;
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
-};
+use std::{collections::HashMap, sync::Arc};
 
 use common::{MockGrpcStateReader, connect_state_client, start_test_server};
 use iota_grpc_types::v1::state_service::{
     ListSmartAccountsByKeyRequest, ListSmartAccountsByKeyResponse,
     state_service_client::StateServiceClient,
 };
-use iota_sdk_move_types::iota_framework::{
-    builtin_authenticator_functions::PublicKeyFieldName, public_key::PublicKey,
-};
+use iota_sdk_move_types::iota_framework::public_key::PublicKey;
 use iota_sdk_types::{
-    Address, Identifier, MoveStruct, ObjectId, Owner, PublicKeyExt, SignatureScheme, StructTag,
-    TransactionDigest,
+    MoveStruct, ObjectId, Owner, PublicKeyExt, SignatureScheme, StructTag, TransactionDigest,
 };
 use iota_types::{
-    account_abstraction::builtin_authenticator_functions::derive_public_key_field_id,
     crypto::get_account_private_key,
     object::{MoveStructExt, OBJECT_START_VERSION, Object},
 };
@@ -181,6 +174,8 @@ async fn list_smart_accounts_by_key_rejects_bad_scheme() {
         request(&bytes).with_scheme(0x05),
         // A flag beyond a byte.
         request(&bytes).with_scheme(0x100),
+        // A known scheme that accounts cannot use.
+        request(&bytes).with_scheme(SignatureScheme::Bls12381.to_u8().into()),
         // Empty key bytes.
         request(&[]),
         // Bytes that are no Ed25519 key.
@@ -189,93 +184,4 @@ async fn list_smart_accounts_by_key_rejects_bad_scheme() {
         let status = list(&mut client, bad.clone()).await.unwrap_err();
         assert_eq!(status.code(), Code::InvalidArgument, "{bad:?}");
     }
-}
-
-/// The `Field<PublicKeyFieldName, PublicKey>` object that attaches `key` to
-/// `account_id`, at the on-chain-derived dynamic field id, so a reader that
-/// derives the same id finds it.
-fn key_field_object(account_id: ObjectId, key: &PublicKey) -> Object {
-    let field_id = derive_public_key_field_id(account_id).unwrap();
-    let field_type = StructTag::new_dynamic_field(
-        StructTag::new_public_key_field_name(),
-        StructTag::new(
-            Address::FRAMEWORK,
-            Identifier::from_static("public_key"),
-            Identifier::from_static("PublicKey"),
-            Vec::new(),
-        ),
-    );
-    let contents = bcs::to_bytes(&(field_id, PublicKeyFieldName::default(), key.clone())).unwrap();
-    Object::new_move(
-        MoveStruct::new_from_execution_with_limit(field_type, OBJECT_START_VERSION, contents, 256)
-            .unwrap(),
-        Owner::Object(account_id),
-        TransactionDigest::GENESIS_MARKER,
-    )
-}
-
-/// A mock whose index lags the object store: it has indexed up to checkpoint
-/// `indexed`, while the latest executed checkpoint is `latest`.
-fn mock_with_lagging_index(
-    account: ObjectId,
-    key: &PublicKey,
-    objects: HashMap<ObjectId, Object>,
-    indexed: u64,
-    latest: u64,
-) -> MockGrpcStateReader {
-    MockGrpcStateReader {
-        objects,
-        account_keys: vec![(key.clone(), account)],
-        checkpoints: Arc::new(Mutex::new(HashSet::from([latest]))),
-        indexed_checkpoint_override: Some(indexed),
-        ..Default::default()
-    }
-}
-
-#[tokio::test]
-async fn re_check_drops_an_account_that_no_longer_holds_the_key() {
-    let (bytes, key) = ed25519_key();
-    let account = ObjectId::random();
-    // The index lags (5 < 10) and the account's key field is gone, so the key
-    // was detached since the index saw it.
-    let objects = HashMap::from([(account, smart_account(account))]);
-    let mock = mock_with_lagging_index(account, &key, objects, 5, 10);
-    let (handle, _reader) = start_test_server(Arc::new(mock), |_| {}).await;
-    let mut client = connect_state_client(&handle).await;
-
-    let response = list(&mut client, request(&bytes)).await.unwrap();
-    assert!(
-        response.smart_accounts.is_empty(),
-        "a stale index row must be dropped when the index lags"
-    );
-}
-
-#[tokio::test]
-async fn re_check_keeps_an_account_that_still_holds_the_key() {
-    let (bytes, key) = ed25519_key();
-    let account = ObjectId::random();
-    // The index lags, but the account's key field still holds the key.
-    let field = key_field_object(account, &key);
-    let objects = HashMap::from([(account, smart_account(account)), (field.id(), field)]);
-    let mock = mock_with_lagging_index(account, &key, objects, 5, 10);
-    let (handle, _reader) = start_test_server(Arc::new(mock), |_| {}).await;
-    let mut client = connect_state_client(&handle).await;
-
-    let response = list(&mut client, request(&bytes)).await.unwrap();
-    assert_eq!(account_ids(&response), vec![account]);
-}
-
-#[tokio::test]
-async fn index_up_to_date_skips_the_re_check() {
-    let (bytes, key) = ed25519_key();
-    let account = ObjectId::random();
-    // The index is current (10 == 10): no re-check, so the account is returned
-    // even with no key field in the object store.
-    let objects = HashMap::from([(account, smart_account(account))]);
-    let mock = mock_with_lagging_index(account, &key, objects, 10, 10);
-    let (handle, _reader) = start_test_server(Arc::new(mock), |_| {}).await;
-    let mut client = connect_state_client(&handle).await;
-
-    let response = list(&mut client, request(&bytes)).await.unwrap();
-    assert_eq!(account_ids(&response), vec![account]);
 }

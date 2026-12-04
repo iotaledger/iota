@@ -930,18 +930,6 @@ impl<T: Send + Sync, V: store::SimulatorStore + Send + Sync> GrpcIndexes for Sim
         Ok(Box::new(std::iter::empty()))
     }
 
-    fn indexed_checkpoint(
-        &self,
-    ) -> iota_types::storage::error::Result<
-        Option<iota_types::messages_checkpoint::CheckpointSequenceNumber>,
-    > {
-        Ok(self.with_store(|store| {
-            store
-                .get_highest_checkpoint()
-                .map(|checkpoint| checkpoint.sequence_number())
-        }))
-    }
-
     fn package_versions_iter(
         &self,
         _original_package_id: iota_sdk_types::ObjectId,

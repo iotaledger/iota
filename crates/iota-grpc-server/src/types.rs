@@ -772,8 +772,8 @@ impl GrpcReader {
         Ok(Box::new(iter.map(|r| r.map_err(Into::into))))
     }
 
-    /// Iterate over the `SmartAccount`s `public_key` is attached to, in object
-    /// id order.
+    /// Iterate over the `SmartAccount`s the key with `key_id` is attached to, in
+    /// object id order.
     ///
     /// The cursor is exclusive: items *after* the cursor position are
     /// returned.
@@ -786,13 +786,6 @@ impl GrpcReader {
             .require_indexes()?
             .account_key_iter_by_id(key_id, cursor)?;
         Ok(Box::new(iter.map(|r| r.map_err(Into::into))))
-    }
-
-    /// The highest checkpoint the RPC index has processed, `None` if it has
-    /// indexed nothing yet or no index is available. Compared with the latest
-    /// executed checkpoint, it tells whether an index row may be stale.
-    pub fn indexed_checkpoint(&self) -> anyhow::Result<Option<u64>> {
-        Ok(self.require_indexes()?.indexed_checkpoint()?)
     }
 
     /// Get unified coin info.

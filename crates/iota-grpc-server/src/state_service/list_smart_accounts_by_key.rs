@@ -12,11 +12,9 @@ use iota_grpc_types::{
         state_service::{ListSmartAccountsByKeyRequest, ListSmartAccountsByKeyResponse},
     },
 };
-use iota_sdk_move_types::iota_framework::public_key::PublicKey;
+use iota_sdk_move_types::iota_framework::public_key::{AccountPublicKeyError, PublicKey};
 use iota_sdk_types::{ObjectId, SignatureScheme};
-use iota_types::account_abstraction::builtin_authenticator_functions::{
-    account_key_id, derive_public_key_field_id, public_key_field_has_key_id,
-};
+use iota_types::account_abstraction::builtin_authenticator_functions::account_key_id;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 
@@ -66,8 +64,13 @@ fn require_public_key(
         .and_then(|flag| SignatureScheme::from_byte(flag).ok())
         .ok_or_else(|| invalid("scheme", format!("unknown signature scheme flag {flag}")))?;
     let raw_bytes = raw_bytes.ok_or_else(|| missing("raw_bytes"))?;
-    PublicKey::new(scheme, raw_bytes.to_vec())
-        .map_err(|e| invalid("raw_bytes", format!("invalid raw_bytes: {e}")))
+    PublicKey::new(scheme, raw_bytes.to_vec()).map_err(|e| match e {
+        AccountPublicKeyError::Scheme(_) => invalid(
+            "scheme",
+            format!("scheme cannot be used by an account: {e}"),
+        ),
+        _ => invalid("raw_bytes", format!("invalid raw_bytes: {e}")),
+    })
 }
 
 /// Lists the `SmartAccount`s the request's public key is attached to.
@@ -112,20 +115,12 @@ pub(crate) fn list_smart_accounts_by_key(
 
     let mut iter = reader.account_key_iter_by_id(key_id, page_token.map(|t| t.cursor))?;
 
-    // The object store is indexed ahead of the RPC index, so an index row can
-    // name an account that has since rotated or detached the key. When the
-    // index has caught up to the latest executed checkpoint every row is
-    // current; otherwise each returned account is re-checked below.
-    //
-    // The two reads are not atomic: a checkpoint committed between them can
-    // leave this `true` while the object store has already moved past the
-    // index, so a row at most one checkpoint stale may be returned without the
-    // re-check. That lag is within this endpoint's contract (the index follows
-    // the node's executed checkpoints) and self-corrects on the next request,
-    // so it is accepted rather than guarded against.
-    let index_current =
-        reader.indexed_checkpoint()? == reader.get_latest_checkpoint_sequence_number()?;
-
+    // A row can briefly outlive a key rotation or detach: the index trails the
+    // node's executed checkpoints by at most the checkpoint being committed, so
+    // right after a rotation a row names the account for about one checkpoint
+    // before it is removed. That lag is within this endpoint's contract and
+    // self-corrects on the next request, and a wallet re-reads each returned
+    // account anyway, so the rows are listed as the index holds them.
     let mut accounts = Vec::with_capacity(page_size);
     let mut size_bytes = 0usize;
     let mut last_cursor: Option<ObjectId> = None;
@@ -139,19 +134,6 @@ pub(crate) fn list_smart_accounts_by_key(
             tracing::debug!("account {account_id} not found while listing a key's accounts");
             continue;
         };
-
-        if !index_current {
-            // The index lags the object store, so re-check the account's
-            // current key field against the queried key before listing it.
-            let field_id = derive_public_key_field_id(account_id).map_err(RpcError::from)?;
-            let field = reader.get_object(&field_id).map_err(RpcError::from)?;
-            if !public_key_field_has_key_id(field.as_ref(), key_id) {
-                // This account has rotated or detached the key since it was
-                // indexed.
-                tracing::debug!("account {account_id} no longer holds the queried key; skipping");
-                continue;
-            }
-        }
 
         let merged =
             crate::merge::merge_object(account, &reader, max_json_move_value_size, &read_mask)

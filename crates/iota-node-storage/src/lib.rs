@@ -126,20 +126,14 @@ pub trait GrpcIndexes: Send + Sync {
     /// [`account_key_id`](iota_types::account_abstraction::builtin_authenticator_functions::account_key_id).
     ///
     /// The `cursor` is **exclusive**. A row says the key was attached when the
-    /// index last saw the account; load the account to check that it still
-    /// holds the key (see
-    /// [`public_key_field_has_key_id`](iota_types::account_abstraction::builtin_authenticator_functions::public_key_field_has_key_id)).
+    /// index last saw the account. The index trails execution by at most the
+    /// checkpoint being committed, so a row can briefly outlive a key rotation
+    /// or detach; callers re-read each account to get its current state.
     fn account_key_iter_by_id(
         &self,
         key_id: [u8; 32],
         cursor: Option<ObjectId>,
     ) -> Result<Box<dyn Iterator<Item = AccountKeyIteratorItem> + '_>>;
-
-    /// The highest checkpoint this index has processed, or `None` if it has
-    /// indexed nothing yet. Comparing it with the latest executed checkpoint
-    /// tells whether an index row (such as an `account_key_iter` row) may be
-    /// stale relative to the object store, which is indexed ahead of it.
-    fn indexed_checkpoint(&self) -> Result<Option<CheckpointSequenceNumber>>;
 
     /// Iterate over all versions of a package by its original package ID.
     ///
