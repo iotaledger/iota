@@ -7,6 +7,9 @@ use backoff::ExponentialBackoff;
 
 use crate::backfill::order::IngestionOrder;
 
+const DEFAULT_WORKER_CONCURRENCY: usize = 1;
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Options for configuring a [`BackfillExecutor`](crate::BackfillExecutor).
 #[derive(Clone, Debug)]
 pub struct BackfillOptions {
@@ -58,9 +61,9 @@ impl Default for BackfillOptions {
     fn default() -> Self {
         Self {
             order: IngestionOrder::default(),
-            worker_concurrency: 1,
+            worker_concurrency: DEFAULT_WORKER_CONCURRENCY,
             backoff: ExponentialBackoff::default(),
-            timeout: Duration::from_secs(30),
+            timeout: DEFAULT_TIMEOUT,
         }
     }
 }
