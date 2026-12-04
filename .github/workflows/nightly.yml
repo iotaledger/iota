@@ -77,8 +77,8 @@ jobs:
       isRust: true
       isPgIntegration: true
       isMoveExampleUsedByOthers: true
-      # simtest job below runs a superset of these tests
-      runSimtest: false
+      # Throwaway branch: also run the merge-queue simtest job (whole workspace, ci-simtest profile).
+      runSimtest: true
       # run all tests by default
       testOnlyChangedCrates: false
       isNightly: true
