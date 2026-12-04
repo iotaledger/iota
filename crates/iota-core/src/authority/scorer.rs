@@ -129,7 +129,7 @@ impl Scoreboard {
         let (VersionedScorer::V3(scorer), ConsensusStats::V2(stats)) = (&self.scorer, stats) else {
             return None;
         };
-        (round > 0).then(|| scorer.presence(stats, round))
+        (round > 0).then(|| scorer.presence(stats, round, self.voting_power.len()))
     }
 
     /// The latest published scores: the entry at position `i` is the score of
@@ -696,18 +696,25 @@ impl ScorerV3 {
 
         fault_scores
             .into_iter()
-            .zip(self.presence(stats, round))
+            .zip(self.presence(stats, round, committee_size))
             .map(|(fault_score, presence)| presence.credit * fault_score / MAX_SCORE)
             .collect()
     }
 
-    /// The presence of each authority, by authority index, from the consensus
-    /// stats after a commit with leader round `round`, which must be above 0.
-    fn presence(&self, stats: &ConsensusStatsV2, round: u64) -> Vec<Presence> {
+    /// The presence of each of the `committee_size` authorities, by authority
+    /// index, from the consensus stats after a commit with leader round
+    /// `round`, which must be above 0. Panics if the stats cover fewer
+    /// authorities.
+    fn presence(
+        &self,
+        stats: &ConsensusStatsV2,
+        round: u64,
+        committee_size: usize,
+    ) -> Vec<Presence> {
         // No later commit can add a header at or below this round, so the
         // last gap of each authority is closed here.
         let closed_round = round.saturating_sub(self.gc_depth);
-        (0..stats.absent_rounds.len())
+        (0..committee_size)
             .map(|authority| {
                 let last_gap =
                     closed_round.saturating_sub(stats.last_committed_header_round[authority]);
@@ -741,8 +748,8 @@ pub(crate) struct Presence {
     pub(crate) absent_rounds: u64,
     /// Rounds up to the commit's leader round without a committed header.
     pub(crate) rounds_without_committed_header: u64,
-    /// The lower of the two credits, up to `MAX_SCORE`; the score is this
-    /// times the score from the reported faults.
+    /// The lower of the two credits, in [0, `MAX_SCORE`]; the score is this
+    /// times the fault score, divided by `MAX_SCORE`.
     pub(crate) credit: u64,
 }
 
@@ -1744,7 +1751,7 @@ mod tests {
         stats.num_committed_header_rounds[1] = 900;
         stats.last_committed_header_round[2] = 995;
         stats.num_committed_header_rounds[2] = 995;
-        let presence = ScorerV3::v3_parameters(V3_GC_DEPTH).presence(&stats, V3_ROUND);
+        let presence = ScorerV3::v3_parameters(V3_GC_DEPTH).presence(&stats, V3_ROUND, 4);
         let expected = |absent_rounds, rounds_without_committed_header, credit| Presence {
             absent_rounds,
             rounds_without_committed_header,
@@ -1761,6 +1768,12 @@ mod tests {
                 expected(0, 0, MAX_SCORE),
             ]
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "index out of bounds")]
+    fn v3_presence_needs_stats_for_the_whole_committee() {
+        ScorerV3::v3_parameters(V3_GC_DEPTH).presence(&v3_present_stats(), V3_ROUND, 5);
     }
 
     #[test]
