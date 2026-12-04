@@ -104,6 +104,10 @@ struct KeptSnapshot {
 impl PageSnapshots {
     /// Drops expired snapshots in the background while the returned value is
     /// alive, if there is a Tokio runtime to do it on.
+    ///
+    /// # Panics
+    ///
+    /// If `registry` already holds the page snapshot metrics.
     pub(crate) fn new(
         db: Arc<Database>,
         config: &PageSnapshotConfig,

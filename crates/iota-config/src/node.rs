@@ -520,7 +520,8 @@ pub struct PageSnapshotConfig {
     /// How long a snapshot is kept after its last page that was followed by
     /// another one. A client that takes longer for its next page gets that
     /// page from a new snapshot. A snapshot no next page follows is dropped
-    /// once its page is built. `0` turns snapshots off.
+    /// once its page is built. A snapshot is never kept longer than
+    /// `max_lifetime_ms`, whatever this is. `0` turns snapshots off.
     #[serde(default = "default_page_snapshot_idle_timeout_ms")]
     pub idle_timeout_ms: u64,
 
@@ -578,15 +579,6 @@ impl PageSnapshotConfig {
                  a node accepts",
                 self.max_lifetime_ms,
                 MAX_PAGE_SNAPSHOT_LIFETIME.as_millis()
-            );
-        }
-        // Either being 0 turns snapshots off, whatever the other one is.
-        if self.max_lifetime_ms != 0 && self.idle_timeout_ms > self.max_lifetime_ms {
-            anyhow::bail!(
-                "`rpc-indexes-config.page-snapshots.idle-timeout-ms` is {}, more than \
-                 `max-lifetime-ms` ({})",
-                self.idle_timeout_ms,
-                self.max_lifetime_ms
             );
         }
         Ok(())
@@ -2243,13 +2235,13 @@ mod tests {
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("max-lifetime-ms"), "{err}");
 
+        // A lifetime shorter than the idle timeout ends a snapshot's life
+        // earlier, so it is accepted, as is a zero lifetime, which turns
+        // snapshots off.
         let snapshots = &mut config.rpc_indexes_config.page_snapshots;
         snapshots.max_lifetime_ms = 1_000;
         snapshots.idle_timeout_ms = 1_001;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("idle-timeout-ms"), "{err}");
-
-        // A zero lifetime turns snapshots off, whatever the idle timeout.
+        config.validate().unwrap();
         config.rpc_indexes_config.page_snapshots.max_lifetime_ms = 0;
         config.validate().unwrap();
     }
