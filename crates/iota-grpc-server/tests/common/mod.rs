@@ -51,7 +51,7 @@ use iota_types::{
     base_types::random_object_ref,
     crypto::{AccountPrivateKey, AuthorityStrongQuorumSignInfo, get_key_pair},
     effects::{TestEffectsBuilder, TransactionEffectsAPI as _, TransactionEffectsExt as _},
-    error::IotaError,
+    error::{IotaError, UserInputError},
     full_checkpoint_content::{CheckpointData, CheckpointTransaction},
     gas_coin::GasCoin,
     messages_checkpoint::{
@@ -293,6 +293,40 @@ impl TransactionExecutor for UnreachableExecutor {
         _timeout: Duration,
     ) -> Result<BTreeMap<TransactionDigest, (CheckpointSequenceNumber, u64)>, IotaError> {
         unreachable!("test requests must fail validation before execution")
+    }
+}
+
+/// A `TransactionExecutor` whose simulations fail with a user input error,
+/// which the server answers with `INVALID_ARGUMENT`.
+pub struct UserInputErrorExecutor;
+
+#[async_trait::async_trait]
+impl TransactionExecutor for UserInputErrorExecutor {
+    async fn execute_transaction(
+        &self,
+        _request: ExecuteTransactionRequestV1,
+        _skip_certification: bool,
+        _client_addr: Option<std::net::SocketAddr>,
+    ) -> Result<ExecuteTransactionResponseV1, QuorumDriverError> {
+        unreachable!("test requests only simulate transactions")
+    }
+
+    fn simulate_transaction(
+        &self,
+        _transaction: Transaction,
+        _checks: VmChecks,
+    ) -> Result<SimulateTransactionResult, IotaError> {
+        Err(IotaError::UserInput {
+            error: UserInputError::MissingGasPayment,
+        })
+    }
+
+    async fn wait_for_checkpoint_inclusion(
+        &self,
+        _digests: &[TransactionDigest],
+        _timeout: Duration,
+    ) -> Result<BTreeMap<TransactionDigest, (CheckpointSequenceNumber, u64)>, IotaError> {
+        unreachable!("test requests only simulate transactions")
     }
 }
 
