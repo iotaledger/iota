@@ -60,8 +60,8 @@ impl RpcIndexesStore {
     ///
     /// A row says the key was attached when the store last indexed the account.
     /// The index trails execution by at most the checkpoint being committed, so
-    /// a row can briefly outlive a key rotation or detach; callers re-read each
-    /// account to get its current state.
+    /// a row can briefly outlive a key rotation or detach; a client re-reads
+    /// each account to get its current state.
     ///
     /// A MultiSig key is keyed on its whole committee, so looking up one
     /// member's key does not return the account.
@@ -145,6 +145,17 @@ impl iota_node_storage::GrpcIndexes for RpcIndexesStore {
     ) -> iota_types::storage::error::Result<Box<dyn Iterator<Item = DynamicFieldIteratorItem> + '_>>
     {
         let iter = RpcIndexesStore::dynamic_field_iter(self, parent, cursor)?;
+        Ok(Box::new(iter))
+    }
+
+    fn account_key_iter_by_id(
+        &self,
+        key_id: [u8; 32],
+        cursor: Option<ObjectId>,
+    ) -> iota_types::storage::error::Result<
+        Box<dyn Iterator<Item = iota_types::storage::AccountKeyIteratorItem> + '_>,
+    > {
+        let iter = RpcIndexesStore::account_key_iter_by_id(self, key_id, cursor)?;
         Ok(Box::new(iter))
     }
 

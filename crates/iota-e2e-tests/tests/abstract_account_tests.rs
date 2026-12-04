@@ -6220,6 +6220,12 @@ async fn test_smart_account_key_rotation() -> Result<(), anyhow::Error> {
     )));
     let account = test_env.create_builtin_smart_account(&old_kp).await?;
     let sender: Address = account.object_id.into();
+    wait_for_smart_accounts_by_key(
+        &test_env.test_cluster,
+        &old_kp.public_key(),
+        &[account.object_id],
+    )
+    .await;
 
     let rgp = test_env.test_cluster.get_reference_gas_price().await;
     let gas = test_env
@@ -6236,6 +6242,13 @@ async fn test_smart_account_key_rotation() -> Result<(), anyhow::Error> {
             vec![sig],
         )))
         .await?;
+    wait_for_smart_accounts_by_key(
+        &test_env.test_cluster,
+        &new_kp.public_key(),
+        &[account.object_id],
+    )
+    .await;
+    wait_for_smart_accounts_by_key(&test_env.test_cluster, &old_kp.public_key(), &[]).await;
 
     let (tx_data, _) = test_env.smart_account_transfer(account).await?;
     let sig = builtin_sig_for_keypair(&new_kp, &tx_data, account)?;
@@ -8695,6 +8708,37 @@ fn abstract_account_from_all_changed_objects(
 // ---------------------------------------------------
 // --- Built-in authenticator utilities --------------
 // ---------------------------------------------------
+
+/// Waits until the fullnode's `ListSmartAccountsByKey` lists exactly `expected` for
+/// `public_key`. The index follows the fullnode's executed checkpoints, so it
+/// can lag a transaction the test just executed.
+async fn wait_for_smart_accounts_by_key(
+    test_cluster: &TestCluster,
+    public_key: &iota_sdk_types::PublicKey,
+    expected: &[ObjectId],
+) {
+    let client = test_cluster.grpc_client();
+    let mut listed = Vec::new();
+    let found = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            listed = client
+                .smart_account_ids_by_key(public_key)
+                .collect(100)
+                .await
+                .expect("ListSmartAccountsByKey must succeed")
+                .into_inner();
+            if listed == expected {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    })
+    .await;
+    assert!(
+        found.is_ok(),
+        "ListSmartAccountsByKey listed {listed:?}, expected {expected:?}"
+    );
+}
 
 /// Sign `tx_data` with the intent message using `kp` and wrap the resulting
 /// `UserSignature` wire bytes in a `MoveAuthenticator` that authenticates

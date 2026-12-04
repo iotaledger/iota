@@ -245,6 +245,7 @@ pub(crate) struct CheckpointMasksAndFilters {
 
 /// A dynamic-field index key (parent + field_id).
 pub type DynamicFieldIterItem = anyhow::Result<iota_types::storage::DynamicFieldKey>;
+pub type AccountKeyIterItem = anyhow::Result<ObjectId>;
 
 pub use iota_types::storage::OwnedObjectCursor;
 
@@ -768,6 +769,22 @@ impl GrpcReader {
         cursor: Option<ObjectId>,
     ) -> anyhow::Result<Box<dyn Iterator<Item = DynamicFieldIterItem> + '_>> {
         let iter = self.require_indexes()?.dynamic_field_iter(parent, cursor)?;
+        Ok(Box::new(iter.map(|r| r.map_err(Into::into))))
+    }
+
+    /// Iterate over the `SmartAccount`s the key with `key_id` is attached to, in
+    /// object id order.
+    ///
+    /// The cursor is exclusive: items *after* the cursor position are
+    /// returned.
+    pub fn account_key_iter_by_id(
+        &self,
+        key_id: [u8; 32],
+        cursor: Option<ObjectId>,
+    ) -> anyhow::Result<Box<dyn Iterator<Item = AccountKeyIterItem> + '_>> {
+        let iter = self
+            .require_indexes()?
+            .account_key_iter_by_id(key_id, cursor)?;
         Ok(Box::new(iter.map(|r| r.map_err(Into::into))))
     }
 
