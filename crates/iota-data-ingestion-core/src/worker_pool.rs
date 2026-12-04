@@ -56,6 +56,33 @@ enum WorkerStatus<M> {
     Shutdown(WorkerID),
 }
 
+/// Computes zero-based progress indices relative to `starting_checkpoint`.
+///
+/// A watermark counter advancing by 1 from 0 needs non-negative offsets from
+/// `starting_checkpoint` rather than raw checkpoint numbers:
+///
+/// | direction  | checkpoints   | indices |
+/// |------------|---------------|---------|
+/// | descending | 100, 99, 98   | 0, 1, 2 |
+/// | ascending  | 500, 501, 502 | 0, 1, 2 |
+struct BackfillWatermark {
+    starting_checkpoint: CheckpointSequenceNumber,
+}
+
+impl BackfillWatermark {
+    fn new(starting_checkpoint: CheckpointSequenceNumber) -> Self {
+        Self {
+            starting_checkpoint,
+        }
+    }
+
+    /// Returns the distance from `starting_checkpoint` as a zero-based
+    /// progress index for `checkpoint`.
+    fn index_of(&self, checkpoint: CheckpointSequenceNumber) -> CheckpointSequenceNumber {
+        self.starting_checkpoint.abs_diff(checkpoint)
+    }
+}
+
 /// A pool of [`Worker`]'s that process checkpoints concurrently.
 ///
 /// This struct manages a collection of workers that process checkpoints in
@@ -225,6 +252,8 @@ pub struct WorkerPool<W: Worker> {
     /// The reducer instance, responsible for batch processing.
     reducer: Option<Box<dyn Reducer<W>>>,
     backoff: Arc<ExponentialBackoff>,
+    /// Set only by [`Self::run_in_backfill_mode`].
+    backfill: Option<BackfillWatermark>,
 }
 
 impl<W: Worker + 'static> WorkerPool<W> {
@@ -241,6 +270,7 @@ impl<W: Worker + 'static> WorkerPool<W> {
             worker: Arc::new(worker),
             reducer: None,
             backoff: Arc::new(backoff),
+            backfill: None,
         }
     }
 
@@ -261,7 +291,24 @@ impl<W: Worker + 'static> WorkerPool<W> {
             worker: Arc::new(worker),
             reducer: Some(Box::new(reducer)),
             backoff: Arc::new(backoff),
+            backfill: None,
         }
+    }
+
+    /// Runs the worker pool for a backfill that starts at `starting_checkpoint`. Progress
+    /// reports are indices in ingestion order, see [`BackfillWatermark`].
+    #[expect(dead_code, reason = "used by the backfill executor in the next PR")]
+    pub(crate) async fn run_in_backfill_mode(
+        mut self,
+        starting_checkpoint: CheckpointSequenceNumber,
+        checkpoint_receiver: mpsc::Receiver<Arc<CheckpointData>>,
+        pool_status_sender: mpsc::Sender<WorkerPoolStatus>,
+        token: CancellationToken,
+    ) {
+        self.backfill = Some(BackfillWatermark::new(starting_checkpoint));
+        // In backfill mode the watermark is the count of completed checkpoints, so it starts at 0.
+        self.run(0, checkpoint_receiver, pool_status_sender, token)
+            .await
     }
 
     /// Runs the worker pool main logic.
@@ -305,6 +352,11 @@ impl<W: Worker + 'static> WorkerPool<W> {
                     match worker_progress_msg {
                         WorkerStatus::Running((worker_id, checkpoint_number, message)) => {
                             idle.insert(worker_id);
+                            // In backfill mode the tracker is keyed by progress index, not by checkpoint number.
+                            let checkpoint_number = match self.backfill {
+                                Some(ref backfill) => backfill.index_of(checkpoint_number),
+                                None => checkpoint_number,
+                            };
                             // Try to send progress to reducer. If it fails (reducer has exited),
                             // we just continue - we still need to wait for all workers to shutdown.
                             let _ = watermark_sender.send((checkpoint_number, message)).await;
