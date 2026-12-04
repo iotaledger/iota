@@ -368,9 +368,11 @@ impl TransactionExecutor for PendingExecutor {
 
 /// A `TransactionExecutor` whose simulations fail, and whose simulation
 /// number `waiting_simulation`, counted from 0, first waits until the sender of
-/// its gate sends or is dropped.
+/// its gate sends or is dropped. `waiting_simulation_started` is notified when
+/// that simulation starts to wait.
 pub struct GatedExecutor {
     pub simulations: AtomicUsize,
+    pub waiting_simulation_started: tokio::sync::Notify,
     waiting_simulation: usize,
     gate: Mutex<Option<mpsc::Receiver<()>>>,
 }
@@ -379,6 +381,7 @@ impl GatedExecutor {
     pub fn new(waiting_simulation: usize, gate: mpsc::Receiver<()>) -> Self {
         Self {
             simulations: AtomicUsize::new(0),
+            waiting_simulation_started: tokio::sync::Notify::new(),
             waiting_simulation,
             gate: Mutex::new(Some(gate)),
         }
@@ -404,6 +407,7 @@ impl TransactionExecutor for GatedExecutor {
         if self.simulations.fetch_add(1, Ordering::Relaxed) == self.waiting_simulation {
             let gate = self.gate.lock().unwrap().take();
             if let Some(gate) = gate {
+                self.waiting_simulation_started.notify_one();
                 // Either a send or a dropped sender opens the gate.
                 let _ = gate.recv();
             }

@@ -383,12 +383,17 @@ async fn a_simulation_runs_in_the_span_of_its_request() {
 /// of the pool. The queued simulation must not start once the thread is free.
 /// The pool runs its queue in order, so a task spawned after the queued
 /// simulation ends after it would have run.
+///
+/// The runtime has one thread, so the server drops the handler of the ended
+/// request before the client reads the answer. The `grpc-timeout` gives the
+/// handler 500 ms to queue its simulation: nothing outside the server tells
+/// when a task waits in the queue of the pool.
 fn assert_a_queued_simulation_whose_request_ended_does_not_start(
     reader: MockGrpcStateReader,
     path: &str,
     request_of_one_item: &impl prost::Message,
 ) {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .max_blocking_threads(1)
         .enable_all()
         .build()
@@ -398,11 +403,10 @@ fn assert_a_queued_simulation_whose_request_ended_does_not_start(
         let executor = Arc::new(GatedExecutor::new(0, gate));
         let (handle, mut client) = connect_with_reader(executor.clone(), reader).await;
         let holding_the_thread = tokio::spawn(async move { simulate(&mut client, 1).await });
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while executor.simulations.load(Ordering::Relaxed) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            executor.waiting_simulation_started.notified(),
+        )
         .await
         .expect("the simulation that takes the only thread of the pool must start");
 
@@ -416,8 +420,6 @@ fn assert_a_queued_simulation_whose_request_ended_does_not_start(
             .await,
             Code::DeadlineExceeded
         );
-        // Time for the server to drop the handler of the ended request.
-        tokio::time::sleep(Duration::from_millis(200)).await;
         open_gate.send(()).unwrap();
         assert_eq!(holding_the_thread.await.unwrap().unwrap(), [Code::Internal]);
         tokio::task::spawn_blocking(|| ()).await.unwrap();
