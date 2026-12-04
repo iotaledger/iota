@@ -150,8 +150,10 @@ async fn run_simulation(
     checks: VmChecks,
 ) -> Result<SimulateTransactionResult, RpcError> {
     let executor = executor.clone();
+    // A thread of the pool does not inherit the span of the request.
+    let span = tracing::Span::current();
     let simulation_task = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
-        executor.simulate_transaction(transaction, checks)
+        span.in_scope(|| executor.simulate_transaction(transaction, checks))
     }));
     simulation_task
         .await
