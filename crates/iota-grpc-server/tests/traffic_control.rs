@@ -13,12 +13,20 @@
 
 mod common;
 
-use std::{collections::HashMap, future::Future, net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    net::IpAddr,
+    sync::{Arc, mpsc},
+    time::Duration,
+};
 
 use common::{
-    MockGrpcStateReader, PendingExecutor, TestCertificate, UnreachableExecutor,
-    call_execute_transactions_with_grpc_timeout, create_large_object, execute_transactions_request,
-    start_test_server, start_test_server_with, start_test_server_with_traffic_controller,
+    GatedExecutor, MockGrpcStateReader, PendingExecutor, SIMULATE_TRANSACTIONS_PATH,
+    TestCertificate, UnreachableExecutor, VIEW_FUNCTION_CALLS_PATH,
+    call_execute_transactions_with_grpc_timeout, call_with_grpc_timeout, create_large_object,
+    execute_transactions_request, reader_with_view_function, simulate_request, start_test_server,
+    start_test_server_with, start_test_server_with_traffic_controller,
 };
 use futures::StreamExt;
 use iota_grpc_server::{
@@ -34,7 +42,8 @@ use iota_grpc_types::{
         },
         state_service::{ListOwnedObjectsRequest, state_service_client::StateServiceClient},
         transaction_execution_service::{
-            ExecuteTransactionItem, ExecuteTransactionsRequest,
+            ExecuteTransactionItem, ExecuteTransactionsRequest, ViewFunctionCallItem,
+            ViewFunctionCallsRequest,
             transaction_execution_service_client::TransactionExecutionServiceClient,
         },
         types::{Address as ProtoAddress, ObjectId as ProtoObjectId, ObjectReference},
@@ -402,6 +411,116 @@ async fn embedded_batch_errors_feed_the_error_policy() {
     assert_client_blocked(ERROR_BLOCK_ATTEMPTS as usize, || {
         let mut client = client.clone();
         async move { client.execute_transactions(execute_batch(1)).await }
+    })
+    .await;
+}
+
+/// Sends a batch of four items to the method at `path`, with a `grpc-timeout`
+/// that ends the request while its third item runs. The two items that ended
+/// must still count for the spam policy, one request each, so that at a
+/// threshold of two the next request of the client is refused.
+async fn assert_the_items_that_ended_accrue_spam(
+    reader: MockGrpcStateReader,
+    path: &str,
+    batch_of_four: &impl prost::Message,
+) {
+    let (open_gate, gate) = mpsc::channel();
+    let traffic_controller = Arc::new(TrafficController::init_for_test(PolicyConfig {
+        connection_blocklist_ttl_sec: 120,
+        spam_policy_type: PolicyType::TestNConnIP(2),
+        // Error policy off, so any block is attributable to the spam policy.
+        error_policy_type: PolicyType::NoOp,
+        // Count every tally deterministically.
+        spam_sample_rate: Weight::one(),
+        dry_run: false,
+        ..Default::default()
+    }));
+    let (handle, _reader) = start_test_server_with_traffic_controller(
+        Arc::new(reader),
+        traffic_controller,
+        Some(Arc::new(GatedExecutor::new(2, gate))),
+        ClientIdSource::SocketAddr,
+    )
+    .await;
+    let client = TransactionExecutionServiceClient::new(connect(&handle).await);
+
+    assert_eq!(
+        call_with_grpc_timeout(
+            handle.address(),
+            path,
+            batch_of_four,
+            Duration::from_secs(1)
+        )
+        .await,
+        Code::DeadlineExceeded
+    );
+    assert_client_blocked(1, || {
+        let mut client = client.clone();
+        async move { client.simulate_transactions(simulate_request(1)).await }
+    })
+    .await;
+    // Ends the simulation that still waits.
+    drop(open_gate);
+}
+
+#[tokio::test]
+async fn the_items_that_ended_before_a_simulation_batch_is_cut_short_accrue_spam() {
+    assert_the_items_that_ended_accrue_spam(
+        MockGrpcStateReader::default(),
+        SIMULATE_TRANSACTIONS_PATH,
+        &simulate_request(4),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_items_that_ended_before_a_view_function_call_batch_is_cut_short_accrue_spam() {
+    let (reader, function) = reader_with_view_function();
+    let request = ViewFunctionCallsRequest::default().with_view_function_calls(vec![
+        ViewFunctionCallItem::default().with_fq_function_name(function);
+        4
+    ]);
+    assert_the_items_that_ended_accrue_spam(reader, VIEW_FUNCTION_CALLS_PATH, &request).await;
+}
+
+/// A batch that the handler rejects as a whole, here an empty one, is tallied
+/// with its own error: at an error threshold of one, the next request of the
+/// client is refused.
+#[tokio::test]
+async fn an_empty_simulation_or_view_function_call_batch_feeds_the_error_policy() {
+    let policy_config = PolicyConfig {
+        connection_blocklist_ttl_sec: 120,
+        error_policy_type: PolicyType::TestNConnIP(1),
+        dry_run: false,
+        ..Default::default()
+    };
+
+    let handle =
+        server_with_policy(policy_config.clone(), Some(Arc::new(UnreachableExecutor))).await;
+    let client = TransactionExecutionServiceClient::new(connect(&handle).await);
+    let status = client
+        .clone()
+        .simulate_transactions(simulate_request(0))
+        .await
+        .expect_err("an empty batch is rejected");
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert_client_blocked(1, || {
+        let mut client = client.clone();
+        async move { client.simulate_transactions(simulate_request(1)).await }
+    })
+    .await;
+
+    let handle = server_with_policy(policy_config, Some(Arc::new(UnreachableExecutor))).await;
+    let client = TransactionExecutionServiceClient::new(connect(&handle).await);
+    let status = client
+        .clone()
+        .view_function_calls(ViewFunctionCallsRequest::default())
+        .await
+        .expect_err("an empty batch is rejected");
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert_client_blocked(1, || {
+        let mut client = client.clone();
+        async move { client.simulate_transactions(simulate_request(1)).await }
     })
     .await;
 }

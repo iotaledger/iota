@@ -8,7 +8,12 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
@@ -19,20 +24,27 @@ use iota_config::{
     node::{GrpcApiConfig, TlsConfig},
 };
 use iota_grpc_server::{GrpcReader, GrpcServerHandle, start_grpc_server};
-use iota_grpc_types::v1::{
-    bcs::BcsData,
-    move_package_service::move_package_service_client::MovePackageServiceClient,
-    signatures::UserSignatures,
-    state_service::state_service_client::StateServiceClient,
-    transaction::Transaction as ProtoTransaction,
-    transaction_execution_service::{ExecuteTransactionItem, ExecuteTransactionsRequest},
-    types::{Address as ProtoAddress, ObjectId as ProtoObjectId},
+use iota_grpc_types::{
+    field::FieldMaskUtil,
+    v1::{
+        bcs::BcsData,
+        move_package_service::move_package_service_client::MovePackageServiceClient,
+        signatures::UserSignatures,
+        state_service::state_service_client::StateServiceClient,
+        transaction::Transaction as ProtoTransaction,
+        transaction_execution_service::{
+            ExecuteTransactionItem, ExecuteTransactionsRequest, SimulateTransactionItem,
+            SimulateTransactionsRequest,
+        },
+        types::{Address as ProtoAddress, ObjectId as ProtoObjectId},
+    },
 };
+use iota_move_build::BuildConfig;
 use iota_node_storage::{GrpcStateReader, TransactionKeyValueStoreTrait};
 use iota_sdk_types::{
     Address, CheckpointContents, CheckpointContentsDigest, CheckpointDigest, CheckpointSummary,
-    Event, Identifier, MoveStruct, ObjectId, Owner, StructTag, Transaction, TransactionDigest,
-    TransactionEffects, TransactionEvents, Version,
+    Event, Identifier, MovePackage, MoveStruct, ObjectId, Owner, StructTag, Transaction,
+    TransactionDigest, TransactionEffects, TransactionEvents, Version,
 };
 use iota_test_transaction_builder::TestTransactionBuilder;
 use iota_types::{
@@ -320,6 +332,60 @@ impl TransactionExecutor for PendingExecutor {
     }
 }
 
+/// A `TransactionExecutor` whose simulations fail, and whose simulation
+/// number `waiting_simulation`, counted from 0, first waits until the sender of
+/// its gate sends or is dropped.
+pub struct GatedExecutor {
+    pub simulations: AtomicUsize,
+    waiting_simulation: usize,
+    gate: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+impl GatedExecutor {
+    pub fn new(waiting_simulation: usize, gate: mpsc::Receiver<()>) -> Self {
+        Self {
+            simulations: AtomicUsize::new(0),
+            waiting_simulation,
+            gate: Mutex::new(Some(gate)),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl TransactionExecutor for GatedExecutor {
+    async fn execute_transaction(
+        &self,
+        _request: ExecuteTransactionRequestV1,
+        _skip_certification: bool,
+        _client_addr: Option<std::net::SocketAddr>,
+    ) -> Result<ExecuteTransactionResponseV1, QuorumDriverError> {
+        unreachable!("test requests only simulate transactions")
+    }
+
+    fn simulate_transaction(
+        &self,
+        _transaction: Transaction,
+        _checks: VmChecks,
+    ) -> Result<SimulateTransactionResult, IotaError> {
+        if self.simulations.fetch_add(1, Ordering::Relaxed) == self.waiting_simulation {
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                // Either a send or a dropped sender opens the gate.
+                let _ = gate.recv();
+            }
+        }
+        Err(IotaError::Unknown("test simulations fail".to_string()))
+    }
+
+    async fn wait_for_checkpoint_inclusion(
+        &self,
+        _digests: &[TransactionDigest],
+        _timeout: Duration,
+    ) -> Result<BTreeMap<TransactionDigest, (CheckpointSequenceNumber, u64)>, IotaError> {
+        unreachable!("test requests only simulate transactions")
+    }
+}
+
 pub const EXECUTE_TRANSACTIONS_PATH: &str =
     "/iota.grpc.v1.transaction_execution_service.TransactionExecutionService/ExecuteTransactions";
 
@@ -336,6 +402,45 @@ pub fn execute_transactions_request() -> ExecuteTransactionsRequest {
             )
             .with_signatures(UserSignatures::default()),
     ])
+}
+
+pub const SIMULATE_TRANSACTIONS_PATH: &str =
+    "/iota.grpc.v1.transaction_execution_service.TransactionExecutionService/SimulateTransactions";
+pub const VIEW_FUNCTION_CALLS_PATH: &str =
+    "/iota.grpc.v1.transaction_execution_service.TransactionExecutionService/ViewFunctionCalls";
+
+/// A request that simulates `n` transactions which pass the checks of the
+/// handler.
+pub fn simulate_request(n: usize) -> SimulateTransactionsRequest {
+    let (_digest, transaction, _effects) = create_test_transaction();
+    let transaction_bcs =
+        bcs::to_bytes(&transaction.data().signed_transaction().transaction).unwrap();
+    let item = SimulateTransactionItem::default().with_transaction(
+        ProtoTransaction::default().with_bcs(BcsData::default().with_data(transaction_bcs)),
+    );
+    SimulateTransactionsRequest::default()
+        .with_transactions(vec![item; n])
+        .with_read_mask(prost_types::FieldMask::from_str("execution_result"))
+}
+
+/// A reader that holds a package with one `#[view]` function, and the full
+/// name of that function.
+pub fn reader_with_view_function() -> (MockGrpcStateReader, String) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/view_function");
+    let modules = BuildConfig::new_for_testing()
+        .build(&path)
+        .unwrap()
+        .into_modules();
+    let package = Object::new_package_for_testing(
+        &modules,
+        TransactionDigest::GENESIS_MARKER,
+        std::iter::empty::<MovePackage>(),
+    )
+    .unwrap();
+    let function = format!("{}::answer::answer", package.id());
+    let mut reader = MockGrpcStateReader::default();
+    reader.objects.insert(package.id(), package);
+    (reader, function)
 }
 
 /// Sends [`execute_transactions_request`] as [`call_with_grpc_timeout`] does.
