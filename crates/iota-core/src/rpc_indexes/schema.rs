@@ -53,6 +53,13 @@ pub enum IndexGroup {
     Grpc,
 }
 
+/// Whether a store serving `groups` maintains the shared `display` table. Both
+/// the JSON-RPC and gRPC groups do, so every write path that fills `display`
+/// gates on this rather than on a single group.
+pub(super) fn maintains_display(groups: &BTreeSet<IndexGroup>) -> bool {
+    groups.contains(&IndexGroup::JsonRpc) || groups.contains(&IndexGroup::Grpc)
+}
+
 /// A singleton stored in the `meta` table.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct MetadataInfo {
@@ -365,10 +372,13 @@ pub(crate) struct DisplayIndexKey {
     pub(super) object_type: StructTag,
 }
 
-/// Display index value: a type's published template, as `(field, template)`
-/// pairs in publication order, and the template version.
-#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
+/// Display index value: the `Display<T>` object the template came from, its
+/// version, and the template as `(field, template)` pairs in publication order.
+/// The object id lets the seed tell one `Display<T>` of a type from another, so
+/// it never overwrites the event path's row with a different object's template.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
 pub(crate) struct DisplayIndexInfo {
+    pub(super) object_id: ObjectId,
     pub(super) version: u16,
     pub(super) fields: Vec<(String, String)>,
 }
@@ -397,6 +407,7 @@ pub(super) fn try_create_display_index_info(
             object_type: (**object_type).clone(),
         },
         DisplayIndexInfo {
+            object_id: display_event.id.bytes,
             version: display_event.version,
             fields,
         },
@@ -421,6 +432,12 @@ pub(super) fn try_create_display_index_info_from_object(
         return None;
     };
     let display: Display<()> = bcs::from_bytes(move_object.contents()).ok()?;
+    // Version 0 is a `Display<T>` created but never published with
+    // `update_version`, so the event path recorded no template for it. The
+    // seed carries only published templates, to match.
+    if display.version == 0 {
+        return None;
+    }
     let fields: VecMap<String, String> = display.fields.try_into().ok()?;
     let fields = fields
         .contents
@@ -433,6 +450,7 @@ pub(super) fn try_create_display_index_info_from_object(
             object_type: (**object_type).clone(),
         },
         DisplayIndexInfo {
+            object_id: object.id(),
             version: display.version,
             fields,
         },
@@ -448,8 +466,9 @@ fn is_display(struct_tag: &StructTag) -> bool {
         && struct_tag.name() == &DISPLAY_STRUCT_NAME
 }
 
-/// Keeps the higher-versioned of the display rows gathered for a type so far,
-/// mirroring the latest-version-wins merge the event path does per checkpoint.
+/// Keeps the display row with the highest `(version, object id)` gathered for a
+/// type so far. The object id breaks ties so the result does not depend on the
+/// order the events or live objects are merged in.
 pub(super) fn merge_display_into(
     index: &mut HashMap<DisplayIndexKey, DisplayIndexInfo>,
     key: DisplayIndexKey,
@@ -457,7 +476,8 @@ pub(super) fn merge_display_into(
 ) {
     match index.entry(key) {
         Entry::Occupied(mut occupied) => {
-            if info.version >= occupied.get().version {
+            let current = occupied.get();
+            if (info.version, info.object_id) > (current.version, current.object_id) {
                 occupied.insert(info);
             }
         }
@@ -825,8 +845,8 @@ impl HistoryBucket {
 /// tables live in per-epoch column families of the same database
 /// (`HistoryBucket`).
 ///
-/// `owner`, `dynamic_field` and `coin` are shared by both API groups;
-/// `package_version` is gRPC-only. JSON-RPC reads coin balances from
+/// `owner`, `dynamic_field`, `coin` and `display` are shared by both API
+/// groups; `package_version` is gRPC-only. JSON-RPC reads coin balances from
 /// `owner`.
 #[derive(DBMapUtils)]
 pub struct IndexStoreTables {
@@ -879,7 +899,7 @@ pub struct IndexStoreTables {
     pub package_version: DBMap<PackageVersionKey, PackageVersionInfo>,
 
     /// The latest published Display template of each type, keyed by the
-    /// displayed type. gRPC-only.
+    /// displayed type. Shared by both API groups.
     ///
     /// Kept current from the `DisplayVersionUpdatedEvent`s of each indexed
     /// checkpoint, and seeded for the checkpoints a node no longer holds from
@@ -891,7 +911,7 @@ pub struct IndexStoreTables {
     /// The checkpoint whose live object set seeded the `display` table.
     ///
     /// Absent until `display` has been populated from the live `Display<T>`
-    /// objects, so a gRPC store that predates the table runs that scan once at
+    /// objects, so an index store that predates the table runs that scan once at
     /// startup and never again. Unlike `history_watermark` it is not lowered
     /// or resumed: the scan is idempotent, so an interrupted run re-runs in
     /// full on the next open.

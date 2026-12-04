@@ -14,8 +14,8 @@ use iota_json_rpc_api::{
     ReadApiServer, validate_limit,
 };
 use iota_json_rpc_types::{
-    BalanceChange, Checkpoint, CheckpointId, CheckpointPage, DisplayFieldsResponse, EventFilter,
-    IotaEvent, IotaGetPastObjectRequest, IotaMoveValue, IotaObjectData, IotaObjectDataOptions,
+    BalanceChange, Checkpoint, CheckpointId, CheckpointPage, DisplayFieldsResponse, IotaEvent,
+    IotaGetPastObjectRequest, IotaMoveValue, IotaObjectData, IotaObjectDataOptions,
     IotaObjectResponse, IotaObjectResponseError, IotaPastObjectResponse, IotaTransactionBlock,
     IotaTransactionBlockEffects, IotaTransactionBlockEvents, IotaTransactionBlockResponse,
     IotaTransactionBlockResponseOptions, MAX_DISPLAY_OUTPUT_SIZE, ObjectChange,
@@ -27,7 +27,7 @@ use iota_package_resolver::{
     Limits, Package, PackageStore, Resolver, error::Error as PackageResolverError,
 };
 use iota_protocol_config::{ProtocolConfig, ProtocolVersion};
-use iota_sdk_move_types::iota_framework::{display::VersionUpdated, vec_map::VecMap};
+use iota_sdk_move_types::iota_framework::vec_map::{Entry, VecMap};
 use iota_sdk_types::{
     Address, ObjectId, StructTag, TransactionDigest, TransactionEffects, TransactionEvents, Version,
 };
@@ -542,13 +542,7 @@ impl ReadApiServer for ReadApi {
             })
             .await
             .map_err(Error::from)??;
-            object_response(
-                &self.state,
-                &self.transaction_kv_store,
-                object_read,
-                &options.unwrap_or_default(),
-            )
-            .await
+            object_response(&self.state, object_read, &options.unwrap_or_default()).await
         }
         .trace()
         .await
@@ -628,7 +622,7 @@ impl ReadApiServer for ReadApi {
                     let display_fields = if options.show_display {
                         // TODO (jian): api breaking change to also modify past objects.
                         Some(
-                            get_display_fields(&self.state, &self.transaction_kv_store, &o, &layout)
+                            get_display_fields(&self.state, &o, &layout)
                                 .await
                                 .map_err(|e| {
                                     Error::Unexpected(format!(
@@ -1051,9 +1045,6 @@ pub enum ObjectDisplayError {
     #[error(transparent)]
     Deserialization(#[from] IotaError),
 
-    #[error("Failed to deserialize 'VersionUpdatedEvent': {0}")]
-    Bcs(#[from] bcs::Error),
-
     #[error(transparent)]
     StateRead(#[from] StateReadError),
 }
@@ -1061,7 +1052,6 @@ pub enum ObjectDisplayError {
 /// The response for `object_read`, with `options` applied.
 pub(crate) async fn object_response(
     state: &Arc<dyn StateRead>,
-    kv_store: &Arc<TransactionKeyValueStore>,
     object_read: ObjectRead,
     options: &IotaObjectDataOptions,
 ) -> Result<IotaObjectResponse, Error> {
@@ -1072,7 +1062,7 @@ pub(crate) async fn object_response(
         ObjectRead::Exists(object_ref, o, layout) => {
             let mut display_fields = None;
             if options.show_display {
-                match get_display_fields(state, kv_store, &o, &layout).await {
+                match get_display_fields(state, &o, &layout).await {
                     Ok(rendered_fields) => display_fields = Some(rendered_fields),
                     Err(e) => {
                         return Ok(IotaObjectResponse::new(
@@ -1104,7 +1094,6 @@ pub(crate) async fn object_response(
 
 async fn get_display_fields(
     state: &Arc<dyn StateRead>,
-    kv_store: &Arc<TransactionKeyValueStore>,
     original_object: &Object,
     original_layout: &Option<MoveStructLayout>,
 ) -> Result<DisplayFieldsResponse, ObjectDisplayError> {
@@ -1115,41 +1104,20 @@ async fn get_display_fields(
             error: None,
         });
     };
-    if let Some(display_object) = get_display_object_by_type(kv_store, state, &object_type).await? {
-        let fields = VecMap::<String, String>::try_from(display_object.fields)
-            .map_err(|_| bcs::Error::Utf8)?;
+    // The Display template is a point lookup by type in the shared RPC index.
+    if let Some(fields) = state.get_display_fields(&object_type)? {
+        let fields = VecMap::new(
+            fields
+                .into_iter()
+                .map(|(key, value)| Entry::new(key, value))
+                .collect(),
+        );
         return get_rendered_fields(fields, &layout);
     }
     Ok(DisplayFieldsResponse {
         data: None,
         error: None,
     })
-}
-
-async fn get_display_object_by_type(
-    kv_store: &Arc<TransactionKeyValueStore>,
-    state: &Arc<dyn StateRead>,
-    object_type: &StructTag,
-    // TODO: add query version support
-) -> Result<Option<VersionUpdated<()>>, ObjectDisplayError> {
-    let mut events = state
-        .query_events(
-            kv_store,
-            EventFilter::MoveEventType(StructTag::new_display_version_updated(object_type.clone())),
-            None,
-            1,
-            true,
-        )
-        .await?;
-
-    // If there's any recent version of Display, give it to the client.
-    // TODO: add support for version query.
-    if let Some(event) = events.pop() {
-        let display: VersionUpdated<()> = bcs::from_bytes(&event.bcs.into_bytes())?;
-        Ok(Some(display))
-    } else {
-        Ok(None)
-    }
 }
 
 pub fn get_object_type_and_struct(

@@ -107,7 +107,6 @@ impl<R: ReadApiServer> IndexerApi<R> {
                 let layout = self.state.get_object_layout(&object)?;
                 object_response(
                     &self.state,
-                    &self.transaction_kv_store,
                     ObjectRead::Exists(object.object_ref(), object, layout),
                     &options.unwrap_or_default(),
                 )
@@ -173,9 +172,11 @@ impl<R: ReadApiServer> IndexerApiServer for IndexerApi<R> {
                             Ok(ObjectRead::Exists(object.object_ref(), object, layout))
                         })
                         .collect::<Result<Vec<_>, Error>>()?;
-                    try_join_all(reads.into_iter().map(|read| {
-                        object_response(&self.state, &self.transaction_kv_store, read, &options)
-                    }))
+                    try_join_all(
+                        reads
+                            .into_iter()
+                            .map(|read| object_response(&self.state, read, &options)),
+                    )
                     .await?
                 }
                 false => page
