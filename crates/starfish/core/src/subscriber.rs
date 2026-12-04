@@ -656,12 +656,15 @@ mod test {
         f.subscriber.stop();
     }
 
-    /// A reset observed mid-bundle must not cancel the handler that is running.
+    /// A reset observed mid-bundle lets the running handler finish, then drops
+    /// the bundles still buffered on the stream rather than handling them
+    /// against the reinitialized state.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn subscriber_finishes_bundle_handler_before_reset() {
+    async fn subscriber_finishes_bundle_handler_and_discards_buffered_bundles_on_reset() {
         let (service, gate) = TestService::with_bundle_handler_gate();
-        let f = fixture(test_context(4), service, StreamMode::Paced);
+        let f = fixture(test_context(4), service, StreamMode::BufferedOnce);
         f.subscriber.subscribe(f.peer);
+        // The first bundle is in the handler, the other nine sit buffered.
         gate.started.notified().await;
 
         f.reset_sender.send_replace(());
@@ -674,6 +677,14 @@ mod test {
 
         gate.release.notify_one();
         wait_for_subscription_attempts(&f.network_client, 2).await;
+        assert_eq!(
+            f.authority_service
+                .lock()
+                .handle_subscribed_block_bundle
+                .len(),
+            1,
+            "buffered bundles should be discarded by the reset"
+        );
         f.subscriber.stop();
     }
 
@@ -700,31 +711,6 @@ mod test {
         assert!(
             waited < Duration::from_millis(50),
             "reset should not wait out the backoff, waited {waited:?}"
-        );
-        f.subscriber.stop();
-    }
-
-    /// Bundles already buffered on the stream are dropped by a reset rather
-    /// than handled against the reinitialized state.
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn subscriber_discards_buffered_bundles_on_reset() {
-        let (service, gate) = TestService::with_bundle_handler_gate();
-        let f = fixture(test_context(4), service, StreamMode::BufferedOnce);
-        f.subscriber.subscribe(f.peer);
-        // The first bundle is in the handler, the other nine sit buffered.
-        gate.started.notified().await;
-
-        f.reset_sender.send_replace(());
-        gate.release.notify_one();
-        wait_for_subscription_attempts(&f.network_client, 2).await;
-
-        assert_eq!(
-            f.authority_service
-                .lock()
-                .handle_subscribed_block_bundle
-                .len(),
-            1,
-            "buffered bundles should be discarded by the reset"
         );
         f.subscriber.stop();
     }

@@ -13,25 +13,12 @@ pub(crate) trait CommitteeThreshold {
 
 pub(crate) struct QuorumThreshold;
 
-#[cfg(test)]
-pub(crate) struct ValidityThreshold;
-
 impl CommitteeThreshold for QuorumThreshold {
     fn is_threshold(committee: &Committee, amount: Stake) -> bool {
         committee.reached_quorum(amount)
     }
     fn threshold(committee: &Committee) -> Stake {
         committee.quorum_threshold()
-    }
-}
-
-#[cfg(test)]
-impl CommitteeThreshold for ValidityThreshold {
-    fn is_threshold(committee: &Committee, amount: Stake) -> bool {
-        committee.reached_validity(amount)
-    }
-    fn threshold(committee: &Committee) -> Stake {
-        committee.validity_threshold()
     }
 }
 
@@ -89,7 +76,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_aggregator_quorum_threshold() {
+    fn test_aggregator_quorum_threshold_and_clear() {
         let committee = local_committee_and_keys(0, vec![1, 1, 1, 1]).0;
         let mut aggregator = StakeAggregator::<QuorumThreshold>::new();
 
@@ -97,30 +84,10 @@ mod tests {
         assert!(!aggregator.add(AuthorityIndex::new_for_test(1), &committee));
         assert!(aggregator.add(AuthorityIndex::new_for_test(2), &committee));
         assert!(aggregator.add(AuthorityIndex::new_for_test(3), &committee));
-    }
 
-    #[test]
-    fn test_aggregator_validity_threshold() {
-        let committee = local_committee_and_keys(0, vec![1, 1, 1, 1]).0;
-        let mut aggregator = StakeAggregator::<ValidityThreshold>::new();
-
-        assert!(!aggregator.add(AuthorityIndex::new_for_test(0), &committee));
-        assert!(aggregator.add(AuthorityIndex::new_for_test(1), &committee));
-    }
-
-    #[test]
-    fn test_aggregator_clear() {
-        let committee = local_committee_and_keys(0, vec![1, 1, 1, 1]).0;
-        let mut aggregator = StakeAggregator::<ValidityThreshold>::new();
-
-        assert!(!aggregator.add(AuthorityIndex::new_for_test(0), &committee));
-        assert!(aggregator.add(AuthorityIndex::new_for_test(1), &committee));
-
-        // clear the aggregator
         aggregator.clear();
-
-        // now add them again
-        assert!(!aggregator.add(AuthorityIndex::new_for_test(0), &committee));
-        assert!(aggregator.add(AuthorityIndex::new_for_test(1), &committee));
+        assert_eq!(aggregator.stake(), 0);
+        assert!(aggregator.votes().is_empty());
+        assert!(!aggregator.reached_threshold(&committee));
     }
 }
