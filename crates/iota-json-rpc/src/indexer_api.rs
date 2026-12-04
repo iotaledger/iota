@@ -401,13 +401,31 @@ impl<R: ReadApiServer> IndexerApiServer for IndexerApi<R> {
         .await
     }
 
+    #[instrument(skip(self))]
     async fn get_smart_accounts(
         &self,
-        _key_id: Digest,
-        _cursor: Option<ObjectId>,
-        _limit: Option<usize>,
+        key_id: Digest,
+        cursor: Option<ObjectId>,
+        limit: Option<usize>,
     ) -> RpcResult<SmartAccountsPage> {
-        Err(Error::UnsupportedFeature("getSmartAccounts is not implemented yet".to_string()).into())
+        async move {
+            let limit = cap_page_limit(limit);
+            let mut data = self
+                .state
+                .get_smart_accounts(key_id, cursor, limit + 1)
+                .map_err(Error::from)?;
+            let has_next_page = data.len() > limit;
+            data.truncate(limit);
+            let next_cursor = data.last().copied();
+            Ok(SmartAccountsPage {
+                data,
+                next_cursor,
+                has_next_page,
+                oldest_available_checkpoint: None,
+            })
+        }
+        .trace()
+        .await
     }
 
     #[instrument(skip(self, parent_object_id), fields(parent_object_id = %parent_object_id))]

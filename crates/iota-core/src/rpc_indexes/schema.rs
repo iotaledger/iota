@@ -57,18 +57,26 @@ pub enum IndexGroup {
     Grpc,
 }
 
-/// Whether a store serving `groups` maintains the shared `display` table. Both
-/// the JSON-RPC and gRPC groups do, so every write path that fills `display`
-/// gates on this rather than on a single group.
-pub(super) fn maintains_display(groups: &BTreeSet<IndexGroup>) -> bool {
+/// Whether a store serving `groups` maintains the tables shared by the JSON-RPC
+/// and gRPC groups. Both groups maintain `display` and `account_key`, so the
+/// per-table gates below share this membership while staying distinct, in case
+/// a future group maintains one table but not the other.
+fn maintains_shared_tables(groups: &BTreeSet<IndexGroup>) -> bool {
     groups.contains(&IndexGroup::JsonRpc) || groups.contains(&IndexGroup::Grpc)
 }
 
-/// Whether a store serving `groups` maintains the gRPC-only `account_key`
-/// table. Only the gRPC group does, so every write path that fills
-/// `account_key` gates on this rather than on the shared-table predicate.
+/// Whether a store serving `groups` maintains the shared `display` table, so
+/// every write path that fills `display` gates on this rather than on a single
+/// group.
+pub(super) fn maintains_display(groups: &BTreeSet<IndexGroup>) -> bool {
+    maintains_shared_tables(groups)
+}
+
+/// Whether a store serving `groups` maintains the shared `account_key` table,
+/// so every write path that fills `account_key` gates on this rather than on a
+/// single group.
 pub(super) fn maintains_account_key(groups: &BTreeSet<IndexGroup>) -> bool {
-    groups.contains(&IndexGroup::Grpc)
+    maintains_shared_tables(groups)
 }
 
 /// A singleton stored in the `meta` table.
@@ -923,9 +931,9 @@ impl HistoryBucket {
 /// tables live in per-epoch column families of the same database
 /// (`HistoryBucket`).
 ///
-/// `owner`, `dynamic_field`, `coin` and `display` are shared by both API
-/// groups; `package_version` is gRPC-only. JSON-RPC reads coin balances from
-/// `owner`.
+/// `owner`, `dynamic_field`, `coin`, `display` and `account_key` are shared by
+/// both API groups; `package_version` is gRPC-only. JSON-RPC reads coin
+/// balances from `owner`.
 #[derive(DBMapUtils)]
 pub struct IndexStoreTables {
     /// A singleton that stores metadata information on the DB.
@@ -999,7 +1007,7 @@ pub struct IndexStoreTables {
 
     /// The `SmartAccount`s each built-in authenticator public key is attached
     /// to, keyed by the key's [`account_key_id`] and the account's id.
-    /// gRPC-only.
+    /// Shared by both API groups.
     ///
     /// Kept current from the key fields each indexed checkpoint writes or
     /// removes, and seeded from the live key fields: by the live object scan

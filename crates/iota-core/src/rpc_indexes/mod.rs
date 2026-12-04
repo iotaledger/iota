@@ -28,7 +28,7 @@ use std::{
 };
 
 use iota_sdk_types::{
-    CheckpointContents, Owner, TransactionDigest, TransactionEffects, TransactionEvents,
+    CheckpointContents, ObjectId, Owner, TransactionDigest, TransactionEffects, TransactionEvents,
 };
 use iota_types::{
     base_types::TxSequenceNumber,
@@ -482,8 +482,8 @@ impl IndexStoreTables {
         if let Some(highest_executed) = highest_executed {
             self.watermark.insert(&(), &highest_executed)?;
             // The live object scan of this build seeded the shared `display`
-            // table, and `account_key` when it serves gRPC, so the backfill
-            // from the live set at startup has nothing left to do.
+            // and `account_key` tables, so the backfill from the live set at
+            // startup has nothing left to do.
             self.display_backfilled.insert(&(), &highest_executed)?;
             if schema::maintains_account_key(groups) {
                 self.account_key_backfilled.insert(&(), &highest_executed)?;
@@ -510,6 +510,7 @@ impl IndexStoreTables {
     ) -> IotaResult {
         let index_jsonrpc = groups.contains(&IndexGroup::JsonRpc);
         let index_grpc = groups.contains(&IndexGroup::Grpc);
+        let index_account_key = schema::maintains_account_key(groups);
         let mut package_versions: Vec<(PackageVersionKey, PackageVersionInfo)> = Vec::new();
 
         for tx in transactions {
@@ -534,7 +535,7 @@ impl IndexStoreTables {
                             &self.dynamic_field,
                             [DynamicFieldKey::new(object_id, removed_object.id())],
                         )?;
-                        if index_grpc {
+                        if index_account_key {
                             if let Some(key) = try_create_account_key(removed_object) {
                                 batch.delete_batch(&self.account_key, [key])?;
                             }
@@ -569,7 +570,7 @@ impl IndexStoreTables {
                             }
                             // The key is part of the row, so a rotation
                             // replaces the row even under the same owner.
-                            if index_grpc {
+                            if index_account_key {
                                 if let Some(key) = try_create_account_key(old_object) {
                                     batch.delete_batch(&self.account_key, [key])?;
                                 }
@@ -600,7 +601,7 @@ impl IndexStoreTables {
                                 [(DynamicFieldKey::new(parent, object.id()), ())],
                             )?;
                         }
-                        if index_grpc {
+                        if index_account_key {
                             if let Some(key) = try_create_account_key(object) {
                                 // Attaching or rotating a key takes the
                                 // account's `&mut UID`, so the account is among
@@ -926,19 +927,16 @@ impl RpcIndexesStore {
     /// node can no longer fill the tables from the checkpoints it has pruned,
     /// so this recovers them without a full re-index.
     ///
-    /// A no-op unless a table it maintains misses checkpoints: `display` is
-    /// shared by both API groups, `account_key` is gRPC-only. `account_key` is
-    /// cleared before it is filled, and each table it fills is marked with the
-    /// watermark once filled, so an interrupted run re-runs in full on the next
-    /// open.
+    /// A no-op unless a table it maintains misses checkpoints. Both `display`
+    /// and `account_key` are shared by the JSON-RPC and gRPC groups.
+    /// `account_key` is cleared before it is filled, and each table it fills is
+    /// marked with the watermark once filled, so an interrupted run re-runs in
+    /// full on the next open.
     async fn backfill_from_live_set(
         self: &Arc<Self>,
         authority_store: &Arc<AuthorityStore>,
         cancelled: &Arc<AtomicBool>,
     ) -> Result<(), StorageError> {
-        if !self.maintains_display() {
-            return Ok(());
-        }
         let Some(watermark) = self
             .tables
             .watermark
@@ -949,15 +947,16 @@ impl RpcIndexesStore {
             // the first checkpoint this store indexes onward, with no gap.
             return Ok(());
         };
-        let fill_display = !is_current(
-            self.tables
-                .display_backfilled
-                .get(&())
-                .map_err(StorageError::custom)?,
-            Some(watermark),
-        );
-        // `account_key` is gRPC-only, unlike the shared `display` table, so a
-        // store that does not maintain it neither fills nor marks it.
+        // Each table is seeded only by a store that maintains it, and only when
+        // it lags the watermark, so neither fill depends on the other.
+        let fill_display = self.maintains_display()
+            && !is_current(
+                self.tables
+                    .display_backfilled
+                    .get(&())
+                    .map_err(StorageError::custom)?,
+                Some(watermark),
+            );
         let fill_account_key = self.maintains_account_key()
             && !is_current(
                 self.tables
@@ -972,7 +971,7 @@ impl RpcIndexesStore {
 
         info!(
             fill_display,
-            fill_account_key, "Seeding gRPC indexes from the live object set"
+            fill_account_key, "Seeding the shared RPC index tables from the live object set"
         );
         let store = self.clone();
         let authority_store = authority_store.clone();
@@ -1014,7 +1013,7 @@ impl RpcIndexesStore {
             Ok(())
         })
         .await
-        .expect("gRPC index backfill task failed")
+        .expect("shared RPC index backfill task failed")
         {
             Ok(()) => {}
             // Keyed on the error, not the flag: a real failure racing the
@@ -1023,12 +1022,12 @@ impl RpcIndexesStore {
             // an index-initialization failure.
             Err(e) if is_cancelled(&e) => {
                 return Err(RebuildCancelled::error(format!(
-                    "the gRPC index backfill was cancelled by shutdown: {e}"
+                    "the shared RPC index backfill was cancelled by shutdown: {e}"
                 )));
             }
             Err(e) => return Err(e),
         }
-        info!("Seeded gRPC indexes from the live object set");
+        info!("Seeded the shared RPC index tables from the live object set");
         Ok(())
     }
 
@@ -1196,7 +1195,8 @@ impl RpcIndexesStore {
         schema::maintains_display(&self.groups)
     }
 
-    /// Whether this store maintains the gRPC-only `account_key` table.
+    /// Whether this store maintains the shared `account_key` table, which both
+    /// the JSON-RPC and gRPC groups do.
     pub fn maintains_account_key(&self) -> bool {
         schema::maintains_account_key(&self.groups)
     }
@@ -1210,6 +1210,41 @@ impl RpcIndexesStore {
                 "no index group maintaining the display table is enabled",
             ))
         }
+    }
+
+    /// Fails when no index group that keeps the `account_key` table is enabled.
+    fn require_account_key(&self) -> Result<(), StorageError> {
+        if self.maintains_account_key() {
+            Ok(())
+        } else {
+            Err(StorageError::custom(
+                "no index group maintaining the account_key table is enabled",
+            ))
+        }
+    }
+
+    /// The `SmartAccount`s the key with this `key_id` is attached to, in
+    /// object-id order, starting after `cursor`. `key_id` is the key's
+    /// [`schema::account_key_id`].
+    ///
+    /// A row says the key was attached when the store last indexed the account.
+    /// The index trails execution by at most the checkpoint being committed, so
+    /// a row can briefly outlive a key rotation or detach; a client re-reads
+    /// each account to get its current state.
+    ///
+    /// A MultiSig key is keyed on its whole committee, so looking up one
+    /// member's key does not return the account.
+    pub fn account_key_iter_by_id(
+        &self,
+        key_id: [u8; 32],
+        cursor: Option<ObjectId>,
+    ) -> Result<impl Iterator<Item = Result<ObjectId, TypedStoreError>> + '_, StorageError> {
+        self.require_account_key()?;
+        Ok(self
+            .tables
+            .account_key
+            .safe_iter_with_prefix_after(&key_id, cursor.as_ref())
+            .map(|r| r.map(|(key, ())| key.account_id)))
     }
 
     /// The published Display template of `object_type` as `(field, template)`
@@ -1273,8 +1308,8 @@ impl RpcIndexesStore {
         let jsonrpc_metrics = JsonRpcMetrics::new(registry);
         let indexed_at_open = tables.watermark.get(&())?;
         let display_current = is_current(tables.display_backfilled.get(&())?, indexed_at_open);
-        // `account_key` is gRPC-only, so a store that does not maintain it
-        // never treats it as current, even if it carries an old marker.
+        // A store that does not maintain `account_key` never treats it as
+        // current, even if it carries an old marker.
         let account_key_current = schema::maintains_account_key(&groups)
             && is_current(tables.account_key_backfilled.get(&())?, indexed_at_open);
 

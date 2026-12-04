@@ -16,8 +16,8 @@ use iota_json_rpc_types::{
     TransactionFilter,
 };
 use iota_sdk_types::{
-    Address, CheckpointContents, CheckpointContentsDigest, CheckpointDigest, ObjectId, StructTag,
-    Transaction, TransactionDigest, TransactionEffects, TypeTag, Version,
+    Address, CheckpointContents, CheckpointContentsDigest, CheckpointDigest, Digest, ObjectId,
+    StructTag, Transaction, TransactionDigest, TransactionEffects, TypeTag, Version,
 };
 use iota_storage::key_value_store::{
     KVStoreTransactionData, TransactionKeyValueStore, TransactionKeyValueStoreTrait,
@@ -81,6 +81,16 @@ pub trait StateRead: Send + Sync {
         cursor: Option<ObjectId>,
         limit: usize,
     ) -> StateReadResult<Vec<(ObjectId, Option<DynamicFieldInfo>)>>;
+
+    /// The ids of the `SmartAccount`s the public key whose id is `key_id` is
+    /// attached to, from the RPC index: at most `limit`, in object-id order,
+    /// starting after `cursor`.
+    fn get_smart_accounts(
+        &self,
+        key_id: Digest,
+        cursor: Option<ObjectId>,
+        limit: usize,
+    ) -> StateReadResult<Vec<ObjectId>>;
 
     /// The objects of `owner`'s first `limit` dynamic fields, each read once;
     /// `None` for a field whose object is gone.
@@ -292,6 +302,38 @@ impl StateRead for AuthorityState {
         limit: usize,
     ) -> StateReadResult<Vec<(ObjectId, Option<DynamicFieldInfo>)>> {
         Ok(self.get_dynamic_fields(owner, cursor, limit)?)
+    }
+
+    fn get_smart_accounts(
+        &self,
+        key_id: Digest,
+        cursor: Option<ObjectId>,
+        limit: usize,
+    ) -> StateReadResult<Vec<ObjectId>> {
+        let indexes = self
+            .rpc_indexes_store
+            .as_ref()
+            .ok_or(IotaError::IndexStoreNotAvailable)?;
+        let key_id = key_id.into_bytes();
+
+        // A row can briefly outlive a key rotation or detach: the index trails
+        // the node's executed checkpoints by at most the checkpoint being
+        // committed, so right after a rotation a row names the account for about
+        // one checkpoint before it is removed. That lag is within this API's
+        // contract and self-corrects on the next request, and a wallet re-reads
+        // each returned account anyway, so the rows are listed as the index
+        // holds them, matching gRPC `ListSmartAccountsByKey`.
+        let mut accounts = Vec::with_capacity(limit);
+        for result in indexes
+            .account_key_iter_by_id(key_id, cursor)
+            .map_err(IotaError::from)?
+        {
+            accounts.push(result.map_err(IotaError::from)?);
+            if accounts.len() >= limit {
+                break;
+            }
+        }
+        Ok(accounts)
     }
 
     fn get_dynamic_field_objects(

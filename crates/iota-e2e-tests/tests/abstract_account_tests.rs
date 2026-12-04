@@ -19,10 +19,12 @@ use std::{net::SocketAddr, str::FromStr};
 use fastcrypto::{
     ed25519::Ed25519Signature,
     encoding::{Encoding, Hex},
+    hash::HashFunction,
     traits::Authenticator,
 };
 use iota_config::transaction_deny_config::TransactionDenyConfigBuilder;
 use iota_core::authority_client::validator::ValidatorAPI;
+use iota_json_rpc_api::IndexerApiClient;
 use iota_json_rpc_types::{DryRunTransactionBlockResponse, IotaTransactionBlockEffectsAPI};
 use iota_keys::keystore::AccountKeystore;
 use iota_macros::sim_test;
@@ -8709,25 +8711,34 @@ fn abstract_account_from_all_changed_objects(
 // --- Built-in authenticator utilities --------------
 // ---------------------------------------------------
 
-/// Waits until the fullnode's `ListSmartAccountsByKey` lists exactly `expected` for
-/// `public_key`. The index follows the fullnode's executed checkpoints, so it
-/// can lag a transaction the test just executed.
+/// Waits until the fullnode lists exactly `expected` for `public_key`, both
+/// through gRPC `ListSmartAccountsByKey` and through JSON-RPC
+/// `iotax_getSmartAccounts`. The index follows the fullnode's executed
+/// checkpoints, so it can lag a transaction the test just executed.
 async fn wait_for_smart_accounts_by_key(
     test_cluster: &TestCluster,
     public_key: &iota_sdk_types::PublicKey,
     expected: &[ObjectId],
 ) {
-    let client = test_cluster.grpc_client();
+    let grpc_client = test_cluster.grpc_client();
+    let key_id = smart_account_key_id(public_key);
     let mut listed = Vec::new();
+    let mut listed_by_json_rpc = Vec::new();
     let found = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         loop {
-            listed = client
+            listed = grpc_client
                 .smart_account_ids_by_key(public_key)
                 .collect(100)
                 .await
                 .expect("ListSmartAccountsByKey must succeed")
                 .into_inner();
-            if listed == expected {
+            listed_by_json_rpc = test_cluster
+                .rpc_client()
+                .get_smart_accounts(key_id, None, Some(100))
+                .await
+                .expect("iotax_getSmartAccounts must succeed")
+                .data;
+            if listed == expected && listed_by_json_rpc == expected {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -8736,8 +8747,18 @@ async fn wait_for_smart_accounts_by_key(
     .await;
     assert!(
         found.is_ok(),
-        "ListSmartAccountsByKey listed {listed:?}, expected {expected:?}"
+        "ListSmartAccountsByKey listed {listed:?} and iotax_getSmartAccounts listed \
+         {listed_by_json_rpc:?}, expected {expected:?}"
     );
+}
+
+/// The `key_id` that `iotax_getSmartAccounts` takes for `public_key`: the
+/// Blake2b-256 hash of the scheme flag followed by the raw key bytes.
+fn smart_account_key_id(public_key: &iota_sdk_types::PublicKey) -> iota_sdk_types::Digest {
+    let mut hasher = iota_types::crypto::DefaultHash::default();
+    hasher.update([public_key.scheme().to_u8()]);
+    hasher.update(public_key.as_ref());
+    iota_sdk_types::Digest::new(hasher.finalize().digest)
 }
 
 /// Sign `tx_data` with the intent message using `kp` and wrap the resulting
