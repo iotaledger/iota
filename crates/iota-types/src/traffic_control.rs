@@ -86,6 +86,20 @@ pub struct TrafficControlReconfigParams {
     /// forwarders and the users that they name. On a validator this also
     /// refuses the other nodes that send it requests.
     pub default_action: Option<DefaultAction>,
+    /// Sets `response-items-threshold` of the spam policy. Also turns the
+    /// limit on, unless `response_items_enabled` is `false`. Refused for a
+    /// spam policy other than `freq-threshold`, and on a validator. In an
+    /// answer, the threshold, also while the limit is off.
+    pub response_items_threshold: Option<u64>,
+    /// Turns the response-item limit of the spam policy on or off. Off keeps
+    /// the threshold. Refused when the limit has no threshold to turn on.
+    /// `true` is refused on a validator. In an answer, whether the limit is
+    /// on; `None` for a spam policy other than `freq-threshold`.
+    pub response_items_enabled: Option<bool>,
+    /// As `response_items_threshold`, for `rendered-fields-threshold`.
+    pub rendered_fields_threshold: Option<u64>,
+    /// As `response_items_enabled`, for the rendered-field limit.
+    pub rendered_fields_enabled: Option<bool>,
 }
 
 /// What the default action `deny`, set at runtime, refuses. The admin API
@@ -225,6 +239,21 @@ pub struct FreqThresholdConfig {
     /// deprecated, but the node continues to accept it.
     #[serde(default = "default_burst_secs", alias = "window-size-secs")]
     pub burst_secs: u64,
+    /// Sustained response items per second allowed from a single direct
+    /// client: the items, such as objects or transactions, that the node
+    /// returns to it. Absent, the limit is off. Only `spam-policy-type` takes
+    /// it: the node does not start with it under `error-policy-type`. The
+    /// node charges only the requests that `spam-sample-rate` samples, as for
+    /// `client-threshold`. The burst is `burst-secs` of this rate, and one
+    /// charge above the whole burst blocks the client at once. Zero blocks
+    /// every client that gets an item; values above 10^9 are clamped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_items_threshold: Option<u64>,
+    /// Sustained rendered fields per second allowed from a single direct
+    /// client: the fields that the node renders for it, such as the JSON or
+    /// the Display of an object. Otherwise as `response-items-threshold`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered_fields_threshold: Option<u64>,
     /// Whether the config holds `update-interval-secs`, a key that earlier
     /// versions read. The node ignores it, and does not write it back.
     #[serde(
@@ -269,6 +298,8 @@ impl Default for FreqThresholdConfig {
             client_threshold: default_client_threshold(),
             proxied_client_threshold: default_proxied_client_threshold(),
             burst_secs: default_burst_secs(),
+            response_items_threshold: None,
+            rendered_fields_threshold: None,
             removed_update_interval_secs_present: false,
             removed_sketch_capacity_present: false,
             removed_sketch_probability_present: false,
@@ -348,12 +379,16 @@ pub enum PolicyType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BlockReason {
-    /// The client exceeded the limit of the spam policy.
+    /// The client exceeded the request limit of the spam policy.
     Spam,
     /// The client exceeded the limit of the error policy.
     Error,
     /// An operator blocked the client through the admin API.
     Manual,
+    /// The client exceeded the response-item limit of the spam policy.
+    ResponseItems,
+    /// The client exceeded the rendered-field limit of the spam policy.
+    RenderedFields,
     /// A reason that a later version of the node gives, which this version
     /// does not know. The node never gives it.
     #[serde(other)]
@@ -366,6 +401,8 @@ impl std::fmt::Display for BlockReason {
             Self::Spam => "spam",
             Self::Error => "error",
             Self::Manual => "manual",
+            Self::ResponseItems => "response-items",
+            Self::RenderedFields => "rendered-fields",
             Self::Unknown => "unknown",
         })
     }
@@ -386,6 +423,17 @@ pub struct TrafficControlStatus {
     /// reached the node through a fullnode, or as both.
     pub blocked_clients: usize,
     pub simulation_gas_limit: Option<SimulationGasLimitStatus>,
+    /// The threshold of the response-item limit of the spam policy, also
+    /// while the limit is off.
+    pub response_items_threshold: Option<u64>,
+    /// Whether the response-item limit of the spam policy is on. `None` for a
+    /// spam policy other than `freq-threshold`, and from a node of an older
+    /// version.
+    pub response_items_enabled: Option<bool>,
+    /// As `response_items_threshold`, for the rendered-field limit.
+    pub rendered_fields_threshold: Option<u64>,
+    /// As `response_items_enabled`, for the rendered-field limit.
+    pub rendered_fields_enabled: Option<bool>,
 }
 
 /// The simulation gas limit in force, as the admin API reports it.
@@ -837,6 +885,68 @@ mod tests {
         assert_eq!(config.access_rules.deny, ["192.0.2.0/24"]);
     }
 
+    /// The names that the operator docs use for the limits on response items
+    /// and rendered fields.
+    #[test]
+    fn the_response_item_and_rendered_field_limits_load_from_their_config_names() {
+        let config: super::PolicyConfig = serde_json::from_str(
+            r#"{"spam-policy-type": {"freq-threshold": {
+                "response-items-threshold": 100,
+                "rendered-fields-threshold": 200
+            }}}"#,
+        )
+        .unwrap();
+        let super::PolicyType::FreqThreshold(spam) = config.spam_policy_type else {
+            panic!("the spam policy rate limits");
+        };
+        assert_eq!(spam.response_items_threshold, Some(100));
+        assert_eq!(spam.rendered_fields_threshold, Some(200));
+
+        let config: super::FreqThresholdConfig =
+            serde_json::from_str(r#"{"client-threshold": 5}"#).unwrap();
+        assert_eq!(config.response_items_threshold, None);
+        assert_eq!(config.rendered_fields_threshold, None);
+    }
+
+    /// A limit that is off has no key in a saved config, so that the node
+    /// loads the config with the limit off, and an older node loads it too.
+    #[test]
+    fn a_saved_config_names_only_the_limits_that_are_on() {
+        let saved = |config: &super::FreqThresholdConfig| serde_json::to_value(config).unwrap();
+        let off = saved(&super::FreqThresholdConfig::default());
+        assert_eq!(off.get("response-items-threshold"), None, "{off}");
+        assert_eq!(off.get("rendered-fields-threshold"), None, "{off}");
+
+        let on = super::FreqThresholdConfig {
+            response_items_threshold: Some(100),
+            rendered_fields_threshold: Some(200),
+            ..Default::default()
+        };
+        let loaded: super::FreqThresholdConfig = serde_json::from_value(saved(&on)).unwrap();
+        assert_eq!(loaded.response_items_threshold, Some(100));
+        assert_eq!(loaded.rendered_fields_threshold, Some(200));
+    }
+
+    /// The block line names a reason as the admin API lists it.
+    #[test]
+    fn each_block_reason_has_one_name_in_the_block_line_and_in_the_listing() {
+        use super::BlockReason;
+        for (reason, name) in [
+            (BlockReason::Spam, "spam"),
+            (BlockReason::Error, "error"),
+            (BlockReason::Manual, "manual"),
+            (BlockReason::ResponseItems, "response-items"),
+            (BlockReason::RenderedFields, "rendered-fields"),
+        ] {
+            assert_eq!(reason.to_string(), name);
+            assert_eq!(serde_json::to_value(reason).unwrap(), name);
+            assert_eq!(
+                serde_json::from_value::<BlockReason>(name.into()).unwrap(),
+                reason
+            );
+        }
+    }
+
     #[test]
     fn the_former_burst_key_still_parses() {
         let config: super::FreqThresholdConfig =
@@ -904,7 +1014,9 @@ mod tests {
                 "spam-policy-type": {"freq-threshold": {
                     "client-threshold": 100,
                     "proxied-client-threshold": 10,
-                    "burst-secs": 30
+                    "burst-secs": 30,
+                    "response-items-threshold": 1000,
+                    "rendered-fields-threshold": 2000
                 }},
                 "error-policy-type": "NoOp",
                 "spam-sample-rate": 0.2,
@@ -921,6 +1033,11 @@ mod tests {
             }"#,
         )
         .unwrap();
+        let super::PolicyType::FreqThreshold(spam) = &config.spam_policy_type else {
+            panic!("the spam policy rate limits");
+        };
+        assert_eq!(spam.response_items_threshold, Some(1000));
+        assert_eq!(spam.rendered_fields_threshold, Some(2000));
         assert_eq!(config.access_rules.allow, ["10.0.0.1"]);
         assert_eq!(config.access_rules.forwarders, ["10.0.0.2"]);
         assert_eq!(config.ipv6_prefix_len, 64);

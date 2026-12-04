@@ -2542,8 +2542,9 @@ impl AuthorityState {
     ///
     /// # Errors
     ///
-    /// `InvalidAdminRequest` when traffic control is off on this node, or when
-    /// a value of `params` is out of range.
+    /// `InvalidAdminRequest` when traffic control is off on this node, when
+    /// a value of `params` is out of range, or when a validator gets a setting
+    /// that only a fullnode takes.
     pub async fn reconfigure_traffic_control(
         &self,
         params: TrafficControlReconfigParams,
@@ -2558,8 +2559,36 @@ impl AuthorityState {
                     .to_string(),
             ));
         }
+        if self.config.is_validator()
+            && (params.response_items_threshold.is_some()
+                || params.rendered_fields_threshold.is_some()
+                || params.response_items_enabled == Some(true)
+                || params.rendered_fields_enabled == Some(true))
+        {
+            return Err(IotaError::InvalidAdminRequest(
+                "`response_items_threshold` or `rendered_fields_threshold` is set, or \
+                 `response_items_enabled` or `rendered_fields_enabled` is true, but validators \
+                 serve none of the reads that these limits count; set the limits on a fullnode"
+                    .to_string(),
+            ));
+        }
         self.traffic_controller_for_admin()?
             .admin_reconfigure(params)
+            .map(|settings| self.without_response_limit_state_on_a_validator(settings))
+    }
+
+    /// `settings`, with no on or off state of the response-item and the
+    /// rendered-field limits on a validator, which has no such limits, as for
+    /// a spam policy without them.
+    fn without_response_limit_state_on_a_validator(
+        &self,
+        mut settings: TrafficControlReconfigParams,
+    ) -> TrafficControlReconfigParams {
+        if self.config.is_validator() {
+            settings.response_items_enabled = None;
+            settings.rendered_fields_enabled = None;
+        }
+        settings
     }
 
     /// The traffic control settings in force.
@@ -2568,7 +2597,13 @@ impl AuthorityState {
     ///
     /// `InvalidAdminRequest` when traffic control is off on this node.
     pub fn traffic_control_status(&self) -> IotaResult<TrafficControlStatus> {
-        Ok(self.traffic_controller_for_admin()?.status())
+        let mut status = self.traffic_controller_for_admin()?.status();
+        // A validator has no response limits, so it gives no on or off state.
+        if self.config.is_validator() {
+            status.response_items_enabled = None;
+            status.rendered_fields_enabled = None;
+        }
+        Ok(status)
     }
 
     /// Whether traffic control runs in dry run, in which case the node serves
@@ -2650,7 +2685,8 @@ impl AuthorityState {
     ///
     /// `InvalidAdminRequest` when traffic control is off on this node.
     pub fn traffic_control_settings(&self) -> IotaResult<TrafficControlReconfigParams> {
-        Ok(self.traffic_controller_for_admin()?.get_current_state())
+        let settings = self.traffic_controller_for_admin()?.get_current_state();
+        Ok(self.without_response_limit_state_on_a_validator(settings))
     }
 
     /// The clients that traffic control refuses, at most `limit` of them.
