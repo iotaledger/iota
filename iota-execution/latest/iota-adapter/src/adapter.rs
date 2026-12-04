@@ -86,6 +86,7 @@ mod checked {
                     .rethrow_serialization_type_layout_errors(),
                 max_type_to_layout_nodes: protocol_config.max_type_to_layout_nodes_as_option(),
                 variant_nodes: protocol_config.variant_nodes(),
+                type_layout_cache_v2: protocol_config.type_layout_cache_v2(),
             },
         )
         .map_err(|_| IotaError::ExecutionInvariantViolation)

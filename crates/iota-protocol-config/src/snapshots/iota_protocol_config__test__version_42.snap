@@ -92,6 +92,7 @@ feature_flags:
   refuted_attestation_charges_nobody: true
   secp256r1_strict_public_keys: true
   meter_packages_of_attested_transactions: true
+  type_layout_cache_v2: true
 max_tx_size_bytes: 131072
 max_input_objects: 2048
 max_size_written_objects: 5000000
@@ -427,3 +428,4 @@ claim_account_storage_bytes_bound: 2000
 object_runtime_max_loaded_child_value_size: 5000000
 max_generic_instantiation_type_nodes_per_function: 10000
 max_generic_instantiation_type_nodes_per_module: 500000
+bcs_per_input_abstract_unit_cost: 20

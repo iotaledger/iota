@@ -334,6 +334,7 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             Post-consensus validation meters the packages an attested
 //             transaction publishes, as it does for an unattested one, in
 //             devnet and testnet.
+//             Charge bcs::to_bytes for the size of its input.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -956,6 +957,10 @@ struct FeatureFlags {
     // `enable_validator_attestation`.
     #[serde(skip_serializing_if = "is_false")]
     meter_packages_of_attested_transactions: bool,
+
+    // Rework type layout cache to version 2.
+    #[serde(skip_serializing_if = "is_false")]
+    type_layout_cache_v2: bool,
 }
 
 fn is_true(b: &bool) -> bool {
@@ -2031,6 +2036,10 @@ pub struct ProtocolConfig {
 
     /// Maximum number of "type nodes" that can be instantiated in a module.
     max_generic_instantiation_type_nodes_per_module: Option<u64>,
+
+    // Cost param for the Move native function `bcs::to_bytes<T>(&T): vector<u8>`, per abstract
+    // unit of the input.
+    bcs_per_input_abstract_unit_cost: Option<u64>,
 }
 
 // feature flags
@@ -2738,6 +2747,10 @@ impl ProtocolConfig {
 
     pub fn meter_packages_of_attested_transactions(&self) -> bool {
         self.feature_flags.meter_packages_of_attested_transactions
+    }
+
+    pub fn type_layout_cache_v2(&self) -> bool {
+        self.feature_flags.type_layout_cache_v2
     }
 }
 
@@ -3531,6 +3544,8 @@ impl ProtocolConfig {
             object_runtime_max_loaded_child_value_size: None,
             max_generic_instantiation_type_nodes_per_function: None,
             max_generic_instantiation_type_nodes_per_module: None,
+
+            bcs_per_input_abstract_unit_cost: None,
 
             // When adding a new constant, set it to None in the earliest version, like this:
             // new_constant: None,
@@ -4486,6 +4501,11 @@ impl ProtocolConfig {
                     // Reject secp256r1 public keys in the SEC1 compact
                     // encoding.
                     cfg.feature_flags.secp256r1_strict_public_keys = true;
+
+                    // Charge bcs::to_bytes for the size of its input.
+                    cfg.bcs_per_input_abstract_unit_cost = Some(20);
+
+                    cfg.feature_flags.type_layout_cache_v2 = true;
                 }
                 // Use this template when making changes:
                 //

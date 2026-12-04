@@ -1383,6 +1383,7 @@
                 "select_committee_supporting_next_epoch_version": true,
                 "separate_gas_price_feedback_mechanism_for_randomness": true,
                 "track_non_committee_eligible_validators": true,
+                "type_layout_cache_v2": true,
                 "uncompressed_g1_group_elements": true,
                 "validate_identifier_inputs": true,
                 "validate_input_object_versions": true,
@@ -1454,6 +1455,9 @@
                 },
                 "bcs_per_byte_serialized_cost": {
                   "u64": "2"
+                },
+                "bcs_per_input_abstract_unit_cost": {
+                  "u64": "20"
                 },
                 "binary_address_identifiers": {
                   "u16": "100"
