@@ -641,6 +641,12 @@ pub struct TxProcessingArgs {
     /// directory. Requires --local.
     #[arg(long, value_name = "PATH", requires = "local", require_equals = true)]
     pub gas_profile: Option<Option<PathBuf>>,
+    /// Write a Move execution trace of the local run, with the disassembled
+    /// bytecode of the packages it loaded, to the directory <DIR>, or by
+    /// default to `trace_<DIGEST>` in the current directory. Open its
+    /// `trace.json.zst` with the Move trace debugger. Requires --local.
+    #[arg(long, value_name = "DIR", requires = "local", require_equals = true)]
+    pub trace: Option<Option<PathBuf>>,
     /// Instead of executing the transaction, serialize the bcs bytes of the
     /// unsigned transaction data (Transaction) using base64 encoding,
     /// and print out the string <TX_BYTES>. The string can be used to
@@ -3322,6 +3328,7 @@ pub(crate) async fn dry_run_or_execute_or_serialize(
         dev_inspect,
         local,
         gas_profile,
+        trace,
         serialize_unsigned_transaction,
         serialize_signed_transaction,
         sender,
@@ -3335,13 +3342,18 @@ pub(crate) async fn dry_run_or_execute_or_serialize(
         !serialize_unsigned_transaction || !serialize_signed_transaction,
         "Cannot specify both flags: --serialize-unsigned-transaction and --serialize-signed-transaction."
     );
-    if gas_profile.is_some() {
-        ensure!(local, "--gas-profile requires --local");
-        ensure!(
-            cfg!(feature = "tracing"),
-            "The --gas-profile flag is only supported in builds with the `tracing` feature enabled. \
-            Please build the IOTA CLI from source with `--features tracing` to use this flag."
-        );
+    for (flag, set) in [
+        ("--gas-profile", gas_profile.is_some()),
+        ("--trace", trace.is_some()),
+    ] {
+        if set {
+            ensure!(local, "{flag} requires --local");
+            ensure!(
+                cfg!(feature = "tracing"),
+                "The {flag} flag is only supported in builds with the `tracing` feature enabled. \
+                Please build the IOTA CLI from source with `--features tracing` to use this flag."
+            );
+        }
     }
     let signer = sender.unwrap_or(signer);
 
@@ -3364,6 +3376,7 @@ pub(crate) async fn dry_run_or_execute_or_serialize(
             gas_payment,
             gas_sponsor,
             gas_profile,
+            trace,
         )
         .await;
     }
@@ -3378,6 +3391,7 @@ pub(crate) async fn dry_run_or_execute_or_serialize(
             gas_payment,
             gas_sponsor,
             gas_profile,
+            trace,
         )
         .await?;
         warn_if_budget_took_the_gas_coins(&result, gas_budget, takes_from_given_gas_coins);

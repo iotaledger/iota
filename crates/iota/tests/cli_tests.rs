@@ -5296,6 +5296,40 @@ async fn test_local_dry_run_writes_gas_profile() -> Result<(), anyhow::Error> {
     Ok(())
 }
 
+#[cfg(all(feature = "tracing", not(msim)))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_local_dev_inspect_writes_trace() -> Result<(), anyhow::Error> {
+    let (mut test_cluster, _, _, _, _, _) = test_cluster_helper().await;
+    let dir = TempDir::new()?;
+
+    move_call(
+        ObjectId::STD,
+        "hash",
+        "sha3_256",
+        vec![IotaJsonValue::from_str("0x616263")?],
+        vec![],
+        GasDataArgs::default(),
+        TxProcessingArgs {
+            trace: Some(Some(dir.path().to_owned())),
+            ..dev_inspect(true)
+        },
+    )
+    .execute(&mut test_cluster.wallet)
+    .await?;
+
+    assert!(!std::fs::read(dir.path().join("trace.json.zst"))?.is_empty());
+    let module = dir
+        .path()
+        .join("bytecode")
+        .join(ObjectId::STD.to_string())
+        .join("hash");
+    assert!(module.with_extension("mvb").exists());
+    let bytecode_map: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(module.with_extension("json"))?)?;
+    assert_eq!(bytecode_map["module_name"][1], "hash");
+    Ok(())
+}
+
 #[test]
 fn local_requires_a_simulation_mode() {
     use clap::{Parser, error::ErrorKind};

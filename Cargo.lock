@@ -5792,6 +5792,7 @@ dependencies = [
  "move-command-line-common",
  "move-compiler",
  "move-core-types",
+ "move-disassembler",
  "move-ir-types",
  "move-package",
  "move-symbol-pool",

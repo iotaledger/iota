@@ -303,6 +303,7 @@ impl PTB {
             dev_inspect: program_metadata.dev_inspect_set,
             local: program_metadata.local_set,
             gas_profile: None,
+            trace: None,
             serialize_unsigned_transaction: program_metadata.serialize_unsigned_set,
             serialize_signed_transaction: program_metadata.serialize_signed_set,
             sender: program_metadata
