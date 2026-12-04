@@ -161,6 +161,9 @@ pub struct Limits {
     pub max_query_nodes: u32,
     /// Maximum number of output nodes allowed in the response.
     pub max_output_nodes: u32,
+    /// Maximum number of introspection fields and list items allowed in the
+    /// response.
+    pub max_introspection_output_nodes: u32,
     /// Maximum size in bytes allowed for the `txBytes` and `signatures` fields
     /// of a GraphQL mutation request in the `executeTransactionBlock` node,
     /// and for the `txBytes` of a `dryRunTransactionBlock` node.
@@ -346,6 +349,15 @@ impl ServiceConfig {
     /// level, for a total of 210 nodes.
     pub async fn max_output_nodes(&self) -> Result<i32> {
         try_into_int(self.limits.max_output_nodes).extend()
+    }
+
+    /// The maximum number of introspection fields and list items in a GraphQL
+    /// response.
+    ///
+    /// The service counts each field and each list item of `__schema` and
+    /// `__type` as it resolves them, and fails the request above this limit.
+    pub async fn max_introspection_output_nodes(&self) -> Result<i32> {
+        try_into_int(self.limits.max_introspection_output_nodes).extend()
     }
 
     /// Maximum estimated cost of a database query used to serve a GraphQL
@@ -585,6 +597,7 @@ impl Default for Limits {
             max_query_depth: 20,
             max_query_nodes: 300,
             max_output_nodes: 100_000,
+            max_introspection_output_nodes: 25_000,
             max_query_payload_size: 5_000,
             max_db_query_cost: 20_000,
             default_page_size: DEFAULT_PAGE_SIZE,
@@ -669,6 +682,7 @@ mod tests {
                 max-query-depth = 100
                 max-query-nodes = 300
                 max-output-nodes = 200000
+                max-introspection-output-nodes = 50000
                 max-tx-payload-size = 174763
                 max-query-payload-size = 2000
                 max-db-query-cost = 50
@@ -693,6 +707,7 @@ mod tests {
                 max_query_depth: 100,
                 max_query_nodes: 300,
                 max_output_nodes: 200000,
+                max_introspection_output_nodes: 50000,
                 max_tx_payload_size: 174763,
                 max_query_payload_size: 2000,
                 max_db_query_cost: 50,
@@ -760,6 +775,7 @@ mod tests {
                 max-query-depth = 42
                 max-query-nodes = 320
                 max-output-nodes = 200000
+                max-introspection-output-nodes = 40000
                 max-tx-payload-size = 181017
                 max-query-payload-size = 200
                 max-db-query-cost = 20
@@ -787,6 +803,7 @@ mod tests {
                 max_query_depth: 42,
                 max_query_nodes: 320,
                 max_output_nodes: 200000,
+                max_introspection_output_nodes: 40000,
                 max_tx_payload_size: 181017,
                 max_query_payload_size: 200,
                 max_db_query_cost: 20,

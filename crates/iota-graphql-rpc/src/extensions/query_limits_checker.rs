@@ -6,16 +6,21 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     mem,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Instant,
 };
 
 use async_graphql::{
     Name, Pos, Positioned, Response, ServerError, ServerResult, Variables,
-    extensions::{Extension, ExtensionContext, ExtensionFactory, NextParseQuery, NextRequest},
+    extensions::{
+        Extension, ExtensionContext, ExtensionFactory, NextParseQuery, NextRequest, NextResolve,
+        ResolveInfo,
+    },
     parser::types::{
-        DocumentOperations, ExecutableDocument, Field, FragmentDefinition, OperationDefinition,
-        Selection,
+        ExecutableDocument, Field, FragmentDefinition, OperationDefinition, Selection,
     },
     value,
 };
@@ -51,6 +56,9 @@ pub(crate) struct QueryLimitsChecker;
 #[derive(Debug, Default)]
 struct QueryLimitsCheckerExt {
     usage: Mutex<Option<Usage>>,
+    /// The number of introspection fields and list items that the request
+    /// resolved so far.
+    introspection_output_nodes: AtomicU32,
 }
 
 /// Only display usage information if this header was in the request.
@@ -90,6 +98,17 @@ impl<'a> Reporter<'a> {
             format!(
                 "Estimated output nodes exceeds {}",
                 self.limits.max_output_nodes
+            ),
+        )
+    }
+
+    /// Error returned if the output of introspection fields exceeds the limit.
+    fn introspection_output_node_error(&self) -> ServerError {
+        self.graphql_error(
+            code::BAD_USER_INPUT,
+            format!(
+                "Introspection output has over {} nodes",
+                self.limits.max_introspection_output_nodes
             ),
         )
     }
@@ -774,9 +793,7 @@ impl Usage {
 
 impl ExtensionFactory for QueryLimitsChecker {
     fn create(&self) -> Arc<dyn Extension> {
-        Arc::new(QueryLimitsCheckerExt {
-            usage: Mutex::new(None),
-        })
+        Arc::new(QueryLimitsCheckerExt::default())
     }
 }
 
@@ -818,19 +835,6 @@ impl Extension for QueryLimitsCheckerExt {
         // Document layout of the query
         let doc = next.run(ctx, query, variables).await?;
 
-        // If the query is pure introspection, we don't need to check the limits. Pure
-        // introspection queries are queries that only have one operation with
-        // one field and that field is a `__schema` query
-        if let DocumentOperations::Single(op) = &doc.operations {
-            if let [field] = &op.node.selection_set.node.items[..] {
-                if let Selection::Field(f) = &field.node {
-                    if f.node.name.node == "__schema" {
-                        return Ok(doc);
-                    }
-                }
-            }
-        }
-
         let mut traversal =
             LimitsTraversal::new(*payload_size, &reporter, &doc.fragments, variables);
         let res = traversal.check_document(&doc);
@@ -845,5 +849,37 @@ impl Extension for QueryLimitsCheckerExt {
 
             doc
         })
+    }
+
+    /// Counts the introspection fields and list items that the request
+    /// resolves.
+    ///
+    /// The output estimate in `parse_query` counts a list that is not a
+    /// connection as one node, and introspection lists such as `types` and
+    /// `fields` can nest without limit. Thus the size of introspection output
+    /// is checked as the request resolves it.
+    ///
+    /// # Errors
+    ///
+    /// Fails with a `BAD_USER_INPUT` error if the count of introspection fields
+    /// and list items exceeds `max_introspection_output_nodes`.
+    async fn resolve(
+        &self,
+        ctx: &ExtensionContext<'_>,
+        info: ResolveInfo<'_>,
+        next: NextResolve<'_>,
+    ) -> ServerResult<Option<ConstValue>> {
+        if info.is_for_introspection {
+            let config: &ServiceConfig = ctx.data_unchecked();
+            let nodes = self
+                .introspection_output_nodes
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            if nodes > config.limits.max_introspection_output_nodes {
+                return Err(Reporter::new(ctx).introspection_output_node_error());
+            }
+        }
+
+        next.run(ctx, info).await
     }
 }
