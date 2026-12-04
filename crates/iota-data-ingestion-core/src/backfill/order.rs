@@ -21,43 +21,55 @@ impl IngestionOrder {
     pub(crate) fn is_descending(&self) -> bool {
         matches!(self, Self::Descending)
     }
-
-    /// Returns the checkpoint at `index` of `range` in this order.
-    pub(crate) fn nth(
-        self,
-        range: &RangeInclusive<CheckpointSequenceNumber>,
-        index: u64,
-    ) -> Option<CheckpointSequenceNumber> {
-        match self {
-            Self::Ascending => range.clone().nth(index as usize),
-            Self::Descending => range.clone().nth_back(index as usize),
-        }
-    }
-
-    /// Returns the first and the last checkpoint of `range` in this order.
-    pub(crate) fn first_and_last(
-        self,
-        range: &RangeInclusive<CheckpointSequenceNumber>,
-    ) -> (CheckpointSequenceNumber, CheckpointSequenceNumber) {
-        match self {
-            Self::Ascending => (*range.start(), *range.end()),
-            Self::Descending => (*range.end(), *range.start()),
-        }
-    }
 }
 
-/// The checkpoints a store still has to return, in ingestion order.
+/// The checkpoints of a backfill in ingestion order, and the ones a store still has to
+/// return.
 pub(crate) struct ExpectedCheckpoints {
+    range: RangeInclusive<CheckpointSequenceNumber>,
     remaining: RangeInclusive<CheckpointSequenceNumber>,
     order: IngestionOrder,
 }
 
 impl ExpectedCheckpoints {
     pub(crate) fn new(
-        remaining: RangeInclusive<CheckpointSequenceNumber>,
+        range: RangeInclusive<CheckpointSequenceNumber>,
         order: IngestionOrder,
     ) -> Self {
-        Self { remaining, order }
+        Self {
+            remaining: range.clone(),
+            range,
+            order,
+        }
+    }
+
+    /// Returns the first checkpoint in ingestion order.
+    pub(crate) fn first(&self) -> CheckpointSequenceNumber {
+        match self.order {
+            IngestionOrder::Ascending => *self.range.start(),
+            IngestionOrder::Descending => *self.range.end(),
+        }
+    }
+
+    /// Returns the last checkpoint in ingestion order.
+    pub(crate) fn last(&self) -> CheckpointSequenceNumber {
+        match self.order {
+            IngestionOrder::Ascending => *self.range.end(),
+            IngestionOrder::Descending => *self.range.start(),
+        }
+    }
+
+    /// Returns the number of checkpoints in the whole range.
+    pub(crate) fn total(&self) -> u64 {
+        self.first().abs_diff(self.last()) + 1
+    }
+
+    /// Returns the checkpoint at `index` in ingestion order.
+    pub(crate) fn nth(&self, index: u64) -> Option<CheckpointSequenceNumber> {
+        match self.order {
+            IngestionOrder::Ascending => self.range.clone().nth(index as usize),
+            IngestionOrder::Descending => self.range.clone().nth_back(index as usize),
+        }
     }
 
     /// Checks that `sequence_number` is the checkpoint that has to come next, and moves on.

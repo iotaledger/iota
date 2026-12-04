@@ -198,17 +198,15 @@ impl<W: Worker + 'static> BackfillExecutor<W> {
             token,
         } = self;
 
-        let order = options.order;
+        let mut expected = ExpectedCheckpoints::new(range.clone(), options.order);
         let Some(checkpoints) = token
-            .run_until_cancelled(source.checkpoints(range.clone(), order))
+            .run_until_cancelled(source.checkpoints(range.clone(), options.order))
             .await
         else {
             info!("backfill of {range:?} was cancelled before any checkpoint was processed");
             return Ok(None);
         };
         let mut checkpoints = checkpoints?;
-        let (first, last) = order.first_and_last(&range);
-        let total_checkpoints_to_ingest = first.abs_diff(last) + 1;
 
         // A failed retry cancels its token. A child token leaves the caller's token alone.
         let caller_token = token;
@@ -216,12 +214,15 @@ impl<W: Worker + 'static> BackfillExecutor<W> {
         let (checkpoint_sender, checkpoint_receiver) = mpsc::channel(MAX_CHECKPOINTS_IN_PROGRESS);
         let (status_sender, mut status_receiver) = mpsc::channel(MAX_CHECKPOINTS_IN_PROGRESS);
         // The pool reports how many checkpoints of the range are done.
-        let pool =
-            pool.run_in_backfill_mode(first, checkpoint_receiver, status_sender, token.clone());
+        let pool = pool.run_in_backfill_mode(
+            expected.first(),
+            checkpoint_receiver,
+            status_sender,
+            token.clone(),
+        );
         let pool_handle = spawn_monitored_task!(pool)
             .inspect_err(|err| error!("backfill worker pool panicked: {err}"));
 
-        let mut expected = ExpectedCheckpoints::new(range.clone(), order);
         let mut sent = 0;
         let mut processed = 0;
         let mut relay_error = None;
@@ -231,7 +232,7 @@ impl<W: Worker + 'static> BackfillExecutor<W> {
                     let Some(status) = status else { break };
                     if let WorkerPoolStatus::Running((_, reported)) = status {
                         processed = reported;
-                        if processed >= total_checkpoints_to_ingest {
+                        if processed >= expected.total() {
                             token.cancel();
                         }
                     }
@@ -263,14 +264,14 @@ impl<W: Worker + 'static> BackfillExecutor<W> {
             return Err(err);
         }
         // The first checkpoint that is not processed. There is none when the range is done.
-        let Some(next) = order.nth(&range, processed) else {
-            return Ok(Some(last));
+        let Some(next) = expected.nth(processed) else {
+            return Ok(Some(expected.last()));
         };
         if caller_token.is_cancelled() {
             info!("backfill of {range:?} was cancelled before checkpoint {next} was processed");
             return Ok(processed
                 .checked_sub(1)
-                .and_then(|index| order.nth(&range, index)));
+                .and_then(|index| expected.nth(index)));
         }
         // No relay error and no cancel, so a worker or the reducer exhausted its retries.
         Err(IngestionError::Shutdown {
