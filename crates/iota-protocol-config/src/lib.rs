@@ -4424,6 +4424,10 @@ impl ProtocolConfig {
                         cfg.pcool_deterministic_validation_horizon_distance = Some(4);
                         cfg.deny_rule_update_max_entries_per_tx = Some(1000);
 
+                        // A programmable transaction may carry a transaction
+                        // dependency input.
+                        cfg.feature_flags.enable_transaction_dependencies = true;
+
                         // Validators attest the user transactions they propose,
                         // and the checkpoint summary certifies the verdicts.
                         cfg.feature_flags.enable_validator_attestation = true;
