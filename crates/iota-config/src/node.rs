@@ -938,12 +938,23 @@ impl NodeConfig {
     /// start and ignore part of the config.
     pub fn validate(&self) -> Result<()> {
         // The settings a validator must not carry: it never starts the gRPC
-        // server, and snapshot publication is a fullnode role.
+        // server, it serves no simulations, and snapshot publication is a
+        // fullnode role.
         if self.is_validator() {
             if self.enable_grpc_api {
                 anyhow::bail!(
                     "`enable-grpc-api` is set, but validators do not expose the gRPC API; turn \
                      it off, or move the API to a fullnode"
+                );
+            }
+            if self
+                .policy_config
+                .as_ref()
+                .is_some_and(|policy_config| policy_config.simulation_gas_limit.is_some())
+            {
+                anyhow::bail!(
+                    "`policy-config.simulation-gas-limit` is set, but validators serve no \
+                     simulations; remove it, or move the limit to a fullnode"
                 );
             }
             if self
@@ -2279,6 +2290,55 @@ mod tests {
         config.consensus_config = Some(consensus_config());
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("snapshot upload"), "{err}");
+    }
+
+    /// A validator serves no simulations, so a simulation gas limit in its
+    /// config would load and never apply.
+    #[test]
+    fn validate_rejects_a_simulation_gas_limit_on_a_validator() {
+        let mut config = template_config();
+        config.consensus_config = Some(consensus_config());
+        config.policy_config = Some(serde_yaml::from_str("dry-run: false").unwrap());
+        config.validate().unwrap();
+
+        config.policy_config = Some(
+            serde_yaml::from_str(
+                "simulation-gas-limit:\n  gas-per-sec: 1000000\n  burst-gas: 20000000",
+            )
+            .unwrap(),
+        );
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("`policy-config.simulation-gas-limit`"),
+            "{err}"
+        );
+
+        // The same config is valid for a fullnode.
+        config.consensus_config = None;
+        config.validate().unwrap();
+    }
+
+    /// The node reads its config file as YAML. A key that the simulation gas
+    /// limit does not know stops the node at start.
+    #[test]
+    fn an_unknown_simulation_gas_limit_key_fails_to_load_and_names_it() {
+        let load = |extra_line: &str| {
+            serde_yaml::from_str::<NodeConfig>(&format!(
+                "{TEMPLATE}\npolicy-config:\n  simulation-gas-limit:\n    gas-per-sec: 1000000\n    \
+                 burst-gas: 20000000\n{extra_line}"
+            ))
+        };
+        let simulation_gas_limit = load("")
+            .unwrap()
+            .policy_config
+            .unwrap()
+            .simulation_gas_limit
+            .unwrap();
+        assert_eq!(simulation_gas_limit.gas_per_sec, 1_000_000);
+        assert_eq!(simulation_gas_limit.burst_gas, 20_000_000);
+
+        let error = load("    max-simulations: 4\n").unwrap_err().to_string();
+        assert!(error.contains("unknown field `max-simulations`"), "{error}");
     }
 
     #[test]

@@ -6,7 +6,10 @@ mod simulate;
 mod transaction;
 mod view;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use futures::stream::{FuturesUnordered, StreamExt as _};
 use iota_grpc_types::{
@@ -27,6 +30,7 @@ use iota_grpc_types::{
 };
 use iota_node_transaction_builder::NodeTransactionBuilderLedgerClient;
 use iota_sdk_types::TransactionDigest;
+use iota_traffic_controller::SimulationGasReservation;
 use iota_types::{
     effects::TransactionEffectsAPI,
     error::IotaError,
@@ -142,16 +146,40 @@ impl grpc_tx_service::transaction_execution_service_server::TransactionExecution
 
 /// Simulates `transaction` on the blocking thread pool, as a simulation can
 /// run long enough to stall the requests that share a serving thread with it.
+/// Refused with `RESOURCE_EXHAUSTED` while the client of `tally_handle` is over
+/// its simulation gas limit. The refusal does not count as a client error.
 /// When the returned future is dropped, a simulation that waits for a thread
-/// of the pool does not start. A running simulation runs to its end.
+/// of the pool does not start, and gives its reservation back at once. A
+/// running simulation runs to its end.
 async fn run_simulation(
     executor: &Arc<dyn TransactionExecutor>,
+    tally_handle: Option<&TallyHandle>,
     transaction: iota_sdk_types::Transaction,
     checks: VmChecks,
 ) -> Result<SimulateTransactionResult, RpcError> {
+    let reservation = ReservationUntilStart::new(match tally_handle {
+        Some(tally_handle) => tally_handle.reserve_simulation_gas()?,
+        None => None,
+    });
+    let start = reservation.start();
     let executor = executor.clone();
     let simulation_task = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
-        executor.simulate_transaction(transaction, checks)
+        let Some(reservation) = start() else {
+            // Nobody reads this: the request ended before the simulation started.
+            return Err(IotaError::Unknown(
+                "the request ended before the simulation started".to_string(),
+            ));
+        };
+        let simulation = executor.simulate_transaction(transaction, checks);
+        // A simulation that returns an error did not execute, so it gets its
+        // whole reservation back when the reservation is dropped.
+        if let (Some(reservation), Ok(simulation)) = (reservation, &simulation) {
+            reservation.settle(
+                simulation.effects.gas_cost_summary().computation_cost,
+                simulation.gas_data.price,
+            );
+        }
+        simulation
     }));
     simulation_task
         .await
@@ -171,6 +199,39 @@ async fn run_simulation(
                 format!("transaction simulation failed: {e}"),
             )
         })
+}
+
+/// Holds the gas reservation of a simulation until the simulation starts on
+/// the blocking pool. Dropped before that, as when the request ends while the
+/// simulation waits for a thread, it drops the reservation, which gives the gas
+/// back at once, and the simulation does not start. A reservation inside the
+/// closure of the task would stay held until a thread takes the aborted task.
+struct ReservationUntilStart(Arc<Mutex<Option<Option<SimulationGasReservation>>>>);
+
+impl ReservationUntilStart {
+    fn new(reservation: Option<SimulationGasReservation>) -> Self {
+        Self(Arc::new(Mutex::new(Some(reservation))))
+    }
+
+    /// The function that the simulation calls when it starts. It returns the
+    /// reservation, or `None` when this was dropped before: the simulation
+    /// then must not run.
+    fn start(&self) -> impl FnOnce() -> Option<Option<SimulationGasReservation>> {
+        let reservation = self.0.clone();
+        move || {
+            reservation
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        }
+    }
+}
+
+impl Drop for ReservationUntilStart {
+    fn drop(&mut self) {
+        let reservation = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        drop(reservation);
+    }
 }
 
 /// Validate that a batch is non-empty and within the size limit.
@@ -787,4 +848,144 @@ async fn execute_single_transaction(
         .map_err(|e| e.with_context("failed to merge executed transaction"))?;
 
     Ok((digest, executed, rebuild_ctx))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeMap,
+        net::{IpAddr, Ipv4Addr},
+        sync::{Mutex, mpsc},
+    };
+
+    use iota_sdk_types::{
+        Address, GasPayment, ProgrammableTransaction, Transaction, TransactionExpiration,
+        TransactionKind, TransactionV1,
+    };
+    use iota_traffic_controller::TrafficController;
+    use iota_types::{
+        messages_checkpoint::CheckpointSequenceNumber,
+        quorum_driver_types::QuorumDriverError,
+        traffic_control::{PolicyConfig, SimulationGasLimitConfig},
+    };
+    use tokio::sync::Notify;
+
+    use super::*;
+
+    /// A `TransactionExecutor` whose first simulation waits until the sender
+    /// of `gate` sends or is dropped. Every simulation fails.
+    struct GatedExecutor {
+        started: Notify,
+        gate: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TransactionExecutor for GatedExecutor {
+        async fn execute_transaction(
+            &self,
+            _request: ExecuteTransactionRequestV1,
+            _skip_certification: bool,
+            _client_addr: Option<std::net::SocketAddr>,
+        ) -> Result<ExecuteTransactionResponseV1, QuorumDriverError> {
+            unreachable!("the test only simulates transactions")
+        }
+
+        fn simulate_transaction(
+            &self,
+            _transaction: Transaction,
+            _checks: VmChecks,
+        ) -> Result<SimulateTransactionResult, IotaError> {
+            self.started.notify_one();
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                // Either a send or a dropped sender opens the gate.
+                let _ = gate.recv();
+            }
+            Err(IotaError::Unknown("test simulations fail".to_string()))
+        }
+
+        async fn wait_for_checkpoint_inclusion(
+            &self,
+            _digests: &[TransactionDigest],
+            _timeout: Duration,
+        ) -> Result<BTreeMap<TransactionDigest, (CheckpointSequenceNumber, u64)>, IotaError>
+        {
+            unreachable!("the test only simulates transactions")
+        }
+    }
+
+    fn transaction() -> Transaction {
+        Transaction::V1(TransactionV1 {
+            kind: TransactionKind::new_programmable(ProgrammableTransaction {
+                inputs: vec![],
+                commands: vec![],
+            }),
+            sender: Address::ZERO,
+            gas_payment: GasPayment {
+                objects: vec![],
+                owner: Address::ZERO,
+                price: 0,
+                budget: 0,
+            },
+            expiration: TransactionExpiration::None,
+        })
+    }
+
+    /// The gas that a simulation reserved is held until the simulation ends,
+    /// also when its request is dropped before.
+    #[tokio::test]
+    async fn a_simulation_whose_request_is_dropped_keeps_its_gas_until_it_ends() {
+        let (open_gate, gate) = mpsc::channel();
+        let gated = Arc::new(GatedExecutor {
+            started: Notify::new(),
+            gate: Mutex::new(Some(gate)),
+        });
+        let executor: Arc<dyn TransactionExecutor> = gated.clone();
+        let traffic_controller = TrafficController::init_for_test(PolicyConfig {
+            simulation_gas_limit: Some(SimulationGasLimitConfig {
+                gas_per_sec: 1,
+                burst_gas: 1_000,
+            }),
+            dry_run: false,
+            ..Default::default()
+        });
+        traffic_controller.set_max_simulation_computation(1_000);
+        let tally_handle = TallyHandle::new(
+            traffic_controller
+                .check(&Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), &None)
+                .expect("the traffic controller serves the client"),
+        );
+
+        let simulation = tokio::spawn({
+            let executor = executor.clone();
+            let tally_handle = tally_handle.clone();
+            async move {
+                run_simulation(
+                    &executor,
+                    Some(&tally_handle),
+                    transaction(),
+                    VmChecks::Enabled,
+                )
+                .await
+            }
+        });
+        gated.started.notified().await;
+        simulation.abort();
+        assert!(matches!(simulation.await, Err(e) if e.is_cancelled()));
+        assert!(
+            tally_handle.reserve_simulation_gas().is_err(),
+            "the dropped simulation gave its gas back before it ended"
+        );
+
+        open_gate.send(()).unwrap();
+        // The balance refills at 1 gas per second, so only the end of the
+        // simulation can give the client 1_000 again within the timeout.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !matches!(tally_handle.reserve_simulation_gas(), Ok(Some(_))) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the simulation kept its gas after it ended");
+    }
 }

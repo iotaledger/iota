@@ -41,6 +41,7 @@ use crate::{
     error::RpcError,
     merge::Merge,
     traffic_control::TallyHandle,
+    transaction_execution_service::run_simulation,
     types::GrpcReader,
     utils::{quote_filter_input, shorten_parse_error},
     validation::validate_read_mask,
@@ -56,7 +57,8 @@ use crate::{
 /// - `outputs.return_values` — the call ran and returned;
 /// - `outputs.execution_error` — the call ran but aborted;
 /// - `error` — the server rejected the call before running it (not a `#[view]` function, unknown
-///   package/module/function, or an argument that could not be resolved).
+///   package/module/function, an argument that could not be resolved, or the simulation gas limit
+///   of the client, which answers `RESOURCE_EXHAUSTED`).
 ///
 /// The request's `read_mask` selects which fields of each result to populate,
 /// defaulting to [`VIEW_FUNCTION_CALLS_READ_MASK`].
@@ -83,6 +85,7 @@ pub async fn view_function_calls(
         let result = match view_function_call(
             reader,
             executor,
+            tally_handle,
             build_client,
             config,
             item,
@@ -121,6 +124,7 @@ pub async fn view_function_calls(
 async fn view_function_call(
     reader: &Arc<GrpcReader>,
     executor: &Arc<dyn TransactionExecutor>,
+    tally_handle: Option<&TallyHandle>,
     build_client: &NodeTransactionBuilderLedgerClient,
     config: &iota_config::node::GrpcApiConfig,
     item: &ViewFunctionCallItem,
@@ -151,8 +155,13 @@ async fn view_function_call(
     };
 
     // Dev-inspect the transaction
-    let simulation =
-        super::run_simulation(executor, transaction.into(), VmChecks::Disabled).await?;
+    let simulation = run_simulation(
+        executor,
+        tally_handle,
+        transaction.into(),
+        VmChecks::Disabled,
+    )
+    .await?;
 
     // Build the response
     let mut response = ViewFunctionCallResult::default();

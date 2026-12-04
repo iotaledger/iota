@@ -21,9 +21,10 @@ use iota_json_rpc_types::{
 };
 use iota_macros::sim_test;
 use iota_network::default_iota_network_config;
+use iota_protocol_config::ProtocolConfig;
 use iota_sdk_types::{TransactionDigest, UserSignature};
 use iota_swarm_config::network_config_builder::ConfigBuilder;
-use iota_test_transaction_builder::batch_make_transfer_transactions;
+use iota_test_transaction_builder::{TestTransactionBuilder, batch_make_transfer_transactions};
 use iota_traffic_controller::sim::TrafficSim;
 use iota_types::{
     error::IotaError,
@@ -31,7 +32,7 @@ use iota_types::{
     quorum_driver_types::ExecuteTransactionRequestType,
     traffic_control::{
         AccessRules, DefaultAction, FreqThresholdConfig, PolicyConfig, PolicyType,
-        TrafficControlReconfigParams, Weight,
+        SimulationGasLimitConfig, TrafficControlReconfigParams, Weight,
     },
     transaction::{SenderSignedTransactionAPI, TransactionEnvelope},
 };
@@ -350,6 +351,7 @@ async fn test_validator_traffic_control_error_blocked_with_policy_reconfig(
                 dry_run: Some(false),
                 connection_blocklist_ttl_sec: None,
                 proxy_blocklist_ttl_sec: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -364,6 +366,68 @@ async fn test_validator_traffic_control_error_blocked_with_policy_reconfig(
         }
     }
     panic!("Expected error policy to trigger on next requests after reconfiguration");
+}
+
+/// A fullnode reserves the computation limit of one transaction for each
+/// simulation, charges the simulation what it used, and refuses a client's
+/// simulation once the client's gas balance is below that limit.
+#[tokio::test]
+async fn test_fullnode_simulation_gas_limit() -> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+    let computation_limit =
+        ProtocolConfig::get_for_max_version_UNSAFE().max_gas_computation_bucket();
+    let policy_config = PolicyConfig {
+        // Room for two reservations of the computation limit. It refills too
+        // slowly to matter here.
+        simulation_gas_limit: Some(SimulationGasLimitConfig {
+            gas_per_sec: 1,
+            burst_gas: 2 * computation_limit,
+        }),
+        dry_run: false,
+        ..Default::default()
+    };
+    let test_cluster = TestClusterBuilder::new()
+        .with_fullnode_policy_config(Some(policy_config))
+        .build()
+        .await;
+    let client = test_cluster.grpc_client();
+    let (sender, gas) = test_cluster.wallet.get_one_gas_object().await?.unwrap();
+    let reference_gas_price = test_cluster.get_reference_gas_price().await;
+    let transaction = TestTransactionBuilder::new(sender, gas, reference_gas_price)
+        .transfer_iota(None, sender)
+        .build();
+
+    // Each simulation gets back all of the computation limit but the little
+    // a transfer uses, so the balance stays above that limit.
+    for _ in 0..2 {
+        client
+            .simulate_transaction(transaction.clone())
+            .await
+            .expect("a balance above the computation limit is within the gas limit");
+    }
+    // The balance is cut to the new burst at its next refill.
+    test_cluster
+        .fullnode_handle
+        .iota_node
+        .state()
+        .reconfigure_traffic_control(TrafficControlReconfigParams {
+            simulation_burst_gas: Some(computation_limit),
+            ..Default::default()
+        })
+        .await?;
+    client
+        .simulate_transaction(transaction.clone())
+        .await
+        .expect("a full balance is within the limit");
+    let error = client
+        .simulate_transaction(transaction)
+        .await
+        .expect_err("the transfer left the balance below the computation limit");
+    assert!(
+        error.to_string().contains("too many simulations"),
+        "{error}"
+    );
+    Ok(())
 }
 
 #[tokio::test]
