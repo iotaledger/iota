@@ -7,19 +7,20 @@ use std::{
 };
 
 use iota_json_rpc_types::IotaObjectDataFilter;
+use iota_sdk_move_types::iota_framework::{
+    builtin_authenticator_functions::PublicKeyFieldName, public_key::PublicKey,
+};
 use iota_sdk_types::{
     Address, Event, Identifier, MovePackage, MoveStruct, ObjectData, ObjectId, Owner, StructTag,
     TransactionDigest, TypeTag, Version,
 };
 use iota_types::{
-    account_abstraction::builtin_authenticator_functions::PublicKeyFieldName,
     base_types::ObjectInfo,
     effects::TransactionEffectsAPI,
     error::{IotaError, IotaResult},
     full_checkpoint_content::CheckpointData,
     in_memory_storage::InMemoryStorage,
     messages_checkpoint::CheckpointContentsExt,
-    move_public_key::MovePublicKey,
     object::{MoveStructExt, Object},
     storage::{
         DynamicFieldKey, ObjectStore, OwnedObjectCursor, PackageVersionInfo, PackageVersionKey,
@@ -5300,10 +5301,10 @@ async fn test_a_json_rpc_store_finds_coin_objects_in_the_coin_table() {
 }
 
 /// A random Ed25519 public key, as a Move `PublicKey`.
-fn ed25519_move_public_key(rng: &mut rand::rngs::StdRng) -> MovePublicKey {
+fn ed25519_move_public_key(rng: &mut rand::rngs::StdRng) -> PublicKey {
     use iota_sdk_crypto::{ed25519::Ed25519PrivateKey, simple::SimpleKeypair};
 
-    MovePublicKey::from(&SimpleKeypair::from(Ed25519PrivateKey::random_with(rng)))
+    PublicKey::from(SimpleKeypair::from(Ed25519PrivateKey::random_with(rng)).public_key())
 }
 
 /// A `Field<PublicKeyFieldName, PublicKey>` object holding `key`, attached to
@@ -5312,14 +5313,22 @@ fn account_key_field_object(
     account: ObjectId,
     field_id: ObjectId,
     version: Version,
-    key: &MovePublicKey,
+    key: &PublicKey,
 ) -> Object {
     let mut contents = field_id.into_bytes().to_vec();
     contents.extend(bcs::to_bytes(&PublicKeyFieldName::default()).unwrap());
     contents.extend(bcs::to_bytes(key).unwrap());
     Object::new_move(
         MoveStruct::new_from_execution_with_limit(
-            StructTag::new_dynamic_field(PublicKeyFieldName::tag(), MovePublicKey::tag()),
+            StructTag::new_dynamic_field(
+                StructTag::new_public_key_field_name(),
+                StructTag::new(
+                    Address::FRAMEWORK,
+                    Identifier::from_static("public_key"),
+                    Identifier::from_static("PublicKey"),
+                    Vec::new(),
+                ),
+            ),
             version,
             contents,
             512,
@@ -5381,18 +5390,18 @@ fn as_typed_object(object: &Object, object_type: StructTag) -> Object {
 
 /// Makes `object` the key field of `account` holding `key`, keeping its id and
 /// version.
-fn as_key_field(object: &Object, account: ObjectId, key: &MovePublicKey) -> Object {
+fn as_key_field(object: &Object, account: ObjectId, key: &PublicKey) -> Object {
     account_key_field_object(account, object.id(), object.version(), key)
 }
 
 /// The accounts `key` is attached to, in the order the index lists them.
 fn accounts_of_key(
     index_store: &RpcIndexesStore,
-    key: &MovePublicKey,
+    key: &PublicKey,
     cursor: Option<ObjectId>,
 ) -> Vec<ObjectId> {
     index_store
-        .account_key_iter(key, cursor)
+        .account_key_iter_by_id(account_key_id(key), cursor)
         .unwrap()
         .map(Result::unwrap)
         .collect()
@@ -5405,7 +5414,7 @@ fn checkpoint_attaching_key(
     account_idx: u64,
     account_type: StructTag,
     field_idx: u64,
-    key: &MovePublicKey,
+    key: &PublicKey,
 ) -> (TestCheckpointDataBuilder, CheckpointData) {
     let account = TestCheckpointDataBuilder::derive_object_id(account_idx);
     let mut builder = builder
@@ -5585,63 +5594,92 @@ async fn test_one_key_lists_every_account_from_the_cursor() {
     );
 }
 
-/// `account_key_id` hashes the scheme flag with the key bytes, so it differs
-/// from an Ed25519 address and equals a Secp256k1 one. For a MultiSig key the
-/// key bytes are the BCS-encoded committee, so it differs from the MultiSig
-/// address.
-#[test]
-fn test_account_key_id_hashes_the_flag_and_the_key() {
-    use fastcrypto::encoding::{Encoding, Hex};
-    use iota_sdk_crypto::{secp256k1::Secp256k1PrivateKey, simple::SimpleKeypair};
-    use iota_sdk_types::{
-        SignatureScheme,
-        crypto::{MultisigCommittee, MultisigMember},
-        hash::Hasher,
-    };
-    use rand::SeedableRng;
+// Public key bytes shared with the indexer's `key_id` tests
+// (`iota-indexer/src/models/smart_account_keys.rs`), so the two implementations
+// of the key id are pinned to the same values across all five schemes. A key
+// field written by a node and read by the indexer must land under the same id.
+const ED25519_PK_HEX: &str = "cc62332e34bb2d5cd69f60efbb2a36cb916c7eb458301ea36636c4dbb012bd88";
+const SECP256K1_PK_HEX: &str = "02337cca2171fdbfcfd657fa59881f46269f1e590b5ffab6023686c7ad2ecc2c1c";
+const SECP256R1_PK_HEX: &str = "0227322b3a891a0a280d6bc1fb2cbb23d28f54906fd6407f5f741f6def5762609a";
 
-    let ed25519 = MovePublicKey::new(
-        SignatureScheme::Ed25519,
-        Hex::decode("cc62332e34bb2d5cd69f60efbb2a36cb916c7eb458301ea36636c4dbb012bd88").unwrap(),
-    )
-    .unwrap();
+/// The hex-encoded [`account_key_id`] of the key with raw bytes `raw_hex` under
+/// `scheme`.
+fn account_key_id_hex(scheme: iota_sdk_types::SignatureScheme, raw_hex: &str) -> String {
+    use fastcrypto::encoding::{Encoding, Hex};
+    let key = PublicKey::new_unchecked(scheme, Hex::decode(raw_hex).unwrap());
+    Hex::encode(account_key_id(&key))
+}
+
+#[test]
+fn test_account_key_id_ed25519() {
     assert_eq!(
-        Hex::encode(account_key_id(&ed25519)),
+        account_key_id_hex(iota_sdk_types::SignatureScheme::Ed25519, ED25519_PK_HEX),
         "43541042c153e0e498a08a8db868f1614c9366694fa730bd8a07fc5d7c931f0d"
     );
-    assert_ne!(
-        account_key_id(&ed25519),
-        ed25519.address().unwrap().into_bytes()
-    );
+}
 
-    let mut rng = rand::rngs::StdRng::seed_from_u64(4);
-    let secp256k1 = MovePublicKey::from(&SimpleKeypair::from(Secp256k1PrivateKey::random_with(
-        &mut rng,
-    )));
+#[test]
+fn test_account_key_id_secp256k1() {
     assert_eq!(
-        account_key_id(&secp256k1),
-        secp256k1.address().unwrap().into_bytes()
+        account_key_id_hex(iota_sdk_types::SignatureScheme::Secp256k1, SECP256K1_PK_HEX),
+        "2fecbdf2652b089c64d127158d388621fdbbd156533fbcca5a0082aa0d2939fa"
     );
+}
 
+#[test]
+fn test_account_key_id_secp256r1() {
+    assert_eq!(
+        account_key_id_hex(iota_sdk_types::SignatureScheme::Secp256r1, SECP256R1_PK_HEX),
+        "318f591092f10b67a81963954fb9539ea3919444417726be4e1b95ce44fe2fc0"
+    );
+}
+
+#[test]
+fn test_account_key_id_passkey() {
+    assert_eq!(
+        account_key_id_hex(
+            iota_sdk_types::SignatureScheme::PasskeyAuthenticator,
+            SECP256R1_PK_HEX
+        ),
+        "a2f90cd2552d45ab5ba157dacf19597e2018108c6a80e4d7a4a5680d1542a7e8"
+    );
+}
+
+#[test]
+fn test_account_key_id_multisig() {
+    use fastcrypto::encoding::{Encoding, Hex};
+    use iota_sdk_crypto::{secp256k1::Secp256k1PrivateKey, secp256r1::Secp256r1PrivateKey};
+    use iota_sdk_types::crypto::{MultisigCommittee, MultisigMember};
+    use rand::{SeedableRng, rngs::StdRng};
+
+    let mut rng = StdRng::from_seed([0; 32]);
+    let secp256k1_member = Secp256k1PrivateKey::random_with(&mut rng);
+    let secp256r1_member = Secp256r1PrivateKey::random_with(&mut rng);
     let committee = MultisigCommittee::new(
         vec![
-            MultisigMember::new(Secp256k1PrivateKey::random_with(&mut rng).public_key(), 1),
-            MultisigMember::new(Secp256k1PrivateKey::random_with(&mut rng).public_key(), 1),
+            MultisigMember::new(secp256k1_member.public_key(), 1),
+            MultisigMember::new(secp256r1_member.public_key(), 1),
         ],
-        2,
+        1,
     )
     .unwrap();
-    let committee_bytes = bcs::to_bytes(&committee).unwrap();
-    let multisig = MovePublicKey::new(SignatureScheme::Multisig, committee_bytes.clone()).unwrap();
-    let mut flagged_committee = vec![SignatureScheme::Multisig.to_u8()];
-    flagged_committee.extend_from_slice(&committee_bytes);
+    let key = PublicKey::new_multisig(&committee).unwrap();
     assert_eq!(
-        account_key_id(&multisig),
-        Hasher::digest(&flagged_committee).into_bytes()
+        Hex::encode(account_key_id(&key)),
+        "7fb2f7fa92b6253f80e47fb799de337c124d0ce2032d3a4118fd99970f337052"
     );
+}
+
+/// The scheme flag is hashed, so two schemes over the same raw bytes get
+/// different ids (secp256r1 and passkey share a key encoding).
+#[test]
+fn test_account_key_id_differs_between_schemes_of_the_same_bytes() {
     assert_ne!(
-        account_key_id(&multisig),
-        multisig.address().unwrap().into_bytes()
+        account_key_id_hex(iota_sdk_types::SignatureScheme::Secp256r1, SECP256R1_PK_HEX),
+        account_key_id_hex(
+            iota_sdk_types::SignatureScheme::PasskeyAuthenticator,
+            SECP256R1_PK_HEX
+        )
     );
 }
 
@@ -5785,7 +5823,7 @@ async fn open_store_over_live_objects(
 /// A live `SmartAccount`, the key field that attaches `key` to it, and the
 /// `account_key` row the two give.
 fn live_smart_account_with_key(
-    key: &MovePublicKey,
+    key: &PublicKey,
 ) -> (Object, Object, super::schema::AccountKeyIndexKey) {
     let owner = iota_types::base_types::dbg_addr(1);
     let account = typed_object_for_testing(smart_account_type(), Owner::Address(owner));

@@ -13,9 +13,11 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use fastcrypto::hash::HashFunction;
 use iota_sdk_move_types::iota_framework::{
+    builtin_authenticator_functions::PublicKeyFieldName,
     display::{Display, VersionUpdated},
+    dynamic_field::Field,
+    public_key::PublicKey,
     vec_map::VecMap,
 };
 use iota_sdk_types::{
@@ -23,15 +25,12 @@ use iota_sdk_types::{
     TransactionEffects, TransactionEvents, TransactionEventsDigest, TypeTag, Version,
 };
 use iota_types::{
-    account_abstraction::builtin_authenticator_functions::PublicKeyFieldName,
     base_types::TxSequenceNumber,
     committee::EpochId,
-    crypto::DefaultHash,
     effects::{TransactionEffectsAPI, TransactionEffectsExt},
     error::IotaResult,
     messages_checkpoint::CheckpointSequenceNumber,
     move_package::MovePackageExt,
-    move_public_key::MovePublicKey,
     object::Object,
     storage::{DynamicFieldKey, OwnedObjectCursor, PackageVersionInfo, PackageVersionKey},
     transaction::{TransactionAPI, TransactionEnvelope},
@@ -518,25 +517,21 @@ pub(crate) struct AccountKeyIndexKey {
     pub(crate) account_id: ObjectId,
 }
 
-/// The id the `account_key` table keys a public key on: the Blake2b-256 hash
-/// of the scheme flag followed by the raw key bytes. For MultiSig the raw
-/// bytes are the BCS-encoded committee.
-///
-/// For a Secp256k1, Secp256r1 or Passkey key it equals the key's address. It
-/// differs for an Ed25519 key, whose address hashes the key without the flag,
-/// and for a MultiSig key, whose address hashes another encoding of the
-/// committee.
-pub(crate) fn account_key_id(key: &MovePublicKey) -> [u8; 32] {
-    let mut hasher = DefaultHash::default();
-    hasher.update([key.scheme_flag()]);
-    hasher.update(key.raw_bytes());
-    hasher.finalize().digest
-}
+pub(crate) use iota_types::account_abstraction::builtin_authenticator_functions::account_key_id;
 
 /// `0x2::dynamic_field::Field<PublicKeyFieldName, PublicKey>`, the field that
 /// holds the public key of an account's built-in authenticator.
-static ACCOUNT_KEY_FIELD_TYPE: LazyLock<StructTag> =
-    LazyLock::new(|| StructTag::new_dynamic_field(PublicKeyFieldName::tag(), MovePublicKey::tag()));
+static ACCOUNT_KEY_FIELD_TYPE: LazyLock<StructTag> = LazyLock::new(|| {
+    StructTag::new_dynamic_field(
+        StructTag::new_public_key_field_name(),
+        StructTag::new(
+            Address::FRAMEWORK,
+            iota_sdk_types::Identifier::from_static("public_key"),
+            iota_sdk_types::Identifier::from_static("PublicKey"),
+            Vec::new(),
+        ),
+    )
+});
 
 /// The `account_key` row of `object`, when it is the field that holds the
 /// public key of an account's built-in authenticator.
@@ -550,19 +545,19 @@ pub(super) fn try_create_account_key(object: &Object) -> Option<AccountKeyIndexK
     if move_object.struct_tag() != &*ACCOUNT_KEY_FIELD_TYPE {
         return None;
     }
-    let (_, _, key): (ObjectId, PublicKeyFieldName, MovePublicKey) =
-        match bcs::from_bytes(move_object.contents()) {
-            Ok(field) => field,
-            Err(e) => {
-                error!(
-                    object_id = %object.id(),
-                    "cannot decode the public key field of an account: {e}"
-                );
-                return None;
-            }
-        };
+    let field: Field<PublicKeyFieldName, PublicKey> = match bcs::from_bytes(move_object.contents())
+    {
+        Ok(field) => field,
+        Err(e) => {
+            error!(
+                object_id = %object.id(),
+                "cannot decode the public key field of an account: {e}"
+            );
+            return None;
+        }
+    };
     Some(AccountKeyIndexKey {
-        key_id: account_key_id(&key),
+        key_id: account_key_id(&field.value),
         account_id,
     })
 }
@@ -573,16 +568,10 @@ pub(super) fn is_smart_account(object: &Object) -> bool {
     // A key is attached to a `SmartAccount` only with a signature by that key,
     // so nobody can make another key's lookup list their account. Any other
     // object can attach any key.
-    use iota_sdk_types::Identifier;
-    const SMART_ACCOUNT_MODULE_NAME: Identifier = Identifier::from_static("smart_account");
-    const SMART_ACCOUNT_STRUCT_NAME: Identifier = Identifier::from_static("SmartAccount");
-    object.data.as_opt_struct().is_some_and(|move_object| {
-        let struct_tag = move_object.struct_tag();
-        struct_tag.address() == Address::FRAMEWORK
-            && struct_tag.module() == &SMART_ACCOUNT_MODULE_NAME
-            && struct_tag.name() == &SMART_ACCOUNT_STRUCT_NAME
-            && struct_tag.type_params().is_empty()
-    })
+    object
+        .data
+        .as_opt_struct()
+        .is_some_and(|move_object| move_object.struct_tag().is_smart_account())
 }
 
 /// The coin metadata row `object` contributes, when it is a `CoinMetadata<T>`,
