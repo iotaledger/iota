@@ -125,7 +125,7 @@ pub struct TestCluster {
     pub wallet: WalletContext,
     pub fullnode_handle: FullNodeHandle,
     faucet: Option<Faucet>,
-    _test_speed_overrides: TestSpeedOverridesGuard,
+    _test_speed_overrides: Option<BaseOverrideGuard>,
 }
 
 /// Sets environment variables while alive, and gives each the value it had
@@ -1221,104 +1221,7 @@ impl Drop for RandomNodeRestarter {
     }
 }
 
-/// Replacement protocol config values. Each value replaces the protocol config
-/// value only in versions where that value is set.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TestSpeedOverrides {
-    /// Fewer threshold BLS shares make each randomness round cheaper.
-    pub random_beacon_reduction_lower_bound: Option<u32>,
-    pub random_beacon_min_round_interval_ms: Option<u64>,
-}
-
-impl TestSpeedOverrides {
-    fn apply(&self, mut cfg: ProtocolConfig) -> ProtocolConfig {
-        fn replace<T>(current: Option<T>, value: Option<T>, set: impl FnOnce(T)) {
-            if let (Some(_), Some(value)) = (current, value) {
-                set(value);
-            }
-        }
-        replace(
-            cfg.random_beacon_reduction_lower_bound_as_option(),
-            self.random_beacon_reduction_lower_bound,
-            |v| cfg.set_random_beacon_reduction_lower_bound_for_testing(v),
-        );
-        replace(
-            cfg.random_beacon_min_round_interval_ms_as_option(),
-            self.random_beacon_min_round_interval_ms,
-            |v| cfg.set_random_beacon_min_round_interval_ms_for_testing(v),
-        );
-        cfg
-    }
-}
-
-/// Protocol config overrides that [`TestClusterBuilder`] applies under the
-/// simulator unless [`TestClusterBuilder::with_production_config`] is called.
-/// They cut the CPU cost of randomness, which dominates idle simulated
-/// networks.
-pub const DEFAULT_TEST_SPEED_OVERRIDES: TestSpeedOverrides = TestSpeedOverrides {
-    random_beacon_reduction_lower_bound: Some(100),
-    random_beacon_min_round_interval_ms: Some(2000),
-};
-
-/// The test speed overrides that the test clusters alive in this process run
-/// with, and the number of those clusters.
-static LIVE_CLUSTERS: Mutex<Option<(Option<TestSpeedOverrides>, usize)>> = Mutex::new(None);
-
-/// Keeps a test cluster's test speed overrides installed while the cluster is
-/// alive.
-struct TestSpeedOverridesGuard {
-    base_override: Option<BaseOverrideGuard>,
-}
-
-impl TestSpeedOverridesGuard {
-    /// # Panics
-    ///
-    /// Panics if a test cluster with other test speed overrides is alive in
-    /// this process. The overrides apply to every node in the process, so the
-    /// nodes of both clusters would run with a mix of both.
-    fn install(overrides: Option<TestSpeedOverrides>) -> Self {
-        let mut live = LIVE_CLUSTERS
-            .lock()
-            .expect("no thread panics while holding the live cluster list");
-        match &mut *live {
-            None => *live = Some((overrides, 1)),
-            Some((live_overrides, count)) if *live_overrides == overrides => *count += 1,
-            Some((live_overrides, _)) => {
-                let live_overrides = *live_overrides;
-                drop(live);
-                panic!(
-                    "a test cluster with test speed overrides {live_overrides:?} is alive in this \
-                     process, so a cluster with {overrides:?} cannot be built"
-                );
-            }
-        }
-        Self {
-            base_override: overrides.map(|overrides| {
-                ProtocolConfig::apply_base_overrides_for_testing(move |_, cfg| overrides.apply(cfg))
-            }),
-        }
-    }
-}
-
-impl Drop for TestSpeedOverridesGuard {
-    fn drop(&mut self) {
-        let mut live = LIVE_CLUSTERS
-            .lock()
-            .expect("no thread panics while holding the live cluster list");
-        // Remove the override while holding the lock, so that a cluster built
-        // once the count reaches zero never runs with it.
-        self.base_override.take();
-        if let Some((_, count)) = &mut *live {
-            *count -= 1;
-            if *count == 0 {
-                *live = None;
-            }
-        }
-    }
-}
-
 pub struct TestClusterBuilder {
-    test_speed_overrides: Option<TestSpeedOverrides>,
     genesis_config: Option<GenesisConfig>,
     network_config: Option<NetworkConfig>,
     additional_objects: Vec<Object>,
@@ -1353,8 +1256,6 @@ pub struct TestClusterBuilder {
 impl TestClusterBuilder {
     pub fn new() -> Self {
         TestClusterBuilder {
-            // Real-time tests keep production timing.
-            test_speed_overrides: cfg!(msim).then_some(DEFAULT_TEST_SPEED_OVERRIDES),
             genesis_config: None,
             network_config: None,
             chain_override: None,
@@ -1449,18 +1350,6 @@ impl TestClusterBuilder {
 
     pub fn with_objects<I: IntoIterator<Item = Object>>(mut self, objects: I) -> Self {
         self.additional_objects.extend(objects);
-        self
-    }
-
-    /// Run with the unmodified protocol config instead of
-    /// [`DEFAULT_TEST_SPEED_OVERRIDES`].
-    pub fn with_production_config(mut self) -> Self {
-        self.test_speed_overrides = None;
-        self
-    }
-
-    pub fn with_test_speed_overrides(mut self, overrides: TestSpeedOverrides) -> Self {
-        self.test_speed_overrides = Some(overrides);
         self
     }
 
@@ -1621,8 +1510,26 @@ impl TestClusterBuilder {
 
     pub async fn build(mut self) -> TestCluster {
         // Installed before any node starts so that every node sees the same
-        // config.
-        let test_speed_overrides = TestSpeedOverridesGuard::install(self.test_speed_overrides);
+        // config. Real-time tests keep production timing. Fewer threshold BLS
+        // shares and a longer round interval cut the CPU cost of randomness,
+        // which dominates idle simulated networks.
+        let test_speed_overrides = cfg!(msim).then(|| {
+            ProtocolConfig::apply_base_overrides_for_testing(|_, mut cfg| {
+                if cfg
+                    .random_beacon_reduction_lower_bound_as_option()
+                    .is_some()
+                {
+                    cfg.set_random_beacon_reduction_lower_bound_for_testing(100);
+                }
+                if cfg
+                    .random_beacon_min_round_interval_ms_as_option()
+                    .is_some()
+                {
+                    cfg.set_random_beacon_min_round_interval_ms_for_testing(2000);
+                }
+                cfg
+            })
+        });
 
         // We can add a faucet account to the `GenesisConfig` if there was no
         // `NetworkConfig` provided. Only either a `GenesisConfig` or a
@@ -1836,26 +1743,7 @@ impl Default for TestClusterBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        DEFAULT_TEST_SPEED_OVERRIDES, TestSpeedOverridesGuard, override_pcool_flow,
-        override_validator_attestation,
-    };
-
-    /// Test clusters with the same test speed overrides can be alive at the
-    /// same time, but not clusters with different ones.
-    #[test]
-    fn live_clusters_need_the_same_test_speed_overrides() {
-        let production = TestSpeedOverridesGuard::install(None);
-        let second_production = TestSpeedOverridesGuard::install(None);
-        let mixed = std::panic::catch_unwind(|| {
-            TestSpeedOverridesGuard::install(Some(DEFAULT_TEST_SPEED_OVERRIDES))
-        });
-        assert!(mixed.is_err());
-
-        drop(production);
-        drop(second_production);
-        let _faster = TestSpeedOverridesGuard::install(Some(DEFAULT_TEST_SPEED_OVERRIDES));
-    }
+    use super::{override_pcool_flow, override_validator_attestation};
 
     /// Dropping an override leaves an older one that is still alive in force,
     /// also for the variables both of them set.
