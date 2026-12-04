@@ -1153,8 +1153,8 @@ mod backfill {
         }
     }
 
-    /// Runs a backfill of `0..=20` in `order` with one worker. A pull from the store times out
-    /// after 10 milliseconds, and the retries are exhausted after 50 milliseconds.
+    /// Runs a backfill of `0..=20` in `order` with one worker. The retries of the pool are
+    /// exhausted after 50 milliseconds.
     async fn run_backfill<W: Worker + 'static>(
         order: IngestionOrder,
         source: impl BackfillSource + 'static,
@@ -1162,7 +1162,6 @@ mod backfill {
     ) -> IngestionResult<Option<CheckpointSequenceNumber>> {
         let options = BackfillOptions {
             order,
-            timeout: Duration::from_millis(10),
             backoff: ExponentialBackoff {
                 initial_interval: Duration::from_millis(1),
                 max_elapsed_time: Some(Duration::from_millis(50)),
@@ -1423,16 +1422,6 @@ mod backfill {
         IngestionOrder::Descending,
         "reading historical data failed: `the store failed`"
     )]
-    #[case::hangs_ascending(
-        Fault::Hangs,
-        IngestionOrder::Ascending,
-        "checkpoint not available yet"
-    )]
-    #[case::hangs_descending(
-        Fault::Hangs,
-        IngestionOrder::Descending,
-        "checkpoint not available yet"
-    )]
     #[tokio::test]
     async fn returns_an_error_for_a_faulty_store(
         #[case] fault: Fault,
@@ -1443,6 +1432,41 @@ mod backfill {
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), expected_error);
+    }
+
+    #[rstest]
+    #[case::ascending(IngestionOrder::Ascending, 17)]
+    #[case::descending(IngestionOrder::Descending, 19)]
+    #[tokio::test]
+    async fn waits_for_the_caller_when_the_store_stops_answering(
+        #[case] order: IngestionOrder,
+        #[case] last_before_the_hang: CheckpointSequenceNumber,
+    ) {
+        let token = CancellationToken::new();
+        let processed = Arc::new(Mutex::new(vec![]));
+        // The store never returns checkpoint 18, so the run has nothing left to do after this
+        // checkpoint and only the cancel can end it.
+        let worker = CancellingWorker {
+            cancel_at: last_before_the_hang,
+            token: token.clone(),
+            processed: processed.clone(),
+        };
+        let options = BackfillOptions {
+            order,
+            ..Default::default()
+        };
+        let executor = BackfillExecutor::with_source(
+            Box::new(FaultySource(Fault::Hangs)),
+            worker,
+            options,
+            token,
+        );
+        let last_processed = timeout(Duration::from_secs(30), executor.run(0..=20))
+            .await
+            .expect("the backfill did not stop")
+            .unwrap();
+
+        assert_eq!(last_processed, Some(last_before_the_hang));
     }
 
     /// Fails every commit.
