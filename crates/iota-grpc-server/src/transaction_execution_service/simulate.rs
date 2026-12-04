@@ -69,7 +69,8 @@ use crate::{
 ///       - `executed_transaction.events.events.bcs_contents` - the full BCS-encoded contents of the
 ///         event
 ///       - `executed_transaction.events.events.json_contents` - the JSON-encoded contents of the
-///         event
+///         event, returned only when this exact path is named in the read mask (a `*` wildcard or
+///         bare parent does not include it)
 ///   - `executed_transaction.checkpoint` - the checkpoint that included the transaction (not
 ///     available for just-executed transactions)
 ///   - `executed_transaction.timestamp` - the timestamp of the checkpoint (not available for
@@ -109,13 +110,17 @@ use crate::{
 ///       - `execution_result.command_results.mutated_by_ref.argument` - the argument reference
 ///       - `execution_result.command_results.mutated_by_ref.type_tag` - the Move type tag
 ///       - `execution_result.command_results.mutated_by_ref.bcs` - the BCS-encoded value
-///       - `execution_result.command_results.mutated_by_ref.json` - the JSON-encoded value
+///       - `execution_result.command_results.mutated_by_ref.json` - the JSON-encoded value,
+///         returned only when this exact path is named in the read mask (a `*` wildcard or bare
+///         parent does not include it)
 ///     - `execution_result.command_results.return_values` - includes all fields of return values
 ///       returned by the command
 ///       - `execution_result.command_results.return_values.argument` - the argument reference
 ///       - `execution_result.command_results.return_values.type_tag` - the Move type tag
 ///       - `execution_result.command_results.return_values.bcs` - the BCS-encoded value
-///       - `execution_result.command_results.return_values.json` - the JSON-encoded value
+///       - `execution_result.command_results.return_values.json` - the JSON-encoded value, returned
+///         only when this exact path is named in the read mask (a `*` wildcard or bare parent does
+///         not include it)
 ///   - `execution_result.execution_error` - includes all fields of the execution error if execution
 ///     failed
 ///     - `execution_result.execution_error.bcs_kind` - the BCS-encoded error kind
