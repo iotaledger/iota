@@ -923,9 +923,9 @@ impl HistoryBucket {
 /// tables live in per-epoch column families of the same database
 /// (`HistoryBucket`).
 ///
-/// `owner`, `dynamic_field`, `coin` and `display` are shared by both API
-/// groups; `package_version` is gRPC-only. JSON-RPC reads coin balances from
-/// `owner`.
+/// `owner`, `dynamic_field`, `coin`, `display` and `account_key` are shared by
+/// both API groups; `package_version` is gRPC-only. JSON-RPC reads coin
+/// balances from `owner`.
 #[derive(DBMapUtils)]
 pub struct IndexStoreTables {
     /// A singleton that stores metadata information on the DB.

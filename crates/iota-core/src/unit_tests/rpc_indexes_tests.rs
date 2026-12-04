@@ -5456,7 +5456,7 @@ async fn test_account_key_follows_attach_rotate_detach() {
     index_checkpoint_for_testing(&index_store, &checkpoint);
     assert_eq!(accounts_of_key(&index_store, &key, None), vec![account]);
 
-    // A JSON-RPC-only store does not maintain the table.
+    // A JSON-RPC-only store maintains the shared account_key table too.
     let jsonrpc_dir = iota_common::tempdir();
     let jsonrpc_store = RpcIndexesStore::new_without_init(
         jsonrpc_dir.path().to_path_buf(),
@@ -5464,14 +5464,10 @@ async fn test_account_key_follows_attach_rotate_detach() {
         BTreeSet::from([IndexGroup::JsonRpc]),
     );
     index_checkpoint_for_testing(&jsonrpc_store, &checkpoint);
-    assert!(
-        jsonrpc_store
-            .tables
-            .account_key
-            .safe_iter()
-            .next()
-            .is_none(),
-        "the gRPC group's account_key table must stay empty"
+    assert_eq!(
+        accounts_of_key(&jsonrpc_store, &key, None),
+        vec![account],
+        "a JSON-RPC-only store maintains the shared account_key table"
     );
 
     // Rotate: the account and its key field are both written.

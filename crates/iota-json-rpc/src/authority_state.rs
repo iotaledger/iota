@@ -314,12 +314,26 @@ impl StateRead for AuthorityState {
             .rpc_indexes_store
             .as_ref()
             .ok_or(IotaError::IndexStoreNotAvailable)?;
-        Ok(indexes
-            .account_key_iter_by_id(key_id.into_bytes(), cursor)
+        let key_id = key_id.into_bytes();
+
+        // A row can briefly outlive a key rotation or detach: the index trails
+        // the node's executed checkpoints by at most the checkpoint being
+        // committed, so right after a rotation a row names the account for about
+        // one checkpoint before it is removed. That lag is within this API's
+        // contract and self-corrects on the next request, and a wallet re-reads
+        // each returned account anyway, so the rows are listed as the index
+        // holds them, matching gRPC `ListSmartAccountsByKey`.
+        let mut accounts = Vec::with_capacity(limit);
+        for result in indexes
+            .account_key_iter_by_id(key_id, cursor)
             .map_err(IotaError::from)?
-            .take(limit)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(IotaError::from)?)
+        {
+            accounts.push(result.map_err(IotaError::from)?);
+            if accounts.len() >= limit {
+                break;
+            }
+        }
+        Ok(accounts)
     }
 
     fn get_dynamic_field_objects(
