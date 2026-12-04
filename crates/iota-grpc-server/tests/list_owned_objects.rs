@@ -12,6 +12,7 @@ mod common;
 use std::{collections::HashMap, sync::Arc};
 
 use common::{MockGrpcStateReader, connect_state_client, owner_proto, start_test_server};
+use iota_grpc_server::constants::MAX_ROWS_READ_PER_PAGE;
 use iota_grpc_types::{
     field::FieldMaskUtil,
     v1::state_service::{
@@ -24,7 +25,7 @@ use iota_sdk_types::{
 use iota_types::{
     gas_coin::GasCoin,
     object::{MoveStructExt, OBJECT_START_VERSION, Object},
-    storage::{AccountOwnedObjectInfo, OwnedObjectCursor},
+    storage::{AccountOwnedObjectInfo, OwnedObjectCursor, PageSnapshotRef},
 };
 use prost_types::FieldMask;
 use tonic::transport::Channel;
@@ -196,6 +197,35 @@ fn make_coin_mock(owner: Address, count: usize) -> (MockGrpcStateReader, Vec<Obj
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// Every page after the first reads from the snapshot the first one read
+/// from, and the snapshot is extended only while another page follows.
+#[tokio::test]
+async fn pages_read_from_one_snapshot_extended_while_more_follow() {
+    let owner = Address::random();
+    let (mut mock, _expected_ids) = make_coin_mock(owner, 3);
+    let snapshot = PageSnapshotRef {
+        node: 7,
+        checkpoint: 42,
+    };
+    mock.page_snapshot = Some(snapshot);
+    let requested = mock.requested_page_snapshots.clone();
+    let extended = mock.extended_page_snapshots.clone();
+    let expected_count = mock.owned_objects.len();
+
+    let (handle, _reader) = start_test_server(Arc::new(mock), |_| {}).await;
+    let mut client = connect_state_client(&handle).await;
+
+    let base = ListOwnedObjectsRequest::default()
+        .with_owner(owner_proto(owner))
+        .with_page_size(2)
+        .with_read_mask(FieldMask::from_str("reference.object_id"));
+    let responses = paginate_all(&mut client, base, expected_count).await;
+
+    assert_eq!(responses.len(), 2);
+    assert_eq!(*requested.lock().unwrap(), vec![None, Some(snapshot)]);
+    assert_eq!(*extended.lock().unwrap(), vec![snapshot]);
+}
 
 /// Walk through all items with page_size=1 and verify every object is returned
 /// exactly once, in the expected order, with no duplicates or gaps.
@@ -638,4 +668,49 @@ async fn cursor_row_removed_between_pages_loses_no_object() {
         [index_ids[1].as_bytes().to_vec()],
         "the unchanged second row must not be skipped when the cursor row is gone",
     );
+}
+
+/// A page skips objects that are gone, and stops after a bounded number of
+/// index rows with a token to continue from, so missing objects cannot make
+/// one page read the whole index.
+#[tokio::test]
+async fn missing_objects_are_skipped_within_a_bounded_read() {
+    let owner = Address::random();
+    let coin_type: MoveObjectType = StructTag::new_gas_coin().into();
+    let mut ids: Vec<ObjectId> = (0..MAX_ROWS_READ_PER_PAGE + 1)
+        .map(|_| ObjectId::random())
+        .collect();
+    ids.sort();
+    // The mock holds no objects for the rows.
+    let mock = MockGrpcStateReader {
+        owned_objects: ids
+            .iter()
+            .map(|&id| make_owned_entry(owner, id, coin_type.clone(), 42, 99, None))
+            .collect(),
+        ..Default::default()
+    };
+
+    let (handle, _reader) = start_test_server(Arc::new(mock), |_| {}).await;
+    let mut client = connect_state_client(&handle).await;
+    let base = ListOwnedObjectsRequest::default()
+        .with_owner(owner_proto(owner))
+        .with_read_mask(FieldMask::from_str("reference.object_id"));
+
+    let page1 = client
+        .list_owned_objects(base.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(page1.objects.is_empty());
+    let token = page1
+        .next_page_token
+        .expect("a page that stops at the read limit continues");
+
+    let page2 = client
+        .list_owned_objects(base.with_page_token(token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(page2.objects.is_empty());
+    assert_eq!(page2.next_page_token, None);
 }

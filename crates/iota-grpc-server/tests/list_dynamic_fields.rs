@@ -11,6 +11,7 @@ mod common;
 use std::sync::Arc;
 
 use common::{MockGrpcStateReader, connect_state_client, object_id_proto, start_test_server};
+use iota_grpc_server::constants::MAX_ROWS_READ_PER_PAGE;
 use iota_grpc_types::{
     field::FieldMaskUtil,
     v1::state_service::{ListDynamicFieldsRequest, ListDynamicFieldsResponse},
@@ -161,4 +162,39 @@ async fn cursor_row_removed_between_pages_loses_no_field() {
         [index_ids[1].as_bytes().to_vec()],
         "the unchanged second row must not be skipped when the cursor row is gone",
     );
+}
+
+/// A page that loads field contents skips fields whose object is gone, and
+/// stops after a bounded number of index rows with a token to continue from,
+/// so removed fields cannot make one page read the whole index.
+#[tokio::test]
+async fn removed_fields_are_skipped_within_a_bounded_read() {
+    let parent = ObjectId::random();
+    // The mock holds no field objects, as if every field had been removed
+    // since the page's snapshot was taken.
+    let (mock, _) = make_field_mock(parent, MAX_ROWS_READ_PER_PAGE + 1);
+
+    let (handle, _reader) = start_test_server(Arc::new(mock), |_| {}).await;
+    let mut client = connect_state_client(&handle).await;
+    let base = ListDynamicFieldsRequest::default()
+        .with_parent(object_id_proto(parent))
+        .with_read_mask(FieldMask::from_str("field_id,value"));
+
+    let page1 = client
+        .list_dynamic_fields(base.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(page1.dynamic_fields.is_empty());
+    let token = page1
+        .next_page_token
+        .expect("a page that stops at the read limit continues");
+
+    let page2 = client
+        .list_dynamic_fields(base.with_page_token(token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(page2.dynamic_fields.is_empty());
+    assert_eq!(page2.next_page_token, None);
 }

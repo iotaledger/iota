@@ -3593,7 +3593,7 @@
           "name": "Coin Query API"
         }
       ],
-      "description": "Return all Coin objects owned by an address.",
+      "description": "Return all Coin objects owned by an address.\n\nA full node reads the pages that follow a cursor it returned from the state of the first page, for a few minutes at most, so they show the coins as they were then; query again without a cursor to see the latest state. A full node also reads a limited number of objects per page, so a page can hold fewer coins than `limit`, even none, while `hasNextPage` is true: keep fetching pages until `hasNextPage` is false.",
       "params": [
         {
           "name": "owner",
@@ -3861,7 +3861,7 @@
           "name": "Coin Query API"
         }
       ],
-      "description": "Return all Coin<`coin_type`> objects owned by an address.",
+      "description": "Return all Coin<`coin_type`> objects owned by an address.\n\nA full node reads the pages that follow a cursor it returned from the state of the first page, for a few minutes at most, so they show the coins as they were then; query again without a cursor to see the latest state. A full node also reads a limited number of objects per page, so a page can hold fewer coins than `limit`, even none, while `hasNextPage` is true: keep fetching pages until `hasNextPage` is false.",
       "params": [
         {
           "name": "owner",
@@ -4448,7 +4448,7 @@
           "name": "Extended API"
         }
       ],
-      "description": "Return the list of objects owned by an address. Note that if the address owns more than `QUERY_MAX_RESULT_LIMIT` objects, the pagination is not accurate, because previous page may have been updated when the next page is fetched. Please use iotax_queryObjects if this is a concern.\n\nA full node reads a limited number of objects per page, so a page can hold fewer objects than `limit`, even none, while `hasNextPage` is true: keep fetching pages until `hasNextPage` is false. A full node also refuses filters with more than 10 nested levels or more than 64 filters, counting each object ID of `ObjectIds`.",
+      "description": "Return the list of objects owned by an address.\n\nA full node reads the pages that follow a cursor it returned from the state of the first page, for a few minutes at most, so they show the objects as they were then; query again without a cursor to see the latest state. A cursor of another full node, or one used after that time, reads the latest state instead.\n\nA full node reads a limited number of objects per page, so a page can hold fewer objects than `limit`, even none, while `hasNextPage` is true: keep fetching pages until `hasNextPage` is false. A full node also refuses filters with more than 10 nested levels or more than 64 filters, counting each object ID of `ObjectIds`.",
       "params": [
         {
           "name": "address",

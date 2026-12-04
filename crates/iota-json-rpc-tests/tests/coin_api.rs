@@ -438,10 +438,10 @@ async fn get_all_coins() {
     let fullnode_coins = cluster
         .fullnode_handle
         .iota_node
-        .with(|node| node.state().get_owned_coins(address, None, None, 100))
+        .with(|node| node.state().get_owned_coins(address, None, None, None, 100))
         .unwrap();
 
-    let fullnode_coins: Vec<_> = fullnode_coins.into_iter().map(|(coin, _)| coin).collect();
+    let fullnode_coins = fullnode_coins.data;
     assert_eq!(rpc_all_coins.data.len(), fullnode_coins.len());
     assert_eq!(fullnode_coins, rpc_all_coins.data);
 }
@@ -484,10 +484,10 @@ async fn get_all_coins_with_multiple_coin_types() {
     let fullnode_coins = cluster
         .fullnode_handle
         .iota_node
-        .with(|node| node.state().get_owned_coins(address, None, None, 100))
+        .with(|node| node.state().get_owned_coins(address, None, None, None, 100))
         .unwrap();
 
-    let fullnode_coins: Vec<_> = fullnode_coins.into_iter().map(|(coin, _)| coin).collect();
+    let fullnode_coins = fullnode_coins.data;
     assert_eq!(rpc_all_coins.data.len(), fullnode_coins.len());
     assert_eq!(fullnode_coins, rpc_all_coins.data);
 }

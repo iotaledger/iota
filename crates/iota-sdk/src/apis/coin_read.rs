@@ -114,7 +114,8 @@ impl CoinReadApi {
     /// on a later page, because its balance changed while the pages were read,
     /// is yielded as first seen. Where the coin's current version matters,
     /// collect the coins and keep each coin's highest version, as
-    /// [`Self::select_coins`] does.
+    /// [`Self::select_coins`] does. The stream ends at the first failed
+    /// request; [`Self::select_coins`] returns that error instead.
     ///
     /// The coin type defaults to `0x2::iota::IOTA`.
     ///
@@ -140,45 +141,24 @@ impl CoinReadApi {
         owner: Address,
         coin_type: impl Into<Option<String>>,
     ) -> impl Stream<Item = Coin> + '_ {
-        once_each(self.coin_pages(owner, coin_type.into()))
+        once_each(
+            self.coin_pages(owner, coin_type.into())
+                .take_while(|coin| future::ready(coin.is_ok()))
+                .filter_map(|coin| future::ready(coin.ok())),
+        )
     }
 
     /// The coins of every page `get_coins` returns, in order, including a coin
-    /// that comes back on a later page.
+    /// that comes back on a later page; ends after the first failed request.
     fn coin_pages(
         &self,
         owner: Address,
         coin_type: Option<String>,
-    ) -> impl Stream<Item = Coin> + '_ {
-        stream::unfold(
-            (
-                vec![],
-                // cursor
-                None,
-                // has_next_page
-                true,
-                coin_type,
-            ),
-            move |(mut data, cursor, has_next_page, coin_type)| async move {
-                if let Some(item) = data.pop() {
-                    Some((item, (data, cursor, has_next_page, coin_type)))
-                } else if has_next_page {
-                    let page = self
-                        .get_coins(owner, coin_type.clone(), cursor, Some(100))
-                        .await
-                        .ok()?;
-                    let mut data = page.data;
-                    data.reverse();
-                    // Without a cursor the next request would restart the
-                    // stream from the first page.
-                    let has_next_page = page.has_next_page && page.next_cursor.is_some();
-                    data.pop()
-                        .map(|item| (item, (data, page.next_cursor, has_next_page, coin_type)))
-                } else {
-                    None
-                }
-            },
-        )
+    ) -> impl Stream<Item = IotaRpcResult<Coin>> + '_ {
+        coins_of_pages(move |cursor| {
+            let coin_type = coin_type.clone();
+            async move { self.get_coins(owner, coin_type, cursor, Some(100)).await }
+        })
     }
 
     /// Get a list of coins for the given address filtered by coin type with at
@@ -217,7 +197,7 @@ impl CoinReadApi {
         exclude: Vec<ObjectId>,
     ) -> IotaRpcResult<Vec<Coin>> {
         let (coins, total) =
-            select_from(self.coin_pages(address, coin_type.into()), amount, &exclude).await;
+            select_from(self.coin_pages(address, coin_type.into()), amount, &exclude).await?;
         if total < amount {
             return Err(Error::InsufficientFunds { address, amount });
         }
@@ -355,24 +335,51 @@ fn once_each(coins: impl Stream<Item = Coin>) -> impl Stream<Item = Coin> {
     coins.filter(move |coin: &Coin| future::ready(seen.insert(coin.coin_object_id)))
 }
 
+/// The coins of the pages `fetch` returns for each cursor, starting without
+/// one, in order. An empty page that has a next page does not end them; the
+/// first error does, after it is yielded.
+fn coins_of_pages<'a, F, Fut>(fetch: F) -> impl Stream<Item = IotaRpcResult<Coin>> + 'a
+where
+    F: Fn(Option<OwnedObjectCursor>) -> Fut + 'a,
+    Fut: future::Future<Output = IotaRpcResult<CoinPage>> + 'a,
+{
+    stream::unfold(
+        // The cursor of the next page to fetch, `None` once there is none.
+        (Some(None), fetch),
+        |(next, fetch)| async move {
+            let cursor = next?;
+            Some(match fetch(cursor).await {
+                Ok(page) => {
+                    // Without a cursor the next request would restart from
+                    // the first page.
+                    let next = page.next_cursor.filter(|_| page.has_next_page).map(Some);
+                    (page.data.into_iter().map(Ok).collect(), (next, fetch))
+                }
+                Err(e) => (vec![Err(e)], (None, fetch)),
+            })
+        },
+    )
+    .flat_map(stream::iter)
+}
+
 /// The coins of `coins`, in order, until they add up to `amount`, leaving out
 /// `exclude`; with their total, which falls short of `amount` if `coins` runs
-/// out first.
+/// out first. Fails with the first error of `coins`.
 ///
 /// A coin that comes back with a higher version, because its balance changed
 /// while the pages were read, takes the place of its earlier copy, so the
 /// selection holds the version a transaction can use.
 async fn select_from(
-    coins: impl Stream<Item = Coin>,
+    coins: impl Stream<Item = IotaRpcResult<Coin>>,
     amount: u128,
     exclude: &[ObjectId],
-) -> (Vec<Coin>, u128) {
+) -> IotaRpcResult<(Vec<Coin>, u128)> {
     let mut selected: Vec<Coin> = Vec::new();
     let mut positions: HashMap<ObjectId, usize> = HashMap::new();
     let mut total = 0u128;
     let mut coins = pin!(coins);
     while total < amount {
-        let Some(coin) = coins.next().await else {
+        let Some(coin) = coins.next().await.transpose()? else {
             break;
         };
         if exclude.contains(&coin.coin_object_id) {
@@ -393,7 +400,7 @@ async fn select_from(
             }
         }
     }
-    (selected, total)
+    Ok((selected, total))
 }
 
 #[cfg(test)]
@@ -409,6 +416,66 @@ mod tests {
             balance,
             previous_transaction: iota_sdk_types::TransactionDigest::ZERO,
         }
+    }
+
+    fn ok_coins<const N: usize>(coins: [Coin; N]) -> impl Stream<Item = IotaRpcResult<Coin>> {
+        stream::iter(coins.map(Ok))
+    }
+
+    fn page(data: Vec<Coin>, has_next_page: bool) -> CoinPage {
+        let next_cursor = has_next_page.then(|| OwnedObjectCursor::ObjectId(ObjectId::random()));
+        CoinPage {
+            data,
+            next_cursor,
+            has_next_page,
+            oldest_available_checkpoint: None,
+        }
+    }
+
+    /// Serves `pages` in order, one per request.
+    fn serve(
+        pages: Vec<IotaRpcResult<CoinPage>>,
+    ) -> impl Fn(Option<OwnedObjectCursor>) -> future::Ready<IotaRpcResult<CoinPage>> {
+        let pages = std::sync::Mutex::new(pages.into_iter());
+        move |_| {
+            future::ready(
+                pages
+                    .lock()
+                    .unwrap()
+                    .next()
+                    .expect("no page was asked for after the last"),
+            )
+        }
+    }
+
+    /// An empty page that has a next page does not end the coins.
+    #[tokio::test]
+    async fn an_empty_page_with_a_next_page_is_read_past() {
+        let (a, b) = (ObjectId::random(), ObjectId::random());
+        let pages = serve(vec![
+            Ok(page(vec![coin(a, 1, 5)], true)),
+            Ok(page(vec![], true)),
+            Ok(page(vec![coin(b, 1, 3)], false)),
+        ]);
+
+        let coins: Vec<_> = coins_of_pages(pages).map(Result::unwrap).collect().await;
+        assert_eq!(picked(&coins), [(a, 1), (b, 1)]);
+    }
+
+    /// A failed request fails the selection instead of reporting too few
+    /// funds.
+    #[tokio::test]
+    async fn a_failed_request_fails_the_selection() {
+        let a = ObjectId::random();
+        let pages = serve(vec![
+            Ok(page(vec![coin(a, 1, 5)], true)),
+            Err(Error::Data("timed out".to_string())),
+        ]);
+
+        let err = select_from(coins_of_pages(pages), 10, &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Data(_)), "{err}");
     }
 
     /// The selected coins as `(id, version)`, in selection order.
@@ -435,9 +502,9 @@ mod tests {
     #[tokio::test]
     async fn a_newer_copy_of_a_selected_coin_replaces_it() {
         let (a, b, c) = (ObjectId::random(), ObjectId::random(), ObjectId::random());
-        let coins = stream::iter([coin(a, 1, 5), coin(b, 1, 3), coin(a, 2, 4), coin(c, 1, 9)]);
+        let coins = ok_coins([coin(a, 1, 5), coin(b, 1, 3), coin(a, 2, 4), coin(c, 1, 9)]);
 
-        let (selected, total) = select_from(coins, 15, &[]).await;
+        let (selected, total) = select_from(coins, 15, &[]).await.unwrap();
         assert_eq!(picked(&selected), [(a, 2), (b, 1), (c, 1)]);
         assert_eq!(total, 16);
     }
@@ -447,14 +514,14 @@ mod tests {
     #[tokio::test]
     async fn a_lower_newer_balance_selects_further_coins() {
         let (a, b, c) = (ObjectId::random(), ObjectId::random(), ObjectId::random());
-        let coins = stream::iter([coin(a, 1, 5), coin(b, 1, 3), coin(a, 2, 1), coin(c, 1, 9)]);
+        let coins = ok_coins([coin(a, 1, 5), coin(b, 1, 3), coin(a, 2, 1), coin(c, 1, 9)]);
 
-        let (selected, total) = select_from(coins, 8, &[]).await;
+        let (selected, total) = select_from(coins, 8, &[]).await.unwrap();
         assert_eq!(picked(&selected), [(a, 1), (b, 1)]);
         assert_eq!(total, 8, "the amount is covered before the newer copy");
 
-        let coins = stream::iter([coin(a, 1, 5), coin(b, 1, 3), coin(a, 2, 1), coin(c, 1, 9)]);
-        let (selected, total) = select_from(coins, 9, &[]).await;
+        let coins = ok_coins([coin(a, 1, 5), coin(b, 1, 3), coin(a, 2, 1), coin(c, 1, 9)]);
+        let (selected, total) = select_from(coins, 9, &[]).await.unwrap();
         assert_eq!(picked(&selected), [(a, 2), (b, 1), (c, 1)]);
         assert_eq!(total, 13);
     }
@@ -463,9 +530,9 @@ mod tests {
     #[tokio::test]
     async fn older_copies_and_excluded_coins_are_left_out() {
         let (a, b, c) = (ObjectId::random(), ObjectId::random(), ObjectId::random());
-        let coins = stream::iter([coin(a, 2, 5), coin(b, 1, 7), coin(a, 1, 9), coin(c, 1, 4)]);
+        let coins = ok_coins([coin(a, 2, 5), coin(b, 1, 7), coin(a, 1, 9), coin(c, 1, 4)]);
 
-        let (selected, total) = select_from(coins, 100, &[b]).await;
+        let (selected, total) = select_from(coins, 100, &[b]).await.unwrap();
         assert_eq!(picked(&selected), [(a, 2), (c, 1)]);
         assert_eq!(total, 9);
     }
