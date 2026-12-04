@@ -17,9 +17,19 @@ use iota::public_key::{Self, PublicKey};
 use iota::signature_scheme;
 use iota::smart_account::{Self, SmartAccount};
 use iota::smart_account_builtin_authenticator;
+use iota::smart_account_rotation_rules;
 use iota::test_scenario::{Self, Scenario};
 use iota::test_utils::{assert_eq, assert_ref_eq};
 use std::ascii;
+
+use fun smart_account_rotation_rules::add_auth_rotation_rule as SmartAccount.add_auth_rotation_rule;
+use fun smart_account_rotation_rules::request_auth_function_ref_rotation_v1
+    as SmartAccount.request_auth_function_ref_rotation_v1;
+use fun smart_account_rotation_rules::confirm_auth_function_ref_rotation_v1
+    as SmartAccount.confirm_auth_function_ref_rotation_v1;
+
+/// A rotation rule from another module.
+public struct OtherRule has drop {}
 
 // === Fixtures ===
 //
@@ -809,6 +819,194 @@ fun core_rotation_between_custom_authenticators_works() {
         account.rotate_auth_function_ref_v1(other_custom_authenticator(), scenario.ctx());
 
         assert_ref_eq(account.borrow_auth_function_ref_v1(), &other_custom_authenticator());
+    });
+}
+
+// === With rotation rules ===
+
+#[test]
+#[expected_failure(abort_code = iota::smart_account::EAuthRotationRulesAttached)]
+fun rotate_to_custom_authenticator_v1_aborts_with_a_rule_attached() {
+    builtin_account_test!(|account, scenario| {
+        account.add_auth_rotation_rule(OtherRule {}, 0u64, scenario.ctx());
+
+        smart_account_builtin_authenticator::rotate_to_custom_authenticator_v1(
+            account,
+            custom_authenticator(),
+            scenario.ctx(),
+        );
+    });
+}
+
+#[test]
+#[expected_failure(abort_code = iota::smart_account::EAuthRotationRulesAttached)]
+fun rotate_to_builtin_authenticator_v1_aborts_with_a_rule_attached() {
+    custom_account_test!(|account, scenario| {
+        account.add_auth_rotation_rule(OtherRule {}, 0u64, scenario.ctx());
+
+        smart_account_builtin_authenticator::rotate_to_builtin_authenticator_v1(
+            account,
+            key(),
+            ACCOUNT_SIGNATURE,
+            VALID_UNTIL_EPOCH,
+            scenario.ctx(),
+        );
+    });
+}
+
+#[test]
+fun rotations_with_request_carry_the_rules_receipts() {
+    builtin_account_test!(|account, scenario| {
+        account.add_auth_rotation_rule(OtherRule {}, 0u64, scenario.ctx());
+
+        let mut request = account.request_auth_function_ref_rotation_v1(
+            custom_authenticator(),
+            scenario.ctx(),
+        );
+        request.add_auth_rotation_receipt(OtherRule {});
+        let detached =
+            smart_account_builtin_authenticator::rotate_to_custom_authenticator_with_request_v1(
+                account,
+                request,
+                scenario.ctx(),
+            );
+        assert_eq(detached, key());
+        assert_eq(smart_account_builtin_authenticator::has_public_key(account), false);
+        assert_ref_eq(account.borrow_auth_function_ref_v1(), &custom_authenticator());
+
+        let mut request = account.request_auth_function_ref_rotation_v1(
+            builtin_authenticator(),
+            scenario.ctx(),
+        );
+        request.add_auth_rotation_receipt(OtherRule {});
+        smart_account_builtin_authenticator::rotate_to_builtin_authenticator_with_request_v1(
+            account,
+            request,
+            other_key(),
+            OTHER_KEY_ACCOUNT_SIGNATURE,
+            VALID_UNTIL_EPOCH,
+            scenario.ctx(),
+        );
+
+        assert_eq(smart_account_builtin_authenticator::has_builtin_authenticator(account), true);
+        assert_ref_eq(
+            smart_account_builtin_authenticator::borrow_public_key(account),
+            &other_key(),
+        );
+    });
+}
+
+#[test]
+#[
+    expected_failure(
+        abort_code = iota::smart_account_rotation_rules::EAuthRotationRulesNotSatisfied,
+    ),
+]
+fun rotate_to_custom_authenticator_with_request_v1_aborts_with_a_receipt_missing() {
+    builtin_account_test!(|account, scenario| {
+        account.add_auth_rotation_rule(OtherRule {}, 0u64, scenario.ctx());
+
+        let request = account.request_auth_function_ref_rotation_v1(
+            custom_authenticator(),
+            scenario.ctx(),
+        );
+        smart_account_builtin_authenticator::rotate_to_custom_authenticator_with_request_v1(
+            account,
+            request,
+            scenario.ctx(),
+        );
+    });
+}
+
+#[test]
+#[
+    expected_failure(
+        abort_code = iota::smart_account_builtin_authenticator::EAuthenticatorIsNotBuiltin,
+    ),
+]
+fun rotate_to_builtin_authenticator_with_request_v1_aborts_for_a_custom_request() {
+    custom_account_test!(|account, scenario| {
+        let request = account.request_auth_function_ref_rotation_v1(
+            other_custom_authenticator(),
+            scenario.ctx(),
+        );
+        smart_account_builtin_authenticator::rotate_to_builtin_authenticator_with_request_v1(
+            account,
+            request,
+            key(),
+            ACCOUNT_SIGNATURE,
+            VALID_UNTIL_EPOCH,
+            scenario.ctx(),
+        );
+    });
+}
+
+#[test]
+#[expected_failure(abort_code = iota::smart_account_builtin_authenticator::EAuthenticatorIsBuiltin)]
+fun rotate_to_custom_authenticator_with_request_v1_aborts_for_a_builtin_request() {
+    builtin_account_test!(|account, scenario| {
+        let request = account.request_auth_function_ref_rotation_v1(
+            builtin_authenticator(),
+            scenario.ctx(),
+        );
+        smart_account_builtin_authenticator::rotate_to_custom_authenticator_with_request_v1(
+            account,
+            request,
+            scenario.ctx(),
+        );
+    });
+}
+
+#[test]
+#[
+    expected_failure(
+        abort_code = iota::smart_account_rotation_rules::EAccountChangedAfterRequest,
+    ),
+]
+fun request_does_not_survive_a_rotation_to_the_builtin_authenticator() {
+    custom_account_test!(|account, scenario| {
+        account.add_auth_rotation_rule(OtherRule {}, 0u64, scenario.ctx());
+        let mut stale = account.request_auth_function_ref_rotation_v1(
+            other_custom_authenticator(),
+            scenario.ctx(),
+        );
+        stale.add_auth_rotation_receipt(OtherRule {});
+
+        let mut request = account.request_auth_function_ref_rotation_v1(
+            builtin_authenticator(),
+            scenario.ctx(),
+        );
+        request.add_auth_rotation_receipt(OtherRule {});
+        smart_account_builtin_authenticator::rotate_to_builtin_authenticator_with_request_v1(
+            account,
+            request,
+            key(),
+            ACCOUNT_SIGNATURE,
+            VALID_UNTIL_EPOCH,
+            scenario.ctx(),
+        );
+
+        account.confirm_auth_function_ref_rotation_v1(stale, scenario.ctx());
+    });
+}
+
+#[test]
+fun rotate_public_key_needs_no_request_with_a_rule_attached() {
+    builtin_account_test!(|account, scenario| {
+        account.add_auth_rotation_rule(OtherRule {}, 0u64, scenario.ctx());
+
+        smart_account_builtin_authenticator::rotate_public_key(
+            account,
+            other_key(),
+            OTHER_KEY_ACCOUNT_SIGNATURE,
+            VALID_UNTIL_EPOCH,
+            scenario.ctx(),
+        );
+
+        assert_ref_eq(
+            smart_account_builtin_authenticator::borrow_public_key(account),
+            &other_key(),
+        );
     });
 }
 

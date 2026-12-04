@@ -17,6 +17,13 @@
 /// `smart_account::build_v1` and `smart_account::rotate_auth_function_ref_v1` check the same
 /// pairing, so no `SmartAccount` can have the key or the built-in authenticator without the other.
 ///
+/// While the account has rotation rules attached (see `iota::smart_account_rotation_rules`),
+/// `rotate_to_builtin_authenticator_v1` and `rotate_to_custom_authenticator_v1` abort. Make the
+/// request with `smart_account_rotation_rules::request_auth_function_ref_rotation_v1`, add the
+/// receipts of the attached rules, and pass it to `rotate_to_builtin_authenticator_with_request_v1`
+/// or `rotate_to_custom_authenticator_with_request_v1`. `rotate_public_key` leaves the
+/// authenticator as it is and needs no request.
+///
 /// After a rotation that replaces or detaches the key, a transaction signed with the previous key
 /// fails. With validator attestation, a lagging or faulty validator can still make the account pay
 /// its gas, for at most `attestation_freshness_window_commits` commits, not past the epoch's end.
@@ -47,6 +54,7 @@ use iota::authenticator_function::AuthenticatorFunctionRefV1;
 use iota::builtin_authenticator_functions::{Self, builtin_authenticator_function_ref_v1};
 use iota::public_key::PublicKey;
 use iota::smart_account::{Self, SmartAccount, SmartAccountBuilder};
+use iota::smart_account_rotation_rules::{Self, AuthRotationRequest};
 
 // === Errors ===
 
@@ -66,6 +74,9 @@ const EInvalidKeyProof: vector<u8> = b"The key proof is not a valid signature by
 /// The native `key_proof_message` aborts with this code when the chain identifier or the nonce is
 /// not 32 bytes.
 const EInvalidKeyProofMessageValue: u64 = 5;
+#[error(code = 6)]
+const EAuthenticatorIsNotBuiltin: vector<u8> =
+    b"Rotate to a custom authenticator with `rotate_to_custom_authenticator_with_request_v1`.";
 
 // === Public Functions ===
 
@@ -126,6 +137,8 @@ public fun borrow_public_key(account: &SmartAccount): &PublicKey {
 /// `account::AuthenticatorFunctionRefV1Rotated` event on success.
 ///
 /// Aborts if the transaction sender is not the account.
+/// Aborts if the account has rotation rules attached; use
+/// `rotate_to_builtin_authenticator_with_request_v1`.
 /// Aborts if the built-in authenticator is already set; use `rotate_public_key` instead.
 /// Aborts if the current epoch is later than `valid_until_epoch`.
 /// Aborts if `key_proof` is not a valid proof by `public_key`.
@@ -139,18 +152,44 @@ public fun rotate_to_builtin_authenticator_v1(
 ): AuthenticatorFunctionRefV1<SmartAccount> {
     // Ensuring the sender is the smart account is done in
     // `smart_account::rotate_auth_function_ref_v1`, below.
-    assert!(!has_builtin_authenticator(account), EBuiltinAuthenticatorAlreadySet);
-    verify_key_proof(
-        &public_key,
-        &key_proof,
-        account.account_address(),
-        false,
-        valid_until_epoch,
-        ctx,
-    );
-
-    builtin_authenticator_functions::attach_public_key(account.uid_mut(), public_key);
+    attach_public_key_for_rotation(account, public_key, key_proof, valid_until_epoch, ctx);
     account.rotate_auth_function_ref_v1(builtin_authenticator_function_ref_v1(), ctx)
+}
+
+/// Attaches `public_key` to the account and rotates its authenticator to the built-in one with
+/// `request`, which must carry the receipts of every rotation rule attached to the account.
+/// Returns the previous authenticator.
+///
+/// `key_proof` is the key holder's proof (see the module documentation), for this existing
+/// account. It is in the flag-prefixed wire format of the key's scheme.
+///
+/// Emits a `builtin_authenticator_functions::PublicKeyAttached` event and an
+/// `account::AuthenticatorFunctionRefV1Rotated` event on success.
+///
+/// Aborts if the transaction sender is not the account.
+/// Aborts if `request` does not rotate to the built-in authenticator.
+/// Aborts if the built-in authenticator is already set; use `rotate_public_key` instead.
+/// Aborts if the current epoch is later than `valid_until_epoch`.
+/// Aborts if `key_proof` is not a valid proof by `public_key`.
+/// Aborts if `request` is not approved by every rule attached to the account (see
+/// `smart_account_rotation_rules::confirm_auth_function_ref_rotation_v1`).
+/// Aborts if `enable_builtin_move_authenticators` is not enabled in the protocol config.
+public fun rotate_to_builtin_authenticator_with_request_v1(
+    account: &mut SmartAccount,
+    request: AuthRotationRequest,
+    public_key: PublicKey,
+    key_proof: vector<u8>,
+    valid_until_epoch: u64,
+    ctx: &TxContext,
+): AuthenticatorFunctionRefV1<SmartAccount> {
+    // Ensuring the sender is the smart account is done in
+    // `smart_account_rotation_rules::confirm_auth_function_ref_rotation_v1`, below.
+    assert!(
+        builtin_authenticator_functions::is_builtin_authenticator(request.request_authenticator()),
+        EAuthenticatorIsNotBuiltin,
+    );
+    attach_public_key_for_rotation(account, public_key, key_proof, valid_until_epoch, ctx);
+    smart_account_rotation_rules::confirm_auth_function_ref_rotation_v1(account, request, ctx)
 }
 
 /// Rotates the account's authenticator from the built-in one to the custom `authenticator`,
@@ -163,6 +202,8 @@ public fun rotate_to_builtin_authenticator_v1(
 /// `account::AuthenticatorFunctionRefV1Rotated` event on success.
 ///
 /// Aborts if the transaction sender is not the account.
+/// Aborts if the account has rotation rules attached; use
+/// `rotate_to_custom_authenticator_with_request_v1`.
 /// Aborts if `authenticator` is the built-in one; use `rotate_to_builtin_authenticator_v1`.
 /// Aborts if the built-in authenticator is not set; use
 /// `smart_account::rotate_auth_function_ref_v1`.
@@ -173,14 +214,37 @@ public fun rotate_to_custom_authenticator_v1(
 ): PublicKey {
     // Ensuring the sender is the smart account is done in
     // `smart_account::rotate_auth_function_ref_v1`, below.
-    assert!(
-        !builtin_authenticator_functions::is_builtin_authenticator(&authenticator),
-        EAuthenticatorIsBuiltin,
-    );
-    assert!(has_builtin_authenticator(account), EBuiltinAuthenticatorNotSet);
-
-    let public_key = builtin_authenticator_functions::detach_public_key(account.uid_mut());
+    let public_key = detach_public_key_for_rotation(account, &authenticator);
     account.rotate_auth_function_ref_v1(authenticator, ctx);
+    public_key
+}
+
+/// Rotates the account's authenticator from the built-in one to the custom authenticator of
+/// `request`, which must carry the receipts of every rotation rule attached to the account,
+/// detaching the public key. Returns that key.
+///
+/// To rotate from one custom authenticator to another, confirm the request with
+/// `smart_account_rotation_rules::confirm_auth_function_ref_rotation_v1`.
+///
+/// Emits a `builtin_authenticator_functions::PublicKeyDetached` event and an
+/// `account::AuthenticatorFunctionRefV1Rotated` event on success.
+///
+/// Aborts if the transaction sender is not the account.
+/// Aborts if `request` rotates to the built-in authenticator; use
+/// `rotate_to_builtin_authenticator_with_request_v1`.
+/// Aborts if the built-in authenticator is not set; use
+/// `smart_account_rotation_rules::confirm_auth_function_ref_rotation_v1`.
+/// Aborts if `request` is not approved by every rule attached to the account (see
+/// `smart_account_rotation_rules::confirm_auth_function_ref_rotation_v1`).
+public fun rotate_to_custom_authenticator_with_request_v1(
+    account: &mut SmartAccount,
+    request: AuthRotationRequest,
+    ctx: &TxContext,
+): PublicKey {
+    // Ensuring the sender is the smart account is done in
+    // `smart_account_rotation_rules::confirm_auth_function_ref_rotation_v1`, below.
+    let public_key = detach_public_key_for_rotation(account, request.request_authenticator());
+    smart_account_rotation_rules::confirm_auth_function_ref_rotation_v1(account, request, ctx);
     public_key
 }
 
@@ -249,6 +313,48 @@ fun claim_account_v1(public_key: PublicKey, ctx: &TxContext) {
 fun with_public_key(mut builder: SmartAccountBuilder, public_key: PublicKey): SmartAccountBuilder {
     builtin_authenticator_functions::attach_public_key(builder.account_uid_mut(), public_key);
     builder
+}
+
+/// Checks a rotation of the account to the built-in authenticator and attaches `public_key`.
+///
+/// Aborts if the built-in authenticator is already set.
+/// Aborts unless `key_proof` is a proof by `public_key` for attaching it to the account.
+fun attach_public_key_for_rotation(
+    account: &mut SmartAccount,
+    public_key: PublicKey,
+    key_proof: vector<u8>,
+    valid_until_epoch: u64,
+    ctx: &TxContext,
+) {
+    assert!(!has_builtin_authenticator(account), EBuiltinAuthenticatorAlreadySet);
+    verify_key_proof(
+        &public_key,
+        &key_proof,
+        account.account_address(),
+        false,
+        valid_until_epoch,
+        ctx,
+    );
+
+    builtin_authenticator_functions::attach_public_key(account.uid_mut(), public_key);
+}
+
+/// Checks a rotation of the account from the built-in authenticator to the custom
+/// `authenticator`, and detaches and returns the public key.
+///
+/// Aborts if `authenticator` is the built-in one.
+/// Aborts if the built-in authenticator is not set.
+fun detach_public_key_for_rotation(
+    account: &mut SmartAccount,
+    authenticator: &AuthenticatorFunctionRefV1<SmartAccount>,
+): PublicKey {
+    assert!(
+        !builtin_authenticator_functions::is_builtin_authenticator(authenticator),
+        EAuthenticatorIsBuiltin,
+    );
+    assert!(has_builtin_authenticator(account), EBuiltinAuthenticatorNotSet);
+
+    builtin_authenticator_functions::detach_public_key(account.uid_mut())
 }
 
 /// Aborts unless `signature` is a proof by `public_key` for attaching it to `account`.
