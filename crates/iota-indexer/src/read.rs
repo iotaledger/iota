@@ -34,7 +34,8 @@ use iota_json_rpc_types::{
     TransactionFilter, TransactionFilterV2,
 };
 use iota_package_resolver::{
-    Package, PackageStore, PackageStoreWithLruCache, Resolver, error::Error as PackageResolverError,
+    Limits, Package, PackageStore, PackageStoreWithLruCache, Resolver,
+    error::Error as PackageResolverError,
 };
 use iota_sdk_move_types::iota_framework::vec_map::VecMap;
 use iota_sdk_types::{
@@ -201,7 +202,8 @@ impl IndexerReader {
     pub fn new(pool: ConnectionPool, watermark_cache: WatermarkCache) -> Self {
         let indexer_store_pkg_resolver = IndexerStorePackageResolver::new(pool.clone());
         let package_cache = PackageStoreWithLruCache::new(indexer_store_pkg_resolver);
-        let package_resolver = Arc::new(Resolver::new(package_cache));
+        let package_resolver =
+            Arc::new(Resolver::new_with_limits(package_cache, Limits::default()));
         let obj_type_cache = Arc::new(Mutex::new(SizedCache::with_size(10000)));
         Self {
             pool,
