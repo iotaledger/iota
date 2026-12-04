@@ -469,6 +469,19 @@ impl ValidatorService {
             }
         };
 
+        // Check if already executed. Transient cache errors are treated as
+        // "not found" — consensus handles dedup, so the normal submission
+        // flow continues safely. Before the overload checks, so that a
+        // resubmission still gets its effects while the validator sheds.
+        if let Some(effects) = state
+            .get_transaction_cache_reader()
+            .try_get_executed_effects(&tx_digest)
+            .ok()
+            .flatten()
+        {
+            return (build_executed(effects), Weight::one());
+        }
+
         // A validator whose execution is overloaded sheds a share of the dry
         // runs, which use the same cores. Before the slot, so nothing is spent
         // on a submission it refuses.
@@ -502,18 +515,6 @@ impl ValidatorService {
                 let weight = normalize(&e);
                 return (TxStatusUpdate::Rejected { error: e }, weight);
             }
-        }
-
-        // Check if already executed. Transient cache errors are treated as
-        // "not found" — consensus handles dedup, so the normal submission
-        // flow continues safely.
-        if let Some(effects) = state
-            .get_transaction_cache_reader()
-            .try_get_executed_effects(&tx_digest)
-            .ok()
-            .flatten()
-        {
-            return (build_executed(effects), Weight::one());
         }
 
         // Suppress duplicate resubmissions of a transaction that is still in
