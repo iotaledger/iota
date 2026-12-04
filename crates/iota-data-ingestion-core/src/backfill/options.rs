@@ -1,14 +1,13 @@
 // Copyright (c) 2026 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{num::NonZeroUsize, time::Duration};
+use std::num::NonZeroUsize;
 
 use backoff::ExponentialBackoff;
 
 use crate::backfill::order::IngestionOrder;
 
 const DEFAULT_WORKER_CONCURRENCY: usize = 1;
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Options for configuring a [`BackfillExecutor`](crate::BackfillExecutor).
 #[derive(Clone, Debug)]
@@ -19,8 +18,6 @@ pub struct BackfillOptions {
     pub(crate) worker_concurrency: usize,
     /// Retry policy for processing a checkpoint and for committing a batch.
     pub(crate) backoff: ExponentialBackoff,
-    /// Time the store may take to return the next checkpoint.
-    pub(crate) timeout: Duration,
 }
 
 impl BackfillOptions {
@@ -47,14 +44,6 @@ impl BackfillOptions {
         self.backoff = backoff;
         self
     }
-
-    /// Sets the time the store may take to return the next checkpoint.
-    ///
-    /// Default: 30 seconds.
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
 }
 
 impl Default for BackfillOptions {
@@ -63,7 +52,6 @@ impl Default for BackfillOptions {
             order: IngestionOrder::default(),
             worker_concurrency: DEFAULT_WORKER_CONCURRENCY,
             backoff: ExponentialBackoff::default(),
-            timeout: DEFAULT_TIMEOUT,
         }
     }
 }
