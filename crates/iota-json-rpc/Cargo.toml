@@ -65,6 +65,9 @@ typed-store.workspace = true
 expect-test.workspace = true
 mockall.workspace = true
 roaring.workspace = true
+tempfile.workspace = true
 
 # internal dependencies
+iota-core = { workspace = true, features = ["test-utils"] }
+iota-swarm-config.workspace = true
 telemetry-subscribers.workspace = true
