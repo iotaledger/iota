@@ -185,3 +185,17 @@ async fn list_smart_accounts_by_key_rejects_bad_scheme() {
         assert_eq!(status.code(), Code::InvalidArgument, "{bad:?}");
     }
 }
+
+#[tokio::test]
+async fn list_smart_accounts_by_key_rejects_a_zero_page_size() {
+    let (bytes, key) = ed25519_key();
+    let (mock, _accounts) = mock_with_accounts(&key, 2, &[]);
+    let (handle, _reader) = start_test_server(Arc::new(mock), |_| {}).await;
+    let mut client = connect_state_client(&handle).await;
+
+    let status = list(&mut client, request(&bytes).with_page_size(0))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert!(status.message().contains("page_size"), "{status:?}");
+}

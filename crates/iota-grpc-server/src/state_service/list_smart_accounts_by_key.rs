@@ -96,7 +96,7 @@ pub(crate) fn list_smart_accounts_by_key(
     let public_key = require_public_key(scheme, raw_bytes)?;
     let key_id = account_key_id(&public_key);
     let read_mask = validate_read_mask::<Object>(read_mask, LIST_OWNED_OBJECTS_READ_MASK)?;
-    let page_size = validate_page_size(page_size, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
+    let page_size = validate_page_size(page_size, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE)?;
     let max_message_size = validate_max_message_size(max_message_size_bytes)?;
 
     let page_token: Option<PageToken> = decode_page_token(&page_token)?;
