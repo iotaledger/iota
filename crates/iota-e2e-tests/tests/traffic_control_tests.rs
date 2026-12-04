@@ -30,7 +30,8 @@ use iota_types::{
     messages_grpc::{GetTxStatusRequest, TxStatusQuery, TxStatusUpdate},
     quorum_driver_types::ExecuteTransactionRequestType,
     traffic_control::{
-        FreqThresholdConfig, PolicyConfig, PolicyType, TrafficControlReconfigParams, Weight,
+        AccessRules, DefaultAction, FreqThresholdConfig, PolicyConfig, PolicyType,
+        TrafficControlReconfigParams, Weight,
     },
     transaction::{SenderSignedTransactionAPI, TransactionEnvelope},
 };
@@ -534,6 +535,7 @@ async fn test_traffic_sim_no_blocks() {
             client_threshold: 5_050,
             proxied_client_threshold: 5_050,
             burst_secs: 4,
+            ..Default::default()
         }),
         error_policy_type: PolicyType::NoOp,
         spam_sample_rate: Weight::one(),
@@ -568,6 +570,7 @@ async fn test_traffic_sim_with_blocks() {
             client_threshold: 5_000,
             proxied_client_threshold: 5_000,
             burst_secs: 1,
+            ..Default::default()
         }),
         error_policy_type: PolicyType::NoOp,
         spam_sample_rate: Weight::one(),
@@ -605,6 +608,7 @@ async fn test_traffic_sim_with_sampled_spam() {
             client_threshold: 250,
             proxied_client_threshold: 250,
             burst_secs: 1,
+            ..Default::default()
         }),
         spam_sample_rate: Weight::new(0.5).unwrap(),
         dry_run: false,
@@ -628,13 +632,17 @@ async fn test_traffic_sim_with_sampled_spam() {
 }
 
 #[sim_test]
-async fn test_traffic_sim_allowlist_mode() {
+async fn test_traffic_sim_default_deny() {
     telemetry_subscribers::init_for_testing();
     let policy_config = PolicyConfig {
         connection_blocklist_ttl_sec: 1,
         proxy_blocklist_ttl_sec: 1,
-        // first two clients allowlisted, rest blocked
-        allow_list: Some(vec![String::from("127.0.0.0"), String::from("127.0.0.1")]),
+        // first two clients allowed, rest refused
+        access_rules: AccessRules {
+            allow: vec![String::from("127.0.0.0"), String::from("127.0.0.1")],
+            default: DefaultAction::Deny,
+            ..Default::default()
+        },
         dry_run: false,
         ..Default::default()
     };
