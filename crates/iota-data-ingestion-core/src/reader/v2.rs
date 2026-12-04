@@ -271,7 +271,7 @@ impl CheckpointReaderActor {
     ///
     /// Fails if the file does not give the checkpoint that the reader expects next, or if the
     /// capacity is full. Also fails if a checkpoint cannot go to the channel, or if the file ends
-    /// before the last checkpoint in its metadata.
+    /// at a checkpoint that doesn't match the last expected checkpoint as recorded in its metadata.
     ///
     /// After a failure, `file` keeps the checkpoints that the reader did not send. The exception
     /// is a checkpoint that cannot go to the channel.
