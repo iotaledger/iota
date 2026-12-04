@@ -955,11 +955,12 @@ async fn test_pcool_background_retry_reaches_finality() -> Result<(), anyhow::Er
         .expect("gas objects should produce at least one tx");
     let digest = *txn.digest();
 
-    // Break quorum so the first submission fails with a retriable error.
+    // Stop every validator so the first submission cannot reach consensus.
     let validator_addresses = test_cluster.get_validator_pubkeys();
     assert_eq!(validator_addresses.len(), 4);
-    test_cluster.stop_node(&validator_addresses[0]);
-    test_cluster.stop_node(&validator_addresses[1]);
+    for validator in &validator_addresses {
+        test_cluster.stop_node(validator);
+    }
 
     let err = orchestrator
         .execute_transaction_block(
@@ -981,8 +982,9 @@ async fn test_pcool_background_retry_reaches_finality() -> Result<(), anyhow::Er
 
     // Restore quorum. The background retry — no resubmission happens — must
     // drive the transaction to finality on its own.
-    test_cluster.start_node(&validator_addresses[0]).await;
-    test_cluster.start_node(&validator_addresses[1]).await;
+    for validator in &validator_addresses {
+        test_cluster.start_node(validator).await;
+    }
 
     let inclusion = handle
         .state()
