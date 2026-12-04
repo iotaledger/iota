@@ -12,28 +12,37 @@ ENV GIT_REVISION=$GIT_REVISION
 WORKDIR "/iota"
 
 # Install build dependencies, including clang and lld for faster linking
-RUN apt update && apt install -y cmake clang lld protobuf-compiler
+RUN apt update && apt install -y cmake clang lld protobuf-compiler jq
 
 # Configure Rust to use clang and lld as the linker
-RUN mkdir -p ~/.cargo && \
-    echo -e "[target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"\nrustflags = [\"-C\", \"link-arg=-fuse-ld=lld\"]" > ~/.cargo/config.toml
+ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld"
 
 # Install additional dependencies
 RUN apt install -y ca-certificates libpq5 libpq-dev
 
-# Copy in all crates, Cargo.toml, and Cargo.lock
 COPY crates crates
 COPY external-crates external-crates
 COPY iota-execution iota-execution
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock binary-build-list.json ./
 
-# Build the binaries and copy them to the working directory
-RUN cargo build --profile ${PROFILE} \
-      --bin iota-localnet \
-      --bin iota-tool \
-      --features ${CARGO_BUILD_FEATURES:=default} && \
-    cp $TARGET_FOLDER/iota-localnet ./iota-localnet && \
-    cp $TARGET_FOLDER/iota-tool ./iota-tool
+# Build each binary on its own so that one binary's features (e.g. iota-tool's
+# `tracing`, which iota-node refuses to start with) do not leak into the others.
+# CARGO_BUILD_FEATURES only applies to the first binary.
+RUN BINARIES="\
+      iota-localnet \
+      iota-tool \
+    "; \
+    set -e; \
+    extra="${CARGO_BUILD_FEATURES}"; \
+    for binary in $BINARIES; do \
+      features=$(jq -r --arg bin "$binary" '.release_binaries[$bin] // [] | join(",")' binary-build-list.json); \
+      features="${features}${extra:+${features:+,}${extra}}"; \
+      extra=""; \
+      echo ">>> Building $binary with features: $features"; \
+      cargo build --profile ${PROFILE} -p "$binary" --bin "$binary" ${features:+--features "$features"}; \
+      cp $TARGET_FOLDER/$binary ./$binary; \
+    done
 
 # Production image
 FROM debian:trixie-slim AS runtime

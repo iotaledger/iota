@@ -12,8 +12,9 @@ use fastcrypto::{
     },
     traits::{RecoverableSignature, ToFromBytes},
 };
-use move_binary_format::errors::PartialVMResult;
-use move_core_types::gas_algebra::InternalGas;
+use iota_types::crypto::is_secp256r1_compact_encoding;
+use move_binary_format::errors::{PartialVMError, PartialVMResult};
+use move_core_types::{gas_algebra::InternalGas, vm_status::StatusCode};
 use move_vm_runtime::{native_charge_gas_early_exit, native_functions::NativeContext};
 use move_vm_types::{
     loaded_data::runtime_types::Type,
@@ -264,6 +265,16 @@ pub fn secp256r1_verify(
         return Ok(NativeResult::ok(cost, smallvec![Value::bool(false)]));
     };
 
+    // Earlier protocol versions accept the SEC1 compact encoding.
+    // TODO(https://github.com/iotaledger/iota/issues/13951): when the
+    // fastcrypto dependency is updated to a version with
+    // `Secp256r1PublicKey::from_bytes_strict`, parse with it here instead.
+    let strict = get_extension!(context, ObjectRuntime)?
+        .protocol_config
+        .secp256r1_strict_public_keys();
+    if strict && is_secp256r1_compact_encoding(&public_key_bytes_ref) {
+        return Ok(NativeResult::ok(cost, smallvec![Value::bool(false)]));
+    }
     let Ok(pk) = <Secp256r1PublicKey as ToFromBytes>::from_bytes(&public_key_bytes_ref) else {
         return Ok(NativeResult::ok(cost, smallvec![Value::bool(false)]));
     };
@@ -275,4 +286,49 @@ pub fn secp256r1_verify(
     };
 
     Ok(NativeResult::ok(cost, smallvec![Value::bool(result)]))
+}
+
+#[derive(Clone)]
+pub struct EcdsaR1Secp256r1ValidatePubkeyCostParams {
+    pub ecdsa_r1_secp256r1_validate_pubkey_cost_base: Option<InternalGas>,
+}
+
+/// Implementation of the Move native function
+/// `ecdsa_r1::secp256r1_validate_pubkey(public_key: &vector<u8>): bool`
+///
+/// Returns `true` if `public_key` is a valid point on the secp256r1 curve in
+/// SEC1 form, compressed (33 bytes) or uncompressed (65 bytes), `false`
+/// otherwise. The SEC1 compact encoding (first byte `0x05`) is rejected.
+/// Passkey public keys use the same secp256r1 curve.
+///
+/// gas cost: ecdsa_r1_secp256r1_validate_pubkey_cost_base
+pub fn secp256r1_validate_pubkey(
+    context: &mut NativeContext,
+    ty_args: Vec<Type>,
+    mut args: VecDeque<Value>,
+) -> PartialVMResult<NativeResult> {
+    debug_assert!(ty_args.is_empty());
+    debug_assert!(args.len() == 1);
+
+    let cost_base = context
+        .extensions()
+        .get::<NativesCostTable>()?
+        .ecdsa_r1_secp256r1_validate_pubkey_cost_params
+        .ecdsa_r1_secp256r1_validate_pubkey_cost_base
+        .ok_or_else(|| {
+            PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+                .with_message("Gas cost for secp256r1_validate_pubkey not available".to_string())
+        })?;
+    native_charge_gas_early_exit!(context, cost_base);
+
+    let pubkey = pop_arg!(args, VectorRef);
+    let pubkey_ref = pubkey.as_bytes_ref();
+    let cost = context.gas_used();
+
+    // TODO(https://github.com/iotaledger/iota/issues/13951): when the
+    // fastcrypto dependency is updated to a version with
+    // `Secp256r1PublicKey::from_bytes_strict`, parse with it here instead.
+    let is_valid = !is_secp256r1_compact_encoding(&pubkey_ref)
+        && Secp256r1PublicKey::from_bytes(&pubkey_ref).is_ok();
+    Ok(NativeResult::ok(cost, smallvec![Value::bool(is_valid)]))
 }

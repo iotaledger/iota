@@ -3,6 +3,11 @@ source: crates/iota-graphql-rpc/tests/snapshot_tests.rs
 expression: sdl
 ---
 """
+The type of account created by a claim.
+"""
+union AccountClaimKind = SmartAccountClaim
+
+"""
 The 32-byte address that is an account address (corresponding to a public
 key).
 """
@@ -46,37 +51,8 @@ type Address implements IOwner {
 	Similar behavior to the `transactionBlocks` in Query but supporting the
 	additional `AddressTransactionBlockRelationship` filter, which
 	defaults to `SENT`.
-	
-	`scanLimit` restricts the number of candidate transactions scanned when
-	gathering a page of results. It is required for queries that apply two
-	or more complex filters (on function, affected address, recipient, input
-	object, changed object, or wrapped or deleted object), and can be at
-	most `serviceConfig.maxScanLimit`. A `kind` filter cannot be
-	combined with any of them.
-	
-	When the scan limit is reached the page will be returned even if it has
-	fewer than `first` results when paginating forward (`last` when
-	paginating backwards). If there are more transactions to scan,
-	`pageInfo.hasNextPage` (or `pageInfo.hasPreviousPage`) will be set to
-	`true`, and `PageInfo.endCursor` (or `PageInfo.startCursor`) will be set
-	to the last transaction that was scanned as opposed to the last (or
-	first) transaction in the page.
-	
-	Requesting the next (or previous) page after this cursor will resume the
-	search, scanning the next `scanLimit` many transactions in the
-	direction of pagination, and so on until all transactions in the
-	scanning range have been visited.
-	
-	By default, the scanning range includes all transactions known to
-	GraphQL, but it can be restricted by the `after` and `before`
-	cursors, and the `beforeCheckpoint`, `afterCheckpoint` and
-	`atCheckpoint` filters.
-	
-	DEPRECATION NOTICE: Support for the combination of two or more complex
-	filters as discussed above will stop with the v1.38 release. `scanLimit`
-	will thus become obsolete and will be removed as well.
 	"""
-	transactionBlocks(first: Int, after: String, last: Int, before: String, relation: AddressTransactionBlockRelationship, filter: TransactionBlockFilter, scanLimit: Int @deprecated(reason: "`scanLimit` will be removed with v1.38, along with the support for combining complex filters.")): TransactionBlockConnection!
+	transactionBlocks(first: Int, after: String, last: Int, before: String, relation: AddressTransactionBlockRelationship, filter: TransactionBlockFilter): TransactionBlockConnection!
 }
 
 type AddressConnection {
@@ -421,35 +397,8 @@ type Checkpoint {
 	epoch: Epoch
 	"""
 	Transactions in this checkpoint.
-	
-	`scanLimit` restricts the number of candidate transactions scanned when
-	gathering a page of results. It is required for queries that apply two
-	or more complex filters (on function, affected address, recipient, input
-	object, changed object, or wrapped or deleted object), and can be at
-	most `serviceConfig.maxScanLimit`. A `kind` filter cannot be
-	combined with any of them.
-	
-	When the scan limit is reached the page will be returned even if it has
-	fewer than `first` results when paginating forward (`last` when
-	paginating backwards). If there are more transactions to scan,
-	`pageInfo.hasNextPage` (or `pageInfo.hasPreviousPage`) will be set to
-	`true`, and `PageInfo.endCursor` (or `PageInfo.startCursor`) will be set
-	to the last transaction that was scanned as opposed to the last (or
-	first) transaction in the page.
-	
-	Requesting the next (or previous) page after this cursor will resume the
-	search, scanning the next `scanLimit` many transactions in the
-	direction of pagination, and so on until all transactions in the
-	scanning range have been visited.
-	
-	By default, the scanning range consists of all transactions in this
-	checkpoint.
-	
-	DEPRECATION NOTICE: Support for the combination of two or more complex
-	filters as discussed above will stop with the v1.38 release. `scanLimit`
-	will thus become obsolete and will be removed as well.
 	"""
-	transactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter, scanLimit: Int @deprecated(reason: "`scanLimit` will be removed with v1.38, along with the support for combining complex filters.")): TransactionBlockConnection!
+	transactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter): TransactionBlockConnection!
 }
 
 type CheckpointConnection {
@@ -496,6 +445,16 @@ latest checkpoint.
 input CheckpointId {
 	digest: String
 	sequenceNumber: UInt53
+}
+
+"""
+A transaction that claims the sender's address as an account object.
+"""
+type ClaimAccountTransaction {
+	"""
+	The type of account created by the claim.
+	"""
+	kind: AccountClaimKind!
 }
 
 """
@@ -568,37 +527,8 @@ type Coin implements IMoveObject & IObject & IOwner {
 	storageRebate: BigInt
 	"""
 	The transaction blocks that sent objects to this object.
-	
-	`scanLimit` restricts the number of candidate transactions scanned when
-	gathering a page of results. It is required for queries that apply two
-	or more complex filters (on function, affected address, recipient, input
-	object, changed object, or wrapped or deleted object), and can be at
-	most `serviceConfig.maxScanLimit`. A `kind` filter cannot be
-	combined with any of them.
-	
-	When the scan limit is reached the page will be returned even if it has
-	fewer than `first` results when paginating forward (`last` when
-	paginating backwards). If there are more transactions to scan,
-	`pageInfo.hasNextPage` (or `pageInfo.hasPreviousPage`) will be set to
-	`true`, and `PageInfo.endCursor` (or `PageInfo.startCursor`) will be set
-	to the last transaction that was scanned as opposed to the last (or
-	first) transaction in the page.
-	
-	Requesting the next (or previous) page after this cursor will resume the
-	search, scanning the next `scanLimit` many transactions in the
-	direction of pagination, and so on until all transactions in the
-	scanning range have been visited.
-	
-	By default, the scanning range includes all transactions known to
-	GraphQL, but it can be restricted by the `after` and `before`
-	cursors, and the `beforeCheckpoint`, `afterCheckpoint` and
-	`atCheckpoint` filters.
-	
-	DEPRECATION NOTICE: Support for the combination of two or more complex
-	filters as discussed above will stop with the v1.38 release. `scanLimit`
-	will thus become obsolete and will be removed as well.
 	"""
-	receivedTransactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter, scanLimit: Int @deprecated(reason: "`scanLimit` will be removed with v1.38, along with the support for combining complex filters.")): TransactionBlockConnection!
+	receivedTransactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter): TransactionBlockConnection!
 	"""
 	The Base64-encoded BCS serialization of the object's content.
 	"""
@@ -747,37 +677,8 @@ type CoinMetadata implements IMoveObject & IObject & IOwner {
 	storageRebate: BigInt
 	"""
 	The transaction blocks that sent objects to this object.
-	
-	`scanLimit` restricts the number of candidate transactions scanned when
-	gathering a page of results. It is required for queries that apply two
-	or more complex filters (on function, affected address, recipient, input
-	object, changed object, or wrapped or deleted object), and can be at
-	most `serviceConfig.maxScanLimit`. A `kind` filter cannot be
-	combined with any of them.
-	
-	When the scan limit is reached the page will be returned even if it has
-	fewer than `first` results when paginating forward (`last` when
-	paginating backwards). If there are more transactions to scan,
-	`pageInfo.hasNextPage` (or `pageInfo.hasPreviousPage`) will be set to
-	`true`, and `PageInfo.endCursor` (or `PageInfo.startCursor`) will be set
-	to the last transaction that was scanned as opposed to the last (or
-	first) transaction in the page.
-	
-	Requesting the next (or previous) page after this cursor will resume the
-	search, scanning the next `scanLimit` many transactions in the
-	direction of pagination, and so on until all transactions in the
-	scanning range have been visited.
-	
-	By default, the scanning range includes all transactions known to
-	GraphQL, but it can be restricted by the `after` and `before`
-	cursors, and the `beforeCheckpoint`, `afterCheckpoint` and
-	`atCheckpoint` filters.
-	
-	DEPRECATION NOTICE: Support for the combination of two or more complex
-	filters as discussed above will stop with the v1.38 release. `scanLimit`
-	will thus become obsolete and will be removed as well.
 	"""
-	receivedTransactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter, scanLimit: Int @deprecated(reason: "`scanLimit` will be removed with v1.38, along with the support for combining complex filters.")): TransactionBlockConnection!
+	receivedTransactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter): TransactionBlockConnection!
 	"""
 	The Base64-encoded BCS serialization of the object's content.
 	"""
@@ -1199,35 +1100,8 @@ type Epoch {
 	checkpoints(first: Int, after: String, last: Int, before: String): CheckpointConnection!
 	"""
 	The epoch's corresponding transaction blocks.
-	
-	`scanLimit` restricts the number of candidate transactions scanned when
-	gathering a page of results. It is required for queries that apply two
-	or more complex filters (on function, affected address, recipient, input
-	object, changed object, or wrapped or deleted object), and can be at
-	most `serviceConfig.maxScanLimit`. A `kind` filter cannot be
-	combined with any of them.
-	
-	When the scan limit is reached the page will be returned even if it has
-	fewer than `first` results when paginating forward (`last` when
-	paginating backwards). If there are more transactions to scan,
-	`pageInfo.hasNextPage` (or `pageInfo.hasPreviousPage`) will be set to
-	`true`, and `PageInfo.endCursor` (or `PageInfo.startCursor`) will be set
-	to the last transaction that was scanned as opposed to the last (or
-	first) transaction in the page.
-	
-	Requesting the next (or previous) page after this cursor will resume the
-	search, scanning the next `scanLimit` many transactions in the
-	direction of pagination, and so on until all transactions in the
-	scanning range have been visited.
-	
-	By default, the scanning range consists of all transactions in this
-	epoch.
-	
-	DEPRECATION NOTICE: Support for the combination of two or more complex
-	filters as discussed above will stop with the v1.38 release. `scanLimit`
-	will thus become obsolete and will be removed as well.
 	"""
-	transactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter, scanLimit: Int @deprecated(reason: "`scanLimit` will be removed with v1.38, along with the support for combining complex filters.")): TransactionBlockConnection!
+	transactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter): TransactionBlockConnection!
 }
 
 type Event {
@@ -1615,7 +1489,7 @@ interface IObject {
 	"""
 	The transaction blocks that sent objects to this object.
 	"""
-	receivedTransactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter, scanLimit: Int @deprecated(reason: "`scanLimit` will be removed with v1.38, along with the support for combining complex filters.")): TransactionBlockConnection!
+	receivedTransactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter): TransactionBlockConnection!
 	"""
 	The Base64-encoded BCS serialization of the object's content.
 	"""
@@ -2188,37 +2062,8 @@ type MoveObject implements IMoveObject & IObject & IOwner {
 	storageRebate: BigInt
 	"""
 	The transaction blocks that sent objects to this object.
-	
-	`scanLimit` restricts the number of candidate transactions scanned when
-	gathering a page of results. It is required for queries that apply two
-	or more complex filters (on function, affected address, recipient, input
-	object, changed object, or wrapped or deleted object), and can be at
-	most `serviceConfig.maxScanLimit`. A `kind` filter cannot be
-	combined with any of them.
-	
-	When the scan limit is reached the page will be returned even if it has
-	fewer than `first` results when paginating forward (`last` when
-	paginating backwards). If there are more transactions to scan,
-	`pageInfo.hasNextPage` (or `pageInfo.hasPreviousPage`) will be set to
-	`true`, and `PageInfo.endCursor` (or `PageInfo.startCursor`) will be set
-	to the last transaction that was scanned as opposed to the last (or
-	first) transaction in the page.
-	
-	Requesting the next (or previous) page after this cursor will resume the
-	search, scanning the next `scanLimit` many transactions in the
-	direction of pagination, and so on until all transactions in the
-	scanning range have been visited.
-	
-	By default, the scanning range includes all transactions known to
-	GraphQL, but it can be restricted by the `after` and `before`
-	cursors, and the `beforeCheckpoint`, `afterCheckpoint` and
-	`atCheckpoint` filters.
-	
-	DEPRECATION NOTICE: Support for the combination of two or more complex
-	filters as discussed above will stop with the v1.38 release. `scanLimit`
-	will thus become obsolete and will be removed as well.
 	"""
-	receivedTransactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter, scanLimit: Int @deprecated(reason: "`scanLimit` will be removed with v1.38, along with the support for combining complex filters.")): TransactionBlockConnection!
+	receivedTransactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter): TransactionBlockConnection!
 	"""
 	The Base64-encoded BCS serialization of the object's content.
 	"""
@@ -2403,37 +2248,8 @@ type MovePackage implements IObject & IOwner {
 	The transaction blocks that sent objects to this package.
 	
 	Note that objects that have been sent to a package become inaccessible.
-	
-	`scanLimit` restricts the number of candidate transactions scanned when
-	gathering a page of results. It is required for queries that apply two
-	or more complex filters (on function, affected address, recipient, input
-	object, changed object, or wrapped or deleted object), and can be at
-	most `serviceConfig.maxScanLimit`. A `kind` filter cannot be
-	combined with any of them.
-	
-	When the scan limit is reached the page will be returned even if it has
-	fewer than `first` results when paginating forward (`last` when
-	paginating backwards). If there are more transactions to scan,
-	`pageInfo.hasNextPage` (or `pageInfo.hasPreviousPage`) will be set to
-	`true`, and `PageInfo.endCursor` (or `PageInfo.startCursor`) will be set
-	to the last transaction that was scanned as opposed to the last (or
-	first) transaction in the page.
-	
-	Requesting the next (or previous) page after this cursor will resume the
-	search, scanning the next `scanLimit` many transactions in the
-	direction of pagination, and so on until all transactions in the
-	scanning range have been visited.
-	
-	By default, the scanning range includes all transactions known to
-	GraphQL, but it can be restricted by the `after` and `before`
-	cursors, and the `beforeCheckpoint`, `afterCheckpoint` and
-	`atCheckpoint` filters.
-	
-	DEPRECATION NOTICE: Support for the combination of two or more complex
-	filters as discussed above will stop with the v1.38 release. `scanLimit`
-	will thus become obsolete and will be removed as well.
 	"""
-	receivedTransactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter, scanLimit: Int @deprecated(reason: "`scanLimit` will be removed with v1.38, along with the support for combining complex filters.")): TransactionBlockConnection!
+	receivedTransactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter): TransactionBlockConnection!
 	"""
 	The Base64-encoded BCS serialization of the package's content.
 	"""
@@ -2847,37 +2663,8 @@ type NameRegistration implements IMoveObject & IOwner {
 	storageRebate: BigInt
 	"""
 	The transaction blocks that sent objects to this object.
-	
-	`scanLimit` restricts the number of candidate transactions scanned when
-	gathering a page of results. It is required for queries that apply two
-	or more complex filters (on function, affected address, recipient, input
-	object, changed object, or wrapped or deleted object), and can be at
-	most `serviceConfig.maxScanLimit`. A `kind` filter cannot be
-	combined with any of them.
-	
-	When the scan limit is reached the page will be returned even if it has
-	fewer than `first` results when paginating forward (`last` when
-	paginating backwards). If there are more transactions to scan,
-	`pageInfo.hasNextPage` (or `pageInfo.hasPreviousPage`) will be set to
-	`true`, and `PageInfo.endCursor` (or `PageInfo.startCursor`) will be set
-	to the last transaction that was scanned as opposed to the last (or
-	first) transaction in the page.
-	
-	Requesting the next (or previous) page after this cursor will resume the
-	search, scanning the next `scanLimit` many transactions in the
-	direction of pagination, and so on until all transactions in the
-	scanning range have been visited.
-	
-	By default, the scanning range includes all transactions known to
-	GraphQL, but it can be restricted by the `after` and `before`
-	cursors, and the `beforeCheckpoint`, `afterCheckpoint` and
-	`atCheckpoint` filters.
-	
-	DEPRECATION NOTICE: Support for the combination of two or more complex
-	filters as discussed above will stop with the v1.38 release. `scanLimit`
-	will thus become obsolete and will be removed as well.
 	"""
-	receivedTransactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter, scanLimit: Int @deprecated(reason: "`scanLimit` will be removed with v1.38, along with the support for combining complex filters.")): TransactionBlockConnection!
+	receivedTransactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter): TransactionBlockConnection!
 	"""
 	The Base64-encoded BCS serialization of the object's content.
 	"""
@@ -3037,37 +2824,8 @@ type Object implements IObject & IOwner {
 	storageRebate: BigInt
 	"""
 	The transaction blocks that sent objects to this object.
-	
-	`scanLimit` restricts the number of candidate transactions scanned when
-	gathering a page of results. It is required for queries that apply two
-	or more complex filters (on function, affected address, recipient, input
-	object, changed object, or wrapped or deleted object), and can be at
-	most `serviceConfig.maxScanLimit`. A `kind` filter cannot be
-	combined with any of them.
-	
-	When the scan limit is reached the page will be returned even if it has
-	fewer than `first` results when paginating forward (`last` when
-	paginating backwards). If there are more transactions to scan,
-	`pageInfo.hasNextPage` (or `pageInfo.hasPreviousPage`) will be set to
-	`true`, and `PageInfo.endCursor` (or `PageInfo.startCursor`) will be set
-	to the last transaction that was scanned as opposed to the last (or
-	first) transaction in the page.
-	
-	Requesting the next (or previous) page after this cursor will resume the
-	search, scanning the next `scanLimit` many transactions in the
-	direction of pagination, and so on until all transactions in the
-	scanning range have been visited.
-	
-	By default, the scanning range includes all transactions known to
-	GraphQL, but it can be restricted by the `after` and `before`
-	cursors, and the `beforeCheckpoint`, `afterCheckpoint` and
-	`atCheckpoint` filters.
-	
-	DEPRECATION NOTICE: Support for the combination of two or more complex
-	filters as discussed above will stop with the v1.38 release. `scanLimit`
-	will thus become obsolete and will be removed as well.
 	"""
-	receivedTransactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter, scanLimit: Int @deprecated(reason: "`scanLimit` will be removed with v1.38, along with the support for combining complex filters.")): TransactionBlockConnection!
+	receivedTransactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter): TransactionBlockConnection!
 	"""
 	The Base64-encoded BCS serialization of the object's content.
 	"""
@@ -3684,11 +3442,6 @@ type Query {
 	transactionBlock(digest: String!): TransactionBlock
 	"""
 	Fetch multiple transaction blocks by their digests.
-	This includes all transactions, even if they are not checkpointed yet.
-	"""
-	transactionBlocksByDigests(digests: [String!]!): [TransactionBlock]! @deprecated(reason: "Use `transactionsByDigests` instead. Will be removed in v1.38.")
-	"""
-	Fetch multiple transaction blocks by their digests.
 	
 	Unlike `transactionBlocks(filter: { transactionIds })`, this includes
 	all transactions, even if they are not checkpointed yet.
@@ -3713,38 +3466,8 @@ type Query {
 	checkpoints(first: Int, after: String, last: Int, before: String): CheckpointConnection!
 	"""
 	The transaction blocks that exist in the network.
-	
-	`scanLimit` restricts the number of candidate transactions scanned when
-	gathering a page of results. It is required for queries that apply two
-	or more complex filters (on function, affected address, recipient, input
-	object, changed object, or wrapped or deleted object), and can be at
-	most `serviceConfig.maxScanLimit`. A `kind` filter cannot be
-	combined with any of them.
-	
-	When the scan limit is reached the page will be returned even if it has
-	fewer than `first` results when paginating forward (`last` when
-	paginating backwards). If there are more transactions to scan,
-	`pageInfo.hasNextPage` (or `pageInfo.hasPreviousPage`) will be set to
-	`true`, and `PageInfo.endCursor` (or `PageInfo.startCursor`) will be set
-	to the last transaction that was scanned as opposed to the last (or
-	first) transaction in the page.
-	
-	Requesting the next (or previous) page after this cursor will resume the
-	search, scanning the next `scanLimit` many transactions in the
-	direction of pagination, and so on until all transactions in the
-	scanning range have been visited.
-	
-	By default, the scanning range includes all checkpointed transactions
-	known to GraphQL, but it can be restricted by the `after` and `before`
-	cursors, and the `beforeCheckpoint`, `afterCheckpoint` and
-	`atCheckpoint` filters. Transactions that don't have a checkpoint yet
-	are always omitted.
-	
-	DEPRECATION NOTICE: Support for the combination of two or more complex
-	filters as discussed above will stop with the v1.38 release. `scanLimit`
-	will thus become obsolete and will be removed as well.
 	"""
-	transactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter, scanLimit: Int @deprecated(reason: "`scanLimit` will be removed with v1.38, along with the support for combining complex filters.")): TransactionBlockConnection!
+	transactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter): TransactionBlockConnection!
 	"""
 	Query events that are emitted in the network.
 	We currently do not support filtering by emitting module and event type
@@ -3756,6 +3479,12 @@ type Query {
 	The objects that exist in the network.
 	"""
 	objects(first: Int, after: String, last: Int, before: String, filter: ObjectFilter): ObjectConnection!
+	"""
+	The live `SmartAccount` objects that can be controlled by the public key
+	whose hash is given in `filter`. Pages are not a snapshot, every page
+	serves the current live data.
+	"""
+	smartAccounts(first: Int, after: String, last: Int, before: String, filter: SmartAccountFilter!): MoveObjectConnection!
 	"""
 	The Move packages that exist in the network, optionally filtered to be
 	strictly before `beforeCheckpoint` and/or strictly after
@@ -3965,8 +3694,8 @@ type ServiceConfig {
 	"""
 	maxTypeArgumentWidth: Int!
 	"""
-	Maximum number of structs that need to be processed when calculating the
-	layout of a single Move Type.
+	Maximum number of datatypes processed and nodes in each type tag during
+	resolution.
 	"""
 	maxTypeNodes: Int!
 	"""
@@ -3975,14 +3704,15 @@ type ServiceConfig {
 	"""
 	maxMoveValueDepth: Int!
 	"""
+	Maximum cumulative number of layout and type-tag nodes constructed or
+	copied.
+	"""
+	maxTypeResolutionWork: Int!
+	"""
 	Maximum number of transaction ids that can be passed to a
 	`TransactionBlockFilter`.
 	"""
 	maxTransactionIds: Int!
-	"""
-	Maximum number of candidates to scan when gathering a page of results.
-	"""
-	maxScanLimit: Int!
 }
 
 """
@@ -4072,6 +3802,33 @@ type SharedObjectRead {
 	The object at this version.  May not be available due to pruning.
 	"""
 	object: Object
+}
+
+"""
+Parameters the claimed SmartAccount was created with.
+"""
+type SmartAccountClaim {
+	"""
+	The signature scheme flag byte of the public key (0=Ed25519,
+	1=Secp256k1, 2=Secp256r1, 3=MultiSig, 6=Passkey).
+	"""
+	publicKeyScheme: Int!
+	"""
+	Raw public key bytes of the claimed address, without the scheme flag
+	prefix. For MultiSig this is a BCS-encoded multisig public key.
+	"""
+	publicKeyRawBytes: Base64!
+}
+
+"""
+Selects the `SmartAccount`s by the public key attached to them.
+"""
+input SmartAccountFilter {
+	"""
+	The hash of the public key, Base58 encoded:
+	blake2b256(scheme flag || raw public key bytes).
+	"""
+	keyId: String!
 }
 
 """
@@ -4178,37 +3935,8 @@ type StakedIota implements IMoveObject & IObject & IOwner {
 	storageRebate: BigInt
 	"""
 	The transaction blocks that sent objects to this object.
-	
-	`scanLimit` restricts the number of candidate transactions scanned when
-	gathering a page of results. It is required for queries that apply two
-	or more complex filters (on function, affected address, recipient, input
-	object, changed object, or wrapped or deleted object), and can be at
-	most `serviceConfig.maxScanLimit`. A `kind` filter cannot be
-	combined with any of them.
-	
-	When the scan limit is reached the page will be returned even if it has
-	fewer than `first` results when paginating forward (`last` when
-	paginating backwards). If there are more transactions to scan,
-	`pageInfo.hasNextPage` (or `pageInfo.hasPreviousPage`) will be set to
-	`true`, and `PageInfo.endCursor` (or `PageInfo.startCursor`) will be set
-	to the last transaction that was scanned as opposed to the last (or
-	first) transaction in the page.
-	
-	Requesting the next (or previous) page after this cursor will resume the
-	search, scanning the next `scanLimit` many transactions in the
-	direction of pagination, and so on until all transactions in the
-	scanning range have been visited.
-	
-	By default, the scanning range includes all transactions known to
-	GraphQL, but it can be restricted by the `after` and `before`
-	cursors, and the `beforeCheckpoint`, `afterCheckpoint` and
-	`atCheckpoint` filters.
-	
-	DEPRECATION NOTICE: Support for the combination of two or more complex
-	filters as discussed above will stop with the v1.38 release. `scanLimit`
-	will thus become obsolete and will be removed as well.
 	"""
-	receivedTransactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter, scanLimit: Int @deprecated(reason: "`scanLimit` will be removed with v1.38, along with the support for combining complex filters.")): TransactionBlockConnection!
+	receivedTransactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter): TransactionBlockConnection!
 	"""
 	The Base64-encoded BCS serialization of the object's content.
 	"""
@@ -4645,6 +4373,12 @@ type TransactionBlockEffects {
 
 """
 Represents optional available filters for transaction blocks.
+
+The complex filters (`function`, `kind`, `recvAddress`, `affectedAddress`,
+`inputObject`, `changedObject` and `wrappedOrDeletedObject`) cannot be
+combined with each other: setting two or more of them is rejected with an
+error. `sentAddress`, `transactionIds` and the checkpoint bounds can be
+combined with each other and with any one of the complex filters.
 """
 input TransactionBlockFilter {
 	"""
@@ -4655,8 +4389,9 @@ input TransactionBlockFilter {
 	"""
 	function: String
 	"""
-	An input filter selecting for either system or programmable
-	transactions.
+	An input filter selecting transactions by kind: system transactions,
+	programmable transactions, claims of an account, or one kind of system
+	transaction.
 	"""
 	kind: TransactionBlockKindInput
 	"""
@@ -4703,13 +4438,15 @@ input TransactionBlockFilter {
 }
 
 """
-The kind of transaction block, either a programmable transaction or a system
-transaction.
+The kind of transaction block: a programmable transaction, a claim of the
+sender's address as an account object, or a system transaction.
 """
-union TransactionBlockKind = ConsensusCommitPrologueTransaction | GenesisTransaction | ProgrammableTransactionBlock | RandomnessStateUpdateTransaction | TransactionDenyRulesUpdateTransaction | EndOfEpochTransaction
+union TransactionBlockKind = ConsensusCommitPrologueTransaction | GenesisTransaction | ProgrammableTransactionBlock | RandomnessStateUpdateTransaction | TransactionDenyRulesUpdateTransaction | EndOfEpochTransaction | ClaimAccountTransaction
 
 """
-An input filter selecting for either system or programmable transactions.
+An input filter selecting transactions by kind: system transactions,
+programmable transactions, claims of an account, or one kind of system
+transaction.
 """
 enum TransactionBlockKindInput {
 	"""
@@ -4737,6 +4474,10 @@ enum TransactionBlockKindInput {
 	The end of epoch transaction block.
 	"""
 	END_OF_EPOCH_TX
+	"""
+	A claim of the sender's address as an account object.
+	"""
+	CLAIM_ACCOUNT
 }
 
 """

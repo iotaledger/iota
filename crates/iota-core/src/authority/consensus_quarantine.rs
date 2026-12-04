@@ -99,6 +99,9 @@ pub(crate) struct ConsensusCommitOutput {
     // within one commit.
     report_state_snapshots: BTreeMap<u8, DBReceivedReportsStatePerAuthority>,
 
+    // Scores computed in this commit, which completes the EndOfPublish quorum.
+    final_validator_scores: Option<Vec<u64>>,
+
     // P-COOL owned object locks acquired in this commit
     owned_object_locks: HashMap<ObjectReference, LockDetails>,
 
@@ -208,6 +211,10 @@ impl ConsensusCommitOutput {
     /// commits that can't change the score vector.
     pub(crate) fn has_report_state_changes(&self) -> bool {
         !self.report_state_snapshots.is_empty()
+    }
+
+    pub(crate) fn record_final_validator_scores(&mut self, scores: Vec<u64>) {
+        self.final_validator_scores = Some(scores);
     }
 
     pub fn set_next_shared_object_versions(&mut self, next_versions: HashMap<ObjectId, Version>) {
@@ -467,6 +474,10 @@ impl ConsensusCommitOutput {
             )?;
         }
 
+        if let Some(scores) = self.final_validator_scores {
+            batch.insert_batch(&tables.final_validator_scores, [(SINGLETON_KEY, scores)])?;
+        }
+
         if !self.owned_object_locks.is_empty() {
             batch.insert_batch(
                 &tables.owned_object_locked_transactions,
@@ -522,7 +533,7 @@ pub(crate) struct ConsensusOutputCache {
     // checkpoint builder The critical sections are small in both cases so a DashMap is
     // probably not helpful.
     pub(super) user_signatures_for_checkpoints:
-        Mutex<HashMap<TransactionDigest, Vec<UserSignature>>>,
+        Mutex<HashMap<TransactionDigest, Arc<[UserSignature]>>>,
 
     executed_in_epoch: RwLock<DashMap<TransactionDigest, ()>>,
     executed_in_epoch_cache: MokaCache<TransactionDigest, ()>,
@@ -1161,6 +1172,15 @@ impl ConsensusOutputQuarantine {
             }
         }
         notifications
+    }
+
+    /// The final validator scores of each queued commit, oldest first.
+    #[cfg(test)]
+    pub(super) fn queued_final_validator_scores_for_test(&self) -> Vec<Option<Vec<u64>>> {
+        self.output_queue
+            .iter()
+            .map(|output| output.final_validator_scores.clone())
+            .collect()
     }
 
     #[cfg(test)]

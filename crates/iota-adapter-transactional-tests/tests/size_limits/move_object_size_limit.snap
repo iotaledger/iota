@@ -27,8 +27,8 @@ task 3, lines 83-85:
 created: object(3,0)
 mutated: object(0,0)
 gas summary:
-├── Computation Cost: 1864000000
-├── Computation Cost Burned: 1864000000
+├── Computation Cost: 1874000000
+├── Computation Cost Burned: 1874000000
 ├── Storage Cost: 1947538000
 ├── Storage Rebate: 980400
 └── Non-Refundable Storage Fee: 0
@@ -38,8 +38,8 @@ task 4, line 86:
 created: object(4,0)
 mutated: object(0,0)
 gas summary:
-├── Computation Cost: 1864000000
-├── Computation Cost Burned: 1864000000
+├── Computation Cost: 1874000000
+├── Computation Cost Burned: 1874000000
 ├── Storage Cost: 1947545600
 ├── Storage Rebate: 980400
 └── Non-Refundable Storage Fee: 0

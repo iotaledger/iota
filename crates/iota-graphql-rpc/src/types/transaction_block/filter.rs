@@ -24,6 +24,12 @@ use crate::{
 };
 
 /// Represents optional available filters for transaction blocks.
+///
+/// The complex filters (`function`, `kind`, `recvAddress`, `affectedAddress`,
+/// `inputObject`, `changedObject` and `wrappedOrDeletedObject`) cannot be
+/// combined with each other: setting two or more of them is rejected with an
+/// error. `sentAddress`, `transactionIds` and the checkpoint bounds can be
+/// combined with each other and with any one of the complex filters.
 #[derive(InputObject, Debug, Default, Clone)]
 pub(crate) struct TransactionBlockFilter {
     /// Filter transactions by move function called.
@@ -32,8 +38,9 @@ pub(crate) struct TransactionBlockFilter {
     /// `package::module::name` of their function.
     pub function: Option<FqNameFilter>,
 
-    /// An input filter selecting for either system or programmable
-    /// transactions.
+    /// An input filter selecting transactions by kind: system transactions,
+    /// programmable transactions, claims of an account, or one kind of system
+    /// transaction.
     pub kind: Option<TransactionBlockKindInput>,
     /// Limit to transactions that occurred strictly after the given checkpoint.
     pub after_checkpoint: Option<UInt53>,
@@ -65,11 +72,7 @@ impl TransactionBlockFilter {
     /// to serve, or might not make sense (e.g. rich queries on system
     /// transactions).
     pub(crate) fn is_unsupported(&self) -> bool {
-        self.is_unsupported_kind_combo()
-    }
-
-    fn is_unsupported_kind_combo(&self) -> bool {
-        self.kind.is_some() && self.scan_count() > 1
+        self.scan_count() > 1
     }
 
     /// Try to create a filter whose results are the intersection of transaction
@@ -113,12 +116,12 @@ impl TransactionBlockFilter {
     /// `kind`.
     ///
     /// Combining two or more of them takes a scan over an unknown range of
-    /// transactions on each lookup table.
+    /// transactions on each lookup table, and is not supported.
     ///
     /// Combining the remaining filters does not have this effect:
     ///
-    /// * `sent_address` is available as a denormalized column on the other filters' tables, and is
-    ///   served by `tx_senders` only when set on its own.
+    /// * `sent_address` is available as a denormalized column on the other filters' tables (except
+    ///   `tx_kinds`), and is served by `tx_senders` when set on its own or together with `kind`.
     /// * `{after,at,before}_checkpoint` bound the range of transactions each read is confined to.
     /// * `transaction_ids` matches at most one transaction per digest given.
     fn scan_count(&self) -> usize {
@@ -136,18 +139,18 @@ impl TransactionBlockFilter {
         .count()
     }
 
-    /// A scan limit is required once more than one filter has to be scanned
-    /// (see [`Self::scan_count`]).
-    pub(crate) fn requires_scan_limit(&self) -> bool {
-        self.scan_count() > 1
-    }
-
-    /// Returns the transaction sender to query `tx_sender`.
+    /// Returns the transaction sender to query `tx_senders`.
     ///
     /// If there are other filters set that would query tables with a `sender`
-    /// column, then this returns `None`.
+    /// column, then this returns `None`. `tx_kinds` has no such column but requires sender
+    /// filtering for non-system transactions (system transactions don't need sender filtering since
+    /// they all have the same known sender=0x0).
     pub(crate) fn explicit_sender(&self) -> Option<IotaAddress> {
-        if self.scan_count() == 0 {
+        let only_nonsystem_kind = self.scan_count() == 1
+            && self
+                .kind
+                .is_some_and(|kind| kind != TransactionBlockKindInput::SystemTx);
+        if self.scan_count() == 0 || only_nonsystem_kind {
             self.sent_address
         } else {
             None
@@ -366,23 +369,9 @@ mod tests {
     }
 
     #[test]
-    fn scan_limit_required_beyond_one_scan() {
-        assert!(!TransactionBlockFilter::unscanned().requires_scan_limit());
+    fn unsupported_beyond_one_scan() {
+        assert!(!TransactionBlockFilter::unscanned().is_unsupported());
 
-        for filter in TransactionBlockFilter::scanned() {
-            let filter = filter
-                .intersect(TransactionBlockFilter::unscanned())
-                .unwrap();
-            assert!(!filter.requires_scan_limit());
-        }
-
-        for filter in TransactionBlockFilter::scanned_pairs() {
-            assert!(filter.requires_scan_limit());
-        }
-    }
-
-    #[test]
-    fn kind_unsupported_only_alongside_another_scan() {
         for filter in TransactionBlockFilter::scanned() {
             let filter = filter
                 .intersect(TransactionBlockFilter::unscanned())
@@ -391,7 +380,7 @@ mod tests {
         }
 
         for filter in TransactionBlockFilter::scanned_pairs() {
-            assert_eq!(filter.is_unsupported(), filter.kind.is_some());
+            assert!(filter.is_unsupported());
         }
     }
 
@@ -406,6 +395,58 @@ mod tests {
         for filter in TransactionBlockFilter::scanned() {
             let filter = filter.intersect(unscanned.clone()).unwrap();
             assert_eq!(filter.explicit_sender(), None);
+        }
+    }
+
+    #[test]
+    fn explicit_sender_kept_with_a_user_transaction_kind() {
+        let unscanned = TransactionBlockFilter::unscanned();
+
+        for kind in [
+            TransactionBlockKindInput::ProgrammableTx,
+            TransactionBlockKindInput::ClaimAccount,
+        ] {
+            let by_kind = TransactionBlockFilter {
+                kind: Some(kind),
+                ..Default::default()
+            };
+            let filter = by_kind.clone().intersect(unscanned.clone()).unwrap();
+            assert_eq!(
+                filter.explicit_sender(),
+                Some(TransactionBlockFilter::SENDER)
+            );
+
+            // Any other scanned filter carries the sender itself.
+            let filter = by_kind
+                .intersect(TransactionBlockFilter {
+                    recv_address: Some(TransactionBlockFilter::SENDER),
+                    ..unscanned.clone()
+                })
+                .unwrap();
+            assert_eq!(filter.explicit_sender(), None);
+        }
+    }
+
+    /// The pruning check sees every table a kind filter with a sender reads:
+    /// `tx_kinds` for the kind and `tx_senders` for the sender.
+    #[test]
+    fn subquery_tables_list_both_tables_of_a_kind_and_sender_filter() {
+        use CommitterTables::{TxKinds, TxSenders};
+
+        for kind in [
+            TransactionBlockKindInput::ProgrammableTx,
+            TransactionBlockKindInput::ClaimAccount,
+        ] {
+            let filter = TransactionBlockFilter {
+                kind: Some(kind),
+                sent_address: Some(TransactionBlockFilter::SENDER),
+                ..Default::default()
+            };
+            let tables = subquery_tables(&filter);
+            assert!(
+                tables.contains(&TxKinds) && tables.contains(&TxSenders),
+                "{kind:?}: {tables:?}"
+            );
         }
     }
 }

@@ -41,9 +41,6 @@ docker run --rm iotaledger/stress /usr/local/bin/stress bench --help | grep doub
 ```bash
 cd <path-to-iota-repo>/dev-tools/iota-private-network
 sudo ./bootstrap.sh -b   # default 4 validators
-# Enable the white-flag (P-COOL post-consensus owned-object locking) flow:
-export IOTA_PROTOCOL_CONFIG_OVERRIDE_ENABLE=1
-export IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE_ENABLE_PCOOL_FLOW=true
 ./run.sh faucet          # validators + fullnode-1 on http://127.0.0.1:9000
 ```
 

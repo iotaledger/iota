@@ -5,9 +5,6 @@
 use std::sync::Arc;
 
 use iota_sdk_types::{Identifier, MAX_IDENTIFIER_LENGTH, StructTag, TypeParseError, TypeTag};
-use iota_types::transaction::{
-    move_core_identifier_validity_check, type_tags_identifiers_validity_check,
-};
 
 use crate::GrpcReader;
 
@@ -18,9 +15,8 @@ pub(crate) fn parse_filter_identifier(
     field: &str,
 ) -> Result<Option<Identifier>, String> {
     name.map(|name| {
-        // The move-core check rejects `<SELF>`, which the SDK parser accepts,
-        // and keeps invalid names away from the SDK parser, whose errors copy
-        // the rest of the input.
+        // The move-core check keeps invalid names away from the SDK parser,
+        // whose errors copy the rest of the input.
         if name.len() <= MAX_IDENTIFIER_LENGTH
             && move_core_types::identifier::Identifier::is_valid(&name)
         {
@@ -38,7 +34,7 @@ pub(crate) fn parse_filter_identifier(
 /// Parses the struct tag of an event filter. For a syntax error, the error
 /// gives the byte offset and the input where parsing stopped.
 pub(crate) fn parse_filter_struct_tag(struct_tag: &str) -> Result<StructTag, String> {
-    let tag: StructTag = struct_tag.parse().map_err(|error| match error {
+    struct_tag.parse().map_err(|error| match error {
         // `input` is the rest of the struct tag from where parsing stopped.
         TypeParseError::Parse { input, .. } => format!(
             "invalid struct tag: unexpected input at byte {}: {}",
@@ -46,13 +42,7 @@ pub(crate) fn parse_filter_struct_tag(struct_tag: &str) -> Result<StructTag, Str
             quote_filter_input(&input)
         ),
         error => format!("invalid struct tag: {error}"),
-    })?;
-    // The SDK parser accepts `<SELF>`, which never names a module or type.
-    move_core_identifier_validity_check(tag.module())
-        .and_then(|()| move_core_identifier_validity_check(tag.name()))
-        .and_then(|()| type_tags_identifiers_validity_check(tag.type_params()))
-        .map_err(|_| format!("invalid struct tag: {}", quote_filter_input(struct_tag)))?;
-    Ok(tag)
+    })
 }
 
 /// Quotes a filter value for an error message. Values longer than
@@ -64,6 +54,21 @@ pub(crate) fn quote_filter_input(value: &str) -> String {
     }
     let end = value.floor_char_boundary(MAX_IDENTIFIER_LENGTH);
     format!("{:?}... ({} bytes)", &value[..end], value.len())
+}
+
+/// Longest parser error, in bytes, that an error message repeats.
+const MAX_PARSE_ERROR_LENGTH: usize = 256;
+
+/// Formats a parser error for an error message, cut to
+/// [`MAX_PARSE_ERROR_LENGTH`] bytes. The move-core parser's errors include the
+/// rest of the input, which can be as long as the request.
+pub(crate) fn shorten_parse_error(error: impl std::fmt::Display) -> String {
+    let message = error.to_string();
+    if message.len() <= MAX_PARSE_ERROR_LENGTH {
+        return message;
+    }
+    let end = message.floor_char_boundary(MAX_PARSE_ERROR_LENGTH);
+    format!("{}... ({} bytes)", &message[..end], message.len())
 }
 
 /// Per-item overhead when an item is placed in a protobuf `repeated`
@@ -99,8 +104,31 @@ pub(crate) fn render_json(
         .ok()
         .flatten()?;
 
+    render_json_with_layout(max_json_move_value_size, &layout, contents)
+}
+
+pub(crate) fn render_json_with_layout(
+    max_json_move_value_size: usize,
+    layout: &move_core_types::annotated_value::MoveTypeLayout,
+    contents: &[u8],
+) -> Option<prost_types::Value> {
+    // JSON rendering is best-effort - log errors but don't fail the request
     iota_types::proto_value::ProtoVisitorBuilder::new(max_json_move_value_size)
-        .deserialize_value(contents, &layout)
+        .deserialize_value(contents, layout)
         .map_err(|e| tracing::debug!("unable to convert move value to JSON: {e}"))
         .ok()
+}
+
+/// Returns `true` only when `field` is named explicitly in `mask`, rather than
+/// merely covered by a `*` wildcard or a bare parent.
+///
+/// Fields rendered from Move type layouts (an object's `json`, a dynamic
+/// field's `json_name`, an event's `json_contents`, a command output's `json`)
+/// are gated on this, so the heavy layout resolution runs only when the client
+/// asks for the field by name.
+pub(crate) fn mask_names_field(mask: &iota_grpc_types::field::FieldMaskTree, field: &str) -> bool {
+    // `explicit_children`, not `map_keys`: a node may be a wildcard for its
+    // ordinary fields yet still carry an explicit-only leaf (a `json` requested
+    // alongside a bare parent), which `map_keys` reports as "no filter".
+    mask.explicit_children().any(|name| name == field)
 }

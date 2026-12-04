@@ -26,12 +26,10 @@ use iota_types::{
     },
     auth_context::AuthContextData,
     base_types::AuthorityName,
-    committee::Committee,
     deny_rule_governance::DenyRuleConfig,
     effects::TransactionEffectsAPI,
     error::{ExecutionError, IotaResult, UserInputError},
     gas::IotaGasStatus,
-    messages_checkpoint::CheckpointSummaryExt,
     move_authenticator::MoveAuthenticatorExt,
     transaction::{
         CheckedInputObjects, InputObjects, ObjectReadResult, ReceivingObjects, TransactionAPI,
@@ -211,6 +209,7 @@ impl AuthorityState {
                 self.metrics.limits_metrics.clone(),
                 false, // expensive_checks
                 self.config.certificate_deny_config.certificate_deny_set(),
+                epoch_store.get_chain_identifier(),
                 &epoch_id,
                 epoch_start_timestamp,
                 tx_checked_input_objects,
@@ -300,6 +299,7 @@ impl AuthorityState {
                     self.metrics.limits_metrics.clone(),
                     false, // expensive_checks
                     self.config.certificate_deny_config.certificate_deny_set(),
+                    epoch_store.get_chain_identifier(),
                     &epoch_id,
                     epoch_start_timestamp,
                     gas_data,
@@ -369,8 +369,10 @@ impl AuthorityState {
     /// (owner, coin type, balance), the transaction's own inputs and their
     /// union. It also checks the receiving objects the reader loaded, as
     /// admission does; execution does not, since the Move runtime resolves
-    /// receives. The publish verifier and the account object stay at
-    /// execution, where a failure produces failure effects.
+    /// receives. With `meter_packages_of_attested_transactions`, it also
+    /// meters the packages the transaction publishes with
+    /// `verifier_limits_source`, as the unattested check does. The account
+    /// object stays at execution, where a failure produces failure effects.
     pub(crate) fn check_attested_transaction_inputs_at_commit(
         &self,
         protocol_config: &ProtocolConfig,
@@ -380,6 +382,7 @@ impl AuthorityState {
         tx_receiving_objects: &ReceivingObjects,
         move_authenticators: &[&MoveAuthenticator],
         per_authenticator_inputs: Vec<(InputObjects, ObjectReadResult)>,
+        verifier_limits_source: iota_transaction_checks::VerifierLimitsSource<'_>,
     ) -> IotaResult<(CheckedInputObjects, Vec<CheckedInputObjects>)> {
         // Execution meters authentication against `max_auth_gas` only when
         // there is something to authenticate.
@@ -402,37 +405,23 @@ impl AuthorityState {
                 protocol_config,
                 reference_gas_price,
             )?;
+        // Last: the verifier is the most expensive check.
+        if protocol_config.meter_packages_of_attested_transactions() {
+            iota_transaction_checks::check_non_system_packages_to_be_published(
+                tx,
+                protocol_config,
+                &self.metrics.bytecode_verifier_metrics,
+                verifier_limits_source,
+            )?;
+        }
         Ok((tx_checked_input_objects, per_authenticator_checked_inputs))
     }
 
-    /// The validators cut off for the rest of the epoch, as the highest
-    /// certified checkpoint summary this node holds shows them; empty when the
-    /// cutoff is off or that summary is from an earlier epoch.
-    pub(crate) fn cut_off_validators(&self) -> BTreeSet<AuthorityName> {
-        let epoch_store = self.load_epoch_store_one_call_per_task();
-        let protocol_config = epoch_store.protocol_config();
-        let Some(max_refuted_units_squared) =
-            protocol_config.attestation_max_refuted_units_squared_as_option()
-        else {
-            return BTreeSet::new();
-        };
-        let Ok(Some(checkpoint)) = self
-            .get_checkpoint_store()
-            .get_highest_verified_checkpoint()
-        else {
-            return BTreeSet::new();
-        };
-        if checkpoint.epoch != epoch_store.epoch() {
-            return BTreeSet::new();
-        }
-        match checkpoint.parse_version_specific_data(protocol_config) {
-            Ok(Some(data)) => data
-                .attestation_totals()
-                .map_or_else(BTreeSet::new, |totals| {
-                    cut_off_attestors(totals, max_refuted_units_squared, epoch_store.committee())
-                }),
-            _ => BTreeSet::new(),
-        }
+    /// The attestors cut off for the rest of the epoch, as of the last
+    /// checkpoint this node executed; empty when the cutoff is off.
+    pub(crate) fn cut_off_attestors(&self) -> BTreeSet<AuthorityName> {
+        self.load_epoch_store_one_call_per_task()
+            .cut_off_attestors()
     }
 }
 
@@ -497,18 +486,6 @@ pub(crate) fn attestors_taking_whole_score(
         .iter()
         .filter(|&(_, &units_squared)| takes_whole_score(units_squared, max_refuted_units_squared))
         .map(|(&attestor, _)| attestor)
-        .collect()
-}
-
-/// The committee members whose `totals` take their whole score.
-fn cut_off_attestors(
-    totals: &AttestationTotals,
-    max_refuted_units_squared: u64,
-    committee: &Committee,
-) -> BTreeSet<AuthorityName> {
-    attestors_taking_whole_score(totals, max_refuted_units_squared)
-        .into_iter()
-        .filter_map(|attestor| committee.authority_by_index(u32::from(attestor)).copied())
         .collect()
 }
 
@@ -725,20 +702,6 @@ mod tests {
             apply_fault_penalties(&mut scores, &totals, max_refuted_units_squared);
             assert_eq!(scores[0] == 0, whole);
         }
-    }
-
-    /// Only the members whose totals reach the threshold are cut off.
-    #[test]
-    fn cut_off_attestors_are_the_members_taking_the_whole_score() {
-        let (committee, _) = Committee::new_simple_test_committee();
-        let totals = AttestationTotals {
-            refuted_units_squared: [(0, 100), (1, 99)].into(),
-        };
-        let first = *committee.authority_by_index(0).unwrap();
-        assert_eq!(
-            cut_off_attestors(&totals, 100, &committee),
-            BTreeSet::from([first])
-        );
     }
 
     /// A set of checked inputs that holds the shared object `id` as read at

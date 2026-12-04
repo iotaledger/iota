@@ -16,6 +16,7 @@ use iota_types::{
     auth_context::AuthContextData,
     base_types::TxContext,
     committee::EpochId,
+    digests::ChainIdentifier,
     error::{ExecutionError, ExecutionErrorKind},
     execution::{AuthenticateThenExecuteOutput, ExecutionResult, ExecutionTiming, TypeLayoutStore},
     gas::IotaGasStatus,
@@ -37,6 +38,8 @@ pub trait Executor {
         metrics: Arc<LimitsMetrics>,
         enable_expensive_checks: bool,
         certificate_deny_set: &HashSet<TransactionDigest>,
+        // Chain
+        chain_identifier: ChainIdentifier,
         // Epoch
         epoch_id: &EpochId,
         epoch_timestamp_ms: u64,
@@ -66,6 +69,8 @@ pub trait Executor {
         metrics: Arc<LimitsMetrics>,
         enable_expensive_checks: bool,
         certificate_deny_set: &HashSet<TransactionDigest>,
+        // Chain
+        chain_identifier: ChainIdentifier,
         // Epoch
         epoch_id: &EpochId,
         epoch_timestamp_ms: u64,
@@ -79,6 +84,7 @@ pub trait Executor {
         transaction_signer: Address,
         transaction_digest: TransactionDigest,
         skip_all_checks: bool,
+        trace_builder_opt: &mut Option<MoveTraceBuilder>,
     ) -> (
         InnerTemporaryStore,
         IotaGasStatus,
@@ -94,6 +100,8 @@ pub trait Executor {
         metrics: Arc<LimitsMetrics>,
         enable_expensive_checks: bool,
         certificate_deny_set: &HashSet<TransactionDigest>,
+        // Chain
+        chain_identifier: ChainIdentifier,
         // Epoch
         epoch_id: &EpochId,
         epoch_timestamp_ms: u64,
@@ -105,14 +113,14 @@ pub trait Executor {
         // failed.
         authenticators: MoveAuthenticatorsForExecution,
         authenticator_and_transaction_input_objects: CheckedInputObjects,
-        // Decides whether a gas owner that is a Move account pays when its own
-        // authentication fails: on `true`, it is charged as if it had authorized
-        // the transaction. Not called for a cancellation at the consensus commit
-        // or an invariant violation; a denied certificate is judged, since the
-        // deny list applies after authentication. Ignored while the protocol
-        // feature flag `enable_validator_attestation` is off. It gets the
-        // authentication error's kind, with a wrapping `MoveAuthentication`
-        // status removed. `None` is the same as answering `false`.
+        // Decides whether the gas owner pays for a failed Move authentication,
+        // under `enable_validator_attestation`; for a gas owner that authorized
+        // the transaction, only under `refuted_attestation_charges_nobody`. Not
+        // called for a cancellation at the consensus commit or an invariant
+        // violation; a denied certificate is judged, since the deny list applies
+        // after authentication. It gets the authentication error's kind, with a
+        // wrapping `MoveAuthentication` status removed. When not called, or
+        // `None`, a gas owner pays only if it authorized the transaction.
         gas_owner_pays: Option<&dyn Fn(&ExecutionErrorKind) -> bool>,
         // Transaction
         transaction_kind: TransactionKind,
@@ -130,6 +138,8 @@ pub trait Executor {
         // Configuration
         protocol_config: &ProtocolConfig,
         metrics: Arc<LimitsMetrics>,
+        // Chain
+        chain_identifier: ChainIdentifier,
         // Epoch
         epoch_id: &EpochId,
         epoch_timestamp_ms: u64,

@@ -179,10 +179,11 @@ use crate::{
         overload_monitor_accept_tx,
     },
     post_consensus_input_reader::{
-        AccountVerdict, InputResolution, ReceivingObjectsResolution, ValidationAtCommit,
-        ValidationInputsAtCommit,
+        AccountVerdict, ClaimedAddressAtHorizon, InputResolution, ReceivingObjectsResolution,
+        ValidationAtCommit, ValidationInputsAtCommit,
         reader::{CommitIndexedReader, DenyListAtCommit},
     },
+    post_consensus_validation::plain_signed_addresses,
     rpc_indexes::{
         RpcIndexesStore,
         jsonrpc_api::{
@@ -415,6 +416,15 @@ pub struct AuthorityMetrics {
     /// hostname and by whether the gas owner was charged. A transaction this
     /// validator executes from a checkpoint is not counted.
     pub(crate) cancelled_attested_transactions: IntCounterVec,
+    /// Number of verdicts on the attestations of the transactions this node
+    /// executed, by attestor's hostname and by verdict: the verdict the node
+    /// reached itself, or the certified one for a transaction it executed
+    /// from a checkpoint. A `Valid` verdict is not certified, so it is not
+    /// counted for a transaction executed from a checkpoint.
+    pub(crate) attestation_verdicts_total: IntCounterVec,
+    /// Sum of the units of the `Refuted` verdicts that
+    /// `attestation_verdicts_total` counts, by attestor's hostname.
+    pub(crate) attestation_refuted_units: IntCounterVec,
     /// Number of user transactions dropped during a consensus commit by
     /// post-consensus load shedding, i.e. probabilistically rejected at the
     /// quorum `consensus_handler_load_shedding_percentage` rate.
@@ -434,6 +444,12 @@ pub struct AuthorityMetrics {
     pub consensus_calculated_throughput_profile: IntGauge,
 
     pub validator_scoreboard_scores: IntGaugeVec,
+    pub validator_final_scores: IntGaugeVec,
+    pub validator_final_scores_epoch: IntGauge,
+    pub validator_presence_round: IntGauge,
+    pub validator_absent_rounds: IntGaugeVec,
+    pub validator_rounds_without_committed_header: IntGaugeVec,
+    pub validator_presence_credit: IntGaugeVec,
     pub invalid_misbehavior_reports_by_authority: IntGaugeVec,
 
     pub limits_metrics: Arc<LimitsMetrics>,
@@ -469,6 +485,10 @@ const HELD_BACK_EXPIRY_INTERVAL: Duration = Duration::from_secs(1);
 /// the node to count as caught up; until then, closed buckets are not
 /// compacted.
 const CATCH_UP_LAG: Duration = Duration::from_secs(10 * 60);
+
+/// How old a validator's newest executed checkpoint may be for the validator
+/// to attest.
+const ATTESTATION_MAX_EXECUTION_LAG: Duration = Duration::from_secs(30);
 
 /// How often the background expiry checks again whether the node has caught
 /// up, while that holds back the compaction of closed buckets.
@@ -925,6 +945,50 @@ impl AuthorityMetrics {
                 registry;
                 MetricLevel::Warn,
             ).unwrap(),
+            validator_final_scores: register_int_gauge_vec_with_registry!(
+                "validator_final_scores",
+                "Final validator scores of the epoch in `validator_final_scores_epoch`, kept across the epoch change while the process runs.",
+                &["authority"],
+                registry;
+                MetricLevel::Warn,
+            ).unwrap(),
+            validator_final_scores_epoch: {
+                let gauge = register_int_gauge_with_registry!(
+                    "validator_final_scores_epoch",
+                    "Epoch of the scores in `validator_final_scores`, or -1 before the first.",
+                    registry;
+                    MetricLevel::Warn,
+                ).unwrap();
+                gauge.set(-1);
+                gauge
+            },
+            validator_presence_round: register_int_gauge_with_registry!(
+                "validator_presence_round",
+                "Leader round used to calculate the scorer 3 presence metrics, or 0 before the first calculation in the epoch.",
+                registry;
+                MetricLevel::Warn,
+            ).unwrap(),
+            validator_absent_rounds: register_int_gauge_vec_with_registry!(
+                "validator_absent_rounds",
+                "Scorer version 3: rounds of the current epoch counted as absences of each authority, as if the epoch ended at the last commit. Divide by `validator_presence_round` for the share.",
+                &["authority"],
+                registry;
+                MetricLevel::Warn,
+            ).unwrap(),
+            validator_rounds_without_committed_header: register_int_gauge_vec_with_registry!(
+                "validator_rounds_without_committed_header",
+                "Scorer version 3: rounds of the current epoch up to the last commit's leader round without a committed header of each authority. Divide by `validator_presence_round` for the share.",
+                &["authority"],
+                registry;
+                MetricLevel::Warn,
+            ).unwrap(),
+            validator_presence_credit: register_int_gauge_vec_with_registry!(
+                "validator_presence_credit",
+                "Scorer version 3: presence credit of each authority, as if the epoch ended at the last commit. Range [0, 65536]; the final score is the credit at the EndOfPublish quorum commit times the fault score, divided by 65536.",
+                &["authority"],
+                registry;
+                MetricLevel::Warn,
+            ).unwrap(),
             invalid_misbehavior_reports_by_authority: register_int_gauge_vec_with_registry!(
                 "invalid_misbehavior_reports_by_authority",
                 "Cumulative count of invalid misbehavior reports received from each reporting authority in the current epoch. Bumped when a `MisbehaviorReport` consensus transaction fails sender/authority match or payload validation. Snapshot republished after each consensus commit.",
@@ -993,6 +1057,20 @@ impl AuthorityMetrics {
                 registry;
                 MetricLevel::Warn,
             ).unwrap(),
+            attestation_verdicts_total: register_int_counter_vec_with_registry!(
+                "attestation_verdicts_total",
+                "Number of verdicts on the attestations of executed transactions, by attestor's hostname and by verdict. A valid verdict is not counted for a transaction executed from a checkpoint.",
+                &["authority", "verdict"],
+                registry;
+                MetricLevel::Warn,
+            ).unwrap(),
+            attestation_refuted_units: register_int_counter_vec_with_registry!(
+                "attestation_refuted_units",
+                "Sum of the units of the refuted verdicts that attestation_verdicts_total counts, by attestor's hostname",
+                &["authority"],
+                registry;
+                MetricLevel::Warn,
+            ).unwrap(),
             consensus_handler_load_shedding_dropped_transactions: register_int_counter_with_registry!(
                 "consensus_handler_load_shedding_dropped_transactions",
                 "Number of user transactions dropped by post-consensus load shedding, based on the quorum load shedding percentage",
@@ -1058,16 +1136,23 @@ impl AuthorityMetrics {
         }
     }
 
-    /// Reset metrics that contain `hostname` as one of the labels. This is
-    /// needed to avoid retaining metrics for long-gone committee members and
-    /// only exposing metrics for the committee in the current epoch.
+    /// Reset the current-epoch metrics that contain `hostname` as one of the
+    /// labels. This is needed to avoid retaining metrics for long-gone
+    /// committee members and only exposing metrics for the committee in the
+    /// current epoch.
     pub fn reset_on_reconfigure(&self) {
         self.consensus_committed_messages.reset();
         self.consensus_handler_scores.reset();
         self.validator_scoreboard_scores.reset();
+        self.validator_absent_rounds.reset();
+        self.validator_rounds_without_committed_header.reset();
+        self.validator_presence_credit.reset();
+        self.validator_presence_round.set(0);
         self.invalid_misbehavior_reports_by_authority.reset();
         self.consensus_committed_user_transactions.reset();
         self.cancelled_attested_transactions.reset();
+        self.attestation_verdicts_total.reset();
+        self.attestation_refuted_units.reset();
     }
 }
 
@@ -1463,6 +1548,7 @@ impl AuthorityState {
             self.get_backing_store().as_ref(),
             epoch_store.protocol_config(),
             self.metrics.limits_metrics.clone(),
+            epoch_store.get_chain_identifier(),
             &epoch_store.epoch_start_config().epoch_data().epoch_id(),
             epoch_store
                 .epoch_start_config()
@@ -1514,7 +1600,8 @@ impl AuthorityState {
     ///
     /// An attested transaction (`attested`) runs the input checks execution
     /// runs, so a kept one cannot fail them at execution. It also runs the
-    /// checks on receiving objects; the publish verifier stays at execution.
+    /// checks on receiving objects and, with
+    /// `meter_packages_of_attested_transactions`, the publish verifier.
     #[instrument(level = "trace", skip_all, fields(tx_digest = ?transaction.digest()))]
     pub(crate) fn handle_transaction_validation_checks_at_commit(
         &self,
@@ -1529,6 +1616,25 @@ impl AuthorityState {
         let reference_gas_price = epoch_store.reference_gas_price();
 
         let tx = transaction.data().transaction();
+
+        // A claim of an address already claimed at the horizon, or a plain
+        // signature for one. A claim kept above the horizon holds the
+        // address's lock, which the caller checks before this.
+        if matches!(tx.kind(), TransactionKind::ClaimAccount(_))
+            && reader.read_claimed_address(tx.sender())? == ClaimedAddressAtHorizon::Claimed
+        {
+            return Err(UserInputError::AccountAlreadyExplicit {
+                address: tx.sender(),
+            }
+            .into());
+        }
+        if protocol_config.reject_plain_signatures_for_explicit_accounts() {
+            for address in plain_signed_addresses(transaction.data()) {
+                if reader.read_claimed_address(address)? == ClaimedAddressAtHorizon::Claimed {
+                    return Err(UserInputError::PlainSignatureForExplicitAccount { address }.into());
+                }
+            }
+        }
 
         let (tx_input_objects, tx_receiving_objects, per_authenticator_inputs) = match self
             .read_objects_for_validation_at_commit(reader, transaction, protocol_config)?
@@ -1586,6 +1692,7 @@ impl AuthorityState {
                 &tx_receiving_objects,
                 &move_authenticators,
                 per_authenticator_inputs,
+                verifier_limits_source,
             )?
         } else {
             self.check_transaction_inputs_at_commit(
@@ -1699,6 +1806,54 @@ impl AuthorityState {
         Ok(ValidationAtCommit::Keep(
             tx_checked_input_objects.inner().filter_owned_objects(),
         ))
+    }
+
+    /// Whether this validator's latest state records a claim of `address`:
+    /// the authenticator function field the claim attached to its account
+    /// (see [`CommitIndexedReader::read_claimed_address`]).
+    fn claimed_in_store(&self, address: Address) -> IotaResult<bool> {
+        let field_id = derive_authenticator_function_ref_v1_dynamic_field_id(address)?;
+        Ok(self
+            .get_object_cache_reader()
+            .try_get_object(&field_id)?
+            .is_some())
+    }
+
+    /// Rejects a `ClaimAccount` of an address this validator's latest state
+    /// already records as claimed. Only an early answer, before consensus or
+    /// in a simulation: post-consensus validation decides from what every
+    /// validator shares.
+    fn check_claimed_address_not_in_store(&self, tx: &Transaction) -> IotaResult {
+        if !matches!(tx.kind(), TransactionKind::ClaimAccount(_)) {
+            return Ok(());
+        }
+        let address = tx.sender();
+        fp_ensure!(
+            !self.claimed_in_store(address)?,
+            UserInputError::AccountAlreadyExplicit { address }.into()
+        );
+        Ok(())
+    }
+
+    /// Rejects a transaction where an address signs with a plain signature
+    /// although this validator's latest state records it as claimed. Only an
+    /// early answer, before consensus: post-consensus validation decides from
+    /// what every validator shares.
+    fn check_plain_signed_addresses_not_in_store(
+        &self,
+        transaction: &SenderSignedTransaction,
+        protocol_config: &ProtocolConfig,
+    ) -> IotaResult {
+        if !protocol_config.reject_plain_signatures_for_explicit_accounts() {
+            return Ok(());
+        }
+        for address in plain_signed_addresses(transaction) {
+            fp_ensure!(
+                !self.claimed_in_store(address)?,
+                UserInputError::PlainSignatureForExplicitAccount { address }.into()
+            );
+        }
+        Ok(())
     }
 
     /// This is a private method and should be kept that way. It doesn't check
@@ -1823,7 +1978,9 @@ impl AuthorityState {
     /// [`AuthorityState::reserve_consensus_queue_slot()`] instead, which
     /// counts the transaction in the consensus queue and then checks only
     /// the queue and the limit on attestation dry runs, since
-    /// execution-based overload is handled after consensus.
+    /// execution-based overload is handled after consensus. With validator
+    /// attestation, it also runs
+    /// [`AuthorityState::check_authority_overload_for_attestation()`].
     pub(crate) fn check_system_overload(
         &self,
         consensus_adapter: &Arc<ConsensusAdapter>,
@@ -1854,6 +2011,7 @@ impl AuthorityState {
                 .writeback_cache
                 .backpressure_threshold_for_rpc()
         {
+            self.update_overload_metrics("writeback_cache");
             return Err(IotaError::ValidatorOverloadedRetryAfter {
                 retry_after_secs: 10,
             });
@@ -1985,6 +2143,26 @@ impl AuthorityState {
             .local_load_shedding_percentage
             .load(Ordering::Relaxed);
         overload_monitor_accept_tx(load_shedding_percentage, tx.digest())
+    }
+
+    /// Sheds `tx` at this validator's local load shedding percentage, by its
+    /// digest, when `check_system_overload_at_signing` is set.
+    ///
+    /// # Errors
+    ///
+    /// [`IotaError::ValidatorOverloadedRetryAfter`], so that the client
+    /// submits through another validator.
+    pub(crate) fn check_authority_overload_for_attestation(
+        &self,
+        tx: &SenderSignedTransaction,
+    ) -> IotaResult {
+        if !self.check_system_overload_at_signing() {
+            return Ok(());
+        }
+
+        self.check_authority_overload(tx).tap_err(|_| {
+            self.update_overload_metrics("execution_queue");
+        })
     }
 
     fn update_overload_metrics(&self, source: &str) {
@@ -2507,19 +2685,8 @@ impl AuthorityState {
         ) = (&attestation_record, effects.status())
         {
             // The attestor is an authority index, which does not name the same
-            // validator across epochs. `committee_validators()` is not in that
-            // order, so the validator is found by its name.
-            let hostname = epoch_store
-                .committee()
-                .authority_by_index(u32::from(record.attestor))
-                .and_then(|name| {
-                    epoch_store
-                        .epoch_start_state()
-                        .committee_validators()
-                        .iter()
-                        .find(|validator| validator.authority_name() == *name)
-                })
-                .map(|validator| validator.hostname.as_str());
+            // validator across epochs.
+            let hostname = epoch_store.hostname_by_authority_index(u32::from(record.attestor));
             let charged = effects.gas_cost_summary().gas_used() > 0;
             if let Some(hostname) = hostname {
                 self.metrics
@@ -2615,8 +2782,42 @@ impl AuthorityState {
         }
 
         self.update_metrics(transaction, input_object_count, shared_object_count);
+        if let Some(record) = &attestation_record {
+            self.count_attestation_verdict(record, epoch_store);
+        }
 
         Ok(())
+    }
+
+    /// Counts the verdict of `record` in `attestation_verdicts_total` and, for
+    /// a `Refuted` verdict, its units in `attestation_refuted_units`.
+    fn count_attestation_verdict(
+        &self,
+        record: &AttestationRecord,
+        epoch_store: &AuthorityPerEpochStore,
+    ) {
+        // The attestor is an authority index, which does not name the same
+        // validator across epochs.
+        let Some(hostname) = epoch_store.hostname_by_authority_index(u32::from(record.attestor))
+        else {
+            return;
+        };
+        let verdict = match record.verdict {
+            AttestationVerdict::Valid => "valid",
+            AttestationVerdict::Inaccurate => "inaccurate",
+            AttestationVerdict::Refuted { .. } => "refuted",
+            AttestationVerdict::Undecided => "undecided",
+        };
+        self.metrics
+            .attestation_verdicts_total
+            .with_label_values(&[hostname, verdict])
+            .inc();
+        if let AttestationVerdict::Refuted { units } = record.verdict {
+            self.metrics
+                .attestation_refuted_units
+                .with_label_values(&[hostname])
+                .inc_by(units);
+        }
     }
 
     fn update_metrics(
@@ -2701,6 +2902,12 @@ impl AuthorityState {
         // in the block verifier (`IotaTxValidator::validate_transactions`), exactly
         // as for an unattested one, and is not re-checked here.
 
+        // Read before execution, judged after it together with the claim's
+        // effects (see `claim_execution_fault`).
+        let claimed_before_execution = matches!(tx.kind(), TransactionKind::ClaimAccount(_))
+            .then(|| self.claimed_in_store(tx.sender()))
+            .transpose()?;
+
         let (kind, signer, gas_data) = tx.execution_parts();
 
         let move_authenticators = transaction.move_authenticators();
@@ -2734,6 +2941,7 @@ impl AuthorityState {
                         .expensive_safety_check_config
                         .enable_deep_per_tx_iota_conservation_check(),
                     self.config.certificate_deny_config.certificate_deny_set(),
+                    epoch_store.get_chain_identifier(),
                     &epoch_id,
                     epoch_start_timestamp,
                     tx_checked_input_objects,
@@ -2848,6 +3056,7 @@ impl AuthorityState {
                     executor: epoch_store.executor().as_ref(),
                     protocol_config,
                     metrics: self.metrics.limits_metrics.clone(),
+                    chain_identifier: epoch_store.get_chain_identifier(),
                     epoch_id,
                     epoch_timestamp_ms: epoch_start_timestamp,
                     reference_gas_price,
@@ -2949,18 +3158,23 @@ impl AuthorityState {
                 None => MoveAuthenticatorsForExecution::Resolved(resolved_authenticators),
             };
 
-            // Whether the gas owner pays when its own authentication fails: the
-            // judge answers for an attested transaction, the certified record
-            // when executing from a checkpoint, and nobody pays otherwise. The
-            // judge's answer is kept for the record.
+            // Whether the gas owner pays for a failed authentication: the judge
+            // answers for an attested transaction, the certified record when
+            // executing from a checkpoint, and the engine decides otherwise.
+            // The judge's answer is kept for the record.
             let blame = Cell::new(None);
-            let gas_owner_pays = |kind: &ExecutionErrorKind| {
+            let judge_decides;
+            let record_decides;
+            let gas_owner_pays: Option<&dyn Fn(&ExecutionErrorKind) -> bool> =
                 match (attestation, &attestation_verdict_context) {
                     (AttestationSource::Attestation { .. }, Some(context)) => {
-                        let answer = context.decide_authentication_failure_blame(kind);
-                        blame.set(Some(answer));
+                        judge_decides = |kind: &ExecutionErrorKind| {
+                            let answer = context.decide_authentication_failure_blame(kind);
+                            blame.set(Some(answer));
 
-                        answer == attestation_verdict::AuthenticationFailureBlame::Account
+                            answer == attestation_verdict::AuthenticationFailureBlame::Account
+                        };
+                        Some(&judge_decides)
                     }
                     (AttestationSource::Certified(record), _)
                         if protocol_config.enable_validator_attestation() =>
@@ -2970,18 +3184,19 @@ impl AuthorityState {
                         // transaction while the flag is on, so no record means
                         // the attestation was valid. The gas owner pays unless
                         // the judge blamed the attestor or could not decide.
-                        !matches!(
+                        let pays = !matches!(
                             record,
                             Some(AttestationRecord {
                                 verdict: AttestationVerdict::Refuted { .. }
                                     | AttestationVerdict::Undecided,
                                 ..
                             })
-                        )
+                        );
+                        record_decides = move |_: &ExecutionErrorKind| pays;
+                        Some(&record_decides)
                     }
-                    _ => false,
-                }
-            };
+                    _ => None,
+                };
 
             let (
                 inner_temp_store,
@@ -3000,13 +3215,14 @@ impl AuthorityState {
                         .expensive_safety_check_config
                         .enable_deep_per_tx_iota_conservation_check(),
                     self.config.certificate_deny_config.certificate_deny_set(),
+                    epoch_store.get_chain_identifier(),
                     &epoch_id,
                     epoch_start_timestamp,
                     gas_data,
                     gas_status,
                     authenticators,
                     authenticator_and_tx_checked_input_objects,
-                    Some(&gas_owner_pays),
+                    gas_owner_pays,
                     kind,
                     signer,
                     tx_digest,
@@ -3015,11 +3231,8 @@ impl AuthorityState {
                 );
             // Only an attested transaction whose authentication failed is
             // judged, on the authentication error itself: the body's own
-            // checks may have replaced it in the effects. The engine asks the
-            // judge only when a gas owner that is a Move account did not
-            // authorize the transaction, and never about a cancellation or an
-            // invariant violation; any other failure is judged here, for the
-            // record.
+            // checks may have replaced it in the effects. A failure the engine
+            // did not ask the judge about is judged here, for the record.
             let blame = blame.get().or_else(|| {
                 match (&attestation_verdict_context, &authentication_error) {
                     (Some(context), Some(kind)) => {
@@ -3039,6 +3252,16 @@ impl AuthorityState {
 
             (inner_temp_store, effects, execution_error_opt, outcome)
         };
+
+        if let Some(fault) = claimed_before_execution
+            .and_then(|claimed_before| claim_execution_fault(claimed_before, effects.status()))
+        {
+            debug_fatal!(
+                "ClaimAccount {tx_digest} of {} {fault} (status: {:?})",
+                tx.sender(),
+                effects.status()
+            );
+        }
 
         // Judged before the fork-injecting fail point below, so that only the
         // effects diverge under it.
@@ -3208,6 +3431,7 @@ impl AuthorityState {
             &self.config.transaction_deny_config,
             self.get_backing_package_store().as_ref(),
         )?;
+        self.check_claimed_address_not_in_store(&transaction)?;
 
         // Load input and receiving objects
         let (mut input_objects, receiving_objects) = self.input_loader.read_objects_for_signing(
@@ -3285,6 +3509,7 @@ impl AuthorityState {
             self.metrics.limits_metrics.clone(),
             false, // expensive_checks
             self.config.certificate_deny_config.certificate_deny_set(),
+            epoch_store.get_chain_identifier(),
             &epoch_store.epoch_start_config().epoch_data().epoch_id(),
             epoch_store
                 .epoch_start_config()
@@ -3297,6 +3522,7 @@ impl AuthorityState {
             signer,
             transaction.digest(),
             checks.disabled(),
+            &mut None,
         );
 
         let mut input_objects = inner_temp_store.input_objects;
@@ -3912,11 +4138,13 @@ impl AuthorityState {
                 .epoch_start_state()
                 .protocol_version(),
         );
-        self.metrics.reset_on_reconfigure();
         self.committee_store.insert_new_committee(&new_committee)?;
 
         // Wait until no transactions are being executed.
         let mut execution_lock = self.execution_lock_for_reconfiguration().await;
+        // Not before the lock: a transaction of the old epoch counts its
+        // attestation verdict while it holds the lock for reading.
+        self.metrics.reset_on_reconfigure();
 
         // Terminate all epoch-specific tasks (those started with within_alive_epoch).
         cur_epoch_store.epoch_terminated().await;
@@ -4139,23 +4367,61 @@ impl AuthorityState {
 
     /// How far this node's newest executed checkpoint is behind the local
     /// clock, `None` when nothing is executed yet.
-    fn execution_lag(&self) -> Option<Duration> {
-        let Ok(Some(executed)) = self.checkpoint_store.get_highest_executed_checkpoint() else {
-            return None;
+    ///
+    /// # Errors
+    ///
+    /// When the checkpoint store cannot be read.
+    fn execution_lag(&self) -> Result<Option<Duration>, TypedStoreError> {
+        let Some(executed) = self.checkpoint_store.get_highest_executed_checkpoint()? else {
+            return Ok(None);
         };
         let executed_at = UNIX_EPOCH + Duration::from_millis(executed.timestamp_ms);
-        Some(
+        Ok(Some(
             SystemTime::now()
                 .duration_since(executed_at)
                 .unwrap_or_default(),
-        )
+        ))
     }
 
     /// Whether this node is still catching up with the network: nothing is
     /// executed yet, or its newest executed checkpoint is more than
     /// [`CATCH_UP_LAG`] old.
     fn is_catching_up(&self) -> bool {
-        self.execution_lag().is_none_or(|lag| lag > CATCH_UP_LAG)
+        self.execution_lag()
+            .ok()
+            .flatten()
+            .is_none_or(|lag| lag > CATCH_UP_LAG)
+    }
+
+    /// Refuses a submission while this validator's newest executed checkpoint
+    /// is more than [`ATTESTATION_MAX_EXECUTION_LAG`] old: its dry run would
+    /// read object versions the network has replaced. A validator that has
+    /// executed no checkpoint yet is not refused, one that cannot read its
+    /// checkpoint store is.
+    ///
+    /// # Errors
+    ///
+    /// [`IotaError::ValidatorOverloadedRetryAfter`], so that the client
+    /// submits through another validator.
+    pub(crate) fn check_execution_lag_for_attestation(&self) -> IotaResult {
+        let refuse = match self.execution_lag() {
+            Ok(lag) => lag.is_some_and(|lag| lag > ATTESTATION_MAX_EXECUTION_LAG),
+            Err(err) => {
+                error!(
+                    "Failed to read the newest executed checkpoint, refusing the submission: \
+                     {err:?}"
+                );
+                true
+            }
+        };
+        if refuse {
+            self.update_overload_metrics("catching_up");
+            return Err(IotaError::ValidatorOverloadedRetryAfter {
+                retry_after_secs: 10,
+            });
+        }
+
+        Ok(())
     }
 
     /// Compacts the buckets of every store's closed epochs that are not
@@ -4240,7 +4506,7 @@ impl AuthorityState {
                          expiry of historic objects"
                     ),
                     (false, true) => info!(
-                        lag_s = this.execution_lag().map(|lag| lag.as_secs()),
+                        lag_s = this.execution_lag().ok().flatten().map(|lag| lag.as_secs()),
                         "Not compacting the buckets of closed epochs while the node catches up: \
                          its newest executed checkpoint is more than {} minutes old",
                         CATCH_UP_LAG.as_secs() / 60
@@ -6883,7 +7149,7 @@ impl AuthorityState {
         let authenticator_function_ref_field_id =
             derive_authenticator_function_ref_v1_dynamic_field_id(auth_account_object_id)?;
 
-        let authenticator_function_ref_field = self
+        let authenticator_function_ref_field_obj = self
             .get_object_cache_reader()
             .try_find_object_lt_or_eq_version(
                 authenticator_function_ref_field_id,
@@ -6891,7 +7157,7 @@ impl AuthorityState {
             )
             .map_err(MoveAccountCheckError::Storage)?;
 
-        if let Some(authenticator_function_ref_field_obj) = authenticator_function_ref_field {
+        if let Some(authenticator_function_ref_field_obj) = authenticator_function_ref_field_obj {
             Ok(authenticator_function_ref_v1_from_dynamic_field_object(
                 auth_account_object_id,
                 &authenticator_function_ref_field_obj,
@@ -6944,6 +7210,11 @@ impl AuthorityState {
             deny_config,
             self.get_backing_package_store().as_ref(),
         )?;
+
+        // Here rather than in `handle_transaction_validation_checks`, so that
+        // admission with validator attestation runs the account checks too.
+        self.check_claimed_address_not_in_store(tx)?;
+        self.check_plain_signed_addresses_not_in_store(transaction.data(), protocol_config)?;
 
         // Step 2: load all input objects (including authenticator + account).
         let (tx_input_objects, tx_receiving_objects, per_authenticator_inputs) =
@@ -7894,6 +8165,40 @@ impl From<MoveAccountCheckError> for IotaError {
 fn move_authentication_failure(error: ExecutionError) -> IotaError {
     IotaError::MoveAuthenticatorExecutionFailure {
         error: error.to_string(),
+    }
+}
+
+/// What went wrong with an executed `ClaimAccount`, given whether this node's
+/// latest state recorded its address as claimed before it ran; `None` when
+/// nothing did.
+///
+/// Post-consensus validation keeps one claim per address, and a kept claim
+/// locks its address until the epoch ends, so a claim must find its address
+/// unclaimed and must create the account. Both hold whatever order this node
+/// executes claims in: a second claim of an address is never kept in the
+/// epoch of the first, and every node executes an epoch's transactions before
+/// the next epoch's. A denial by this node's own certificate deny list is not
+/// counted.
+pub(crate) fn claim_execution_fault(
+    claimed_before: bool,
+    status: &ExecutionStatus,
+) -> Option<&'static str> {
+    if claimed_before {
+        return Some(
+            "executed although its address was already claimed: post-consensus validation keeps \
+             one claim per address",
+        );
+    }
+    match status {
+        ExecutionStatus::Success
+        | ExecutionStatus::Failure {
+            error: iota_sdk_types::ExecutionError::CertificateDenied,
+            ..
+        } => None,
+        _ => Some(
+            "did not create its account, so its address can neither be claimed again nor sign \
+             with a plain signature until the epoch ends",
+        ),
     }
 }
 
