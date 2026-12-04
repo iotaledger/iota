@@ -63,6 +63,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream.workspace = true
 tonic = { workspace = true, features = ["tls-ring"] }
+tracing-subscriber.workspace = true
 
 # internal dependencies
 iota-grpc-client.workspace = true

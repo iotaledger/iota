@@ -14,7 +14,7 @@ mod common;
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Once,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -42,17 +42,20 @@ use iota_types::{
     transaction_executor::{SimulateTransactionResult, TransactionExecutor, VmChecks},
 };
 use tonic::{Code, transport::Channel};
+use tracing_subscriber::{Registry, registry::LookupSpan};
 
-/// A `TransactionExecutor` that records the thread each simulation runs on,
-/// and fails the simulation.
+/// A `TransactionExecutor` that records the thread each simulation runs on
+/// and the names of the spans open around it, and fails the simulation.
 struct SimulationExecutor {
     threads: Mutex<Vec<ThreadId>>,
+    span_names: Mutex<Vec<Vec<&'static str>>>,
 }
 
 impl SimulationExecutor {
     fn new() -> Self {
         Self {
             threads: Mutex::default(),
+            span_names: Mutex::default(),
         }
     }
 }
@@ -77,6 +80,7 @@ impl TransactionExecutor for SimulationExecutor {
             .lock()
             .unwrap()
             .push(std::thread::current().id());
+        self.span_names.lock().unwrap().push(open_span_names());
         Err(IotaError::Unknown("test simulations fail".to_string()))
     }
 
@@ -87,6 +91,34 @@ impl TransactionExecutor for SimulationExecutor {
     ) -> Result<BTreeMap<TransactionDigest, (CheckpointSequenceNumber, u64)>, IotaError> {
         unreachable!("test requests only simulate transactions")
     }
+}
+
+/// Makes a span registry the global subscriber of the process, once. A
+/// subscriber set for the current thread only would not see the threads of
+/// the blocking pool.
+fn install_global_span_registry() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        tracing::subscriber::set_global_default(Registry::default())
+            .expect("no other test sets a global subscriber");
+    });
+}
+
+/// The names of the spans open on the current thread, the innermost first.
+/// Empty unless [`install_global_span_registry`] ran.
+fn open_span_names() -> Vec<&'static str> {
+    tracing::dispatcher::get_default(|dispatch| {
+        let (Some(registry), Some(id)) = (
+            dispatch.downcast_ref::<Registry>(),
+            tracing::Span::current().id(),
+        ) else {
+            return Vec::new();
+        };
+        registry
+            .span(&id)
+            .map(|span| span.scope().map(|span| span.name()).collect())
+            .unwrap_or_default()
+    })
 }
 
 /// The message of the panic of a simulation in these tests.
@@ -309,6 +341,39 @@ async fn a_view_function_call_does_not_run_on_the_thread_serving_requests() {
     assert_ne!(
         threads[0], serving_thread,
         "a view function call ran on the thread serving requests"
+    );
+}
+
+/// A simulation runs in the span of the request that asked for it, so that its
+/// logs and spans can be tied to the request.
+#[tokio::test]
+async fn a_simulation_runs_in_the_span_of_its_request() {
+    install_global_span_registry();
+    let executor = Arc::new(SimulationExecutor::new());
+    let (reader, function) = reader_with_view_function();
+    let (_handle, mut client) = connect_with_reader(executor.clone(), reader).await;
+
+    assert_eq!(simulate(&mut client, 1).await.unwrap(), [Code::Internal]);
+    client
+        .view_function_calls(
+            ViewFunctionCallsRequest::default().with_view_function_calls(vec![
+                ViewFunctionCallItem::default().with_fq_function_name(function),
+            ]),
+        )
+        .await
+        .unwrap();
+
+    let span_names = executor.span_names.lock().unwrap().clone();
+    let [simulation, view_function_call] = span_names.as_slice() else {
+        panic!("expected two simulations, got {span_names:?}");
+    };
+    assert!(
+        simulation.contains(&"simulate_transactions"),
+        "the simulation ran outside the span of its request: {simulation:?}"
+    );
+    assert!(
+        view_function_call.contains(&"view_function_calls"),
+        "the view function call ran outside the span of its request: {view_function_call:?}"
     );
 }
 
