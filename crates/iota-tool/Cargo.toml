@@ -28,8 +28,13 @@ hex.workspace = true
 indicatif.workspace = true
 inquire = "0.6.0"
 itertools.workspace = true
+reqwest = { workspace = true, features = ["query"] }
 ron = "0.8.0"
+rustls.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+similar = { workspace = true, features = ["text"] }
 strum.workspace = true
 strum_macros.workspace = true
 tempfile.workspace = true
@@ -56,6 +61,7 @@ iota-sdk-types.workspace = true
 iota-snapshot.workspace = true
 iota-storage.workspace = true
 iota-tls.workspace = true
+iota-traffic-controller.workspace = true
 iota-types.workspace = true
 move-core-types.workspace = true
 prometheus-filtered.workspace = true
@@ -64,11 +70,14 @@ typed-store.workspace = true
 
 [dev-dependencies]
 # external dependencies
+axum.workspace = true
 rand.workspace = true
 
 # internal dependencies
 iota-common.workspace = true
+iota-core = { workspace = true, features = ["test-utils"] }
 iota-macros.workspace = true
+iota-node.workspace = true
 
 [package.metadata.cargo-machete]
 ignored = [

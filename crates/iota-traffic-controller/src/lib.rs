@@ -707,6 +707,52 @@ fn set_policy_config_metrics(
     }
 }
 
+/// `policy_config` with each threshold that the node clamps at start clamped
+/// as the node clamps it: the `client-threshold` and the
+/// `proxied-client-threshold` of a `freq-threshold` policy, to 10^9.
+pub fn with_thresholds_clamped(policy_config: &PolicyConfig) -> PolicyConfig {
+    let mut policy_config = policy_config.clone();
+    for policy_type in [
+        &mut policy_config.spam_policy_type,
+        &mut policy_config.error_policy_type,
+    ] {
+        if let PolicyType::FreqThreshold(config) = policy_type {
+            for threshold in [
+                &mut config.client_threshold,
+                &mut config.proxied_client_threshold,
+            ] {
+                *threshold = (*threshold).min(MAX_CLIENT_THRESHOLD);
+            }
+        }
+    }
+    policy_config
+}
+
+/// `rules` with each rule in the form that the admin API reports it in, such
+/// as `203.0.113.7/32` for `203.0.113.7`.
+///
+/// # Errors
+///
+/// For a rule that is neither an IP address nor a CIDR network, or that has
+/// host bits set, the rule and why it does not parse.
+pub fn canonical_access_rules(rules: &AccessRules) -> Result<AccessRules, String> {
+    let canonical = |rules: &[String]| {
+        rules
+            .iter()
+            .map(|rule| {
+                parse_access_rule(rule)
+                    .map(|network| network.to_string())
+                    .map_err(|err| format!("access rule {rule:?}: {err}"))
+            })
+            .collect::<Result<Vec<_>, _>>()
+    };
+    Ok(AccessRules {
+        allow: canonical(&rules.allow)?,
+        deny: canonical(&rules.deny)?,
+        default: rules.default,
+    })
+}
+
 pub fn parse_ip(ip: &str) -> Option<IpAddr> {
     ip.parse::<IpAddr>().ok().or_else(|| {
         ip.parse::<SocketAddr>()
@@ -3574,5 +3620,77 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The thresholds that the node clamps at start are the ones that
+    /// `with_thresholds_clamped` clamps, to the same value.
+    #[tokio::test]
+    async fn thresholds_are_clamped_as_the_node_clamps_them() {
+        let high = |threshold| {
+            PolicyType::FreqThreshold(FreqThresholdConfig {
+                client_threshold: threshold,
+                proxied_client_threshold: threshold,
+                burst_secs: 5,
+                ..Default::default()
+            })
+        };
+        let policy_config = PolicyConfig {
+            spam_policy_type: high(5_000_000_000),
+            error_policy_type: high(MAX_CLIENT_THRESHOLD - 1),
+            ..Default::default()
+        };
+        let clamped = with_thresholds_clamped(&policy_config);
+        let thresholds = |policy_type: &PolicyType| match policy_type {
+            PolicyType::FreqThreshold(config) => {
+                (config.client_threshold, config.proxied_client_threshold)
+            }
+            _ => panic!("the policies of the test are freq-threshold"),
+        };
+        assert_eq!(
+            thresholds(&clamped.spam_policy_type),
+            (MAX_CLIENT_THRESHOLD, MAX_CLIENT_THRESHOLD)
+        );
+        assert_eq!(
+            thresholds(&clamped.error_policy_type),
+            (MAX_CLIENT_THRESHOLD - 1, MAX_CLIENT_THRESHOLD - 1)
+        );
+        let node = TrafficController::init_for_test(policy_config).runtime_policy_config();
+        assert_eq!(
+            thresholds(&node.spam_policy_type).0,
+            thresholds(&clamped.spam_policy_type).0
+        );
+        let test_policy = PolicyConfig {
+            spam_policy_type: PolicyType::TestNConnIP(5_000_000_000),
+            ..Default::default()
+        };
+        assert!(matches!(
+            with_thresholds_clamped(&test_policy).spam_policy_type,
+            PolicyType::TestNConnIP(5_000_000_000)
+        ));
+    }
+
+    #[tokio::test]
+    async fn canonical_access_rules_are_the_rules_the_admin_api_reports() {
+        let rules = AccessRules {
+            allow: vec!["203.0.113.7".to_string(), "::ffff:10.0.0.0/104".to_string()],
+            deny: vec![
+                "2001:db8::1".to_string(),
+                "::ffff:198.51.100.0/120".to_string(),
+            ],
+            default: DefaultAction::Deny,
+        };
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            access_rules: rules.clone(),
+            ..Default::default()
+        });
+        let canonical = canonical_access_rules(&rules).unwrap();
+        assert_eq!(canonical, controller.access_rules());
+        assert_eq!(canonical.allow, ["203.0.113.7/32", "10.0.0.0/8"]);
+        let error = canonical_access_rules(&AccessRules {
+            deny: vec!["10.0.0.300".to_string()],
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(error.starts_with("access rule \"10.0.0.300\""), "{error}");
     }
 }
