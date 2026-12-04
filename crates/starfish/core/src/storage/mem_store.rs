@@ -4,7 +4,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    ops::Bound::Included,
+    ops::{Bound::Included, RangeInclusive},
 };
 
 use bytes::Bytes;
@@ -344,6 +344,23 @@ impl Store for MemStore {
         Ok(found)
     }
 
+    fn scan_block_references_by_author_in_rounds(
+        &self,
+        author: AuthorityIndex,
+        rounds: RangeInclusive<Round>,
+    ) -> ConsensusResult<Vec<BlockRef>> {
+        Ok(self
+            .inner
+            .read()
+            .digests_by_authorities
+            .range((
+                Included((author, *rounds.start(), BlockHeaderDigest::MIN)),
+                Included((author, *rounds.end(), BlockHeaderDigest::MAX)),
+            ))
+            .map(|&(author, round, digest)| BlockRef::new(round, author, digest))
+            .collect())
+    }
+
     fn scan_block_references_by_author(
         &self,
         author: AuthorityIndex,
@@ -359,6 +376,22 @@ impl Store for MemStore {
             .map(|(author, round, digest)| BlockRef::new(*round, *author, *digest))
             .collect();
         Ok(res)
+    }
+
+    fn read_last_block_header_round(
+        &self,
+        author: AuthorityIndex,
+    ) -> ConsensusResult<Option<Round>> {
+        Ok(self
+            .inner
+            .read()
+            .digests_by_authorities
+            .range((
+                Included((author, Round::MIN, BlockHeaderDigest::MIN)),
+                Included((author, Round::MAX, BlockHeaderDigest::MAX)),
+            ))
+            .next_back()
+            .map(|&(_, round, _)| round))
     }
 
     fn scan_transaction_references_by_author(
