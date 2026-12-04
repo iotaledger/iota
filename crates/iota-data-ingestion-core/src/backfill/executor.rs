@@ -237,12 +237,22 @@ impl<W: Worker + 'static> BackfillExecutor<W> {
                         && !expected.is_finished()
                         && sent - processed < MAX_CHECKPOINTS_IN_PROGRESS as u64 =>
                 {
-                    let relayed = Self::relay_checkpoint_to_worker_pool(
-                        checkpoint,
-                        &mut expected,
-                        &checkpoint_sender,
-                    );
-                    match relayed.await {
+                    let relayed = match checkpoint {
+                        Ok(Some(checkpoint)) => {
+                            Self::relay_checkpoint_to_worker_pool(
+                                checkpoint,
+                                &mut expected,
+                                &checkpoint_sender,
+                            )
+                            .await
+                        }
+                        Ok(None) => Err(IngestionError::Verification(format!(
+                            "the store did not return checkpoints {:?}",
+                            expected.remaining_checkpoints()
+                        ))),
+                        Err(err) => Err(err),
+                    };
+                    match relayed {
                         Ok(()) => sent += 1,
                         Err(err) => {
                             relay_error = Some(err);
@@ -275,18 +285,12 @@ impl<W: Worker + 'static> BackfillExecutor<W> {
         })
     }
 
-    /// Checks the next checkpoint of the store and sends it to the pool.
+    /// Checks that `checkpoint` is the one that has to come next and sends it to the pool.
     async fn relay_checkpoint_to_worker_pool(
-        checkpoint: IngestionResult<Option<CheckpointData>>,
+        checkpoint: CheckpointData,
         expected: &mut ExpectedCheckpoints,
         checkpoint_sender: &mpsc::Sender<Arc<CheckpointData>>,
     ) -> IngestionResult<()> {
-        let Some(checkpoint) = checkpoint? else {
-            return Err(IngestionError::Verification(format!(
-                "the store did not return checkpoints {:?}",
-                expected.remaining_checkpoints()
-            )));
-        };
         expected.verify_next(checkpoint.checkpoint_summary.sequence_number)?;
         let _ = checkpoint_sender.send(Arc::new(checkpoint)).await;
         Ok(())
