@@ -38,8 +38,9 @@ use crate::{
 /// Raised when the `(flag, raw_bytes)` pair does not form a public key whose
 /// address can be derived. `public_key::create` validates keys before calling
 /// this native, so this abort is not expected to be reachable for
-/// `public_key::PublicKey`-derived calls.
-const E_INVALID_PUBLIC_KEY: u64 = 0;
+/// `public_key::PublicKey`-derived calls. Matches `EAddressDerivationFailed` in
+/// the Move module.
+const E_ADDRESS_DERIVATION_FAILED: u64 = 3;
 
 #[derive(Clone)]
 pub struct PublicKeyToIotaAddressImplCostParams {
@@ -53,7 +54,7 @@ pub struct PublicKeyToIotaAddressImplCostParams {
 /// material `raw_bytes` (no scheme flag prefix), delegating to the node's
 /// canonical address derivation so Move and Rust cannot diverge.
 ///
-/// Aborts with `E_INVALID_PUBLIC_KEY` if `flag` is unrecognized or `raw_bytes`
+/// Aborts with `E_ADDRESS_DERIVATION_FAILED` if `flag` is unrecognized or `raw_bytes`
 /// is not a valid public key for it.
 ///
 /// gas cost: public_key_to_iota_address_impl_cost_base
@@ -97,7 +98,7 @@ pub fn to_iota_address_impl(
             cost,
             smallvec![Value::address(AccountAddress::new(address.into_bytes()))],
         ),
-        None => NativeResult::err(cost, E_INVALID_PUBLIC_KEY),
+        None => NativeResult::err(cost, E_ADDRESS_DERIVATION_FAILED),
     })
 }
 

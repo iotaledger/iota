@@ -71,7 +71,7 @@ public fun function_name<Account: key>(self: &AuthenticatorFunctionRefV1<Account
     &self.function_name
 }
 
-/// Create an `AuthenticatorFunctionRefV1` instance for built-in authenticator functions.
+/// Create an `AuthenticatorFunctionRefV1` without checking it against the package metadata.
 public(package) fun create_auth_function_ref_v1_inner<Account: key>(
     package: address,
     module_name: ascii::String,

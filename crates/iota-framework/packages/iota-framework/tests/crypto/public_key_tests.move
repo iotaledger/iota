@@ -589,6 +589,31 @@ fun to_iota_address_vectors() {
     );
 }
 
+// `create` rejects these keys first, so these tests call the native directly.
+
+#[test]
+#[expected_failure(abort_code = iota::public_key::EAddressDerivationFailed)]
+fun to_iota_address_impl_unknown_flag_aborts() {
+    // 0x05 is not a recognized scheme
+    public_key::to_iota_address_impl_for_testing(
+        0x05,
+        &x"02337cca2171fdbfcfd657fa59881f46269f1e590b5ffab6023686c7ad2ecc2c1c",
+    );
+}
+
+#[test]
+#[expected_failure(abort_code = iota::public_key::EAddressDerivationFailed)]
+fun to_iota_address_impl_wrong_length_aborts() {
+    // 1 raw byte — ed25519 requires 32
+    public_key::to_iota_address_impl_for_testing(signature_scheme::ed25519().flag(), &x"00");
+}
+
+#[test]
+#[expected_failure(abort_code = iota::public_key::EAddressDerivationFailed)]
+fun to_iota_address_impl_malformed_multisig_aborts() {
+    public_key::to_iota_address_impl_for_testing(signature_scheme::multisig().flag(), &x"00");
+}
+
 // === verify_personal_message_signature ===
 
 // For each scheme, a public key and its signature of `PM_MESSAGE` as an IOTA personal message, in
