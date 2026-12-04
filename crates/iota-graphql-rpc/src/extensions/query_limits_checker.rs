@@ -108,7 +108,7 @@ impl<'a> Reporter<'a> {
             code::BAD_USER_INPUT,
             format!(
                 "Introspection output has over {} nodes",
-                self.limits.max_output_nodes
+                self.limits.max_introspection_output_nodes
             ),
         )
     }
@@ -862,7 +862,7 @@ impl Extension for QueryLimitsCheckerExt {
     /// # Errors
     ///
     /// Fails with a `BAD_USER_INPUT` error if the count of introspection fields
-    /// and list items exceeds `max_output_nodes`.
+    /// and list items exceeds `max_introspection_output_nodes`.
     async fn resolve(
         &self,
         ctx: &ExtensionContext<'_>,
@@ -875,7 +875,7 @@ impl Extension for QueryLimitsCheckerExt {
                 .introspection_output_nodes
                 .fetch_add(1, Ordering::Relaxed)
                 .saturating_add(1);
-            if nodes > config.limits.max_output_nodes {
+            if nodes > config.limits.max_introspection_output_nodes {
                 return Err(Reporter::new(ctx).introspection_output_node_error());
             }
         }

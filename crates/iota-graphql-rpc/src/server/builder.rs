@@ -1192,7 +1192,7 @@ pub mod tests {
     pub async fn test_introspection_output_node_limit_impl() {
         let service_config = ServiceConfig {
             limits: Limits {
-                max_output_nodes: 500,
+                max_introspection_output_nodes: 500,
                 ..Default::default()
             },
             ..Default::default()

@@ -3627,6 +3627,14 @@ type ServiceConfig {
 	"""
 	maxOutputNodes: Int!
 	"""
+	The maximum number of introspection fields and list items in a GraphQL
+	response.
+	
+	The service counts each field and each list item of `__schema` and
+	`__type` as it resolves them, and fails the request above this limit.
+	"""
+	maxIntrospectionOutputNodes: Int!
+	"""
 	Maximum estimated cost of a database query used to serve a GraphQL
 	request.  This is measured in the same units that the database uses
 	in EXPLAIN queries.
