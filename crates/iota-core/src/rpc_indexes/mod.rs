@@ -64,13 +64,14 @@ use self::{
         BalanceCaches, CoinBalanceChanges, JsonRpcMetrics,
         invalidate_balance_caches_instead_of_updating,
     },
-    live_scan::{DisplayBackfill, LiveObjectSetIndexer, SstFiles},
+    live_scan::{LiveObjectSetIndexer, LiveSetBackfill, SstFiles},
     schema::{
         CURRENT_DB_VERSION, CoinIndexInfo, CoinIndexKey, DisplayIndexInfo, DisplayIndexKey,
         HISTORY_BUCKET_DIR, HISTORY_CF_PREFIX, HistoryBucket, IndexStoreTables,
         IndexStoreTablesReadOnly, MetadataInfo, OwnerIndexKey, history_cf_epoch, history_cf_name,
-        is_dynamic_field, merge_coin_into, merge_display_into, transaction_index_data,
-        try_create_coin_index_info, try_create_display_index_info, try_create_package_version_info,
+        is_dynamic_field, is_smart_account, merge_coin_into, merge_display_into,
+        transaction_index_data, try_create_account_key, try_create_coin_index_info,
+        try_create_display_index_info, try_create_package_version_info,
         try_create_regulated_coin_info,
     },
 };
@@ -177,6 +178,11 @@ pub struct RpcIndexesStore {
     /// The index watermark when the store was opened. Checkpoints up to it
     /// are in the store already, and executing them again stages nothing.
     indexed_at_open: Option<CheckpointSequenceNumber>,
+    /// Whether `display` holds every checkpoint indexed so far, so each
+    /// checkpoint indexed from now on advances `display_backfilled` with it.
+    display_current: AtomicBool,
+    /// As `display_current`, for `account_key` and `account_key_backfilled`.
+    account_key_current: AtomicBool,
     /// The coin rows of the staged updates not yet written, with the
     /// checkpoint that staged each. A coin type's metadata objects can be
     /// created in different checkpoints, so a checkpoint's row is merged onto
@@ -212,6 +218,20 @@ pub(crate) fn highest_checkpoint_with_committed_outputs(
             return Ok(Some(highest));
         }
         highest = next;
+    }
+}
+
+/// Whether a table whose marker reads `marker` holds every checkpoint up to
+/// the index `watermark`. A store that has indexed nothing has nothing to
+/// miss. A marker below the watermark means a binary that does not maintain
+/// the table indexed the checkpoints after it.
+fn is_current(
+    marker: Option<CheckpointSequenceNumber>,
+    watermark: Option<CheckpointSequenceNumber>,
+) -> bool {
+    match watermark {
+        None => true,
+        Some(watermark) => marker.is_some_and(|marker| marker >= watermark),
     }
 }
 
@@ -437,7 +457,7 @@ impl IndexStoreTables {
         // The history tables are filled later, by `backfill_history`.
         let indexer = LiveObjectSetIndexer::new(self, groups, sst_files);
         par_index_live_object_set(authority_store, &indexer, cancelled)?;
-        indexer.finish()?;
+        indexer.finish(authority_store, cancelled)?;
 
         info!("Finished initializing RPC indexes");
 
@@ -451,6 +471,7 @@ impl IndexStoreTables {
     fn adopt_bulk_ingestion(
         &self,
         highest_executed: Option<CheckpointSequenceNumber>,
+        groups: &BTreeSet<IndexGroup>,
     ) -> Result<(), TypedStoreError> {
         // Flush before writing the WAL-durable watermarks, or a crash could
         // leave them over unflushed data. Flushing one table flushes every
@@ -460,9 +481,13 @@ impl IndexStoreTables {
             .insert(&(), &highest_executed.map_or(0, |c| c.saturating_add(1)))?;
         if let Some(highest_executed) = highest_executed {
             self.watermark.insert(&(), &highest_executed)?;
-            // The live object scan of this build seeded `display`, so the
-            // one-time catch-up scan at startup has nothing left to do.
+            // The live object scan of this build seeded the shared `display`
+            // table, and `account_key` when it serves gRPC, so the backfill
+            // from the live set at startup has nothing left to do.
             self.display_backfilled.insert(&(), &highest_executed)?;
+            if schema::maintains_account_key(groups) {
+                self.account_key_backfilled.insert(&(), &highest_executed)?;
+            }
         }
         Ok(())
     }
@@ -488,6 +513,10 @@ impl IndexStoreTables {
         let mut package_versions: Vec<(PackageVersionKey, PackageVersionInfo)> = Vec::new();
 
         for tx in transactions {
+            // Built once per transaction, and only when a key field needs it,
+            // to look up a key field's parent account without rescanning the
+            // transaction's outputs for each field.
+            let mut outputs_by_id: Option<HashMap<_, _>> = None;
             for removed_object in tx.removed_objects_pre_version() {
                 match removed_object.owner {
                     Owner::Address(address) => {
@@ -505,6 +534,11 @@ impl IndexStoreTables {
                             &self.dynamic_field,
                             [DynamicFieldKey::new(object_id, removed_object.id())],
                         )?;
+                        if index_grpc {
+                            if let Some(key) = try_create_account_key(removed_object) {
+                                batch.delete_batch(&self.account_key, [key])?;
+                            }
+                        }
                     }
                     Owner::Shared(_) | Owner::Immutable => {}
                     _ => {
@@ -533,6 +567,13 @@ impl IndexStoreTables {
                                     [DynamicFieldKey::new(object_id, old_object.id())],
                                 )?;
                             }
+                            // The key is part of the row, so a rotation
+                            // replaces the row even under the same owner.
+                            if index_grpc {
+                                if let Some(key) = try_create_account_key(old_object) {
+                                    batch.delete_batch(&self.account_key, [key])?;
+                                }
+                            }
                         }
                         Owner::Shared(_) | Owner::Immutable => {}
                         _ => unimplemented!(
@@ -558,6 +599,19 @@ impl IndexStoreTables {
                                 &self.dynamic_field,
                                 [(DynamicFieldKey::new(parent, object.id()), ())],
                             )?;
+                        }
+                        if index_grpc {
+                            if let Some(key) = try_create_account_key(object) {
+                                // Attaching or rotating a key takes the
+                                // account's `&mut UID`, so the account is among
+                                // this transaction's outputs.
+                                let outputs = outputs_by_id.get_or_insert_with(|| {
+                                    tx.output_objects.iter().map(|o| (o.id(), o)).collect()
+                                });
+                                if outputs.get(&parent).is_some_and(|o| is_smart_account(o)) {
+                                    batch.insert_batch(&self.account_key, [(key, ())])?;
+                                }
+                            }
                         }
                     }
                     Owner::Shared(_) | Owner::Immutable => {}
@@ -753,7 +807,7 @@ impl RpcIndexesStore {
 
             match initialized {
                 Ok(indexed_through) => init_tables
-                    .adopt_bulk_ingestion(indexed_through)
+                    .adopt_bulk_ingestion(indexed_through, &groups)
                     .map_err(StorageError::custom)?,
                 // Keyed on the error, not on the flag: a real failure that
                 // races the shutdown must stay a failure.
@@ -859,37 +913,30 @@ impl RpcIndexesStore {
         // Blocking, before the store is wired into checkpoint execution, so
         // the live object set it scans is not mutated under it.
         store
-            .backfill_display_from_live_set(authority_store, &cancelled)
+            .backfill_from_live_set(authority_store, &cancelled)
             .await?;
         store.spawn_history_backfill(authority_store.clone(), checkpoint_store.clone());
         Ok(store)
     }
 
-    /// Seeds the shared `display` table from the live `Display<T>` objects when
-    /// a store predates the table, so the templates a node can no longer rebuild
-    /// from pruned checkpoint events are recovered without a full re-index.
+    /// Seeds `display` and `account_key` from the live object set, in one
+    /// pass, when they miss checkpoints up to the index watermark. That
+    /// happens on a store built before the tables existed, and on a store
+    /// where a binary that does not maintain them has indexed checkpoints. A
+    /// node can no longer fill the tables from the checkpoints it has pruned,
+    /// so this recovers them without a full re-index.
     ///
-    /// A no-op unless the store maintains the display table and has not been
-    /// seeded yet. Runs once:
-    /// [`adopt_bulk_ingestion`](IndexStoreTables::adopt_bulk_ingestion) marks a
-    /// freshly built store, and this marks an existing one when it finishes,
-    /// both with the checkpoint the scan reflects. The scan is idempotent, so an
-    /// interrupted run re-runs in full on the next open.
-    async fn backfill_display_from_live_set(
+    /// A no-op unless a table it maintains misses checkpoints: `display` is
+    /// shared by both API groups, `account_key` is gRPC-only. `account_key` is
+    /// cleared before it is filled, and each table it fills is marked with the
+    /// watermark once filled, so an interrupted run re-runs in full on the next
+    /// open.
+    async fn backfill_from_live_set(
         self: &Arc<Self>,
         authority_store: &Arc<AuthorityStore>,
         cancelled: &Arc<AtomicBool>,
     ) -> Result<(), StorageError> {
         if !self.maintains_display() {
-            return Ok(());
-        }
-        if self
-            .tables
-            .display_backfilled
-            .get(&())
-            .map_err(StorageError::custom)?
-            .is_some()
-        {
             return Ok(());
         }
         let Some(watermark) = self
@@ -898,40 +945,76 @@ impl RpcIndexesStore {
             .get(&())
             .map_err(StorageError::custom)?
         else {
-            // Nothing indexed yet, so there is no history to recover: the event
-            // path fills `display` from the first checkpoint this store indexes
-            // onward, with no gap. Mark it seeded now, or a store that only ever
-            // fills `display` incrementally — never through a live-set rebuild
-            // or bulk ingestion, which seed the marker themselves — would scan
-            // the whole live object set on a later open to rebuild a table that
-            // is already complete.
-            self.tables
-                .display_backfilled
-                .insert(&(), &0)
-                .map_err(StorageError::custom)?;
+            // Nothing indexed yet: the checkpoint path fills both tables from
+            // the first checkpoint this store indexes onward, with no gap.
             return Ok(());
         };
+        let fill_display = !is_current(
+            self.tables
+                .display_backfilled
+                .get(&())
+                .map_err(StorageError::custom)?,
+            Some(watermark),
+        );
+        // `account_key` is gRPC-only, unlike the shared `display` table, so a
+        // store that does not maintain it neither fills nor marks it.
+        let fill_account_key = self.maintains_account_key()
+            && !is_current(
+                self.tables
+                    .account_key_backfilled
+                    .get(&())
+                    .map_err(StorageError::custom)?,
+                Some(watermark),
+            );
+        if !fill_display && !fill_account_key {
+            return Ok(());
+        }
 
-        info!("Seeding the display index from the live object set");
+        info!(
+            fill_display,
+            fill_account_key, "Seeding gRPC indexes from the live object set"
+        );
         let store = self.clone();
         let authority_store = authority_store.clone();
         let cancelled = cancelled.clone();
         match tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
-            let backfill = DisplayBackfill::new();
+            // The rows of keys rotated or detached since the table was last
+            // current would otherwise stay. `display` is not cleared: the
+            // checkpoint path never removes its rows, so a type whose
+            // `Display<T>` has since been wrapped keeps its row, which the
+            // live objects could not restore.
+            if fill_account_key {
+                store.tables.account_key.schedule_delete_all()?;
+            }
+            let backfill = LiveSetBackfill::new(&store.tables, fill_display, fill_account_key);
             par_index_live_object_set(&authority_store, &backfill, &cancelled)?;
-            // The rows go in before the marker, and a write is durable before
-            // the next, so an interrupted run leaves the marker absent and
-            // re-runs rather than reporting a half-filled table as seeded.
-            backfill.finish(&store.tables)?;
+            backfill.finish(&*authority_store, &cancelled)?;
+            // The rows go in before the markers, and a write is durable before
+            // the next, so an interrupted run leaves the markers behind the
+            // watermark and re-runs rather than reporting a half-filled table
+            // as current.
+            if fill_display {
+                store
+                    .tables
+                    .display_backfilled
+                    .insert(&(), &watermark)
+                    .map_err(StorageError::custom)?;
+            }
+            if fill_account_key {
+                store
+                    .tables
+                    .account_key_backfilled
+                    .insert(&(), &watermark)
+                    .map_err(StorageError::custom)?;
+            }
+            store.display_current.store(true, Ordering::Relaxed);
             store
-                .tables
-                .display_backfilled
-                .insert(&(), &watermark)
-                .map_err(StorageError::custom)?;
+                .account_key_current
+                .store(store.maintains_account_key(), Ordering::Relaxed);
             Ok(())
         })
         .await
-        .expect("display index backfill task failed")
+        .expect("gRPC index backfill task failed")
         {
             Ok(()) => {}
             // Keyed on the error, not the flag: a real failure racing the
@@ -940,12 +1023,12 @@ impl RpcIndexesStore {
             // an index-initialization failure.
             Err(e) if is_cancelled(&e) => {
                 return Err(RebuildCancelled::error(format!(
-                    "the display index backfill was cancelled by shutdown: {e}"
+                    "the gRPC index backfill was cancelled by shutdown: {e}"
                 )));
             }
             Err(e) => return Err(e),
         }
-        info!("Seeded the display index from the live object set");
+        info!("Seeded gRPC indexes from the live object set");
         Ok(())
     }
 
@@ -1113,6 +1196,11 @@ impl RpcIndexesStore {
         schema::maintains_display(&self.groups)
     }
 
+    /// Whether this store maintains the gRPC-only `account_key` table.
+    pub fn maintains_account_key(&self) -> bool {
+        schema::maintains_account_key(&self.groups)
+    }
+
     /// Fails when no index group that keeps the `display` table is enabled.
     fn require_display(&self) -> Result<(), StorageError> {
         if self.maintains_display() {
@@ -1184,6 +1272,11 @@ impl RpcIndexesStore {
         let metrics = RpcIndexesMetrics::new(registry);
         let jsonrpc_metrics = JsonRpcMetrics::new(registry);
         let indexed_at_open = tables.watermark.get(&())?;
+        let display_current = is_current(tables.display_backfilled.get(&())?, indexed_at_open);
+        // `account_key` is gRPC-only, so a store that does not maintain it
+        // never treats it as current, even if it carries an old marker.
+        let account_key_current = schema::maintains_account_key(&groups)
+            && is_current(tables.account_key_backfilled.get(&())?, indexed_at_open);
 
         Ok(Self {
             tables,
@@ -1199,6 +1292,8 @@ impl RpcIndexesStore {
             cancelled,
             epochs_to_retain,
             indexed_at_open,
+            display_current: display_current.into(),
+            account_key_current: account_key_current.into(),
             staged_coin_rows: Mutex::new(HashMap::new()),
         })
     }
@@ -1290,6 +1385,8 @@ impl RpcIndexesStore {
             package_version: map(&db, "package_version", &db_options.rw_options)?,
             display: map(&db, "display", &db_options.rw_options)?,
             display_backfilled: map(&db, "display_backfilled", &db_options.rw_options)?,
+            account_key: map(&db, "account_key", &db_options.rw_options)?,
+            account_key_backfilled: map(&db, "account_key_backfilled", &db_options.rw_options)?,
         };
 
         let mut history = BTreeMap::new();
@@ -1473,6 +1570,12 @@ impl RpcIndexesStore {
         self.stage_coin_rows(checkpoint_seq, coin_rows, &mut batch)?;
         if self.maintains_display() {
             self.index_displays(&indexed, &mut batch)?;
+            if self.display_current.load(Ordering::Relaxed) {
+                batch.insert_batch(&self.tables.display_backfilled, [((), checkpoint_seq)])?;
+            }
+        }
+        if self.maintains_account_key() && self.account_key_current.load(Ordering::Relaxed) {
+            batch.insert_batch(&self.tables.account_key_backfilled, [((), checkpoint_seq)])?;
         }
         batch.insert_batch(&self.tables.watermark, [((), checkpoint_seq)])?;
 

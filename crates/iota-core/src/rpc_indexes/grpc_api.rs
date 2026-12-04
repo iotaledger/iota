@@ -54,6 +54,30 @@ impl RpcIndexesStore {
             .map(|r| r.map(|(key, ())| key)))
     }
 
+    /// The `SmartAccount`s the key with this `key_id` is attached to, in
+    /// object-id order, starting after `cursor`. `key_id` is the key's
+    /// [`account_key_id`](iota_types::account_abstraction::builtin_authenticator_functions::account_key_id).
+    ///
+    /// A row says the key was attached when the store last indexed the account.
+    /// The index trails execution by at most the checkpoint being committed, so
+    /// a row can briefly outlive a key rotation or detach; callers re-read each
+    /// account to get its current state.
+    ///
+    /// A MultiSig key is keyed on its whole committee, so looking up one
+    /// member's key does not return the account.
+    pub fn account_key_iter_by_id(
+        &self,
+        key_id: [u8; 32],
+        cursor: Option<ObjectId>,
+    ) -> Result<impl Iterator<Item = Result<ObjectId, TypedStoreError>> + '_, StorageError> {
+        self.require_grpc()?;
+        Ok(self
+            .tables
+            .account_key
+            .safe_iter_with_prefix_after(&key_id, cursor.as_ref())
+            .map(|r| r.map(|(key, ())| key.account_id)))
+    }
+
     /// Regulated coin metadata for `coin_type`, `None` if the type has none.
     pub(crate) fn get_coin_info(
         &self,

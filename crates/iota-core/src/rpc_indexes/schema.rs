@@ -10,11 +10,14 @@ use std::{
     collections::{BTreeSet, HashMap, hash_map::Entry},
     hash::Hasher,
     ops::Bound,
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
 use iota_sdk_move_types::iota_framework::{
+    builtin_authenticator_functions::PublicKeyFieldName,
     display::{Display, VersionUpdated},
+    dynamic_field::Field,
+    public_key::PublicKey,
     vec_map::VecMap,
 };
 use iota_sdk_types::{
@@ -36,6 +39,7 @@ use move_core_types::{
     account_address::AccountAddress, identifier::Identifier, language_storage::ModuleId,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tracing::error;
 use typed_store::{
     DBMapUtils, TypedStoreError,
     database::Database,
@@ -58,6 +62,13 @@ pub enum IndexGroup {
 /// gates on this rather than on a single group.
 pub(super) fn maintains_display(groups: &BTreeSet<IndexGroup>) -> bool {
     groups.contains(&IndexGroup::JsonRpc) || groups.contains(&IndexGroup::Grpc)
+}
+
+/// Whether a store serving `groups` maintains the gRPC-only `account_key`
+/// table. Only the gRPC group does, so every write path that fills
+/// `account_key` gates on this rather than on the shared-table predicate.
+pub(super) fn maintains_account_key(groups: &BTreeSet<IndexGroup>) -> bool {
+    groups.contains(&IndexGroup::Grpc)
 }
 
 /// A singleton stored in the `meta` table.
@@ -496,6 +507,73 @@ pub(super) fn is_dynamic_field(object: &Object) -> bool {
         .is_some_and(|move_object| move_object.struct_tag().is_dynamic_field())
 }
 
+/// Key of the `account_key` table: a public key and a `SmartAccount` it is
+/// attached to.
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub(crate) struct AccountKeyIndexKey {
+    /// The key's [`account_key_id`].
+    pub(crate) key_id: [u8; 32],
+    /// The account the key is attached to.
+    pub(crate) account_id: ObjectId,
+}
+
+pub(crate) use iota_types::account_abstraction::builtin_authenticator_functions::account_key_id;
+
+/// `0x2::dynamic_field::Field<PublicKeyFieldName, PublicKey>`, the field that
+/// holds the public key of an account's built-in authenticator.
+static ACCOUNT_KEY_FIELD_TYPE: LazyLock<StructTag> = LazyLock::new(|| {
+    StructTag::new_dynamic_field(
+        StructTag::new_public_key_field_name(),
+        StructTag::new(
+            Address::FRAMEWORK,
+            iota_sdk_types::Identifier::from_static("public_key"),
+            iota_sdk_types::Identifier::from_static("PublicKey"),
+            Vec::new(),
+        ),
+    )
+});
+
+/// The `account_key` row of `object`, when it is the field that holds the
+/// public key of an account's built-in authenticator.
+///
+/// The row does not check the type of the account; see [`is_smart_account`].
+pub(super) fn try_create_account_key(object: &Object) -> Option<AccountKeyIndexKey> {
+    let Owner::Object(account_id) = object.owner else {
+        return None;
+    };
+    let move_object = object.data.as_opt_struct()?;
+    if move_object.struct_tag() != &*ACCOUNT_KEY_FIELD_TYPE {
+        return None;
+    }
+    let field: Field<PublicKeyFieldName, PublicKey> = match bcs::from_bytes(move_object.contents())
+    {
+        Ok(field) => field,
+        Err(e) => {
+            error!(
+                object_id = %object.id(),
+                "cannot decode the public key field of an account: {e}"
+            );
+            return None;
+        }
+    };
+    Some(AccountKeyIndexKey {
+        key_id: account_key_id(&field.value),
+        account_id,
+    })
+}
+
+/// Whether `object` is a `0x2::smart_account::SmartAccount`, the only account
+/// type whose keys the `account_key` table holds.
+pub(super) fn is_smart_account(object: &Object) -> bool {
+    // A key is attached to a `SmartAccount` only with a signature by that key,
+    // so nobody can make another key's lookup list their account. Any other
+    // object can attach any key.
+    object
+        .data
+        .as_opt_struct()
+        .is_some_and(|move_object| move_object.struct_tag().is_smart_account())
+}
+
 /// The coin metadata row `object` contributes, when it is a `CoinMetadata<T>`,
 /// a `TreasuryCap<T>` or a `CoinManager<T>`.
 pub(super) fn try_create_coin_index_info(object: &Object) -> Option<(CoinIndexKey, CoinIndexInfo)> {
@@ -904,16 +982,33 @@ pub struct IndexStoreTables {
     /// Kept current from the `DisplayVersionUpdatedEvent`s of each indexed
     /// checkpoint, and seeded for the checkpoints a node no longer holds from
     /// the live `Display<T>` objects: by the live object scan of a rebuild or
-    /// restore, and, on a store that predates this table, by the one-time scan
-    /// `display_backfilled` guards.
+    /// restore, and, when `display_backfilled` is behind `watermark`, by a
+    /// scan at startup.
     pub(super) display: DBMap<DisplayIndexKey, DisplayIndexInfo>,
 
-    /// The checkpoint whose live object set seeded the `display` table.
+    /// The checkpoint up to which the `display` table is current.
     ///
-    /// Absent until `display` has been populated from the live `Display<T>`
-    /// objects, so an index store that predates the table runs that scan once at
-    /// startup and never again. Unlike `history_watermark` it is not lowered
-    /// or resumed: the scan is idempotent, so an interrupted run re-runs in
-    /// full on the next open.
+    /// Set by the live object scan that seeds the table, and advanced with
+    /// each checkpoint indexed after it. A value below `watermark`, or none on
+    /// a store that has indexed a checkpoint, means checkpoints were indexed
+    /// without the table: by a binary that predates it or does not maintain
+    /// it. The next open then seeds the table again from the live object
+    /// set. Unlike `history_watermark` it is not lowered or
+    /// resumed: an interrupted scan re-runs in full on the next open.
     pub(super) display_backfilled: DBMap<(), CheckpointSequenceNumber>,
+
+    /// The `SmartAccount`s each built-in authenticator public key is attached
+    /// to, keyed by the key's [`account_key_id`] and the account's id.
+    /// gRPC-only.
+    ///
+    /// Kept current from the key fields each indexed checkpoint writes or
+    /// removes, and seeded from the live key fields: by the live object scan
+    /// of a rebuild or restore, and, when `account_key_backfilled` is behind
+    /// `watermark`, by a scan at startup.
+    pub(super) account_key: DBMap<AccountKeyIndexKey, ()>,
+
+    /// The checkpoint up to which the `account_key` table is current, like
+    /// `display_backfilled` for the `display` table, except that the table is
+    /// cleared before it is seeded again.
+    pub(super) account_key_backfilled: DBMap<(), CheckpointSequenceNumber>,
 }

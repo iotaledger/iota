@@ -724,7 +724,7 @@ async fn snapshot_restore_builds_index_stores() -> Result<(), anyhow::Error> {
 
     Arc::into_inner(restorer)
         .expect("the restore target is gone")
-        .finalize(0)
+        .finalize(0, &*restored_perpetual_db)
         .await?;
 
     // The restore tool's smoke test must accept a healthy restore.
@@ -3198,7 +3198,7 @@ async fn restore_with_rpc_indexes(
     drop(hooked_restore_target);
     Arc::into_inner(restorer)
         .expect("the restore target is gone")
-        .finalize(0)
+        .finalize(0, &*db)
         .await?;
     Ok(IndexedRestore {
         db,

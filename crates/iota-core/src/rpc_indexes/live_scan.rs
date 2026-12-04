@@ -13,7 +13,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use iota_sdk_types::Owner;
@@ -21,7 +21,8 @@ use iota_types::{
     messages_checkpoint::CheckpointSequenceNumber,
     object::Object,
     storage::{
-        DynamicFieldKey, PackageVersionInfo, PackageVersionKey, error::Error as StorageError,
+        DynamicFieldKey, ObjectStore, PackageVersionInfo, PackageVersionKey,
+        error::Error as StorageError,
     },
 };
 use parking_lot::Mutex;
@@ -37,13 +38,15 @@ use typed_store::{
 use super::{
     RpcIndexesStore,
     schema::{
-        CURRENT_DB_VERSION, CoinIndexInfo, CoinIndexKey, DisplayIndexInfo, DisplayIndexKey,
-        IndexGroup, IndexStoreTables, MetadataInfo, OwnerIndexInfo, OwnerIndexKey,
-        is_dynamic_field, merge_coin_into, merge_display_into, try_create_coin_index_info,
+        AccountKeyIndexKey, CURRENT_DB_VERSION, CoinIndexInfo, CoinIndexKey, DisplayIndexInfo,
+        DisplayIndexKey, IndexGroup, IndexStoreTables, MetadataInfo, OwnerIndexInfo, OwnerIndexKey,
+        is_dynamic_field, is_smart_account, merge_coin_into, merge_display_into,
+        try_create_account_key, try_create_coin_index_info,
         try_create_display_index_info_from_object, try_create_package_version_info,
         try_create_regulated_coin_info,
     },
 };
+use crate::index_rebuild_cancellation::RebuildCancelled;
 
 /// The coin metadata of the objects seen so far. A coin type's metadata,
 /// treasury and regulated metadata objects may land in different partitions,
@@ -54,6 +57,10 @@ type CoinMetadata = Mutex<HashMap<CoinIndexKey, CoinIndexInfo>>;
 /// spread across partitions, so they are merged latest-version-wins and
 /// written once every partition has been indexed.
 type DisplayMetadata = Mutex<HashMap<DisplayIndexKey, DisplayIndexInfo>>;
+
+/// How many `account_key` rows go into one write batch when they are written
+/// or removed outside the SST files.
+const ACCOUNT_KEY_ROWS_PER_BATCH: usize = 10_000;
 
 /// Indexes the live object set into the tables of `groups`, one indexer per
 /// scan partition. [`Self::finish`] ingests the rows once every partition is
@@ -81,12 +88,22 @@ impl<'a> LiveObjectSetIndexer<'a> {
         }
     }
 
-    /// Ingests the partitions' SST files and writes the coin and display
-    /// metadata gathered across them.
-    pub(super) fn finish(self) -> Result<(), StorageError> {
+    /// Ingests the partitions' SST files, writes the coin and display metadata
+    /// gathered across them, and, when this store maintains the `account_key`
+    /// index, removes the `account_key` rows whose account is not a
+    /// `SmartAccount` in `live_objects`, the live object set that was scanned.
+    /// Setting `cancelled` makes it fail early with a cancellation error.
+    pub(super) fn finish(
+        self,
+        live_objects: &dyn ObjectStore,
+        cancelled: &AtomicBool,
+    ) -> Result<(), StorageError> {
         self.sst_files.ingest(self.tables)?;
         write_coin_metadata(self.tables, self.coin_metadata)?;
         write_display_metadata(self.tables, self.display_metadata)?;
+        if super::schema::maintains_account_key(self.groups) {
+            remove_account_keys_of_other_objects(self.tables, live_objects, cancelled)?;
+        }
         Ok(())
     }
 }
@@ -133,6 +150,7 @@ pub(super) struct SstFiles {
     owner: Mutex<Vec<PathBuf>>,
     dynamic_field: Mutex<Vec<PathBuf>>,
     package_version: Mutex<Vec<PathBuf>>,
+    account_key: Mutex<Vec<PathBuf>>,
 }
 
 impl SstFiles {
@@ -176,6 +194,7 @@ impl SstFiles {
             owner: Mutex::new(Vec::new()),
             dynamic_field: Mutex::new(Vec::new()),
             package_version: Mutex::new(Vec::new()),
+            account_key: Mutex::new(Vec::new()),
         })
     }
 
@@ -231,6 +250,9 @@ impl SstFiles {
         tables
             .package_version
             .ingest_sst_files(&self.package_version.into_inner())?;
+        tables
+            .account_key
+            .ingest_sst_files(&self.account_key.into_inner())?;
         // Not an error: the index is complete by now, and the ingestion moved
         // the files into the database, so at most an empty directory is left.
         if let Err(e) = std::fs::remove_dir_all(&self.dir) {
@@ -249,6 +271,7 @@ struct SstBuffers {
     owner: SstFileBuffer<OwnerIndexKey, OwnerIndexInfo>,
     dynamic_field: SstFileBuffer<DynamicFieldKey, ()>,
     package_version: SstFileBuffer<PackageVersionKey, PackageVersionInfo>,
+    account_key: SstFileBuffer<AccountKeyIndexKey, ()>,
 }
 
 impl SstBuffers {
@@ -256,12 +279,14 @@ impl SstBuffers {
         self.owner.size_in_bytes()
             + self.dynamic_field.size_in_bytes()
             + self.package_version.size_in_bytes()
+            + self.account_key.size_in_bytes()
     }
 
     fn write(&mut self, files: &SstFiles) -> Result<(), TypedStoreError> {
         files.write(&mut self.owner, &files.owner)?;
         files.write(&mut self.dynamic_field, &files.dynamic_field)?;
-        files.write(&mut self.package_version, &files.package_version)
+        files.write(&mut self.package_version, &files.package_version)?;
+        files.write(&mut self.account_key, &files.account_key)
     }
 }
 
@@ -327,6 +352,11 @@ impl<'a> RpcIndexesPartitionIndexer<'a> {
             if let Some((key, info)) = try_create_package_version_info(object) {
                 self.buffers.package_version.insert(&key, &info)?;
             }
+            // Staged for every parent: the rows of parents that are not a
+            // `SmartAccount` are removed once the whole set is ingested.
+            if let Some(key) = try_create_account_key(object) {
+                self.buffers.account_key.insert(&key, &())?;
+            }
         }
         // `display` is shared by both API groups, unlike `package_version`.
         if super::schema::maintains_display(self.groups) {
@@ -366,57 +396,103 @@ impl crate::par_index_live_object_set::LiveObjectIndexer for RpcIndexesPartition
     }
 }
 
-/// Seeds the `display` table from the live `Display<T>` objects, for a gRPC
-/// store that predates the table and so cannot replay the events that fill it.
+/// Seeds the gRPC tables that a store built before them lacks, from the live
+/// object set: `display` from the live `Display<T>` objects, and
+/// `account_key` from the live public key fields of `SmartAccount`s. Only the
+/// tables it was created for are filled, so one pass serves any of them.
 ///
 /// Unlike [`LiveObjectSetIndexer`] it touches no other table and does not
-/// bulk-ingest: the display rows are few, so [`Self::finish`] writes them
-/// straight to the table.
-pub(super) struct DisplayBackfill {
-    display_metadata: DisplayMetadata,
+/// bulk-ingest. The display rows are few, so [`Self::finish`] writes them at
+/// the end. The `account_key` rows grow with the number of accounts, so each
+/// partition writes them in batches as it goes.
+pub(super) struct LiveSetBackfill<'a> {
+    tables: &'a IndexStoreTables,
+    display_metadata: Option<DisplayMetadata>,
+    fill_account_key: bool,
 }
 
-impl DisplayBackfill {
-    pub(super) fn new() -> Self {
+impl<'a> LiveSetBackfill<'a> {
+    /// A backfill into `tables` of `display` if `display` is set, and of
+    /// `account_key` if `account_key` is set.
+    pub(super) fn new(tables: &'a IndexStoreTables, display: bool, account_key: bool) -> Self {
         Self {
-            display_metadata: Mutex::new(HashMap::new()),
+            tables,
+            display_metadata: display.then(|| Mutex::new(HashMap::new())),
+            fill_account_key: account_key,
         }
     }
 
-    /// Writes the gathered display templates to the table.
-    pub(super) fn finish(self, tables: &IndexStoreTables) -> Result<(), StorageError> {
-        write_display_metadata(tables, self.display_metadata)?;
+    /// Writes the gathered display templates, and removes the `account_key`
+    /// rows whose account is not a `SmartAccount` in `live_objects`, the live
+    /// object set that was scanned. Setting `cancelled` makes it fail early
+    /// with a cancellation error.
+    pub(super) fn finish(
+        self,
+        live_objects: &dyn ObjectStore,
+        cancelled: &AtomicBool,
+    ) -> Result<(), StorageError> {
+        if let Some(display_metadata) = self.display_metadata {
+            write_display_metadata(self.tables, display_metadata)?;
+        }
+        if self.fill_account_key {
+            remove_account_keys_of_other_objects(self.tables, live_objects, cancelled)?;
+        }
         Ok(())
     }
 }
 
-impl crate::par_index_live_object_set::ParMakeLiveObjectIndexer for DisplayBackfill {
+impl crate::par_index_live_object_set::ParMakeLiveObjectIndexer for LiveSetBackfill<'_> {
     type ObjectIndexer<'a>
-        = DisplayBackfillPartition<'a>
+        = LiveSetBackfillPartition<'a>
     where
         Self: 'a;
 
     fn make_live_object_indexer(&self) -> Self::ObjectIndexer<'_> {
-        DisplayBackfillPartition {
-            display_metadata: &self.display_metadata,
+        LiveSetBackfillPartition {
+            tables: self.tables,
+            display_metadata: self.display_metadata.as_ref(),
+            account_key_rows: self.fill_account_key.then(Vec::new),
         }
     }
 }
 
-/// Collects the display templates of one partition of the live object set.
-pub(super) struct DisplayBackfillPartition<'a> {
-    display_metadata: &'a DisplayMetadata,
+/// Collects the rows of one partition of the live object set.
+pub(super) struct LiveSetBackfillPartition<'a> {
+    tables: &'a IndexStoreTables,
+    display_metadata: Option<&'a DisplayMetadata>,
+    /// The `account_key` rows not written yet, or `None` if the backfill does
+    /// not fill `account_key`.
+    account_key_rows: Option<Vec<AccountKeyIndexKey>>,
 }
 
-impl crate::par_index_live_object_set::LiveObjectIndexer for DisplayBackfillPartition<'_> {
+impl crate::par_index_live_object_set::LiveObjectIndexer for LiveSetBackfillPartition<'_> {
     fn index_object(&mut self, object: &Object) -> Result<(), StorageError> {
-        if let Some((key, info)) = try_create_display_index_info_from_object(object) {
-            merge_display_into(&mut self.display_metadata.lock(), key, info);
+        if let Some(display_metadata) = self.display_metadata {
+            if let Some((key, info)) = try_create_display_index_info_from_object(object) {
+                merge_display_into(&mut display_metadata.lock(), key, info);
+            }
+        }
+        if let Some(rows) = &mut self.account_key_rows {
+            // Written for every parent: the rows of parents that are not a
+            // `SmartAccount` are removed by `LiveSetBackfill::finish`.
+            if let Some(key) = try_create_account_key(object) {
+                rows.push(key);
+                if rows.len() >= ACCOUNT_KEY_ROWS_PER_BATCH {
+                    self.tables
+                        .account_key
+                        .multi_insert(rows.drain(..).map(|key| (key, ())))?;
+                }
+            }
         }
         Ok(())
     }
 
     fn finish(self) -> Result<(), StorageError> {
+        if let Some(rows) = self.account_key_rows {
+            self.tables
+                .account_key
+                .multi_insert(rows.into_iter().map(|key| (key, ())))?;
+        }
         Ok(())
     }
 }
@@ -454,6 +530,39 @@ fn write_display_metadata(
         rows.push((key, info));
     }
     tables.display.multi_insert(rows)
+}
+
+/// Removes the `account_key` rows whose account is not a `SmartAccount` in
+/// `live_objects`. The live object scans write a row for every public key
+/// field, whatever its parent, since a field and its parent can be indexed in
+/// any order. Must run before the markers are written, so the flush that makes
+/// the build durable covers the removals. Setting `cancelled` makes it fail
+/// early with a cancellation error.
+fn remove_account_keys_of_other_objects(
+    tables: &IndexStoreTables,
+    live_objects: &dyn ObjectStore,
+    cancelled: &AtomicBool,
+) -> Result<(), StorageError> {
+    let mut other_rows = Vec::new();
+    for row in tables.account_key.safe_iter() {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(RebuildCancelled::error(
+                "the removal of the account keys of other objects was cancelled",
+            ));
+        }
+        let (key, ()) = row?;
+        let parent_is_smart_account = live_objects
+            .try_get_object(&key.account_id)?
+            .is_some_and(|account| is_smart_account(&account));
+        if !parent_is_smart_account {
+            other_rows.push(key);
+            if other_rows.len() >= ACCOUNT_KEY_ROWS_PER_BATCH {
+                tables.account_key.multi_remove(other_rows.drain(..))?;
+            }
+        }
+    }
+    tables.account_key.multi_remove(other_rows)?;
+    Ok(())
 }
 
 /// The RPC index tables opened for a formal-snapshot restore.
@@ -529,21 +638,27 @@ impl RpcIndexesRestorer {
     ///
     /// Callers must have restored the complete live object set first, through
     /// [`Self::partition_indexer`], and dropped every partition indexer.
+    /// `live_objects` must hold that set, to look up the parents of the public
+    /// key fields.
     pub async fn finalize(
         self,
         restore_checkpoint: CheckpointSequenceNumber,
+        live_objects: &(dyn ObjectStore + Sync),
     ) -> Result<(), StorageError> {
         let Self {
             tables,
             coin_metadata,
             display_metadata,
             sst_files,
+            groups,
             ..
         } = self;
         sst_files.ingest(&tables)?;
         write_coin_metadata(&tables, coin_metadata)?;
         write_display_metadata(&tables, display_metadata)?;
-        tables.adopt_bulk_ingestion(Some(restore_checkpoint))?;
+        // A restore offers no way to cancel it part way.
+        remove_account_keys_of_other_objects(&tables, live_objects, &AtomicBool::new(false))?;
+        tables.adopt_bulk_ingestion(Some(restore_checkpoint), &groups)?;
 
         let weak_db = tables.meta.db.close_handle();
         drop(tables);
