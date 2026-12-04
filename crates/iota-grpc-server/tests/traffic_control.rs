@@ -17,7 +17,7 @@ use std::{
     collections::HashMap,
     future::Future,
     net::IpAddr,
-    sync::{Arc, atomic::Ordering, mpsc},
+    sync::{Arc, mpsc},
     time::Duration,
 };
 
@@ -515,25 +515,34 @@ async fn assert_each_item_that_ran_before_a_batch_is_cut_short_accrues_spam(
         dry_run: false,
         ..Default::default()
     }));
+    let executor = Arc::new(GatedExecutor::new(running_item, gate));
     let (handle, _reader) = start_test_server_with_traffic_controller(
         Arc::new(reader),
         traffic_controller,
-        Some(Arc::new(GatedExecutor::new(running_item, gate))),
+        Some(executor.clone()),
         ClientIdSource::SocketAddr,
     )
     .await;
     let mut client = TransactionExecutionServiceClient::new(connect(&handle).await);
 
-    assert_eq!(
-        call_with_grpc_timeout(
-            handle.address(),
-            path,
-            batch_of_four,
-            Duration::from_secs(1)
-        )
-        .await,
-        Code::DeadlineExceeded
+    // With the clock paused, the deadline passes only when the test moves the
+    // clock, after the running item started. A paused clock does not move by
+    // itself while a task of the blocking pool runs.
+    const GRPC_TIMEOUT: Duration = Duration::from_secs(1);
+    tokio::time::pause();
+    let (code, ()) = tokio::join!(
+        call_with_grpc_timeout(handle.address(), path, batch_of_four, GRPC_TIMEOUT),
+        async {
+            executor.waiting_simulation_started.notified().await;
+            // One millisecond more, as a timer rounds its deadline up to the
+            // next millisecond.
+            tokio::time::advance(GRPC_TIMEOUT + Duration::from_millis(1)).await;
+        },
     );
+    // The simulator's tokio has no `resume`; it skips this test anyway.
+    #[cfg(not(msim))]
+    tokio::time::resume();
+    assert_eq!(code, Code::DeadlineExceeded);
     client
         .simulate_transactions(simulate_request(1))
         .await
@@ -625,11 +634,10 @@ async fn the_items_that_ran_before_the_client_resets_a_simulation_batch_accrue_s
     let channel = connect(&handle).await;
     let mut client = TransactionExecutionServiceClient::new(channel.clone());
     let call = tokio::spawn(async move { client.simulate_transactions(simulate_request(4)).await });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while executor.simulations.load(Ordering::Relaxed) < 3 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        executor.waiting_simulation_started.notified(),
+    )
     .await
     .expect("the third simulation must start");
 
