@@ -338,12 +338,28 @@ pub fn execute_transactions_request() -> ExecuteTransactionsRequest {
     ])
 }
 
-/// Sends [`execute_transactions_request`] with a `grpc-timeout` of `timeout`
+/// Sends [`execute_transactions_request`] as [`call_with_grpc_timeout`] does.
+pub async fn call_execute_transactions_with_grpc_timeout(
+    address: SocketAddr,
+    timeout: Duration,
+) -> tonic::Code {
+    call_with_grpc_timeout(
+        address,
+        EXECUTE_TRANSACTIONS_PATH,
+        &execute_transactions_request(),
+        timeout,
+    )
+    .await
+}
+
+/// Sends `message` to the method at `path` with a `grpc-timeout` of `timeout`
 /// and returns the gRPC status code in the response headers (`Ok` if there is
 /// none). The client does not end the call itself, so the response comes from
 /// the server. Panics if no response comes within 10 s.
-pub async fn call_execute_transactions_with_grpc_timeout(
+pub async fn call_with_grpc_timeout(
     address: SocketAddr,
+    path: &str,
+    message: &impl prost::Message,
     timeout: Duration,
 ) -> tonic::Code {
     let io = hyper_util::rt::TokioIo::new(tokio::net::TcpStream::connect(address).await.unwrap());
@@ -353,11 +369,11 @@ pub async fn call_execute_transactions_with_grpc_timeout(
             .unwrap();
     tokio::spawn(connection);
     let call = sender.send_request(
-        http::Request::post(format!("http://{address}{EXECUTE_TRANSACTIONS_PATH}"))
+        http::Request::post(format!("http://{address}{path}"))
             .header(http::header::CONTENT_TYPE, "application/grpc")
             .header(http::header::TE, "trailers")
             .header("grpc-timeout", format!("{}m", timeout.as_millis()))
-            .body(Full::new(grpc_message(&execute_transactions_request())))
+            .body(Full::new(grpc_message(message)))
             .unwrap(),
     );
     let response = tokio::time::timeout(Duration::from_secs(10), call)

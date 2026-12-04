@@ -14,13 +14,12 @@ use iota_grpc_types::{
         transaction_execution_service::{
             ExecutionError, SimulateTransactionItem, SimulateTransactionResult,
             SimulateTransactionsRequest, SimulateTransactionsResponse, SimulatedTransaction,
-            simulate_transaction_item::TransactionCheckModes,
+            simulate_transaction_item::TransactionCheckModes, simulate_transaction_result,
         },
     },
 };
 use iota_types::{
     effects::TransactionEffectsAPI,
-    error::IotaError,
     transaction::TransactionAPI,
     transaction_executor::{
         SimulateTransactionResult as InternalSimulateResult, TransactionExecutor, VmChecks,
@@ -29,8 +28,9 @@ use iota_types::{
 
 use super::TransactionReadSource;
 use crate::{
-    error::RpcError, merge::Merge, transaction_execution_service::CommandResultsReadSource,
-    types::GrpcReader, validation::validate_read_mask,
+    error::RpcError, merge::Merge, traffic_control::TallyHandle,
+    transaction_execution_service::CommandResultsReadSource, types::GrpcReader,
+    validation::validate_read_mask,
 };
 
 /// Simulate a batch of transactions.
@@ -125,6 +125,7 @@ use crate::{
 pub async fn simulate_transactions(
     reader: &Arc<GrpcReader>,
     executor: &Arc<dyn TransactionExecutor>,
+    tally_handle: Option<&TallyHandle>,
     config: &iota_config::node::GrpcApiConfig,
     request: SimulateTransactionsRequest,
 ) -> Result<SimulateTransactionsResponse, RpcError> {
@@ -147,6 +148,18 @@ pub async fn simulate_transactions(
                     SimulateTransactionResult::default().with_error(error.into_status_proto())
                 }
             };
+        // Each item is invisible to the transport-level traffic control: tally
+        // each one as it ends, so that a batch is charged per item, its per-item
+        // errors feed the error policy, and the items that ended count also when
+        // the request is cut short.
+        if let Some(tally_handle) = tally_handle {
+            tally_handle.tally_item(match &result.result {
+                Some(simulate_transaction_result::Result::Error(error)) => {
+                    tonic::Code::from(error.code)
+                }
+                _ => tonic::Code::Ok,
+            });
+        }
         transaction_results.push(result);
     }
 
@@ -194,18 +207,7 @@ async fn simulate_single_transaction(
         mock_gas_id,
         suggested_gas_price,
         gas_data,
-    } = executor
-        .simulate_transaction(transaction_data.clone(), vm_checks)
-        .map_err(|e| {
-            RpcError::new(
-                if matches!(e, IotaError::UserInput { .. }) {
-                    tonic::Code::InvalidArgument
-                } else {
-                    tonic::Code::Internal
-                },
-                format!("transaction simulation failed: {e}"),
-            )
-        })?;
+    } = super::run_simulation(executor, transaction_data.clone(), vm_checks).await?;
 
     // Build the response
     let mut response = SimulatedTransaction::default();
