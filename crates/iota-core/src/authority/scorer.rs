@@ -593,8 +593,8 @@ const PARTS_PER_MILLION: u64 = 1_000_000;
 ///
 /// Each authority gets two credits, one for the share of the epoch's rounds
 /// in absences and one for the share without a committed header of its own.
-/// Its score is the lower credit times the score from the reported faults, so
-/// an authority absent for the whole epoch scores 0.
+/// Its score is the lower credit times the score from the reported faults,
+/// divided by `MAX_SCORE`, so an authority absent for the whole epoch scores 0.
 struct ScorerV3 {
     /// Credit for the share of the epoch's rounds in absences, in parts per
     /// million.

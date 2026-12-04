@@ -971,7 +971,7 @@ impl AuthorityMetrics {
             ).unwrap(),
             validator_presence_credit: register_int_gauge_vec_with_registry!(
                 "validator_presence_credit",
-                "Scorer version 3: presence credit of each authority, as if the epoch ended at the last commit. Range [0, 65536]; the final score is this times the fault score, divided by 65536.",
+                "Scorer version 3: presence credit of each authority, as if the epoch ended at the last commit. Range [0, 65536]; the final score is the credit at the EndOfPublish quorum commit times the fault score, divided by 65536.",
                 &["authority"],
                 registry;
                 MetricLevel::Warn,
