@@ -5779,6 +5779,13 @@ impl AuthorityPerEpochStore {
                     &consensus_stats.stats,
                     consensus_commit_info.round,
                 ) {
+                    info!(
+                        epoch = self.epoch(),
+                        commit_index = consensus_commit_info.index,
+                        round = consensus_commit_info.round,
+                        ?scores,
+                        "Final validator scores, by authority index",
+                    );
                     output.record_final_validator_scores(scores);
                 }
             }

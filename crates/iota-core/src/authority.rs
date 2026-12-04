@@ -435,6 +435,8 @@ pub struct AuthorityMetrics {
     pub consensus_calculated_throughput_profile: IntGauge,
 
     pub validator_scoreboard_scores: IntGaugeVec,
+    pub validator_final_scores: IntGaugeVec,
+    pub validator_final_scores_epoch: IntGauge,
     pub invalid_misbehavior_reports_by_authority: IntGaugeVec,
 
     pub limits_metrics: Arc<LimitsMetrics>,
@@ -926,6 +928,23 @@ impl AuthorityMetrics {
                 registry;
                 MetricLevel::Warn,
             ).unwrap(),
+            validator_final_scores: register_int_gauge_vec_with_registry!(
+                "validator_final_scores",
+                "Final validator scores of the epoch in `validator_final_scores_epoch`, kept across the epoch change while the process runs.",
+                &["authority"],
+                registry;
+                MetricLevel::Warn,
+            ).unwrap(),
+            validator_final_scores_epoch: {
+                let gauge = register_int_gauge_with_registry!(
+                    "validator_final_scores_epoch",
+                    "Epoch of the scores in `validator_final_scores`, or -1 before the first.",
+                    registry;
+                    MetricLevel::Warn,
+                ).unwrap();
+                gauge.set(-1);
+                gauge
+            },
             invalid_misbehavior_reports_by_authority: register_int_gauge_vec_with_registry!(
                 "invalid_misbehavior_reports_by_authority",
                 "Cumulative count of invalid misbehavior reports received from each reporting authority in the current epoch. Bumped when a `MisbehaviorReport` consensus transaction fails sender/authority match or payload validation. Snapshot republished after each consensus commit.",
@@ -1059,9 +1078,10 @@ impl AuthorityMetrics {
         }
     }
 
-    /// Reset metrics that contain `hostname` as one of the labels. This is
-    /// needed to avoid retaining metrics for long-gone committee members and
-    /// only exposing metrics for the committee in the current epoch.
+    /// Reset the current-epoch metrics that contain `hostname` as one of the
+    /// labels. This is needed to avoid retaining metrics for long-gone
+    /// committee members and only exposing metrics for the committee in the
+    /// current epoch.
     pub fn reset_on_reconfigure(&self) {
         self.consensus_committed_messages.reset();
         self.consensus_handler_scores.reset();

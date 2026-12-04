@@ -647,6 +647,20 @@ fn publish_scoring_gauges(
             .with_label_values(labels)
             .set(invalid_reports[i.value()] as i64);
     }
+    let epoch = epoch_store.epoch() as i64;
+    if metrics.validator_final_scores_epoch.get() != epoch {
+        if let Some(final_scores) = epoch_store.scoreboard.final_scores() {
+            // Drops the authorities of the previous epoch's committee.
+            metrics.validator_final_scores.reset();
+            for (i, authority) in committee.authorities() {
+                metrics
+                    .validator_final_scores
+                    .with_label_values(&[authority.hostname.as_str()])
+                    .set(final_scores[i.value()] as i64);
+            }
+            metrics.validator_final_scores_epoch.set(epoch);
+        }
+    }
 }
 
 struct AsyncTransactionScheduler {
@@ -1825,9 +1839,12 @@ mod tests {
     /// computes the same scores again.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn scorer_v3_scores_in_the_end_of_publish_quorum_commit() {
+        use std::collections::BTreeMap;
+
         use iota_types::messages_consensus::{
             MisbehaviorObservationsV2, VersionedMisbehaviorReport,
         };
+        use prometheus_filtered::prometheus::core::Collector;
 
         use crate::authority::authority_per_epoch_store::scorer::MAX_SCORE;
 
@@ -1848,6 +1865,7 @@ mod tests {
         let epoch_store = state.epoch_store_for_testing().clone();
         let consensus_committee = get_consensus_committee(epoch_store.epoch_start_state());
         let backpressure_manager = BackpressureManager::new_for_tests();
+        let metrics = Arc::new(AuthorityMetrics::new(&Registry::new()));
         let new_handler = |epoch_store: Arc<AuthorityPerEpochStore>| {
             ConsensusHandler::new(
                 epoch_store,
@@ -1857,7 +1875,7 @@ mod tests {
                 state.get_object_cache_reader().clone(),
                 Arc::new(ArcSwap::default()),
                 consensus_committee.clone(),
-                Arc::new(AuthorityMetrics::new(&Registry::new())),
+                metrics.clone(),
                 backpressure_manager.subscribe(),
             )
         };
@@ -1933,6 +1951,11 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
+        // An authority of an earlier committee, dropped when the scores are final.
+        metrics
+            .validator_final_scores
+            .with_label_values(&["departed"])
+            .set(1);
         let mut consensus_handler = new_handler(epoch_store.clone());
         for commit in &commits[..2] {
             consensus_handler
@@ -1952,6 +1975,29 @@ mod tests {
             .await;
         assert_eq!(reports(&epoch_store), reports_after_quorum);
         assert_eq!(epoch_store.scoreboard.scores_for_change_epoch(), expected);
+        // The final scores stay published through the epoch change.
+        metrics.reset_on_reconfigure();
+        let published: BTreeMap<String, u64> = metrics
+            .validator_final_scores
+            .collect()
+            .iter()
+            .flat_map(|family| family.get_metric())
+            .map(|metric| {
+                (
+                    metric.get_label()[0].value().to_string(),
+                    metric.get_gauge().value() as u64,
+                )
+            })
+            .collect();
+        let by_hostname: BTreeMap<String, u64> = consensus_committee
+            .authorities()
+            .map(|(i, authority)| (authority.hostname.clone(), expected[i.value()]))
+            .collect();
+        assert_eq!(published, by_hostname);
+        assert_eq!(
+            metrics.validator_final_scores_epoch.get(),
+            epoch_store.epoch() as i64
+        );
         drop(consensus_handler);
 
         // Nothing was flushed, so the restart replays the commits.
