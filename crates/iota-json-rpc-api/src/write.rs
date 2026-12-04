@@ -30,7 +30,7 @@ pub trait WriteApi {
     ///    response is set to false to indicated the case.
     /// request_type defaults to `WaitForEffectsCert` when omitted.
     #[rustfmt::skip]
-    #[method(name = "executeTransactionBlock")]
+    #[method(name = "executeTransactionBlock", with_extensions)]
     async fn execute_transaction_block(
         &self,
         /// BCS serialized transaction data bytes without its type tag, as base-64 encoded string.

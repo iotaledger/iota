@@ -6503,7 +6503,6 @@ dependencies = [
  "iota-indexer-streaming",
  "iota-json",
  "iota-json-rpc",
- "iota-json-rpc-api",
  "iota-json-rpc-types",
  "iota-metrics",
  "iota-names",
@@ -6733,6 +6732,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
  "toml 0.7.8",
+ "tonic 0.14.6",
  "tracing",
  "url",
 ]

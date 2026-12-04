@@ -72,10 +72,10 @@ enum TrafficControlCommand {
         limit: Option<usize>,
     },
     /// Block a client: refuse the requests whose client it is. The client of
-    /// a request is the address that connects to the node, or the one that
-    /// `client-id-source` names. A block does not refuse requests that reach
-    /// the node through a fullnode. An IPv6 address is blocked with its whole
-    /// `ipv6-prefix-len` prefix.
+    /// a request is the address that connects to the node, the one that
+    /// `client-id-source` names, or a user that a trusted forwarder names. A
+    /// block does not refuse requests that reach the node through a fullnode.
+    /// An IPv6 address is blocked with its whole `ipv6-prefix-len` prefix.
     Block {
         /// The IP address, or the IPv6 prefix as the blocklist names it, such
         /// as `2001:db8:1:2::/64`.
@@ -133,14 +133,16 @@ struct SetArgs {
     dry_run: Option<bool>,
     /// Sets how long the node blocks a client that breaches the spam or error
     /// policy, in seconds. The client is the address that connects to the
-    /// node, or the one that `client-id-source` names.
+    /// node, the one that `client-id-source` names, or a user that a trusted
+    /// forwarder names.
     #[arg(long, group = "settings")]
     connection_blocklist_ttl_sec: Option<u64>,
     /// Sets how long a client behind a fullnode stays blocked, in seconds.
     #[arg(long, group = "settings")]
     proxy_blocklist_ttl_sec: Option<u64>,
     /// Sets the default action of the access rules. Outside dry run, `deny`
-    /// refuses every client that no allow rule names. On a validator this also
+    /// refuses every client that no allow rule names, except the listed
+    /// forwarders and the users that they name. On a validator this also
     /// refuses the other nodes that send it requests.
     #[arg(long, group = "settings")]
     default_action: Option<DefaultActionArg>,
@@ -966,7 +968,11 @@ fn print_rules(rules: &AccessRules, output: &mut Output<'_>) -> Result<()> {
     }
     let mut table = Table::new();
     table.set_header(["List", "Rule"]);
-    for (list, rules) in [("allow", &rules.allow), ("deny", &rules.deny)] {
+    for (list, rules) in [
+        ("allow", &rules.allow),
+        ("deny", &rules.deny),
+        ("forwarders", &rules.forwarders),
+    ] {
         for rule in rules {
             table.add_row([list, rule]);
         }
@@ -982,13 +988,20 @@ fn print_rules(rules: &AccessRules, output: &mut Output<'_>) -> Result<()> {
 
 fn blocklist_table(blocklist: &BlockedClients) -> Table {
     let mut table = Table::new();
-    table.set_header(["Client", "Through a fullnode", "Reason", "Seconds left"]);
+    table.set_header([
+        "Client",
+        "Through a fullnode",
+        "Reason",
+        "Seconds left",
+        "Manual seconds left",
+    ]);
     for block in &blocklist.clients {
         table.add_row([
             block.client.clone(),
             block.proxied.to_string(),
             block.reason.to_string(),
             block.seconds_left.to_string(),
+            value_or_dash(block.manual_seconds_left),
         ]);
     }
     table
@@ -1673,7 +1686,9 @@ mod tests {
 
     #[tokio::test]
     async fn listings_print_as_tables_or_json() {
-        let node = start_admin_server(policy()).await;
+        let mut policy_config = policy();
+        policy_config.access_rules.forwarders = vec!["10.0.0.5".to_string()];
+        let node = start_admin_server(policy_config).await;
         for client in ["203.0.113.9", "203.0.113.10", "203.0.113.11"] {
             run(
                 &node.url,
@@ -1712,6 +1727,11 @@ mod tests {
             .unwrap()
             .out;
         assert!(out.contains("198.51.100.0/24"), "{out}");
+        assert!(
+            out.lines()
+                .any(|line| line.contains("forwarders") && line.contains("10.0.0.5")),
+            "{out}"
+        );
         assert!(out.ends_with("Default action: limit\n"), "{out}");
     }
 
@@ -1750,8 +1770,8 @@ mod tests {
         );
     }
 
-    /// The value in the row of `setting` of the status table `table`.
-    fn status_row(table: &str, setting: &str) -> String {
+    /// The cells of the row of `table` whose first cell is `first`.
+    fn row_cells(table: &str, first: &str) -> Vec<String> {
         table
             .lines()
             .find_map(|line| {
@@ -1759,10 +1779,16 @@ mod tests {
                     .split(['|', '│'])
                     .map(str::trim)
                     .filter(|cell| !cell.is_empty())
+                    .map(str::to_string)
                     .collect::<Vec<_>>();
-                (cells.first() == Some(&setting)).then(|| cells[1].to_string())
+                (cells.first().map(String::as_str) == Some(first)).then_some(cells)
             })
-            .unwrap_or_else(|| panic!("no row {setting:?} in\n{table}"))
+            .unwrap_or_else(|| panic!("no row {first:?} in\n{table}"))
+    }
+
+    /// The value in the row of `setting` of the status table `table`.
+    fn status_row(table: &str, setting: &str) -> String {
+        row_cells(table, setting)[1].clone()
     }
 
     #[test]
@@ -1893,11 +1919,10 @@ mod tests {
                 dry_run,
                 "{out}"
             );
-            assert!(
-                out.lines()
-                    .any(|line| line.contains("203.0.113.9") && line.contains("manual")),
-                "{out}"
-            );
+            // The manual block is the whole block, so it ends with it.
+            let cells = row_cells(&out, "203.0.113.9");
+            assert_eq!(cells[2], "manual", "{out}");
+            assert_eq!(cells[4], cells[3], "{out}");
             let out = run(&node.url, &["--json", "traffic-control", "blocklist"])
                 .await
                 .unwrap()
@@ -1915,6 +1940,67 @@ mod tests {
                 "dry run {dry_run}"
             );
         }
+    }
+
+    /// The blocklist table shows the seconds left of a manual block in a
+    /// column of its own: a breach can make the block last longer than the
+    /// manual block. A block with no manual block in force shows `-` there.
+    #[test]
+    fn the_blocklist_table_shows_the_seconds_left_of_a_manual_block() {
+        use iota_types::traffic_control::{BlockReason, BlockedClient};
+
+        let blocklist = BlockedClients {
+            clients: vec![
+                BlockedClient {
+                    client: "203.0.113.9".to_string(),
+                    proxied: false,
+                    reason: BlockReason::Manual,
+                    seconds_left: 3000,
+                    manual_seconds_left: Some(600),
+                },
+                BlockedClient {
+                    client: "203.0.113.10".to_string(),
+                    proxied: true,
+                    reason: BlockReason::Spam,
+                    seconds_left: 50,
+                    manual_seconds_left: None,
+                },
+            ],
+            omitted: 0,
+        };
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+        print_blocklist(
+            &blocklist,
+            false,
+            &mut Output {
+                out: &mut out,
+                notes: &mut notes,
+                json: false,
+            },
+        )
+        .unwrap();
+        let table = String::from_utf8(out).unwrap();
+        assert_eq!(
+            row_cells(&table, "Client"),
+            [
+                "Client",
+                "Through a fullnode",
+                "Reason",
+                "Seconds left",
+                "Manual seconds left"
+            ],
+            "{table}"
+        );
+        assert_eq!(
+            row_cells(&table, "203.0.113.9"),
+            ["203.0.113.9", "false", "manual", "3000", "600"],
+            "{table}"
+        );
+        assert_eq!(
+            row_cells(&table, "203.0.113.10"),
+            ["203.0.113.10", "true", "spam", "50", "-"],
+            "{table}"
+        );
     }
 
     #[test]
@@ -2122,6 +2208,8 @@ mod tests {
                     "::ffff:198.51.100.0/120".to_string(),
                 ],
                 deny: vec!["2001:db8::1".to_string()],
+                // The node reports it as 10.0.0.5/32.
+                forwarders: vec!["10.0.0.5".to_string()],
                 ..Default::default()
             },
             ..policy()

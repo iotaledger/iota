@@ -43,7 +43,8 @@ use iota_grpc_types::{
 use iota_traffic_controller::TrafficController;
 use iota_types::{
     traffic_control::{
-        AccessRules, ClientIdSource, DefaultAction, PolicyConfig, PolicyType, Weight,
+        AccessRules, ClientIdSource, DefaultAction, FORWARDED_CLIENT_IP_HEADER, PolicyConfig,
+        PolicyType, Weight,
     },
     transaction_executor::TransactionExecutor,
 };
@@ -696,17 +697,166 @@ async fn the_default_deny_refuses_an_unidentified_request_over_grpc() {
     .await;
 
     client
-        .execute_transactions(forwarded_for(LISTED, execute_batch(1)))
+        .execute_transactions(with_header("x-forwarded-for", LISTED, execute_batch(1)))
         .await
         .expect("a request naming an allowed client is served");
 }
 
-/// `message` as a request carrying an `x-forwarded-for` header that names
-/// `client` as the request's origin.
-fn forwarded_for<T>(client: &str, message: T) -> tonic::Request<T> {
+/// The spam policy counts a forwarded request for the user that the
+/// forwarder names, not for the forwarder. A user that breaches it is refused,
+/// while the other users of the forwarder and the forwarder itself are served.
+#[tokio::test]
+async fn the_spam_policy_counts_a_forwarded_request_for_its_user() {
+    let handle = server_with_policy(
+        PolicyConfig {
+            connection_blocklist_ttl_sec: 120,
+            spam_policy_type: PolicyType::TestNConnIP(1),
+            spam_sample_rate: Weight::one(),
+            ..with_the_test_client_as_forwarder(&[])
+        },
+        Some(Arc::new(UnreachableExecutor)),
+    )
+    .await;
+    let mut client = TransactionExecutionServiceClient::new(connect(&handle).await);
+    let user_request = |user: &str| with_header(FORWARDED_CLIENT_IP_HEADER, user, execute_batch(1));
+
+    client
+        .execute_transactions(user_request("198.51.100.7"))
+        .await
+        .expect("the first request of the user is served");
+    assert_client_blocked(1, || {
+        let mut client = client.clone();
+        async move {
+            client
+                .execute_transactions(user_request("198.51.100.7"))
+                .await
+        }
+    })
+    .await;
+    client
+        .execute_transactions(user_request("198.51.100.8"))
+        .await
+        .expect("another user of the forwarder is served");
+    client
+        .execute_transactions(execute_batch(1))
+        .await
+        .expect("the forwarder itself is served");
+}
+
+/// `message` as a request that carries `value` in the header `name`.
+fn with_header<T>(name: &'static str, value: &str, message: T) -> tonic::Request<T> {
     let mut request = tonic::Request::new(message);
+    request.metadata_mut().insert(name, value.parse().unwrap());
     request
-        .metadata_mut()
-        .insert("x-forwarded-for", client.parse().unwrap());
-    request
+}
+
+/// The forwarders of the forwarder tests: the test client connects from
+/// loopback.
+const FORWARDERS: [&str; 2] = ["127.0.0.1", "::1"];
+
+/// A config with [`FORWARDERS`] as its forwarders and `deny` as its deny
+/// rules, outside dry run.
+fn with_the_test_client_as_forwarder(deny: &[&str]) -> PolicyConfig {
+    PolicyConfig {
+        access_rules: AccessRules {
+            deny: deny.iter().map(|rule| rule.to_string()).collect(),
+            forwarders: FORWARDERS.map(String::from).to_vec(),
+            ..Default::default()
+        },
+        dry_run: false,
+        ..Default::default()
+    }
+}
+
+/// A deny rule of a user that a forwarder names refuses that user, and the
+/// other users of the forwarder are served.
+#[tokio::test]
+async fn a_denied_user_of_a_forwarder_is_refused_and_its_other_users_are_served() {
+    let handle =
+        server_with_policy(with_the_test_client_as_forwarder(&["198.51.100.7"]), None).await;
+    let mut client = LedgerServiceClient::new(connect(&handle).await);
+    assert_client_blocked(1, || {
+        let mut client = client.clone();
+        async move {
+            client
+                .get_objects(with_header(
+                    FORWARDED_CLIENT_IP_HEADER,
+                    "198.51.100.7",
+                    get_objects_batch(1),
+                ))
+                .await
+        }
+    })
+    .await;
+    client
+        .get_objects(with_header(
+            FORWARDED_CLIENT_IP_HEADER,
+            "198.51.100.8",
+            get_objects_batch(1),
+        ))
+        .await
+        .expect("another user of the forwarder is served");
+}
+
+/// With `client-id-source: x-forwarded-for`, the forwarder is the client that
+/// the x-forwarded-for header names, not the address of the connection.
+#[tokio::test]
+async fn a_forwarder_is_the_client_that_x_forwarded_for_names() {
+    const FORWARDER: &str = "198.51.100.5";
+    let handle = server_with_policy(
+        PolicyConfig {
+            client_id_source: ClientIdSource::XForwardedFor(1),
+            access_rules: AccessRules {
+                deny: vec!["203.0.113.7".to_string()],
+                forwarders: vec![FORWARDER.to_string()],
+                ..Default::default()
+            },
+            dry_run: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    let mut client = LedgerServiceClient::new(connect(&handle).await);
+    let request = |client: &str, user: &str| {
+        let mut request = with_header("x-forwarded-for", client, get_objects_batch(1));
+        request
+            .metadata_mut()
+            .insert(FORWARDED_CLIENT_IP_HEADER, user.parse().unwrap());
+        request
+    };
+    assert_client_blocked(1, || {
+        let mut client = client.clone();
+        async move { client.get_objects(request(FORWARDER, "203.0.113.7")).await }
+    })
+    .await;
+    client
+        .get_objects(request(FORWARDER, "203.0.113.8"))
+        .await
+        .expect("another user of the forwarder is served");
+    client
+        .get_objects(request("198.51.100.6", "203.0.113.7"))
+        .await
+        .expect("a client that is no forwarder names nobody");
+}
+
+/// A deny rule of a forwarder refuses its requests also when they name a
+/// user.
+#[tokio::test]
+async fn a_denied_forwarder_is_refused_for_the_users_it_names() {
+    let handle = server_with_policy(with_the_test_client_as_forwarder(&FORWARDERS), None).await;
+    let client = LedgerServiceClient::new(connect(&handle).await);
+    assert_client_blocked(1, || {
+        let mut client = client.clone();
+        async move {
+            client
+                .get_objects(with_header(
+                    FORWARDED_CLIENT_IP_HEADER,
+                    "198.51.100.8",
+                    get_objects_batch(1),
+                ))
+                .await
+        }
+    })
+    .await;
 }

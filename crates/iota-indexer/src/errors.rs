@@ -4,6 +4,8 @@
 
 use fastcrypto::error::FastCryptoError;
 use iota_data_ingestion_core::IngestionError;
+use iota_grpc_types::{google::rpc::RetryInfo, prost::Message, prost_types};
+use iota_json_rpc::error::simulation_gas_limit_reached_error;
 use iota_json_rpc_api::internal_error;
 use iota_json_rpc_types::{DataPrunedErrorData, IotaObjectResponseError};
 use iota_names::error::IotaNamesError;
@@ -15,7 +17,10 @@ use iota_types::{
 };
 use jsonrpsee::{
     core::ClientError as RpcError,
-    types::{ErrorObjectOwned, error::INTERNAL_ERROR_CODE},
+    types::{
+        ErrorObjectOwned,
+        error::{ErrorCode, INTERNAL_ERROR_CODE},
+    },
 };
 use thiserror::Error;
 
@@ -188,6 +193,15 @@ pub enum IndexerError {
     #[error("grpc error: `{0}`")]
     Grpc(String),
 
+    /// The fullnode refused the request for now, and the client can retry it
+    /// later. The fullnode gives `retry_after_secs` only when it refuses a
+    /// simulation over its simulation gas limit.
+    #[error("{message}")]
+    ServerIsBusy {
+        message: String,
+        retry_after_secs: Option<u64>,
+    },
+
     #[error(transparent)]
     SdkTypeConversion(#[from] SdkTypeConversionError),
 
@@ -232,6 +246,21 @@ impl From<IndexerError> for ErrorObjectOwned {
             );
         }
 
+        if let IndexerError::ServerIsBusy {
+            message,
+            retry_after_secs,
+        } = value
+        {
+            return match retry_after_secs {
+                Some(retry_after_secs) => {
+                    simulation_gas_limit_reached_error(message, retry_after_secs)
+                }
+                None => {
+                    ErrorObjectOwned::owned(ErrorCode::ServerIsBusy.code(), message, None::<()>)
+                }
+            };
+        }
+
         internal_error(value)
     }
 }
@@ -255,9 +284,40 @@ impl From<url::ParseError> for IndexerError {
 }
 
 impl From<iota_grpc_client::GrpcError> for IndexerError {
+    /// A refusal of the fullnode stays a refusal, which its caller can retry.
     fn from(err: iota_grpc_client::GrpcError) -> Self {
-        IndexerError::Grpc(err.to_string())
+        match &err {
+            iota_grpc_client::GrpcError::Server(status)
+                if tonic::Code::from(status.code) == tonic::Code::ResourceExhausted =>
+            {
+                IndexerError::ServerIsBusy {
+                    message: status.message.clone(),
+                    retry_after_secs: retry_after_secs(&status.details),
+                }
+            }
+            iota_grpc_client::GrpcError::Grpc(status)
+                if status.code() == tonic::Code::ResourceExhausted =>
+            {
+                let details = iota_grpc_client::RpcStatus::decode(status.details())
+                    .map(|status| status.details)
+                    .unwrap_or_default();
+                IndexerError::ServerIsBusy {
+                    message: status.message().to_string(),
+                    retry_after_secs: retry_after_secs(&details),
+                }
+            }
+            _ => IndexerError::Grpc(err.to_string()),
+        }
     }
+}
+
+/// The wait in whole seconds that a `RetryInfo` among the `details` of a gRPC
+/// status gives, if one does.
+fn retry_after_secs(details: &[prost_types::Any]) -> Option<u64> {
+    let retry_info = details
+        .iter()
+        .find_map(|detail| detail.to_msg::<RetryInfo>().ok())?;
+    Some(u64::try_from(retry_info.retry_delay?.seconds).unwrap_or(0))
 }
 
 impl From<iota_grpc_types::proto::TryFromProtoError> for IndexerError {
@@ -271,6 +331,69 @@ mod tests {
     use jsonrpsee::types::error::INTERNAL_ERROR_CODE;
 
     use super::*;
+
+    /// A refusal of the fullnode reaches an RPC client as `ServerIsBusy` with
+    /// the message of the fullnode, and other gRPC errors stay internal.
+    #[test]
+    fn a_refusal_of_the_fullnode_reaches_the_client_as_a_refusal() {
+        for err in [
+            iota_grpc_client::GrpcError::Grpc(Box::new(tonic::Status::resource_exhausted(
+                "Too many requests",
+            ))),
+            iota_grpc_client::GrpcError::Server(iota_grpc_client::RpcStatus::new(
+                tonic::Code::ResourceExhausted,
+                "Too many requests",
+            )),
+        ] {
+            let object: ErrorObjectOwned = IndexerError::from(err).into();
+            assert_eq!(object.code(), ErrorCode::ServerIsBusy.code());
+            assert_eq!(object.message(), "Too many requests");
+            assert!(object.data().is_none(), "{object:?}");
+        }
+        let object: ErrorObjectOwned = IndexerError::from(iota_grpc_client::GrpcError::Grpc(
+            Box::new(tonic::Status::unavailable("down")),
+        ))
+        .into();
+        assert_eq!(object.code(), INTERNAL_ERROR_CODE);
+    }
+
+    /// A refusal of the simulation gas limit reaches an RPC client with the
+    /// data that the JSON-RPC of the fullnode gives with it. The statuses are
+    /// built as the gRPC server of the fullnode builds them from a
+    /// `SimulationGasRefusal`: `RESOURCE_EXHAUSTED` with a `RetryInfo` detail.
+    #[test]
+    fn a_gas_refusal_of_the_fullnode_reaches_the_client_with_its_reason_and_retry_time() {
+        const MESSAGE: &str = "too many simulations, retry in 42s, or earlier if your other \
+                               simulations are still running";
+        let mut retry_info = RetryInfo::default();
+        retry_info.retry_delay = Some(prost_types::Duration {
+            seconds: 42,
+            nanos: 0,
+        });
+        let mut status = iota_grpc_client::RpcStatus::new(tonic::Code::ResourceExhausted, MESSAGE);
+        status.details = vec![prost_types::Any::from_msg(&retry_info).unwrap()];
+        let whole_call = tonic::Status::with_details(
+            tonic::Code::ResourceExhausted,
+            MESSAGE,
+            status.encode_to_vec().into(),
+        );
+        for err in [
+            iota_grpc_client::GrpcError::Grpc(Box::new(whole_call)),
+            iota_grpc_client::GrpcError::Server(status),
+        ] {
+            let object: ErrorObjectOwned = IndexerError::from(err).into();
+            assert_eq!(object.code(), ErrorCode::ServerIsBusy.code());
+            assert_eq!(object.message(), MESSAGE);
+            let data = object.data().expect("a gas refusal carries data");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(data.get()).unwrap(),
+                serde_json::json!({
+                    "reason": "simulation_gas_limit_reached",
+                    "retry_after_secs": 42,
+                })
+            );
+        }
+    }
 
     /// A database failure reaches an RPC client as a fixed message, while the
     /// wrapped diesel error keeps its detail for server-side logs.

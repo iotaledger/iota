@@ -114,6 +114,8 @@ where
                 None
             }
         };
+        let checked_client =
+            traffic_controller.resolve_forwarded_client_and_check(client, req.headers());
 
         // Tower contract: `self.inner` is the ready one (poll_ready set it up),
         // so call it and leave the clone for the next request.
@@ -121,9 +123,8 @@ where
         let mut inner = std::mem::replace(&mut self.inner, cloned);
 
         Box::pin(async move {
-            let checked_client = match traffic_controller.check(&client, &None) {
-                Ok(checked_client) => checked_client,
-                Err(_) => return Ok(Status::resource_exhausted("Too many requests").into_http()),
+            let Ok(checked_client) = checked_client else {
+                return Ok(Status::resource_exhausted("Too many requests").into_http());
             };
 
             // Created after the check, so a refused request is not charged.
@@ -348,5 +349,63 @@ mod tests {
         for handler in [Handler::Answers, Handler::NeverAnswers, Handler::Fails] {
             assert_eq!(charges(handler, access_rules.clone()).await, 0);
         }
+    }
+
+    /// The status of the answer that the layer gives a request from
+    /// [`CLIENT`] with `headers`, under `access_rules`, or `None` when the
+    /// request reaches the handler.
+    async fn refusal_status(access_rules: AccessRules, headers: http::HeaderMap) -> Option<Status> {
+        let traffic_controller = Arc::new(TrafficController::init_for_test(PolicyConfig {
+            access_rules,
+            dry_run: false,
+            ..Default::default()
+        }));
+        let service = TrafficControlLayer::new(traffic_controller, ClientIdSource::SocketAddr)
+            .layer(tower::service_fn(|_: http::Request<()>| async {
+                Ok::<_, std::convert::Infallible>(http::Response::new(()))
+            }));
+        let mut request = http::Request::new(());
+        *request.headers_mut() = headers;
+        request.extensions_mut().insert(TcpConnectInfo {
+            local_addr: None,
+            remote_addr: Some(CLIENT),
+        });
+        let response = service.oneshot(request).await.unwrap();
+        Status::from_header_map(response.headers())
+    }
+
+    /// A forwarder request whose client IP header names no usable user is the
+    /// forwarder's own request: it reaches the handler, and a deny rule for
+    /// the forwarder refuses it with the text of every refusal.
+    #[tokio::test]
+    async fn a_forwarder_request_naming_no_usable_user_is_its_own() {
+        let mut header_naming_no_user = http::HeaderMap::new();
+        header_naming_no_user.insert(
+            iota_types::traffic_control::FORWARDED_CLIENT_IP_HEADER,
+            http::HeaderValue::from_static("not-an-address"),
+        );
+        let forwarder = AccessRules {
+            forwarders: vec![CLIENT.ip().to_string()],
+            ..Default::default()
+        };
+        assert!(
+            refusal_status(forwarder.clone(), header_naming_no_user.clone())
+                .await
+                .is_none(),
+            "the request reaches the handler"
+        );
+        let status = refusal_status(
+            AccessRules {
+                deny: vec![CLIENT.ip().to_string()],
+                ..forwarder
+            },
+            header_naming_no_user,
+        )
+        .await
+        .expect("the layer refuses the request");
+        assert_eq!(
+            (status.code(), status.message()),
+            (Code::ResourceExhausted, "Too many requests")
+        );
     }
 }

@@ -83,10 +83,16 @@ pub(crate) fn reserve_simulation_gas(
 
 impl<L: Logger> JsonRpcService<L> {
     /// The call data of one request. Its extensions are the service's, with
-    /// the request's checked client added when traffic control is on, so that
-    /// a simulation method reserves gas from that client's balance.
-    fn call_data(&self, checked_client: Option<&CheckedClient>) -> CallData<'_, L> {
+    /// the [`RequestClientIp`] of the request, and the request's checked
+    /// client when traffic control is on, so that a simulation method reserves
+    /// gas from that client's balance.
+    fn call_data(
+        &self,
+        checked_client: Option<&CheckedClient>,
+        request_client: RequestClientIp,
+    ) -> CallData<'_, L> {
         let mut extensions = self.extensions.clone();
+        extensions.insert(request_client);
         if let Some(checked_client) = checked_client {
             extensions.insert(checked_client.clone());
         }
@@ -125,6 +131,12 @@ pub(crate) fn ok_response(body: String) -> Response {
     from_template(hyper::StatusCode::OK, body, JSON)
 }
 
+/// Request extension with the IP address of the client of a request: the
+/// client that traffic control checks and charges, or the address of the
+/// connection when traffic control resolves none.
+#[derive(Clone, Copy, Debug)]
+pub struct RequestClientIp(pub IpAddr);
+
 pub async fn json_rpc_handler<L: Logger>(
     ConnectInfo(client_addr): ConnectInfo<SocketAddr>,
     State(service): State<JsonRpcService<L>>,
@@ -138,12 +150,16 @@ pub async fn json_rpc_handler<L: Logger>(
     // Check whether the client may be served before reading the body, so a
     // refused client's body is neither read nor parsed.
     let checked_client = match &service.traffic_controller {
-        Some(traffic_controller) => match handle_traffic_req(traffic_controller, &client) {
-            Ok(checked_client) => Some(checked_client),
-            Err(blocked_response) => return ok_response(blocked_response.into_result()),
-        },
+        Some(traffic_controller) => {
+            match handle_traffic_req(traffic_controller, client, &headers) {
+                Ok(checked_client) => Some(checked_client),
+                Err(blocked_response) => return ok_response(blocked_response.into_result()),
+            }
+        }
         None => None,
     };
+    let client = checked_client.as_ref().map_or(client, CheckedClient::ip);
+    let request_client = RequestClientIp(client.unwrap_or(client_addr.ip()));
     let raw_request = match Json::<Box<RawValue>>::from_request(request, &()).await {
         Ok(Json(raw_request)) => raw_request,
         Err(rejection) => {
@@ -167,6 +183,7 @@ pub async fn json_rpc_handler<L: Logger>(
         api_version,
         raw_request.get(),
         checked_client.as_ref(),
+        request_client,
     )
     .await;
 
@@ -205,9 +222,15 @@ async fn process_raw_request<L: Logger>(
     api_version: Option<&str>,
     raw_request: &str,
     checked_client: Option<&CheckedClient>,
+    request_client: RequestClientIp,
 ) -> MethodResponse {
     let response = if let Ok(request) = serde_json::from_str::<Request>(raw_request) {
-        process_request(request, api_version, service.call_data(checked_client)).await
+        process_request(
+            request,
+            api_version,
+            service.call_data(checked_client, request_client),
+        )
+        .await
     } else if let Ok(_batch) = serde_json::from_str::<Vec<&RawValue>>(raw_request) {
         MethodResponse::error(
             Id::Null,
@@ -225,17 +248,21 @@ async fn process_raw_request<L: Logger>(
     response
 }
 
-/// The client to tally a request from `client` through, or the response to
-/// send when the traffic controller refuses the request.
+/// The client to tally a request that `client` sent with `headers` through,
+/// as [`TrafficController::resolve_forwarded_client_and_check`] gives it, or
+/// the response to send when the traffic controller refuses the request.
 fn handle_traffic_req(
     traffic_controller: &TrafficController,
-    client: &Option<IpAddr>,
+    client: Option<IpAddr>,
+    headers: &HeaderMap,
 ) -> Result<CheckedClient, MethodResponse> {
-    traffic_controller.check(client, &None).map_err(|_| {
-        let err_obj =
-            ErrorObject::borrowed(ErrorCode::ServerIsBusy.code(), TOO_MANY_REQUESTS_MSG, None);
-        MethodResponse::error(Id::Null, err_obj)
-    })
+    traffic_controller
+        .resolve_forwarded_client_and_check(client, headers)
+        .map_err(|_| {
+            let err_obj =
+                ErrorObject::borrowed(ErrorCode::ServerIsBusy.code(), TOO_MANY_REQUESTS_MSG, None);
+            MethodResponse::error(Id::Null, err_obj)
+        })
 }
 
 /// Tallies the request, unless an allow rule serves its client.
@@ -286,14 +313,15 @@ mod tests {
     };
     use iota_traffic_controller::TrafficController;
     use iota_types::traffic_control::{
-        AccessRuleList, AccessRules, ClientIdSource, PolicyConfig, PolicyType,
-        SimulationGasLimitConfig, Weight,
+        AccessRuleList, AccessRules, ClientIdSource, FORWARDED_CLIENT_IP_HEADER, PolicyConfig,
+        PolicyType, SimulationGasLimitConfig, Weight,
     };
     use jsonrpsee::{Extensions, core::server::Methods, types::ErrorCode};
     use tower::ServiceExt;
 
     use super::{
-        JsonRpcService, TOO_MANY_REQUESTS_MSG, json_rpc_handler, normalize, reserve_simulation_gas,
+        JsonRpcService, RequestClientIp, TOO_MANY_REQUESTS_MSG, json_rpc_handler, normalize,
+        reserve_simulation_gas,
     };
     use crate::routing_layer::RpcRouter;
 
@@ -428,6 +456,248 @@ mod tests {
             })
             .unwrap();
         module.into()
+    }
+
+    /// A module with one method, `test_client`, that answers the
+    /// [`RequestClientIp`] of its request.
+    fn client_methods() -> Methods {
+        let mut module = jsonrpsee::RpcModule::new(());
+        module
+            .register_method("test_client", |_, _, ext| {
+                ext.get::<RequestClientIp>()
+                    .map(|client| client.0.to_string())
+            })
+            .unwrap();
+        module.into()
+    }
+
+    /// Sends `router` a `test_client` request with one client IP header for
+    /// each of `users`, and returns the JSON-RPC response.
+    async fn call_test_client(router: &axum::Router, users: &[&str]) -> serde_json::Value {
+        let headers = users
+            .iter()
+            .map(|user| (FORWARDED_CLIENT_IP_HEADER, *user))
+            .collect::<Vec<_>>();
+        call_test_client_with_headers(router, &headers).await
+    }
+
+    /// Sends `router` a `test_client` request with `headers`, and returns the
+    /// JSON-RPC response.
+    async fn call_test_client_with_headers(
+        router: &axum::Router,
+        headers: &[(&str, &str)],
+    ) -> serde_json::Value {
+        let mut request = Request::post("/")
+            .extension(ConnectInfo(CLIENT))
+            .header("content-type", "application/json");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"test_client"}"#;
+        let response = router
+            .clone()
+            .oneshot(request.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// The `test_client` answer of `router` to a request with one client IP
+    /// header for each of `users`.
+    async fn request_client(router: &axum::Router, users: &[&str]) -> String {
+        let response = call_test_client(router, users).await;
+        response["result"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no result in {response}"))
+            .to_string()
+    }
+
+    /// A method sees the user that a forwarder names in one client IP header as
+    /// the client of the request, and the connection address for any other
+    /// request, also when traffic control is off.
+    #[tokio::test]
+    async fn a_method_sees_the_client_of_its_request() {
+        let (router, _) = router_with_policy_config_and_methods(
+            PolicyConfig {
+                access_rules: AccessRules {
+                    forwarders: vec![CLIENT.ip().to_string()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            client_methods(),
+        );
+        assert_eq!(
+            request_client(&router, &["198.51.100.7"]).await,
+            "198.51.100.7"
+        );
+        assert_eq!(request_client(&router, &[]).await, "127.0.0.1");
+        // A repeated header names no single user, so the request is the
+        // forwarder's own.
+        assert_eq!(
+            request_client(&router, &["198.51.100.7", "198.51.100.8"]).await,
+            "127.0.0.1"
+        );
+
+        let (router, _) =
+            router_with_policy_config_and_methods(PolicyConfig::default(), client_methods());
+        assert_eq!(
+            request_client(&router, &["198.51.100.7"]).await,
+            "127.0.0.1"
+        );
+
+        let service = JsonRpcService::new(
+            client_methods(),
+            RpcRouter::new(HashMap::new(), false),
+            (),
+            None,
+            None,
+            Extensions::new(),
+        );
+        let router = axum::Router::new()
+            .route("/", post(json_rpc_handler::<()>))
+            .with_state(service);
+        assert_eq!(
+            request_client(&router, &["198.51.100.7"]).await,
+            "127.0.0.1"
+        );
+    }
+
+    /// Asserts that `response` refuses its request as traffic control does:
+    /// `ServerIsBusy` with the message "Too many requests".
+    fn assert_refused_by_traffic_control(response: &serde_json::Value) {
+        assert_eq!(
+            response["error"]["code"],
+            ErrorCode::ServerIsBusy.code(),
+            "{response}"
+        );
+        assert_eq!(
+            response["error"]["message"], TOO_MANY_REQUESTS_MSG,
+            "{response}"
+        );
+    }
+
+    /// A config whose one forwarder is the client of the test requests, with
+    /// `deny` as its deny rules.
+    fn with_the_test_client_as_forwarder(deny: &[&str]) -> PolicyConfig {
+        PolicyConfig {
+            access_rules: AccessRules {
+                deny: deny.iter().map(|rule| rule.to_string()).collect(),
+                forwarders: vec![CLIENT.ip().to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// A deny rule of a user that a forwarder names refuses that user, and the
+    /// other users of the forwarder are served.
+    #[tokio::test]
+    async fn a_denied_user_of_a_forwarder_is_refused_and_its_other_users_are_served() {
+        let (router, _) = router_with_policy_config_and_methods(
+            with_the_test_client_as_forwarder(&["198.51.100.7"]),
+            client_methods(),
+        );
+        assert_refused_by_traffic_control(&call_test_client(&router, &["198.51.100.7"]).await);
+        assert_eq!(
+            request_client(&router, &["198.51.100.8"]).await,
+            "198.51.100.8"
+        );
+    }
+
+    /// A forwarder request whose client IP header names no usable user is the
+    /// forwarder's own request: a deny rule for the forwarder refuses it, and
+    /// a deny rule for the address in the header does not.
+    #[tokio::test]
+    async fn a_forwarder_request_naming_no_usable_user_is_its_own() {
+        let (router, _) = router_with_policy_config_and_methods(
+            with_the_test_client_as_forwarder(&["198.51.100.7"]),
+            client_methods(),
+        );
+        assert_eq!(
+            request_client(&router, &["not-an-address"]).await,
+            "127.0.0.1"
+        );
+        let (router, _) = router_with_policy_config_and_methods(
+            with_the_test_client_as_forwarder(&["127.0.0.1"]),
+            client_methods(),
+        );
+        assert_refused_by_traffic_control(&call_test_client(&router, &["not-an-address"]).await);
+    }
+
+    /// With `client-id-source: x-forwarded-for`, the forwarder is the client
+    /// that the x-forwarded-for header names, not the address of the
+    /// connection.
+    #[tokio::test]
+    async fn a_forwarder_is_the_client_that_x_forwarded_for_names() {
+        const FORWARDER: &str = "198.51.100.5";
+        let (router, _) = router_with_policy_config_and_methods(
+            PolicyConfig {
+                client_id_source: ClientIdSource::XForwardedFor(1),
+                access_rules: AccessRules {
+                    deny: vec!["203.0.113.7".to_string()],
+                    forwarders: vec![FORWARDER.to_string()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            client_methods(),
+        );
+        let call = async |client: &str, user: &str| {
+            call_test_client_with_headers(
+                &router,
+                &[
+                    ("x-forwarded-for", client),
+                    (FORWARDED_CLIENT_IP_HEADER, user),
+                ],
+            )
+            .await
+        };
+        assert_refused_by_traffic_control(&call(FORWARDER, "203.0.113.7").await);
+        let response = call(FORWARDER, "203.0.113.8").await;
+        assert_eq!(response["result"], "203.0.113.8", "{response}");
+        // A client that is no forwarder names nobody.
+        let response = call("198.51.100.6", "203.0.113.7").await;
+        assert_eq!(response["result"], "198.51.100.6", "{response}");
+    }
+
+    /// A deny rule of a forwarder refuses its requests also when they name a
+    /// user.
+    #[tokio::test]
+    async fn a_denied_forwarder_is_refused_for_the_users_it_names() {
+        let (router, _) = router_with_policy_config_and_methods(
+            with_the_test_client_as_forwarder(&[&CLIENT.ip().to_string()]),
+            client_methods(),
+        );
+        assert_refused_by_traffic_control(&call_test_client(&router, &["198.51.100.8"]).await);
+    }
+
+    /// The spam policy counts a forwarded request for the user that the
+    /// forwarder names, not for the forwarder. A user that breaches it is
+    /// refused, while the other users of the forwarder and the forwarder
+    /// itself are served.
+    #[tokio::test]
+    async fn the_spam_policy_counts_a_forwarded_request_for_its_user() {
+        let (router, _) = router_with_policy_config_and_methods(
+            PolicyConfig {
+                spam_policy_type: PolicyType::TestNConnIP(1),
+                ..with_the_test_client_as_forwarder(&[])
+            },
+            client_methods(),
+        );
+        assert_eq!(
+            request_client(&router, &["198.51.100.7"]).await,
+            "198.51.100.7"
+        );
+        assert_refused_by_traffic_control(&call_test_client(&router, &["198.51.100.7"]).await);
+        assert_eq!(
+            request_client(&router, &["198.51.100.8"]).await,
+            "198.51.100.8"
+        );
+        assert_eq!(request_client(&router, &[]).await, CLIENT.ip().to_string());
     }
 
     /// A gas limit of 100, equal to the computation limit of one transaction

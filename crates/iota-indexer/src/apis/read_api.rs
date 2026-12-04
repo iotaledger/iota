@@ -2,7 +2,7 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::HashMap, num::NonZeroUsize, sync::Arc};
+use std::{collections::HashMap, net::IpAddr, num::NonZeroUsize, sync::Arc};
 
 use async_trait::async_trait;
 use iota_grpc_client::{GrpcClient, read_mask_fields::TransactionField};
@@ -22,10 +22,10 @@ use iota_types::{
     iota_serde::BigInt,
     object::{ObjectRead, PastObjectRead},
 };
-use jsonrpsee::{RpcModule, core::RpcResult};
+use jsonrpsee::{Extensions, RpcModule, core::RpcResult};
 
 use crate::{
-    apis::common,
+    apis::{client_ip_of_request, common, forwarded_client_headers},
     errors::{IndexerError, IndexerResult},
     models::objects::StoredObject,
     read::IndexerReader,
@@ -158,13 +158,21 @@ impl ReadApi {
         }
     }
 
-    /// Checks if the transaction is indexed on node through fullnode gRPC API.
-    async fn is_transaction_indexed_on_node(
+    /// Checks if the transaction is indexed on node through fullnode gRPC API,
+    /// for the user at `client_ip`. The fullnode charges the call to that
+    /// user when it lists this service as a forwarder.
+    pub async fn is_transaction_indexed_on_node(
         &self,
         digest: TransactionDigest,
+        client_ip: IpAddr,
     ) -> IndexerResult<bool> {
         let result = self
             .fullnode_grpc_client
+            .clone()
+            .with_headers(forwarded_client_headers(
+                &self.fullnode_grpc_client,
+                client_ip,
+            ))
             .transactions([digest])
             .read_mask(TransactionField::TRANSACTION_DIGEST)
             .await?
@@ -259,8 +267,12 @@ impl ReadApiServer for ReadApi {
         Ok(BigInt::from(checkpoint.network_total_transactions))
     }
 
-    async fn is_transaction_indexed_on_node(&self, digest: TransactionDigest) -> RpcResult<bool> {
-        self.is_transaction_indexed_on_node(digest)
+    async fn is_transaction_indexed_on_node(
+        &self,
+        ext: &Extensions,
+        digest: TransactionDigest,
+    ) -> RpcResult<bool> {
+        self.is_transaction_indexed_on_node(digest, client_ip_of_request(ext)?)
             .await
             .map_err(Into::into)
     }

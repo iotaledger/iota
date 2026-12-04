@@ -2016,3 +2016,168 @@ fn dry_run_request_add_stake() {
         assert!(!dry_run_resp.balance_changes.is_empty());
     });
 }
+
+/// The indexer names the client of each call that it makes to the fullnode
+/// for a client, such as a dry run, an execution or a lookup, to the
+/// fullnode, which lists the indexer as a forwarder. It passes a refusal of
+/// the fullnode on as `ServerIsBusy`. The fullnode denies `127.0.0.2`, so
+/// only a request from that address is refused.
+// Other systems than Linux do not send 127.0.0.2 to the loopback interface by
+// default.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn calls_for_a_client_name_it_to_the_fullnode() -> Result<(), anyhow::Error> {
+    use std::{net::IpAddr, time::Duration};
+
+    use iota_types::traffic_control::{AccessRules, PolicyConfig};
+    use jsonrpsee::types::error::ErrorCode;
+    use serde_json::json;
+
+    use crate::common::{DEFAULT_INDEXER_IP, retry_with_timeout, start_indexer_reader};
+
+    const DATABASE_NAME: &str = "write_api_calls_name_their_client";
+    const DENIED_CLIENT: &str = "127.0.0.2";
+    // The indexer names the address that connects to it, and the fullnode
+    // takes a request that names a forwarder as the forwarder's own.
+    const OTHER_CLIENT: &str = "127.0.0.3";
+    let policy_config = PolicyConfig {
+        access_rules: AccessRules {
+            deny: vec![DENIED_CLIENT.to_string()],
+            // The indexer calls the fullnode from loopback.
+            forwarders: vec!["127.0.0.1".to_string(), "::1".to_string()],
+            ..Default::default()
+        },
+        dry_run: false,
+        ..Default::default()
+    };
+    let (cluster, store, _) = start_test_cluster_with_read_write_indexer(
+        Some(DATABASE_NAME),
+        Some(Box::new(move |builder| {
+            builder.with_fullnode_policy_config(Some(policy_config))
+        })),
+        None,
+    )
+    .await;
+    let indexer_url = format!(
+        "http://{DEFAULT_INDEXER_IP}:{}",
+        start_indexer_reader(cluster.grpc_url(), Some(DATABASE_NAME)).await
+    );
+    indexer_wait_for_checkpoint(&store, 1).await;
+
+    let publish = cluster
+        .test_transaction_builder_with_sender(cluster.get_address_0())
+        .await
+        .publish_examples("view_functions")
+        .build();
+    let object_changes = cluster
+        .wallet
+        .execute_transaction_must_succeed(cluster.wallet.sign_transaction(&publish))
+        .await
+        .object_changes
+        .expect("the response has the object changes");
+    let package_id = object_changes
+        .iter()
+        .find_map(|change| match change {
+            ObjectChange::Published { package_id, .. } => Some(*package_id),
+            _ => None,
+        })
+        .expect("the package is published");
+    let counter_id = object_changes
+        .iter()
+        .find_map(|change| match change {
+            ObjectChange::Created {
+                object_id,
+                owner: Owner::Shared(_),
+                ..
+            } => Some(*object_id),
+            _ => None,
+        })
+        .expect("the package creates a shared counter");
+    let (sender, gas) = cluster.wallet.get_one_gas_object().await?.unwrap();
+    let transaction =
+        TestTransactionBuilder::new(sender, gas, cluster.get_reference_gas_price().await)
+            .transfer_iota(None, sender)
+            .build();
+    let Transaction::V1(transaction_v1) = &transaction else {
+        unreachable!("the test transaction is V1")
+    };
+    let json_rpc_request = |method: &str, params: serde_json::Value| json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    let dry_run = json_rpc_request(
+        "iota_dryRunTransactionBlock",
+        json!([Base64::from_bytes(&bcs::to_bytes(&transaction)?)]),
+    );
+    let dev_inspect = json_rpc_request(
+        "iota_devInspectTransactionBlock",
+        json!([
+            sender,
+            Base64::from_bytes(&bcs::to_bytes(&transaction_v1.kind)?)
+        ]),
+    );
+    let view_call = json_rpc_request(
+        "iota_view",
+        json!([format!("{package_id}::counter::value"), null, [counter_id]]),
+    );
+    let signed_transaction = cluster.wallet.sign_transaction(&transaction);
+    let (tx_bytes, signatures) = signed_transaction.to_tx_bytes_and_signatures();
+    let execution = json_rpc_request(
+        "iota_executeTransactionBlock",
+        json!([tx_bytes, signatures]),
+    );
+    let lookup = json_rpc_request(
+        "iota_isTransactionIndexedOnNode",
+        json!([signed_transaction.digest()]),
+    );
+    let denied_client = reqwest::Client::builder()
+        .local_address(DENIED_CLIENT.parse::<IpAddr>()?)
+        .build()?;
+    let other_client = reqwest::Client::builder()
+        .local_address(OTHER_CLIENT.parse::<IpAddr>()?)
+        .build()?;
+    let post = async |client: &reqwest::Client, request: &serde_json::Value| {
+        client
+            .post(&indexer_url)
+            .json(request)
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+
+    // The view call needs the package and the counter in the database of the
+    // indexer, so wait until it is served to a client the fullnode does not
+    // deny.
+    retry_with_timeout(Duration::from_secs(30), || async {
+        post(&other_client, &view_call)
+            .await
+            .get("error")
+            .is_none()
+            .then_some(())
+    })
+    .await
+    .expect("the view call is served to a client that the fullnode does not deny");
+    for request in [&dry_run, &dev_inspect] {
+        let response = post(&other_client, request).await;
+        assert!(response.get("error").is_none(), "{response}");
+    }
+
+    let mut not_refused = Vec::new();
+    for request in [&dry_run, &dev_inspect, &view_call, &execution, &lookup] {
+        let response = post(&denied_client, request).await;
+        if response["error"]["code"] != ErrorCode::ServerIsBusy.code() {
+            not_refused.push(format!("{}: {response}", request["method"]));
+        }
+    }
+    assert!(
+        not_refused.is_empty(),
+        "requests of the denied client that were not refused: {not_refused:#?}"
+    );
+    // The fullnode serves the same execution and lookup to a client that it
+    // does not deny.
+    for request in [&execution, &lookup] {
+        let response = post(&other_client, request).await;
+        assert!(response.get("error").is_none(), "{response}");
+    }
+    Ok(())
+}
