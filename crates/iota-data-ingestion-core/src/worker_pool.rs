@@ -353,13 +353,13 @@ impl<W: Worker + 'static> WorkerPool<W> {
                         WorkerStatus::Running((worker_id, checkpoint_number, message)) => {
                             idle.insert(worker_id);
                             // In backfill mode the tracker is keyed by progress index, not by checkpoint number.
-                            let checkpoint_number = match self.backfill {
+                            let progress_key = match self.backfill {
                                 Some(ref backfill) => backfill.index_of(checkpoint_number),
                                 None => checkpoint_number,
                             };
                             // Try to send progress to reducer. If it fails (reducer has exited),
                             // we just continue - we still need to wait for all workers to shutdown.
-                            let _ = watermark_sender.send((checkpoint_number, message)).await;
+                            let _ = watermark_sender.send((progress_key, message)).await;
 
                             // By checking if token was not cancelled we ensure that no
                             // further checkpoints will be sent to the workers.
