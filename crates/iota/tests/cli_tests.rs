@@ -5304,8 +5304,8 @@ async fn test_local_dev_inspect_writes_trace() -> Result<(), anyhow::Error> {
 
     move_call(
         ObjectId::STD,
-        "hash",
-        "sha3_256",
+        "string",
+        "utf8",
         vec![IotaJsonValue::from_str("0x616263")?],
         vec![],
         GasDataArgs::default(),
@@ -5322,11 +5322,11 @@ async fn test_local_dev_inspect_writes_trace() -> Result<(), anyhow::Error> {
         .path()
         .join("bytecode")
         .join(ObjectId::STD.to_string())
-        .join("hash");
+        .join("string");
     assert!(module.with_extension("mvb").exists());
     let bytecode_map: serde_json::Value =
         serde_json::from_slice(&std::fs::read(module.with_extension("json"))?)?;
-    assert_eq!(bytecode_map["module_name"][1], "hash");
+    assert_eq!(bytecode_map["module_name"][1], "string");
     Ok(())
 }
 
