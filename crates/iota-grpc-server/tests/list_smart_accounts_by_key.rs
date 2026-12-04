@@ -15,23 +15,25 @@ use iota_grpc_types::v1::state_service::{
     ListSmartAccountsByKeyRequest, ListSmartAccountsByKeyResponse,
     state_service_client::StateServiceClient,
 };
+use iota_sdk_move_types::iota_framework::{
+    builtin_authenticator_functions::PublicKeyFieldName, public_key::PublicKey,
+};
 use iota_sdk_types::{
-    MoveStruct, ObjectId, Owner, PublicKeyExt, SignatureScheme, StructTag, TransactionDigest,
+    Address, Identifier, MoveStruct, ObjectId, Owner, PublicKeyExt, SignatureScheme, StructTag,
+    TransactionDigest,
 };
 use iota_types::{
-    account_abstraction::builtin_authenticator_functions::PublicKeyFieldName,
+    account_abstraction::builtin_authenticator_functions::derive_public_key_field_id,
     crypto::get_account_private_key,
-    dynamic_field::derive_dynamic_field_id,
-    move_public_key::MovePublicKey,
     object::{MoveStructExt, OBJECT_START_VERSION, Object},
 };
 use tonic::{Code, transport::Channel};
 
 /// A random Ed25519 public key, as its raw bytes and as a Move `PublicKey`.
-fn ed25519_key() -> (Vec<u8>, MovePublicKey) {
+fn ed25519_key() -> (Vec<u8>, PublicKey) {
     let (_, private_key) = get_account_private_key();
     let bytes = private_key.public_key().as_bytes().to_vec();
-    let key = MovePublicKey::new(SignatureScheme::Ed25519, bytes.clone()).unwrap();
+    let key = PublicKey::new(SignatureScheme::Ed25519, bytes.clone()).unwrap();
     (bytes, key)
 }
 
@@ -55,7 +57,7 @@ fn smart_account(account_id: ObjectId) -> Object {
 /// A mock whose index attaches `key` to `count` accounts, all of them live
 /// except those in `missing`. Returns the accounts in index order.
 fn mock_with_accounts(
-    key: &MovePublicKey,
+    key: &PublicKey,
     count: usize,
     missing: &[usize],
 ) -> (MockGrpcStateReader, Vec<ObjectId>) {
@@ -78,7 +80,7 @@ fn mock_with_accounts(
 fn request(public_key: &[u8]) -> ListSmartAccountsByKeyRequest {
     ListSmartAccountsByKeyRequest::default()
         .with_scheme(SignatureScheme::Ed25519.to_u8().into())
-        .with_public_key(public_key.to_vec())
+        .with_raw_bytes(public_key.to_vec())
 }
 
 fn account_ids(response: &ListSmartAccountsByKeyResponse) -> Vec<ObjectId> {
@@ -171,7 +173,7 @@ async fn list_smart_accounts_by_key_rejects_bad_scheme() {
 
     for bad in [
         // No scheme.
-        ListSmartAccountsByKeyRequest::default().with_public_key(bytes.clone()),
+        ListSmartAccountsByKeyRequest::default().with_raw_bytes(bytes.clone()),
         // No key.
         ListSmartAccountsByKeyRequest::default()
             .with_scheme(SignatureScheme::Ed25519.to_u8().into()),
@@ -192,14 +194,17 @@ async fn list_smart_accounts_by_key_rejects_bad_scheme() {
 /// The `Field<PublicKeyFieldName, PublicKey>` object that attaches `key` to
 /// `account_id`, at the on-chain-derived dynamic field id, so a reader that
 /// derives the same id finds it.
-fn key_field_object(account_id: ObjectId, key: &MovePublicKey) -> Object {
-    let field_id = derive_dynamic_field_id(
-        account_id,
-        &PublicKeyFieldName::tag().into(),
-        &PublicKeyFieldName::default().to_bcs_bytes(),
-    )
-    .unwrap();
-    let field_type = StructTag::new_dynamic_field(PublicKeyFieldName::tag(), MovePublicKey::tag());
+fn key_field_object(account_id: ObjectId, key: &PublicKey) -> Object {
+    let field_id = derive_public_key_field_id(account_id).unwrap();
+    let field_type = StructTag::new_dynamic_field(
+        StructTag::new_public_key_field_name(),
+        StructTag::new(
+            Address::FRAMEWORK,
+            Identifier::from_static("public_key"),
+            Identifier::from_static("PublicKey"),
+            Vec::new(),
+        ),
+    );
     let contents = bcs::to_bytes(&(field_id, PublicKeyFieldName::default(), key.clone())).unwrap();
     Object::new_move(
         MoveStruct::new_from_execution_with_limit(field_type, OBJECT_START_VERSION, contents, 256)
@@ -213,7 +218,7 @@ fn key_field_object(account_id: ObjectId, key: &MovePublicKey) -> Object {
 /// `indexed`, while the latest executed checkpoint is `latest`.
 fn mock_with_lagging_index(
     account: ObjectId,
-    key: &MovePublicKey,
+    key: &PublicKey,
     objects: HashMap<ObjectId, Object>,
     indexed: u64,
     latest: u64,

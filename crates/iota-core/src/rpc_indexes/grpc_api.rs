@@ -160,14 +160,14 @@ impl iota_node_storage::GrpcIndexes for RpcIndexesStore {
         Ok(Box::new(iter))
     }
 
-    fn account_key_iter(
+    fn account_key_iter_by_id(
         &self,
-        public_key: &MovePublicKey,
+        key_id: [u8; 32],
         cursor: Option<ObjectId>,
     ) -> iota_types::storage::error::Result<
         Box<dyn Iterator<Item = iota_types::storage::AccountKeyIteratorItem> + '_>,
     > {
-        let iter = RpcIndexesStore::account_key_iter(self, public_key, cursor)?;
+        let iter = RpcIndexesStore::account_key_iter_by_id(self, key_id, cursor)?;
         Ok(Box::new(iter))
     }
 

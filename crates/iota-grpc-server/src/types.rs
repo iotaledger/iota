@@ -777,14 +777,14 @@ impl GrpcReader {
     ///
     /// The cursor is exclusive: items *after* the cursor position are
     /// returned.
-    pub fn account_key_iter(
+    pub fn account_key_iter_by_id(
         &self,
-        public_key: &iota_types::move_public_key::MovePublicKey,
+        key_id: [u8; 32],
         cursor: Option<ObjectId>,
     ) -> anyhow::Result<Box<dyn Iterator<Item = AccountKeyIterItem> + '_>> {
         let iter = self
             .require_indexes()?
-            .account_key_iter(public_key, cursor)?;
+            .account_key_iter_by_id(key_id, cursor)?;
         Ok(Box::new(iter.map(|r| r.map_err(Into::into))))
     }
 

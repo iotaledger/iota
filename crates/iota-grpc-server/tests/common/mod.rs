@@ -433,7 +433,10 @@ pub struct MockGrpcStateReader {
 
     // -- Account keys (for list_smart_accounts_by_key tests) --
     /// Pre-sorted by account id. The iterator respects cursor-based seeking.
-    pub account_keys: Vec<(iota_types::move_public_key::MovePublicKey, ObjectId)>,
+    pub account_keys: Vec<(
+        iota_sdk_move_types::iota_framework::public_key::PublicKey,
+        ObjectId,
+    )>,
 
     // -- Display templates, keyed by displayed type (for Display tests) --
     pub displays: HashMap<StructTag, Vec<(String, String)>>,
@@ -785,18 +788,20 @@ impl iota_node_storage::GrpcIndexes for MockGrpcStateReader {
         Ok(None)
     }
 
-    fn account_key_iter(
+    fn account_key_iter_by_id(
         &self,
-        public_key: &iota_types::move_public_key::MovePublicKey,
+        key_id: [u8; 32],
         cursor: Option<ObjectId>,
     ) -> StorageResult<Box<dyn Iterator<Item = iota_types::storage::AccountKeyIteratorItem> + '_>>
     {
+        use iota_types::account_abstraction::builtin_authenticator_functions::account_key_id;
         // Seek strictly past the cursor position (the cursor is exclusive).
-        let public_key = public_key.clone();
         let iter = self
             .account_keys
             .iter()
-            .filter(move |(key, account)| *key == public_key && cursor.is_none_or(|c| *account > c))
+            .filter(move |(key, account)| {
+                account_key_id(key) == key_id && cursor.is_none_or(|c| *account > c)
+            })
             .map(|(_, account)| Ok(*account));
         Ok(Box::new(iter))
     }

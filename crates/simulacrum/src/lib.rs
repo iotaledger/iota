@@ -920,9 +920,9 @@ impl<T: Send + Sync, V: store::SimulatorStore + Send + Sync> GrpcIndexes for Sim
         Ok(None)
     }
 
-    fn account_key_iter(
+    fn account_key_iter_by_id(
         &self,
-        _public_key: &iota_types::move_public_key::MovePublicKey,
+        _key_id: [u8; 32],
         _cursor: Option<iota_sdk_types::ObjectId>,
     ) -> iota_types::storage::error::Result<
         Box<dyn Iterator<Item = iota_types::storage::AccountKeyIteratorItem> + '_>,

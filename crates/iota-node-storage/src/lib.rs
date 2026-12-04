@@ -23,7 +23,6 @@ use iota_types::{
     base_types::EpochId,
     digests::ChainIdentifier,
     messages_checkpoint::{CheckpointSequenceNumber, VerifiedCheckpoint},
-    move_public_key::MovePublicKey,
     storage::{
         AccountKeyIteratorItem, CoinInfo, DynamicFieldIteratorItem, EpochInfoV2, ObjectStore,
         OwnedObjectCursor, OwnedObjectIteratorItem, PackageVersionIteratorItem, ReadStore,
@@ -122,15 +121,17 @@ pub trait GrpcIndexes: Send + Sync {
     /// Get unified coin info.
     fn get_coin_info(&self, coin_type: &StructTag) -> Result<Option<CoinInfo>>;
 
-    /// Iterate over the `SmartAccount`s `public_key` is attached to, in object
-    /// id order.
+    /// Iterate over the `SmartAccount`s the key with this `key_id` is attached
+    /// to, in object id order. `key_id` is the key's
+    /// [`account_key_id`](iota_types::account_abstraction::builtin_authenticator_functions::account_key_id).
     ///
     /// The `cursor` is **exclusive**. A row says the key was attached when the
     /// index last saw the account; load the account to check that it still
-    /// holds the key.
-    fn account_key_iter(
+    /// holds the key (see
+    /// [`public_key_field_has_key_id`](iota_types::account_abstraction::builtin_authenticator_functions::public_key_field_has_key_id)).
+    fn account_key_iter_by_id(
         &self,
-        public_key: &MovePublicKey,
+        key_id: [u8; 32],
         cursor: Option<ObjectId>,
     ) -> Result<Box<dyn Iterator<Item = AccountKeyIteratorItem> + '_>>;
 

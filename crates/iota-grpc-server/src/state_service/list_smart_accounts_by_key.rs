@@ -12,10 +12,10 @@ use iota_grpc_types::{
         state_service::{ListSmartAccountsByKeyRequest, ListSmartAccountsByKeyResponse},
     },
 };
+use iota_sdk_move_types::iota_framework::public_key::PublicKey;
 use iota_sdk_types::{ObjectId, SignatureScheme};
-use iota_types::{
-    account_abstraction::builtin_authenticator_functions::PublicKeyFieldName,
-    dynamic_field::derive_dynamic_field_id, move_public_key::MovePublicKey,
+use iota_types::account_abstraction::builtin_authenticator_functions::{
+    account_key_id, derive_public_key_field_id, public_key_field_has_key_id,
 };
 use prost::Message;
 use serde::{Deserialize, Serialize};
@@ -45,8 +45,8 @@ struct PageToken {
 /// function checks it.
 fn require_public_key(
     scheme: Option<u32>,
-    public_key: Option<prost::bytes::Bytes>,
-) -> Result<MovePublicKey, RpcError> {
+    raw_bytes: Option<prost::bytes::Bytes>,
+) -> Result<PublicKey, RpcError> {
     let invalid = |field: &str, description: String| -> RpcError {
         FieldViolation::new(field)
             .with_description(description)
@@ -65,11 +65,15 @@ fn require_public_key(
         .ok()
         .and_then(|flag| SignatureScheme::from_byte(flag).ok())
         .ok_or_else(|| invalid("scheme", format!("unknown signature scheme flag {flag}")))?;
-    let public_key = public_key.ok_or_else(|| missing("public_key"))?;
-    MovePublicKey::new(scheme, public_key.to_vec())
-        .map_err(|e| invalid("public_key", format!("invalid public_key: {e}")))
+    let raw_bytes = raw_bytes.ok_or_else(|| missing("raw_bytes"))?;
+    PublicKey::new(scheme, raw_bytes.to_vec())
+        .map_err(|e| invalid("raw_bytes", format!("invalid raw_bytes: {e}")))
 }
 
+/// Lists the `SmartAccount`s the request's public key is attached to.
+///
+/// A MultiSig key is keyed on its whole committee, so a request with one
+/// member's key does not return the account.
 #[tracing::instrument(skip(reader, metrics))]
 pub(crate) fn list_smart_accounts_by_key(
     reader: Arc<GrpcReader>,
@@ -77,7 +81,7 @@ pub(crate) fn list_smart_accounts_by_key(
     metrics: &RequestMetrics,
     ListSmartAccountsByKeyRequest {
         scheme,
-        public_key,
+        raw_bytes,
         page_size,
         page_token,
         read_mask,
@@ -86,26 +90,27 @@ pub(crate) fn list_smart_accounts_by_key(
     }: ListSmartAccountsByKeyRequest,
 ) -> Result<ListSmartAccountsByKeyResponse, RpcError> {
     metrics.record_requested_max_message_size(max_message_size_bytes);
-    let public_key = require_public_key(scheme, public_key)?;
+    let public_key = require_public_key(scheme, raw_bytes)?;
+    let key_id = account_key_id(&public_key);
     let read_mask = validate_read_mask::<Object>(read_mask, LIST_OWNED_OBJECTS_READ_MASK)?;
     let page_size = validate_page_size(page_size, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
     let max_message_size = validate_max_message_size(max_message_size_bytes)?;
 
     let page_token: Option<PageToken> = decode_page_token(&page_token)?;
     if let Some(ref t) = page_token {
-        if t.scheme != public_key.scheme_flag() || t.public_key != public_key.raw_bytes() {
+        if t.scheme != public_key.scheme.flag || t.public_key != public_key.raw_bytes {
             return Err(page_token_mismatch());
         }
     }
     let next_page_token = |cursor: ObjectId| {
         encode_page_token(&PageToken {
-            scheme: public_key.scheme_flag(),
-            public_key: public_key.raw_bytes().to_vec(),
+            scheme: public_key.scheme.flag,
+            public_key: public_key.raw_bytes.clone(),
             cursor,
         })
     };
 
-    let mut iter = reader.account_key_iter(&public_key, page_token.map(|t| t.cursor))?;
+    let mut iter = reader.account_key_iter_by_id(key_id, page_token.map(|t| t.cursor))?;
 
     // The object store is indexed ahead of the RPC index, so an index row can
     // name an account that has since rotated or detached the key. When the
@@ -135,11 +140,17 @@ pub(crate) fn list_smart_accounts_by_key(
             continue;
         };
 
-        if !index_current && !account_still_holds_key(&reader, &account_id, &public_key)? {
-            // The index lags the object store, and this account has rotated or
-            // detached the key since it was indexed.
-            tracing::debug!("account {account_id} no longer holds the queried key; skipping");
-            continue;
+        if !index_current {
+            // The index lags the object store, so re-check the account's
+            // current key field against the queried key before listing it.
+            let field_id = derive_public_key_field_id(account_id).map_err(RpcError::from)?;
+            let field = reader.get_object(&field_id).map_err(RpcError::from)?;
+            if !public_key_field_has_key_id(field.as_ref(), key_id) {
+                // This account has rotated or detached the key since it was
+                // indexed.
+                tracing::debug!("account {account_id} no longer holds the queried key; skipping");
+                continue;
+            }
         }
 
         let merged =
@@ -177,33 +188,4 @@ pub(crate) fn list_smart_accounts_by_key(
         }
     }
     Ok(response)
-}
-
-/// Whether the object store still shows `account_id`'s built-in authenticator
-/// key as `public_key`. The object store is indexed ahead of the RPC index, so
-/// this drops an index row for a key the account has since rotated or detached.
-///
-/// Reads the account's singleton `PublicKeyFieldName` dynamic field and
-/// compares its key: a missing field (detached) or a different key (rotated)
-/// both read as no longer held.
-fn account_still_holds_key(
-    reader: &GrpcReader,
-    account_id: &ObjectId,
-    public_key: &MovePublicKey,
-) -> Result<bool, RpcError> {
-    let field_id = derive_dynamic_field_id(
-        *account_id,
-        &PublicKeyFieldName::tag().into(),
-        &PublicKeyFieldName::default().to_bcs_bytes(),
-    )
-    .map_err(RpcError::from)?;
-    let Some(field) = reader.get_object(&field_id).map_err(RpcError::from)? else {
-        return Ok(false);
-    };
-    let Some(move_object) = field.data.as_opt_struct() else {
-        return Ok(false);
-    };
-    let decoded: Result<(ObjectId, PublicKeyFieldName, MovePublicKey), _> =
-        bcs::from_bytes(move_object.contents());
-    Ok(matches!(decoded, Ok((_, _, key)) if &key == public_key))
 }
