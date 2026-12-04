@@ -23,7 +23,7 @@ use std::{
 
 use common::{
     GatedExecutor, MockGrpcStateReader, PendingExecutor, SIMULATE_TRANSACTIONS_PATH,
-    TestCertificate, UnreachableExecutor, VIEW_FUNCTION_CALLS_PATH,
+    TestCertificate, UnreachableExecutor, UserInputErrorExecutor, VIEW_FUNCTION_CALLS_PATH,
     call_execute_transactions_with_grpc_timeout, call_with_grpc_timeout, create_large_object,
     execute_transactions_request, reader_with_view_function, simulate_request, start_test_server,
     start_test_server_with, start_test_server_with_traffic_controller,
@@ -43,8 +43,9 @@ use iota_grpc_types::{
         state_service::{ListOwnedObjectsRequest, state_service_client::StateServiceClient},
         transaction_execution_service::{
             ExecuteTransactionItem, ExecuteTransactionsRequest, ViewFunctionCallItem,
-            ViewFunctionCallsRequest,
+            ViewFunctionCallsRequest, simulate_transaction_result,
             transaction_execution_service_client::TransactionExecutionServiceClient,
+            view_function_call_result,
         },
         types::{Address as ProtoAddress, ObjectId as ProtoObjectId, ObjectReference},
     },
@@ -417,6 +418,75 @@ async fn embedded_batch_errors_feed_the_error_policy() {
     assert_client_blocked(ERROR_BLOCK_ATTEMPTS as usize, || {
         let mut client = client.clone();
         async move { client.execute_transactions(execute_batch(1)).await }
+    })
+    .await;
+}
+
+/// As above, for the items of a simulation batch and of a view function call
+/// batch whose simulations fail with a user input error. Each item counts as
+/// one client error: at an error threshold of two, one batch of two items gets
+/// the next request of the client refused, which one error for the whole batch
+/// would not.
+#[tokio::test]
+async fn embedded_simulation_and_view_function_call_errors_feed_the_error_policy() {
+    let policy_config = PolicyConfig {
+        connection_blocklist_ttl_sec: 120,
+        error_policy_type: PolicyType::TestNConnIP(2),
+        dry_run: false,
+        ..Default::default()
+    };
+    let (reader, function) = reader_with_view_function();
+    let reader = Arc::new(reader);
+    let start_server = || {
+        start_test_server_with_traffic_controller(
+            reader.clone(),
+            Arc::new(TrafficController::init_for_test(policy_config.clone())),
+            Some(Arc::new(UserInputErrorExecutor)),
+            policy_config.client_id_source.clone(),
+        )
+    };
+
+    let (handle, _reader) = start_server().await;
+    let client = TransactionExecutionServiceClient::new(connect(&handle).await);
+    let codes = client
+        .clone()
+        .simulate_transactions(simulate_request(2))
+        .await
+        .expect("the batch is served")
+        .into_inner()
+        .transaction_results
+        .into_iter()
+        .map(|result| match result.result {
+            Some(simulate_transaction_result::Result::Error(error)) => Code::from(error.code),
+            _ => Code::Ok,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(codes, [Code::InvalidArgument; 2]);
+    assert_client_blocked(1, || {
+        let mut client = client.clone();
+        async move { client.simulate_transactions(simulate_request(1)).await }
+    })
+    .await;
+
+    let (handle, _reader) = start_server().await;
+    let client = TransactionExecutionServiceClient::new(connect(&handle).await);
+    let codes = client
+        .clone()
+        .view_function_calls(view_function_calls_batch(&function, 2))
+        .await
+        .expect("the batch is served")
+        .into_inner()
+        .call_results
+        .into_iter()
+        .map(|result| match result.result {
+            Some(view_function_call_result::Result::Error(error)) => Code::from(error.code),
+            _ => Code::Ok,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(codes, [Code::InvalidArgument; 2]);
+    assert_client_blocked(1, || {
+        let mut client = client.clone();
+        async move { client.simulate_transactions(simulate_request(1)).await }
     })
     .await;
 }
