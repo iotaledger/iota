@@ -17,7 +17,7 @@ use std::{
     collections::HashMap,
     future::Future,
     net::IpAddr,
-    sync::{Arc, mpsc},
+    sync::{Arc, atomic::Ordering, mpsc},
     time::Duration,
 };
 
@@ -126,6 +126,12 @@ fn get_objects_batch(n: usize) -> GetObjectsRequest {
 fn execute_batch(n: usize) -> ExecuteTransactionsRequest {
     ExecuteTransactionsRequest::default()
         .with_transactions(vec![ExecuteTransactionItem::default(); n])
+}
+
+/// A `ViewFunctionCalls` request that calls `function` `n` times.
+fn view_function_calls_batch(function: &str, n: usize) -> ViewFunctionCallsRequest {
+    let item = ViewFunctionCallItem::default().with_fq_function_name(function);
+    ViewFunctionCallsRequest::default().with_view_function_calls(vec![item; n])
 }
 
 /// Assert that the traffic controller blocks the client within `attempts`,
@@ -416,18 +422,22 @@ async fn embedded_batch_errors_feed_the_error_policy() {
 }
 
 /// Sends a batch of four items to the method at `path`, with a `grpc-timeout`
-/// that ends the request while its third item runs. The two items that ended
-/// must still count for the spam policy, one request each, so that at a
-/// threshold of two the next request of the client is refused.
-async fn assert_the_items_that_ended_accrue_spam(
+/// that ends the request while its item number `running_item`, counted from 0,
+/// runs. Each item that ended and the running item count for the spam policy,
+/// one request each. The threshold is one above that count, so the next request
+/// of the client is served and the request after it is refused. One charge
+/// fewer would serve both requests, and one charge more would refuse both.
+async fn assert_each_item_that_ran_before_a_batch_is_cut_short_accrues_spam(
     reader: MockGrpcStateReader,
     path: &str,
     batch_of_four: &impl prost::Message,
+    running_item: usize,
 ) {
+    let charges = running_item as u64 + 1;
     let (open_gate, gate) = mpsc::channel();
     let traffic_controller = Arc::new(TrafficController::init_for_test(PolicyConfig {
         connection_blocklist_ttl_sec: 120,
-        spam_policy_type: PolicyType::TestNConnIP(2),
+        spam_policy_type: PolicyType::TestNConnIP(charges + 1),
         // Error policy off, so any block is attributable to the spam policy.
         error_policy_type: PolicyType::NoOp,
         // Count every tally deterministically.
@@ -438,11 +448,11 @@ async fn assert_the_items_that_ended_accrue_spam(
     let (handle, _reader) = start_test_server_with_traffic_controller(
         Arc::new(reader),
         traffic_controller,
-        Some(Arc::new(GatedExecutor::new(2, gate))),
+        Some(Arc::new(GatedExecutor::new(running_item, gate))),
         ClientIdSource::SocketAddr,
     )
     .await;
-    let client = TransactionExecutionServiceClient::new(connect(&handle).await);
+    let mut client = TransactionExecutionServiceClient::new(connect(&handle).await);
 
     assert_eq!(
         call_with_grpc_timeout(
@@ -454,6 +464,10 @@ async fn assert_the_items_that_ended_accrue_spam(
         .await,
         Code::DeadlineExceeded
     );
+    client
+        .simulate_transactions(simulate_request(1))
+        .await
+        .expect("the batch must be charged once for each item that ran, not more");
     assert_client_blocked(1, || {
         let mut client = client.clone();
         async move { client.simulate_transactions(simulate_request(1)).await }
@@ -463,24 +477,105 @@ async fn assert_the_items_that_ended_accrue_spam(
     drop(open_gate);
 }
 
+/// The request ends while its third item runs: the two items that ended and
+/// the running one count.
 #[tokio::test]
-async fn the_items_that_ended_before_a_simulation_batch_is_cut_short_accrue_spam() {
-    assert_the_items_that_ended_accrue_spam(
+async fn the_items_that_ran_before_a_simulation_batch_is_cut_short_accrue_spam() {
+    assert_each_item_that_ran_before_a_batch_is_cut_short_accrues_spam(
         MockGrpcStateReader::default(),
         SIMULATE_TRANSACTIONS_PATH,
         &simulate_request(4),
+        2,
     )
     .await;
 }
 
 #[tokio::test]
-async fn the_items_that_ended_before_a_view_function_call_batch_is_cut_short_accrue_spam() {
+async fn the_items_that_ran_before_a_view_function_call_batch_is_cut_short_accrue_spam() {
     let (reader, function) = reader_with_view_function();
-    let request = ViewFunctionCallsRequest::default().with_view_function_calls(vec![
-        ViewFunctionCallItem::default().with_fq_function_name(function);
-        4
-    ]);
-    assert_the_items_that_ended_accrue_spam(reader, VIEW_FUNCTION_CALLS_PATH, &request).await;
+    assert_each_item_that_ran_before_a_batch_is_cut_short_accrues_spam(
+        reader,
+        VIEW_FUNCTION_CALLS_PATH,
+        &view_function_calls_batch(&function, 4),
+        2,
+    )
+    .await;
+}
+
+/// The request ends while its first item runs: the request counts once, not
+/// once for the item and once more for the request.
+#[tokio::test]
+async fn a_simulation_batch_cut_short_in_its_first_item_accrues_spam_once() {
+    assert_each_item_that_ran_before_a_batch_is_cut_short_accrues_spam(
+        MockGrpcStateReader::default(),
+        SIMULATE_TRANSACTIONS_PATH,
+        &simulate_request(4),
+        0,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_view_function_call_batch_cut_short_in_its_first_item_accrues_spam_once() {
+    let (reader, function) = reader_with_view_function();
+    assert_each_item_that_ran_before_a_batch_is_cut_short_accrues_spam(
+        reader,
+        VIEW_FUNCTION_CALLS_PATH,
+        &view_function_calls_batch(&function, 4),
+        0,
+    )
+    .await;
+}
+
+/// As above, for a batch of simulations that the client resets while its
+/// third item runs: the two items that ended and the running one count, so a
+/// threshold of three blocks the client.
+#[tokio::test]
+async fn the_items_that_ran_before_the_client_resets_a_simulation_batch_accrue_spam() {
+    let traffic_controller = Arc::new(TrafficController::init_for_test(PolicyConfig {
+        connection_blocklist_ttl_sec: 120,
+        spam_policy_type: PolicyType::TestNConnIP(3),
+        // Error policy off, so any block is attributable to the spam policy.
+        error_policy_type: PolicyType::NoOp,
+        // Count every tally deterministically.
+        spam_sample_rate: Weight::one(),
+        dry_run: false,
+        ..Default::default()
+    }));
+    let (open_gate, gate) = mpsc::channel();
+    let executor = Arc::new(GatedExecutor::new(2, gate));
+    let (handle, _reader) = start_test_server_with_traffic_controller(
+        Arc::new(MockGrpcStateReader::default()),
+        traffic_controller.clone(),
+        Some(executor.clone()),
+        ClientIdSource::SocketAddr,
+    )
+    .await;
+    // Kept open, so the call's stream is reset while the connection stays up.
+    let channel = connect(&handle).await;
+    let mut client = TransactionExecutionServiceClient::new(channel.clone());
+    let call = tokio::spawn(async move { client.simulate_transactions(simulate_request(4)).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while executor.simulations.load(Ordering::Relaxed) < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the third simulation must start");
+
+    call.abort();
+
+    let client = Some(IpAddr::from([127, 0, 0, 1]));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while traffic_controller.check(&client, &None) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the running item must be tallied when the client resets the call");
+    // Ends the simulation that still waits.
+    drop(open_gate);
+    drop(channel);
 }
 
 /// A batch that the handler rejects as a whole, here an empty one, is tallied

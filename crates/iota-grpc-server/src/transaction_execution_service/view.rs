@@ -80,6 +80,7 @@ pub async fn view_function_calls(
 
     let mut call_results = Vec::with_capacity(request.view_function_calls.len());
     for item in &request.view_function_calls {
+        let item_tally = tally_handle.map(TallyHandle::start_item_tally);
         let result = match view_function_call(
             reader,
             executor,
@@ -95,10 +96,11 @@ pub async fn view_function_calls(
         };
         // Each item is invisible to the transport-level traffic control: tally
         // each one as it ends, so that a batch is charged per item, its per-item
-        // errors feed the error policy, and the items that ended count also when
-        // the request is cut short.
-        if let Some(tally_handle) = tally_handle {
-            tally_handle.tally_item(match &result.result {
+        // errors feed the error policy, and the items that ran count also when
+        // the request is cut short. A request cut short drops `item_tally`,
+        // which tallies the running item.
+        if let Some(item_tally) = item_tally {
+            item_tally.tally(match &result.result {
                 Some(super::view_function_call_result::Result::Error(error)) => {
                     Code::from(error.code)
                 }
