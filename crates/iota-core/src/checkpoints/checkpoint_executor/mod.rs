@@ -306,6 +306,9 @@ impl CheckpointExecutor {
         self.metrics
             .checkpoint_exec_epoch
             .set(self.epoch_store.epoch() as i64);
+        // The totals start empty in every epoch, and the hostnames are those
+        // of the epoch's committee.
+        self.metrics.attestation_certified_totals.reset();
 
         let Some(next_to_schedule) = self.get_next_to_schedule() else {
             return StopReason::EpochComplete;
@@ -610,6 +613,7 @@ impl CheckpointExecutor {
         // Keep this after the index commit: `wait_for_checkpoint_inclusion`
         // reads this bump as "the checkpoint is indexed".
         self.bump_highest_executed_checkpoint(&ckpt_state.data.checkpoint);
+        self.report_certified_attestation_totals(&ckpt_state.data);
         self.state
             .record_executed_for_object_retention(ckpt_state.data.checkpoint.sequence_number());
 
@@ -1479,6 +1483,29 @@ impl CheckpointExecutor {
             .last_executed_checkpoint_timestamp_ms
             .set(checkpoint.timestamp_ms as i64);
         checkpoint.report_checkpoint_age(&self.metrics.last_executed_checkpoint_age);
+    }
+
+    /// Sets `attestation_certified_totals` to the attestation totals that the
+    /// checkpoint of `data` certifies.
+    fn report_certified_attestation_totals(&self, data: &CheckpointExecutionData) {
+        let Some(totals) = data
+            .version_specific_data
+            .as_ref()
+            .and_then(CheckpointVersionSpecificData::attestation_totals)
+        else {
+            return;
+        };
+        for (&attestor, &units_squared) in &totals.refuted_units_squared {
+            let hostname = self
+                .epoch_store
+                .hostname_by_authority_index(u32::from(attestor));
+            if let Some(hostname) = hostname {
+                self.metrics
+                    .attestation_certified_totals
+                    .with_label_values(&[hostname])
+                    .set(i64::try_from(units_squared).unwrap_or(i64::MAX));
+            }
+        }
     }
 
     /// Send the finished checkpoint to the checkpoint data channel, if set.

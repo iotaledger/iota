@@ -416,6 +416,15 @@ pub struct AuthorityMetrics {
     /// hostname and by whether the gas owner was charged. A transaction this
     /// validator executes from a checkpoint is not counted.
     pub(crate) cancelled_attested_transactions: IntCounterVec,
+    /// Number of verdicts on the attestations of the transactions this node
+    /// executed, by attestor's hostname and by verdict: the verdict the node
+    /// reached itself, or the certified one for a transaction it executed
+    /// from a checkpoint. A `Valid` verdict is not certified, so it is not
+    /// counted for a transaction executed from a checkpoint.
+    pub(crate) attestation_verdicts_total: IntCounterVec,
+    /// Sum of the units of the `Refuted` verdicts that
+    /// `attestation_verdicts_total` counts, by attestor's hostname.
+    pub(crate) attestation_refuted_units: IntCounterVec,
     /// Number of user transactions dropped during a consensus commit by
     /// post-consensus load shedding, i.e. probabilistically rejected at the
     /// quorum `consensus_handler_load_shedding_percentage` rate.
@@ -1013,6 +1022,20 @@ impl AuthorityMetrics {
                 registry;
                 MetricLevel::Warn,
             ).unwrap(),
+            attestation_verdicts_total: register_int_counter_vec_with_registry!(
+                "attestation_verdicts_total",
+                "Number of verdicts on the attestations of executed transactions, by attestor's hostname and by verdict. A valid verdict is not counted for a transaction executed from a checkpoint.",
+                &["authority", "verdict"],
+                registry;
+                MetricLevel::Warn,
+            ).unwrap(),
+            attestation_refuted_units: register_int_counter_vec_with_registry!(
+                "attestation_refuted_units",
+                "Sum of the units of the refuted verdicts that attestation_verdicts_total counts, by attestor's hostname",
+                &["authority"],
+                registry;
+                MetricLevel::Warn,
+            ).unwrap(),
             consensus_handler_load_shedding_dropped_transactions: register_int_counter_with_registry!(
                 "consensus_handler_load_shedding_dropped_transactions",
                 "Number of user transactions dropped by post-consensus load shedding, based on the quorum load shedding percentage",
@@ -1089,6 +1112,8 @@ impl AuthorityMetrics {
         self.invalid_misbehavior_reports_by_authority.reset();
         self.consensus_committed_user_transactions.reset();
         self.cancelled_attested_transactions.reset();
+        self.attestation_verdicts_total.reset();
+        self.attestation_refuted_units.reset();
     }
 }
 
@@ -2599,19 +2624,8 @@ impl AuthorityState {
         ) = (&attestation_record, effects.status())
         {
             // The attestor is an authority index, which does not name the same
-            // validator across epochs. `committee_validators()` is not in that
-            // order, so the validator is found by its name.
-            let hostname = epoch_store
-                .committee()
-                .authority_by_index(u32::from(record.attestor))
-                .and_then(|name| {
-                    epoch_store
-                        .epoch_start_state()
-                        .committee_validators()
-                        .iter()
-                        .find(|validator| validator.authority_name() == *name)
-                })
-                .map(|validator| validator.hostname.as_str());
+            // validator across epochs.
+            let hostname = epoch_store.hostname_by_authority_index(u32::from(record.attestor));
             let charged = effects.gas_cost_summary().gas_used() > 0;
             if let Some(hostname) = hostname {
                 self.metrics
@@ -2707,8 +2721,42 @@ impl AuthorityState {
         }
 
         self.update_metrics(transaction, input_object_count, shared_object_count);
+        if let Some(record) = &attestation_record {
+            self.count_attestation_verdict(record, epoch_store);
+        }
 
         Ok(())
+    }
+
+    /// Counts the verdict of `record` in `attestation_verdicts_total` and, for
+    /// a `Refuted` verdict, its units in `attestation_refuted_units`.
+    fn count_attestation_verdict(
+        &self,
+        record: &AttestationRecord,
+        epoch_store: &AuthorityPerEpochStore,
+    ) {
+        // The attestor is an authority index, which does not name the same
+        // validator across epochs.
+        let Some(hostname) = epoch_store.hostname_by_authority_index(u32::from(record.attestor))
+        else {
+            return;
+        };
+        let verdict = match record.verdict {
+            AttestationVerdict::Valid => "valid",
+            AttestationVerdict::Inaccurate => "inaccurate",
+            AttestationVerdict::Refuted { .. } => "refuted",
+            AttestationVerdict::Undecided => "undecided",
+        };
+        self.metrics
+            .attestation_verdicts_total
+            .with_label_values(&[hostname, verdict])
+            .inc();
+        if let AttestationVerdict::Refuted { units } = record.verdict {
+            self.metrics
+                .attestation_refuted_units
+                .with_label_values(&[hostname])
+                .inc_by(units);
+        }
     }
 
     fn update_metrics(
@@ -4029,11 +4077,13 @@ impl AuthorityState {
                 .epoch_start_state()
                 .protocol_version(),
         );
-        self.metrics.reset_on_reconfigure();
         self.committee_store.insert_new_committee(&new_committee)?;
 
         // Wait until no transactions are being executed.
         let mut execution_lock = self.execution_lock_for_reconfiguration().await;
+        // Not before the lock: a transaction of the old epoch counts its
+        // attestation verdict while it holds the lock for reading.
+        self.metrics.reset_on_reconfigure();
 
         // Terminate all epoch-specific tasks (those started with within_alive_epoch).
         cur_epoch_store.epoch_terminated().await;

@@ -1919,6 +1919,20 @@ impl AuthorityPerEpochStore {
         &self.committee
     }
 
+    /// Returns the hostname of the validator at `authority_index` in this
+    /// epoch's committee, or `None` when the committee has no such member.
+    pub(crate) fn hostname_by_authority_index(&self, authority_index: u32) -> Option<&str> {
+        // `committee_validators()` is not in authority index order, so the
+        // validator is found by its name.
+        let name = self.committee.authority_by_index(authority_index)?;
+
+        self.epoch_start_state()
+            .committee_validators()
+            .iter()
+            .find(|validator| validator.authority_name() == *name)
+            .map(|validator| validator.hostname.as_str())
+    }
+
     /// Returns the scores in committee member index order, which is how
     /// `validator_set::advance_epoch()` reads the scores vector of the
     /// change-epoch transaction: the entry at position `p` is the score of

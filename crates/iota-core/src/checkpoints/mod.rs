@@ -2483,9 +2483,17 @@ impl CheckpointBuilder {
                         &mut signatures,
                         &mut attestations,
                         sequence_number,
-                        scores,
+                        scores.clone(),
                     )
                     .await?;
+                // Reported only for a transaction that was created and that
+                // carries the scores, which only `ChangeEpochV4` does.
+                let protocol_config = self.epoch_store.protocol_config();
+                if protocol_config.select_committee_from_eligible_validators()
+                    && protocol_config.pass_validator_scores_to_advance_epoch()
+                {
+                    self.report_advance_epoch_scores(&scores);
+                }
 
                 // The system epoch info event can be `None` in case if the `advance_epoch`
                 // Move function call failed and was executed in the safe mode.
@@ -2654,6 +2662,25 @@ impl CheckpointBuilder {
             .and_then(|data| data.attestation_totals().cloned())
             .unwrap_or_default()
             .with_records(attestations)
+    }
+
+    /// Sets `advance_epoch_scores` to `scores`, which hold the score of each
+    /// member of this epoch's committee, by authority index.
+    fn report_advance_epoch_scores(&self, scores: &[u64]) {
+        // The gauge still holds the scores of the epoch change before this
+        // one, also for validators that have left the committee since.
+        self.metrics.advance_epoch_scores.reset();
+        for (authority_index, &score) in (0u32..).zip(scores) {
+            let hostname = self
+                .epoch_store
+                .hostname_by_authority_index(authority_index);
+            if let Some(hostname) = hostname {
+                self.metrics
+                    .advance_epoch_scores
+                    .with_label_values(&[hostname])
+                    .set(i64::try_from(score).unwrap_or(i64::MAX));
+            }
+        }
     }
 
     fn get_epoch_total_gas_cost(

@@ -23,6 +23,10 @@ pub struct CheckpointMetrics {
     pub last_skipped_checkpoint_signature_submission: IntGauge,
     pub last_ignored_checkpoint_signature_received: IntGauge,
     pub highest_accumulated_epoch: IntGauge,
+    /// The validator scores that this node passed to the last change-epoch
+    /// transaction it created, after the cut for refuted attestations, by
+    /// validator's hostname.
+    pub advance_epoch_scores: IntGaugeVec,
     pub checkpoint_creation_latency: Histogram,
     pub commits_per_checkpoint: Histogram,
     pub remote_checkpoint_forks: IntCounter,
@@ -119,6 +123,14 @@ impl CheckpointMetrics {
                 "highest_accumulated_epoch",
                 "Highest accumulated epoch",
                 registry
+            )
+            .unwrap(),
+            advance_epoch_scores: register_int_gauge_vec_with_registry!(
+                "advance_epoch_scores",
+                "Validator scores passed to the last change-epoch transaction this node created, after the cut for refuted attestations, by validator's hostname",
+                &["authority"],
+                registry;
+                MetricLevel::Warn,
             )
             .unwrap(),
             checkpoint_creation_latency: register_histogram_with_registry!(
