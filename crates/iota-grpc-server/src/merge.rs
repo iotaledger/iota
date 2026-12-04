@@ -2,6 +2,8 @@
 // Modifications Copyright (c) 2026 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use iota_grpc_types::{
     field::FieldMaskTree,
     v1::{
@@ -19,7 +21,12 @@ use iota_grpc_types::{
 use iota_protocol_config::ProtocolConfig as IotaProtocolConfig;
 use iota_types::iota_sdk_types_conversions::SdkTypeConversionError;
 
-use crate::{error::RpcError, validation::object_id_proto};
+use crate::{
+    GrpcReader,
+    error::RpcError,
+    utils::{mask_names_field, render_json, render_json_with_layout},
+    validation::object_id_proto,
+};
 
 pub trait Merge<T> {
     type Error;
@@ -323,24 +330,87 @@ impl Merge<&Object> for Object {
     }
 }
 
-impl Merge<Option<Vec<iota_types::object::Object>>> for Objects {
-    type Error = RpcError;
+/// Builds an [`Object`] proto and, when the read mask names `json` explicitly,
+/// renders it from the object's Move contents.
+///
+/// Rendering `json` needs Move type-layout resolution via the reader, so it is
+/// gated with [`mask_names_field`]: a bare parent or `*` wildcard does not pull
+/// it in. Packages have no Move contents and never get a `json`.
+pub(crate) fn merge_object(
+    source: iota_types::object::Object,
+    reader: &Arc<GrpcReader>,
+    max_json_move_value_size: usize,
+    mask: &FieldMaskTree,
+) -> Result<Object, RpcError> {
+    merge_object_with_layout(source, reader, max_json_move_value_size, mask, None)
+}
 
-    fn merge(
-        &mut self,
-        source: Option<Vec<iota_types::object::Object>>,
-        mask: &FieldMaskTree,
-    ) -> Result<(), Self::Error> {
-        // Use mask directly — Objects is a transparent wrapper
-        if let Some(objects) = source {
-            self.objects = objects
-                .into_iter()
-                .map(|obj| Object::merge_from(obj, mask))
-                .collect::<Result<Vec<_>, _>>()?;
+/// Like [`merge_object`], but renders `json` from an already-resolved Move type
+/// layout instead of resolving it again through the reader.
+///
+/// `layout`, when `Some`, must be the layout of `source`'s own type. Pass `None`
+/// to resolve it on demand, which is what [`merge_object`] does. A caller that
+/// has already resolved the layout for another reason (e.g. to decode the
+/// object's fields) passes it here so the same type is not resolved twice.
+pub(crate) fn merge_object_with_layout(
+    source: iota_types::object::Object,
+    reader: &Arc<GrpcReader>,
+    max_json_move_value_size: usize,
+    mask: &FieldMaskTree,
+    layout: Option<&move_core_types::annotated_value::MoveTypeLayout>,
+) -> Result<Object, RpcError> {
+    let sdk_object: iota_sdk_types::Object =
+        source.try_into().map_err(|e: SdkTypeConversionError| {
+            RpcError::from(e).with_context("failed to convert object")
+        })?;
+
+    let mut object = Object::default();
+    object.merge(&sdk_object, mask)?;
+
+    if mask_names_field(mask, Object::JSON_FIELD.name) {
+        if let iota_sdk_types::ObjectData::Struct(move_struct) = sdk_object.data() {
+            object.json = match layout {
+                Some(layout) => render_json_with_layout(
+                    max_json_move_value_size,
+                    layout,
+                    move_struct.contents(),
+                ),
+                None => render_json(
+                    reader.clone(),
+                    max_json_move_value_size,
+                    &move_struct.type_tag(),
+                    move_struct.contents(),
+                ),
+            };
         }
-
-        Ok(())
     }
+
+    Ok(object)
+}
+
+/// Builds a proto [`Objects`] from owned objects, rendering each through
+/// [`merge_object`] so their object fields are populated the same way as a
+/// direct object read, including any server-rendered field a reader-less
+/// conversion cannot produce.
+///
+/// The transaction and checkpoint paths hold their objects as
+/// `iota_types::object::Object` and carry the reader needed to resolve them,
+/// so they render here instead of through a reader-less conversion that could
+/// only fill `reference`/`bcs`.
+pub(crate) fn merge_objects(
+    source: Option<Vec<iota_types::object::Object>>,
+    reader: &Arc<GrpcReader>,
+    max_json_move_value_size: usize,
+    mask: &FieldMaskTree,
+) -> Result<Objects, RpcError> {
+    let mut objects = Objects::default();
+    if let Some(source) = source {
+        objects.objects = source
+            .into_iter()
+            .map(|obj| merge_object(obj, reader, max_json_move_value_size, mask))
+            .collect::<Result<Vec<_>, _>>()?;
+    }
+    Ok(objects)
 }
 
 impl Merge<&Objects> for Objects {
