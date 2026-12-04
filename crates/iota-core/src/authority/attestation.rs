@@ -369,8 +369,10 @@ impl AuthorityState {
     /// (owner, coin type, balance), the transaction's own inputs and their
     /// union. It also checks the receiving objects the reader loaded, as
     /// admission does; execution does not, since the Move runtime resolves
-    /// receives. The publish verifier and the account object stay at
-    /// execution, where a failure produces failure effects.
+    /// receives. With `meter_packages_of_attested_transactions`, it also
+    /// meters the packages the transaction publishes with
+    /// `verifier_limits_source`, as the unattested check does. The account
+    /// object stays at execution, where a failure produces failure effects.
     pub(crate) fn check_attested_transaction_inputs_at_commit(
         &self,
         protocol_config: &ProtocolConfig,
@@ -380,6 +382,7 @@ impl AuthorityState {
         tx_receiving_objects: &ReceivingObjects,
         move_authenticators: &[&MoveAuthenticator],
         per_authenticator_inputs: Vec<(InputObjects, ObjectReadResult)>,
+        verifier_limits_source: iota_transaction_checks::VerifierLimitsSource<'_>,
     ) -> IotaResult<(CheckedInputObjects, Vec<CheckedInputObjects>)> {
         // Execution meters authentication against `max_auth_gas` only when
         // there is something to authenticate.
@@ -402,6 +405,15 @@ impl AuthorityState {
                 protocol_config,
                 reference_gas_price,
             )?;
+        // Last: the verifier is the most expensive check.
+        if protocol_config.meter_packages_of_attested_transactions() {
+            iota_transaction_checks::check_non_system_packages_to_be_published(
+                tx,
+                protocol_config,
+                &self.metrics.bytecode_verifier_metrics,
+                verifier_limits_source,
+            )?;
+        }
         Ok((tx_checked_input_objects, per_authenticator_checked_inputs))
     }
 

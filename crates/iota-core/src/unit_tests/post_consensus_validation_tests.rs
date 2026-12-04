@@ -10525,6 +10525,49 @@ async fn post_consensus_validation_meters_packages_with_protocol_limits() {
     assert_eq!(locks.len(), 1, "only the gas coin is locked");
 }
 
+/// Post-consensus validation meters the packages an attested transaction
+/// publishes with the protocol config's limits, and drops the transaction when
+/// they are exceeded.
+#[tokio::test]
+async fn attested_tx_with_package_over_the_verifier_limits_is_dropped() {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_enable_pcool_flow_for_testing(true);
+        config.set_enable_validator_attestation_for_testing(true);
+        config.set_checkpoint_summary_version_specific_data_for_testing(2);
+        // One tick fails the first function the verifier meters.
+        config.set_max_verifier_meter_ticks_per_function_for_testing(1);
+        config
+    });
+    let authority = TestAuthorityBuilder::new().build().await;
+    let (sender, sender_key): (Address, AccountPrivateKey) = get_key_pair();
+    let gas_id = ObjectId::random();
+    authority.insert_genesis_object(Object::with_id_owner_for_testing(gas_id, sender));
+    let gas_ref = authority.get_object(&gas_id).unwrap().object_ref();
+    let rgp = authority.reference_gas_price_for_testing().unwrap();
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/unit_tests/data/object_basics");
+    let tx = to_sender_signed_transaction(
+        TestTransactionBuilder::new(sender, gas_ref, rgp)
+            .publish(path)
+            .build(),
+        &sender_key,
+    );
+    let digest = *tx.digest();
+    let consensus_tx =
+        attested_by_block_author(tx, authority.epoch_store_for_testing().protocol_config());
+
+    let error = dropped_by_consensus_handler(&authority, consensus_tx, digest).await;
+
+    assert!(
+        matches!(
+            error,
+            IotaError::UserInput {
+                error: UserInputError::PackageVerificationTimedout { .. }
+            }
+        ),
+        "expected the verifier's error, got {error:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // P-COOL post-consensus validation waits for the horizon to be fully executed
 //
