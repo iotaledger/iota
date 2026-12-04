@@ -138,10 +138,9 @@ impl grpc_tx_service::transaction_execution_service_server::TransactionExecution
     }
 }
 
-// === Shared helpers for execute and simulate ===
+// === Shared helpers for execute, simulate and view ===
 
-/// Simulates `transaction` on the blocking thread pool, as a simulation can
-/// run long enough to stall the requests that share a serving thread with it.
+/// Simulates `transaction` on the blocking thread pool, in the current span.
 /// When the returned future is dropped, a simulation that waits for a thread
 /// of the pool does not start. A running simulation runs to its end.
 async fn run_simulation(
@@ -152,6 +151,8 @@ async fn run_simulation(
     let executor = executor.clone();
     // A thread of the pool does not inherit the span of the request.
     let span = tracing::Span::current();
+    // Off the serving threads, as a simulation can run long enough to stall the
+    // requests that share a serving thread with it.
     let simulation_task = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
         span.in_scope(|| executor.simulate_transaction(transaction, checks))
     }));

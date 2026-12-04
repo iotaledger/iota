@@ -43,6 +43,10 @@ use crate::{
 /// one does not abort the rest. Results are returned in the same order as the
 /// input.
 ///
+/// Each item is tallied on `tally_handle` as it ends, with its status code. An
+/// item that still runs when the request is cut short is tallied with
+/// `Code::Ok`.
+///
 /// ## Available Read Mask Fields
 ///
 /// The `simulate_transactions` function supports the following `read_mask`

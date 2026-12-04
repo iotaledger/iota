@@ -14,11 +14,12 @@
 //! would count as a single request regardless of how many items it carries.
 //! Handlers report each item through the [`TallyHandle`] request extension: an
 //! item counts as one request for the spam policy, and a per-item client error
-//! additionally feeds the error policy. The execute handler reports its items
-//! once the response is built. The simulate and view handlers tally each item
-//! as it ends. Streaming handlers tally each item as its response stream is
-//! consumed, and call [`TallyHandle::mark_accounted`] up front so the layer
-//! still skips its default per-request tally.
+//! additionally feeds the error policy. A handler tallies its items in one of
+//! two ways. It tallies them before it returns, which also makes the layer
+//! skip its default per-request tally. Or it tallies them after it returns, as
+//! its response stream is consumed: it then calls
+//! [`TallyHandle::mark_accounted`] up front, so the layer still skips that
+//! tally.
 //!
 //! [check]: iota_traffic_controller::TrafficController::check
 //! [tally]: iota_traffic_controller::TrafficController::tally

@@ -59,6 +59,10 @@ use crate::{
 /// - `error` — the server rejected the call before running it (not a `#[view]` function, unknown
 ///   package/module/function, or an argument that could not be resolved).
 ///
+/// Each call is tallied on `tally_handle` as it ends, with its status code. A
+/// call that still runs when the request is cut short is tallied with
+/// `Code::Ok`.
+///
 /// The request's `read_mask` selects which fields of each result to populate,
 /// defaulting to [`VIEW_FUNCTION_CALLS_READ_MASK`].
 #[tracing::instrument(skip_all, fields(batch_size = request.view_function_calls.len()))]
