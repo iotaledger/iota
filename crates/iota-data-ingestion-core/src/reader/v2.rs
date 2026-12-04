@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    iter::Peekable,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::Arc,
@@ -20,7 +21,7 @@ use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
 use tap::Pipe;
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{Mutex, mpsc, watch},
     task::JoinHandle,
     time::timeout,
 };
@@ -33,7 +34,10 @@ use crate::{
     IngestionError, IngestionResult, MAX_CHECKPOINTS_IN_PROGRESS,
     config::CheckpointReaderConfigExt,
     create_remote_store_client,
-    history::reader::{HistoricalReader, HistoricalReaderConfig},
+    history::{
+        manifest::FileMetadata,
+        reader::{HistoricalReader, HistoricalReaderConfig},
+    },
     reader::{
         ReaderOptions,
         common::DataLimiter,
@@ -208,6 +212,16 @@ struct CheckpointReaderActor {
     data_limiter: DataLimiter,
     /// Filter applied to transactions within a checkpoint.
     fullnode_transaction_filter: Option<TransactionFilter>,
+    /// Downloaded historical file that has not been relayed completely.
+    in_flight_historical: Option<Mutex<HistoricalFile>>,
+}
+
+/// A downloaded historical checkpoint file, with the checkpoints that the reader did not send yet.
+struct HistoricalFile {
+    /// Checkpoints of the file that the reader did not send yet.
+    checkpoints: Peekable<Box<dyn Iterator<Item = CheckpointData> + Send>>,
+    /// Metadata of the file from the manifest.
+    metadata: FileMetadata,
 }
 
 impl LocalRead for CheckpointReaderActor {
@@ -234,12 +248,89 @@ impl CheckpointReaderActor {
         self.remote_store.is_some() && checkpoints.is_empty()
     }
 
+    /// Verifies that the current checkpoint number in the reader
+    /// matches the next checkpoint number from the source.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the two values don't match.
+    fn verify_current_checkpoint_number(&self, next_from_source: u64) -> IngestionResult<()> {
+        if next_from_source != self.current_checkpoint_number {
+            return Err(IngestionError::Verification(format!(
+                "expected checkpoint {}, the remote source sent {next_from_source}",
+                self.current_checkpoint_number
+            )));
+        }
+        Ok(())
+    }
+
+    /// Sends the checkpoints of a historical file to the channel, from the current checkpoint
+    /// number to the end of the file.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file does not give the checkpoint that the reader expects next, or if the
+    /// capacity is full. Also fails if a checkpoint cannot go to the channel, or if the file ends
+    /// before the last checkpoint in its metadata.
+    ///
+    /// After a failure, `file` keeps the checkpoints that the reader did not send. The exception
+    /// is a checkpoint that cannot go to the channel.
+    async fn relay_historical_file(&mut self, file: &mut HistoricalFile) -> IngestionResult<()> {
+        let HistoricalFile {
+            checkpoints,
+            metadata,
+        } = file;
+        while checkpoints
+            .next_if(|checkpoint| {
+                checkpoint.checkpoint_summary.sequence_number < self.current_checkpoint_number
+            })
+            .is_some()
+        {}
+
+        while let Some(checkpoint) = checkpoints.peek() {
+            self.verify_current_checkpoint_number(checkpoint.checkpoint_summary.sequence_number)?;
+            let Some(checkpoint) =
+                checkpoints.next_if(|_| !self.exceeds_capacity(self.current_checkpoint_number))
+            else {
+                return Err(IngestionError::MaxCheckpointsCapacityReached);
+            };
+            let size = bcs::serialized_size(&checkpoint)?;
+            self.data_limiter.add(&checkpoint, size);
+            self.send_checkpoint_to_channel(Arc::new(checkpoint))
+                .await?;
+        }
+
+        if self.current_checkpoint_number != metadata.checkpoint_seq_range.end {
+            return Err(IngestionError::HistoryRead(format!(
+                "checkpoint file {} does not end at the last expected checkpoint {}",
+                metadata.file_path(),
+                metadata.checkpoint_seq_range.end.saturating_sub(1),
+            )));
+        }
+        Ok(())
+    }
+
     /// Fetches checkpoints from the historical object store and streams them to
     /// a channel.
+    ///
+    /// If a previous call stopped on full capacity while reading a file, this call
+    /// first sends the rest of that file, and does not download it again.
     async fn relay_from_historical(
         &mut self,
         historical_reader: &HistoricalReader,
     ) -> IngestionResult<()> {
+        if let Some(mut in_flight) = self.in_flight_historical.take() {
+            let file = in_flight.get_mut();
+            // Reading local checkpoint files can move the current checkpoint number
+            // past the end of the file.
+            if self.current_checkpoint_number < file.metadata.checkpoint_seq_range.end {
+                self.relay_historical_file(file).await.inspect_err(|e| {
+                    if matches!(e, IngestionError::MaxCheckpointsCapacityReached) {
+                        self.in_flight_historical = Some(in_flight);
+                    }
+                })?;
+            }
+        }
         // Only sync the manifest when needed to avoid unnecessary network calls.
         // If the requested checkpoint is beyond what's currently available in our
         // cached manifest, we need to refresh it to check for newer checkpoints.
@@ -295,25 +386,20 @@ impl CheckpointReaderActor {
                     metadata.file_path()
                 ))
             })??;
+            let checkpoints: Box<dyn Iterator<Item = CheckpointData> + Send> =
+                Box::new(checkpoints);
+            let mut in_flight = HistoricalFile {
+                checkpoints: checkpoints.peekable(),
+                metadata,
+            };
 
-            for checkpoint in checkpoints {
-                if checkpoint.checkpoint_summary.sequence_number < self.current_checkpoint_number {
-                    continue;
-                }
-                let size = bcs::serialized_size(&checkpoint)?;
-                self.send_remote_checkpoint_with_capacity_check(Arc::new(checkpoint), size)
-                    .await?;
-            }
-
-            if self.current_checkpoint_number != metadata.checkpoint_seq_range.end {
-                return Err(IngestionError::HistoryRead(format!(
-                    "checkpoint file {} is decoded partially and ends before checkpoint {} \
-                     when the last expected checkpoint is {}",
-                    metadata.file_path(),
-                    self.current_checkpoint_number,
-                    metadata.checkpoint_seq_range.end.saturating_sub(1),
-                )));
-            }
+            self.relay_historical_file(&mut in_flight)
+                .await
+                .inspect_err(|e| {
+                    if matches!(e, IngestionError::MaxCheckpointsCapacityReached) {
+                        self.in_flight_historical = Some(Mutex::new(in_flight));
+                    }
+                })?;
         }
 
         Ok(())
@@ -469,12 +555,7 @@ impl CheckpointReaderActor {
         size: usize,
     ) -> IngestionResult<()> {
         let sequence_number = checkpoint.checkpoint_summary.sequence_number;
-        if sequence_number != self.current_checkpoint_number {
-            return Err(IngestionError::Verification(format!(
-                "expected checkpoint {}, the remote source sent {sequence_number}",
-                self.current_checkpoint_number
-            )));
-        }
+        self.verify_current_checkpoint_number(sequence_number)?;
         if self.exceeds_capacity(sequence_number) {
             return Err(IngestionError::MaxCheckpointsCapacityReached);
         }
@@ -627,6 +708,7 @@ impl CheckpointReader {
             data_limiter: DataLimiter::new(config.base.reader_options.data_limit),
             reader_options: config.base.reader_options,
             fullnode_transaction_filter: config.fullnode_transaction_filter,
+            in_flight_historical: None,
         };
 
         let handle = spawn_monitored_task!(reader.run());
