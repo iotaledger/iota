@@ -74,8 +74,8 @@ const TASK_NAME: &str = "backfill";
 ///         historical_url: "https://checkpoints.mainnet.iota.cafe/ingestion/historical".into(),
 ///         live_url: None,
 ///     };
-///     // ingest from the highest checkpoint of the range down to the lowest.
-///     let options = BackfillOptions::default().with_order(IngestionOrder::Descending);
+///     // ingest from the lowest checkpoint of the range up to the highest.
+///     let options = BackfillOptions::default().with_order(IngestionOrder::Ascending);
 ///     let executor =
 ///         BackfillExecutor::new(remote_url, CustomWorker, options, CancellationToken::new())
 ///             .unwrap();

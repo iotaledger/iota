@@ -11,9 +11,9 @@ use crate::{IngestionError, IngestionResult};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IngestionOrder {
     /// From the lowest checkpoint of the range to the highest.
-    #[default]
     Ascending,
     /// From the highest checkpoint of the range to the lowest.
+    #[default]
     Descending,
 }
 
