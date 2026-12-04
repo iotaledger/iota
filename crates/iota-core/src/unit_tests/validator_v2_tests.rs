@@ -1,7 +1,11 @@
 // Copyright (c) 2026 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    num::NonZeroUsize,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use iota_config::node::AuthorityOverloadConfig;
 use iota_protocol_config::ProtocolConfig;
@@ -847,6 +851,61 @@ async fn submission_finding_every_dry_run_taken_is_refused_before_its_signature_
         "expected Submitted, got {update:?}"
     );
     assert_eq!(digest_of(submitted.recv().await.unwrap()), *signed.digest());
+}
+
+/// A validator whose newest executed checkpoint is old refuses a submission
+/// for overload, at no weight, and submits nothing to consensus.
+#[tokio::test]
+async fn submission_is_refused_while_the_newest_executed_checkpoint_is_old() {
+    telemetry_subscribers::init_for_testing();
+    let _guard = enable_attestation();
+
+    let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
+    let (ids, objects) = objects_owned_by(sender, 2);
+    let ten_minutes_ago = SystemTime::now() - Duration::from_secs(600);
+    let network_config =
+        iota_swarm_config::network_config_builder::ConfigBuilder::new_with_temp_dir()
+            .with_chain_start_timestamp_ms(
+                ten_minutes_ago
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis()
+                    .try_into()
+                    .unwrap(),
+            )
+            .build();
+    let state = TestAuthorityBuilder::new()
+        .with_network_config(&network_config, 0)
+        .with_starting_objects(&objects)
+        .insert_genesis_checkpoint()
+        .build()
+        .await;
+    let genesis_checkpoint = state
+        .checkpoint_store
+        .get_checkpoint_by_sequence_number(0)
+        .unwrap()
+        .unwrap();
+    state
+        .checkpoint_store
+        .update_highest_executed_checkpoint(&genesis_checkpoint)
+        .unwrap();
+    let (validator, mut submitted) = TestValidator::from_state(state);
+
+    let transaction = transfer(&validator.state, sender, &sender_key, ids[0], ids[1]);
+    assert_overload_rejection(&validator.submit(transaction).await);
+    assert_eq!(
+        validator
+            .state
+            .metrics
+            .transaction_overload_sources
+            .with_label_values(&["catching_up"])
+            .get(),
+        1
+    );
+    assert!(
+        submitted.try_recv().is_err(),
+        "a refused submission must not reach consensus"
+    );
 }
 
 /// A submission that finds every dry run taken waits for one while the queue
