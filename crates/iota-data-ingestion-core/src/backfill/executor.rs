@@ -103,7 +103,7 @@ impl<W: Worker + 'static> BackfillExecutor<W> {
         options: BackfillOptions,
         token: CancellationToken,
     ) -> IngestionResult<Self> {
-        let source = backfill_source(remote_url, options.download_concurrency)?;
+        let source = backfill_source(remote_url)?;
         Ok(Self::with_source(source, worker, options, token))
     }
 
@@ -123,7 +123,7 @@ impl<W: Worker + 'static> BackfillExecutor<W> {
     where
         R: Reducer<W> + 'static,
     {
-        let source = backfill_source(remote_url, options.download_concurrency)?;
+        let source = backfill_source(remote_url)?;
         Ok(Self::with_source_and_reducer(
             source, worker, options, token, reducer,
         ))

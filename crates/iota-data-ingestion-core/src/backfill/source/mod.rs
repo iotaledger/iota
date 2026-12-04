@@ -29,20 +29,13 @@ pub(crate) trait BackfillSource: Send + Sync {
 }
 
 /// Creates the store a backfill reads from.
-pub(crate) fn backfill_source(
-    remote_url: RemoteUrl,
-    download_concurrency: usize,
-) -> IngestionResult<Box<dyn BackfillSource>> {
+pub(crate) fn backfill_source(remote_url: RemoteUrl) -> IngestionResult<Box<dyn BackfillSource>> {
     match remote_url {
         // The live store only holds the newest checkpoints, which a backfill does not need.
-        RemoteUrl::HybridHistoricalStore { historical_url, .. } => {
-            let download_concurrency =
-                NonZeroUsize::new(download_concurrency).unwrap_or(NonZeroUsize::MIN);
-            Ok(Box::new(HistoricalReader::from_url(
-                historical_url,
-                download_concurrency,
-            )?))
-        }
+        // The backfill downloads one file at a time, so the reader's concurrency is not used.
+        RemoteUrl::HybridHistoricalStore { historical_url, .. } => Ok(Box::new(
+            HistoricalReader::from_url(historical_url, NonZeroUsize::MIN)?,
+        )),
         RemoteUrl::Fullnode(_) => Err(IngestionError::Unsupported(
             "backfill cannot read checkpoints from a fullnode yet".into(),
         )),
