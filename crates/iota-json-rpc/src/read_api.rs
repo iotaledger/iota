@@ -1045,9 +1045,6 @@ pub enum ObjectDisplayError {
     #[error(transparent)]
     Deserialization(#[from] IotaError),
 
-    #[error("Failed to deserialize 'VersionUpdatedEvent': {0}")]
-    Bcs(#[from] bcs::Error),
-
     #[error(transparent)]
     StateRead(#[from] StateReadError),
 }
@@ -1107,8 +1104,7 @@ async fn get_display_fields(
             error: None,
         });
     };
-    // The Display template comes from the shared RPC index (a point lookup by
-    // type), so no event scan is needed.
+    // The Display template is a point lookup by type in the shared RPC index.
     if let Some(fields) = state.get_display_fields(&object_type)? {
         let fields = VecMap::new(
             fields
