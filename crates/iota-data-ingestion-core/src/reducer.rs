@@ -123,8 +123,13 @@ pub trait Reducer<Mapper: Worker>: Send + Sync {
     ///
     /// - **`next_item = None`**: the current chunk from the upstream stream has been fully consumed
     ///   and there are no more messages to add in this iteration (the stream itself may still
-    ///   produce more chunks later). Returning `true` flushes the partial batch. Returning `false`
-    ///   leaves the batch in memory until the next chunk arrives.
+    ///   produce more chunks later) or the stream has ended. Returning `true` flushes the partial
+    ///   batch. Returning `false` leaves the batch in memory until the next chunk arrives.
+    ///
+    /// # NOTE
+    ///
+    /// Return `true` on `None`, or the run might halt in certain conditions. An uncommitted batch
+    /// is not reported as progress and is lost on shutdown.
     ///
     /// # Default Implementation
     ///
