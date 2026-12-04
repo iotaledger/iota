@@ -3,16 +3,12 @@
 
 use std::{ops::RangeInclusive, sync::Arc};
 
-use backoff::backoff::Backoff;
-use futures::{TryFutureExt, TryStreamExt, stream::BoxStream};
+use futures::{TryFutureExt, TryStreamExt};
 use iota_metrics::spawn_monitored_task;
 use iota_types::{
     full_checkpoint_content::CheckpointData, messages_checkpoint::CheckpointSequenceNumber,
 };
-use tokio::{
-    sync::mpsc,
-    time::{sleep, timeout},
-};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
@@ -24,7 +20,6 @@ use crate::{
         source::{BackfillSource, backfill_source},
     },
     reader::v2::RemoteUrl,
-    util::reset_backoff,
     worker_pool::WorkerPoolStatus,
 };
 
@@ -237,7 +232,7 @@ impl<W: Worker + 'static> BackfillExecutor<W> {
                         }
                     }
                 }
-                checkpoint = Self::next_checkpoint_with_retry(&options, &mut checkpoints),
+                checkpoint = checkpoints.try_next(),
                     if !token.is_cancelled()
                         && !expected.is_finished()
                         && sent - processed < MAX_CHECKPOINTS_IN_PROGRESS as u64 =>
@@ -295,24 +290,5 @@ impl<W: Worker + 'static> BackfillExecutor<W> {
         expected.verify_next(checkpoint.checkpoint_summary.sequence_number)?;
         let _ = checkpoint_sender.send(Arc::new(checkpoint)).await;
         Ok(())
-    }
-
-    /// Returns the next checkpoint of the store, or `None` when the stream ended.
-    async fn next_checkpoint_with_retry(
-        options: &BackfillOptions,
-        checkpoints: &mut BoxStream<'_, IngestionResult<CheckpointData>>,
-    ) -> IngestionResult<Option<CheckpointData>> {
-        let mut backoff = reset_backoff(&options.backoff);
-        loop {
-            let Ok(next_checkpoint) = timeout(options.timeout, checkpoints.try_next()).await else {
-                // The store was too slow, so wait and ask again while the backoff allows.
-                let Some(wait) = backoff.next_backoff() else {
-                    return Err(IngestionError::CheckpointNotAvailableYet);
-                };
-                sleep(wait).await;
-                continue;
-            };
-            return next_checkpoint;
-        }
     }
 }
