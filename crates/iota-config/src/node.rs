@@ -1860,7 +1860,7 @@ mod tests {
     use iota_sdk_crypto::simple::SimpleKeypair;
     use iota_types::{
         crypto::{AuthorityKeyPair, NetworkPrivateKey, get_key_pair_from_rng},
-        traffic_control::PolicyConfig,
+        traffic_control::{PolicyConfig, PolicyType},
     };
     use rand::{SeedableRng, rngs::StdRng};
     use serde::Serialize;
@@ -2051,6 +2051,132 @@ mod tests {
         assert_eq!(config.num_epochs_to_retain(), None);
         assert_eq!(config.num_epochs_to_retain_for_checkpoints(), None);
         assert_eq!(config.num_epochs_to_retain_for_indexes(), None);
+    }
+
+    /// The node reads its config file as YAML. A misspelled key in
+    /// `policy-config` stops it at start, instead of loading as the default.
+    #[test]
+    fn a_misspelled_policy_config_key_fails_to_load_and_names_it() {
+        let load = |access_rules_key: &str, client_threshold_key: &str| {
+            serde_yaml::from_str::<NodeConfig>(&format!(
+                "{TEMPLATE}\npolicy-config:\n  {access_rules_key}:\n    allow: [\"10.0.0.1\"]\n    \
+                 default: deny\n  spam-policy-type:\n    freq-threshold:\n      \
+                 {client_threshold_key}: 5\n"
+            ))
+        };
+        let policy_config = load("access-rules", "client-threshold")
+            .unwrap()
+            .policy_config
+            .unwrap();
+        assert_eq!(policy_config.access_rules.allow, ["10.0.0.1"]);
+        let PolicyType::FreqThreshold(spam_policy) = policy_config.spam_policy_type else {
+            panic!("the spam policy is freq-threshold");
+        };
+        assert_eq!(spam_policy.client_threshold, 5);
+
+        for (access_rules_key, client_threshold_key, unknown_key) in [
+            ("access_rules", "client-threshold", "access_rules"),
+            ("access-rules", "client_threshold", "client_threshold"),
+        ] {
+            let error = load(access_rules_key, client_threshold_key)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("unknown field `{unknown_key}`")),
+                "{error}"
+            );
+        }
+    }
+
+    /// The `policy-config` that `iota-tool fire-drill` of versions before
+    /// v1.31 saved: the default DoS protection policy with every key, including
+    /// the keys that later versions removed.
+    const POLICY_CONFIG_WITH_REMOVED_KEYS: &str = "policy-config:
+  client-id-source: socket-addr
+  spam-policy-type:
+    freq-threshold:
+      client-threshold: 1000
+      window-size-secs: 5
+      update-interval-secs: 1
+      sketch-capacity: 50000
+      sketch-probability: 0.999
+      sketch-tolerance: 0.2
+  error-policy-type:
+    freq-threshold:
+      client-threshold: 50
+      window-size-secs: 5
+      update-interval-secs: 1
+      sketch-capacity: 50000
+      sketch-probability: 0.999
+      sketch-tolerance: 0.2
+  channel-capacity: 6000
+  spam-sample-rate: 1.0
+  dry-run: true
+";
+
+    /// Tools of earlier versions wrote the keys that later versions removed
+    /// into saved configs, so the node loads them, and a saved config holds
+    /// none of them.
+    #[test]
+    fn a_config_with_the_removed_policy_config_keys_loads_and_saves_without_them() {
+        let config: NodeConfig =
+            serde_yaml::from_str(&format!("{TEMPLATE}\n{POLICY_CONFIG_WITH_REMOVED_KEYS}"))
+                .unwrap();
+        let policy_config = config.policy_config.as_ref().unwrap();
+        assert_eq!(
+            policy_config.removed_keys_present(),
+            [
+                "channel-capacity",
+                "spam-policy-type.freq-threshold.update-interval-secs",
+                "spam-policy-type.freq-threshold.sketch-capacity",
+                "spam-policy-type.freq-threshold.sketch-probability",
+                "spam-policy-type.freq-threshold.sketch-tolerance",
+                "error-policy-type.freq-threshold.update-interval-secs",
+                "error-policy-type.freq-threshold.sketch-capacity",
+                "error-policy-type.freq-threshold.sketch-probability",
+                "error-policy-type.freq-threshold.sketch-tolerance",
+            ]
+        );
+        let PolicyType::FreqThreshold(spam_policy) = &policy_config.spam_policy_type else {
+            panic!("the spam policy is freq-threshold");
+        };
+        assert_eq!(spam_policy.client_threshold, 1000);
+        assert_eq!(spam_policy.burst_secs, 5);
+
+        let saved = serde_yaml::to_string(&config).unwrap();
+        for key in [
+            "channel-capacity",
+            "update-interval-secs",
+            "sketch-capacity",
+            "sketch-probability",
+            "sketch-tolerance",
+        ] {
+            assert!(
+                saved
+                    .lines()
+                    .all(|line| !line.trim_start().starts_with(&format!("{key}:"))),
+                "{saved}"
+            );
+        }
+        let saved: NodeConfig = serde_yaml::from_str(&saved).unwrap();
+        assert!(
+            saved
+                .policy_config
+                .unwrap()
+                .removed_keys_present()
+                .is_empty()
+        );
+
+        // Any other unknown key still stops the node.
+        let misspelled =
+            POLICY_CONFIG_WITH_REMOVED_KEYS.replace("client-threshold", "client_threshold");
+        let error = serde_yaml::from_str::<NodeConfig>(&format!("{TEMPLATE}\n{misspelled}"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("unknown field `client_threshold`"),
+            "{error}"
+        );
     }
 
     #[test]
