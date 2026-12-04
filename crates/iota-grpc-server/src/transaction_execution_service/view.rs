@@ -15,7 +15,7 @@ use iota_grpc_types::{
         command::{CommandOutputs, InputArgument, input_argument},
         transaction_execution_service::{
             ExecutionError, ViewFunctionCallItem, ViewFunctionCallOutputs, ViewFunctionCallResult,
-            ViewFunctionCallsRequest, ViewFunctionCallsResponse,
+            ViewFunctionCallsRequest, ViewFunctionCallsResponse, view_function_call_result,
         },
         types::TypeTag as ProtoTypeTag,
     },
@@ -41,6 +41,7 @@ use crate::{
     error::RpcError,
     merge::Merge,
     traffic_control::TallyHandle,
+    transaction_execution_service::run_simulation,
     types::GrpcReader,
     utils::{quote_filter_input, shorten_parse_error},
     validation::validate_read_mask,
@@ -101,9 +102,7 @@ pub async fn view_function_calls(
         // which tallies the running item.
         if let Some(item_tally) = item_tally {
             item_tally.tally(match &result.result {
-                Some(super::view_function_call_result::Result::Error(error)) => {
-                    Code::from(error.code)
-                }
+                Some(view_function_call_result::Result::Error(error)) => Code::from(error.code),
                 _ => Code::Ok,
             });
         }
@@ -153,8 +152,7 @@ async fn view_function_call(
     };
 
     // Dev-inspect the transaction
-    let simulation =
-        super::run_simulation(executor, transaction.into(), VmChecks::Disabled).await?;
+    let simulation = run_simulation(executor, transaction.into(), VmChecks::Disabled).await?;
 
     // Build the response
     let mut response = ViewFunctionCallResult::default();
@@ -189,9 +187,7 @@ async fn view_function_call(
             }
             Err(execution_error) => build_execution_error(&outputs_mask, &execution_error)?,
         };
-        response.result = Some(super::view_function_call_result::Result::CallOutputs(
-            outputs,
-        ));
+        response.result = Some(view_function_call_result::Result::CallOutputs(outputs));
     }
 
     Ok(response)

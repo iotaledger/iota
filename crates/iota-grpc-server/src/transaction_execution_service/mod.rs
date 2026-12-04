@@ -21,7 +21,7 @@ use iota_grpc_types::{
             self as grpc_tx_service, ExecuteTransactionItem, ExecuteTransactionResult,
             ExecuteTransactionsRequest, ExecuteTransactionsResponse, SimulateTransactionsRequest,
             SimulateTransactionsResponse, ViewFunctionCallsRequest, ViewFunctionCallsResponse,
-            execute_transaction_result, view_function_call_result,
+            execute_transaction_result,
         },
     },
 };
