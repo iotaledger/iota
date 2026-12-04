@@ -319,14 +319,18 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             (Ed25519, Secp256k1, Secp256r1, Passkey), before verifying them.
 //             Bump the scorer version to 3 on devnet: it also counts rounds
 //             without a committed header and scores at the EndOfPublish quorum.
-//             A refuted attestation charges nobody in devnet, also when the
-//             gas owner authorized the transaction.
+//             A refuted attestation charges nobody in devnet and testnet,
+//             also when the gas owner authorized the transaction.
 //             Accept `ClaimAccount` transactions, with the bounds on a claim's
 //             cost, in devnet.
 //             Limit the total size of the child values a metered
 //             transaction loads.
 //             Make some additional bounds to binary tables explicit.
 //             Reject secp256r1 public keys in the SEC1 compact encoding.
+//             Enable the P-COOL flow and validator attestation in testnet,
+//             with the penalty for refuted attestations, and adjust the
+//             validator rewards by score there.
+//             Raise `max_auth_gas` to 0.001 IOTA on testnet.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -4376,16 +4380,46 @@ impl ProtocolConfig {
                         cfg.scorer_version = Some(3);
                         cfg.consensus_absent_rounds_min_gap = Some(60);
 
-                        // A refuted attestation charges nobody, also when the
-                        // gas owner authorized the transaction.
-                        cfg.feature_flags.refuted_attestation_charges_nobody = true;
-
                         // Accept ClaimAccount in devnet, with the bounds on a
                         // claim's cost, so a claim cannot run out of gas at any
                         // admissible gas price or key size.
                         cfg.claim_account_max_computation_units = Some(5_000);
                         cfg.claim_account_storage_bytes_bound = Some(2_000);
                         cfg.feature_flags.enable_claim_account_transaction = true;
+                    }
+
+                    if chain != Chain::Mainnet {
+                        // The P-COOL flow, with the horizon distance and the
+                        // deny rule chunk size devnet uses.
+                        cfg.feature_flags.enable_pcool_flow = true;
+                        cfg.pcool_deterministic_validation_horizon_distance = Some(4);
+                        cfg.deny_rule_update_max_entries_per_tx = Some(1000);
+
+                        // Validators attest the user transactions they propose,
+                        // and the checkpoint summary certifies the verdicts.
+                        cfg.feature_flags.enable_validator_attestation = true;
+                        cfg.checkpoint_summary_version_specific_data = Some(2);
+
+                        // Raise max_auth_gas to 0.001 IOTA, the minimum
+                        // transaction cost at a gas price of 1000.
+                        cfg.max_auth_gas = Some(1_000_000);
+
+                        // The penalty cuts an attestor off after no more than
+                        // 100 refuted attestations per epoch at the current
+                        // `max_auth_gas`.
+                        cfg.attestation_freshness_window_commits = Some(12_000);
+                        cfg.attestation_max_refuted_units_squared = Some(100_000_000);
+
+                        // A refuted attestation charges nobody, also when the
+                        // gas owner authorized the transaction.
+                        cfg.feature_flags.refuted_attestation_charges_nobody = true;
+
+                        // The cut for refuted attestations reaches the reward
+                        // only when rewards follow the scores. In testnet
+                        // `pass_calculated_validator_scores_to_advance_epoch`
+                        // stays off, so every score is the maximum before the
+                        // cut and nothing else lowers a reward.
+                        cfg.feature_flags.adjust_rewards_by_score = true;
                     }
 
                     // The signature check of the built-in Move authenticators: a base
@@ -5468,6 +5502,46 @@ mod test {
                             .is_some(),
                         "version {version} on {chain:?} runs the P-COOL flow without the \
                          regex reference safety budget"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Testnet runs the P-COOL flow and validator attestation from version 42.
+    /// Its rewards follow the scores, and the scores it passes are not the
+    /// calculated ones, so only the cut for refuted attestations lowers a
+    /// reward.
+    #[test]
+    fn testnet_lowers_rewards_only_for_refuted_attestations() {
+        let testnet = ProtocolConfig::get_for_version(ProtocolVersion::new(42), Chain::Testnet);
+        assert!(testnet.enable_pcool_flow());
+        assert!(testnet.enable_validator_attestation());
+        assert!(
+            testnet
+                .attestation_max_refuted_units_squared_as_option()
+                .is_some()
+        );
+        assert!(testnet.adjust_rewards_by_score());
+        assert!(testnet.pass_validator_scores_to_advance_epoch());
+        assert!(!testnet.pass_calculated_validator_scores_to_advance_epoch());
+    }
+
+    /// The penalty for refuted attestations cuts a validator's score, and the
+    /// cut lowers its reward only where rewards follow the scores.
+    #[test]
+    fn refuted_attestation_penalty_requires_rewards_adjusted_by_score() {
+        for chain in [Chain::Unknown, Chain::Mainnet, Chain::Testnet] {
+            for version in MIN_PROTOCOL_VERSION..=MAX_PROTOCOL_VERSION {
+                let config = ProtocolConfig::get_for_version(ProtocolVersion::new(version), chain);
+                if config
+                    .attestation_max_refuted_units_squared_as_option()
+                    .is_some()
+                {
+                    assert!(
+                        config.adjust_rewards_by_score(),
+                        "version {version} on {chain:?} penalizes refuted attestations while \
+                         rewards do not follow the scores"
                     );
                 }
             }
