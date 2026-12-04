@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME","BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME","INVALID_SIGNATURE_ERROR_CODE"],"fn":["account_key_id","builtin_authenticator_function_ref_v1","is_builtin_authenticator_function_ref"]};
