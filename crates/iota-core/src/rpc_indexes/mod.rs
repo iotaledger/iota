@@ -937,9 +937,6 @@ impl RpcIndexesStore {
         authority_store: &Arc<AuthorityStore>,
         cancelled: &Arc<AtomicBool>,
     ) -> Result<(), StorageError> {
-        if !self.maintains_display() {
-            return Ok(());
-        }
         let Some(watermark) = self
             .tables
             .watermark
@@ -950,14 +947,16 @@ impl RpcIndexesStore {
             // the first checkpoint this store indexes onward, with no gap.
             return Ok(());
         };
-        let fill_display = !is_current(
-            self.tables
-                .display_backfilled
-                .get(&())
-                .map_err(StorageError::custom)?,
-            Some(watermark),
-        );
-        // Only a store that maintains `account_key` fills and marks it.
+        // Each table is seeded only by a store that maintains it, and only when
+        // it lags the watermark, so neither fill depends on the other.
+        let fill_display = self.maintains_display()
+            && !is_current(
+                self.tables
+                    .display_backfilled
+                    .get(&())
+                    .map_err(StorageError::custom)?,
+                Some(watermark),
+            );
         let fill_account_key = self.maintains_account_key()
             && !is_current(
                 self.tables
@@ -1014,7 +1013,7 @@ impl RpcIndexesStore {
             Ok(())
         })
         .await
-        .expect("gRPC index backfill task failed")
+        .expect("shared RPC index backfill task failed")
         {
             Ok(()) => {}
             // Keyed on the error, not the flag: a real failure racing the
@@ -1023,12 +1022,12 @@ impl RpcIndexesStore {
             // an index-initialization failure.
             Err(e) if is_cancelled(&e) => {
                 return Err(RebuildCancelled::error(format!(
-                    "the gRPC index backfill was cancelled by shutdown: {e}"
+                    "the shared RPC index backfill was cancelled by shutdown: {e}"
                 )));
             }
             Err(e) => return Err(e),
         }
-        info!("Seeded gRPC indexes from the live object set");
+        info!("Seeded the shared RPC index tables from the live object set");
         Ok(())
     }
 
@@ -1230,8 +1229,8 @@ impl RpcIndexesStore {
     ///
     /// A row says the key was attached when the store last indexed the account.
     /// The index trails execution by at most the checkpoint being committed, so
-    /// a row can briefly outlive a key rotation or detach; callers re-read each
-    /// account to get its current state.
+    /// a row can briefly outlive a key rotation or detach; a client re-reads
+    /// each account to get its current state.
     ///
     /// A MultiSig key is keyed on its whole committee, so looking up one
     /// member's key does not return the account.

@@ -57,18 +57,26 @@ pub enum IndexGroup {
     Grpc,
 }
 
-/// Whether a store serving `groups` maintains the shared `display` table. Both
-/// the JSON-RPC and gRPC groups do, so every write path that fills `display`
-/// gates on this rather than on a single group.
-pub(super) fn maintains_display(groups: &BTreeSet<IndexGroup>) -> bool {
+/// Whether a store serving `groups` maintains the tables shared by the JSON-RPC
+/// and gRPC groups. Both groups maintain `display` and `account_key`, so the
+/// per-table gates below share this membership while staying distinct, in case
+/// a future group maintains one table but not the other.
+fn maintains_shared_tables(groups: &BTreeSet<IndexGroup>) -> bool {
     groups.contains(&IndexGroup::JsonRpc) || groups.contains(&IndexGroup::Grpc)
 }
 
-/// Whether a store serving `groups` maintains the shared `account_key`
-/// table. Both the JSON-RPC and gRPC groups do, so every write path that
-/// fills `account_key` gates on this rather than on a single group.
+/// Whether a store serving `groups` maintains the shared `display` table, so
+/// every write path that fills `display` gates on this rather than on a single
+/// group.
+pub(super) fn maintains_display(groups: &BTreeSet<IndexGroup>) -> bool {
+    maintains_shared_tables(groups)
+}
+
+/// Whether a store serving `groups` maintains the shared `account_key` table,
+/// so every write path that fills `account_key` gates on this rather than on a
+/// single group.
 pub(super) fn maintains_account_key(groups: &BTreeSet<IndexGroup>) -> bool {
-    groups.contains(&IndexGroup::JsonRpc) || groups.contains(&IndexGroup::Grpc)
+    maintains_shared_tables(groups)
 }
 
 /// A singleton stored in the `meta` table.

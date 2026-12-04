@@ -5777,8 +5777,6 @@ async fn test_live_scan_seeds_account_keys() {
     }
 }
 
-/// Opens a gRPC store over an authority store whose genesis holds `objects`,
-/// built by the live object scan, as a node's first start does.
 /// A JSON-RPC-only store seeds `account_key` from the live object set: on its
 /// first start, and again on a startup backfill after the table was cleared.
 #[tokio::test]
@@ -5817,6 +5815,9 @@ async fn test_json_rpc_store_seeds_account_keys_from_the_live_set() {
     );
 }
 
+/// Opens an RPC index store serving `groups` over an authority store whose
+/// genesis holds `objects`, built by the live object scan, as a node's first
+/// start does.
 async fn open_store_over_live_objects(
     dir: &std::path::Path,
     objects: &[Object],

@@ -399,8 +399,8 @@ impl crate::par_index_live_object_set::LiveObjectIndexer for RpcIndexesPartition
     }
 }
 
-/// Seeds the gRPC tables that a store built before them lacks, from the live
-/// object set: `display` from the live `Display<T>` objects, and
+/// Seeds the shared RPC index tables that a store built before them lacks, from
+/// the live object set: `display` from the live `Display<T>` objects, and
 /// `account_key` from the live public key fields of `SmartAccount`s. Only the
 /// tables it was created for are filled, so one pass serves any of them.
 ///
