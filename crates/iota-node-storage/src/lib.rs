@@ -128,7 +128,7 @@ pub trait GrpcIndexes: Send + Sync {
     /// The `cursor` is **exclusive**. A row says the key was attached when the
     /// index last saw the account. The index trails execution by at most the
     /// checkpoint being committed, so a row can briefly outlive a key rotation
-    /// or detach; callers re-read each account to get its current state.
+    /// or detach; a client re-reads each account to get its current state.
     fn account_key_iter_by_id(
         &self,
         key_id: [u8; 32],
