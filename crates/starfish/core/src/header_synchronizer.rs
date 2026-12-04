@@ -26,7 +26,7 @@ use rand::prelude::StdRng;
 use starfish_config::AuthorityIndex;
 use tap::TapFallible;
 use tokio::{
-    sync::{mpsc::error::TrySendError, oneshot},
+    sync::mpsc::error::TrySendError,
     task::{JoinError, JoinSet},
     time::{Instant, sleep, sleep_until, timeout},
 };
@@ -300,42 +300,74 @@ impl InflightBlockHeadersMap {
 }
 
 enum Command {
-    FetchBlockHeaders {
-        missing_block_refs: BTreeSet<BlockRef>,
-        peer_index: AuthorityIndex,
-        result: oneshot::Sender<Result<(), ConsensusError>>,
-    },
     FetchOwnLastBlockHeader,
     KickOffScheduler,
 }
 
 pub(crate) struct HeaderSynchronizerHandle {
-    commands_sender: Sender<Command>,
     tasks: tokio::sync::Mutex<JoinSet<()>>,
     verified_headers_cache: Arc<Mutex<LruCache<BlockHeaderDigest, ()>>>,
     received_block_headers: Arc<FilterForHeaders>,
+    context: Arc<Context>,
+    fetch_block_senders: BTreeMap<AuthorityIndex, Sender<(BlocksGuard, Instant)>>,
+    inflight_block_headers_map: Arc<InflightBlockHeadersMap>,
+    fast_sync_active: Option<Arc<AtomicBool>>,
 }
 
 impl HeaderSynchronizerHandle {
-    /// Explicitly asks from the synchronizer to fetch block headers - provided
-    /// the block_refs set - from the peer authority. The request is sent after
-    /// a short wait, minus whatever the block streams delivered in the
-    /// meantime.
-    pub(crate) async fn fetch_headers(
+    /// Queues a live fetch of the missing block headers from `peer_index`, at
+    /// most `max_headers_per_header_sync_fetch` of them; the periodic scheduler
+    /// fetches the rest. The request is sent no earlier than two block delays
+    /// after this call, minus whatever the block streams delivered in the
+    /// meantime. Fails with
+    /// `SynchronizerSaturated` when the peer's fetch queue is full.
+    pub(crate) fn fetch_headers(
         &self,
         missing_block_refs: BTreeSet<BlockRef>,
         peer_index: AuthorityIndex,
     ) -> ConsensusResult<()> {
-        let (sender, receiver) = oneshot::channel();
-        self.commands_sender
-            .send(Command::FetchBlockHeaders {
-                missing_block_refs,
-                peer_index,
-                result: sender,
+        if peer_index == self.context.own_index {
+            error!("We should never attempt to fetch block headers from our own node");
+            return Ok(());
+        }
+
+        // Skip while fast commit syncer is active — headers for committed ranges
+        // will be supplied by fast sync's reinitialization. Prevents racing with
+        // fast sync and avoids fetching now-stale ancestors post-reinit.
+        if paused_by_fast_sync(
+            self.fast_sync_active.as_ref(),
+            &self.context.metrics.node_metrics,
+            FastSyncPauseSource::HeaderCommand,
+        ) {
+            return Ok(());
+        }
+
+        // Keep only the max allowed blocks to request. It is ok to reduce here as
+        // the scheduler task will take care syncing whatever is leftover.
+        let missing_block_refs = missing_block_refs
+            .into_iter()
+            .take(self.context.parameters.max_headers_per_header_sync_fetch)
+            .collect();
+
+        let Some(blocks_guard) = self.inflight_block_headers_map.lock_headers(
+            missing_block_refs,
+            peer_index,
+            SyncMethod::Live,
+        ) else {
+            return Ok(());
+        };
+
+        // We don't block if the corresponding peer task is saturated - but we
+        // rather drop the request. That's ok as the periodic synchronization task
+        // will handle any still missing blocks in next run.
+        self.fetch_block_senders
+            .get(&peer_index)
+            .expect("Fatal error, sender should be present")
+            .try_send((blocks_guard, Instant::now()))
+            .map_err(|err| match err {
+                TrySendError::Full(_) => ConsensusError::SynchronizerSaturated(peer_index),
+                TrySendError::Closed(_) => ConsensusError::Shutdown,
             })
-            .await
-            .map_err(|_err| ConsensusError::Shutdown)?;
-        receiver.await.map_err(|_err| ConsensusError::Shutdown)?
     }
 
     pub(crate) fn clear_verified_headers_cache(&self) {
@@ -395,7 +427,6 @@ impl HeaderSynchronizerHandle {
 pub(crate) struct HeaderSynchronizer<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> {
     context: Arc<Context>,
     commands_receiver: Receiver<Command>,
-    fetch_block_senders: BTreeMap<AuthorityIndex, Sender<BlocksGuard>>,
     core_dispatcher: Arc<D>,
     commit_vote_monitor: Arc<CommitVoteMonitor>,
     dag_state: Arc<RwLock<DagState>>,
@@ -409,7 +440,7 @@ pub(crate) struct HeaderSynchronizer<C: NetworkClient, V: BlockVerifier, D: Core
     commands_sender: Sender<Command>,
     /// Present only when the fast commit syncer is running at this
     /// deployment. When it reads `true`, the header synchronizer skips
-    /// dispatching new fetches (explicit commands and periodic scheduler)
+    /// dispatching new fetches (live fetches and periodic scheduler)
     /// because fast sync is about to supply the corresponding headers via
     /// reinitialization. `None` on deployments where fast sync is disabled
     /// — the gate becomes an unconditional pass-through.
@@ -470,8 +501,10 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
             fetch_block_senders.insert(index, sender);
         }
 
-        let commands_sender_clone = commands_sender.clone();
         let verified_headers_cache_clone = verified_headers_cache.clone();
+        let context_clone = context.clone();
+        let inflight_block_headers_map_clone = inflight_block_headers_map.clone();
+        let fast_sync_active_clone = fast_sync_active.clone();
 
         if sync_last_known_own_block {
             commands_sender
@@ -484,7 +517,6 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
             let mut s = Self {
                 context,
                 commands_receiver,
-                fetch_block_senders,
                 core_dispatcher,
                 commit_vote_monitor,
                 fetch_block_headers_scheduler_task: JoinSet::new(),
@@ -494,7 +526,7 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
                 block_verifier,
                 inflight_block_headers_map,
                 verified_headers_cache,
-                commands_sender: commands_sender_clone,
+                commands_sender,
                 dag_state,
                 fast_sync_active,
                 misbehavior_store,
@@ -503,10 +535,13 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
         }));
 
         Arc::new(HeaderSynchronizerHandle {
-            commands_sender,
             tasks: tokio::sync::Mutex::new(tasks),
             verified_headers_cache: verified_headers_cache_clone,
             received_block_headers,
+            context: context_clone,
+            fetch_block_senders,
+            inflight_block_headers_map: inflight_block_headers_map_clone,
+            fast_sync_active: fast_sync_active_clone,
         })
     }
 
@@ -524,54 +559,6 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
             tokio::select! {
                 Some(command) = self.commands_receiver.recv() => {
                     match command {
-                        Command::FetchBlockHeaders{ missing_block_refs, peer_index, result } => {
-                            if peer_index == self.context.own_index {
-                                error!("We should never attempt to fetch block headers from our own node");
-                                continue;
-                            }
-
-                            // Skip while fast commit syncer is active — headers for
-                            // committed ranges will be supplied by fast sync's
-                            // reinitialization. Prevents racing with fast sync and
-                            // avoids fetching now-stale ancestors post-reinit.
-                            if paused_by_fast_sync(
-                                self.fast_sync_active.as_ref(),
-                                &self.context.metrics.node_metrics,
-                                FastSyncPauseSource::HeaderCommand,
-                            ) {
-                                result.send(Ok(())).ok();
-                                continue;
-                            }
-
-                            // Keep only the max allowed blocks to request. It is ok to reduce here as the scheduler
-                            // task will take care syncing whatever is leftover.
-                            let missing_block_refs = missing_block_refs
-                                .into_iter()
-                                .take(self.context.parameters.max_headers_per_header_sync_fetch)
-                                .collect();
-
-                            let blocks_guard = self.inflight_block_headers_map.lock_headers(missing_block_refs, peer_index, SyncMethod::Live);
-                            let Some(blocks_guard) = blocks_guard else {
-                                result.send(Ok(())).ok();
-                                continue;
-                            };
-
-                            // We don't block if the corresponding peer task is saturated - but we rather drop the request. That's ok as the periodic
-                            // synchronization task will handle any still missing blocks in next run.
-                            let r = self
-                                .fetch_block_senders
-                                .get(&peer_index)
-                                .expect("Fatal error, sender should be present")
-                                .try_send(blocks_guard)
-                                .map_err(|err| {
-                                    match err {
-                                        TrySendError::Full(_) => ConsensusError::SynchronizerSaturated(peer_index),
-                                        TrySendError::Closed(_) => ConsensusError::Shutdown
-                                    }
-                                });
-
-                            result.send(r).ok();
-                        }
                         Command::FetchOwnLastBlockHeader => {
                             if self.fetch_own_last_header_task.is_empty() {
                                 self.start_fetch_own_last_block_header_task();
@@ -662,7 +649,7 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
         context: Arc<Context>,
         core_dispatcher: Arc<D>,
         dag_state: Arc<RwLock<DagState>>,
-        mut receiver: Receiver<BlocksGuard>,
+        mut receiver: Receiver<(BlocksGuard, Instant)>,
         commands_sender: Sender<Command>,
         misbehavior_store: Arc<MisbehaviorStore>,
     ) {
@@ -673,7 +660,7 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
 
         loop {
             tokio::select! {
-                Some(mut headers_guard) = receiver.recv(), if requests.len() < FETCH_BLOCK_HEADERS_CONCURRENCY => {
+                Some((mut headers_guard, queued_at)) = receiver.recv(), if requests.len() < FETCH_BLOCK_HEADERS_CONCURRENCY => {
                     let context = context.clone();
                     let network_client = network_client.clone();
                     let received_block_headers = received_block_headers.clone();
@@ -681,7 +668,8 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
                         // Most missing ancestors are a round or two behind and already
                         // on their way over the block streams: let them arrive first
                         // and ask only for the rest, without gap-fill (no frontier).
-                        sleep(context.parameters.min_block_delay * 2).await;
+                        // Time spent in the queue counts toward the wait.
+                        sleep_until(queued_at + context.parameters.min_block_delay * 2).await;
                         let arrived = headers_guard
                             .block_refs
                             .iter()
@@ -1901,7 +1889,10 @@ mod tests {
     use iota_metrics::monitored_mpsc;
     use parking_lot::RwLock;
     use starfish_config::{AuthorityIndex, Parameters};
-    use tokio::{sync::Mutex, time::sleep};
+    use tokio::{
+        sync::Mutex,
+        time::{sleep, timeout},
+    };
 
     use crate::{
         CommitDigest, CommitIndex,
@@ -2517,12 +2508,7 @@ mod tests {
             .await;
 
         // WHEN request missing blocks from peer 1
-        assert!(
-            handle
-                .fetch_headers(missing_block_headers, peer)
-                .await
-                .is_ok()
-        );
+        assert!(handle.fetch_headers(missing_block_headers, peer).is_ok());
 
         // Wait a little bit until those have been added in core
         sleep(Duration::from_millis(1_000)).await;
@@ -2600,7 +2586,7 @@ mod tests {
             .stub_fetch_headers_response(vec![headers[2].clone()], peer, None)
             .await;
 
-        assert!(handle.fetch_headers(missing.clone(), peer).await.is_ok());
+        assert!(handle.fetch_headers(missing.clone(), peer).is_ok());
         sleep(Duration::from_millis(1_000)).await;
 
         // Only the third header was asked for and delivered.
@@ -2631,7 +2617,7 @@ mod tests {
                 ),
             )])
             .await;
-        assert!(handle.fetch_headers(missing, peer).await.is_ok());
+        assert!(handle.fetch_headers(missing, peer).is_ok());
         sleep(Duration::from_millis(1_000)).await;
 
         assert_eq!(network_client.fetch_headers_requests().await.len(), 1);
@@ -2714,22 +2700,89 @@ mod tests {
             // WHEN requesting to fetch the block headers, it should not succeed for the
             // last request and get an error with "saturated" synchronizer
             if iter.peek().is_none() {
-                match handle.fetch_headers(missing_blocks_refs, peer).await {
+                match handle.fetch_headers(missing_blocks_refs, peer) {
                     Err(ConsensusError::SynchronizerSaturated(index)) => {
                         assert_eq!(index, peer);
                     }
                     _ => panic!("A saturated synchronizer error was expected"),
                 }
             } else {
-                assert!(
-                    handle
-                        .fetch_headers(missing_blocks_refs, peer)
-                        .await
-                        .is_ok()
-                );
+                assert!(handle.fetch_headers(missing_blocks_refs, peer).is_ok());
             }
+            // Let the peer task take the request before the next one lands.
+            tokio::task::yield_now().await;
         }
         // Stop synchronizer and ensure that no panic occurred
+        if let Err(err) = handle.stop().await {
+            if err.is_panic() {
+                std::panic::resume_unwind(err.into_panic());
+            }
+        }
+    }
+
+    /// A live fetch must not wait for the periodic core query, which can take
+    /// as long as the core thread's queue.
+    #[tokio::test]
+    async fn live_fetch_proceeds_while_periodic_core_query_is_blocked() {
+        let (context, _) = Context::new_for_test(4);
+        let context = Arc::new(context);
+        let block_verifier = Arc::new(NoopBlockVerifier {});
+        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
+        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
+        let network_client = Arc::new(MockNetworkClient::default());
+        let store = Arc::new(MemStore::new());
+        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
+        let transactions_synchronizer = TransactionsSynchronizer::start(
+            network_client.clone(),
+            context.clone(),
+            core_dispatcher.clone(),
+            dag_state.clone(),
+            block_verifier.clone(),
+        );
+        let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
+        core_dispatcher.block_missing_block_headers_queries();
+        let handle = HeaderSynchronizer::start(
+            network_client.clone(),
+            context,
+            core_dispatcher.clone(),
+            commit_vote_monitor,
+            transactions_synchronizer,
+            block_verifier,
+            dag_state,
+            false,
+            None,
+            misbehavior_store,
+        );
+        timeout(
+            Duration::from_secs(5),
+            core_dispatcher.missing_block_headers_query_entered(),
+        )
+        .await
+        .expect("the periodic scheduler queries the core");
+
+        let headers = vec![VerifiedBlockHeader::new_for_test(
+            TestBlockHeader::new(1, 0).build(),
+        )];
+        let peer = AuthorityIndex::new_for_test(1);
+        network_client
+            .stub_fetch_headers_response(headers.clone(), peer, None)
+            .await;
+
+        assert!(
+            handle
+                .fetch_headers(headers.iter().map(|h| h.reference()).collect(), peer)
+                .is_ok()
+        );
+
+        timeout(Duration::from_secs(5), async {
+            while core_dispatcher.get_block_headers().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the live fetch delivers the headers to the core");
+        assert_eq!(core_dispatcher.get_block_headers(), headers);
+
         if let Err(err) = handle.stop().await {
             if err.is_panic() {
                 std::panic::resume_unwind(err.into_panic());

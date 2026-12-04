@@ -1678,11 +1678,7 @@ impl<C: CoreThreadDispatcher> NetworkService for AuthorityService<C> {
 
         // 14. schedule the fetching of missing ancestors (if any) from this peer
         if !missing_ancestors.is_empty() {
-            if let Err(err) = self
-                .synchronizer
-                .fetch_headers(missing_ancestors, peer)
-                .await
-            {
+            if let Err(err) = self.synchronizer.fetch_headers(missing_ancestors, peer) {
                 warn!("Errored while trying to fetch missing ancestors via synchronizer: {err}");
             }
         }
