@@ -74,7 +74,6 @@ feature_flags:
   consensus_commit_transactions_once_traversed: true
   secp256r1_ecrecover_checks_x_below_p: true
   secp256r1_strict_public_keys: true
-  meter_packages_of_attested_transactions: true
 max_tx_size_bytes: 131072
 max_input_objects: 2048
 max_size_written_objects: 5000000

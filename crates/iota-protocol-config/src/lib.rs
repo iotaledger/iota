@@ -332,7 +332,8 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             validator rewards by score there.
 //             Raise `max_auth_gas` to 0.001 IOTA on testnet.
 //             Post-consensus validation meters the packages an attested
-//             transaction publishes, as it does for an unattested one.
+//             transaction publishes, as it does for an unattested one, in
+//             devnet and testnet.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -4413,6 +4414,10 @@ impl ProtocolConfig {
                         cfg.feature_flags.enable_validator_attestation = true;
                         cfg.checkpoint_summary_version_specific_data = Some(2);
 
+                        // Post-consensus validation meters the packages an
+                        // attested transaction publishes.
+                        cfg.feature_flags.meter_packages_of_attested_transactions = true;
+
                         // Raise max_auth_gas to 0.001 IOTA, the minimum
                         // transaction cost at a gas price of 1000.
                         cfg.max_auth_gas = Some(1_000_000);
@@ -4481,11 +4486,6 @@ impl ProtocolConfig {
                     // Reject secp256r1 public keys in the SEC1 compact
                     // encoding.
                     cfg.feature_flags.secp256r1_strict_public_keys = true;
-
-                    // Post-consensus validation meters the packages an
-                    // attested transaction publishes. Inert where validator
-                    // attestation is off.
-                    cfg.feature_flags.meter_packages_of_attested_transactions = true;
                 }
                 // Use this template when making changes:
                 //
