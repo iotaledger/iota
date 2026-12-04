@@ -25,7 +25,7 @@ pub struct BackfillOptions {
 impl BackfillOptions {
     /// Sets the order in which the range is ingested.
     ///
-    /// Default: [`IngestionOrder::Ascending`].
+    /// Default: [`IngestionOrder::Descending`].
     pub fn with_order(mut self, order: IngestionOrder) -> Self {
         self.order = order;
         self
