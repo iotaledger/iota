@@ -114,7 +114,8 @@ use iota_types::{
     },
     traffic_control::{
         AccessRuleList, AccessRules, BlockedClient, BlockedClients, PolicyConfig,
-        SimulationGasBalances, TrafficControlReconfigParams, TrafficControlStatus,
+        SimulationGasBalances, TrafficControlChange, TrafficControlReconfigParams,
+        TrafficControlStatus,
     },
     transaction::*,
     transaction_executor::{InputCheckRules, SimulateTransactionResult, VmChecks},
@@ -2635,7 +2636,7 @@ impl AuthorityState {
     }
 
     /// Adds an access rule to `list`, and returns whether `list` did not hold
-    /// it already.
+    /// it already, with notes for the operator.
     ///
     /// # Errors
     ///
@@ -2646,12 +2647,13 @@ impl AuthorityState {
         &self,
         list: AccessRuleList,
         rule: &str,
-    ) -> IotaResult<bool> {
+    ) -> IotaResult<TrafficControlChange<bool>> {
         self.traffic_controller_for_admin()?
             .add_access_rule(list, rule)
     }
 
-    /// Removes an access rule from `list`, and returns whether `list` held it.
+    /// Removes an access rule from `list`, and returns whether `list` held it,
+    /// with notes for the operator.
     ///
     /// # Errors
     ///
@@ -2662,7 +2664,7 @@ impl AuthorityState {
         &self,
         list: AccessRuleList,
         rule: &str,
-    ) -> IotaResult<bool> {
+    ) -> IotaResult<TrafficControlChange<bool>> {
         self.traffic_controller_for_admin()?
             .remove_access_rule(list, rule)
     }
@@ -2715,7 +2717,8 @@ impl AuthorityState {
     }
 
     /// Drops the blocks of `client`, an IP address or an IPv6 prefix as the
-    /// blocklist names it, and returns whether it had one in force. Also
+    /// blocklist names it, and returns whether it had one in force, with notes
+    /// for the operator. Also
     /// resets what the spam and error policies counted for `client` and its
     /// simulation gas balance, also when it had no block.
     ///
@@ -2724,7 +2727,10 @@ impl AuthorityState {
     /// `InvalidAdminRequest` when traffic control is off on this node, or when
     /// `client` is neither an IP address nor an IPv6 prefix as the blocklist
     /// names it.
-    pub fn unblock_traffic_control_client(&self, client: &str) -> IotaResult<bool> {
+    pub fn unblock_traffic_control_client(
+        &self,
+        client: &str,
+    ) -> IotaResult<TrafficControlChange<bool>> {
         self.traffic_controller_for_admin()?.unblock_client(client)
     }
 
