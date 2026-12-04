@@ -970,8 +970,13 @@ async fn test_pcool_background_retry_reaches_finality() -> Result<(), anyhow::Er
         .await
         .expect_err("submission without quorum must fail");
     assert!(
-        matches!(err, QuorumDriverError::TimeoutBeforeFinality),
-        "expected a retriable TimeoutBeforeFinality, got {err:?}"
+        matches!(
+            err,
+            QuorumDriverError::TimeoutBeforeFinality
+                | QuorumDriverError::TimeoutBeforeFinalityWithErrors { .. }
+                | QuorumDriverError::FailedWithTransientErrorAfterMaximumAttempts { .. }
+        ),
+        "expected a retriable finality error, got {err:?}"
     );
 
     // Restore quorum. The background retry — no resubmission happens — must

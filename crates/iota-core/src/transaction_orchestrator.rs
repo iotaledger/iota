@@ -1654,7 +1654,10 @@ fn is_retriable_submission_error(e: &QuorumDriverError) -> bool {
     matches!(
         e,
         QuorumDriverError::TimeoutBeforeFinality
+            | QuorumDriverError::TimeoutBeforeFinalityWithErrors { .. }
             | QuorumDriverError::FailedWithTransientErrorAfterMaximumAttempts { .. }
+            | QuorumDriverError::SystemOverload { .. }
+            | QuorumDriverError::SystemOverloadRetryAfter { .. }
     )
 }
 
