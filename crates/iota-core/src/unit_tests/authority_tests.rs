@@ -9,7 +9,6 @@ use std::{
 };
 
 use bcs;
-use fastcrypto::traits::KeyPair;
 use futures::{StreamExt, stream::FuturesUnordered};
 use iota_config::{genesis::Genesis, node::AuthorityOverloadConfig};
 use iota_framework::BuiltInFramework;
@@ -43,8 +42,8 @@ use iota_types::{
     },
     committee::Committee,
     crypto::{
-        AccountPrivateKey, AggregateAuthorityPublicKey, AuthorityKeyPair, AuthoritySignInfo,
-        get_key_pair, random_committee_key_pairs_of_size,
+        AccountPrivateKey, AggregateAuthorityPublicKey, AuthorityKeyPair, AuthorityPublicKeyBytes,
+        AuthoritySignInfo, get_key_pair, random_committee_key_pairs_of_size,
     },
     digests::ChainIdentifier,
     dynamic_field::{DynamicFieldInfo, DynamicFieldType},
@@ -7773,10 +7772,10 @@ async fn test_consensus_message_processed() {
 
     let sec1 = network_config.validator_configs[0]
         .authority_key_pair()
-        .copy();
+        .clone();
     let sec2 = network_config.validator_configs[1]
         .authority_key_pair()
-        .copy();
+        .clone();
 
     let authority1 = init_state_with_objects_and_committee(
         vec![gas_object.clone(), shared_object.clone()],
@@ -7916,10 +7915,10 @@ async fn test_user_transaction_v1_sequenced_in_two_commits() {
     let genesis = network_config.genesis;
     let key1 = network_config.validator_configs[0]
         .authority_key_pair()
-        .copy();
+        .clone();
     let key2 = network_config.validator_configs[1]
         .authority_key_pair()
-        .copy();
+        .clone();
     let authority1 =
         init_state_with_objects_and_committee(genesis_objects.clone(), &genesis, &key1).await;
     let authority2 = init_state_with_objects_and_committee(genesis_objects, &genesis, &key2).await;
@@ -8467,13 +8466,17 @@ async fn test_choose_next_system_packages() {
         .iter()
         .skip(4) // Skip the first 4 keys that are used by the committee
         .take(3) // Take the next 3 keys for zero-weight authorities
-        .map(|key| AuthorityName::from(key.public()))
+        .map(AuthorityName::from)
         .collect();
 
     // Create expanded active_validators list including zero-weight authorities
     let mut all_active_validators = active_validators;
     for (i, _auth) in zero_weight_authorities.iter().enumerate() {
-        all_active_validators.push(all_keys[4 + i].public().clone()); // Indices 4, 5, 6 for zero-weight authorities
+        all_active_validators.push(
+            AuthorityPublicKeyBytes::from(&all_keys[4 + i])
+                .try_into()
+                .unwrap(),
+        ); // Indices 4, 5, 6 for zero-weight authorities
     }
 
     // Test 1: Zero-weight authorities support the same version as quorum - should
@@ -11636,7 +11639,9 @@ async fn deny_rule_proposal_through_consensus_updates_active_set() {
         certificate_author: me,
         consensus_index: Default::default(),
         transaction: crate::consensus_handler::SequencedConsensusTransactionKind::External(
-            ConsensusTransaction::new_transaction_deny_rule_proposal(proposal),
+            Box::new(ConsensusTransaction::new_transaction_deny_rule_proposal(
+                proposal,
+            )),
         ),
     };
     epoch_store
@@ -11669,7 +11674,9 @@ async fn deny_rule_proposal_through_consensus_updates_active_set() {
         certificate_author: me, // author != forged.authority
         consensus_index: Default::default(),
         transaction: crate::consensus_handler::SequencedConsensusTransactionKind::External(
-            ConsensusTransaction::new_transaction_deny_rule_proposal(forged),
+            Box::new(ConsensusTransaction::new_transaction_deny_rule_proposal(
+                forged,
+            )),
         ),
     };
     epoch_store
@@ -11713,7 +11720,9 @@ async fn deny_rule_proposal_ignored_when_flag_disabled() {
         certificate_author: me,
         consensus_index: Default::default(),
         transaction: crate::consensus_handler::SequencedConsensusTransactionKind::External(
-            ConsensusTransaction::new_transaction_deny_rule_proposal(proposal),
+            Box::new(ConsensusTransaction::new_transaction_deny_rule_proposal(
+                proposal,
+            )),
         ),
     };
     epoch_store
