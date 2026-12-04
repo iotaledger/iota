@@ -123,8 +123,18 @@ pub trait Reducer<Mapper: Worker>: Send + Sync {
     ///
     /// - **`next_item = None`**: the current chunk from the upstream stream has been fully consumed
     ///   and there are no more messages to add in this iteration (the stream itself may still
-    ///   produce more chunks later). Returning `true` flushes the partial batch. Returning `false`
-    ///   leaves the batch in memory until the next chunk arrives.
+    ///   produce more chunks later) or the stream has ended. Returning `true` flushes the partial
+    ///   batch. Returning `false` leaves the batch in memory until the next chunk arrives.
+    ///
+    /// # NOTE
+    /// Checkpoints count as completed only once their batch is **committed**, and an uncommitted
+    /// batch is discarded when the pool shuts down. Because the `IndexerExecutor` ingests
+    /// checkpoints indefinitely, keeping the batch on `None` is acceptable when the use case
+    /// requires it, a later message can close it under the reducer's own policy. Keep in mind
+    /// that `None` means either no new item right now or the end of the stream. The
+    /// `BackfillExecutor` operates on a finite range of checkpoints, so the batch must always
+    /// be flushed on `None`, otherwise trailing checkpoints stay uncommitted and the backfill
+    /// stalls.
     ///
     /// # Default Implementation
     ///
