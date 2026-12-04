@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Tests that the gRPC server runs simulations off the threads that serve
-//! requests, that it does not start a queued simulation whose request ended,
-//! and that a simulation batch cut short still counts its items for traffic
-//! control.
+//! requests, and that it does not start a queued simulation whose request
+//! ended.
 
 // Not under the simulator: it runs blocking tasks on its one thread and cannot
 // build a runtime of its own, and these tests need both.
@@ -14,10 +13,9 @@ mod common;
 
 use std::{
     collections::BTreeMap,
-    path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread::ThreadId,
@@ -25,34 +23,22 @@ use std::{
 };
 
 use common::{
-    MockGrpcStateReader, call_with_grpc_timeout, create_test_transaction, start_test_server_with,
-    start_test_server_with_traffic_controller,
+    GatedExecutor, MockGrpcStateReader, SIMULATE_TRANSACTIONS_PATH, VIEW_FUNCTION_CALLS_PATH,
+    call_with_grpc_timeout, reader_with_view_function, simulate_request, start_test_server_with,
 };
 use iota_grpc_server::GrpcServerHandle;
-use iota_grpc_types::{
-    field::FieldMaskUtil,
-    v1::{
-        bcs::BcsData,
-        transaction::Transaction as ProtoTransaction,
-        transaction_execution_service::{
-            SimulateTransactionItem, SimulateTransactionsRequest, ViewFunctionCallItem,
-            ViewFunctionCallsRequest, simulate_transaction_result,
-            transaction_execution_service_client::TransactionExecutionServiceClient,
-            view_function_call_result,
-        },
-    },
+use iota_grpc_types::v1::transaction_execution_service::{
+    ViewFunctionCallItem, ViewFunctionCallsRequest, simulate_transaction_result,
+    transaction_execution_service_client::TransactionExecutionServiceClient,
+    view_function_call_result,
 };
-use iota_move_build::BuildConfig;
-use iota_sdk_types::{MovePackage, Transaction, TransactionDigest};
-use iota_traffic_controller::TrafficController;
+use iota_sdk_types::{Transaction, TransactionDigest};
 use iota_types::{
     error::{IotaError, UserInputError},
     messages_checkpoint::CheckpointSequenceNumber,
-    object::Object,
     quorum_driver_types::{
         ExecuteTransactionRequestV1, ExecuteTransactionResponseV1, QuorumDriverError,
     },
-    traffic_control::{ClientIdSource, PolicyConfig, PolicyType, Weight},
     transaction_executor::{SimulateTransactionResult, TransactionExecutor, VmChecks},
 };
 use tonic::{Code, transport::Channel};
@@ -178,65 +164,6 @@ impl TransactionExecutor for FirstSimulationPanicsExecutor {
     }
 }
 
-/// A `TransactionExecutor` whose simulations fail, and whose simulation
-/// number `waiting_simulation`, counted from 0, first waits until the sender of
-/// its gate sends or is dropped.
-struct GatedExecutor {
-    simulations: AtomicUsize,
-    waiting_simulation: usize,
-    gate: Mutex<Option<mpsc::Receiver<()>>>,
-}
-
-impl GatedExecutor {
-    fn new(waiting_simulation: usize, gate: mpsc::Receiver<()>) -> Self {
-        Self {
-            simulations: AtomicUsize::new(0),
-            waiting_simulation,
-            gate: Mutex::new(Some(gate)),
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl TransactionExecutor for GatedExecutor {
-    async fn execute_transaction(
-        &self,
-        _request: ExecuteTransactionRequestV1,
-        _skip_certification: bool,
-        _client_addr: Option<std::net::SocketAddr>,
-    ) -> Result<ExecuteTransactionResponseV1, QuorumDriverError> {
-        unreachable!("test requests only simulate transactions")
-    }
-
-    fn simulate_transaction(
-        &self,
-        _transaction: Transaction,
-        _checks: VmChecks,
-    ) -> Result<SimulateTransactionResult, IotaError> {
-        if self.simulations.fetch_add(1, Ordering::Relaxed) == self.waiting_simulation {
-            let gate = self.gate.lock().unwrap().take();
-            if let Some(gate) = gate {
-                // Either a send or a dropped sender opens the gate.
-                let _ = gate.recv();
-            }
-        }
-        Err(IotaError::Unknown("test simulations fail".to_string()))
-    }
-
-    async fn wait_for_checkpoint_inclusion(
-        &self,
-        _digests: &[TransactionDigest],
-        _timeout: Duration,
-    ) -> Result<BTreeMap<TransactionDigest, (CheckpointSequenceNumber, u64)>, IotaError> {
-        unreachable!("test requests only simulate transactions")
-    }
-}
-
-const SIMULATE_TRANSACTIONS_PATH: &str =
-    "/iota.grpc.v1.transaction_execution_service.TransactionExecutionService/SimulateTransactions";
-const VIEW_FUNCTION_CALLS_PATH: &str =
-    "/iota.grpc.v1.transaction_execution_service.TransactionExecutionService/ViewFunctionCalls";
-
 /// [`connect_with_reader`] with a reader that holds nothing.
 async fn connect(
     executor: Arc<dyn TransactionExecutor>,
@@ -264,24 +191,6 @@ async fn connect_with_reader(
     (handle, client)
 }
 
-/// Like [`connect_with_reader`], with a traffic controller that runs
-/// `policy_config`.
-async fn connect_with_policy(
-    executor: Arc<dyn TransactionExecutor>,
-    reader: MockGrpcStateReader,
-    policy_config: PolicyConfig,
-) -> (GrpcServerHandle, TransactionExecutionServiceClient<Channel>) {
-    let (handle, _reader) = start_test_server_with_traffic_controller(
-        Arc::new(reader),
-        Arc::new(TrafficController::init_for_test(policy_config)),
-        Some(executor),
-        ClientIdSource::SocketAddr,
-    )
-    .await;
-    let client = connect_client(&handle).await;
-    (handle, client)
-}
-
 /// Connects a client to the server of `handle`.
 async fn connect_client(handle: &GrpcServerHandle) -> TransactionExecutionServiceClient<Channel> {
     let channel = Channel::from_shared(format!("http://{}", handle.address()))
@@ -290,20 +199,6 @@ async fn connect_client(handle: &GrpcServerHandle) -> TransactionExecutionServic
         .await
         .expect("failed to connect to test gRPC server");
     TransactionExecutionServiceClient::new(channel)
-}
-
-/// A request that simulates `n` transactions which pass the checks of the
-/// handler.
-fn simulate_request(n: usize) -> SimulateTransactionsRequest {
-    let (_digest, transaction, _effects) = create_test_transaction();
-    let transaction_bcs =
-        bcs::to_bytes(&transaction.data().signed_transaction().transaction).unwrap();
-    let item = SimulateTransactionItem::default().with_transaction(
-        ProtoTransaction::default().with_bcs(BcsData::default().with_data(transaction_bcs)),
-    );
-    SimulateTransactionsRequest::default()
-        .with_transactions(vec![item; n])
-        .with_read_mask(prost_types::FieldMask::from_str("execution_result"))
 }
 
 /// The status codes of the items of a simulation batch.
@@ -321,26 +216,6 @@ async fn simulate(
             _ => Code::Ok,
         })
         .collect())
-}
-
-/// A reader that holds a package with one `#[view]` function, and the full
-/// name of that function.
-fn reader_with_view_function() -> (MockGrpcStateReader, String) {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/view_function");
-    let modules = BuildConfig::new_for_testing()
-        .build(&path)
-        .unwrap()
-        .into_modules();
-    let package = Object::new_package_for_testing(
-        &modules,
-        TransactionDigest::GENESIS_MARKER,
-        std::iter::empty::<MovePackage>(),
-    )
-    .unwrap();
-    let function = format!("{}::answer::answer", package.id());
-    let mut reader = MockGrpcStateReader::default();
-    reader.objects.insert(package.id(), package);
-    (reader, function)
 }
 
 /// On a runtime with a single thread, a simulation that ran on the thread
@@ -437,71 +312,6 @@ async fn a_view_function_call_does_not_run_on_the_thread_serving_requests() {
     );
 }
 
-/// Sends a batch of four items to the method at `path`, with a `grpc-timeout`
-/// that ends the request while its third item runs. The two items that ended
-/// must still count for the spam policy, one request each, so that at a
-/// threshold of two the next request of the client is refused.
-async fn assert_the_items_that_ended_accrue_spam(
-    reader: MockGrpcStateReader,
-    path: &str,
-    batch_of_four: &impl prost::Message,
-) {
-    let (open_gate, gate) = mpsc::channel();
-    let (handle, mut client) = connect_with_policy(
-        Arc::new(GatedExecutor::new(2, gate)),
-        reader,
-        PolicyConfig {
-            connection_blocklist_ttl_sec: 120,
-            spam_policy_type: PolicyType::TestNConnIP(2),
-            // Error policy off, so any block is attributable to the spam policy.
-            error_policy_type: PolicyType::NoOp,
-            // Count every tally deterministically.
-            spam_sample_rate: Weight::one(),
-            dry_run: false,
-            ..Default::default()
-        },
-    )
-    .await;
-
-    assert_eq!(
-        call_with_grpc_timeout(
-            handle.address(),
-            path,
-            batch_of_four,
-            Duration::from_secs(1)
-        )
-        .await,
-        Code::DeadlineExceeded
-    );
-    let status = client
-        .simulate_transactions(simulate_request(1))
-        .await
-        .expect_err("the two items that ended should have blocked the client");
-    assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}");
-    // Ends the simulation that still waits.
-    drop(open_gate);
-}
-
-#[tokio::test]
-async fn the_items_that_ended_before_a_simulation_batch_is_cut_short_accrue_spam() {
-    assert_the_items_that_ended_accrue_spam(
-        MockGrpcStateReader::default(),
-        SIMULATE_TRANSACTIONS_PATH,
-        &simulate_request(4),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn the_items_that_ended_before_a_view_function_call_batch_is_cut_short_accrue_spam() {
-    let (reader, function) = reader_with_view_function();
-    let request = ViewFunctionCallsRequest::default().with_view_function_calls(vec![
-        ViewFunctionCallItem::default().with_fq_function_name(function);
-        4
-    ]);
-    assert_the_items_that_ended_accrue_spam(reader, VIEW_FUNCTION_CALLS_PATH, &request).await;
-}
-
 /// Sends a request whose simulation takes the only thread of the blocking pool
 /// and waits there. Then sends `request_of_one_item` to the method at `path`,
 /// with a `grpc-timeout` that ends it while its simulation waits in the queue
@@ -574,48 +384,4 @@ fn a_queued_view_function_call_whose_request_ended_does_not_start() {
         VIEW_FUNCTION_CALLS_PATH,
         &request,
     );
-}
-
-/// A batch that the handler rejects as a whole, here an empty one, is tallied
-/// with its own error: at an error threshold of one, the next request of the
-/// client is refused.
-#[tokio::test]
-async fn an_empty_simulation_or_view_function_call_batch_feeds_the_error_policy() {
-    let policy_config = PolicyConfig {
-        connection_blocklist_ttl_sec: 120,
-        error_policy_type: PolicyType::TestNConnIP(1),
-        dry_run: false,
-        ..Default::default()
-    };
-    let executor = Arc::new(SimulationExecutor::new());
-
-    let (_handle, mut client) = connect_with_policy(
-        executor.clone(),
-        MockGrpcStateReader::default(),
-        policy_config.clone(),
-    )
-    .await;
-    let status = client
-        .simulate_transactions(simulate_request(0))
-        .await
-        .expect_err("an empty batch is rejected");
-    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
-    let status = client
-        .simulate_transactions(simulate_request(1))
-        .await
-        .expect_err("the rejected batch should have blocked the client");
-    assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}");
-
-    let (_handle, mut client) =
-        connect_with_policy(executor, MockGrpcStateReader::default(), policy_config).await;
-    let status = client
-        .view_function_calls(ViewFunctionCallsRequest::default())
-        .await
-        .expect_err("an empty batch is rejected");
-    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
-    let status = client
-        .simulate_transactions(simulate_request(1))
-        .await
-        .expect_err("the rejected batch should have blocked the client");
-    assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}");
 }
