@@ -12,11 +12,18 @@
 /// signatures against, in the `builtin_authenticator_functions::PublicKeyFieldName` field.
 ///
 /// The exception: an account has the built-in authenticator and that public key together, or
-/// neither. `build_v1` and `rotate_auth_function_ref_v1` abort if the built-in authenticator
-/// would be set without the key, or a custom one while the key is attached; the check is
+/// neither. `build_v1` and every rotation of the authenticator, here or through
+/// `smart_account_rotation_rules`, abort if the built-in authenticator would be set without the
+/// key, or a custom one while the key is attached; the check is
 /// `builtin_authenticator_functions::ensure_builtin_authenticator_and_public_key_together`. The
 /// key can only be attached and detached by `smart_account_builtin_authenticator`, so switching
 /// between the built-in authenticator and a custom one goes through it.
+///
+/// `iota::smart_account_rotation_rules` lets other modules limit how the authenticator and the
+/// account's fields are changed. While an account has rotation rules attached,
+/// `rotate_auth_function_ref_v1` aborts, and the authenticator can only be rotated through that
+/// module. While rules guard a field type `Name`, `add_field`, `remove_field`, `borrow_field_mut`
+/// and `rotate_field` abort for `Name`, and the field can only be changed through that module.
 ///
 /// `SmartAccount`s are created through the `SmartAccountBuilder` API: `builder_v1` allocates a new
 /// object ID for an account with the supplied authenticator. After optionally adding fields with
@@ -41,6 +48,12 @@ const ETransactionSenderIsNotTheSmartAccount: vector<u8> =
     b"The transaction sender must be the smart account.";
 #[error(code = 1)]
 const ESmartAccountsNotEnabled: vector<u8> = b"Smart accounts not enabled.";
+#[error(code = 2)]
+const EAuthRotationRulesAttached: vector<u8> =
+    b"The account has rotation rules attached; rotate through smart_account_rotation_rules.";
+#[error(code = 3)]
+const EFieldRotationRulesAttached: vector<u8> =
+    b"The field has rotation rules attached; change it through smart_account_rotation_rules.";
 
 // === Structs ===
 
@@ -66,6 +79,12 @@ public struct SmartAccountBuilder {
     account: SmartAccount,
     authenticator: AuthenticatorFunctionRefV1<SmartAccount>,
 }
+
+/// Dynamic field key present while the account has rotation rules attached.
+public struct AuthRotationRulesAttachedKey has copy, drop, store {}
+
+/// Dynamic field key present while rotation rules guard the field type `Name`.
+public struct FieldRotationRulesAttachedKey<phantom Name> has copy, drop, store {}
 
 // === SmartAccountBuilder Public Functions ===
 
@@ -151,6 +170,18 @@ public fun borrow_auth_function_ref_v1(
     account::borrow_auth_function_ref_v1(&self.id)
 }
 
+/// Returns `true` if and only if the account has rotation rules attached, in which case its
+/// authenticator can only be rotated through `smart_account_rotation_rules`.
+public fun has_auth_rotation_rules(self: &SmartAccount): bool {
+    dynamic_field::exists_(&self.id, AuthRotationRulesAttachedKey {})
+}
+
+/// Returns `true` if and only if rotation rules guard the field type `Name`, in which case
+/// fields of that type can only be changed through `smart_account_rotation_rules`.
+public fun has_field_rotation_rules<Name: copy + drop + store>(self: &SmartAccount): bool {
+    dynamic_field::exists_(&self.id, FieldRotationRulesAttachedKey<Name> {})
+}
+
 /// Aborts if the sender of this transaction is not the account itself.
 public fun ensure_tx_sender_is_smart_account(self: &SmartAccount, ctx: &TxContext) {
     assert!(self.account_address() == ctx.sender(), ETransactionSenderIsNotTheSmartAccount);
@@ -161,6 +192,7 @@ public fun ensure_tx_sender_is_smart_account(self: &SmartAccount, ctx: &TxContex
 /// Adds a dynamic field to the account.
 ///
 /// Aborts if the transaction sender is not the account.
+/// Aborts if rotation rules guard the field type `Name`; use `smart_account_rotation_rules` then.
 /// Aborts if a field with the same `name` already exists.
 public fun add_field<Name: copy + drop + store, Value: store>(
     self: &mut SmartAccount,
@@ -169,6 +201,7 @@ public fun add_field<Name: copy + drop + store, Value: store>(
     ctx: &TxContext,
 ) {
     ensure_tx_sender_is_smart_account(self, ctx);
+    assert!(!self.has_field_rotation_rules<Name>(), EFieldRotationRulesAttached);
 
     dynamic_field::add(&mut self.id, name, value);
 }
@@ -176,6 +209,7 @@ public fun add_field<Name: copy + drop + store, Value: store>(
 /// Removes a dynamic field from the account.
 ///
 /// Aborts if the transaction sender is not the account.
+/// Aborts if rotation rules guard the field type `Name`; use `smart_account_rotation_rules` then.
 /// Aborts if no field with the specified `name` exists.
 public fun remove_field<Name: copy + drop + store, Value: store>(
     self: &mut SmartAccount,
@@ -183,6 +217,7 @@ public fun remove_field<Name: copy + drop + store, Value: store>(
     ctx: &TxContext,
 ): Value {
     ensure_tx_sender_is_smart_account(self, ctx);
+    assert!(!self.has_field_rotation_rules<Name>(), EFieldRotationRulesAttached);
 
     dynamic_field::remove(&mut self.id, name)
 }
@@ -190,6 +225,7 @@ public fun remove_field<Name: copy + drop + store, Value: store>(
 /// Borrows a mutable reference to a dynamic field from the account.
 ///
 /// Aborts if the transaction sender is not the account.
+/// Aborts if rotation rules guard the field type `Name`; use `smart_account_rotation_rules` then.
 /// Aborts if no field with the specified `name` exists.
 public fun borrow_field_mut<Name: copy + drop + store, Value: store>(
     self: &mut SmartAccount,
@@ -197,6 +233,7 @@ public fun borrow_field_mut<Name: copy + drop + store, Value: store>(
     ctx: &TxContext,
 ): &mut Value {
     ensure_tx_sender_is_smart_account(self, ctx);
+    assert!(!self.has_field_rotation_rules<Name>(), EFieldRotationRulesAttached);
 
     dynamic_field::borrow_mut(&mut self.id, name)
 }
@@ -204,6 +241,7 @@ public fun borrow_field_mut<Name: copy + drop + store, Value: store>(
 /// Replaces a dynamic field with a new value and returns the previous one.
 ///
 /// Aborts if the transaction sender is not the account.
+/// Aborts if rotation rules guard the field type `Name`; use `smart_account_rotation_rules` then.
 /// Aborts if no field with the specified `name` exists.
 public fun rotate_field<Name: copy + drop + store, Value: store>(
     self: &mut SmartAccount,
@@ -212,6 +250,7 @@ public fun rotate_field<Name: copy + drop + store, Value: store>(
     ctx: &TxContext,
 ): Value {
     ensure_tx_sender_is_smart_account(self, ctx);
+    assert!(!self.has_field_rotation_rules<Name>(), EFieldRotationRulesAttached);
 
     let account_id = &mut self.id;
     let previous_value = dynamic_field::remove<_, Value>(account_id, name);
@@ -229,6 +268,7 @@ public fun rotate_field<Name: copy + drop + store, Value: store>(
 /// Emits an `account::AuthenticatorFunctionRefV1Rotated` event upon success.
 ///
 /// Aborts if the transaction sender is not the account.
+/// Aborts if the account has rotation rules attached; use `smart_account_rotation_rules` then.
 /// Aborts if `authenticator` is the built-in one and no public key is attached, or a custom one
 /// and a public key is attached.
 public fun rotate_auth_function_ref_v1(
@@ -237,12 +277,9 @@ public fun rotate_auth_function_ref_v1(
     ctx: &TxContext,
 ): AuthenticatorFunctionRefV1<SmartAccount> {
     ensure_tx_sender_is_smart_account(self, ctx);
-    builtin_authenticator_functions::ensure_builtin_authenticator_and_public_key_together(
-        &self.id,
-        &authenticator,
-    );
+    assert!(!self.has_auth_rotation_rules(), EAuthRotationRulesAttached);
 
-    account::rotate_auth_function_ref_v1(self, authenticator)
+    self.rotate_auth_function_ref_v1_unchecked(authenticator)
 }
 
 // === Package Functions ===
@@ -277,6 +314,48 @@ public(package) fun uid(self: &SmartAccount): &UID {
 /// Borrows the account's `UID` mutably.
 public(package) fun uid_mut(self: &mut SmartAccount): &mut UID {
     &mut self.id
+}
+
+/// Records whether the account with `account_id` has rotation rules attached.
+public(package) fun set_has_auth_rotation_rules(account_id: &mut UID, has_rules: bool) {
+    let attached = dynamic_field::exists_(account_id, AuthRotationRulesAttachedKey {});
+    if (has_rules && !attached) {
+        dynamic_field::add(account_id, AuthRotationRulesAttachedKey {}, true);
+    } else if (!has_rules && attached) {
+        dynamic_field::remove<_, bool>(account_id, AuthRotationRulesAttachedKey {});
+    }
+}
+
+/// Records whether rotation rules guard the field type `Name` on the account with `account_id`.
+public(package) fun set_has_field_rotation_rules<Name: copy + drop + store>(
+    account_id: &mut UID,
+    has_rules: bool,
+) {
+    let attached = dynamic_field::exists_(account_id, FieldRotationRulesAttachedKey<Name> {});
+    if (has_rules && !attached) {
+        dynamic_field::add(account_id, FieldRotationRulesAttachedKey<Name> {}, true);
+    } else if (!has_rules && attached) {
+        dynamic_field::remove<_, bool>(account_id, FieldRotationRulesAttachedKey<Name> {});
+    }
+}
+
+/// Rotates the attached authenticator without checking the sender or the rotation rules, and
+/// returns the previous one. The caller must have checked both.
+///
+/// Emits an `account::AuthenticatorFunctionRefV1Rotated` event upon success.
+///
+/// Aborts if `authenticator` is the built-in one and no public key is attached, or a custom one
+/// and a public key is attached.
+public(package) fun rotate_auth_function_ref_v1_unchecked(
+    self: &mut SmartAccount,
+    authenticator: AuthenticatorFunctionRefV1<SmartAccount>,
+): AuthenticatorFunctionRefV1<SmartAccount> {
+    builtin_authenticator_functions::ensure_builtin_authenticator_and_public_key_together(
+        &self.id,
+        &authenticator,
+    );
+
+    account::rotate_auth_function_ref_v1(self, authenticator)
 }
 
 // === Private Functions ===
