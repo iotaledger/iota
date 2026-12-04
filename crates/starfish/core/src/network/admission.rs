@@ -581,29 +581,12 @@ mod tests {
             admission.try_admit(RpcGroup::HeaderFetch, peer(1)),
             Admission::Rejected(AdmissionLimit::Peer)
         ));
+        // Another peer has its own cap.
+        let other = expect_admitted(admission.try_admit(RpcGroup::HeaderFetch, peer(2)));
         // Dropping one request's slots frees exactly one slot.
         drop(p0);
         let p2 = expect_admitted(admission.try_admit(RpcGroup::HeaderFetch, peer(1)));
-        drop((p1, p2));
-    }
-
-    #[tokio::test]
-    async fn peers_are_isolated() {
-        let admission = AdmissionControl {
-            subscribe: None,
-            header: GroupSlots::new(4, 1, 0),
-            transaction: None,
-            commit_fetch: None,
-        };
-        let held = expect_admitted(admission.try_admit(RpcGroup::HeaderFetch, peer(0)));
-        // Peer 0 is saturated...
-        assert!(matches!(
-            admission.try_admit(RpcGroup::HeaderFetch, peer(0)),
-            Admission::Rejected(AdmissionLimit::Peer)
-        ));
-        // ...but peer 1 has its own cap.
-        let _other = expect_admitted(admission.try_admit(RpcGroup::HeaderFetch, peer(1)));
-        drop(held);
+        drop((p1, p2, other));
     }
 
     #[tokio::test]
