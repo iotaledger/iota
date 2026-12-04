@@ -64,7 +64,8 @@ pub enum ClientIdSource {
     XForwardedFor(usize),
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrafficControlReconfigParams {
     pub error_threshold: Option<u64>,
     pub spam_threshold: Option<u64>,
@@ -80,7 +81,19 @@ pub struct TrafficControlReconfigParams {
     /// In an answer, the `burst-gas` in force: the computation limit of one
     /// transaction when the configured value is lower.
     pub simulation_burst_gas: Option<u64>,
+    /// Sets the default action of the access rules. Outside dry run, `deny`
+    /// refuses every client that no allow rule names. On a validator this also
+    /// refuses the other nodes that send it requests.
+    pub default_action: Option<DefaultAction>,
 }
+
+/// What the default action `deny`, set at runtime, refuses. The admin API
+/// answer and the node log give it.
+pub const DEFAULT_DENY_WARNING: &str = "Outside dry run, the default action deny refuses every \
+    client that no allow rule names. On a validator this also refuses the other nodes that send \
+    it requests. With `client-id-source: socket-addr`, add allow rules for them first. With \
+    `x-forwarded-for`, allow rules cannot admit them: their requests carry no x-forwarded-for \
+    header, so the node resolves no client to match.";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Weight(f32);
@@ -273,6 +286,96 @@ pub enum PolicyType {
     TestPanicOnInvocation,
 }
 
+/// Why the node refuses a client on its blocklist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlockReason {
+    /// The client exceeded the limit of the spam policy.
+    Spam,
+    /// The client exceeded the limit of the error policy.
+    Error,
+    /// An operator blocked the client through the admin API.
+    Manual,
+    /// A reason that a later version of the node gives, which this version
+    /// does not know. The node never gives it.
+    #[serde(other)]
+    Unknown,
+}
+
+impl std::fmt::Display for BlockReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Spam => "spam",
+            Self::Error => "error",
+            Self::Manual => "manual",
+            Self::Unknown => "unknown",
+        })
+    }
+}
+
+/// The traffic control settings in force, as the admin API reports them.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TrafficControlStatus {
+    pub error_threshold: Option<u64>,
+    pub spam_threshold: Option<u64>,
+    pub dry_run: bool,
+    pub connection_blocklist_ttl_sec: u64,
+    pub proxy_blocklist_ttl_sec: u64,
+    pub default_action: DefaultAction,
+    pub allow_rules: usize,
+    pub deny_rules: usize,
+    /// The clients with a block in force, as direct clients, as clients that
+    /// reached the node through a fullnode, or as both.
+    pub blocked_clients: usize,
+    pub simulation_gas_limit: Option<SimulationGasLimitStatus>,
+}
+
+/// The simulation gas limit in force, as the admin API reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SimulationGasLimitStatus {
+    /// How much gas a client's balance refills by each second.
+    pub gas_per_sec: u64,
+    /// The largest balance a client can save up: the computation limit of one
+    /// transaction when the configured `burst-gas` is lower.
+    pub burst_gas: u64,
+}
+
+/// A client on the blocklist. `client` is an IP address, or an IPv6 prefix
+/// such as `2001:db8:1:2::/64`, as the block log line names it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct BlockedClient {
+    pub client: String,
+    /// Whether the client reached the node through a fullnode.
+    pub proxied: bool,
+    pub reason: BlockReason,
+    pub seconds_left: u64,
+}
+
+/// Part of the blocklist: `omitted` clients were left out to keep the list
+/// within its limit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct BlockedClients {
+    pub clients: Vec<BlockedClient>,
+    pub omitted: usize,
+}
+
+/// The simulation gas balance of a client that has not got all of its
+/// `burst-gas`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ClientGasBalance {
+    pub client: String,
+    pub gas: u64,
+}
+
+/// The clients with the lowest simulation gas balances, lowest first.
+/// `omitted` clients were left out to keep the list within its limit. A
+/// client with a full balance is not listed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SimulationGasBalances {
+    pub balances: Vec<ClientGasBalance>,
+    pub omitted: usize,
+}
+
 /// The gas each client may spend on simulations, which run transactions for
 /// free: gRPC `SimulateTransactions` and `ViewFunctionCalls`, and JSON-RPC
 /// `iota_dryRunTransactionBlock`, `iota_devInspectTransactionBlock` and
@@ -319,8 +422,8 @@ pub enum DefaultAction {
 /// 1. The rules: of the `allow` and `deny` rules that match the client, the rule with the longest
 ///    prefix decides. With an `allow` rule the node serves the client, and no policy counts or
 ///    blocks it. With a `deny` rule the node refuses the client.
-/// 2. The blocklist: when no rule matches, the node refuses a client that a policy blocked, until
-///    the block expires.
+/// 2. The blocklist: when no rule matches, the node refuses a client that a policy or an operator
+///    blocked, until the block expires.
 /// 3. `default`: what the node does with every other client.
 ///
 /// A rule is an IP address, or a network in CIDR notation such as
@@ -660,6 +763,29 @@ mod tests {
     fn an_unknown_freq_threshold_key_fails_to_load_and_names_it() {
         let error = load_error(r#"{"spam-policy-type": {"freq-threshold": {"client-limit": 5}}}"#);
         assert!(error.contains("unknown field `client-limit`"), "{error}");
+    }
+
+    /// A blocklist answer of a later node can hold a reason that this version
+    /// does not know. It still reads, and the reason shows as `unknown`.
+    #[test]
+    fn a_blocklist_with_a_reason_of_a_later_version_reads() {
+        let blocklist: super::BlockedClients = serde_json::from_str(
+            r#"{"clients": [
+                {"client": "203.0.113.9", "proxied": false, "reason": "manual", "seconds_left": 60},
+                {"client": "203.0.113.10", "proxied": false, "reason": "a-later-reason", "seconds_left": 30}
+            ], "omitted": 0}"#,
+        )
+        .unwrap();
+        let reasons = blocklist
+            .clients
+            .iter()
+            .map(|block| block.reason)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reasons,
+            [super::BlockReason::Manual, super::BlockReason::Unknown]
+        );
+        assert_eq!(super::BlockReason::Unknown.to_string(), "unknown");
     }
 
     #[test]

@@ -112,7 +112,10 @@ use iota_types::{
     supported_protocol_versions::{
         ProtocolConfig, SupportedProtocolVersions, SupportedProtocolVersionsWithHashes,
     },
-    traffic_control::{PolicyConfig, TrafficControlReconfigParams},
+    traffic_control::{
+        AccessRuleList, AccessRules, BlockedClient, BlockedClients, PolicyConfig,
+        SimulationGasBalances, TrafficControlReconfigParams, TrafficControlStatus,
+    },
     transaction::*,
     transaction_executor::{InputCheckRules, SimulateTransactionResult, VmChecks},
 };
@@ -2534,6 +2537,13 @@ impl AuthorityState {
         Ok((effects, execution_error_opt))
     }
 
+    /// Applies a change of the traffic control settings that the admin API
+    /// requested, and returns the settings in force.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidAdminRequest` when traffic control is off on this node, or when
+    /// a value of `params` is out of range.
     pub async fn reconfigure_traffic_control(
         &self,
         params: TrafficControlReconfigParams,
@@ -2548,13 +2558,177 @@ impl AuthorityState {
                     .to_string(),
             ));
         }
-        if let Some(traffic_controller) = self.traffic_controller.as_ref() {
-            traffic_controller.admin_reconfigure(params)
-        } else {
-            Err(IotaError::InvalidAdminRequest(
+        self.traffic_controller_for_admin()?
+            .admin_reconfigure(params)
+    }
+
+    /// The traffic control settings in force.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidAdminRequest` when traffic control is off on this node.
+    pub fn traffic_control_status(&self) -> IotaResult<TrafficControlStatus> {
+        Ok(self.traffic_controller_for_admin()?.status())
+    }
+
+    /// Whether traffic control runs in dry run, in which case the node serves
+    /// every client.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidAdminRequest` when traffic control is off on this node.
+    pub fn traffic_control_dry_run(&self) -> IotaResult<bool> {
+        Ok(self.traffic_controller_for_admin()?.dry_run())
+    }
+
+    /// The traffic control settings in force, in the shape of `policy-config`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidAdminRequest` when traffic control is off on this node.
+    pub fn traffic_control_policy_config(&self) -> IotaResult<PolicyConfig> {
+        Ok(self.traffic_controller_for_admin()?.runtime_policy_config())
+    }
+
+    /// The access rules of traffic control in force.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidAdminRequest` when traffic control is off on this node.
+    pub fn traffic_control_access_rules(&self) -> IotaResult<AccessRules> {
+        Ok(self.traffic_controller_for_admin()?.access_rules())
+    }
+
+    /// Adds an access rule to `list`, and returns whether `list` did not hold
+    /// it already.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidAdminRequest` when traffic control is off on this node, when
+    /// `rule` is neither an IP address nor a CIDR network, or has host bits
+    /// set, or when the other list holds the same network.
+    pub fn add_traffic_control_access_rule(
+        &self,
+        list: AccessRuleList,
+        rule: &str,
+    ) -> IotaResult<bool> {
+        self.traffic_controller_for_admin()?
+            .add_access_rule(list, rule)
+    }
+
+    /// Removes an access rule from `list`, and returns whether `list` held it.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidAdminRequest` when traffic control is off on this node, or when
+    /// `rule` is neither an IP address nor a CIDR network, or has host bits
+    /// set.
+    pub fn remove_traffic_control_access_rule(
+        &self,
+        list: AccessRuleList,
+        rule: &str,
+    ) -> IotaResult<bool> {
+        self.traffic_controller_for_admin()?
+            .remove_access_rule(list, rule)
+    }
+
+    /// The name of the access rule `rule` as the node holds it, such as
+    /// `198.51.100.0/24` for `::ffff:198.51.100.0/120`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidAdminRequest` when traffic control is off on this node, or when
+    /// `rule` is neither an IP address nor a CIDR network, or has host bits
+    /// set.
+    pub fn traffic_control_access_rule_name(&self, rule: &str) -> IotaResult<String> {
+        self.traffic_controller_for_admin()?.access_rule_name(rule)
+    }
+
+    /// The traffic control settings in force, in the shape of a change.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidAdminRequest` when traffic control is off on this node.
+    pub fn traffic_control_settings(&self) -> IotaResult<TrafficControlReconfigParams> {
+        Ok(self.traffic_controller_for_admin()?.get_current_state())
+    }
+
+    /// The clients that traffic control refuses, at most `limit` of them.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidAdminRequest` when traffic control is off on this node.
+    pub fn traffic_control_blocklist(&self, limit: usize) -> IotaResult<BlockedClients> {
+        Ok(self.traffic_controller_for_admin()?.blocklist(limit))
+    }
+
+    /// Refuses `client`, an IP address or an IPv6 prefix as the blocklist
+    /// names it, for `ttl_sec` seconds, and returns its block in force.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidAdminRequest` when traffic control is off on this node, or when
+    /// [`TrafficController::block_client_manually`] rejects the block.
+    pub fn block_traffic_control_client(
+        &self,
+        client: &str,
+        ttl_sec: u64,
+    ) -> IotaResult<BlockedClient> {
+        self.traffic_controller_for_admin()?
+            .block_client_manually(client, ttl_sec)
+    }
+
+    /// Drops the blocks of `client`, an IP address or an IPv6 prefix as the
+    /// blocklist names it, and returns whether it had one in force. Also
+    /// resets what the spam and error policies counted for `client` and its
+    /// simulation gas balance, also when it had no block.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidAdminRequest` when traffic control is off on this node, or when
+    /// `client` is neither an IP address nor an IPv6 prefix as the blocklist
+    /// names it.
+    pub fn unblock_traffic_control_client(&self, client: &str) -> IotaResult<bool> {
+        self.traffic_controller_for_admin()?.unblock_client(client)
+    }
+
+    /// The name that the blocklist gives `client`, an IP address or an IPv6
+    /// prefix as the blocklist names it: an IPv6 address is named by its
+    /// prefix, such as `2001:db8:1:2::/64`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidAdminRequest` when traffic control is off on this node, or when
+    /// `client` is neither an IP address nor an IPv6 prefix as the blocklist
+    /// names it.
+    pub fn traffic_control_blocklist_name_of_client(&self, client: &str) -> IotaResult<String> {
+        self.traffic_controller_for_admin()?
+            .blocklist_name_of_client(client)
+    }
+
+    /// The `top` clients with the lowest simulation gas balances, lowest
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidAdminRequest` when traffic control is off on this node.
+    pub fn traffic_control_simulation_gas_balances(
+        &self,
+        top: usize,
+    ) -> IotaResult<SimulationGasBalances> {
+        Ok(self
+            .traffic_controller_for_admin()?
+            .simulation_gas_balances(top))
+    }
+
+    /// The traffic controller, or the error the admin API answers with when
+    /// traffic control is off.
+    fn traffic_controller_for_admin(&self) -> IotaResult<&TrafficController> {
+        self.traffic_controller.as_deref().ok_or_else(|| {
+            IotaError::InvalidAdminRequest(
                 "Traffic controller is not configured on this node".to_string(),
-            ))
-        }
+            )
+        })
     }
 
     #[instrument(level = "trace", skip_all)]
