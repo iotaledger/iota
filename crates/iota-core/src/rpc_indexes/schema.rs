@@ -372,10 +372,13 @@ pub(crate) struct DisplayIndexKey {
     pub(super) object_type: StructTag,
 }
 
-/// Display index value: a type's published template, as `(field, template)`
-/// pairs in publication order, and the template version.
-#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
+/// Display index value: the `Display<T>` object the template came from, its
+/// version, and the template as `(field, template)` pairs in publication order.
+/// The object id lets the seed tell one `Display<T>` of a type from another, so
+/// it never overwrites the event path's row with a different object's template.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
 pub(crate) struct DisplayIndexInfo {
+    pub(super) object_id: ObjectId,
     pub(super) version: u16,
     pub(super) fields: Vec<(String, String)>,
 }
@@ -404,6 +407,7 @@ pub(super) fn try_create_display_index_info(
             object_type: (**object_type).clone(),
         },
         DisplayIndexInfo {
+            object_id: display_event.id.bytes,
             version: display_event.version,
             fields,
         },
@@ -428,6 +432,12 @@ pub(super) fn try_create_display_index_info_from_object(
         return None;
     };
     let display: Display<()> = bcs::from_bytes(move_object.contents()).ok()?;
+    // Version 0 is a `Display<T>` created but never published with
+    // `update_version`, so the event path recorded no template for it. The
+    // seed carries only published templates, to match.
+    if display.version == 0 {
+        return None;
+    }
     let fields: VecMap<String, String> = display.fields.try_into().ok()?;
     let fields = fields
         .contents
@@ -440,6 +450,7 @@ pub(super) fn try_create_display_index_info_from_object(
             object_type: (**object_type).clone(),
         },
         DisplayIndexInfo {
+            object_id: object.id(),
             version: display.version,
             fields,
         },
@@ -455,8 +466,9 @@ fn is_display(struct_tag: &StructTag) -> bool {
         && struct_tag.name() == &DISPLAY_STRUCT_NAME
 }
 
-/// Keeps the higher-versioned of the display rows gathered for a type so far,
-/// mirroring the latest-version-wins merge the event path does per checkpoint.
+/// Keeps the display row with the highest `(version, object id)` gathered for a
+/// type so far. The object id breaks ties so the result does not depend on the
+/// order the events or live objects are merged in.
 pub(super) fn merge_display_into(
     index: &mut HashMap<DisplayIndexKey, DisplayIndexInfo>,
     key: DisplayIndexKey,
@@ -464,7 +476,8 @@ pub(super) fn merge_display_into(
 ) {
     match index.entry(key) {
         Entry::Occupied(mut occupied) => {
-            if info.version >= occupied.get().version {
+            let current = occupied.get();
+            if (info.version, info.object_id) > (current.version, current.object_id) {
                 occupied.insert(info);
             }
         }

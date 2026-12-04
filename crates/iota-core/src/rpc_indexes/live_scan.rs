@@ -438,7 +438,22 @@ fn write_display_metadata(
     tables: &IndexStoreTables,
     display_metadata: DisplayMetadata,
 ) -> Result<(), TypedStoreError> {
-    tables.display.multi_insert(display_metadata.into_inner())
+    // The event path keeps each type's row current per checkpoint, so the seed
+    // only fills a type the table is missing, or advances the row of the same
+    // Display object to a newer version, for when the events past the stored
+    // version were pruned before this store indexed them. A stored row from a
+    // different object is the event path's latest-published template for the
+    // type; the seed never replaces it with another object's.
+    let mut rows = Vec::new();
+    for (key, info) in display_metadata.into_inner() {
+        if let Some(stored) = tables.display.get(&key)? {
+            if stored.object_id != info.object_id || info.version <= stored.version {
+                continue;
+            }
+        }
+        rows.push((key, info));
+    }
+    tables.display.multi_insert(rows)
 }
 
 /// The RPC index tables opened for a formal-snapshot restore.

@@ -2983,6 +2983,284 @@ async fn test_display_backfill_seeds_an_existing_store_from_the_live_set() {
     );
 }
 
+/// A store that already holds the template the event path published must keep
+/// it through a re-seed: the live `Display<T>` object's current fields can
+/// differ from the published template (an `edit` without `update_version`), so
+/// the scan fills only the types the table is missing, it never replaces a row.
+#[tokio::test]
+async fn test_display_backfill_keeps_a_current_event_row() {
+    let dir = iota_common::tempdir();
+    let owner = iota_types::base_types::dbg_addr(1);
+    let gas_object = Object::new_gas_with_balance_and_owner_for_testing(100, owner);
+    let displayed_type: StructTag = "0x2::hero::Hero".parse().unwrap();
+    // The live object carries fields that were edited but never published.
+    let display = display_object(&displayed_type, &[("name", "{staged}")], 1);
+    let display_id = display.id();
+    let objects = [gas_object, display];
+
+    let authority_state = crate::authority::test_authority_builder::TestAuthorityBuilder::new()
+        .insert_genesis_checkpoint()
+        .build()
+        .await;
+    authority_state.insert_genesis_objects(&objects);
+    let checkpoint_store = &authority_state.checkpoint_store;
+    let genesis_checkpoint = checkpoint_store
+        .get_checkpoint_by_sequence_number(0)
+        .unwrap()
+        .unwrap();
+    checkpoint_store
+        .update_highest_executed_checkpoint(&genesis_checkpoint)
+        .unwrap();
+    let store = RpcIndexesStore::new(
+        dir.path().join("index"),
+        None,
+        &Registry::default(),
+        BTreeSet::from([IndexGroup::Grpc]),
+        Some(128),
+        None,
+        &authority_state.database_for_testing(),
+        checkpoint_store,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    store.wait_for_history_backfill_for_testing().await;
+
+    // Stand in for the published template the event path wrote, then force a
+    // re-seed by clearing the marker while keeping the row.
+    let display_key = super::schema::DisplayIndexKey {
+        object_type: displayed_type.clone(),
+    };
+    store
+        .tables
+        .display
+        .insert(
+            &display_key,
+            &super::schema::DisplayIndexInfo {
+                object_id: display_id,
+                version: 1,
+                fields: vec![("name".to_string(), "{published}".to_string())],
+            },
+        )
+        .unwrap();
+    store.tables.display_backfilled.remove(&()).unwrap();
+
+    store
+        .backfill_display_from_live_set(
+            &authority_state.database_for_testing(),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.get_display_fields(&displayed_type).unwrap(),
+        Some(vec![("name".to_string(), "{published}".to_string())]),
+        "the re-seed must keep the published template, not the live object's \
+         unpublished fields"
+    );
+}
+
+/// The event path keeps the latest-published template for a type, which can be
+/// a different `Display<T>` object than the highest-versioned one in the live
+/// set. A re-seed must not replace that row with another object's template,
+/// even when the other object has a higher version.
+#[tokio::test]
+async fn test_display_backfill_keeps_a_row_from_a_different_object() {
+    let dir = iota_common::tempdir();
+    let owner = iota_types::base_types::dbg_addr(1);
+    let gas_object = Object::new_gas_with_balance_and_owner_for_testing(100, owner);
+    let displayed_type: StructTag = "0x2::hero::Hero".parse().unwrap();
+    // A live object at a higher version than the stored row, but a different
+    // Display object than the one the event path recorded.
+    let display = display_object(&displayed_type, &[("name", "{live}")], 5);
+    let objects = [gas_object, display];
+
+    let authority_state = crate::authority::test_authority_builder::TestAuthorityBuilder::new()
+        .insert_genesis_checkpoint()
+        .build()
+        .await;
+    authority_state.insert_genesis_objects(&objects);
+    let checkpoint_store = &authority_state.checkpoint_store;
+    let genesis_checkpoint = checkpoint_store
+        .get_checkpoint_by_sequence_number(0)
+        .unwrap()
+        .unwrap();
+    checkpoint_store
+        .update_highest_executed_checkpoint(&genesis_checkpoint)
+        .unwrap();
+    let store = RpcIndexesStore::new(
+        dir.path().join("index"),
+        None,
+        &Registry::default(),
+        BTreeSet::from([IndexGroup::Grpc]),
+        Some(128),
+        None,
+        &authority_state.database_for_testing(),
+        checkpoint_store,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    store.wait_for_history_backfill_for_testing().await;
+
+    // The event path's row, for another object and at a lower version.
+    let display_key = super::schema::DisplayIndexKey {
+        object_type: displayed_type.clone(),
+    };
+    store
+        .tables
+        .display
+        .insert(
+            &display_key,
+            &super::schema::DisplayIndexInfo {
+                object_id: ObjectId::ZERO,
+                version: 1,
+                fields: vec![("name".to_string(), "{published}".to_string())],
+            },
+        )
+        .unwrap();
+    store.tables.display_backfilled.remove(&()).unwrap();
+
+    store
+        .backfill_display_from_live_set(
+            &authority_state.database_for_testing(),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.get_display_fields(&displayed_type).unwrap(),
+        Some(vec![("name".to_string(), "{published}".to_string())]),
+        "the re-seed must keep the event path's row, not a higher-versioned \
+         different object's template"
+    );
+}
+
+/// When the events past a `Display<T>` object's stored version were pruned
+/// before this store indexed them, a re-seed advances that same object's row to
+/// the live object's current version.
+#[tokio::test]
+async fn test_display_backfill_advances_the_same_object_to_a_newer_version() {
+    let dir = iota_common::tempdir();
+    let owner = iota_types::base_types::dbg_addr(1);
+    let gas_object = Object::new_gas_with_balance_and_owner_for_testing(100, owner);
+    let displayed_type: StructTag = "0x2::hero::Hero".parse().unwrap();
+    let display = display_object(&displayed_type, &[("name", "{v5}")], 5);
+    let display_id = display.id();
+    let objects = [gas_object, display];
+
+    let authority_state = crate::authority::test_authority_builder::TestAuthorityBuilder::new()
+        .insert_genesis_checkpoint()
+        .build()
+        .await;
+    authority_state.insert_genesis_objects(&objects);
+    let checkpoint_store = &authority_state.checkpoint_store;
+    let genesis_checkpoint = checkpoint_store
+        .get_checkpoint_by_sequence_number(0)
+        .unwrap()
+        .unwrap();
+    checkpoint_store
+        .update_highest_executed_checkpoint(&genesis_checkpoint)
+        .unwrap();
+    let store = RpcIndexesStore::new(
+        dir.path().join("index"),
+        None,
+        &Registry::default(),
+        BTreeSet::from([IndexGroup::Grpc]),
+        Some(128),
+        None,
+        &authority_state.database_for_testing(),
+        checkpoint_store,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    store.wait_for_history_backfill_for_testing().await;
+
+    // The same object's row at an older version, as if its later events were
+    // pruned before this store indexed them.
+    let display_key = super::schema::DisplayIndexKey {
+        object_type: displayed_type.clone(),
+    };
+    store
+        .tables
+        .display
+        .insert(
+            &display_key,
+            &super::schema::DisplayIndexInfo {
+                object_id: display_id,
+                version: 1,
+                fields: vec![("name".to_string(), "{v1}".to_string())],
+            },
+        )
+        .unwrap();
+    store.tables.display_backfilled.remove(&()).unwrap();
+
+    store
+        .backfill_display_from_live_set(
+            &authority_state.database_for_testing(),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.get_display_fields(&displayed_type).unwrap(),
+        Some(vec![("name".to_string(), "{v5}".to_string())]),
+        "the re-seed must advance the same object's row to the live version"
+    );
+}
+
+/// A `Display<T>` created but never published (version 0) has no template to
+/// serve, matching the event path, which only records a `DisplayVersionUpdated`
+/// event. The live-object scan must skip it rather than seed its unpublished
+/// fields.
+#[tokio::test]
+async fn test_display_backfill_skips_an_unpublished_display() {
+    let dir = iota_common::tempdir();
+    let owner = iota_types::base_types::dbg_addr(1);
+    let gas_object = Object::new_gas_with_balance_and_owner_for_testing(100, owner);
+    let displayed_type: StructTag = "0x2::hero::Hero".parse().unwrap();
+    let display = display_object(&displayed_type, &[("name", "{name}")], 0);
+    let objects = [gas_object, display];
+
+    let authority_state = crate::authority::test_authority_builder::TestAuthorityBuilder::new()
+        .insert_genesis_checkpoint()
+        .build()
+        .await;
+    authority_state.insert_genesis_objects(&objects);
+    let checkpoint_store = &authority_state.checkpoint_store;
+    let genesis_checkpoint = checkpoint_store
+        .get_checkpoint_by_sequence_number(0)
+        .unwrap()
+        .unwrap();
+    checkpoint_store
+        .update_highest_executed_checkpoint(&genesis_checkpoint)
+        .unwrap();
+    let store = RpcIndexesStore::new(
+        dir.path().join("index"),
+        None,
+        &Registry::default(),
+        BTreeSet::from([IndexGroup::Grpc]),
+        Some(128),
+        None,
+        &authority_state.database_for_testing(),
+        checkpoint_store,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    store.wait_for_history_backfill_for_testing().await;
+
+    assert_eq!(
+        store.get_display_fields(&displayed_type).unwrap(),
+        None,
+        "an unpublished Display<T> (version 0) must not seed the display index"
+    );
+}
+
 /// A store that has not indexed anything yet — no watermark — needs no catch-up
 /// scan: the event path fills `display` from its first checkpoint onward, with
 /// no gap. The backfill marks it seeded without scanning, so a later open does
