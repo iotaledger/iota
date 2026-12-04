@@ -177,6 +177,31 @@ async fn an_extended_snapshot_expires_after_the_idle_timeout() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_idle_timeout_longer_than_the_lifetime_ends_at_the_lifetime() {
+    let dir = iota_common::tempdir();
+    let store = open_store(dir.path());
+    let snapshots = page_snapshots_with(
+        &store,
+        PageSnapshotConfig {
+            idle_timeout_ms: (MAX_LIFETIME * 2).as_millis() as u64,
+            max_lifetime_ms: MAX_LIFETIME.as_millis() as u64,
+            max_snapshots: 16,
+        },
+    );
+    let parent = ObjectId::random();
+    index_checkpoint(&store, 1, parent, &[ObjectId::random()]);
+    let reference = acquire(&store, &snapshots, None).reference;
+    snapshots.extend(reference.unwrap());
+    index_checkpoint(&store, 2, parent, &[ObjectId::random()]);
+
+    tokio::time::advance(MAX_LIFETIME).await;
+    assert_eq!(
+        checkpoint_of(&acquire(&store, &snapshots, reference)),
+        Some(2)
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_page_built_after_the_idle_timeout_still_extends_its_snapshot() {
     let dir = iota_common::tempdir();
     let store = open_store(dir.path());

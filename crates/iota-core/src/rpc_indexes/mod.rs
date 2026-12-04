@@ -678,6 +678,11 @@ impl RpcIndexesStore {
     /// under, and must be the same on every open of a database; a node names
     /// [`epoch_buckets::HISTORIC_DB_DIR`] in its live database directory.
     /// Unset, the root is that directory in `path` itself.
+    ///
+    /// # Panics
+    ///
+    /// If `registry` already holds the RPC index metrics, that is if another
+    /// store was opened with it.
     pub async fn new(
         path: PathBuf,
         historic_db_path: Option<&Path>,
@@ -1280,8 +1285,8 @@ impl RpcIndexesStore {
     }
 
     /// Keeps the object versions that the rows of a paginated query's
-    /// snapshot name readable while the snapshot is held. Only the first call
-    /// has an effect.
+    /// snapshot name readable while the snapshot is held. A later call
+    /// replaces the retention for the snapshots taken after it.
     pub(crate) fn set_object_retention(&self, object_retention: Arc<ObjectRetention>) {
         self.page_snapshots.set_object_retention(object_retention);
     }

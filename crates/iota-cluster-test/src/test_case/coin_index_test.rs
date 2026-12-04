@@ -523,26 +523,28 @@ impl TestCaseImpl for CoinIndexTest {
             assert!(!managed_coins_12_40.has_next_page);
         }
 
-        // 12. add one coin to envelope, now we only have 39 coins
+        // 12. add one coin to envelope, now we only have 39 coins. The pages
+        // after a cursor show the coins as of the query's first page, so a new
+        // query without a cursor is what sees the change.
         let removed_coin_id = managed_coins.get(20).unwrap().coin_object_id;
         let _ = add_to_envelope(ctx, package.object_id, envelope.object_id, removed_coin_id).await;
-        let managed_coins_12_39 = client
+        let managed_coins_1_39 = client
             .coin_read_api()
-            .get_coins(account, Some(coin_type_str.clone()), cursor, Some(40))
+            .get_coins(account, Some(coin_type_str.clone()), None, Some(40))
             .await
             .unwrap();
-        assert_eq!(managed_coins_12_39.data.len(), 28);
+        assert_eq!(managed_coins_1_39.data.len(), 39);
         assert_eq!(
-            managed_coins_12_39.data.last().unwrap().coin_object_id,
+            managed_coins_1_39.data.last().unwrap().coin_object_id,
             last_managed_coin
         );
         assert!(
-            !managed_coins_12_39
+            !managed_coins_1_39
                 .data
                 .iter()
                 .any(|coin| coin.coin_object_id == removed_coin_id)
         );
-        assert!(!managed_coins_12_39.has_next_page);
+        assert!(!managed_coins_1_39.has_next_page);
 
         // =========================== Test Get Coins Ends ===========================
 

@@ -286,7 +286,7 @@ fn replace_created_object_type(
 /// `init` alone writes no watermark, so a crash before the WAL-less bulk
 /// writes are flushed is detected on the next open instead of adopted.
 #[tokio::test]
-async fn test_rebuild_is_not_adopted_before_the_flush() {
+async fn rebuild_is_not_adopted_before_the_flush() {
     let dir = iota_common::tempdir();
     let checkpoint_store = CheckpointStore::new(&dir.path().join("checkpoints"));
     mark_checkpoint_executed(&checkpoint_store, 5);
@@ -320,7 +320,7 @@ async fn test_rebuild_is_not_adopted_before_the_flush() {
 /// nothing, even when the store has no history rows for it, as after a
 /// rebuild.
 #[tokio::test]
-async fn test_checkpoints_held_at_open_are_not_applied_again() {
+async fn checkpoints_held_at_open_are_not_applied_again() {
     let dir = iota_common::tempdir();
     let path = dir.path().to_path_buf();
     let index_store = open_index_store(path.clone());
@@ -375,7 +375,7 @@ async fn test_checkpoints_held_at_open_are_not_applied_again() {
 /// A rebuild covers the executed checkpoint and every later one whose
 /// transactions all have their outputs committed.
 #[tokio::test]
-async fn test_highest_checkpoint_with_committed_outputs() {
+async fn highest_checkpoint_with_committed_outputs() {
     let dir = iota_common::tempdir();
     let checkpoint_store = CheckpointStore::new(&dir.path().join("checkpoints"));
     let mut builder = TestCheckpointDataBuilder::new(0);
@@ -412,7 +412,7 @@ async fn test_highest_checkpoint_with_committed_outputs() {
 
 /// When a store must be wiped and rebuilt.
 #[tokio::test]
-async fn test_needs_to_do_initialization_cases() {
+async fn needs_to_do_initialization_cases() {
     let tmp_dir = iota_common::tempdir();
     let cp_dir = iota_common::tempdir();
     let checkpoint_store = CheckpointStore::new(&cp_dir.path().join("checkpoints"));
@@ -558,7 +558,7 @@ async fn test_needs_to_do_initialization_cases() {
 /// A store opened with a historic root keeps its history buckets there,
 /// outside its own directory, also when the open rebuilds the store.
 #[tokio::test]
-async fn test_the_history_lives_under_the_root_the_store_is_opened_with() {
+async fn the_history_lives_under_the_root_the_store_is_opened_with() {
     let dir = iota_common::tempdir();
     let index_dir = dir.path().join(super::schema::RPC_INDEXES_DIR);
     let historic_dir = dir.path().join("historic");
@@ -590,7 +590,7 @@ async fn test_the_history_lives_under_the_root_the_store_is_opened_with() {
 /// directory as soon as it wipes the store, not once it is done, so a rebuild
 /// cut short leaves no stale history behind either.
 #[tokio::test]
-async fn test_a_rebuild_deletes_the_wiped_history_before_it_runs() {
+async fn a_rebuild_deletes_the_wiped_history_before_it_runs() {
     let dir = iota_common::tempdir();
     let index_dir = dir.path().join(super::schema::RPC_INDEXES_DIR);
     let historic_dir = dir.path().join("historic");
@@ -622,7 +622,7 @@ async fn test_a_rebuild_deletes_the_wiped_history_before_it_runs() {
 }
 
 #[tokio::test]
-async fn test_a_cancelled_rebuild_fails_the_open() {
+async fn a_cancelled_rebuild_fails_the_open() {
     let dir = iota_common::tempdir();
     let index_dir = dir.path().join(super::schema::RPC_INDEXES_DIR);
     let checkpoint_store = CheckpointStore::new(&dir.path().join("checkpoints"));
@@ -683,7 +683,7 @@ async fn test_a_cancelled_rebuild_fails_the_open() {
 /// An unopenable database is wiped and rebuilt instead of crash-looping
 /// the node.
 #[tokio::test]
-async fn test_unopenable_database_is_wiped_and_rebuilt() {
+async fn unopenable_database_is_wiped_and_rebuilt() {
     let (authority_state, genesis_tx_digest) = genesis_authority_state().await;
     let checkpoint_store = &authority_state.checkpoint_store;
     let index_dir = iota_common::tempdir();
@@ -713,7 +713,7 @@ async fn test_unopenable_database_is_wiped_and_rebuilt() {
 /// Pruned epochs must not be recreated by `ensure`, before or after a
 /// reopen; the retention floor persists across restarts.
 #[tokio::test]
-async fn test_pruned_epochs_are_not_recreated() {
+async fn pruned_epochs_are_not_recreated() {
     let tmp_dir = iota_common::tempdir();
     let mut index_store = open_index_store(tmp_dir.path().to_path_buf());
     index_store.epochs_to_retain = Some(1);
@@ -732,7 +732,7 @@ async fn test_pruned_epochs_are_not_recreated() {
 /// Raising `num_epochs_to_retain_for_indexes` across a restart does not
 /// move the earliest retained epoch back down.
 #[tokio::test]
-async fn test_the_earliest_retained_epoch_never_moves_backwards() {
+async fn the_earliest_retained_epoch_never_moves_backwards() {
     let tmp_dir = iota_common::tempdir();
     let mut index_store = open_index_store(tmp_dir.path().to_path_buf());
     index_store.epochs_to_retain = Some(2);
@@ -754,7 +754,7 @@ async fn test_the_earliest_retained_epoch_never_moves_backwards() {
 /// horizon even before the first pruning pass has persisted the
 /// `earliest_retained_epoch` floor.
 #[tokio::test]
-async fn test_backfill_stops_at_the_retention_horizon() {
+async fn backfill_stops_at_the_retention_horizon() {
     let (authority_state, _) = genesis_authority_state().await;
     let checkpoint_store = &authority_state.checkpoint_store;
 
@@ -781,7 +781,7 @@ async fn test_backfill_stops_at_the_retention_horizon() {
 }
 
 #[tokio::test]
-async fn test_shutdown_stops_the_backfill() {
+async fn shutdown_stops_the_backfill() {
     let (authority_state, _) = genesis_authority_state().await;
     let checkpoint_store = &authority_state.checkpoint_store;
     let index_dir = iota_common::tempdir();
@@ -806,7 +806,7 @@ async fn test_shutdown_stops_the_backfill() {
 /// A store maintaining only the gRPC group fills the digest table from
 /// checkpoint contents alone, and leaves the JSON-RPC-only tables empty.
 #[tokio::test]
-async fn test_grpc_only_backfill_fills_digests_from_contents() {
+async fn grpc_only_backfill_fills_digests_from_contents() {
     let (authority_state, genesis_tx_digest) = genesis_authority_state().await;
     let checkpoint_store = &authority_state.checkpoint_store;
     let tmp_dir = iota_common::tempdir();
@@ -881,7 +881,7 @@ fn display_version_updated_event(object_type: &StructTag, fields: &[(&str, &str)
 }
 
 #[tokio::test]
-async fn test_display_index_round_trip() {
+async fn display_index_round_trip() {
     let dir = iota_common::tempdir();
     let index_store = open_index_store(dir.path().to_path_buf());
 
@@ -914,7 +914,7 @@ async fn test_display_index_round_trip() {
 }
 
 #[tokio::test]
-async fn test_display_index_keeps_latest_version() {
+async fn display_index_keeps_latest_version() {
     let dir = iota_common::tempdir();
     let index_store = open_index_store(dir.path().to_path_buf());
     let object_type: StructTag = "0x2::hero::Hero".parse().unwrap();
@@ -944,7 +944,7 @@ async fn test_display_index_keeps_latest_version() {
 }
 
 #[tokio::test]
-async fn test_display_index_maintained_for_jsonrpc_only_store() {
+async fn display_index_maintained_for_jsonrpc_only_store() {
     let dir = iota_common::tempdir();
     // A store serving only the JSON-RPC group, with no gRPC group.
     let index_store = RpcIndexesStore::new_without_init(
@@ -972,7 +972,7 @@ async fn test_display_index_maintained_for_jsonrpc_only_store() {
 }
 
 #[tokio::test]
-async fn test_get_transaction_by_move_function() {
+async fn get_transaction_by_move_function() {
     let tmp_dir = iota_common::tempdir();
     let index_store = open_index_store(tmp_dir.path().to_path_buf());
     let bucket = index_store.ensure_history_bucket(0).unwrap();
@@ -1054,7 +1054,7 @@ async fn test_get_transaction_by_move_function() {
 /// Transactions chain across epoch buckets in global sequence order, and a
 /// cursor into a pruned epoch is refused rather than restarting the scan.
 #[tokio::test]
-async fn test_history_epoch_buckets_chain_and_prune() {
+async fn history_epoch_buckets_chain_and_prune() {
     let tmp_dir = iota_common::tempdir();
     let index_store = open_index_store(tmp_dir.path().to_path_buf());
 
@@ -1146,7 +1146,7 @@ async fn test_history_epoch_buckets_chain_and_prune() {
 /// Events with equal timestamps chain across epoch buckets in global
 /// sequence order.
 #[tokio::test]
-async fn test_events_chain_across_epoch_buckets() {
+async fn events_chain_across_epoch_buckets() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let event = || Event {
         package_id: ObjectId::ZERO,
@@ -1189,7 +1189,7 @@ async fn test_events_chain_across_epoch_buckets() {
 /// Paging a time range with a cursor moves on through events of later
 /// timestamps instead of returning the same page again.
 #[tokio::test]
-async fn test_time_range_pages_continue_from_the_cursor() {
+async fn time_range_pages_continue_from_the_cursor() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let event = || Event {
         package_id: ObjectId::ZERO,
@@ -1252,7 +1252,7 @@ async fn test_time_range_pages_continue_from_the_cursor() {
 /// A time range that ends before it starts holds no events, also when a page
 /// continues from a cursor the node holds.
 #[tokio::test]
-async fn test_an_inverted_time_range_with_a_cursor_is_empty() {
+async fn an_inverted_time_range_with_a_cursor_is_empty() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let mut checkpoint = TestCheckpointDataBuilder::new(0)
         .start_transaction(0)
@@ -1285,7 +1285,7 @@ async fn test_an_inverted_time_range_with_a_cursor_is_empty() {
 /// timestamp, and continues no page: scanning from the range's edge instead
 /// would repeat the events of earlier pages.
 #[tokio::test]
-async fn test_a_cursor_naming_no_event_continues_no_time_range_page() {
+async fn a_cursor_naming_no_event_continues_no_time_range_page() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let checkpoint = TestCheckpointDataBuilder::new(0)
         .start_transaction(0)
@@ -1333,7 +1333,7 @@ fn insert_gas_coin(index_store: &RpcIndexesStore, owner: Address, balance: u64) 
 /// The balance caches agree with the owner index, invalidated by hand where
 /// a commit would merge a delta.
 #[tokio::test]
-async fn test_index_cache() {
+async fn index_cache() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let address = Address::random();
 
@@ -1410,7 +1410,7 @@ async fn test_index_cache() {
 /// A cache-miss repopulation racing a commit does not get the checkpoint's
 /// delta applied on top of a value that already includes it.
 #[tokio::test]
-async fn test_balance_cache_repopulation_cannot_race_a_commit() {
+async fn balance_cache_repopulation_cannot_race_a_commit() {
     let index_store = std::sync::Arc::new(open_index_store(
         iota_common::tempdir().path().to_path_buf(),
     ));
@@ -1468,7 +1468,7 @@ async fn test_balance_cache_repopulation_cannot_race_a_commit() {
 /// but leaves the caches alone: the next read gets the committed balance. The
 /// read scans without the owner's lock, which the commit holds.
 #[tokio::test]
-async fn test_a_balance_read_across_a_commit_is_not_cached() {
+async fn a_balance_read_across_a_commit_is_not_cached() {
     let index_store = std::sync::Arc::new(open_index_store(
         iota_common::tempdir().path().to_path_buf(),
     ));
@@ -1510,7 +1510,7 @@ async fn test_a_balance_read_across_a_commit_is_not_cached() {
 
 /// The caching layout resolver resolves each struct tag once.
 #[test]
-fn test_caching_layout_resolver_memoizes_by_tag() {
+fn caching_layout_resolver_memoizes_by_tag() {
     use iota_types::layout_resolver::LayoutResolver;
     use move_core_types::annotated_value::{MoveDatatypeLayout, MoveStructLayout};
 
@@ -1573,7 +1573,7 @@ fn dynamic_field_page(
 
 /// A page starts after the cursor's id, even when its row is gone.
 #[tokio::test]
-async fn test_dynamic_field_page_excludes_only_the_cursor() {
+async fn dynamic_field_page_excludes_only_the_cursor() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let parent = ObjectId::random();
     let field_ids = seed_dynamic_fields(&index_store, parent);
@@ -1688,7 +1688,7 @@ fn seed_ten_owner_objects(
 /// page does not read further to find out whether more objects match, so the
 /// last page can be empty.
 #[tokio::test]
-async fn test_owner_page_fills_from_the_objects_the_filter_keeps() {
+async fn owner_page_fills_from_the_objects_the_filter_keeps() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let owner = Address::random();
     let mut object_store = BTreeMap::new();
@@ -1728,7 +1728,7 @@ async fn test_owner_page_fills_from_the_objects_the_filter_keeps() {
 /// A page stops after reading `max_read` rows, matching or not, and then
 /// continues from the last row read, which need not be on the page.
 #[tokio::test]
-async fn test_owner_page_stops_after_reading_the_limit() {
+async fn owner_page_stops_after_reading_the_limit() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let owner = Address::random();
     let mut object_store = BTreeMap::new();
@@ -1757,7 +1757,7 @@ async fn test_owner_page_stops_after_reading_the_limit() {
 /// A row whose object has moved on since the version it was written for is
 /// left out of the listing rather than reported under its old owner.
 #[tokio::test]
-async fn test_owner_objects_omit_a_row_whose_object_moved_on() {
+async fn owner_objects_omit_a_row_whose_object_moved_on() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let owner = Address::random();
     let mut object_store = BTreeMap::new();
@@ -1800,7 +1800,7 @@ async fn test_owner_objects_omit_a_row_whose_object_moved_on() {
 /// Pages follow the owner index's key order and each continues exactly
 /// where the previous one stopped.
 #[tokio::test]
-async fn test_owner_pages_follow_the_unified_key_order() {
+async fn owner_pages_follow_the_unified_key_order() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let owner = Address::random();
     let mut object_store = BTreeMap::new();
@@ -1844,7 +1844,7 @@ async fn test_owner_pages_follow_the_unified_key_order() {
 /// the same rows as filtering the unfiltered scan in memory, also when paged
 /// one row at a time.
 #[tokio::test]
-async fn test_filtered_owner_pages_match_the_unfiltered_scan() {
+async fn filtered_owner_pages_match_the_unfiltered_scan() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let owner = Address::random();
     let mut object_store = BTreeMap::new();
@@ -1924,7 +1924,7 @@ async fn test_filtered_owner_pages_match_the_unfiltered_scan() {
 /// A page resumes after a cursor whose object has since been spent, since
 /// the cursor carries the position of its row.
 #[tokio::test]
-async fn test_owner_cursor_of_a_deleted_object_still_resumes() {
+async fn owner_cursor_of_a_deleted_object_still_resumes() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let owner = Address::random();
     let mut object_store = BTreeMap::new();
@@ -1957,7 +1957,7 @@ async fn test_owner_cursor_of_a_deleted_object_still_resumes() {
 /// one coin type and across all of them, and each continues exactly where
 /// the previous one stopped.
 #[tokio::test]
-async fn test_owned_coins_pages_follow_the_unified_key_order() {
+async fn owned_coins_pages_follow_the_unified_key_order() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let owner = Address::random();
     let mut object_store = BTreeMap::new();
@@ -2050,7 +2050,7 @@ async fn test_owned_coins_pages_follow_the_unified_key_order() {
 /// A coin page stops after `max_read` rows even when none of them names a
 /// coin it can read, and the next page continues after the last row read.
 #[tokio::test]
-async fn test_owned_coins_pages_read_a_bounded_number_of_rows() {
+async fn owned_coins_pages_read_a_bounded_number_of_rows() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let owner = Address::random();
     let mut object_store = BTreeMap::new();
@@ -2077,7 +2077,7 @@ async fn test_owned_coins_pages_read_a_bounded_number_of_rows() {
 /// of the checkpoint their first page read, and a last page names no
 /// snapshot.
 #[tokio::test]
-async fn test_owner_and_coin_pages_read_from_the_snapshot_of_their_first_page() {
+async fn owner_and_coin_pages_read_from_the_snapshot_of_their_first_page() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let owner = Address::random();
     let mut object_store = BTreeMap::new();
@@ -2147,7 +2147,7 @@ async fn test_owner_and_coin_pages_read_from_the_snapshot_of_their_first_page() 
 /// the coin pages' order, each with the balance of its row, and a page after
 /// a cursor does not return the cursor's row again.
 #[tokio::test]
-async fn test_owned_coin_rows_hold_one_coin_type_with_balances() {
+async fn owned_coin_rows_hold_one_coin_type_with_balances() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let owner = Address::random();
     let mut object_store = BTreeMap::new();
@@ -2193,7 +2193,7 @@ async fn test_owned_coin_rows_hold_one_coin_type_with_balances() {
 /// `get_balance` excludes other coin types and `get_all_balance` groups by
 /// coin type.
 #[tokio::test]
-async fn test_balance_reads_narrow_and_group_by_coin_type() {
+async fn balance_reads_narrow_and_group_by_coin_type() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let owner = Address::random();
     let mut object_store = BTreeMap::new();
@@ -2238,7 +2238,7 @@ async fn test_balance_reads_narrow_and_group_by_coin_type() {
 
 /// `lookup_digest` probes every retained epoch's bucket, newest first.
 #[tokio::test]
-async fn test_lookup_digest_probes_across_epoch_buckets() {
+async fn lookup_digest_probes_across_epoch_buckets() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let (old_digest, new_digest) = (TransactionDigest::random(), TransactionDigest::random());
 
@@ -2268,7 +2268,7 @@ async fn test_lookup_digest_probes_across_epoch_buckets() {
 
 /// Buckets and their digest rows survive a reopen.
 #[tokio::test]
-async fn test_digest_buckets_survive_a_reopen() {
+async fn digest_buckets_survive_a_reopen() {
     let tmp_dir = iota_common::tempdir();
     let index_store = open_index_store(tmp_dir.path().to_path_buf());
     let digest = TransactionDigest::random();
@@ -2288,7 +2288,7 @@ async fn test_digest_buckets_survive_a_reopen() {
 /// Pruning with no historic epochs retained drops whole epoch buckets below
 /// the current one, digests included, and the floor survives a reopen.
 #[tokio::test]
-async fn test_digest_pruning_drops_expired_epoch_buckets() {
+async fn digest_pruning_drops_expired_epoch_buckets() {
     let tmp_dir = iota_common::tempdir();
     let mut index_store = open_index_store(tmp_dir.path().to_path_buf());
     index_store.epochs_to_retain = Some(0);
@@ -2324,7 +2324,7 @@ async fn test_digest_pruning_drops_expired_epoch_buckets() {
 
 /// Every gRPC read fails when the store does not serve the gRPC group.
 #[tokio::test]
-async fn test_grpc_reads_fail_when_the_group_is_disabled() {
+async fn grpc_reads_fail_when_the_group_is_disabled() {
     use iota_node_storage::GrpcIndexes;
 
     let index_store = RpcIndexesStore::new_without_init(
@@ -2354,7 +2354,7 @@ async fn test_grpc_reads_fail_when_the_group_is_disabled() {
 /// Regulated coin metadata round-trips through both the inherent and the
 /// `GrpcIndexes` `get_coin_info`.
 #[tokio::test]
-async fn test_get_coin_info_reads_regulated_metadata() {
+async fn get_coin_info_reads_regulated_metadata() {
     use iota_node_storage::GrpcIndexes;
 
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
@@ -2396,7 +2396,7 @@ async fn test_get_coin_info_reads_regulated_metadata() {
 /// Package versions round-trip through `package_versions_iter`, and the
 /// cursor bound is exclusive.
 #[tokio::test]
-async fn test_package_versions_iter_pages_from_the_cursor() {
+async fn package_versions_iter_pages_from_the_cursor() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let original_package_id = ObjectId::random();
     let storage_ids: Vec<_> = (0..3).map(|_| ObjectId::random()).collect();
@@ -2442,7 +2442,7 @@ async fn test_package_versions_iter_pages_from_the_cursor() {
 /// `dynamic_field_iter` returns the full key, unlike the JSON-RPC surface's
 /// `get_dynamic_field_ids_iterator`, which returns only the field id.
 #[tokio::test]
-async fn test_dynamic_field_iter_returns_the_full_key() {
+async fn dynamic_field_iter_returns_the_full_key() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let parent = ObjectId::random();
     let field_ids = seed_dynamic_fields(&index_store, parent);
@@ -2478,7 +2478,7 @@ async fn test_dynamic_field_iter_returns_the_full_key() {
 /// The gRPC owned-objects iterator narrows by type and pages with an
 /// `OwnedObjectCursor`, which carries no owner of its own.
 #[tokio::test]
-async fn test_account_owned_objects_info_iter_narrows_and_pages() {
+async fn account_owned_objects_info_iter_narrows_and_pages() {
     use iota_node_storage::GrpcIndexes;
 
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
@@ -2544,7 +2544,7 @@ async fn test_account_owned_objects_info_iter_narrows_and_pages() {
 /// A page of the gRPC owned-objects iterator does not return the cursor's
 /// object again when its balance changed and moved its row to a later key.
 #[tokio::test]
-async fn test_account_owned_objects_info_iter_skips_the_cursor_object_after_it_moved() {
+async fn account_owned_objects_info_iter_skips_the_cursor_object_after_it_moved() {
     use iota_node_storage::GrpcIndexes;
 
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
@@ -2606,7 +2606,7 @@ async fn test_account_owned_objects_info_iter_skips_the_cursor_object_after_it_m
 /// A checkpoint indexed twice gets no new sequence numbers, no duplicate rows
 /// and no double-counted balances.
 #[tokio::test]
-async fn test_index_checkpoint_skips_already_indexed() {
+async fn index_checkpoint_skips_already_indexed() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let address = TestCheckpointDataBuilder::derive_address(1);
 
@@ -2640,7 +2640,7 @@ async fn test_index_checkpoint_skips_already_indexed() {
 /// The balance caches follow the coin changes of every committed checkpoint
 /// and stay equal to the owner index's own sums.
 #[tokio::test]
-async fn test_balance_caches_follow_the_checkpoint_coin_changes() {
+async fn balance_caches_follow_the_checkpoint_coin_changes() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let alice = TestCheckpointDataBuilder::derive_address(1);
     let bob = TestCheckpointDataBuilder::derive_address(2);
@@ -2717,7 +2717,7 @@ async fn test_balance_caches_follow_the_checkpoint_coin_changes() {
 /// A store built by a formal-snapshot restore is opened in place, with
 /// nothing for the history backfill to replay.
 #[tokio::test]
-async fn test_restore_built_store_is_adopted_on_open() {
+async fn restore_built_store_is_adopted_on_open() {
     let dir = iota_common::tempdir();
     let checkpoint_store = CheckpointStore::new(&dir.path().join("checkpoints"));
     let restore_checkpoint = executed_checkpoint(0, 5);
@@ -2822,7 +2822,7 @@ async fn test_restore_built_store_is_adopted_on_open() {
 /// Verification rejects a restored store that holds no objects or is
 /// watermarked below the restore checkpoint.
 #[tokio::test]
-async fn test_verify_restored_rejects_an_unusable_store() {
+async fn verify_restored_rejects_an_unusable_store() {
     let dir = iota_common::tempdir();
     let index_dir = dir.path().join(super::schema::RPC_INDEXES_DIR);
     let groups = BTreeSet::from([IndexGroup::Grpc]);
@@ -2853,7 +2853,7 @@ async fn test_verify_restored_rejects_an_unusable_store() {
 /// A database written by another schema version is wiped and rebuilt on
 /// open, and none of its rows survive.
 #[tokio::test]
-async fn test_stale_database_is_wiped_and_rebuilt_on_open() {
+async fn stale_database_is_wiped_and_rebuilt_on_open() {
     let (authority_state, genesis_tx_digest) = genesis_authority_state().await;
     let checkpoint_store = &authority_state.checkpoint_store;
     let groups = BTreeSet::from([IndexGroup::JsonRpc, IndexGroup::Grpc]);
@@ -2948,7 +2948,7 @@ async fn test_stale_database_is_wiped_and_rebuilt_on_open() {
 /// rebuild from the local store, including coin metadata whose objects land
 /// in different partitions.
 #[tokio::test]
-async fn test_restore_builds_the_same_live_state_as_the_rebuild() {
+async fn restore_builds_the_same_live_state_as_the_rebuild() {
     let dir = iota_common::tempdir();
     let owner = iota_types::base_types::dbg_addr(1);
     let gas_object = Object::new_gas_with_balance_and_owner_for_testing(100, owner);
@@ -3076,7 +3076,7 @@ async fn test_restore_builds_the_same_live_state_as_the_rebuild() {
 /// The restore/rebuild live-object scan seeds the shared display table for a
 /// JSON-RPC-only store, not just a gRPC one.
 #[tokio::test]
-async fn test_restore_seeds_display_for_a_jsonrpc_only_store() {
+async fn restore_seeds_display_for_a_jsonrpc_only_store() {
     let dir = iota_common::tempdir();
     let owner = iota_types::base_types::dbg_addr(1);
     let gas_object = Object::new_gas_with_balance_and_owner_for_testing(100, owner);
@@ -3112,7 +3112,7 @@ async fn test_restore_seeds_display_for_a_jsonrpc_only_store() {
 /// once from the live `Display<T>` objects and key fields, without a full
 /// re-index, and records that it has.
 #[tokio::test]
-async fn test_backfill_from_live_set_seeds_an_existing_store() {
+async fn backfill_from_live_set_seeds_an_existing_store() {
     use rand::SeedableRng;
 
     let dir = iota_common::tempdir();
@@ -3214,7 +3214,7 @@ async fn test_backfill_from_live_set_seeds_an_existing_store() {
 /// differ from the published template (an `edit` without `update_version`), so
 /// the scan fills only the types the table is missing, it never replaces a row.
 #[tokio::test]
-async fn test_display_backfill_keeps_a_current_event_row() {
+async fn display_backfill_keeps_a_current_event_row() {
     let dir = iota_common::tempdir();
     let owner = iota_types::base_types::dbg_addr(1);
     let gas_object = Object::new_gas_with_balance_and_owner_for_testing(100, owner);
@@ -3293,7 +3293,7 @@ async fn test_display_backfill_keeps_a_current_event_row() {
 /// set. A re-seed must not replace that row with another object's template,
 /// even when the other object has a higher version.
 #[tokio::test]
-async fn test_display_backfill_keeps_a_row_from_a_different_object() {
+async fn display_backfill_keeps_a_row_from_a_different_object() {
     let dir = iota_common::tempdir();
     let owner = iota_types::base_types::dbg_addr(1);
     let gas_object = Object::new_gas_with_balance_and_owner_for_testing(100, owner);
@@ -3370,7 +3370,7 @@ async fn test_display_backfill_keeps_a_row_from_a_different_object() {
 /// before this store indexed them, a re-seed advances that same object's row to
 /// the live object's current version.
 #[tokio::test]
-async fn test_display_backfill_advances_the_same_object_to_a_newer_version() {
+async fn display_backfill_advances_the_same_object_to_a_newer_version() {
     let dir = iota_common::tempdir();
     let owner = iota_types::base_types::dbg_addr(1);
     let gas_object = Object::new_gas_with_balance_and_owner_for_testing(100, owner);
@@ -3447,7 +3447,7 @@ async fn test_display_backfill_advances_the_same_object_to_a_newer_version() {
 /// event. The live-object scan must skip it rather than seed its unpublished
 /// fields.
 #[tokio::test]
-async fn test_display_backfill_skips_an_unpublished_display() {
+async fn display_backfill_skips_an_unpublished_display() {
     let dir = iota_common::tempdir();
     let owner = iota_types::base_types::dbg_addr(1);
     let gas_object = Object::new_gas_with_balance_and_owner_for_testing(100, owner);
@@ -3496,7 +3496,7 @@ async fn test_display_backfill_skips_an_unpublished_display() {
 /// checkpoint onward, with no gap, so the backfill neither scans nor marks
 /// them.
 #[tokio::test]
-async fn test_backfill_from_live_set_leaves_an_empty_store_unmarked() {
+async fn backfill_from_live_set_leaves_an_empty_store_unmarked() {
     use rand::SeedableRng;
 
     let dir = iota_common::tempdir();
@@ -3574,7 +3574,7 @@ async fn test_backfill_from_live_set_leaves_an_empty_store_unmarked() {
 /// writing files of its own, and a partition that fails part-way hands the
 /// buffers back with the rows the earlier partitions put in them.
 #[tokio::test]
-async fn test_restore_partitions_share_their_buffers() {
+async fn restore_partitions_share_their_buffers() {
     let dir = iota_common::tempdir();
     let index_dir = dir.path().join(super::schema::RPC_INDEXES_DIR);
     let sst_dir = index_dir.join(super::live_scan::BULK_INGESTION_SST_DIR);
@@ -3638,7 +3638,7 @@ async fn test_restore_partitions_share_their_buffers() {
 /// A restorer shares its memory budget between the partitions it is opened
 /// for.
 #[tokio::test]
-async fn test_restorer_buffer_limit_follows_partitions_at_once() {
+async fn restorer_buffer_limit_follows_partitions_at_once() {
     let dir = iota_common::tempdir();
     let groups = BTreeSet::from([IndexGroup::JsonRpc, IndexGroup::Grpc]);
     let partitions = NonZeroUsize::new(4).unwrap();
@@ -3666,7 +3666,7 @@ async fn test_restorer_buffer_limit_follows_partitions_at_once() {
 /// Partition indexers alive at the same time on one restorer give the same
 /// rows as the same partitions indexed one after another.
 #[tokio::test]
-async fn test_concurrent_partitions_give_the_rows_of_sequential_ones() {
+async fn concurrent_partitions_give_the_rows_of_sequential_ones() {
     type Rows = (
         Vec<(OwnerIndexKey, OwnerIndexInfo)>,
         Vec<(DynamicFieldKey, ())>,
@@ -3788,7 +3788,7 @@ async fn test_concurrent_partitions_give_the_rows_of_sequential_ones() {
 /// SST files that overlap in key range, builds the same tables as one writing
 /// a single file per table and partition, and leaves no files behind.
 #[tokio::test]
-async fn test_rebuild_from_many_small_sst_files() {
+async fn rebuild_from_many_small_sst_files() {
     let dir = iota_common::tempdir();
     let mut objects = Vec::new();
     for index in 0..50u8 {
@@ -3900,7 +3900,7 @@ async fn test_rebuild_from_many_small_sst_files() {
 /// A store maintaining only one group indexes only that group's tables,
 /// and enabling the other group later triggers a rebuild.
 #[tokio::test]
-async fn test_groups_gate_the_ingest_and_toggle_triggers_rebuild() {
+async fn groups_gate_the_ingest_and_toggle_triggers_rebuild() {
     let dir = iota_common::tempdir();
     let index_dir = dir.path().join(super::schema::RPC_INDEXES_DIR);
     let checkpoint_store = CheckpointStore::new(&dir.path().join("checkpoints"));
@@ -4015,7 +4015,7 @@ async fn test_groups_gate_the_ingest_and_toggle_triggers_rebuild() {
 /// Reopening with fewer groups records the narrowed set, so enabling the
 /// dropped group again rebuilds the store.
 #[tokio::test]
-async fn test_reopening_with_fewer_groups_makes_re_enabling_them_rebuild() {
+async fn reopening_with_fewer_groups_makes_re_enabling_them_rebuild() {
     let (authority_state, _) = genesis_authority_state().await;
     let checkpoint_store = &authority_state.checkpoint_store;
     let authority_store = authority_state.database_for_testing();
@@ -4094,7 +4094,7 @@ async fn test_reopening_with_fewer_groups_makes_re_enabling_them_rebuild() {
 /// A coin type's metadata, treasury cap and regulated metadata objects merge
 /// into one row, whether created in one checkpoint or in several.
 #[tokio::test]
-async fn test_coin_metadata_objects_merge_into_one_row() {
+async fn coin_metadata_objects_merge_into_one_row() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let together: StructTag = "0x42::together::TOGETHER".parse().unwrap();
     let apart: StructTag = "0x42::apart::APART".parse().unwrap();
@@ -4165,7 +4165,7 @@ async fn test_coin_metadata_objects_merge_into_one_row() {
 /// A coin type's objects created in a checkpoint staged while an earlier
 /// checkpoint's objects of that type are not yet committed merge onto them.
 #[tokio::test]
-async fn test_coin_rows_merge_across_staged_checkpoints() {
+async fn coin_rows_merge_across_staged_checkpoints() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let coin_type: StructTag = "0x42::managed::MANAGED".parse().unwrap();
     let gas = TypeTag::from(StructTag::new_gas());
@@ -4230,7 +4230,7 @@ async fn test_coin_rows_merge_across_staged_checkpoints() {
 /// A JSON-RPC-only live scan fills the shared coin, `display` and `account_key`
 /// tables and leaves the gRPC group's package table empty.
 #[tokio::test]
-async fn test_json_rpc_live_scan_fills_the_shared_tables() {
+async fn json_rpc_live_scan_fills_the_shared_tables() {
     use rand::SeedableRng;
 
     let dir = iota_common::tempdir();
@@ -4291,7 +4291,7 @@ async fn test_json_rpc_live_scan_fills_the_shared_tables() {
 /// A query holding the history buckets from before a `prune` gets an error
 /// for the dropped epoch's rows rather than a panic.
 #[tokio::test]
-async fn test_prune_racing_a_reader_reports_an_error() {
+async fn prune_racing_a_reader_reports_an_error() {
     let tmp_dir = iota_common::tempdir();
     let mut index_store = open_index_store(tmp_dir.path().to_path_buf());
     index_store.epochs_to_retain = Some(0);
@@ -4341,7 +4341,7 @@ async fn test_prune_racing_a_reader_reports_an_error() {
 /// `prune` removes a bucket whose drop failed, since RocksDB unregisters a
 /// column family before it attempts the drop, leaving it unreadable.
 #[tokio::test]
-async fn test_a_failed_drop_still_removes_the_bucket() {
+async fn a_failed_drop_still_removes_the_bucket() {
     let tmp_dir = iota_common::tempdir();
     let mut index_store = open_index_store(tmp_dir.path().to_path_buf());
     index_store.epochs_to_retain = Some(0);
@@ -4370,7 +4370,7 @@ async fn test_a_failed_drop_still_removes_the_bucket() {
 /// A column family left on disk below the retention floor by a failed drop
 /// is dropped at the next open.
 #[tokio::test]
-async fn test_a_bucket_below_the_floor_is_dropped_at_open() {
+async fn a_bucket_below_the_floor_is_dropped_at_open() {
     let tmp_dir = iota_common::tempdir();
     let mut index_store = open_index_store(tmp_dir.path().to_path_buf());
     index_store.epochs_to_retain = Some(0);
@@ -4410,7 +4410,7 @@ async fn test_a_bucket_below_the_floor_is_dropped_at_open() {
 /// A retention floor that cannot be read fails the open rather than wiping
 /// the intact database.
 #[tokio::test]
-async fn test_a_failed_floor_read_fails_the_open() {
+async fn a_failed_floor_read_fails_the_open() {
     let tmp_dir = iota_common::tempdir();
     let index_dir = tmp_dir.path().join(super::schema::RPC_INDEXES_DIR);
     let opened = RpcIndexesStore::open_index_db(&index_dir, &index_dir.join("historic")).unwrap();
@@ -4436,7 +4436,7 @@ async fn test_a_failed_floor_read_fails_the_open() {
 /// as a host error, which keeps the database; one that fails on a damaged
 /// database does not, so it is rebuilt.
 #[tokio::test]
-async fn test_only_a_damaged_database_is_wiped_after_a_failed_open() {
+async fn only_a_damaged_database_is_wiped_after_a_failed_open() {
     let tmp_dir = iota_common::tempdir();
     let index_dir = tmp_dir.path().join(super::schema::RPC_INDEXES_DIR);
     let historic = index_dir.join("historic");
@@ -4459,7 +4459,7 @@ async fn test_only_a_damaged_database_is_wiped_after_a_failed_open() {
 
 /// Queries running concurrently with repeated pruning never panic.
 #[tokio::test]
-async fn test_concurrent_prune_and_queries_never_panic() {
+async fn concurrent_prune_and_queries_never_panic() {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -4534,7 +4534,7 @@ async fn test_concurrent_prune_and_queries_never_panic() {
 /// A backfill that finds a checkpoint's transactions already expired stops
 /// instead of failing.
 #[tokio::test]
-async fn test_backfill_stops_at_deleted_checkpoint_data() {
+async fn backfill_stops_at_deleted_checkpoint_data() {
     let (authority_state, genesis_tx_digest) = genesis_authority_state().await;
     let checkpoint_store = &authority_state.checkpoint_store;
     let authority_store = authority_state.database_for_testing();
@@ -4575,7 +4575,7 @@ async fn test_backfill_stops_at_deleted_checkpoint_data() {
 /// The backfill stops at epochs `prune` removed from the index instead of
 /// replaying them.
 #[tokio::test]
-async fn test_backfill_stops_at_pruned_epochs() {
+async fn backfill_stops_at_pruned_epochs() {
     let (authority_state, _) = genesis_authority_state().await;
     let checkpoint_store = &authority_state.checkpoint_store;
 
@@ -4603,7 +4603,7 @@ async fn test_backfill_stops_at_pruned_epochs() {
 /// A rebuild on a node with nothing executed writes the backfill marker but
 /// no watermark, since a watermark of 0 would claim checkpoint 0 was indexed.
 #[tokio::test]
-async fn test_rebuild_with_nothing_executed_writes_no_watermark() {
+async fn rebuild_with_nothing_executed_writes_no_watermark() {
     let dir = iota_common::tempdir();
     let checkpoint_store = CheckpointStore::new(&dir.path().join("checkpoints"));
     let index_dir = dir.path().join(super::schema::RPC_INDEXES_DIR);
@@ -4650,7 +4650,7 @@ async fn test_rebuild_with_nothing_executed_writes_no_watermark() {
 /// `CoinInfo::from_object` rejects non-coin objects whose BCS contents match
 /// `Coin`'s layout.
 #[test]
-fn test_coin_info_from_object_requires_coin_type() {
+fn coin_info_from_object_requires_coin_type() {
     let owner = Owner::Address(Address::ZERO);
     let id = ObjectId::random();
     let contents = iota_types::coin::Coin::new(id, 42).to_bcs_bytes();
@@ -4689,7 +4689,7 @@ fn test_coin_info_from_object_requires_coin_type() {
 /// After a rebuild, the history backfill fills the history tables, and an
 /// interrupted backfill resumes where it stopped.
 #[tokio::test]
-async fn test_history_backfill_after_rebuild() {
+async fn history_backfill_after_rebuild() {
     let (authority_state, genesis_tx_digest) = genesis_authority_state().await;
     let checkpoint_store = &authority_state.checkpoint_store;
     let genesis_checkpoint = checkpoint_store
@@ -4759,7 +4759,7 @@ async fn test_history_backfill_after_rebuild() {
 /// A watermark ahead of the executed checkpoint, as an unclean stop can
 /// leave it, needs no rebuild.
 #[tokio::test]
-async fn test_a_watermark_far_ahead_of_the_executed_checkpoint_is_not_fatal() {
+async fn a_watermark_far_ahead_of_the_executed_checkpoint_is_not_fatal() {
     let tmp_dir = iota_common::tempdir();
     let cp_dir = iota_common::tempdir();
     let groups = BTreeSet::from([IndexGroup::JsonRpc, IndexGroup::Grpc]);
@@ -4854,7 +4854,7 @@ async fn open_after_lost_index_commits(missing: Option<u64>) -> (bool, Option<u6
 /// The checkpoints executed past the index watermark are indexed again at
 /// open, keeping the store.
 #[tokio::test]
-async fn test_lost_index_commits_are_indexed_again_at_open() {
+async fn lost_index_commits_are_indexed_again_at_open() {
     let (kept, watermark) = open_after_lost_index_commits(None).await;
     assert!(kept, "the store must be kept, not rebuilt");
     assert_eq!(watermark, Some(5));
@@ -4863,7 +4863,7 @@ async fn test_lost_index_commits_are_indexed_again_at_open() {
 /// A store whose lost checkpoints cannot be indexed again, their data being
 /// gone, is rebuilt.
 #[tokio::test]
-async fn test_lost_index_commits_without_their_data_rebuild_the_store() {
+async fn lost_index_commits_without_their_data_rebuild_the_store() {
     let (kept, _) = open_after_lost_index_commits(Some(4)).await;
     assert!(!kept, "the store must be rebuilt");
 }
@@ -4873,7 +4873,7 @@ async fn test_lost_index_commits_without_their_data_rebuild_the_store() {
 /// checkpoint write, is kept rather than rebuilt; replaying the
 /// checkpoints it already holds raises the transaction total again.
 #[tokio::test]
-async fn test_a_watermark_ahead_of_the_checkpoint_store_keeps_the_index() {
+async fn a_watermark_ahead_of_the_checkpoint_store_keeps_the_index() {
     let dir = iota_common::tempdir();
     let index_dir = dir.path().join(super::schema::RPC_INDEXES_DIR);
     let groups = BTreeSet::from([IndexGroup::JsonRpc, IndexGroup::Grpc]);
@@ -4929,7 +4929,7 @@ async fn test_a_watermark_ahead_of_the_checkpoint_store_keeps_the_index() {
 /// A scan of one history table stops at its own tag instead of running into
 /// a table sharing its column family.
 #[tokio::test]
-async fn test_history_tables_do_not_bleed_across_tags() {
+async fn history_tables_do_not_bleed_across_tags() {
     let tmp_dir = iota_common::tempdir();
     let index_store = open_index_store(tmp_dir.path().to_path_buf());
     let bucket = index_store.ensure_history_bucket(0).unwrap();
@@ -4967,7 +4967,7 @@ async fn test_history_tables_do_not_bleed_across_tags() {
 /// A read error in the rebuild check propagates instead of deciding to wipe
 /// or to adopt.
 #[tokio::test]
-async fn test_rebuild_predicate_propagates_read_errors() {
+async fn rebuild_predicate_propagates_read_errors() {
     let dir = iota_common::tempdir();
     let groups = BTreeSet::from([IndexGroup::JsonRpc, IndexGroup::Grpc]);
     let checkpoint_store = CheckpointStore::new(&dir.path().join("checkpoints"));
@@ -4995,7 +4995,7 @@ async fn test_rebuild_predicate_propagates_read_errors() {
 /// Leftover files under the index directory are cleared before a
 /// bulk-ingestion open instead of failing the recovery.
 #[tokio::test]
-async fn test_bulk_ingestion_open_clears_leftover_files() {
+async fn bulk_ingestion_open_clears_leftover_files() {
     let dir = iota_common::tempdir();
     let index_dir = dir.path().join(super::schema::RPC_INDEXES_DIR);
     std::fs::create_dir_all(&index_dir).unwrap();
@@ -5009,7 +5009,7 @@ async fn test_bulk_ingestion_open_clears_leftover_files() {
 /// An owner page starts after the cursor's object, even when the cursor's
 /// own row is gone.
 #[tokio::test]
-async fn test_owner_objects_page_excludes_only_the_cursor() {
+async fn owner_objects_page_excludes_only_the_cursor() {
     let tmp_dir = iota_common::tempdir();
     let index_store = open_index_store(tmp_dir.path().to_path_buf());
     let owner = Address::random();
@@ -5048,7 +5048,7 @@ async fn test_owner_objects_page_excludes_only_the_cursor() {
 /// Paging one field at a time while removing each field right after it is
 /// read visits every field of the parent once, in listing order.
 #[tokio::test]
-async fn test_dynamic_field_walk_returns_each_field_once() {
+async fn dynamic_field_walk_returns_each_field_once() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let parent = ObjectId::random();
     let field_ids = seed_dynamic_fields(&index_store, parent);
@@ -5100,7 +5100,7 @@ async fn test_dynamic_field_walk_returns_each_field_once() {
 /// reader of this index derives its next cursor from an exclusive resume.
 /// Revisit all callers of `owner_iter` first.
 #[tokio::test]
-async fn test_owner_objects_walk_returns_each_object_once() {
+async fn owner_objects_walk_returns_each_object_once() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let owner = Address::random();
     let other_owner = Address::random();
@@ -5158,7 +5158,7 @@ async fn test_owner_objects_walk_returns_each_object_once() {
 
 /// The same walk over the gRPC listing behind `ListOwnedObjects`.
 #[tokio::test]
-async fn test_account_owned_objects_walk_returns_each_row_once() {
+async fn account_owned_objects_walk_returns_each_row_once() {
     use iota_node_storage::GrpcIndexes;
 
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
@@ -5209,7 +5209,7 @@ async fn test_account_owned_objects_walk_returns_each_row_once() {
 /// digest rows written, gives every transaction the number it had the first
 /// time.
 #[tokio::test]
-async fn test_a_partial_replay_reassigns_the_same_sequence_numbers() {
+async fn a_partial_replay_reassigns_the_same_sequence_numbers() {
     let tmp_dir = iota_common::tempdir();
     let index_store = open_index_store(tmp_dir.path().to_path_buf());
 
@@ -5252,7 +5252,7 @@ async fn test_a_partial_replay_reassigns_the_same_sequence_numbers() {
 /// Retention counts historic epochs on top of the current one: `N` keeps the
 /// current epoch and the `N` epochs before it.
 #[tokio::test]
-async fn test_retention_keeps_the_configured_historic_epochs() {
+async fn retention_keeps_the_configured_historic_epochs() {
     for (epochs_to_retain, earliest_retained) in [(0, 3), (1, 2), (2, 1)] {
         let path = iota_common::tempdir();
         let store = open_index_store_with_retention(path.path(), Some(epochs_to_retain));
@@ -5271,7 +5271,7 @@ async fn test_retention_keeps_the_configured_historic_epochs() {
 /// Pruning never drops the newest epoch's bucket, which checkpoint ingest
 /// reads to skip already-indexed transactions.
 #[tokio::test]
-async fn test_pruning_keeps_the_newest_bucket_whatever_the_retention() {
+async fn pruning_keeps_the_newest_bucket_whatever_the_retention() {
     let path = iota_common::tempdir();
     let store = open_index_store_with_retention(path.path(), Some(0));
 
@@ -5295,7 +5295,7 @@ async fn test_pruning_keeps_the_newest_bucket_whatever_the_retention() {
 /// A query that races the expiry of a history bucket answers without that
 /// bucket's rows instead of failing.
 #[tokio::test]
-async fn test_a_query_of_a_dropped_bucket_skips_its_rows() {
+async fn a_query_of_a_dropped_bucket_skips_its_rows() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     seed_history_buckets(&index_store, 2);
     let dropped_digest = TransactionDigest::random();
@@ -5352,7 +5352,7 @@ impl iota_types::storage::ObjectStore for CountingObjectStore<'_> {
 /// A filter the owner index cannot narrow its scan by is still decided on the
 /// index rows, so only the objects it keeps are read.
 #[tokio::test]
-async fn test_a_filter_on_owned_objects_reads_only_the_objects_it_keeps() {
+async fn a_filter_on_owned_objects_reads_only_the_objects_it_keeps() {
     let index_store = open_index_store(iota_common::tempdir().path().to_path_buf());
     let owner = Address::random();
     let mut object_store = BTreeMap::new();
@@ -5424,7 +5424,7 @@ fn a_cursor_below_the_type_filter_starts_at_the_filters_range() {
 /// finds a coin's metadata, treasury cap and coin manager objects through it,
 /// so the lookup does not depend on the publish transaction being retained.
 #[tokio::test]
-async fn test_a_json_rpc_store_finds_coin_objects_in_the_coin_table() {
+async fn a_json_rpc_store_finds_coin_objects_in_the_coin_table() {
     let dir = iota_common::tempdir();
     let json_rpc_only = BTreeSet::from([IndexGroup::JsonRpc]);
     let index_store = RpcIndexesStore::new_without_init(
@@ -5623,7 +5623,7 @@ fn checkpoint_attaching_key(
 /// Attaching, rotating and detaching the key of a `SmartAccount` insert,
 /// replace and delete its row.
 #[tokio::test]
-async fn test_account_key_follows_attach_rotate_detach() {
+async fn account_key_follows_attach_rotate_detach() {
     use rand::SeedableRng;
 
     let dir = iota_common::tempdir();
@@ -5705,7 +5705,7 @@ async fn test_account_key_follows_attach_rotate_detach() {
 /// A key field under an object that is not a `SmartAccount` gets no row, and
 /// its later detach leaves the table unchanged.
 #[tokio::test]
-async fn test_key_field_under_other_parent_is_not_indexed() {
+async fn key_field_under_other_parent_is_not_indexed() {
     use rand::SeedableRng;
 
     let dir = iota_common::tempdir();
@@ -5747,7 +5747,7 @@ async fn test_key_field_under_other_parent_is_not_indexed() {
 /// One key on two accounts lists both, in object-id order, and a page resumes
 /// after the cursor.
 #[tokio::test]
-async fn test_one_key_lists_every_account_from_the_cursor() {
+async fn one_key_lists_every_account_from_the_cursor() {
     use rand::SeedableRng;
 
     let dir = iota_common::tempdir();
@@ -5795,7 +5795,7 @@ fn account_key_id_hex(scheme: iota_sdk_types::SignatureScheme, raw_hex: &str) ->
 }
 
 #[test]
-fn test_account_key_id_ed25519() {
+fn account_key_id_ed25519() {
     assert_eq!(
         account_key_id_hex(iota_sdk_types::SignatureScheme::Ed25519, ED25519_PK_HEX),
         "43541042c153e0e498a08a8db868f1614c9366694fa730bd8a07fc5d7c931f0d"
@@ -5803,7 +5803,7 @@ fn test_account_key_id_ed25519() {
 }
 
 #[test]
-fn test_account_key_id_secp256k1() {
+fn account_key_id_secp256k1() {
     assert_eq!(
         account_key_id_hex(iota_sdk_types::SignatureScheme::Secp256k1, SECP256K1_PK_HEX),
         "2fecbdf2652b089c64d127158d388621fdbbd156533fbcca5a0082aa0d2939fa"
@@ -5811,7 +5811,7 @@ fn test_account_key_id_secp256k1() {
 }
 
 #[test]
-fn test_account_key_id_secp256r1() {
+fn account_key_id_secp256r1() {
     assert_eq!(
         account_key_id_hex(iota_sdk_types::SignatureScheme::Secp256r1, SECP256R1_PK_HEX),
         "318f591092f10b67a81963954fb9539ea3919444417726be4e1b95ce44fe2fc0"
@@ -5819,7 +5819,7 @@ fn test_account_key_id_secp256r1() {
 }
 
 #[test]
-fn test_account_key_id_passkey() {
+fn account_key_id_passkey() {
     assert_eq!(
         account_key_id_hex(
             iota_sdk_types::SignatureScheme::PasskeyAuthenticator,
@@ -5830,7 +5830,7 @@ fn test_account_key_id_passkey() {
 }
 
 #[test]
-fn test_account_key_id_multisig() {
+fn account_key_id_multisig() {
     use fastcrypto::encoding::{Encoding, Hex};
     use iota_sdk_crypto::{secp256k1::Secp256k1PrivateKey, secp256r1::Secp256r1PrivateKey};
     use iota_sdk_types::crypto::{MultisigCommittee, MultisigMember};
@@ -5857,7 +5857,7 @@ fn test_account_key_id_multisig() {
 /// The scheme flag is hashed, so two schemes over the same raw bytes get
 /// different ids (secp256r1 and passkey share a key encoding).
 #[test]
-fn test_account_key_id_differs_between_schemes_of_the_same_bytes() {
+fn account_key_id_differs_between_schemes_of_the_same_bytes() {
     assert_ne!(
         account_key_id_hex(iota_sdk_types::SignatureScheme::Secp256r1, SECP256R1_PK_HEX),
         account_key_id_hex(
@@ -5871,7 +5871,7 @@ fn test_account_key_id_differs_between_schemes_of_the_same_bytes() {
 /// the live object set, also when the key field and its account land in
 /// different partitions, and skip a key field under another type.
 #[tokio::test]
-async fn test_live_scan_seeds_account_keys() {
+async fn live_scan_seeds_account_keys() {
     use rand::SeedableRng;
 
     let dir = iota_common::tempdir();
@@ -5969,7 +5969,7 @@ async fn test_live_scan_seeds_account_keys() {
 /// A JSON-RPC-only store seeds `account_key` from the live object set: on its
 /// first start, and again on a startup backfill after the table was cleared.
 #[tokio::test]
-async fn test_json_rpc_store_seeds_account_keys_from_the_live_set() {
+async fn json_rpc_store_seeds_account_keys_from_the_live_set() {
     use rand::SeedableRng;
 
     let dir = iota_common::tempdir();
@@ -6070,7 +6070,7 @@ fn live_smart_account_with_key(
 /// watermark. It clears `account_key` before filling it, and keeps the
 /// `display` rows of types with no live `Display<T>`.
 #[tokio::test]
-async fn test_backfill_from_live_set_fills_only_the_tables_behind_the_watermark() {
+async fn backfill_from_live_set_fills_only_the_tables_behind_the_watermark() {
     use rand::SeedableRng;
 
     let dir = iota_common::tempdir();
