@@ -2,7 +2,9 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::BTreeMap, env, num::NonZeroUsize, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap, env, num::NonZeroUsize, path::PathBuf, sync::Arc, time::Duration,
+};
 
 use anyhow::Result;
 use clap::*;
@@ -274,6 +276,19 @@ pub enum ToolCommand {
         /// restored state on first start.
         #[arg(long)]
         skip_rpc_indexes: bool,
+
+        /// How long a file's download is retried before it counts as failed.
+        /// A failed file is tried once more after the other files, unless as
+        /// many files as the parallel downloads (at least two) failed in a
+        /// row, which ends the restore.
+        #[arg(long, default_value_t = iota_snapshot::progress::DEFAULT_DOWNLOAD_RETRY_TIMEOUT.as_secs())]
+        download_retry_timeout_secs: u64,
+
+        /// Start over instead of continuing an interrupted restore of the
+        /// same snapshot. A continued restore does not build the RPC index
+        /// store; the node builds it on its first start.
+        #[arg(long)]
+        no_resume: bool,
     },
 
     /// Backfill the full checkpoint summary history from the checkpoint
@@ -612,6 +627,8 @@ impl ToolCommand {
                 verbose,
                 disable_progress_bar,
                 skip_rpc_indexes,
+                download_retry_timeout_secs,
+                no_resume,
             } => {
                 if !verbose {
                     tracing_handle
@@ -733,6 +750,8 @@ impl ToolCommand {
                     verify,
                     skip_rpc_indexes,
                     disable_progress_bar,
+                    Duration::from_secs(download_retry_timeout_secs),
+                    no_resume,
                 )
                 .await?;
             }

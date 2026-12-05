@@ -9,7 +9,7 @@ use std::{
     num::NonZeroUsize,
     path::PathBuf,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -39,8 +39,8 @@ use iota_core::{
 };
 use iota_sdk_types::{
     Address, CheckpointCommitment, CheckpointContents, CheckpointDigest, CheckpointSummary,
-    EndOfEpochData, GasCostSummary, ObjectId, ObjectReference, Owner, TransactionDigest,
-    TransactionEffects, TransactionEvents, Version,
+    EndOfEpochData, GasCostSummary, ObjectDigest, ObjectId, ObjectReference, Owner,
+    TransactionDigest, TransactionEffects, TransactionEvents, Version,
 };
 use iota_storage::object_store::{ObjectStoreGetExt, util::SUCCESS_MARKER};
 use iota_types::{
@@ -1546,6 +1546,18 @@ impl WrittenSnapshot {
         remote: Arc<dyn ObjectStoreGetExt>,
         num_parallel_downloads: usize,
     ) -> Result<StateSnapshotReaderV1, anyhow::Error> {
+        self.reader_with_reset(remote, num_parallel_downloads, false)
+            .await
+    }
+
+    /// Like [`Self::reader`]; with `skip_reset_local_store`, the reader
+    /// continues an earlier read from the same staging directory.
+    async fn reader_with_reset(
+        &self,
+        remote: Arc<dyn ObjectStoreGetExt>,
+        num_parallel_downloads: usize,
+        skip_reset_local_store: bool,
+    ) -> Result<StateSnapshotReaderV1, anyhow::Error> {
         let local_store_restore_config = ObjectStoreConfig {
             object_store: Some(ObjectStoreType::File),
             directory: Some(self.restore_dir.clone()),
@@ -1557,7 +1569,7 @@ impl WrittenSnapshot {
             &local_store_restore_config,
             NonZeroUsize::new(num_parallel_downloads).unwrap(),
             MultiProgress::with_draw_target(ProgressDrawTarget::hidden()),
-            false, // skip_reset_local_store
+            skip_reset_local_store,
         )
         .await
     }
@@ -1761,16 +1773,23 @@ const WAIT_LIMIT: Duration = Duration::from_secs(10);
 /// How often a test checks whether what it waits for has happened.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
-/// A remote store that serves every file from `inner`, and counts and shapes
-/// the downloads of object files (`.obj`): it can delay them, hold every
-/// download after the first `gate_after` ones until [`Self::open_gate`], fail
-/// one of them, or panic in every one of them.
+/// A remote store that serves every file from `inner`, counts the downloads
+/// of each file, and counts and shapes the downloads of object files (`.obj`):
+/// it can delay them, hold every download after the first `gate_after` ones
+/// until [`Self::open_gate`], fail one of them, or panic in every one of them.
 struct ObservedStore {
     inner: Arc<DynObjectStore>,
     delay: Duration,
     gate_after: Option<usize>,
     gate: watch::Sender<bool>,
     fail_download: Option<usize>,
+    // The index of a download, and how many attempts of that file fail with a
+    // transient error.
+    transient_failures: Option<(usize, usize)>,
+    fail_every_download: bool,
+    transiently_failing_path: Mutex<Option<String>>,
+    // Every download attempt of every file, in the order they started.
+    download_log: Mutex<Vec<String>>,
     download_failed: AtomicBool,
     panic_on_download: bool,
     // Served from memory instead of `inner`, keyed by path.
@@ -1793,6 +1812,10 @@ impl ObservedStore {
             gate_after: None,
             gate: watch::Sender::new(true),
             fail_download: None,
+            transient_failures: None,
+            fail_every_download: false,
+            transiently_failing_path: Mutex::new(None),
+            download_log: Mutex::new(Vec::new()),
             download_failed: AtomicBool::new(false),
             panic_on_download: false,
             preloaded_files: None,
@@ -1822,6 +1845,45 @@ impl ObservedStore {
     fn with_failing_download(mut self, index: usize) -> Self {
         self.fail_download = Some(index);
         self
+    }
+
+    /// The first `count` attempts of the file whose download starts as number
+    /// `index` (from 0) fail with a transient error.
+    fn with_transient_failures(mut self, index: usize, count: usize) -> Self {
+        self.transient_failures = Some((index, count));
+        self
+    }
+
+    /// Every attempt of every object file download fails with a transient
+    /// error.
+    fn with_every_download_failing(mut self) -> Self {
+        self.fail_every_download = true;
+        self
+    }
+
+    /// Every download attempt of every file, in the order they started.
+    fn download_log(&self) -> Vec<String> {
+        self.download_log.lock().unwrap().clone()
+    }
+
+    /// How many download attempts of `path` started.
+    fn num_downloads_of(&self, path: &str) -> usize {
+        self.download_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|logged| *logged == path)
+            .count()
+    }
+
+    /// How many download attempts of object files started.
+    fn num_object_file_downloads(&self) -> usize {
+        self.download_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|logged| logged.ends_with(".obj"))
+            .count()
     }
 
     fn with_panic_on_download(mut self) -> Self {
@@ -1892,6 +1954,15 @@ impl ObjectStoreGetExt for ObservedStore {
         on_bytes: &(dyn Fn(u64) + Send + Sync),
     ) -> anyhow::Result<bytes::Bytes> {
         let inner: &dyn ObjectStoreGetExt = &self.inner;
+        let num_earlier_attempts = {
+            let mut download_log = self.download_log.lock().unwrap();
+            let num_earlier_attempts = download_log
+                .iter()
+                .filter(|logged| *logged == src.as_ref())
+                .count();
+            download_log.push(src.to_string());
+            num_earlier_attempts
+        };
         if !src.as_ref().ends_with(".obj") {
             return inner.get_bytes_with_progress(src, on_bytes).await;
         }
@@ -1912,6 +1983,18 @@ impl ObjectStoreGetExt for ObservedStore {
         if self.fail_download == Some(started) {
             self.download_failed.store(true, Ordering::SeqCst);
             return Err(not_found_error(src));
+        }
+        if self.fail_every_download {
+            return Err(anyhow::anyhow!("connection reset by the test"));
+        }
+        if let Some((index, count)) = self.transient_failures {
+            let mut failing_path = self.transiently_failing_path.lock().unwrap();
+            if started == index {
+                *failing_path = Some(src.to_string());
+            }
+            if failing_path.as_deref() == Some(src.as_ref()) && num_earlier_attempts < count {
+                return Err(anyhow::anyhow!("connection reset by the test"));
+            }
         }
         if self.gate_after.is_some_and(|after| started >= after) {
             self.gate
@@ -2260,6 +2343,10 @@ impl<R: Restore + Send + Sync> Restore for HookedRestore<R> {
     fn max_concurrent_inserts(&self) -> NonZeroUsize {
         self.max_concurrent_inserts
             .unwrap_or_else(|| self.inner.max_concurrent_inserts())
+    }
+
+    async fn partition_is_inserted(&self, last_object: &ObjectReference) -> anyhow::Result<bool> {
+        self.inner.partition_is_inserted(last_object).await
     }
 }
 
@@ -3360,5 +3447,352 @@ async fn the_restore_target_returns_the_number_of_concurrent_inserts_it_was_give
     assert_eq!(
         RestoreWithIndexes::new(db, None, max_concurrent_inserts).max_concurrent_inserts(),
         max_concurrent_inserts
+    );
+}
+
+/// A download that fails with a transient error until its retries run out is
+/// put aside, tried again after the other files, and the restore completes.
+#[tokio::test]
+async fn a_download_whose_retries_ran_out_is_tried_again_after_the_other_files() {
+    // One download at a time, so the downloads start in queue order.
+    let mut fixture = RestoreFixture::new(|store| store.with_transient_failures(0, 1), 1)
+        .await
+        .unwrap();
+    fixture.reader = fixture
+        .reader
+        .clone()
+        .with_download_retry_timeout(Duration::ZERO);
+    let restore_target = fixture.restore_target(InsertHook::None);
+    fixture.read(&restore_target).await.unwrap();
+    fixture.assert_restored().unwrap();
+
+    let object_file_downloads: Vec<String> = fixture
+        .store
+        .download_log()
+        .into_iter()
+        .filter(|path| path.ends_with(".obj"))
+        .collect();
+    assert_eq!(
+        object_file_downloads.len(),
+        fixture.snapshot.num_partitions + 1
+    );
+    assert_eq!(
+        object_file_downloads.first(),
+        object_file_downloads.last(),
+        "the failed file must be downloaded again after all the others"
+    );
+}
+
+/// A download that also fails the second time ends the restore.
+#[tokio::test]
+async fn a_download_that_fails_twice_ends_the_restore() {
+    let mut fixture = RestoreFixture::new(|store| store.with_transient_failures(0, 2), 1)
+        .await
+        .unwrap();
+    fixture.reader = fixture
+        .reader
+        .clone()
+        .with_download_retry_timeout(Duration::ZERO);
+    let restore_target = fixture.restore_target(InsertHook::None);
+    let error = tokio::time::timeout(WAIT_LIMIT, fixture.read(&restore_target))
+        .await
+        .expect("the restore must end after a download failed twice")
+        .expect_err("a download that fails twice ends the restore with an error");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("Failed to download object file")
+            && message.contains("connection reset by the test"),
+        "unexpected error: {message}"
+    );
+    let first_path = fixture
+        .store
+        .download_log()
+        .into_iter()
+        .find(|path| path.ends_with(".obj"))
+        .unwrap();
+    assert_eq!(fixture.store.num_downloads_of(&first_path), 2);
+}
+
+/// When as many object files as the parallel downloads fail in a row, the
+/// restore ends instead of trying every remaining file.
+#[tokio::test]
+async fn downloads_that_keep_failing_end_the_restore() {
+    const NUM_PARALLEL_DOWNLOADS: usize = 3;
+    let mut fixture = RestoreFixture::new(
+        |store| store.with_every_download_failing(),
+        NUM_PARALLEL_DOWNLOADS,
+    )
+    .await
+    .unwrap();
+    fixture.reader = fixture
+        .reader
+        .clone()
+        .with_download_retry_timeout(Duration::ZERO);
+    let restore_target = fixture.restore_target(InsertHook::None);
+    let error = tokio::time::timeout(WAIT_LIMIT, fixture.read(&restore_target))
+        .await
+        .expect("the restore must end when the downloads keep failing")
+        .expect_err("downloads that keep failing end the restore with an error");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("the downloads of 3 files in a row failed"),
+        "unexpected error: {message}"
+    );
+    assert!(
+        fixture.store.num_object_file_downloads() < fixture.snapshot.num_partitions,
+        "{} downloads for {} partitions",
+        fixture.store.num_object_file_downloads(),
+        fixture.snapshot.num_partitions
+    );
+}
+
+/// The `.ref` files that a read left in `restore_dir`.
+fn local_ref_files(restore_dir: &std::path::Path) -> Vec<PathBuf> {
+    fs::read_dir(restore_dir.join("epoch_0"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "ref"))
+        .collect()
+}
+
+/// A read that continues an interrupted read into the same database
+/// downloads no reference file again and only the object files of the
+/// partitions the database does not hold yet. Its state hashes still cover
+/// every partition.
+#[tokio::test]
+async fn a_second_read_downloads_only_the_partitions_that_are_not_inserted() {
+    // One download and one insert at a time: the fourth download fails after
+    // the first two partitions are inserted.
+    let mut fixture = RestoreFixture::new(|store| store.with_failing_download(3), 1)
+        .await
+        .unwrap();
+    let restore_target = fixture.restore_target(InsertHook::None);
+    fixture
+        .read(&restore_target)
+        .await
+        .expect_err("the failed download ends the first read");
+    let num_inserted = restore_target.num_completed_inserts.load(Ordering::SeqCst);
+    assert!(num_inserted >= 2, "only {num_inserted} partitions inserted");
+    drop(restore_target);
+
+    let store = Arc::new(fixture.snapshot.observed_store());
+    let mut reader = fixture
+        .snapshot
+        .reader_with_reset(store.clone(), 2, true)
+        .await
+        .unwrap();
+    let restore_target =
+        HookedRestore::new(fixture.restored_db.clone(), store.clone(), InsertHook::None);
+    let (partial_hashes, partial_num_objects) =
+        read_with_partial_hashes(&mut reader, &restore_target)
+            .await
+            .unwrap();
+
+    fixture.assert_restored().unwrap();
+    assert_eq!(
+        store.num_object_file_downloads(),
+        fixture.snapshot.num_partitions - num_inserted
+    );
+    assert!(
+        !store
+            .download_log()
+            .iter()
+            .any(|path| path.ends_with(".ref")),
+        "{:?}",
+        store.download_log()
+    );
+    assert_eq!(partial_num_objects, fixture.snapshot.num_objects);
+    assert_eq!(
+        partial_hashes.digest(),
+        accumulate_live_object_set(&fixture.snapshot.source_db).digest()
+    );
+}
+
+/// A local reference file that does not match the manifest is downloaded
+/// again, and the object file of its partition with it.
+#[tokio::test]
+async fn a_local_ref_file_that_does_not_match_the_manifest_is_downloaded_again() {
+    let mut fixture = RestoreFixture::new(|store| store, 2).await.unwrap();
+    let restore_target = fixture.restore_target(InsertHook::None);
+    fixture.read(&restore_target).await.unwrap();
+    drop(restore_target);
+    let ref_files = local_ref_files(&fixture.snapshot.restore_dir);
+    let changed_ref_file = ref_files.first().unwrap();
+    fs::write(changed_ref_file, b"not the reference file").unwrap();
+
+    let store = Arc::new(fixture.snapshot.observed_store());
+    let mut reader = fixture
+        .snapshot
+        .reader_with_reset(store.clone(), 2, true)
+        .await
+        .unwrap();
+    let restore_target =
+        HookedRestore::new(fixture.restored_db.clone(), store.clone(), InsertHook::None);
+    read_with_partial_hashes(&mut reader, &restore_target)
+        .await
+        .unwrap();
+
+    fixture.assert_restored().unwrap();
+    let ref_file_downloads: Vec<String> = store
+        .download_log()
+        .into_iter()
+        .filter(|path| path.ends_with(".ref"))
+        .collect();
+    let changed_ref_file_name = changed_ref_file.file_name().unwrap().to_str().unwrap();
+    assert_eq!(ref_file_downloads.len(), 1, "{ref_file_downloads:?}");
+    assert!(
+        ref_file_downloads[0].ends_with(changed_ref_file_name),
+        "{ref_file_downloads:?}"
+    );
+    assert_eq!(store.num_object_file_downloads(), 1);
+}
+
+/// A continued read whose MANIFEST download is empty fails instead of
+/// reading the MANIFEST that an earlier read left.
+#[tokio::test]
+async fn a_continued_read_does_not_read_an_old_manifest() {
+    let dir = iota_common::tempdir();
+    let remote_dir = dir.path().join("remote_with_empty_manifest");
+    fs::create_dir_all(remote_dir.join("epoch_0")).unwrap();
+    fs::write(remote_dir.join("epoch_0").join("MANIFEST"), b"").unwrap();
+    let restore_dir = dir.path().join("restore");
+    let local_manifest = restore_dir.join("epoch_0").join("MANIFEST");
+    fs::create_dir_all(local_manifest.parent().unwrap()).unwrap();
+    fs::write(&local_manifest, b"a MANIFEST of an earlier read").unwrap();
+
+    let result = StateSnapshotReaderV1::new_from_store(
+        0,
+        Arc::new(file_store(&remote_dir)),
+        &ObjectStoreConfig {
+            object_store: Some(ObjectStoreType::File),
+            directory: Some(restore_dir),
+            ..Default::default()
+        },
+        NonZeroUsize::MIN,
+        MultiProgress::with_draw_target(ProgressDrawTarget::hidden()),
+        true, // skip_reset_local_store
+    )
+    .await;
+    assert!(result.is_err());
+    assert!(!local_manifest.exists());
+}
+
+/// The last object of some partition of `snapshot`'s source database.
+fn some_live_object(snapshot: &WrittenSnapshot) -> ObjectReference {
+    snapshot
+        .source_db
+        .iter_live_object_set()
+        .next()
+        .unwrap()
+        .unwrap()
+        .object_reference()
+}
+
+/// The perpetual tables report a partition as inserted exactly when they hold
+/// its last object with the same version and digest.
+#[tokio::test]
+async fn the_perpetual_tables_report_a_partition_as_inserted_by_its_last_object() {
+    let dir = iota_common::tempdir();
+    let snapshot = write_snapshot(dir.path(), 10, FileCompression::Zstd, FILE_MAX_BYTES)
+        .await
+        .unwrap();
+    let object = some_live_object(&snapshot);
+    let empty_db = AuthorityPerpetualTables::open(&dir.path().join("empty_db"), None);
+    assert!(!empty_db.partition_is_inserted(&object).await.unwrap());
+
+    assert!(
+        snapshot
+            .source_db
+            .partition_is_inserted(&object)
+            .await
+            .unwrap()
+    );
+    let newer_version = ObjectReference::new(
+        object.object_id,
+        Version::from_u64(object.version.as_u64() + 1),
+        object.digest,
+    );
+    assert!(
+        !snapshot
+            .source_db
+            .partition_is_inserted(&newer_version)
+            .await
+            .unwrap()
+    );
+    let other_digest = ObjectReference::new(
+        object.object_id,
+        object.version,
+        ObjectDigest::OBJECT_DELETED,
+    );
+    assert!(
+        !snapshot
+            .source_db
+            .partition_is_inserted(&other_digest)
+            .await
+            .unwrap()
+    );
+
+    let without_indexes =
+        RestoreWithIndexes::new(snapshot.source_db.clone(), None, NonZeroUsize::MIN);
+    assert!(
+        without_indexes
+            .partition_is_inserted(&object)
+            .await
+            .unwrap()
+    );
+}
+
+/// A restore target that builds RPC indexes cannot keep the indexes of an
+/// earlier run, so it reports no partition as inserted.
+#[tokio::test]
+async fn a_restore_target_that_builds_rpc_indexes_reports_no_partition_as_inserted() {
+    let dir = iota_common::tempdir();
+    let snapshot = write_snapshot(dir.path(), 10, FileCompression::Zstd, FILE_MAX_BYTES)
+        .await
+        .unwrap();
+    let restorer = open_rpc_indexes_restorer(dir.path().join(RPC_INDEXES_DIR), 1);
+    let restore_target = RestoreWithIndexes::new(
+        snapshot.source_db.clone(),
+        Some(restorer),
+        NonZeroUsize::MIN,
+    );
+    assert!(
+        !restore_target
+            .partition_is_inserted(&some_live_object(&snapshot))
+            .await
+            .unwrap()
+    );
+}
+
+/// A restore target that only inserts partitions.
+struct InsertOnlyRestore(Arc<AuthorityPerpetualTables>);
+
+impl Restore for InsertOnlyRestore {
+    async fn insert_partition(
+        &self,
+        file_metadata: FileMetadata,
+        bytes: bytes::Bytes,
+        expected_checksum: &[u8; 32],
+    ) -> anyhow::Result<()> {
+        self.0
+            .insert_partition(file_metadata, bytes, expected_checksum)
+            .await
+    }
+}
+
+/// A restore target that does not say otherwise reports no partition as
+/// inserted, so the reader inserts every partition.
+#[tokio::test]
+async fn the_default_restore_target_reports_no_partition_as_inserted() {
+    let dir = iota_common::tempdir();
+    let snapshot = write_snapshot(dir.path(), 10, FileCompression::Zstd, FILE_MAX_BYTES)
+        .await
+        .unwrap();
+    let restore_target = InsertOnlyRestore(snapshot.source_db.clone());
+    assert!(
+        !restore_target
+            .partition_is_inserted(&some_live_object(&snapshot))
+            .await
+            .unwrap()
     );
 }
