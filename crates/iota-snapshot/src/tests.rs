@@ -1876,6 +1876,14 @@ impl ObservedStore {
             .count()
     }
 
+    /// Every download attempt of an object file, in the order they started.
+    fn object_file_download_log(&self) -> Vec<String> {
+        self.download_log()
+            .into_iter()
+            .filter(|path| path.ends_with(".obj"))
+            .collect()
+    }
+
     /// How many download attempts of object files started.
     fn num_object_file_downloads(&self) -> usize {
         self.download_log
@@ -2164,6 +2172,8 @@ struct HookedRestore<R = AuthorityPerpetualTables> {
     max_num_inserts_in_progress: AtomicUsize,
     // Inserts that returned `Ok`.
     num_completed_inserts: AtomicUsize,
+    // The object files of the inserts that returned `Ok`.
+    inserted_partitions: Mutex<Vec<FileMetadata>>,
     failed: AtomicBool,
     num_inserts_started_after_failure: AtomicUsize,
     overlap_seen: AtomicBool,
@@ -2182,6 +2192,7 @@ impl<R: Restore> HookedRestore<R> {
             num_inserts_in_progress: AtomicUsize::new(0),
             max_num_inserts_in_progress: AtomicUsize::new(0),
             num_completed_inserts: AtomicUsize::new(0),
+            inserted_partitions: Mutex::new(Vec::new()),
             failed: AtomicBool::new(false),
             num_inserts_started_after_failure: AtomicUsize::new(0),
             overlap_seen: AtomicBool::new(false),
@@ -2235,6 +2246,7 @@ impl<R: Restore + Send + Sync> Restore for HookedRestore<R> {
     ) -> anyhow::Result<()> {
         let index = self.num_inserts.fetch_add(1, Ordering::SeqCst);
         let first = index == 0;
+        let partition = file_metadata.clone();
         if self.failed.load(Ordering::SeqCst) {
             self.num_inserts_started_after_failure
                 .fetch_add(1, Ordering::SeqCst);
@@ -2336,6 +2348,7 @@ impl<R: Restore + Send + Sync> Restore for HookedRestore<R> {
         self.store.partition_inserted();
         if result.is_ok() {
             self.num_completed_inserts.fetch_add(1, Ordering::SeqCst);
+            self.inserted_partitions.lock().unwrap().push(partition);
         }
         result
     }
@@ -3170,6 +3183,42 @@ async fn a_partition_with_a_wrong_checksum_is_an_error_and_writes_nothing()
     Ok(())
 }
 
+/// Puts immutable, address-owned, child and shared objects into `db`. Returns
+/// the references of the objects that a restore must give a live owned object
+/// marker: all but the child objects.
+fn insert_objects_of_every_kind_of_owner(
+    db: &AuthorityPerpetualTables,
+) -> Result<HashSet<ObjectReference>, anyhow::Error> {
+    let mut expected_markers = HashSet::new();
+    let mut id = ObjectId::ZERO;
+    for i in 0..60u16 {
+        let (owner, gets_marker) = match i % 3 {
+            0 => (Owner::Immutable, true),
+            1 => (Owner::Address(Address::from_u16(7)), true),
+            // Owned by an object, so it is a child object.
+            _ => (Owner::Object(ObjectId::ZERO), false),
+        };
+        // Each object has a version of its own, so that a marker with a
+        // wrong version does not match.
+        let version = Version::from_u64(u64::from(i) + 1);
+        let object = Object::with_id_owner_version_for_testing(id, version, owner);
+        db.insert_store_object_v2_test_only(object.clone(), Some(0))?;
+        if gets_marker {
+            expected_markers.insert(object.object_ref());
+        }
+        id = id.next_lexicographical();
+    }
+    // Shared objects get a marker too.
+    for _ in 0..3 {
+        let version = Version::from_u64(1);
+        let object = Object::with_id_owner_version_for_testing(id, version, Owner::Shared(version));
+        db.insert_store_object_v2_test_only(object.clone(), Some(0))?;
+        expected_markers.insert(object.object_ref());
+        id = id.next_lexicographical();
+    }
+    Ok(expected_markers)
+}
+
 /// The restore must give every live object that is not a child object a live
 /// owned object marker, and no other object one. Compares with what the test
 /// put into the source.
@@ -3179,33 +3228,7 @@ async fn restored_live_owned_object_markers_match_the_source_objects() -> Result
     let dir = iota_common::tempdir();
     let mut expected_markers = HashSet::new();
     let snapshot = write_several_partitions_snapshot_of(dir.path(), |db| {
-        let mut id = ObjectId::ZERO;
-        for i in 0..60u16 {
-            let (owner, gets_marker) = match i % 3 {
-                0 => (Owner::Immutable, true),
-                1 => (Owner::Address(Address::from_u16(7)), true),
-                // Owned by an object, so it is a child object.
-                _ => (Owner::Object(ObjectId::ZERO), false),
-            };
-            // Each object has a version of its own, so that a marker with a
-            // wrong version does not match.
-            let version = Version::from_u64(u64::from(i) + 1);
-            let object = Object::with_id_owner_version_for_testing(id, version, owner);
-            db.insert_store_object_v2_test_only(object.clone(), Some(0))?;
-            if gets_marker {
-                expected_markers.insert(object.object_ref());
-            }
-            id = id.next_lexicographical();
-        }
-        // Shared objects get a marker too.
-        for _ in 0..3 {
-            let version = Version::from_u64(1);
-            let object =
-                Object::with_id_owner_version_for_testing(id, version, Owner::Shared(version));
-            db.insert_store_object_v2_test_only(object.clone(), Some(0))?;
-            expected_markers.insert(object.object_ref());
-            id = id.next_lexicographical();
-        }
+        expected_markers = insert_objects_of_every_kind_of_owner(db)?;
         Ok(())
     })
     .await?;
@@ -3608,6 +3631,91 @@ async fn a_second_read_downloads_only_the_partitions_that_are_not_inserted() {
     );
 }
 
+/// `iota-tool` continues a restore in a new process: it opens the database
+/// again and reads into a restore target without RPC indexes. That read
+/// downloads the object files of exactly the partitions that the first read
+/// did not insert. The database then holds the objects and the live owned
+/// object markers of the source.
+#[tokio::test]
+async fn a_continued_read_without_rpc_indexes_after_a_reopen_downloads_only_missing_partitions() {
+    let num_parallel_inserts = NonZeroUsize::new(2).unwrap();
+    let dir = iota_common::tempdir();
+    let db_path = dir.path().join("restored_db");
+    let mut expected_markers = HashSet::new();
+    let snapshot = write_several_partitions_snapshot_of(dir.path(), |db| {
+        expected_markers = insert_objects_of_every_kind_of_owner(db)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // One download at a time: the fourth download fails after at least two
+    // partitions are inserted.
+    let store = Arc::new(snapshot.observed_store().with_failing_download(3));
+    let mut reader = snapshot.reader(store.clone(), 1).await.unwrap();
+    let db = Arc::new(AuthorityPerpetualTables::open(&db_path, None));
+    let restore_target = HookedRestore::new(
+        Arc::new(RestoreWithIndexes::new(
+            db.clone(),
+            None,
+            num_parallel_inserts,
+        )),
+        store,
+        InsertHook::None,
+    );
+    read_with_partial_hashes(&mut reader, &restore_target)
+        .await
+        .expect_err("the failed download ends the first read");
+    let inserted_object_files: BTreeSet<String> = restore_target
+        .inserted_partitions
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|partition| {
+            partition
+                .file_path(&ObjectPath::from("epoch_0"))
+                .to_string()
+        })
+        .collect();
+    drop(restore_target);
+    drop(Arc::into_inner(db).expect("nothing else holds the database after the first read"));
+
+    let mut missing_object_files: Vec<String> = preloaded_object_files(&snapshot)
+        .unwrap()
+        .into_keys()
+        .filter(|path| !inserted_object_files.contains(path))
+        .collect();
+    missing_object_files.sort();
+    assert!(
+        inserted_object_files.len() >= 2 && !missing_object_files.is_empty(),
+        "inserted {inserted_object_files:?}, missing {missing_object_files:?}"
+    );
+
+    let db = Arc::new(AuthorityPerpetualTables::open(&db_path, None));
+    let store = Arc::new(snapshot.observed_store());
+    let mut reader = snapshot
+        .reader_with_reset(store.clone(), 2, true)
+        .await
+        .unwrap();
+    read_with_partial_hashes(
+        &mut reader,
+        &RestoreWithIndexes::new(db.clone(), None, num_parallel_inserts),
+    )
+    .await
+    .unwrap();
+
+    let mut downloaded_object_files = store.object_file_download_log();
+    downloaded_object_files.sort();
+    assert_eq!(downloaded_object_files, missing_object_files);
+    compare_live_objects(&snapshot.source_db, &db).unwrap();
+    let markers: HashSet<_> = db
+        .live_owned_object_markers_test_only()
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(markers, expected_markers);
+}
+
 /// A local reference file that does not match the manifest is downloaded
 /// again, and the object file of its partition with it.
 #[tokio::test]
@@ -3688,6 +3796,37 @@ fn some_live_object(snapshot: &WrittenSnapshot) -> ObjectReference {
         .object_reference()
 }
 
+/// Checks that `restore_target`, which restores into the source database of
+/// `snapshot`, reports a partition as inserted exactly when that database
+/// holds the partition's last object with the same version and digest.
+async fn assert_partition_is_inserted_by_its_last_object(
+    restore_target: &impl Restore,
+    snapshot: &WrittenSnapshot,
+) {
+    let object = some_live_object(snapshot);
+    assert!(restore_target.partition_is_inserted(&object).await.unwrap());
+    let absent_id = ObjectReference::new(ObjectId::MAX, object.version, object.digest);
+    let newer_version = ObjectReference::new(
+        object.object_id,
+        Version::from_u64(object.version.as_u64() + 1),
+        object.digest,
+    );
+    let other_digest = ObjectReference::new(
+        object.object_id,
+        object.version,
+        ObjectDigest::OBJECT_DELETED,
+    );
+    for not_held in [absent_id, newer_version, other_digest] {
+        assert!(
+            !restore_target
+                .partition_is_inserted(&not_held)
+                .await
+                .unwrap(),
+            "{not_held:?}"
+        );
+    }
+}
+
 /// The perpetual tables report a partition as inserted exactly when they hold
 /// its last object with the same version and digest.
 #[tokio::test]
@@ -3696,50 +3835,28 @@ async fn the_perpetual_tables_report_a_partition_as_inserted_by_its_last_object(
     let snapshot = write_snapshot(dir.path(), 10, FileCompression::Zstd, FILE_MAX_BYTES)
         .await
         .unwrap();
-    let object = some_live_object(&snapshot);
     let empty_db = AuthorityPerpetualTables::open(&dir.path().join("empty_db"), None);
-    assert!(!empty_db.partition_is_inserted(&object).await.unwrap());
+    assert!(
+        !empty_db
+            .partition_is_inserted(&some_live_object(&snapshot))
+            .await
+            .unwrap()
+    );
+    assert_partition_is_inserted_by_its_last_object(&*snapshot.source_db, &snapshot).await;
+}
 
-    assert!(
-        snapshot
-            .source_db
-            .partition_is_inserted(&object)
-            .await
-            .unwrap()
-    );
-    let newer_version = ObjectReference::new(
-        object.object_id,
-        Version::from_u64(object.version.as_u64() + 1),
-        object.digest,
-    );
-    assert!(
-        !snapshot
-            .source_db
-            .partition_is_inserted(&newer_version)
-            .await
-            .unwrap()
-    );
-    let other_digest = ObjectReference::new(
-        object.object_id,
-        object.version,
-        ObjectDigest::OBJECT_DELETED,
-    );
-    assert!(
-        !snapshot
-            .source_db
-            .partition_is_inserted(&other_digest)
-            .await
-            .unwrap()
-    );
-
-    let without_indexes =
+/// The restore target of a continued restore builds no RPC indexes. It reports
+/// a partition as inserted exactly when the database holds the partition's last
+/// object with the same version and digest.
+#[tokio::test]
+async fn a_restore_target_without_rpc_indexes_reports_a_partition_as_inserted_by_its_last_object() {
+    let dir = iota_common::tempdir();
+    let snapshot = write_snapshot(dir.path(), 10, FileCompression::Zstd, FILE_MAX_BYTES)
+        .await
+        .unwrap();
+    let restore_target =
         RestoreWithIndexes::new(snapshot.source_db.clone(), None, NonZeroUsize::MIN);
-    assert!(
-        without_indexes
-            .partition_is_inserted(&object)
-            .await
-            .unwrap()
-    );
+    assert_partition_is_inserted_by_its_last_object(&restore_target, &snapshot).await;
 }
 
 /// A restore target that builds RPC indexes cannot keep the indexes of an
