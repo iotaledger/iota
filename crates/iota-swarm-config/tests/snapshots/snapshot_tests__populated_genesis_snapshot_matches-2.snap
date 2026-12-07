@@ -255,7 +255,7 @@ validators:
         deactivation_epoch: ~
         iota_balance: 5500000000000000
         rewards_pool:
-          value: 0
+          value: "0"
         pool_token_balance: 5500000000000000
         exchange_rates:
           id:
@@ -302,9 +302,9 @@ validators:
     size: "0"
 storage_fund:
   total_object_storage_rebates:
-    value: 0
+    value: "0"
   non_refundable_balance:
-    value: 0
+    value: "0"
 parameters:
   epoch_duration_ms: "86400000"
   min_validator_count: "0"
@@ -324,9 +324,9 @@ validator_report_records:
   contents: []
 safe_mode: false
 safe_mode_storage_charges:
-  value: 0
+  value: "0"
 safe_mode_computation_rewards:
-  value: 0
+  value: "0"
 safe_mode_storage_rebates: 0
 safe_mode_non_refundable_storage_fee: 0
 epoch_start_timestamp_ms: 10

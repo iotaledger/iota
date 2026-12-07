@@ -237,15 +237,19 @@ impl IotaSystemState {
     pub fn for_testing(epoch: u64, protocol_version: u64) -> Self {
         use iota_sdk_move_types::{
             iota_framework::{
-                bag::Bag, balance::Supply, object::UID, system_admin_cap::IotaSystemAdminCap,
-                table::Table, table_vec::TableVec, vec_map::VecMap,
+                bag::Bag,
+                balance::{Balance, Supply},
+                object::UID,
+                system_admin_cap::IotaSystemAdminCap,
+                table::Table,
+                table_vec::TableVec,
+                vec_map::VecMap,
             },
             iota_system::iota_system_state_inner::SystemParametersV1,
         };
         use iota_sdk_types::ObjectId;
 
         use crate::{
-            balance::Balance,
             coin::TreasuryCap,
             gas_coin::IotaTreasuryCap,
             iota_system_state::iota_system_state_inner_v1::{

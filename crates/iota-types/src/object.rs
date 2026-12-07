@@ -11,6 +11,7 @@ use std::{
 
 use iota_common::debug_fatal;
 use iota_protocol_config::ProtocolConfig;
+use iota_sdk_move_types::iota_framework::{balance::Balance, coin::Coin, object::UID};
 pub use iota_sdk_types::Object as ObjectInner;
 use iota_sdk_types::{
     Address, MovePackage, MoveStruct, ObjectData, ObjectId, ObjectReference, Owner, StructTag,
@@ -23,8 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use self::{balance_traversal::BalanceTraversal, bounded_visitor::BoundedVisitor};
 use crate::{
-    balance::Balance,
-    coin::{Coin, CoinMetadata, TreasuryCap},
+    coin::{CoinExt, CoinMetadata, TreasuryCap},
     crypto::deterministic_random_account_private_key,
     error::{
         ExecutionError, ExecutionErrorKind, IotaError, IotaResult, UserInputError, UserInputResult,
@@ -163,7 +163,7 @@ impl MoveStructExt for MoveStruct {
         Self::new_from_execution_with_limit(
             StructTag::new_coin(coin_type),
             version,
-            Coin::new(id, value).to_bcs_bytes(),
+            Coin::<()>::new(UID::new(id), Balance::new(value)).to_bcs_bytes(),
             256,
         )
         .unwrap()
@@ -511,16 +511,16 @@ impl Object {
 
     // TODO: use `MoveObj::get_balance_unsafe` instead.
     // context: https://github.com/iotaledger/iota/pull/10679#discussion_r1165877816
-    pub fn as_coin_maybe(&self) -> Option<Coin> {
+    pub fn as_coin_maybe(&self) -> Option<Coin<()>> {
         if let Some(move_object) = self.data.as_opt_struct() {
-            let coin: Coin = bcs::from_bytes(move_object.contents()).ok()?;
+            let coin: Coin<()> = bcs::from_bytes(move_object.contents()).ok()?;
             Some(coin)
         } else {
             None
         }
     }
 
-    pub fn as_timelock_balance_maybe(&self) -> Option<TimeLock<Balance>> {
+    pub fn as_timelock_balance_maybe(&self) -> Option<TimeLock<Balance<()>>> {
         if let Some(move_object) = self.data.as_opt_struct() {
             Some(TimeLock::from_bcs_bytes(move_object.contents()).ok()?)
         } else {

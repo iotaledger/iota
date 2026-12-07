@@ -10,8 +10,8 @@ use move_core_types::{
 use prost_types::{Struct, Value, value::Kind};
 
 use crate::{
-    balance::Balance,
     base_types::{RESOLVED_STD_OPTION, move_ascii_str_layout, move_utf8_str_layout, url_layout},
+    iota_sdk_types_conversions::struct_tag_core_to_sdk,
     move_layout::MoveLayout,
     object::option_visitor as OV,
 };
@@ -263,7 +263,7 @@ impl<'b, 'l> AV::Visitor<'b, 'l> for ProtoVisitor<'_> {
                 Some(value) => value,
                 None => Kind::NullValue(0).into(),
             }
-        } else if Balance::is_balance_layout(layout) {
+        } else if is_balance_layout(layout) {
             // 0x2::balance::Balance
 
             let lo = driver.position();
@@ -321,6 +321,36 @@ impl<'b, 'l> AV::Visitor<'b, 'l> for ProtoVisitor<'_> {
 
         Ok(Value::from(Kind::StructValue(map)))
     }
+}
+
+fn is_balance_layout(layout: &A::MoveStructLayout) -> bool {
+    let ty = struct_tag_core_to_sdk(&layout.type_);
+
+    if !ty.is_balance() {
+        return false;
+    }
+
+    if ty.type_params().len() != 1 {
+        return false;
+    }
+
+    if layout.fields.len() != 1 {
+        return false;
+    }
+
+    let Some(field) = layout.fields.first() else {
+        return false;
+    };
+
+    if field.name.as_str() != "value" {
+        return false;
+    }
+
+    if !matches!(field.layout, A::MoveTypeLayout::U64) {
+        return false;
+    }
+
+    true
 }
 
 impl From<OV::Error> for Error {

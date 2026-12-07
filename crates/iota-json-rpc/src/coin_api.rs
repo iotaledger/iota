@@ -1506,7 +1506,8 @@ mod tests {
     mod get_total_supply_tests {
         use iota_sdk_move_types::{
             iota_framework::{
-                bag::Bag, object::UID, table::Table, table_vec::TableVec, vec_map::VecMap,
+                bag::Bag, balance::Balance, object::UID, table::Table, table_vec::TableVec,
+                vec_map::VecMap,
             },
             iota_system::iota_system_state_inner::SystemParametersV1,
         };
@@ -1687,10 +1688,8 @@ mod tests {
                     extra_fields: Bag::new(ObjectId::ZERO.into(), 0),
                 },
                 storage_fund: StorageFundV1 {
-                    total_object_storage_rebates: iota_types::balance::Balance::new(
-                        Default::default(),
-                    ),
-                    non_refundable_balance: iota_types::balance::Balance::new(Default::default()),
+                    total_object_storage_rebates: Balance::new(Default::default()),
+                    non_refundable_balance: Balance::new(Default::default()),
                 },
                 parameters: SystemParametersV1 {
                     epoch_duration_ms: Default::default(),
@@ -1708,8 +1707,8 @@ mod tests {
                     contents: Default::default(),
                 },
                 safe_mode: Default::default(),
-                safe_mode_storage_charges: iota_types::balance::Balance::new(Default::default()),
-                safe_mode_computation_charges: iota_types::balance::Balance::new(Default::default()),
+                safe_mode_storage_charges: Balance::new(Default::default()),
+                safe_mode_computation_charges: Balance::new(Default::default()),
                 safe_mode_computation_charges_burned: Default::default(),
                 safe_mode_storage_rebates: Default::default(),
                 safe_mode_non_refundable_storage_fee: Default::default(),

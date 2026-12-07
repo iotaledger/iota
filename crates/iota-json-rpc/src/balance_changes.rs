@@ -13,7 +13,6 @@ use iota_sdk_types::{
     ExecutionStatus, ObjectDigest, ObjectId, Owner, StructTag, TransactionEffects, TypeTag, Version,
 };
 use iota_types::{
-    coin::Coin,
     effects::{TransactionEffectsAPI, TransactionEffectsExt},
     object::Object,
     transaction::InputObjectKind,
@@ -150,8 +149,10 @@ async fn fetch_coins<P: ObjectProvider<Error = E>, E>(
                 all_mutated_coins.push((
                     o.owner,
                     coin_type,
-                    // we know this is a coin, safe to unwrap
-                    Coin::extract_balance_if_coin(&o).unwrap().unwrap(),
+                    o.as_coin_maybe()
+                        .expect("object_type.is_coin() was checked above")
+                        .balance
+                        .value(),
                 ))
             }
         }

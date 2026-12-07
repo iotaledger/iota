@@ -2227,6 +2227,7 @@ mod faulty_attestor {
         let balance = gas_coin
             .as_coin_maybe()
             .expect("the gas object is a coin")
+            .balance
             .value();
         match scenario.expected_verdict {
             ExpectedVerdict::Valid => {

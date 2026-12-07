@@ -1,12 +1,12 @@
 // Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use iota_sdk_move_types::iota_framework::{bag::Bag, object::UID};
+use iota_sdk_move_types::iota_framework::{bag::Bag, balance::Balance, object::UID};
 use iota_sdk_types::{Address, Identifier, StructTag};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 
-use crate::{balance::Balance, error::IotaError, object::Object};
+use crate::{error::IotaError, object::Object};
 
 pub const ALIAS_OUTPUT_MODULE_NAME: Identifier = Identifier::from_static("alias_output");
 pub const ALIAS_OUTPUT_STRUCT_NAME: Identifier = Identifier::from_static("AliasOutput");
@@ -20,7 +20,7 @@ pub struct AliasOutput {
     pub id: UID,
 
     /// The amount of coins held by the output.
-    pub balance: Balance,
+    pub balance: Balance<()>,
     /// The `Bag` holds native tokens, key-ed by the stringified type of the
     /// asset. Example: key: "0xabcded::soon::SOON", value:
     /// Balance<0xabcded::soon::SOON>.
