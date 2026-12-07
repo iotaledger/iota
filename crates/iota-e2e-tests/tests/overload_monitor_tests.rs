@@ -17,14 +17,18 @@ mod simtests {
     use iota_config::node::AuthorityOverloadConfig;
     use iota_core::{
         authority::AuthorityState, authority_client::NetworkAuthorityClient,
+        consensus_handler::SequencedConsensusTransactionKey,
         transaction_orchestrator::TransactionOrchestrator,
     };
     use iota_macros::{register_fail_point, sim_test};
-    use iota_swarm_config::network_config_builder::ConfigBuilder;
-    use iota_test_transaction_builder::make_transfer_iota_transaction;
+    use iota_protocol_config::ProtocolConfig;
+    use iota_sdk_types::{Address, ExecutionStatus};
+    use iota_swarm_config::{genesis_config::AccountConfig, network_config_builder::ConfigBuilder};
+    use iota_test_transaction_builder::{TestTransactionBuilder, make_transfer_iota_transaction};
     use iota_types::{
         base_types::AuthorityName,
-        messages_consensus::ConsensusTransaction,
+        effects::TransactionEffectsAPI,
+        messages_consensus::{ConsensusTransaction, ConsensusTransactionKey},
         quorum_driver_types::{
             ExecuteTransactionRequestType, ExecuteTransactionRequestV1, QuorumDriverError,
         },
@@ -183,6 +187,210 @@ mod simtests {
         execute(
             &orchestrator,
             transaction,
+            ExecuteTransactionRequestType::WaitForLocalExecution,
+        )
+        .await
+        .expect("the shed transaction succeeds on retry once the overload clears");
+    }
+
+    /// Execution-worker congestion control schedules one transfer per commit,
+    /// so most of a batch of transfers waits deferred when every validator
+    /// starts to report full overload. A transaction that is new in a commit
+    /// is then dropped after consensus, while every deferred transfer is
+    /// still executed: load shedding does not reach deferred transactions.
+    #[sim_test]
+    async fn deferred_transactions_are_not_shed() {
+        const TRANSFERS: usize = 60;
+        const GAS_COIN_BALANCE: u64 = 1_000_000_000;
+
+        telemetry_subscribers::init_for_testing();
+        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+            config.set_max_concurrent_execution_workers_for_testing(1);
+            config.set_max_accumulated_txn_cost_per_object_in_mysticeti_commit_for_testing(1);
+            config.set_max_congestion_limit_overshoot_per_commit_for_testing(0);
+            // No transfer waits long enough to be cancelled.
+            config
+                .set_max_deferral_rounds_for_congestion_control_for_testing(10 * TRANSFERS as u64);
+            config
+        });
+        let test_cluster = TestClusterBuilder::new()
+            .with_accounts(vec![AccountConfig {
+                address: None,
+                gas_amounts: vec![GAS_COIN_BALANCE; TRANSFERS + 1],
+            }])
+            .with_authority_overload_config(AuthorityOverloadConfig {
+                // Keeps the overload monitor from replacing the overload this
+                // test sets.
+                max_load_shedding_percentage: 0,
+                overload_monitor_interval: Duration::from_secs(1),
+                ..Default::default()
+            })
+            .build()
+            .await;
+        let orchestrator = fullnode_orchestrator(&test_cluster);
+        let states: Vec<_> = test_cluster
+            .swarm
+            .validator_node_handles()
+            .iter()
+            .map(|handle| handle.with(|node| node.state()))
+            .collect();
+
+        // One transfer per gas coin, so that no transfer waits for another.
+        let sender = test_cluster.get_address_0();
+        let gas_price = test_cluster.get_reference_gas_price().await;
+        let mut gas_coins = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let gas_coins = test_cluster.wallet.gas_objects(sender).await.unwrap();
+                if gas_coins.len() > TRANSFERS {
+                    return gas_coins;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        })
+        .await
+        .expect("the fullnode must list the gas coins of the genesis account")
+        .into_iter()
+        .map(|(_, gas_coin)| {
+            test_cluster.sign_transaction(
+                &TestTransactionBuilder::new(sender, gas_coin.object_ref(), gas_price)
+                    .transfer_iota(Some(1), Address::random())
+                    .build(),
+            )
+        });
+        let late_transfer = gas_coins.next().unwrap();
+        let transfers: Vec<_> = gas_coins.collect();
+        let digests: Vec<_> = transfers
+            .iter()
+            .map(|transfer| *transfer.digest())
+            .collect();
+        let executions: Vec<_> = transfers
+            .into_iter()
+            .map(|transfer| {
+                let orchestrator = orchestrator.clone();
+                tokio::spawn(async move {
+                    execute(
+                        &orchestrator,
+                        transfer,
+                        ExecuteTransactionRequestType::WaitForEffectsCert,
+                    )
+                    .await
+                })
+            })
+            .collect();
+        // Every transfer is sequenced, scheduled or deferred, before the
+        // validators start to shed: a transfer sequenced later would be new
+        // in its commit and shed.
+        let sequenced: Vec<_> = digests
+            .iter()
+            .map(|digest| {
+                SequencedConsensusTransactionKey::External(
+                    ConsensusTransactionKey::UserTransaction(*digest),
+                )
+            })
+            .collect();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            for state in &states {
+                state
+                    .epoch_store_for_testing()
+                    .consensus_messages_processed_notify(sequenced.clone())
+                    .await
+                    .unwrap();
+            }
+        })
+        .await
+        .expect("the validators must sequence every transfer");
+        let holds_deferred_transactions = |state: &Arc<AuthorityState>| {
+            !state
+                .epoch_store_for_testing()
+                .deferred_transactions_empty()
+        };
+
+        for state in &states {
+            state.overload_info.set_overload(100);
+        }
+        for state in &states {
+            wait_for_overload_notification(&states, state.name, 100).await;
+        }
+        assert_eq!(
+            quorum_load_shedding_percentages(&states),
+            vec![100; states.len()]
+        );
+        assert!(
+            states.iter().all(holds_deferred_transactions),
+            "transfers must still wait deferred when the validators start to shed"
+        );
+        let error = execute(
+            &orchestrator,
+            late_transfer.clone(),
+            ExecuteTransactionRequestType::WaitForEffectsCert,
+        )
+        .await
+        .expect_err("a transaction new in a commit is shed at a quorum percentage of 100");
+        assert!(
+            matches!(error, QuorumDriverError::SystemOverloadRetryAfter { .. }),
+            "expected SystemOverloadRetryAfter, got {error:?}"
+        );
+
+        for (digest, execution) in digests.iter().zip(executions) {
+            execution.await.unwrap().unwrap_or_else(|error| {
+                panic!("the deferred transfer {digest} was not executed: {error:?}")
+            });
+        }
+        assert_eq!(
+            quorum_load_shedding_percentages(&states),
+            vec![100; states.len()],
+            "the validators must shed for as long as the deferred transfers take"
+        );
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !states.iter().all(|state| {
+                digests
+                    .iter()
+                    .all(|digest| state.is_tx_already_executed(digest))
+            }) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("every validator must execute every deferred transfer");
+        for state in &states {
+            for digest in &digests {
+                let effects = state
+                    .get_transaction_cache_reader()
+                    .get_executed_effects(digest)
+                    .unwrap();
+                assert!(
+                    matches!(effects.status(), ExecutionStatus::Success),
+                    "the deferred transfer {digest} failed: {:?}",
+                    effects.status()
+                );
+            }
+            assert!(
+                state
+                    .metrics
+                    .consensus_handler_congested_transactions
+                    .with_label_values(&["execution_worker_congestion"])
+                    .get()
+                    > 0,
+                "the transfers must have been deferred for execution-worker congestion"
+            );
+            assert!(
+                state
+                    .metrics
+                    .consensus_handler_load_shedding_dropped_transactions
+                    .get()
+                    > 0
+            );
+        }
+
+        for state in &states {
+            state.overload_info.clear_overload();
+        }
+        for state in &states {
+            wait_for_overload_notification(&states, state.name, 0).await;
+        }
+        execute(
+            &orchestrator,
+            late_transfer,
             ExecuteTransactionRequestType::WaitForLocalExecution,
         )
         .await
