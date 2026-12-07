@@ -513,7 +513,7 @@ mod tests {
             .reserve_simulation_gas()
             .unwrap();
         traffic_controller
-            .add_access_rule(AccessRuleList::Allow, &CLIENT.ip().to_string())
+            .add_access_rule(AccessRuleAction::Allow, &CLIENT.ip().to_string())
             .unwrap();
         let (_, body) = send(&router, Some("application/json"), request).await;
         assert!(
