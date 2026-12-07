@@ -303,8 +303,6 @@ pub enum BlockReason {
     Spam,
     /// The client exceeded the limit of the error policy.
     Error,
-    /// An operator blocked the client through the admin API.
-    Manual,
     /// The client exceeded the response-item limit of the spam policy.
     ResponseItems,
     /// The client exceeded the rendered-field limit of the spam policy.
@@ -320,7 +318,6 @@ impl std::fmt::Display for BlockReason {
         f.write_str(match self {
             Self::Spam => "spam",
             Self::Error => "error",
-            Self::Manual => "manual",
             Self::ResponseItems => "response-items",
             Self::RenderedFields => "rendered-fields",
             Self::Unknown => "unknown",
@@ -987,7 +984,6 @@ mod tests {
         for (reason, name) in [
             (BlockReason::Spam, "spam"),
             (BlockReason::Error, "error"),
-            (BlockReason::Manual, "manual"),
             (BlockReason::ResponseItems, "response-items"),
             (BlockReason::RenderedFields, "rendered-fields"),
         ] {
@@ -998,6 +994,11 @@ mod tests {
                 reason
             );
         }
+        // The node gives no reason `manual`, so a listing that names one reads as unknown.
+        assert_eq!(
+            serde_json::from_value::<BlockReason>("manual".into()).unwrap(),
+            BlockReason::Unknown
+        );
     }
 
     #[test]
