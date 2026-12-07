@@ -762,6 +762,14 @@ fn change_response(result: IotaResult<String>) -> (StatusCode, String) {
     }
 }
 
+/// `message`, then each note on a line of its own.
+fn with_notes(message: String, notes: Vec<String>) -> String {
+    std::iter::once(message)
+        .chain(notes)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// `400 Bad Request` for a request the node rejects, otherwise `500`.
 fn error_response(err: IotaError) -> (StatusCode, String) {
     let status = if matches!(err, IotaError::InvalidAdminRequest(_)) {
@@ -839,9 +847,9 @@ fn add_traffic_control_access_rule_response(
     change_response(
         state
             .add_traffic_control_access_rule(action, &network)
-            .and_then(|added| Ok((added, state.traffic_control_access_rule_name(&network)?)))
-            .inspect(|(added, network)| {
-                if *added != AccessRuleAdded::AlreadyHeld {
+            .and_then(|change| Ok((change, state.traffic_control_access_rule_name(&network)?)))
+            .inspect(|(change, network)| {
+                if change.outcome != AccessRuleAdded::AlreadyHeld {
                     info!(
                         action =% action,
                         network =% network,
@@ -849,17 +857,20 @@ fn add_traffic_control_access_rule_response(
                     );
                 }
             })
-            .map(|(added, network)| match added {
-                AccessRuleAdded::AlreadyHeld => {
-                    format!("The rules already hold {action} {network}.")
-                }
-                AccessRuleAdded::Before(holder) => format!(
-                    "Added {action} {network} before {} {}, which holds it.",
-                    holder.action, holder.network
-                ),
-                AccessRuleAdded::AtEnd => {
-                    format!("Added {action} {network} at the end of the rules.")
-                }
+            .map(|(change, network)| {
+                let message = match change.outcome {
+                    AccessRuleAdded::AlreadyHeld => {
+                        format!("The rules already hold {action} {network}.")
+                    }
+                    AccessRuleAdded::Before(holder) => format!(
+                        "Added {action} {network} before {} {}, which holds it.",
+                        holder.action, holder.network
+                    ),
+                    AccessRuleAdded::AtEnd => {
+                        format!("Added {action} {network} at the end of the rules.")
+                    }
+                };
+                with_notes(message, change.notes)
             }),
     )
 }
@@ -878,9 +889,9 @@ fn remove_traffic_control_access_rule_response(
     change_response(
         state
             .remove_traffic_control_access_rule(action, &network)
-            .and_then(|removed| Ok((removed, state.traffic_control_access_rule_name(&network)?)))
-            .inspect(|(removed, network)| {
-                if *removed {
+            .and_then(|change| Ok((change, state.traffic_control_access_rule_name(&network)?)))
+            .inspect(|(change, network)| {
+                if change.outcome {
                     info!(
                         action =% action,
                         network =% network,
@@ -888,9 +899,12 @@ fn remove_traffic_control_access_rule_response(
                     );
                 }
             })
-            .map(|(removed, network)| match removed {
-                true => format!("Removed {action} {network}."),
-                false => format!("The rules do not hold {action} {network}."),
+            .map(|(change, network)| {
+                let message = match change.outcome {
+                    true => format!("Removed {action} {network}."),
+                    false => format!("The rules do not hold {action} {network}."),
+                };
+                with_notes(message, change.notes)
             }),
     )
 }
@@ -924,16 +938,17 @@ fn unblock_traffic_control_client_response(
     change_response(
         state
             .unblock_traffic_control_client(&client)
-            .and_then(|unblocked| {
+            .and_then(|change| {
                 let client = state.traffic_control_blocklist_name_of_client(&client)?;
                 info!(client =% client, "Traffic control client unblocked");
-                Ok(match unblocked {
+                let message = match change.outcome {
                     true => format!("Unblocked {client}."),
                     false => format!(
                         "{client} had no block in force; what the spam and error policies \
                          counted for it and its simulation gas balance were reset."
                     ),
-                })
+                };
+                Ok(with_notes(message, change.notes))
             }),
     )
 }
@@ -1403,10 +1418,77 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
-    /// The answers to an unblock name the client as the blocklist names it: the
-    /// IPv6 prefix of an address, and the IPv4 address of an IPv4-mapped
-    /// address. An unblock of another address of a blocked prefix lifts the
-    /// block of the prefix.
+    /// The answers to the changes of the access rules and the blocklist note
+    /// what the change leaves in force that the operator may not expect.
+    #[tokio::test]
+    async fn the_admin_router_notes_what_a_change_leaves_in_force() {
+        let state = authority(Some(PolicyConfig {
+            access_rules: AccessRules {
+                default: DefaultAction::Deny,
+                ..access_rules(&[
+                    (AccessRuleAction::Allow, "10.0.0.1"),
+                    (AccessRuleAction::Allow, "10.0.0.2"),
+                    (AccessRuleAction::Deny, "192.0.2.0/24"),
+                ])
+            },
+            ..Default::default()
+        }))
+        .await;
+        for (method, uri, answer) in [
+            (
+                "POST",
+                "/traffic-control/access-rules?action=deny&network=10.0.0.0/8",
+                "Added deny 10.0.0.0/8 at the end of the rules.\nThe allow rules 10.0.0.1/32 and \
+                 10.0.0.2/32 inside 10.0.0.0/8 still serve their addresses.\n",
+            ),
+            (
+                "POST",
+                "/traffic-control/access-rules?action=allow&network=2001:db8::1",
+                "Added allow 2001:db8::1/128 at the end of the rules.\nThe policies count each \
+                 IPv6 /64 prefix as one client. A block of 2001:db8::/64 logs a block line for \
+                 the whole prefix, so a firewall that acts on the line also cuts off the \
+                 addresses of this rule. The node itself still serves them.\n",
+            ),
+            (
+                "DELETE",
+                "/traffic-control/blocklist?client=192.0.2.7",
+                "192.0.2.7 had no block in force; what the spam and error policies counted for \
+                 it and its simulation gas balance were reset.\nThe deny rule 192.0.2.0/24 still \
+                 refuses 192.0.2.7 outside dry run.\n",
+            ),
+            (
+                "DELETE",
+                "/traffic-control/access-rules?action=allow&network=2001:db8::1",
+                "Removed allow 2001:db8::1/128.\n",
+            ),
+            (
+                "DELETE",
+                "/traffic-control/access-rules?action=allow&network=10.0.0.1",
+                "Removed allow 10.0.0.1/32.\n",
+            ),
+            (
+                "DELETE",
+                "/traffic-control/access-rules?action=allow&network=10.0.0.2",
+                "Removed allow 10.0.0.2/32.\nNo allow rule is left, and the default action is \
+                 deny. Outside dry run, the node refuses every client.\n",
+            ),
+        ] {
+            let (status, body) = send_to_traffic_control_router(&state, method, uri).await;
+            assert_eq!(
+                (status, body.as_str()),
+                (
+                    StatusCode::OK,
+                    format!("{answer}The change lasts until the node restarts.\n").as_str()
+                ),
+                "{method} {uri}"
+            );
+        }
+    }
+
+    /// The answers to a block and an unblock name the client as the blocklist
+    /// names it: the IPv6 prefix of an address, and the IPv4 address of an
+    /// IPv4-mapped address. An unblock of another address of a blocked prefix
+    /// lifts the block of the prefix.
     #[tokio::test]
     async fn the_admin_router_names_the_client_as_the_blocklist_does_in_unblock_answers() {
         let state = authority(Some(blocking_policy_config())).await;

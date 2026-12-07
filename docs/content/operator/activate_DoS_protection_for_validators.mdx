@@ -436,7 +436,7 @@ A deny rule or `default_action=deny` that you add at runtime applies to new call
 
 `blocklist` shows at most `limit` blocks, and `simulation-gas-balances` at most `top` balances, 200 by default. A listing says how many entries it left out. A client with a full gas balance is not listed. The node does not list what the spam and error policies counted for a client.
 
-When the node blocks a client after a breach of the spam or error policy, or of a response-item or rendered-field limit, it logs the line `client_blocked client=<client> reason=<spam|error|response-items|rendered-fields> ttl_secs=<seconds>` at level `info` under the log target `iota_node::client_blocked`, outside dry run. Host firewall tools such as fail2ban and CrowdSec can act on this line. A filter that matches only `spam`, `error` and `manual` does not see the blocks of the response-item and the rendered-field limits. Deny rules, the default action `deny`, and blocks of clients that reach the node through a fullnode refuse requests without this line. The node logs no block line for these blocks either:
+When the node blocks a client after a breach of the spam or error policy, or of a response-item or rendered-field limit, it logs the line `client_blocked client=<client> reason=<spam|error|response-items|rendered-fields> ttl_secs=<seconds>` at level `info` under the log target `iota_node::client_blocked`, outside dry run. Host firewall tools such as fail2ban and CrowdSec can act on this line. A filter that matches only `spam` and `error` does not see the blocks of the response-item and the rendered-field limits. Deny rules, the default action `deny`, and blocks of clients that reach the node through a fullnode refuse requests without this line. The node logs no block line for these blocks either:
 
 - A block after a breach of a user that a trusted forwarder names. Such a user does not connect to the node, so a host firewall cannot act on its block. A breach in the own requests of that client still logs the line, unless the next item holds.
 - A block of a client that holds a listed forwarder: the forwarder itself, or an IPv6 prefix with a forwarder in it. A firewall ban would also cut off the users that the forwarder names. The block still refuses the own requests of the forwarder, and never the requests in which the forwarder names a user.
@@ -467,6 +467,13 @@ An allow rule can serve only part of an IPv6 prefix that the policies count as o
 - An allow rule for part of a blocked prefix does not lift the block, nor the firewall ban. An allow rule that holds the whole prefix lifts both.
 
 Outside dry run, `default_action=deny` refuses every client that no allow rule names, except the listed forwarders and the users that they name. On a validator, the other nodes that send it requests need allow rules too. With `client-id-source: x-forwarded-for`, a request without that header matches no allow rule, as [Proxy Mode Configuration](#proxy-mode-configuration) explains.
+
+The answer to a change of the access rules or the blocklist adds a note, on a line of its own, when the change may not do what you expect:
+
+- A removal that leaves no allow rule while the default action is `deny`: outside dry run, the node refuses every client.
+- An unblock of a client that a deny rule still refuses: the note names the deny rule.
+- A new deny rule that holds longer allow rules: these still serve their addresses. The note lists them, or gives their number when there are more than five.
+- A new IPv6 allow rule that is longer than the prefix that the policies count as one client (`ipv6-prefix-len`): a block of that prefix logs a block line for the whole prefix, so a firewall that acts on the line also cuts off the addresses of the rule. The node itself still serves them.
 
 A rejected request answers `400 Bad Request` with the reason. The node also rejects a request with a query parameter that the route does not take, and the answer names that parameter. A `DELETE` of a rule or a block that does not exist answers `200 OK` and says so.
 

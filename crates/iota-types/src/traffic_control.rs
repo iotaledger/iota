@@ -374,6 +374,15 @@ pub struct BlockedClient {
     pub seconds_left: u64,
 }
 
+/// What a change of traffic control through the admin API did, and notes on
+/// what the change leaves in force that the operator may not expect. Each
+/// note is one or more sentences.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrafficControlChange<T> {
+    pub outcome: T,
+    pub notes: Vec<String>,
+}
+
 /// Part of the blocklist: `omitted` clients were left out to keep the list
 /// within its limit.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
