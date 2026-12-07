@@ -584,7 +584,7 @@ restart_loop() {
   is_protected() {
     local idx=$1
     local p
-    for p in "${protect_arr[@]}"; do
+    for p in ${protect_arr[@]+"${protect_arr[@]}"}; do
       [ "$(( p - 1 ))" = "$idx" ] && return 0
     done
     return 1
