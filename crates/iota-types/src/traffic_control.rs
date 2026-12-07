@@ -92,6 +92,55 @@ pub const DEFAULT_DENY_WARNING: &str = "Outside dry run, the default action deny
     `x-forwarded-for`, allow rules cannot admit them: their requests carry no x-forwarded-for \
     header, so the node resolves no client to match.";
 
+/// The query of the admin API routes `POST` and `DELETE
+/// /traffic-control/access-rules`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessRuleChangeQuery {
+    pub action: AccessRuleAction,
+    pub network: String,
+}
+
+/// The query of the admin API route `GET /traffic-control/blocklist`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlocklistQuery {
+    pub limit: Option<usize>,
+}
+
+/// The query of the admin API route `DELETE /traffic-control/blocklist`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnblockQuery {
+    pub client: String,
+}
+
+/// The query of the admin API route `GET
+/// /traffic-control/simulation-gas-balances`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimulationGasBalancesQuery {
+    pub top: Option<usize>,
+}
+
+/// The admin API route of the traffic control settings: `GET` reads them,
+/// `POST` changes them with a [`TrafficControlReconfigParams`] query.
+pub const TRAFFIC_CONTROL_ROUTE: &str = "/traffic-control";
+/// The admin API route that reads the settings in force in the shape of
+/// `policy-config`, with `GET`.
+pub const TRAFFIC_CONTROL_CONFIG_ROUTE: &str = "/traffic-control/config";
+/// The admin API route of the access rules: `GET` reads them, `POST` adds a
+/// rule and `DELETE` removes one, with an [`AccessRuleChangeQuery`].
+pub const TRAFFIC_CONTROL_ACCESS_RULES_ROUTE: &str = "/traffic-control/access-rules";
+/// The admin API route of the blocklist: `GET` reads it with a
+/// [`BlocklistQuery`], and `DELETE` unblocks a client with an
+/// [`UnblockQuery`].
+pub const TRAFFIC_CONTROL_BLOCKLIST_ROUTE: &str = "/traffic-control/blocklist";
+/// The admin API route that reads the lowest simulation gas balances, with
+/// `GET` and a [`SimulationGasBalancesQuery`].
+pub const TRAFFIC_CONTROL_SIMULATION_GAS_BALANCES_ROUTE: &str =
+    "/traffic-control/simulation-gas-balances";
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Weight(f32);
 

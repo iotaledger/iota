@@ -20,8 +20,10 @@ use iota_types::{
     crypto::{RandomnessPartialSignature, RandomnessSignature},
     error::{IotaError, IotaResult},
     traffic_control::{
-        AccessRuleAction, AccessRuleAdded, DEFAULT_DENY_WARNING, DefaultAction,
-        TrafficControlReconfigParams,
+        AccessRuleAdded, AccessRuleChangeQuery, BlocklistQuery, DEFAULT_DENY_WARNING,
+        DefaultAction, SimulationGasBalancesQuery, TRAFFIC_CONTROL_ACCESS_RULES_ROUTE,
+        TRAFFIC_CONTROL_BLOCKLIST_ROUTE, TRAFFIC_CONTROL_CONFIG_ROUTE, TRAFFIC_CONTROL_ROUTE,
+        TRAFFIC_CONTROL_SIMULATION_GAS_BALANCES_ROUTE, TrafficControlReconfigParams, UnblockQuery,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -159,11 +161,6 @@ const RANDOMNESS_PARTIAL_SIGS_ROUTE: &str = "/randomness-partial-sigs";
 const RANDOMNESS_INJECT_PARTIAL_SIGS_ROUTE: &str = "/randomness-inject-partial-sigs";
 const RANDOMNESS_INJECT_FULL_SIG_ROUTE: &str = "/randomness-inject-full-sig";
 const FLAMEGRAPH_ROUTE: &str = "/flamegraph";
-const TRAFFIC_CONTROL: &str = "/traffic-control";
-const TRAFFIC_CONTROL_CONFIG: &str = "/traffic-control/config";
-const TRAFFIC_CONTROL_ACCESS_RULES: &str = "/traffic-control/access-rules";
-const TRAFFIC_CONTROL_BLOCKLIST: &str = "/traffic-control/blocklist";
-const TRAFFIC_CONTROL_SIMULATION_GAS_BALANCES: &str = "/traffic-control/simulation-gas-balances";
 
 /// Ends the response to every traffic control change.
 const UNTIL_RESTART_NOTE: &str = "The change lasts until the node restarts.\n";
@@ -237,31 +234,35 @@ pub async fn run_admin_server(
     .unwrap();
 }
 
-/// The routes that read and change the traffic control of `state`.
-fn traffic_control_router(state: Arc<AuthorityState>) -> Router {
+/// The routes of the admin API that read and change the traffic control of
+/// `state`. `run_admin_server` serves them next to the other admin routes.
+pub fn traffic_control_router(state: Arc<AuthorityState>) -> Router {
     Router::new()
-        .route(TRAFFIC_CONTROL, post(traffic_control))
-        .route(TRAFFIC_CONTROL, get(traffic_control_status))
-        .route(TRAFFIC_CONTROL_CONFIG, get(traffic_control_config))
+        .route(TRAFFIC_CONTROL_ROUTE, post(traffic_control))
+        .route(TRAFFIC_CONTROL_ROUTE, get(traffic_control_status))
+        .route(TRAFFIC_CONTROL_CONFIG_ROUTE, get(traffic_control_config))
         .route(
-            TRAFFIC_CONTROL_ACCESS_RULES,
+            TRAFFIC_CONTROL_ACCESS_RULES_ROUTE,
             get(traffic_control_access_rules),
         )
         .route(
-            TRAFFIC_CONTROL_ACCESS_RULES,
+            TRAFFIC_CONTROL_ACCESS_RULES_ROUTE,
             post(add_traffic_control_access_rule),
         )
         .route(
-            TRAFFIC_CONTROL_ACCESS_RULES,
+            TRAFFIC_CONTROL_ACCESS_RULES_ROUTE,
             delete(remove_traffic_control_access_rule),
         )
-        .route(TRAFFIC_CONTROL_BLOCKLIST, get(traffic_control_blocklist))
         .route(
-            TRAFFIC_CONTROL_BLOCKLIST,
+            TRAFFIC_CONTROL_BLOCKLIST_ROUTE,
+            get(traffic_control_blocklist),
+        )
+        .route(
+            TRAFFIC_CONTROL_BLOCKLIST_ROUTE,
             delete(unblock_traffic_control_client),
         )
         .route(
-            TRAFFIC_CONTROL_SIMULATION_GAS_BALANCES,
+            TRAFFIC_CONTROL_SIMULATION_GAS_BALANCES_ROUTE,
             get(traffic_control_simulation_gas_balances),
         )
         .with_state(state)
@@ -808,14 +809,6 @@ fn traffic_control_access_rules_response(state: &AuthorityState) -> Response {
     json_response(state.traffic_control_access_rules())
 }
 
-/// The query of `POST` and `DELETE /traffic-control/access-rules`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AccessRuleChangeQuery {
-    action: AccessRuleAction,
-    network: String,
-}
-
 async fn add_traffic_control_access_rule(
     State(state): State<Arc<AuthorityState>>,
     Query(change): Query<AccessRuleChangeQuery>,
@@ -886,13 +879,6 @@ fn remove_traffic_control_access_rule_response(
     )
 }
 
-/// The query of `GET /traffic-control/blocklist`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BlocklistQuery {
-    limit: Option<usize>,
-}
-
 async fn traffic_control_blocklist(
     State(state): State<Arc<AuthorityState>>,
     Query(query): Query<BlocklistQuery>,
@@ -906,13 +892,6 @@ fn traffic_control_blocklist_response(
 ) -> Response {
     const DEFAULT_BLOCKLIST_LIMIT: usize = 200;
     json_response(state.traffic_control_blocklist(limit.unwrap_or(DEFAULT_BLOCKLIST_LIMIT)))
-}
-
-/// The query of `DELETE /traffic-control/blocklist`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UnblockQuery {
-    client: String,
 }
 
 async fn unblock_traffic_control_client(
@@ -941,13 +920,6 @@ fn unblock_traffic_control_client_response(
                 })
             }),
     )
-}
-
-/// The query of `GET /traffic-control/simulation-gas-balances`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SimulationGasBalancesQuery {
-    top: Option<usize>,
 }
 
 async fn traffic_control_simulation_gas_balances(
@@ -1017,8 +989,8 @@ mod tests {
     use axum::{body::to_bytes, extract::Query, http::Uri};
     use iota_core::authority::test_authority_builder::TestAuthorityBuilder;
     use iota_types::traffic_control::{
-        AccessRule, AccessRules, BlockReason, BlockedClients, PolicyConfig, PolicyType,
-        SimulationGasBalances, SimulationGasLimitConfig, SimulationGasLimitStatus,
+        AccessRule, AccessRuleAction, AccessRules, BlockReason, BlockedClients, PolicyConfig,
+        PolicyType, SimulationGasBalances, SimulationGasLimitConfig, SimulationGasLimitStatus,
         TrafficControlStatus, Weight,
     };
     use serde::de::DeserializeOwned;

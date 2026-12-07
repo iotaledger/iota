@@ -316,6 +316,26 @@ A deny rule or `default_action=deny` that you add at runtime applies to new call
 | `DELETE /traffic-control/blocklist?client=203.0.113.9` | Removes the block of a client, and resets its policy counts and gas balance, also when it had no block |
 | `GET /traffic-control/simulation-gas-balances?top=20` | Shows the clients with the lowest simulation gas balances |
 
+`iota-tool admin traffic-control` calls these routes. Its commands are `status`, `set`, `access-rules list`, `access-rules add|remove allow|deny <network>`, `blocklist`, `unblock <client>` and `simulation-gas-balances`:
+
+- Listings print tables. With `--json`, the commands print JSON. `access-rules list` shows the rules in the order in which the node checks them.
+- `save` writes the rules in the order that the node holds them.
+- `status` shows `off` for the threshold of a spam or error policy that is off.
+- Under dry run, `blocklist` prints the line `Dry run is on: the node serves these clients` above its table.
+- The changes print the answer of the node. `set` writes that answer to standard error, then prints the settings in force.
+- `set --default-action deny` shows the warning below and asks to confirm the change first. `--yes` skips the question.
+- The commands reach `http://127.0.0.1:1337` unless `--admin-url` names another address. Without `--admin-url`, `save` reaches the `admin-interface-address` of its `--config` file.
+
+`iota-tool admin traffic-control save --config <node config file>` writes the settings in force to the `policy-config` of the file:
+
+- It shows the change of the `policy-config` and the comment lines that it drops, and asks to confirm the change. It prints no other line of the file, as the file may hold keys. `--yes` skips the question.
+- It refuses to write a config with which the node would not start, such as a validator config with a `simulation-gas-limit`. It also refuses when writing the file again would change how the node reads a setting other than `policy-config`.
+- It keeps the old file next to it, with the suffix `.<unix seconds>.bak`.
+- The new file gets the mode of the old one. When `save` runs as root, the new file also gets the owner and the group of the old one. Otherwise it gets the group of the old one when the user is in that group. `save` warns when the new file has another owner or group than the old one, as the node may then not read it.
+- It writes the whole file again, so the comments of the file are lost.
+- Blocks are not part of the configuration, so `save` does not keep them.
+- It writes the file in place, so the file and its folder must be writable. Where the config is mounted read-only or as a single file, as in the Docker setup, add `--output <file>`. `save` then writes the new config to that file, also when the config already holds the settings in force. Copy it over the config on the host, for example with `docker cp`.
+
 `blocklist` shows at most `limit` blocks, and `simulation-gas-balances` at most `top` balances, 200 by default. A listing says how many entries it left out. A client with a full gas balance is not listed. The node does not list what the spam and error policies counted for a client.
 
 When the node blocks a client after a breach of the spam or error policy, it logs the line `client_blocked client=<client> reason=<spam|error> ttl_secs=<seconds>` at level `info` under the log target `iota_node::client_blocked`, outside dry run. Host firewall tools such as fail2ban and CrowdSec can act on this line. Deny rules, the default action `deny`, and blocks of clients that reach the node through a fullnode refuse requests without this line.
