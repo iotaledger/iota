@@ -123,7 +123,7 @@ A rule that several earlier rules hold only together, such as a `/24` after its 
 
 An unknown key inside `access-rules` makes the node refuse to start, because a misspelled `rules` would drop every rule. A key that `policy-config` does not know elsewhere has no effect.
 
-A deny rule refuses the request in the node only. The spam and error policies then no longer count the client, so the node logs no `client_blocked` line for it, and a host firewall that acts on these lines no longer bans it. To keep an attacking network out at the host, add the network to the host firewall. For a few attacking addresses, you can also block each one manually through the admin API (see [Change Traffic Control at Runtime](#change-traffic-control-at-runtime)), which logs the block line. A manual block covers one address, or one IPv6 prefix of `ipv6-prefix-len` bits, so it does not fit a whole network.
+A deny rule refuses the request in the node only. The spam and error policies then no longer count the client, so the node logs no `client_blocked` line for it, and a host firewall that acts on these lines no longer bans it. To keep an attacking address or network out at the host, add it to the host firewall.
 
 In dry run mode the node serves the requests that a deny rule, the blocklist or `default: deny` refuse, and only counts them. The node logs a warning at startup when it has deny rules or `default: deny` in dry run mode. When dry run goes off, the node logs the `client_blocked` line of each block that it found under dry run and that is still in force.
 
@@ -302,7 +302,7 @@ policy-config:
 
 The admin API of the node (`admin-interface-address`, `127.0.0.1:1337` by default) reads and changes traffic control while the node runs. Every change lasts until the node restarts. To keep a change, write it to the node configuration. A firewall ban that a block line caused outlives a restart of the node. To lift it after a restart, unblock the client, which logs the unblock line.
 
-A deny rule, `default_action=deny` or a block that the node adds at runtime applies to new calls only. It does not end a gRPC stream that is already open, such as a checkpoint subscription (`StreamCheckpoints`).
+A deny rule or `default_action=deny` that you add at runtime applies to new calls only. It does not end a gRPC stream that is already open, such as a checkpoint subscription (`StreamCheckpoints`).
 
 | Request | Does |
 | --- | --- |
@@ -310,24 +310,19 @@ A deny rule, `default_action=deny` or a block that the node adds at runtime appl
 | `GET /traffic-control/config` | Shows the settings in force in the shape of `policy-config`, as JSON |
 | `POST /traffic-control?...` | Changes `error_threshold`, `spam_threshold`, `dry_run`, `connection_blocklist_ttl_sec`, `proxy_blocklist_ttl_sec`, `default_action`, `simulation_gas_per_sec` and `simulation_burst_gas` |
 | `GET /traffic-control/access-rules` | Shows the access rules |
-| `POST /traffic-control/access-rules?list=allow&client=198.51.100.0/24` | Adds an `allow` or `deny` rule. Rejects a network that the other list holds, with `400 Bad Request` and the list to remove it from first. Lifts the blocks that an allow rule then decides for |
-| `DELETE /traffic-control/access-rules?list=allow&client=198.51.100.0/24` | Removes a rule. Lifts the blocks that an allow rule then decides for |
-| `GET /traffic-control/blocklist?limit=200` | Shows the blocked clients, with the reason (`spam`, `error` or `manual`) and the seconds left |
-| `POST /traffic-control/blocklist?client=203.0.113.9&ttl_sec=3600` | Blocks a client, with the reason `manual` |
+| `POST /traffic-control/access-rules?action=allow&network=198.51.100.0/24` | Adds an `allow` or `deny` rule. The node puts the rule directly before the first rule that holds its network, or at the end, and the answer names the place. The same rule again changes nothing. The same network with the other action answers `400 Bad Request`: remove that rule first. Lifts the blocks that an allow rule then decides for |
+| `DELETE /traffic-control/access-rules?action=allow&network=198.51.100.0/24` | Removes a rule. Lifts the blocks that an allow rule then decides for |
+| `GET /traffic-control/blocklist?limit=200` | Shows the blocked clients, with the reason (`spam` or `error`) and the seconds left |
 | `DELETE /traffic-control/blocklist?client=203.0.113.9` | Removes the block of a client, and resets its policy counts and gas balance, also when it had no block |
 | `GET /traffic-control/simulation-gas-balances?top=20` | Shows the clients with the lowest simulation gas balances |
 
 `blocklist` shows at most `limit` blocks, and `simulation-gas-balances` at most `top` balances, 200 by default. A listing says how many entries it left out. A client with a full gas balance is not listed. The node does not list what the spam and error policies counted for a client.
 
-When the node blocks a client after a breach of the spam or error policy, or by a manual block, it logs the line `client_blocked client=<client> reason=<spam|error|manual> ttl_secs=<seconds>` at level `info` under the log target `iota_node::client_blocked`, outside dry run. Host firewall tools such as fail2ban and CrowdSec can act on this line. Deny rules, the default action `deny`, and blocks of clients that reach the node through a fullnode refuse requests without this line.
+When the node blocks a client after a breach of the spam or error policy, it logs the line `client_blocked client=<client> reason=<spam|error> ttl_secs=<seconds>` at level `info` under the log target `iota_node::client_blocked`, outside dry run. Host firewall tools such as fail2ban and CrowdSec can act on this line. Deny rules, the default action `deny`, and blocks of clients that reach the node through a fullnode refuse requests without this line.
 
-A manual block (`POST /traffic-control/blocklist`) and an unblock (`DELETE /traffic-control/blocklist`) take an IP address, or an IPv6 prefix as the blocklist names it, such as `2001:db8:1:2::/64`:
+An unblock (`DELETE /traffic-control/blocklist`) takes an IP address, or an IPv6 prefix as the blocklist names it, such as `2001:db8:1:2::/64`:
 
-- A manual block of an IPv6 address blocks its whole `ipv6-prefix-len` prefix, and an unblock of an IPv6 address lifts the block of its whole prefix. The answers name the client as the blocklist names it, such as `2001:db8:1:2::/64` for `2001:db8:1:2::5`, and an IPv4-mapped address by its IPv4 address.
-- A manual block refuses the requests whose client is the blocked address or prefix: the address that connects to the node, or the one that `client-id-source` names. Like the access rules, it does not refuse requests that reach the node through a fullnode.
-- A manual block never shortens a block in force. When it outlasts a block whose line the node logged, the node logs the block line again.
-- The node rejects a manual block when an allow rule decides for the address or the prefix as you write it: for an address, the rule that decides for that address; for an IPv6 prefix, the longest rule that holds the whole prefix. A firewall that acts on the block line would ban that client. An allow rule for another address of the prefix does not count, as described below.
-- Under dry run the node keeps the block, but still serves the client.
+- An unblock of an IPv6 address lifts the block of its whole `ipv6-prefix-len` prefix. The answers name the client as the blocklist names it, such as `2001:db8:1:2::/64` for `2001:db8:1:2::5`, and an IPv4-mapped address by its IPv4 address.
 - An unblock also removes the block of the client where it reached the node through a fullnode. It resets what the spam and error policies counted for the client, and its gas balance, also when the client had no block; otherwise the next request of the client would block it again.
 - An unblock logs a `client_unblocked client=<client>` line under the same log target, `iota_node::client_blocked`, so a firewall that acts on the block line can lift its ban. The node logs it also when it holds no block for the client. A firewall ban outlives a restart of the node, while the blocklist does not, so an unblock after a restart still lifts the ban. A firewall ignores the unban of an address that it does not ban.
 
@@ -340,12 +335,12 @@ For a host firewall that acts on these lines:
 The node keeps no block of a client that an allow rule decides for, since a firewall that acts on the block line would ban that client. The node decides on the address or the network at hand:
 
 - A breach blocks nothing when an allow rule decides for the address that breached the policy. This also holds for a request that the node checked before the rule went in.
-- A breach also blocks nothing when an allow rule decides for its client as a whole, as for a rule change below. This holds also when a longer deny rule decides for the address that breached, such as a deny rule for one address of an allowed IPv6 prefix.
-- When a rule change makes an allow rule decide for a blocked client as a whole, such as a new allow rule or the removal of a longer deny rule, the node drops the block. For an IPv6 prefix, the allow rule must hold the whole prefix, and no longer rule may hold it. For a block whose block line it logged, the node logs the `client_unblocked` line, as an unblock does. Unlike an unblock, this keeps what the spam and error policies counted for the client, and its gas balance.
+- A breach also blocks nothing when an allow rule decides for its client as a whole, as for a rule change below. This holds also when a deny rule before the allow rule decides for the address that breached, such as a deny rule for one address of an allowed IPv6 prefix.
+- When a rule change makes an allow rule decide for a blocked client as a whole, such as a new allow rule or the removal of a deny rule, the node drops the block. For an IPv6 prefix, the first rule that holds the whole prefix must be an allow rule. For a block whose block line it logged, the node logs the `client_unblocked` line, as an unblock does. Unlike an unblock, this keeps what the spam and error policies counted for the client, and its gas balance.
 
 An allow rule can serve only part of an IPv6 prefix that the policies count as one client (`ipv6-prefix-len`), such as an allow rule for one address of the prefix. The node does not treat such a prefix in a special way:
 
-- A breach of another address of the prefix blocks the whole prefix, and the node logs its block line. So does a manual block of the prefix, or of another address in it.
+- A breach of another address of the prefix blocks the whole prefix, and the node logs its block line.
 - The node itself still serves the addresses that the allow rule decides for, since the allow rules decide before the blocklist. A firewall that acts on the block line bans the whole prefix, so it also cuts off these addresses.
 - An allow rule for part of a blocked prefix does not lift the block, nor the firewall ban. An allow rule that holds the whole prefix lifts both.
 
@@ -378,7 +373,7 @@ After enabling the `TrafficController`, monitor your node's metrics to ensure le
 
 Start with `dry-run: true` to observe what would be blocked without actually blocking traffic, then adjust thresholds as needed before setting `dry-run: false`.
 
-Under dry run, the blocklist (`GET /traffic-control/blocklist`) lists the clients that a policy or a manual block would refuse, each for the TTL of its block. It does not list the clients that a deny rule or `default: deny` would refuse. On a node in dry run, check the blocklist before you turn dry run off: the node then logs the block line of each block still in force.
+Under dry run, the blocklist (`GET /traffic-control/blocklist`) lists the clients that a policy would refuse, each for the TTL of its block. It does not list the clients that a deny rule or `default: deny` would refuse. On a node in dry run, check the blocklist before you turn dry run off: the node then logs the block line of each block still in force.
 
 ## Troubleshooting
 

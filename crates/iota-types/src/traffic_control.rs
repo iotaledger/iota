@@ -223,8 +223,6 @@ pub enum BlockReason {
     Spam,
     /// The client exceeded the limit of the error policy.
     Error,
-    /// An operator blocked the client through the admin API.
-    Manual,
     /// A reason that a later version of the node gives, which this version
     /// does not know. The node never gives it.
     #[serde(other)]
@@ -236,7 +234,6 @@ impl std::fmt::Display for BlockReason {
         f.write_str(match self {
             Self::Spam => "spam",
             Self::Error => "error",
-            Self::Manual => "manual",
             Self::Unknown => "unknown",
         })
     }
@@ -352,6 +349,18 @@ pub struct AccessRule {
     pub action: AccessRuleAction,
     /// An IP address, or a network in CIDR notation such as `198.51.100.0/24`.
     pub network: String,
+}
+
+/// Where the node put an access rule that an operator added.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccessRuleAdded {
+    /// The rules held the rule already, and nothing changed.
+    AlreadyHeld,
+    /// The node put the rule directly before the first rule that holds its
+    /// network, which is this rule, in its canonical form.
+    Before(AccessRule),
+    /// No rule holds the network of the rule, so the node put it at the end.
+    AtEnd,
 }
 
 /// What the node does with a client that no access rule names and the
@@ -799,7 +808,7 @@ mod tests {
     fn a_blocklist_with_a_reason_of_a_later_version_reads() {
         let blocklist: super::BlockedClients = serde_json::from_str(
             r#"{"clients": [
-                {"client": "203.0.113.9", "proxied": false, "reason": "manual", "seconds_left": 60},
+                {"client": "203.0.113.9", "proxied": false, "reason": "spam", "seconds_left": 60},
                 {"client": "203.0.113.10", "proxied": false, "reason": "a-later-reason", "seconds_left": 30}
             ], "omitted": 0}"#,
         )
@@ -811,7 +820,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             reasons,
-            [super::BlockReason::Manual, super::BlockReason::Unknown]
+            [super::BlockReason::Spam, super::BlockReason::Unknown]
         );
         assert_eq!(super::BlockReason::Unknown.to_string(), "unknown");
     }
