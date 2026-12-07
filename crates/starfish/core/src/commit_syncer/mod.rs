@@ -568,8 +568,7 @@ pub(crate) fn max_fetch_attempt_timeout() -> Duration {
 ///
 /// # Type Parameters
 /// - `C`: Network client type
-/// - `T`: Fetched data type (CertifiedCommits for regular, (Vec<TrustedCommit>,
-///   Vec<CommittedSubDag>) for fast)
+/// - `T`: Fetched data type (`RegularSyncOutput` for regular, `FastSyncOutput` for fast)
 /// - `F`: Fetch function type
 /// - `Fut`: Future returned by fetch function
 ///
