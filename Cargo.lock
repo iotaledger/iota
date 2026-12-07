@@ -7409,7 +7409,6 @@ version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "bcs 0.2.1",
- "clap",
  "fastcrypto",
  "iota-json",
  "iota-json-rpc",
@@ -7425,7 +7424,6 @@ dependencies = [
  "schemars 0.8.21",
  "serde",
  "serde_json",
- "tokio",
  "versions",
 ]
 

@@ -19,11 +19,9 @@ versions = "4.1.0"
 # external dependencies
 anyhow.workspace = true
 bcs.workspace = true
-clap.workspace = true
 fastcrypto.workspace = true
 pretty_assertions.workspace = true
 rand.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 # internal dependencies
 iota-json.workspace = true
@@ -35,8 +33,3 @@ iota-sdk-move-types = { workspace = true, features = ["serde"] }
 iota-sdk-types.workspace = true
 iota-types.workspace = true
 move-core-types.workspace = true
-
-[[example]]
-name = "generate-json-rpc-spec"
-path = "src/generate_json_rpc_spec.rs"
-test = false

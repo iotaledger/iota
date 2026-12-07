@@ -41,7 +41,7 @@ function cleanup {
 trap cleanup EXIT
 
 print_step "Generating open rpc schema..."
-cargo run --package iota-open-rpc --example generate-json-rpc-spec -- record
+UPDATE=1 cargo test --package iota-open-rpc --test generate-spec
 check_error "Failed to generate open rpc schema"
 
 print_step "Generating graphql schema..."

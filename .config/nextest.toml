@@ -50,15 +50,6 @@ or (package(iota-cost) and test(test_good_snapshot))
 or (package(iota-faucet) and test(test_insufficient_balance_will_retry_success))
 '''
 
-[[profile.default.overrides]]
-# Runs `cargo run --example` from inside the test, which rebuilds part of the
-# workspace, so it needs the whole runner.
-threads-required = "num-test-threads"
-slow-timeout = { period = "120s", terminate-after = 5 }
-filter = '''
-package(iota-open-rpc) and test(test_json_rpc_spec)
-'''
-
 # Flaky tests get more retries but the default timeout.
 # We should aim to fix the flakiness in these tests, and keep this list empty.
 [[profile.default.overrides]]
