@@ -127,9 +127,9 @@ public fun to_iota_address(self: &PublicKey): address {
 /// Passkey:   0x06 || <PasskeyAuthenticator wire bytes>  (variable length)
 /// ```
 ///
-/// The signed bytes are `Blake2b256(IntentMessage(Intent::personal_message(),
-/// PersonalMessage(message)))`. For a Passkey, this hash is the challenge embedded in
-/// `clientDataJSON`.
+/// The signed bytes are
+/// `Blake2b256(IntentMessage(Intent::personal_message(), PersonalMessage(message)))`.
+/// For a Passkey, this hash is the challenge embedded in `clientDataJSON`.
 ///
 /// Returns `false` if `self` is a MultiSig key, or if `signature` is malformed or of another
 /// scheme than `self`.
