@@ -432,7 +432,10 @@ mod tests {
         );
         let status = refusal_status(
             AccessRules {
-                deny: vec![CLIENT.ip().to_string()],
+                rules: vec![AccessRule {
+                    action: AccessRuleAction::Deny,
+                    network: CLIENT.ip().to_string(),
+                }],
                 ..forwarder
             },
             header_naming_no_user,

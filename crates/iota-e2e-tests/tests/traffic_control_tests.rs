@@ -40,8 +40,7 @@ use iota_types::{
     traffic_control::{
         AccessRule, AccessRuleAction, AccessRules, DefaultAction, FORWARDED_CLIENT_IP_HEADER,
         FreqThresholdConfig, PolicyConfig, PolicyType, SimulationGasLimitConfig,
-        TRAFFIC_CONTROL_ROUTE, TrafficControlReconfigParams,
-        TrafficControlStatus, Weight,
+        TRAFFIC_CONTROL_ROUTE, TrafficControlReconfigParams, TrafficControlStatus, Weight,
     },
     transaction::{SenderSignedTransactionAPI, TransactionEnvelope},
 };
@@ -826,7 +825,10 @@ async fn test_fullnode_deny_rule_refuses_a_forwarded_user() -> Result<(), anyhow
     telemetry_subscribers::init_for_testing();
     let policy_config = PolicyConfig {
         access_rules: AccessRules {
-            deny: vec!["198.51.100.7".to_string()],
+            rules: vec![AccessRule {
+                action: AccessRuleAction::Deny,
+                network: "198.51.100.7".to_string(),
+            }],
             forwarders: vec!["127.0.0.1".to_string(), "::1".to_string()],
             ..Default::default()
         },

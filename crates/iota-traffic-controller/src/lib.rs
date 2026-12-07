@@ -24,10 +24,10 @@ use std::{
 use iota_types::{
     error::IotaError,
     traffic_control::{
-        AccessRuleAction, AccessRules, BlockReason, BlockedClient, BlockedClients, ClientGasBalance,
-        ClientIdSource, DEFAULT_DENY_WARNING, DefaultAction, FORWARDED_CLIENT_IP_HEADER,
-        PolicyConfig, PolicyType, SimulationGasBalances, SimulationGasLimitStatus,
-        TrafficControlReconfigParams, TrafficControlStatus, Weight,
+        AccessRule, AccessRuleAction, AccessRuleAdded, AccessRules, BlockReason, BlockedClients,
+        ClientGasBalance, ClientIdSource, DEFAULT_DENY_WARNING, DefaultAction,
+        FORWARDED_CLIENT_IP_HEADER, PolicyConfig, PolicyType, SimulationGasBalances,
+        SimulationGasLimitStatus, TrafficControlReconfigParams, TrafficControlStatus, Weight,
     },
 };
 use ipnet::IpNet;
@@ -317,9 +317,9 @@ impl TrafficController {
     /// Whether to serve a request that `client` sent with `headers`, with dry
     /// run considered. Returns the client to tally the request through, or
     /// [`ClientRefused`]. A forwarder can name a user in one
-    /// [`FORWARDED_CLIENT_IP_HEADER`] header. A deny rule or a manual block of
-    /// the forwarder then refuses the request, unless an allow rule decides for
-    /// the forwarder; a block that a policy gave the forwarder does not. Otherwise the user is
+    /// [`FORWARDED_CLIENT_IP_HEADER`] header. A deny rule that decides for the
+    /// forwarder then refuses the request. An allow rule that decides for it,
+    /// and a block that a policy gave the forwarder, do not. Otherwise the user is
     /// checked as [`Self::check`] checks a client, except that the default action does not
     /// apply, and is the client returned. Any other request is `client`'s own, checked as
     /// [`Self::check`] does: also a forwarder's request whose header is there but names no user
@@ -350,38 +350,6 @@ impl TrafficController {
     /// of them.
     pub fn blocklist(&self, limit: usize) -> BlockedClients {
         self.client_access.blocklist(limit)
-    }
-
-    /// Refuses the requests whose client is `client` for `ttl_sec` seconds,
-    /// with the reason `manual`, and returns its block in force. The client of
-    /// a request is the address that connects to this node, the one that
-    /// `client-id-source` names, or a user that a trusted forwarder names.
-    /// Like the access rules, it does not refuse requests that reach this node
-    /// through a fullnode. `client` is an IP address, or an IPv6 prefix as the
-    /// blocklist names it; an IPv6 address is blocked with its whole
-    /// `ipv6-prefix-len` prefix. Logs the block line outside dry run, unless
-    /// `client` holds a listed forwarder. A block in force that lasts longer
-    /// keeps its expiration and its reason; the returned block then gives that
-    /// reason, and the end of the manual block apart. The block lasts until it
-    /// expires or the node restarts. Under dry run the node still serves the
-    /// client.
-    ///
-    /// # Errors
-    ///
-    /// `InvalidAdminRequest` when `client` is neither an IP address nor an
-    /// IPv6 prefix as the blocklist names it, when `ttl_sec` is 0 or above the
-    /// longest blocklist TTL, or when an allow rule decides for `client` as
-    /// written: for an address, that address; for an IPv6 prefix, the whole
-    /// prefix.
-    pub fn block_client_manually(
-        &self,
-        client: &str,
-        ttl_sec: u64,
-    ) -> Result<BlockedClient, IotaError> {
-        let target = self.parse_client_network(client)?;
-        self.client_access
-            .block_manually(target, ttl_sec)
-            .map_err(IotaError::InvalidAdminRequest)
     }
 
     /// Whether dry run is on, in which case the node serves every client.
@@ -814,7 +782,15 @@ pub fn canonical_access_rules(rules: &AccessRules) -> Result<AccessRules, String
     Ok(AccessRules {
         rules: canonical,
         default: rules.default,
-        forwarders: canonical(&rules.forwarders)?,
+        forwarders: rules
+            .forwarders
+            .iter()
+            .map(|rule| {
+                parse_access_rule(rule)
+                    .map(|network| network.to_string())
+                    .map_err(|err| format!("access rule {rule:?}: {err}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
     })
 }
 
@@ -991,7 +967,7 @@ mod tests {
     use super::*;
     use crate::{
         block_log::tests::{CapturedLog, capture_plain, capture_plain_into},
-        client_access::MAX_BLOCKLIST_TTL_SEC,
+        client_access::{MAX_BLOCKLIST_TTL_SEC, tests::rules_in_a_valid_order},
     };
 
     const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
@@ -1226,12 +1202,6 @@ mod tests {
         assert_eq!(log.block_lines(), Vec::<String>::new());
         assert!(check_request_forwarded_for_client(&controller).is_err());
         assert!(controller.check(&Some(CLIENT), &None).is_err());
-
-        // A manual block of the same client is logged.
-        let log = capture_plain(|| {
-            controller.block_client_manually("10.0.0.1", 300).unwrap();
-        });
-        assert_eq!(log.block_lines().len(), 1);
     }
 
     #[tokio::test]
@@ -1440,8 +1410,7 @@ mod tests {
             let context = format!("{case}, default {default:?}, {request:?}");
             let mut policy_config = policy_config_with_a_forwarder(false);
             policy_config.access_rules.default = default;
-            policy_config.access_rules.allow = allow.iter().map(|rule| rule.to_string()).collect();
-            policy_config.access_rules.deny = deny.iter().map(|rule| rule.to_string()).collect();
+            policy_config.access_rules.rules = rules_in_a_valid_order(allow, deny);
             // One reservation takes the whole gas balance.
             policy_config.simulation_gas_limit = Some(SimulationGasLimitConfig {
                 gas_per_sec: 1,
@@ -1485,7 +1454,7 @@ mod tests {
     async fn dry_run_counts_no_default_deny_for_a_listed_forwarder_and_its_users() {
         let mut policy_config = policy_config_with_a_forwarder(true);
         policy_config.access_rules.default = DefaultAction::Deny;
-        policy_config.access_rules.deny = vec!["198.51.100.8".to_string()];
+        policy_config.access_rules.rules = rules_in_a_valid_order(&[], &["198.51.100.8"]);
         let controller = TrafficController::init_for_test(policy_config);
         let metrics = &controller.metrics;
         for request in [
@@ -1502,60 +1471,6 @@ mod tests {
         assert_eq!(metrics.num_dry_run_default_deny_requests.get(), 1);
     }
 
-    /// A manual block of a forwarder stops the requests in which it names a
-    /// user for the time that the operator set, and no longer. A breach of
-    /// the own requests of the forwarder refuses those longer, in both orders:
-    /// a breach after the manual block, through a request checked before it,
-    /// and a manual block on top of a longer breach. The block gets no block
-    /// line, since its key holds a forwarder.
-    #[tokio::test]
-    async fn a_breach_does_not_make_a_manual_block_of_a_forwarder_last_longer_for_its_users() {
-        let own_request = |controller: &TrafficController| {
-            controller.resolve_forwarded_client_and_check(Some(FORWARDER), &http::HeaderMap::new())
-        };
-        for breach_first in [false, true] {
-            // The spam policy blocks on every tally, for 120 seconds.
-            let controller =
-                TrafficController::init_for_test(policy_config_with_a_forwarder(false));
-            let log = capture_plain(|| {
-                let in_flight = own_request(&controller).unwrap();
-                if breach_first {
-                    in_flight.tally(Weight::one(), None);
-                }
-                let block = controller
-                    .block_client_manually(&FORWARDER.to_string(), 1)
-                    .unwrap();
-                if breach_first {
-                    assert_eq!(block.reason, BlockReason::Spam);
-                    assert!((119..=120).contains(&block.seconds_left), "{block:?}");
-                    assert_eq!(block.manual_seconds_left, Some(1));
-                } else {
-                    assert_eq!(block.reason, BlockReason::Manual);
-                    assert_eq!(block.seconds_left, 1);
-                    assert_eq!(block.manual_seconds_left, Some(1));
-                    in_flight.tally(Weight::one(), None);
-                }
-            });
-            assert_eq!(log.block_lines(), Vec::<String>::new());
-            let [block] = controller.blocklist(10).clients.try_into().unwrap();
-            assert_eq!(block.reason, BlockReason::Manual, "{block:?}");
-            assert!(check_request_forwarded_for_client(&controller).is_err());
-            assert!(own_request(&controller).is_err());
-
-            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-            let user = check_request_forwarded_for_client(&controller)
-                .expect("the manual block ended, so the user is served");
-            assert_eq!(user.ip(), Some(CLIENT));
-            assert!(
-                own_request(&controller).is_err(),
-                "the breach still refuses the own requests of the forwarder"
-            );
-            let [block] = controller.blocklist(10).clients.try_into().unwrap();
-            assert_eq!(block.reason, BlockReason::Spam, "{block:?}");
-            assert_eq!(block.manual_seconds_left, None, "{block:?}");
-        }
-    }
-
     /// A forwarder's request with no client IP header is decided as the
     /// request of any client, except that the default action does not apply:
     /// it is tallied and its gas is limited, also under the default action
@@ -1568,7 +1483,9 @@ mod tests {
         let controller_with = |default, allow: &[IpAddr]| {
             let mut policy_config = policy_config_with_a_forwarder(false);
             policy_config.access_rules.default = default;
-            policy_config.access_rules.allow = allow.iter().map(IpAddr::to_string).collect();
+            let allow: Vec<String> = allow.iter().map(IpAddr::to_string).collect();
+            policy_config.access_rules.rules =
+                rules_in_a_valid_order(&allow.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
             policy_config.simulation_gas_limit = Some(SimulationGasLimitConfig {
                 gas_per_sec: 1,
                 burst_gas: 100,
@@ -1642,7 +1559,7 @@ mod tests {
                 let mut policy_config = policy_config(dry_run, PolicyKind::Spam);
                 policy_config.access_rules.forwarders =
                     vec![FORWARDER.to_string(), "10.0.1.0/24".to_string()];
-                policy_config.access_rules.deny = vec!["127.0.0.1".to_string()];
+                policy_config.access_rules.rules = rules_in_a_valid_order(&[], &["127.0.0.1"]);
                 let controller = TrafficController::init_for_test(policy_config);
                 let log = capture_plain(|| {
                     let request = controller
@@ -1688,28 +1605,19 @@ mod tests {
         }
     }
 
-    /// A deny rule or a manual block of the forwarder refuses its request
-    /// whose header names no usable user, as it refuses its own requests.
+    /// A deny rule of the forwarder refuses its request whose header names no
+    /// usable user, as it refuses its own requests.
     #[tokio::test]
-    async fn a_deny_rule_or_a_manual_block_of_a_forwarder_refuses_its_request_naming_no_user() {
+    async fn a_deny_rule_of_a_forwarder_refuses_its_request_naming_no_user() {
         let mut headers = http::HeaderMap::new();
         headers.insert(
             FORWARDED_CLIENT_IP_HEADER,
             http::HeaderValue::from_static("127.0.0.1"),
         );
         let mut policy_config = policy_config_with_a_forwarder(false);
-        policy_config.access_rules.deny = vec![FORWARDER.to_string()];
+        policy_config.access_rules.rules =
+            rules_in_a_valid_order(&[], &[FORWARDER.to_string().as_str()]);
         let controller = TrafficController::init_for_test(policy_config);
-        assert!(
-            controller
-                .resolve_forwarded_client_and_check(Some(FORWARDER), &headers)
-                .is_err()
-        );
-
-        let controller = TrafficController::init_for_test(policy_config_with_a_forwarder(false));
-        controller
-            .block_client_manually(&FORWARDER.to_string(), 300)
-            .unwrap();
         assert!(
             controller
                 .resolve_forwarded_client_and_check(Some(FORWARDER), &headers)
@@ -1718,26 +1626,24 @@ mod tests {
     }
 
     /// The spam policy blocks the forwarder for its own requests. That block
-    /// refuses its own requests, but not the users that it names. A manual
-    /// block refuses both.
+    /// refuses its own requests, but not the users that it names. It gets no
+    /// block line, since its key holds a forwarder.
     #[tokio::test]
     async fn a_policy_block_of_a_forwarder_refuses_only_its_own_requests() {
         let controller = TrafficController::init_for_test(policy_config_with_a_forwarder(false));
         let own_request = || {
             controller.resolve_forwarded_client_and_check(Some(FORWARDER), &http::HeaderMap::new())
         };
-        own_request()
-            .expect("the forwarder is served")
-            .tally(Weight::one(), None);
+        let log = capture_plain(|| {
+            own_request()
+                .expect("the forwarder is served")
+                .tally(Weight::one(), None);
+        });
+        assert_eq!(log.block_lines(), Vec::<String>::new());
         assert!(own_request().is_err());
         let user =
             check_request_forwarded_for_client(&controller).expect("the user of the forwarder");
         assert_eq!(user.ip(), Some(CLIENT));
-
-        controller
-            .block_client_manually(&FORWARDER.to_string(), 300)
-            .unwrap();
-        assert!(check_request_forwarded_for_client(&controller).is_err());
     }
 
     /// A request with the client IP header from a client that is no forwarder
@@ -2495,224 +2401,6 @@ mod tests {
         assert_eq!(controller.metrics.simulation_burst_gas.get(), 150);
     }
 
-    #[tokio::test]
-    async fn a_manual_block_refuses_the_client_and_logs_it() {
-        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
-        let mut block = None;
-        let log = capture_plain(|| {
-            block = Some(controller.block_client_manually("10.0.0.1", 300).unwrap())
-        });
-        let block = block.unwrap();
-        let [line] = log.block_lines().try_into().unwrap();
-        assert!(
-            line.ends_with("client_blocked client=10.0.0.1 reason=manual ttl_secs=300"),
-            "{line}"
-        );
-        assert!(controller.check(&Some(CLIENT), &None).is_err());
-        assert_eq!(
-            (block.client.as_str(), block.proxied, block.reason),
-            ("10.0.0.1", false, BlockReason::Manual)
-        );
-        assert!((299..=300).contains(&block.seconds_left), "{block:?}");
-        let [listed] = controller.blocklist(10).clients.try_into().unwrap();
-        assert_eq!(
-            (listed.client.as_str(), listed.proxied, listed.reason),
-            ("10.0.0.1", false, BlockReason::Manual)
-        );
-        assert!((299..=300).contains(&listed.seconds_left), "{listed:?}");
-    }
-
-    #[tokio::test]
-    async fn the_admin_api_rejects_an_invalid_manual_block() {
-        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
-        for (client, ttl_sec) in [
-            ("10.0.0.1", 0),
-            ("10.0.0.1", MAX_BLOCKLIST_TTL_SEC + 1),
-            ("not-an-address", 60),
-            ("10.0.0.0/24", 60),
-            // The blocklist names this client 2001:db8:1:2::/64.
-            ("2001:db8:1:2::/48", 60),
-        ] {
-            assert!(matches!(
-                controller.block_client_manually(client, ttl_sec),
-                Err(IotaError::InvalidAdminRequest(_))
-            ));
-        }
-        assert_eq!(controller.blocklist(10).clients, vec![]);
-    }
-
-    /// The node rejects a manual block only where an allow rule decides for
-    /// the address or the prefix as written: a longer deny rule that holds it
-    /// takes it out of an allowed network, and a rule inside a prefix does not
-    /// decide for the prefix.
-    #[tokio::test]
-    async fn a_manual_block_is_rejected_only_where_an_allow_rule_decides() {
-        let controller = TrafficController::init_for_test(PolicyConfig {
-            access_rules: AccessRules {
-                allow: vec![
-                    "10.0.0.0/24".to_string(),
-                    "2001:db8:1::/48".to_string(),
-                    "2001:db8:1:2::7".to_string(),
-                ],
-                deny: vec![
-                    "10.0.0.7".to_string(),
-                    "2001:db8:1:2::/64".to_string(),
-                    "2001:db8:1:3::/64".to_string(),
-                    "2001:db8:1:5::/80".to_string(),
-                ],
-                ..Default::default()
-            },
-            ..policy_config(false, PolicyKind::Spam)
-        });
-        for (client, deciding_allow_rule) in [
-            // The longer deny rule decides for the address.
-            ("10.0.0.7", None),
-            ("10.0.0.8", Some("10.0.0.0/24")),
-            // The deny rule of the /64 is longer than the allow rule of the /48.
-            ("2001:db8:1:3::5", None),
-            // The allowed address in the /64 decides only for itself.
-            ("2001:db8:1:2::5", None),
-            ("2001:db8:1:2::/64", None),
-            ("2001:db8:1:2::7", Some("2001:db8:1:2::7/128")),
-            ("2001:db8:1:4::5", Some("2001:db8:1::/48")),
-            ("2001:db8:1:4::/64", Some("2001:db8:1::/48")),
-            // The deny rule inside the /64 does not hold the whole /64.
-            ("2001:db8:1:5::/64", Some("2001:db8:1::/48")),
-        ] {
-            match (
-                controller.block_client_manually(client, 60),
-                deciding_allow_rule,
-            ) {
-                (Ok(_), None) => {}
-                (Err(IotaError::InvalidAdminRequest(message)), Some(rule))
-                    if message.contains(&format!("The allow rule {rule} serves")) => {}
-                (result, _) => panic!("{client}: {result:?}"),
-            }
-        }
-        let blocked = controller
-            .blocklist(10)
-            .clients
-            .into_iter()
-            .map(|block| block.client)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            blocked,
-            ["10.0.0.7", "2001:db8:1:2::/64", "2001:db8:1:3::/64"]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_manual_block_of_a_client_an_allow_rule_serves_is_rejected() {
-        let controller = TrafficController::init_for_test(PolicyConfig {
-            access_rules: AccessRules {
-                allow: vec!["10.0.0.0/24".to_string(), "2001:db8:1:2::7".to_string()],
-                ..Default::default()
-            },
-            ..policy_config(false, PolicyKind::Spam)
-        });
-        let log = capture_plain(|| {
-            for client in ["10.0.0.1", "2001:db8:1:2::7"] {
-                let Err(IotaError::InvalidAdminRequest(message)) =
-                    controller.block_client_manually(client, 60)
-                else {
-                    panic!("the block of {client} was not rejected");
-                };
-                assert!(message.contains("remove the rule first"), "{message}");
-            }
-        });
-        assert_eq!(log.block_lines(), Vec::<String>::new());
-        assert_eq!(controller.blocklist(10).clients, vec![]);
-        controller.block_client_manually("10.0.1.1", 60).unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_manual_block_that_outlasts_a_logged_block_is_logged_again() {
-        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
-        let log = capture_plain(|| {
-            controller.tally(breach(PolicyKind::Spam));
-            let shorter = controller.block_client_manually("10.0.0.1", 60).unwrap();
-            // The block of the breach stays in force, with its reason, and the
-            // manual block ends earlier.
-            assert_eq!(shorter.reason, BlockReason::Spam);
-            assert!((119..=120).contains(&shorter.seconds_left), "{shorter:?}");
-            assert_eq!(shorter.manual_seconds_left, Some(60));
-            let longer = controller.block_client_manually("10.0.0.1", 3600).unwrap();
-            assert_eq!(longer.reason, BlockReason::Manual);
-            assert!((3599..=3600).contains(&longer.seconds_left), "{longer:?}");
-        });
-        let lines = log.block_lines();
-        assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines[0].ends_with("reason=spam ttl_secs=120"), "{lines:?}");
-        assert!(
-            lines[1].ends_with("reason=manual ttl_secs=3600"),
-            "{lines:?}"
-        );
-    }
-
-    /// A breach that extends a manual block keeps it a manual block, so the
-    /// listing shows the reason manual, and the breach logs no second line.
-    /// After an unblock, a breach is listed with its own reason.
-    #[tokio::test]
-    async fn a_manual_block_that_a_breach_extends_is_listed_as_manual() {
-        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
-        let log = capture_plain(|| {
-            controller.block_client_manually("10.0.0.1", 60).unwrap();
-            // The breach blocks for the connection TTL, 120 seconds.
-            controller.tally(breach(PolicyKind::Spam));
-        });
-        let [listed] = controller.blocklist(10).clients.try_into().unwrap();
-        assert_eq!(
-            (listed.client.as_str(), listed.reason),
-            ("10.0.0.1", BlockReason::Manual)
-        );
-        assert!((119..=120).contains(&listed.seconds_left), "{listed:?}");
-        let [line] = log.block_lines().try_into().unwrap();
-        assert!(line.ends_with("reason=manual ttl_secs=60"), "{line}");
-
-        controller.unblock_client("10.0.0.1").unwrap();
-        controller.tally(breach(PolicyKind::Spam));
-        let [listed] = controller.blocklist(10).clients.try_into().unwrap();
-        assert_eq!(listed.reason, BlockReason::Spam);
-    }
-
-    /// The block line that dry run going off logs gives the reason that the
-    /// listing gives: `manual` for a manual block that a breach extended
-    /// under dry run.
-    #[tokio::test]
-    async fn dry_run_going_off_logs_a_manual_block_that_a_breach_extended_as_manual() {
-        for (manual_target, breaching, key) in [
-            ("10.0.0.1", CLIENT, "10.0.0.1"),
-            (
-                "2001:db8:1:2::5",
-                address("2001:db8:1:2::9"),
-                "2001:db8:1:2::/64",
-            ),
-        ] {
-            let controller =
-                TrafficController::init_for_test(policy_config(true, PolicyKind::Spam));
-            let log = capture_plain(|| {
-                controller.block_client_manually(manual_target, 60).unwrap();
-                // The breach extends the block to the connection TTL, 120 seconds.
-                breach_of(&controller, breaching);
-                set_dry_run(&controller, false);
-            });
-            let [listed] = controller.blocklist(10).clients.try_into().unwrap();
-            assert_eq!(
-                (listed.client.as_str(), listed.reason),
-                (key, BlockReason::Manual)
-            );
-            assert!((119..=120).contains(&listed.seconds_left), "{listed:?}");
-            let [line] = log.block_lines().try_into().unwrap();
-            let (_, ttl_secs) = line
-                .split_once(&format!(
-                    "client_blocked client={key} reason=manual ttl_secs="
-                ))
-                .unwrap_or_else(|| panic!("{line}"));
-            assert!(["119", "120"].contains(&ttl_secs), "{line}");
-            assert!(controller.check(&Some(breaching), &None).is_err());
-        }
-    }
-
     /// Sets dry run through the admin API.
     fn set_dry_run(controller: &TrafficController, dry_run: bool) {
         controller
@@ -3025,6 +2713,7 @@ mod tests {
         assert_eq!(
             config.access_rules,
             AccessRules {
+                rules: vec![],
                 default: DefaultAction::Deny,
                 forwarders: vec![],
             }
@@ -3803,11 +3492,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removing_a_longer_deny_rule_inside_an_allowed_network_lifts_the_block_inside() {
+    async fn removing_a_deny_rule_inside_an_allowed_network_lifts_the_block_inside() {
         let controller = TrafficController::init_for_test(PolicyConfig {
             access_rules: AccessRules {
-                allow: vec!["10.0.0.0/24".to_string()],
-                deny: vec![CLIENT.to_string()],
+                rules: rules_in_a_valid_order(&["10.0.0.0/24"], &[CLIENT.to_string().as_str()]),
                 default: DefaultAction::Limit,
                 forwarders: vec![],
             },
@@ -4296,7 +3984,15 @@ mod tests {
         });
         let canonical = canonical_access_rules(&rules).unwrap();
         assert_eq!(canonical, controller.access_rules());
-        assert_eq!(canonical.allow, ["203.0.113.7/32", "10.0.0.0/8"]);
+        assert_eq!(
+            canonical.rules,
+            [
+                rule(AccessRuleAction::Deny, "2001:db8::1/128"),
+                rule(AccessRuleAction::Allow, "203.0.113.7/32"),
+                rule(AccessRuleAction::Deny, "198.51.100.0/24"),
+                rule(AccessRuleAction::Allow, "10.0.0.0/8"),
+            ]
+        );
         assert_eq!(canonical.forwarders, ["10.0.0.0/24"]);
         let error = canonical_access_rules(&AccessRules {
             rules: vec![rule(AccessRuleAction::Deny, "10.0.0.300")],
@@ -4442,40 +4138,6 @@ mod tests {
         }
     }
 
-    /// A manual block of the key of a forwarder is accepted, also when an
-    /// allow rule serves another address of the key, and logs no block line.
-    /// It refuses the users that the forwarder names too.
-    #[tokio::test]
-    async fn a_manual_block_of_the_key_of_a_forwarder_logs_no_block_line() {
-        for (row, forwarder, with_allow_rule) in [
-            (ipv6_key_with_a_forwarder_inside(), false),
-            (ipv6_key_with_a_forwarder_inside(), true),
-            (ipv4_key_of_a_forwarder(), false),
-        ]
-        .map(|((row, forwarder), with_allow_rule)| (row, forwarder, with_allow_rule))
-        {
-            let controller =
-                controller_with_a_forwarder_for(&row, forwarder, false, with_allow_rule);
-            let mut block = None;
-            let log = capture_plain(|| {
-                block = Some(controller.block_client_manually(&row.neighbour.to_string(), 300));
-            });
-            let block = block.unwrap().expect("the block is accepted");
-            assert_eq!(
-                (block.client.as_str(), block.reason),
-                (row.key, BlockReason::Manual)
-            );
-            assert_the_block_line_goals_with_a_forwarder(
-                &controller,
-                &row,
-                forwarder,
-                &log.lines(),
-                BLOCKED_WITH_NO_LINE,
-                true,
-            );
-        }
-    }
-
     /// A block of the key of a forwarder under dry run gets no block line when
     /// dry run goes off, also when an allow rule for another address of the
     /// key went in meanwhile. An unblock still logs its unblock line, as every
@@ -4496,7 +4158,7 @@ mod tests {
                 breach_of(&controller, row.neighbour);
                 if add_allow_rule {
                     controller
-                        .add_access_rule(AccessRuleList::Allow, row.allow_rule)
+                        .add_access_rule(AccessRuleAction::Allow, row.allow_rule)
                         .unwrap();
                 }
             });
@@ -4538,42 +4200,13 @@ mod tests {
         }
     }
 
-    /// A manual block in the key of a forwarder stops the requests in which
-    /// the forwarder names a user, whoever the operator named: the forwarder,
-    /// another address of its IPv6 prefix, or the whole prefix, since the
-    /// policies count the prefix as one client. A block after a breach stops
-    /// only the own requests of the forwarder, also after a manual block
-    /// ended.
+    /// A block after a breach in the key of a forwarder stops only the own
+    /// requests of the forwarder, and not the requests in which it names a
+    /// user. The block gets no block line.
     #[tokio::test]
-    async fn a_manual_block_in_the_key_of_a_forwarder_stops_its_users_and_a_breach_does_not() {
+    async fn a_breach_in_the_key_of_a_forwarder_stops_only_its_own_requests() {
         let (ipv6_row, ipv6_forwarder) = ipv6_key_with_a_forwarder_inside();
         let (ipv4_row, ipv4_forwarder) = ipv4_key_of_a_forwarder();
-        let cases = [
-            (&ipv6_row, ipv6_forwarder, "2001:db8:1:2::9"),
-            (&ipv6_row, ipv6_forwarder, "2001:db8:1:2::5"),
-            (&ipv6_row, ipv6_forwarder, "2001:db8:1:2::/64"),
-            (&ipv4_row, ipv4_forwarder, "10.0.0.5"),
-            (&ipv4_row, ipv4_forwarder, "::ffff:10.0.0.5"),
-        ];
-        for (row, forwarder, target) in cases {
-            let controller = controller_with_a_forwarder_for(row, forwarder, false, false);
-            let log = capture_plain(|| {
-                controller.block_client_manually(target, 300).unwrap();
-            });
-            assert!(
-                check_request_of_the_user_of(&controller, forwarder).is_err(),
-                "{target}"
-            );
-            assert_the_block_line_goals_with_a_forwarder(
-                &controller,
-                row,
-                forwarder,
-                &log.lines(),
-                BLOCKED_WITH_NO_LINE,
-                true,
-            );
-        }
-
         for (row, forwarder) in [(&ipv6_row, ipv6_forwarder), (&ipv4_row, ipv4_forwarder)] {
             for breaching in [row.neighbour, forwarder] {
                 let controller = controller_with_a_forwarder_for(row, forwarder, false, false);
@@ -4586,22 +4219,6 @@ mod tests {
                         .unwrap()
                         .tally(Weight::one(), None);
                 });
-                assert_the_block_line_goals_with_a_forwarder(
-                    &controller,
-                    row,
-                    forwarder,
-                    &log.lines(),
-                    BLOCKED_WITH_NO_LINE,
-                    false,
-                );
-
-                // A breach after a manual block ended is not manual.
-                let controller = controller_with_a_forwarder_for(row, forwarder, false, false);
-                controller
-                    .block_client_manually(&forwarder.to_string(), 300)
-                    .unwrap();
-                controller.client_access.expire_client_blocks();
-                let log = capture_plain(|| breach_of(&controller, breaching));
                 assert_the_block_line_goals_with_a_forwarder(
                     &controller,
                     row,

@@ -54,8 +54,7 @@ use iota_traffic_controller::TrafficController;
 use iota_types::{
     traffic_control::{
         AccessRule, AccessRuleAction, AccessRules, ClientIdSource, DefaultAction,
-        FORWARDED_CLIENT_IP_HEADER, PolicyConfig,
-        PolicyType, Weight,
+        FORWARDED_CLIENT_IP_HEADER, PolicyConfig, PolicyType, Weight,
     },
     transaction_executor::TransactionExecutor,
 };
@@ -1055,7 +1054,13 @@ const FORWARDERS: [&str; 2] = ["127.0.0.1", "::1"];
 fn with_the_test_client_as_forwarder(deny: &[&str]) -> PolicyConfig {
     PolicyConfig {
         access_rules: AccessRules {
-            deny: deny.iter().map(|rule| rule.to_string()).collect(),
+            rules: deny
+                .iter()
+                .map(|network| AccessRule {
+                    action: AccessRuleAction::Deny,
+                    network: network.to_string(),
+                })
+                .collect(),
             forwarders: FORWARDERS.map(String::from).to_vec(),
             ..Default::default()
         },
@@ -1103,7 +1108,10 @@ async fn a_forwarder_is_the_client_that_x_forwarded_for_names() {
         PolicyConfig {
             client_id_source: ClientIdSource::XForwardedFor(1),
             access_rules: AccessRules {
-                deny: vec!["203.0.113.7".to_string()],
+                rules: vec![AccessRule {
+                    action: AccessRuleAction::Deny,
+                    network: "203.0.113.7".to_string(),
+                }],
                 forwarders: vec![FORWARDER.to_string()],
                 ..Default::default()
             },

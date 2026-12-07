@@ -324,12 +324,6 @@ pub struct BlockedClient {
     pub proxied: bool,
     pub reason: BlockReason,
     pub seconds_left: u64,
-    /// The seconds left of the manual block of an operator that is part of
-    /// this block, while it is in force. A breach can make the block last
-    /// longer than the manual block. Only the manual block stops the requests
-    /// in which a forwarder names a user.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub manual_seconds_left: Option<u64>,
 }
 
 /// Part of the blocklist: `omitted` clients were left out to keep the list
@@ -459,9 +453,9 @@ pub enum DefaultAction {
 ///
 /// `forwarders` names the services, such as GraphQL and the indexer, that
 /// call a fullnode for their own users. They name each user in the
-/// [`FORWARDED_CLIENT_IP_HEADER`] header. A deny rule or a manual block of the
-/// forwarder refuses such a request, unless an allow rule decides for the
-/// forwarder; a block that a policy gave the forwarder does not. Otherwise
+/// [`FORWARDED_CLIENT_IP_HEADER`] header. A deny rule that decides for the
+/// forwarder refuses such a request; an allow rule that decides for it, and a
+/// block that a policy gave the forwarder, do not. Otherwise
 /// the fullnode takes the user as the client of the request, for the rules
 /// and every policy, and does not count the forwarder. The default action
 /// does not apply to the user: a user that no rule decides for is limited.
@@ -791,6 +785,7 @@ mod tests {
                 rule(Allow, "10.0.0.0/8"),
             ],
             default: super::DefaultAction::Deny,
+            forwarders: vec![],
         };
         let saved = serde_json::to_string(&access_rules).unwrap();
         assert_eq!(

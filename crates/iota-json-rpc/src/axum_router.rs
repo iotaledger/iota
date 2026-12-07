@@ -588,7 +588,13 @@ mod tests {
     fn with_the_test_client_as_forwarder(deny: &[&str]) -> PolicyConfig {
         PolicyConfig {
             access_rules: AccessRules {
-                deny: deny.iter().map(|rule| rule.to_string()).collect(),
+                rules: deny
+                    .iter()
+                    .map(|network| AccessRule {
+                        action: AccessRuleAction::Deny,
+                        network: network.to_string(),
+                    })
+                    .collect(),
                 forwarders: vec![CLIENT.ip().to_string()],
                 ..Default::default()
             },
@@ -641,7 +647,10 @@ mod tests {
             PolicyConfig {
                 client_id_source: ClientIdSource::XForwardedFor(1),
                 access_rules: AccessRules {
-                    deny: vec!["203.0.113.7".to_string()],
+                    rules: vec![AccessRule {
+                        action: AccessRuleAction::Deny,
+                        network: "203.0.113.7".to_string(),
+                    }],
                     forwarders: vec![FORWARDER.to_string()],
                     ..Default::default()
                 },
