@@ -4519,7 +4519,7 @@ dependencies = [
 [[package]]
 name = "msim-macros"
 version = "0.1.0"
-source = "git+https://github.com/iotaledger/iota-sim.git?rev=c1614cba95bde47819471ae90ed9207182548a40#c1614cba95bde47819471ae90ed9207182548a40"
+source = "git+https://github.com/iotaledger/iota-sim.git?rev=12bec60b8edb645b2d0b598dd0a48233bf28b95f#12bec60b8edb645b2d0b598dd0a48233bf28b95f"
 dependencies = [
  "darling 0.14.4",
  "proc-macro2",
