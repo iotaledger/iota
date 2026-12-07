@@ -2791,6 +2791,77 @@ mod tests {
         }
     }
 
+    /// The wait before a live request counts from when the request was queued,
+    /// so a request that waited that long in the peer's queue is sent as soon
+    /// as the peer task takes it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn live_fetch_wait_counts_time_in_queue() {
+        let (context, _) = Context::new_for_test(4);
+        let context = Arc::new(context);
+        let block_verifier = Arc::new(NoopBlockVerifier {});
+        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
+        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
+        let network_client = Arc::new(MockNetworkClient::default());
+        let store = Arc::new(MemStore::new());
+        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
+        let transactions_synchronizer = TransactionsSynchronizer::start(
+            network_client.clone(),
+            context.clone(),
+            core_dispatcher.clone(),
+            dag_state.clone(),
+            block_verifier.clone(),
+        );
+        let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
+        let wait = context.parameters.min_block_delay * 2;
+        let handle = HeaderSynchronizer::start(
+            network_client.clone(),
+            context,
+            core_dispatcher.clone(),
+            commit_vote_monitor,
+            transactions_synchronizer,
+            block_verifier,
+            dag_state,
+            false,
+            None,
+            misbehavior_store,
+        );
+
+        // Slow fetches, still within the request timeout, fill all of the
+        // peer's slots, and one more request waits in its queue.
+        let peer = AuthorityIndex::new_for_test(1);
+        let latency = FETCH_REQUEST_TIMEOUT / 2;
+        let headers = (1..=FETCH_BLOCK_HEADERS_CONCURRENCY + 1)
+            .map(|round| {
+                VerifiedBlockHeader::new_for_test(TestBlockHeader::new(round as Round, 0).build())
+            })
+            .collect::<Vec<_>>();
+        for header in &headers {
+            network_client
+                .stub_fetch_headers_response(vec![header.clone()], peer, Some(latency))
+                .await;
+            assert!(
+                handle
+                    .fetch_headers(BTreeSet::from([header.reference()]), peer)
+                    .is_ok()
+            );
+            tokio::task::yield_now().await;
+        }
+
+        // The first slot frees up after `wait + latency`; by then the queued
+        // request has waited longer than `wait`, so it is sent at once.
+        sleep(wait + latency + wait / 2).await;
+        assert_eq!(
+            network_client.fetch_headers_requests().await.len(),
+            headers.len()
+        );
+
+        if let Err(err) = handle.stop().await {
+            if err.is_panic() {
+                std::panic::resume_unwind(err.into_panic());
+            }
+        }
+    }
+
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn synchronizer_periodic_task_fetch_blocks() {
         // GIVEN
