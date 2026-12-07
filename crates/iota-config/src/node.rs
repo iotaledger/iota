@@ -1890,8 +1890,8 @@ mod tests {
     use iota_types::{
         crypto::{AuthorityKeyPair, NetworkPrivateKey, get_key_pair_from_rng},
         traffic_control::{
-            AccessRule, AccessRuleAction, AccessRules, FreqThresholdConfig, PolicyConfig, PolicyType,
-            SimulationGasLimitConfig, Weight,
+            AccessRule, AccessRuleAction, AccessRules, FreqThresholdConfig, PolicyConfig,
+            PolicyType, SimulationGasLimitConfig, Weight,
         },
     };
     use rand::{SeedableRng, rngs::StdRng};
@@ -2370,6 +2370,26 @@ mod tests {
   spam-sample-rate: 1.0
   dry-run: true
 ";
+
+    /// A key that `policy-config` does not know loads and changes nothing, at
+    /// each level that a node config writes: `policy-config` and the
+    /// `freq-threshold` of each policy.
+    #[test]
+    fn an_unknown_policy_config_key_loads_and_changes_nothing() {
+        let load = |policy_config: &str| -> NodeConfig {
+            serde_yaml::from_str(&format!("{TEMPLATE}\npolicy-config:\n{policy_config}")).unwrap()
+        };
+        let known = "  spam-policy-type: {freq-threshold: {client-threshold: 7}}\n  \
+                     error-policy-type: {freq-threshold: {burst-secs: 9}}\n  dry-run: false\n";
+        let with_unknown_keys = "  spam-policy-type: {freq-threshold: {client-threshold: 7, \
+                                 unknown-key: 1}}\n  \
+                                 error-policy-type: {freq-threshold: {burst-secs: 9, \
+                                 unknown-key: 1}}\n  dry-run: false\n  unknown-key: 1\n";
+        assert_eq!(
+            as_yaml(&load(with_unknown_keys).policy_config),
+            as_yaml(&load(known).policy_config)
+        );
+    }
 
     /// Tools of earlier versions wrote the keys that later versions removed
     /// into saved configs. The node loads them like any key it does not know,
