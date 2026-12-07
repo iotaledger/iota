@@ -75,8 +75,11 @@ jobs:
       # profile inherits, so the two stay the same, like the opt-level
       # overrides in Cargo.toml.
       CARGO_PROFILE_DEV_DEBUG: limited
-      # The iota-indexer rpc-tests run with `cargo test --profile simulator`.
-      CARGO_PROFILE_SIMULATOR_DEBUG: limited
+      # Build scripts and proc-macros get the same debug info as the tests.
+      # Otherwise a crate they share with the tests is built differently
+      # depending on which tests are built, and the iota-indexer rpc-tests
+      # can't reuse the nextest build.
+      CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG: limited
     # we always start the postgres container, even if not all tests need it
     services:
       postgres:
