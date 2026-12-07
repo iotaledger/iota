@@ -97,8 +97,8 @@ pub const DEFAULT_DENY_WARNING: &str = "Outside dry run, the default action deny
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessRuleChangeQuery {
-    pub list: AccessRuleList,
-    pub client: String,
+    pub action: AccessRuleAction,
+    pub network: String,
 }
 
 /// The query of the admin API route `GET /traffic-control/blocklist`.
@@ -106,14 +106,6 @@ pub struct AccessRuleChangeQuery {
 #[serde(deny_unknown_fields)]
 pub struct BlocklistQuery {
     pub limit: Option<usize>,
-}
-
-/// The query of the admin API route `POST /traffic-control/blocklist`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ManualBlockQuery {
-    pub client: String,
-    pub ttl_sec: u64,
 }
 
 /// The query of the admin API route `DELETE /traffic-control/blocklist`.
@@ -141,8 +133,8 @@ pub const TRAFFIC_CONTROL_CONFIG_ROUTE: &str = "/traffic-control/config";
 /// rule and `DELETE` removes one, with an [`AccessRuleChangeQuery`].
 pub const TRAFFIC_CONTROL_ACCESS_RULES_ROUTE: &str = "/traffic-control/access-rules";
 /// The admin API route of the blocklist: `GET` reads it with a
-/// [`BlocklistQuery`], `POST` blocks a client with a [`ManualBlockQuery`], and
-/// `DELETE` unblocks one with an [`UnblockQuery`].
+/// [`BlocklistQuery`], and `DELETE` unblocks a client with an
+/// [`UnblockQuery`].
 pub const TRAFFIC_CONTROL_BLOCKLIST_ROUTE: &str = "/traffic-control/blocklist";
 /// The admin API route that reads the lowest simulation gas balances, with
 /// `GET` and a [`SimulationGasBalancesQuery`].

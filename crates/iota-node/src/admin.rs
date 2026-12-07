@@ -20,10 +20,9 @@ use iota_types::{
     crypto::{RandomnessPartialSignature, RandomnessSignature},
     error::{IotaError, IotaResult},
     traffic_control::{
-        AccessRuleChangeQuery, AccessRuleList, BlockReason, BlocklistQuery, DEFAULT_DENY_WARNING,
-        DefaultAction, ManualBlockQuery, SimulationGasBalancesQuery,
-        TRAFFIC_CONTROL_ACCESS_RULES_ROUTE, TRAFFIC_CONTROL_BLOCKLIST_ROUTE,
-        TRAFFIC_CONTROL_CONFIG_ROUTE, TRAFFIC_CONTROL_ROUTE,
+        AccessRuleAdded, AccessRuleChangeQuery, BlocklistQuery, DEFAULT_DENY_WARNING,
+        DefaultAction, SimulationGasBalancesQuery, TRAFFIC_CONTROL_ACCESS_RULES_ROUTE,
+        TRAFFIC_CONTROL_BLOCKLIST_ROUTE, TRAFFIC_CONTROL_CONFIG_ROUTE, TRAFFIC_CONTROL_ROUTE,
         TRAFFIC_CONTROL_SIMULATION_GAS_BALANCES_ROUTE, TrafficControlReconfigParams, UnblockQuery,
     },
 };
@@ -257,10 +256,6 @@ pub fn traffic_control_router(state: Arc<AuthorityState>) -> Router {
         .route(
             TRAFFIC_CONTROL_BLOCKLIST_ROUTE,
             get(traffic_control_blocklist),
-        )
-        .route(
-            TRAFFIC_CONTROL_BLOCKLIST_ROUTE,
-            post(block_traffic_control_client),
         )
         .route(
             TRAFFIC_CONTROL_BLOCKLIST_ROUTE,
@@ -814,14 +809,6 @@ fn traffic_control_access_rules_response(state: &AuthorityState) -> Response {
     json_response(state.traffic_control_access_rules())
 }
 
-/// The name of `list` in the admin API.
-fn list_name(list: AccessRuleList) -> &'static str {
-    match list {
-        AccessRuleList::Allow => "allow",
-        AccessRuleList::Deny => "deny",
-    }
-}
-
 async fn add_traffic_control_access_rule(
     State(state): State<Arc<AuthorityState>>,
     Query(change): Query<AccessRuleChangeQuery>,
@@ -905,45 +892,6 @@ fn traffic_control_blocklist_response(
 ) -> Response {
     const DEFAULT_BLOCKLIST_LIMIT: usize = 200;
     json_response(state.traffic_control_blocklist(limit.unwrap_or(DEFAULT_BLOCKLIST_LIMIT)))
-}
-
-async fn block_traffic_control_client(
-    State(state): State<Arc<AuthorityState>>,
-    Query(query): Query<ManualBlockQuery>,
-) -> (StatusCode, String) {
-    block_traffic_control_client_response(&state, query)
-}
-
-fn block_traffic_control_client_response(
-    state: &AuthorityState,
-    ManualBlockQuery { client, ttl_sec }: ManualBlockQuery,
-) -> (StatusCode, String) {
-    change_response(
-        state
-            .block_traffic_control_client(&client, ttl_sec)
-            .map(|block| {
-                let dry_run_note = if state.traffic_control_dry_run().unwrap_or(false) {
-                    " Dry run is on, so the node still serves it."
-                } else {
-                    ""
-                };
-                let new_block_is_in_force =
-                    block.reason == BlockReason::Manual && block.seconds_left <= ttl_sec;
-                if new_block_is_in_force {
-                    info!(client =% block.client, ttl_sec, "Traffic control client blocked");
-                    format!(
-                        "Blocked {} for {} seconds.{dry_run_note}",
-                        block.client, block.seconds_left
-                    )
-                } else {
-                    format!(
-                        "{} keeps the longer block in force: {} seconds left, with the reason \
-                         {}.{dry_run_note}",
-                        block.client, block.seconds_left, block.reason
-                    )
-                }
-            }),
-    )
 }
 
 async fn unblock_traffic_control_client(
@@ -1041,8 +989,8 @@ mod tests {
     use axum::{body::to_bytes, extract::Query, http::Uri};
     use iota_core::authority::test_authority_builder::TestAuthorityBuilder;
     use iota_types::traffic_control::{
-        AccessRule, AccessRules, BlockReason, BlockedClients, PolicyConfig, PolicyType,
-        SimulationGasBalances, SimulationGasLimitConfig, SimulationGasLimitStatus,
+        AccessRule, AccessRuleAction, AccessRules, BlockReason, BlockedClients, PolicyConfig,
+        PolicyType, SimulationGasBalances, SimulationGasLimitConfig, SimulationGasLimitStatus,
         TrafficControlStatus, Weight,
     };
     use serde::de::DeserializeOwned;
