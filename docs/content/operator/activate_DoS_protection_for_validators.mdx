@@ -199,7 +199,24 @@ A read that returns many items, or for which the node renders the JSON or the Di
 - `response-items-threshold`: the items per second, such as objects or transactions, that the node returns to a client.
 - `rendered-fields-threshold`: the fields per second that the node renders for a client, such as the JSON or the Display of an object.
 
-No request charges these limits yet. Until a later release charges the reads that return items or render fields, the limits block no client. You can set them already, and change them at runtime.
+The node charges these limits for four reads of the gRPC API: `GetObjects` and `GetTransactions` of the ledger service, and `ListOwnedObjects` and `ListDynamicFields` of the state service. It charges each item that a read returns, also an item that holds an error, such as an object that the node does not have. One item charges:
+
+- one request to `client-threshold`;
+- one item to `response-items-threshold`;
+- the rendered fields that the read mask names for the item to `rendered-fields-threshold`.
+
+A read mask names a rendered field only when it lists the field itself. A `*` or a bare parent such as `events` names none. The rendered fields of one item are:
+
+| Item | Field in the read mask | Rendered fields |
+|---|---|---|
+| Object | `json` | 1 |
+| Object | `display` | 2 |
+| Dynamic field | `json_name` | 1 |
+| Dynamic field | `json` of `field_object` or `child_object` | 1 each |
+| Dynamic field | `display` of `field_object` or `child_object` | 2 each |
+| Transaction | `events.events.json_contents` | 1 |
+
+No other call charges `response-items-threshold` or `rendered-fields-threshold`: no other gRPC call, and no JSON-RPC or GraphQL call. On a fullnode with `enable-grpc-api: false` the two limits count nothing.
 
 ```yaml
 policy-config:
@@ -215,9 +232,10 @@ The two limits work as `client-threshold` does, with these points:
 
 - Only `spam-policy-type: freq-threshold` takes them. The node does not start when `error-policy-type` sets either key.
 - Only a fullnode takes them. A validator serves none of the reads that they count, so a validator configuration with either key fails to load.
-- Each limit has its own count for each client, and is charged with the count of a request, not with 1.
-- The node charges only the requests that `spam-sample-rate` samples, as for `client-threshold`. At a rate of 0.2, a threshold of N tolerates about 5N items or fields per second.
-- The burst is `burst-secs` of the threshold. One request with a count above the whole burst, `threshold * burst-secs`, blocks its client at once, also a client that sent nothing before. Set the limits so that the largest response that you want to serve fits in the burst.
+- Each limit has its own count for each client. The node charges the items of a read one by one.
+- The node charges only the items that `spam-sample-rate` samples, as for `client-threshold`. It samples each item on its own. At a rate of 0.2, a threshold of N tolerates about 5N items or fields per second.
+- The burst is `burst-secs` of the threshold. One item that charges more rendered fields than the whole burst, `rendered-fields-threshold * burst-secs`, blocks its client at once, also a client that sent nothing before. A dynamic field can charge up to 7. Set the burst of the rendered-field limit to at least 7.
+- The node charges a read after it has built the answer. The read that breaches a limit is served in full, and the block refuses the next requests of the client.
 - A threshold of 0 blocks every client that gets an item or a rendered field. Values above 10^9 are clamped.
 - Only the client of a request is charged: the address that connects to the node, or a user that a listed forwarder names. Clients behind a fullnode and clients whose IP the node cannot resolve are not charged. An IPv6 client is charged for its `ipv6-prefix-len` prefix.
 - A client that an allow rule serves is not charged.
