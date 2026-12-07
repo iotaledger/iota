@@ -735,8 +735,8 @@ impl<C: NetworkClient> RegularCommitSyncer<C> {
             .map(|block_ref| {
                 fetched_block_headers
                     .remove(block_ref)
-                    // safe to call .expect here as we make sure beforehand that all headers
-                    // from the commit are fetched
+                    // safe to call .expect here as verify_fetched_headers makes sure every
+                    // header in block_refs was returned
                     .expect("Block should exist")
             })
             .collect();
