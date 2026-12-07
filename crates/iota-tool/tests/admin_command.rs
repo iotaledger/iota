@@ -124,10 +124,9 @@ async fn a_refused_request_ends_with_exit_code_1_and_the_answer_of_the_node() {
         &url,
         &[
             "traffic-control",
-            "block",
-            "203.0.113.9",
-            "--ttl",
-            "9999999",
+            "set",
+            "--connection-blocklist-ttl-sec",
+            "99999999",
         ],
     )
     .await;
