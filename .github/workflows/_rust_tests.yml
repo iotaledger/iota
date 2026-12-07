@@ -107,14 +107,12 @@ jobs:
 
       - name: rust tests
         # test using filters, to only include changed crates and all their dependent crates.
-        # "--tests-crates-external" is added when "isRust" is set because we also want to test the
-        # external crates when rust code changes.
+        # The external crates are tested in the rust-tests-external job.
         # "RESTART_POSTGRES" is set in the env variables above.
         run: |
           ARGS="--run-tests"
           if [ "${{ inputs.isRust }}" = "true" ]; then
             ARGS="$ARGS --tests-crates-workspace"
-            ARGS="$ARGS --tests-crates-external"
           fi
           if [ "${{ inputs.isPgIntegration }}" = "true" ]; then
             ARGS="$ARGS --tests-pg-integration"
@@ -127,12 +125,45 @@ jobs:
           fi
 
           ARGS="$ARGS --changed-crates '${{ inputs.changedCrates }}'"
-          ARGS="$ARGS --changed-crates-external '${{ inputs.changedExternalCrates }}'"
 
           eval "./scripts/ci_tests/rust_tests.sh $ARGS"
 
   rust-tests-cancel:
     needs: [rust-tests]
+    if: failure() && !inputs.isNightly
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cancel workflow run
+        run: gh run cancel ${{ github.run_id }} --repo ${{ github.repository }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # The external crates are a separate workspace, so they share no build with
+  # the rust-tests job and run next to it.
+  rust-tests-external:
+    name: Run external crates tests
+    if: (!cancelled() && inputs.isRust)
+    timeout-minutes: 90
+    runs-on: [self-hosted-x64]
+    env:
+      # Same as in the rust-tests job.
+      CARGO_PROFILE_DEV_DEBUG: limited
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: external crates tests
+        # test using filters, to only include changed crates and all their dependent crates.
+        run: |
+          ARGS="--run-tests --tests-crates-external"
+          if [ "${{ inputs.testOnlyChangedCrates }}" = "true" ]; then
+            ARGS="$ARGS --test-only-changed-crates"
+          fi
+          ARGS="$ARGS --changed-crates-external '${{ inputs.changedExternalCrates }}'"
+
+          eval "./scripts/ci_tests/rust_tests.sh $ARGS"
+
+  rust-tests-external-cancel:
+    needs: [rust-tests-external]
     if: failure() && !inputs.isNightly
     runs-on: ubuntu-latest
     steps:
