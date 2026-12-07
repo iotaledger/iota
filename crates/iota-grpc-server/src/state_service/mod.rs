@@ -14,13 +14,13 @@ use tonic::{Code, Response};
 
 use crate::{metrics::RequestMetrics, traffic_control::TallyHandle, types::*};
 
-/// Charge a unary batch read to the traffic controller: one request and one
-/// response item per returned item, plus `rendered_fields_per_item` rendered
-/// fields each, so a large or expensive response draws down its own dimension
-/// budgets. An empty response is charged as one request with no items, matching
-/// the streaming reads. Calling this marks the request accounted, so the
-/// traffic-control layer skips its default per-request tally.
-fn tally_read_items(
+/// Charge a list read to the traffic controller: one request for the call,
+/// however many items it returns, and for each returned item one response item
+/// plus `rendered_fields_per_item` rendered fields, so a large or expensive
+/// response draws down its own dimension budgets. Calling this marks the
+/// request accounted, so the traffic-control layer skips its default
+/// per-request tally.
+fn tally_list_read(
     tally_handle: Option<&TallyHandle>,
     count: usize,
     rendered_fields_per_item: u32,
@@ -28,11 +28,8 @@ fn tally_read_items(
     let Some(tally_handle) = tally_handle else {
         return;
     };
-    if count == 0 {
-        tally_handle.tally_item(Code::Ok);
-    } else {
-        tally_handle.tally_response_items(count, rendered_fields_per_item);
-    }
+    tally_handle.tally_item(Code::Ok);
+    tally_handle.tally_response_items_of_one_request(count, rendered_fields_per_item);
 }
 
 pub struct StateGrpcService {
@@ -67,7 +64,7 @@ impl grpc_state_service::state_service_server::StateService for StateGrpcService
             request,
         )
         .map_err(tonic::Status::from)?;
-        tally_read_items(
+        tally_list_read(
             tally_handle.as_ref(),
             response.dynamic_fields.len(),
             rendered_fields,
@@ -97,7 +94,7 @@ impl grpc_state_service::state_service_server::StateService for StateGrpcService
             request,
         )
         .map_err(tonic::Status::from)?;
-        tally_read_items(
+        tally_list_read(
             tally_handle.as_ref(),
             response.objects.len(),
             rendered_fields,
