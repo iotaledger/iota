@@ -1788,6 +1788,13 @@ struct ObservedStore {
     transient_failures: Option<(usize, usize)>,
     fail_every_download: bool,
     transiently_failing_path: Mutex<Option<String>>,
+    // An object file download that would make more than this many run at once
+    // fails with HTTP 429.
+    throttle_above: Option<usize>,
+    num_throttled: AtomicUsize,
+    // The most object file downloads in flight at the start of one that started
+    // after the first throttled one.
+    max_num_downloads_in_flight_after_throttling: AtomicUsize,
     // Every download attempt of every file, in the order they started.
     download_log: Mutex<Vec<String>>,
     download_failed: AtomicBool,
@@ -1815,6 +1822,9 @@ impl ObservedStore {
             transient_failures: None,
             fail_every_download: false,
             transiently_failing_path: Mutex::new(None),
+            throttle_above: None,
+            num_throttled: AtomicUsize::new(0),
+            max_num_downloads_in_flight_after_throttling: AtomicUsize::new(0),
             download_log: Mutex::new(Vec::new()),
             download_failed: AtomicBool::new(false),
             panic_on_download: false,
@@ -1859,6 +1869,26 @@ impl ObservedStore {
     fn with_every_download_failing(mut self) -> Self {
         self.fail_every_download = true;
         self
+    }
+
+    /// A download attempt of an object file that would make more than
+    /// `max_in_flight` of them run at once fails at once with HTTP 429, before
+    /// the gate.
+    fn with_throttling_above(mut self, max_in_flight: usize) -> Self {
+        self.throttle_above = Some(max_in_flight);
+        self
+    }
+
+    /// How many download attempts [`Self::with_throttling_above`] failed.
+    fn num_throttled(&self) -> usize {
+        self.num_throttled.load(Ordering::SeqCst)
+    }
+
+    /// The most object file downloads in flight at the start of a download
+    /// that started after the first throttled one, itself included.
+    fn max_num_downloads_in_flight_after_throttling(&self) -> usize {
+        self.max_num_downloads_in_flight_after_throttling
+            .load(Ordering::SeqCst)
     }
 
     /// Every download attempt of every file, in the order they started.
@@ -1988,9 +2018,20 @@ impl ObjectStoreGetExt for ObservedStore {
                 hook();
             }
         }
+        if let Some(max_in_flight) = self.throttle_above {
+            let num_in_flight = self.num_downloads_in_flight();
+            if self.num_throttled() > 0 {
+                self.max_num_downloads_in_flight_after_throttling
+                    .fetch_max(num_in_flight, Ordering::SeqCst);
+            }
+            if num_in_flight > max_in_flight {
+                self.num_throttled.fetch_add(1, Ordering::SeqCst);
+                return Err(status_error(src, http::StatusCode::TOO_MANY_REQUESTS));
+            }
+        }
         if self.fail_download == Some(started) {
             self.download_failed.store(true, Ordering::SeqCst);
-            return Err(not_found_error(src));
+            return Err(status_error(src, http::StatusCode::NOT_FOUND));
         }
         if self.fail_every_download {
             return Err(anyhow::anyhow!("connection reset by the test"));
@@ -2056,15 +2097,11 @@ impl Drop for InProgress<'_> {
     }
 }
 
-/// The error of a download of a file that the server does not have. The retry
-/// of the download gives up on it at once.
-fn not_found_error(src: &ObjectPath) -> anyhow::Error {
-    let response = reqwest::Response::from(
-        http::Response::builder()
-            .status(http::StatusCode::NOT_FOUND)
-            .body("")
-            .unwrap(),
-    );
+/// The error of a download that the server answers with `status`. As in the
+/// errors of the HTTP store, its cause is the status error of `reqwest`.
+fn status_error(src: &ObjectPath, status: http::StatusCode) -> anyhow::Error {
+    let response =
+        reqwest::Response::from(http::Response::builder().status(status).body("").unwrap());
     let status_error = response.error_for_status().unwrap_err();
     anyhow::Error::new(status_error).context(format!("failed to get file {src}"))
 }
@@ -3566,6 +3603,69 @@ async fn downloads_that_keep_failing_end_the_restore() {
         "{} downloads for {} partitions",
         fixture.store.num_object_file_downloads(),
         fixture.snapshot.num_partitions
+    );
+}
+
+/// When the server throttles, the limit of parallel downloads that all
+/// downloads share bounds the downloads that run at the server. The store
+/// throttles an object file download that would make more than two run at
+/// once. Of the first four downloads, two wait at the gate, the third is
+/// throttled and halves the limit, and the fourth must wait for a slot. From
+/// the throttled answer on, no download starts while two others run. The test
+/// runs on one thread, so the limit goes down in the same poll as that answer,
+/// before another download can start.
+#[tokio::test]
+async fn after_a_throttled_download_no_more_downloads_run_at_once_than_the_reduced_limit() {
+    const NUM_PARALLEL_DOWNLOADS: usize = 4;
+    const MAX_DOWNLOADS_AT_THE_SERVER: usize = 2;
+    const REDUCED_LIMIT: usize = NUM_PARALLEL_DOWNLOADS / 2;
+    let log_dir = iota_common::tempdir();
+    let log_path = log_dir.path().join("log");
+    let _log_guard = capture_default_tool_logs(&log_path).unwrap();
+    let mut fixture = RestoreFixture::new(
+        |store| {
+            store
+                .with_gate_after(0)
+                .with_throttling_above(MAX_DOWNLOADS_AT_THE_SERVER)
+        },
+        NUM_PARALLEL_DOWNLOADS,
+    )
+    .await
+    .unwrap();
+    // Ten successful downloads at the reduced limit raise it again. All but
+    // the two downloads at the gate start at the reduced limit.
+    assert!(
+        fixture.snapshot.num_partitions - 2 < 10,
+        "with {} partitions the limit can grow back",
+        fixture.snapshot.num_partitions
+    );
+    fixture.reader = fixture
+        .reader
+        .clone()
+        .with_download_retry_timeout(Duration::ZERO);
+    let store = fixture.store.clone();
+    let restore_target = fixture.restore_target(InsertHook::None);
+    let (result, ()) = tokio::join!(fixture.read(&restore_target), async {
+        wait_until("a throttled download", || store.num_throttled() > 0).await;
+        store.open_gate();
+    });
+
+    let max_in_flight = store.max_num_downloads_in_flight_after_throttling();
+    assert!(
+        max_in_flight <= REDUCED_LIMIT,
+        "{max_in_flight} downloads ran at once after the limit went down to {REDUCED_LIMIT}"
+    );
+    assert!(
+        max_in_flight > 0,
+        "no download started after the throttled one"
+    );
+    assert_eq!(store.num_throttled(), 1);
+    result.unwrap();
+    fixture.assert_restored().unwrap();
+    let logs = fs::read_to_string(&log_path).unwrap();
+    assert!(
+        logs.contains("Parallel downloads reduced from 4 to 2"),
+        "{logs}"
     );
 }
 
