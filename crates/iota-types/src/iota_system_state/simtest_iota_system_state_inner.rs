@@ -5,7 +5,10 @@
 use fastcrypto::traits::ToFromBytes;
 use iota_multiaddr::Multiaddr;
 use iota_sdk_move_types::{
-    iota_framework::{bag::Bag, object::ID, system_admin_cap::IotaSystemAdminCap, table::Table},
+    iota_framework::{
+        bag::Bag, balance::Balance, iota::IOTA, object::ID, system_admin_cap::IotaSystemAdminCap,
+        table::Table,
+    },
     iota_system::validator_wrapper::Validator,
 };
 use iota_sdk_types::Address;
@@ -13,7 +16,6 @@ use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    balance::Balance,
     committee::{CommitteeWithNetworkMetadata, NetworkMetadata},
     crypto::{
         AuthorityPublicKey, AuthorityPublicKeyBytes, NetworkPublicKey, network_pubkey_from_bytes,
@@ -35,7 +37,7 @@ pub struct SimTestIotaSystemStateV1 {
     pub system_state_version: u64,
     pub iota_treasury_cap: IotaTreasuryCap,
     pub validators: SimTestValidatorSetV1,
-    pub storage_fund: Balance,
+    pub storage_fund: Balance<IOTA>,
     pub parameters: SimTestSystemParametersV1,
     pub iota_system_admin_cap: IotaSystemAdminCap,
     pub reference_gas_price: u64,
@@ -63,7 +65,7 @@ pub struct SimTestValidatorV1 {
     #[serde(skip)]
     verified_metadata: OnceCell<VerifiedSimTestValidatorMetadataV1>,
     pub voting_power: u64,
-    pub stake: Balance,
+    pub stake: Balance<IOTA>,
     pub extra_fields: Bag,
 }
 
@@ -243,7 +245,7 @@ pub struct SimTestIotaSystemStateShallowV1 {
     pub system_state_version: u64,
     pub iota_treasury_cap: IotaTreasuryCap,
     pub validators: SimTestValidatorSetV1,
-    pub storage_fund: Balance,
+    pub storage_fund: Balance<IOTA>,
     pub parameters: SimTestSystemParametersV1,
     pub iota_system_admin_cap: IotaSystemAdminCap,
     pub reference_gas_price: u64,
@@ -372,7 +374,7 @@ pub struct SimTestValidatorDeepV1 {
     #[serde(skip)]
     verified_metadata: OnceCell<VerifiedSimTestValidatorMetadataV1>,
     pub voting_power: u64,
-    pub stake: Balance,
+    pub stake: Balance<IOTA>,
     pub extra_fields: Bag,
 }
 
@@ -395,7 +397,7 @@ pub struct SimTestIotaSystemStateDeepV1 {
     pub system_state_version: u64,
     pub iota_treasury_cap: IotaTreasuryCap,
     pub validators: SimTestValidatorSetDeepV1,
-    pub storage_fund: Balance,
+    pub storage_fund: Balance<IOTA>,
     pub parameters: SimTestSystemParametersV1,
     pub iota_system_admin_cap: IotaSystemAdminCap,
     pub reference_gas_price: u64,

@@ -2,9 +2,9 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
+use iota_sdk_move_types::iota_framework::{coin::Coin, iota::IOTA};
 use iota_sdk_types::{MovePackage, MoveStruct, ObjectData, Owner, StructTag, TransactionDigest};
 use iota_types::{
-    coin::Coin,
     error::IotaError,
     messages_checkpoint::CheckpointSequenceNumber,
     object::{MoveStructExt, Object, ObjectInner},
@@ -163,7 +163,7 @@ pub fn get_store_object(
         ObjectData::Struct(move_obj) => {
             if move_obj.struct_tag().is_gas_coin() {
                 StoreData::Coin(
-                    Coin::from_bcs_bytes(move_obj.contents())
+                    Coin::<IOTA>::from_bcs(move_obj.contents())
                         .expect("failed to deserialize coin")
                         .balance
                         .value(),

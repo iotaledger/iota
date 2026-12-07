@@ -8,8 +8,8 @@ use iota_multiaddr::Multiaddr;
 use iota_protocol_config::PROTOCOL_VERSION_IIP8;
 use iota_sdk_move_types::{
     iota_framework::{
-        bag::Bag, object::ID, system_admin_cap::IotaSystemAdminCap, table::Table,
-        table_vec::TableVec, vec_map::VecMap, vec_set::VecSet,
+        bag::Bag, balance::Balance, iota::IOTA, object::ID, system_admin_cap::IotaSystemAdminCap,
+        table::Table, table_vec::TableVec, vec_map::VecMap, vec_set::VecSet,
     },
     iota_system::{iota_system_state_inner::SystemParametersV1, validator_wrapper::Validator},
 };
@@ -28,7 +28,6 @@ use crate::iota_system_state::epoch_start_iota_system_state::{
     EpochStartSystemState, EpochStartValidatorInfoV1, convert_validator_to_epoch_start_info,
 };
 use crate::{
-    balance::Balance,
     committee::{CommitteeWithNetworkMetadata, NetworkMetadata},
     crypto::{
         AuthorityPublicKey, AuthorityPublicKeyBytes, AuthoritySignature, NetworkPublicKey,
@@ -421,7 +420,7 @@ pub struct StakingPoolV1 {
     pub activation_epoch: Option<u64>,
     pub deactivation_epoch: Option<u64>,
     pub iota_balance: u64,
-    pub rewards_pool: Balance,
+    pub rewards_pool: Balance<IOTA>,
     pub pool_token_balance: u64,
     pub exchange_rates: Table<u64, PoolTokenExchangeRate>,
     pub pending_stake: u64,
@@ -447,8 +446,8 @@ pub struct ValidatorSetV1 {
 /// Rust version of the Move iota_system::storage_fund::StorageFundV1 type
 #[derive(Debug, Serialize, Deserialize, Clone, Eq, PartialEq)]
 pub struct StorageFundV1 {
-    pub total_object_storage_rebates: Balance,
-    pub non_refundable_balance: Balance,
+    pub total_object_storage_rebates: Balance<IOTA>,
+    pub non_refundable_balance: Balance<IOTA>,
 }
 
 /// Rust version of the Move iota_system::iota_system::IotaSystemStateV1 type
@@ -465,8 +464,8 @@ pub struct IotaSystemStateV1 {
     pub reference_gas_price: u64,
     pub validator_report_records: VecMap<Address, VecSet<Address>>,
     pub safe_mode: bool,
-    pub safe_mode_storage_charges: Balance,
-    pub safe_mode_computation_rewards: Balance,
+    pub safe_mode_storage_charges: Balance<IOTA>,
+    pub safe_mode_computation_rewards: Balance<IOTA>,
     pub safe_mode_storage_rebates: u64,
     pub safe_mode_non_refundable_storage_fee: u64,
     pub epoch_start_timestamp_ms: u64,
@@ -506,11 +505,9 @@ impl IotaSystemStateTrait for IotaSystemStateV1 {
     fn advance_epoch_safe_mode(&mut self, params: &AdvanceEpochParams) {
         self.epoch = params.epoch;
         self.safe_mode = true;
-        self.safe_mode_storage_charges
-            .deposit_for_safe_mode(params.storage_charge);
+        self.safe_mode_storage_charges.value += params.storage_charge;
         self.safe_mode_storage_rebates += params.storage_rebate;
-        self.safe_mode_computation_rewards
-            .deposit_for_safe_mode(params.computation_charge);
+        self.safe_mode_computation_rewards.value += params.computation_charge;
         self.safe_mode_non_refundable_storage_fee += params.non_refundable_storage_fee;
         self.epoch_start_timestamp_ms = params.epoch_start_timestamp_ms;
         self.protocol_version = params.next_protocol_version.as_u64();

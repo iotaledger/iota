@@ -19,14 +19,14 @@ mod checked {
         self, LoadedRuntimeObject, ObjectRuntime, RuntimeResults, get_all_uids, max_event_error,
     };
     use iota_protocol_config::ProtocolConfig;
+    use iota_sdk_move_types::iota_framework::{balance::Balance, coin::Coin};
     use iota_sdk_types::{
         Address, Argument, CommandArgumentError, Event, MovePackage, MoveStruct, ObjectData,
         ObjectId, Owner, SharedObjectReference, StructTag, TypeTag,
     };
     use iota_types::{
-        balance::Balance,
         base_types::TxContext,
-        coin::Coin,
+        coin::CoinExt,
         error::{ExecutionError, ExecutionErrorKind, command_argument_error},
         execution::{ExecutionResults, ExecutionResultsV1},
         iota_sdk_types_conversions::{
@@ -1548,7 +1548,7 @@ mod checked {
         contents: &[u8],
     ) -> Result<ObjectValue, ExecutionError> {
         let contents = if type_.is_coin() {
-            let Ok(coin) = Coin::from_bcs_bytes(contents) else {
+            let Ok(coin) = Coin::<()>::from_bcs(contents) else {
                 invariant_violation!("Could not deserialize a coin")
             };
             ObjectContents::Coin(coin)
@@ -1801,7 +1801,7 @@ mod checked {
         let Some(AdditionalWrite { bytes, .. }) = additional_writes.get_mut(&gas_id) else {
             invariant_violation!("Gas object cannot be wrapped or destroyed")
         };
-        let Ok(mut coin) = Coin::from_bcs_bytes(bytes) else {
+        let Ok(mut coin) = Coin::<()>::from_bcs(bytes) else {
             invariant_violation!("Gas object must be a coin")
         };
         let Some(new_balance) = coin.balance.value().checked_add(gas_charger.gas_budget()) else {

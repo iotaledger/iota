@@ -1398,6 +1398,7 @@ async fn safe_mode_pending_stake_withdraw_test() {
         .unwrap()
         .as_coin_maybe()
         .unwrap()
+        .balance
         .value();
     assert_eq!(returned_amount, principal);
     let system_state = state.get_iota_system_state_object_for_testing().unwrap();
