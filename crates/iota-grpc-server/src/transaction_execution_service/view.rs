@@ -57,7 +57,8 @@ use crate::{
 /// - `outputs.return_values` — the call ran and returned;
 /// - `outputs.execution_error` — the call ran but aborted;
 /// - `error` — the server rejected the call before running it (not a `#[view]` function, unknown
-///   package/module/function, or an argument that could not be resolved).
+///   package/module/function, an argument that could not be resolved, or the simulation gas limit
+///   of the client, which answers `RESOURCE_EXHAUSTED`).
 ///
 /// Each call is tallied on `tally_handle` as it ends, with its status code. A
 /// call that still runs when the request is cut short is tallied with
@@ -89,6 +90,7 @@ pub async fn view_function_calls(
         let result = match view_function_call(
             reader,
             executor,
+            tally_handle,
             build_client,
             config,
             item,
@@ -126,6 +128,7 @@ pub async fn view_function_calls(
 async fn view_function_call(
     reader: &Arc<GrpcReader>,
     executor: &Arc<dyn TransactionExecutor>,
+    tally_handle: Option<&TallyHandle>,
     build_client: &NodeTransactionBuilderLedgerClient,
     config: &iota_config::node::GrpcApiConfig,
     item: &ViewFunctionCallItem,
@@ -156,7 +159,13 @@ async fn view_function_call(
     };
 
     // Dev-inspect the transaction
-    let simulation = run_simulation(executor, transaction.into(), VmChecks::Disabled).await?;
+    let simulation = run_simulation(
+        executor,
+        tally_handle,
+        transaction.into(),
+        VmChecks::Disabled,
+    )
+    .await?;
 
     // Build the response
     let mut response = ViewFunctionCallResult::default();

@@ -1207,6 +1207,258 @@ async fn test_dry_run_on_validator() {
     assert!(response.is_err());
 }
 
+/// The computation limit of one transaction in the protocol of the test
+/// authorities.
+fn computation_limit() -> u64 {
+    ProtocolConfig::get_for_max_version_UNSAFE().max_gas_computation_bucket()
+}
+
+/// An authority whose simulation gas limit has a balance of `burst_gas`.
+async fn build_authority_with_simulation_burst_gas(burst_gas: u64) -> Arc<AuthorityState> {
+    use iota_types::traffic_control::{PolicyConfig, SimulationGasLimitConfig};
+
+    TestAuthorityBuilder::new()
+        .insert_genesis_checkpoint()
+        .with_policy_config(PolicyConfig {
+            simulation_gas_limit: Some(SimulationGasLimitConfig {
+                gas_per_sec: 1,
+                burst_gas,
+            }),
+            dry_run: false,
+            ..Default::default()
+        })
+        .build()
+        .await
+}
+
+/// How many reservations of simulation gas the client `last_octet` of
+/// `10.0.0.0/24` holds at once, at most 8. Each reservation is the
+/// computation limit of one transaction that the traffic controller has.
+fn count_held_simulation_gas_reservations(state: &AuthorityState, last_octet: u8) -> usize {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let traffic_controller = state
+        .traffic_controller
+        .as_ref()
+        .expect("the policy config is set");
+    let client = traffic_controller
+        .check(
+            &Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last_octet))),
+            &None,
+        )
+        .expect("the traffic controller serves the client");
+    let mut held = Vec::new();
+    while held.len() < 8 {
+        match client.reserve_simulation_gas() {
+            Ok(reservation) => held.push(reservation.expect("the simulation gas limit is on")),
+            Err(_) => break,
+        }
+    }
+    held.len()
+}
+
+#[tokio::test]
+async fn a_test_epoch_change_gives_the_simulation_gas_limit_the_new_computation_limit() {
+    let state = build_authority_with_simulation_burst_gas(4 * computation_limit()).await;
+    assert_eq!(count_held_simulation_gas_reservations(&state, 1), 4);
+
+    let mut next_protocol_config = state.epoch_store_for_testing().protocol_config().clone();
+    next_protocol_config.set_max_gas_computation_bucket_for_testing(
+        2 * next_protocol_config.max_gas_computation_bucket(),
+    );
+    state
+        .reconfigure_for_testing_with_protocol_config(next_protocol_config)
+        .await;
+
+    assert_eq!(count_held_simulation_gas_reservations(&state, 2), 2);
+}
+
+#[tokio::test]
+async fn an_epoch_change_gives_the_simulation_gas_limit_the_new_computation_limit() {
+    use iota_config::node::ExpensiveSafetyCheckConfig;
+
+    use crate::global_state_hasher::GlobalStateHasher;
+
+    let state = build_authority_with_simulation_burst_gas(4 * computation_limit()).await;
+    assert_eq!(count_held_simulation_gas_reservations(&state, 1), 4);
+
+    let epoch_store = state.epoch_store_for_testing().clone();
+    // The epoch change checks that every transaction it executed is in a
+    // checkpoint, so the genesis transactions are finalized first.
+    let checkpoint_store = state.get_checkpoint_store();
+    let genesis_checkpoint = checkpoint_store
+        .get_checkpoint_by_sequence_number(0)
+        .unwrap()
+        .expect("the builder inserted the genesis checkpoint");
+    let genesis_transactions = checkpoint_store
+        .get_checkpoint_contents(&genesis_checkpoint.contents_digest)
+        .unwrap()
+        .expect("the builder inserted the genesis checkpoint contents")
+        .iter()
+        .map(|digests| digests.transaction)
+        .collect::<Vec<_>>();
+    epoch_store
+        .handle_finalized_checkpoint(genesis_checkpoint.data(), &genesis_transactions)
+        .unwrap();
+    let mut next_protocol_config = epoch_store.protocol_config().clone();
+    next_protocol_config.set_max_gas_computation_bucket_for_testing(
+        2 * next_protocol_config.max_gas_computation_bucket(),
+    );
+    let _next_protocol_config =
+        ProtocolConfig::apply_overrides_for_testing(move |_, _| next_protocol_config.clone());
+    let next_committee = Committee::new(
+        epoch_store.epoch() + 1,
+        epoch_store
+            .committee()
+            .voting_rights
+            .iter()
+            .cloned()
+            .collect(),
+    );
+    let state_hasher = Arc::new(GlobalStateHasher::new_for_tests(
+        state.get_global_state_hash_store().clone(),
+    ));
+    state
+        .reconfigure(
+            &epoch_store,
+            SupportedProtocolVersions::SYSTEM_DEFAULT,
+            next_committee,
+            epoch_store
+                .epoch_start_config()
+                .new_at_next_epoch_for_testing(),
+            state_hasher,
+            // The state check needs the root state hash that the end of epoch
+            // computes, and this epoch ends without checkpoints.
+            &ExpensiveSafetyCheckConfig::new_disable_all(),
+            0,
+            0,
+        )
+        .await
+        .expect("the epoch changes");
+
+    assert_eq!(count_held_simulation_gas_reservations(&state, 2), 2);
+}
+
+/// The simulation `burst-gas` in force that the admin API reports.
+fn simulation_burst_gas_in_force(state: &AuthorityState) -> Option<u64> {
+    state
+        .traffic_controller
+        .as_ref()
+        .expect("the policy config is set")
+        .get_current_state()
+        .simulation_burst_gas
+}
+
+/// A node whose `burst-gas` is below the computation limit of one
+/// transaction starts, and uses the limit as `burst-gas`.
+#[tokio::test]
+async fn a_burst_below_the_computation_limit_is_raised_to_it_at_start() {
+    let state = build_authority_with_simulation_burst_gas(computation_limit() - 1).await;
+    assert_eq!(
+        simulation_burst_gas_in_force(&state),
+        Some(computation_limit())
+    );
+    assert_eq!(count_held_simulation_gas_reservations(&state, 1), 1);
+}
+
+#[tokio::test]
+async fn a_burst_equal_to_the_computation_limit_is_kept_at_start() {
+    let state = build_authority_with_simulation_burst_gas(computation_limit()).await;
+    assert_eq!(
+        simulation_burst_gas_in_force(&state),
+        Some(computation_limit())
+    );
+    assert_eq!(count_held_simulation_gas_reservations(&state, 1), 1);
+}
+
+/// An epoch change that raises the computation limit above `burst-gas`
+/// raises the `burst-gas` in force to it. A later epoch change that lowers
+/// the limit again brings the configured `burst-gas` back.
+#[tokio::test]
+async fn an_epoch_change_above_burst_gas_raises_the_burst_gas_in_force() {
+    let state = build_authority_with_simulation_burst_gas(2 * computation_limit()).await;
+    let mut next_protocol_config = state.epoch_store_for_testing().protocol_config().clone();
+    next_protocol_config.set_max_gas_computation_bucket_for_testing(3 * computation_limit());
+    state
+        .reconfigure_for_testing_with_protocol_config(next_protocol_config.clone())
+        .await;
+    assert_eq!(
+        simulation_burst_gas_in_force(&state),
+        Some(3 * computation_limit())
+    );
+    assert_eq!(count_held_simulation_gas_reservations(&state, 1), 1);
+
+    next_protocol_config.set_max_gas_computation_bucket_for_testing(computation_limit());
+    state
+        .reconfigure_for_testing_with_protocol_config(next_protocol_config)
+        .await;
+    assert_eq!(
+        simulation_burst_gas_in_force(&state),
+        Some(2 * computation_limit())
+    );
+    assert_eq!(count_held_simulation_gas_reservations(&state, 2), 2);
+}
+
+/// A validator serves no simulations, so its admin API refuses the
+/// simulation gas settings, and applies nothing of such a request. Its other
+/// settings stay open to change.
+#[tokio::test]
+async fn the_admin_api_of_a_validator_refuses_the_simulation_gas_settings() {
+    use iota_types::traffic_control::{PolicyConfig, TrafficControlReconfigParams};
+
+    let state = TestAuthorityBuilder::new()
+        .with_policy_config(PolicyConfig {
+            dry_run: false,
+            ..Default::default()
+        })
+        .build()
+        .await;
+    assert!(state.config.is_validator());
+    // The first request is one that a fullnode accepts: it turns the limit on.
+    for params in [
+        TrafficControlReconfigParams {
+            simulation_gas_per_sec: Some(1),
+            simulation_burst_gas: Some(computation_limit()),
+            dry_run: Some(true),
+            ..Default::default()
+        },
+        TrafficControlReconfigParams {
+            simulation_burst_gas: Some(computation_limit()),
+            ..Default::default()
+        },
+        TrafficControlReconfigParams {
+            simulation_gas_per_sec: Some(1),
+            ..Default::default()
+        },
+    ] {
+        let err = state
+            .reconfigure_traffic_control(params)
+            .await
+            .expect_err("a validator serves no simulations");
+        assert!(
+            matches!(err, IotaError::InvalidAdminRequest(ref message) if message.contains("validators serve no simulations")),
+            "{err:?}"
+        );
+    }
+    let current = state
+        .traffic_controller
+        .as_ref()
+        .expect("the policy config is set")
+        .get_current_state();
+    assert_eq!(current.simulation_gas_per_sec, None);
+    assert_eq!(current.simulation_burst_gas, None);
+    assert_eq!(current.dry_run, Some(false));
+
+    let current = state
+        .reconfigure_traffic_control(TrafficControlReconfigParams {
+            dry_run: Some(true),
+            ..Default::default()
+        })
+        .await
+        .expect("a validator takes its other settings");
+    assert_eq!(current.dry_run, Some(true));
+}
+
 // Tests using a dynamic field that is newer than the parent in dev inspect/dry
 // run results in not being able to access the dynamic field object
 #[tokio::test]

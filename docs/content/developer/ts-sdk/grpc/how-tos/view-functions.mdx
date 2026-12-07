@@ -77,10 +77,11 @@ const { body } = await client.viewFunctionCall({
 
 ## Handle failures
 
-There are two ways a view call can go wrong, and they look different:
+There are three ways a view call can go wrong, and they look different:
 
 - **The function ran and aborted.** The call itself succeeds, and `decodeViewOutputs` returns an `executionError` describing the abort.
 - **The node refused to run it.** `viewFunctionCall` throws a `ServerError` with code `NotFound` if the package does not exist, and `InvalidArgument` if the module or function does not exist, the function is not marked `#[view]`, or an argument does not fit.
+- **The node limits your calls.** `viewFunctionCall` throws a `ServerError` with code `ResourceExhausted` when your simulations used up the gas that the node gives one client, and a `TransportError` with code `ResourceExhausted` when the node refuses all your calls for a while. See [Limits of the node](../errors.mdx#limits-of-the-node).
 
 For example, `auction::bid_at` reads a bid by index, so asking for a bid that does not exist aborts:
 

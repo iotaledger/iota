@@ -2646,6 +2646,16 @@ impl AuthorityState {
         &self,
         params: TrafficControlReconfigParams,
     ) -> Result<TrafficControlReconfigParams, IotaError> {
+        // The same rule as `NodeConfig::validate` for the config file.
+        if self.config.is_validator()
+            && (params.simulation_gas_per_sec.is_some() || params.simulation_burst_gas.is_some())
+        {
+            return Err(IotaError::InvalidAdminRequest(
+                "`simulation_gas_per_sec` or `simulation_burst_gas` is set, but validators serve \
+                 no simulations; set the simulation gas limit on a fullnode"
+                    .to_string(),
+            ));
+        }
         if let Some(traffic_controller) = self.traffic_controller.as_ref() {
             traffic_controller.admin_reconfigure(params)
         } else {
@@ -3821,10 +3831,12 @@ impl AuthorityState {
         let traffic_controller_metrics =
             Arc::new(TrafficControllerMetrics::new(prometheus_registry));
         let traffic_controller = policy_config.map(|policy_config| {
-            Arc::new(TrafficController::init(
-                policy_config,
-                traffic_controller_metrics,
-            ))
+            let traffic_controller =
+                TrafficController::init(policy_config, traffic_controller_metrics);
+            traffic_controller.set_max_simulation_computation(
+                epoch_store.protocol_config().max_gas_computation_bucket(),
+            );
+            Arc::new(traffic_controller)
         });
         let attestation_semaphore =
             AttestationSemaphore::new(&config.authority_overload_config, &metrics);
@@ -4643,6 +4655,7 @@ impl AuthorityState {
                 tm.reconfigure(new_epoch);
             }
         }
+        self.set_simulation_computation_limit(&new_epoch_store);
         self.epoch_store.store(new_epoch_store);
         epoch_store.epoch_terminated().await;
         *execution_lock = new_epoch;
@@ -6916,8 +6929,19 @@ impl AuthorityState {
             expensive_safety_check_config,
             epoch_last_checkpoint,
         )?;
+        self.set_simulation_computation_limit(&new_epoch_store);
         self.epoch_store.store(new_epoch_store.clone());
         Ok(new_epoch_store)
+    }
+
+    /// Gives the simulation gas limit the computation limit of one
+    /// transaction of `epoch_store`, before the node starts the epoch.
+    fn set_simulation_computation_limit(&self, epoch_store: &AuthorityPerEpochStore) {
+        if let Some(traffic_controller) = &self.traffic_controller {
+            traffic_controller.set_max_simulation_computation(
+                epoch_store.protocol_config().max_gas_computation_bucket(),
+            );
+        }
     }
 
     /// Resolves the account's `AuthenticatorFunctionRef` on the execution path,

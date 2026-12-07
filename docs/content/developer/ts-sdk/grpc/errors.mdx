@@ -54,6 +54,7 @@ import { Code } from '@connectrpc/connect';
 | `FailedPrecondition` | Objects or changes were asked for on a transaction whose objects the node has pruned, or the node runs without gRPC indexes |
 | `InvalidArgument`  | An invalid signature, a view call to a function that is not a view, or a read mask path the node does not know |
 | `Unavailable`      | The node is unreachable, or `getHealth` found its latest checkpoint too old                               |
+| `ResourceExhausted` | The node limits each client, and refused the call or a simulation for now. See [Limits of the node](#limits-of-the-node) |
 | `Canceled`         | The call's `signal` was aborted                                                                           |
 
 ## Handle errors
@@ -85,3 +86,12 @@ try {
 ```
 
 Some failures do not throw at all. A transaction that executes but fails comes back with a `Failed` status in its effects, and a view function that aborts comes back with an `executionError`. See [Simulate and Execute Transactions](how-tos/transactions.mdx) and [Call Move View Functions](how-tos/view-functions.mdx).
+
+## Limits of the node
+
+A node can limit how much each client asks of it. The node counts by IP address, so all callers behind one address share these limits. It refuses in two forms:
+
+- **The whole call.** The call throws a `TransportError` with code `ResourceExhausted` and the detail `Too many requests`. The node refuses every call of your client for a while: the client sent too many requests or caused too many errors. Back off: wait before you retry, and wait longer after each new refusal. A refusal by a rule of the operator does not end when you wait.
+- **One simulation.** A slot of `simulateTransactions` or `viewFunctionCalls` holds a `ServerError` with code `ResourceExhausted`, and `simulateTransaction` and `viewFunctionCall` throw it. Its detail says when to retry, such as `too many simulations, retry in 5s, or earlier if your other simulations are still running`. The node still serves the other items of the batch and the other calls of your client. Wait the time that the detail gives. The node also sends this time in a `RetryInfo` detail, but `ServerError` does not keep it, so read the time from `detail`.
+
+All simulations of one client share one gas balance, also when they run at the same time. While a simulation runs, it holds the gas of a whole transaction. When it ends, it gives back what it did not use. So many simulations at once can be refused, although each one uses little gas. Run fewer of them at once, or retry when your other simulations end.

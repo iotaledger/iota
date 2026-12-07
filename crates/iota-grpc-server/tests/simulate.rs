@@ -3,7 +3,8 @@
 
 //! Tests that the gRPC server runs simulations off the threads that serve
 //! requests, and that it does not start a queued simulation whose request
-//! ended.
+//! ended. Also tests the simulation gas limit: a client over it is refused
+//! with a retry time, and a simulation gets back the gas it did not use.
 
 // Not under the simulator: it runs blocking tasks on its one thread and cannot
 // build a runtime of its own, and these tests need both.
@@ -13,6 +14,7 @@ mod common;
 
 use std::{
     collections::BTreeMap,
+    net::{IpAddr, Ipv4Addr},
     sync::{
         Arc, Mutex, Once,
         atomic::{AtomicBool, Ordering},
@@ -24,29 +26,44 @@ use std::{
 
 use common::{
     GatedExecutor, MockGrpcStateReader, SIMULATE_TRANSACTIONS_PATH, VIEW_FUNCTION_CALLS_PATH,
-    call_with_grpc_timeout, reader_with_view_function, simulate_request, start_test_server_with,
+    call_with_grpc_timeout, create_test_transaction, reader_with_view_function, simulate_request,
+    start_test_server_with, start_test_server_with_traffic_controller,
 };
 use iota_grpc_server::GrpcServerHandle;
-use iota_grpc_types::v1::transaction_execution_service::{
-    ViewFunctionCallItem, ViewFunctionCallsRequest, simulate_transaction_result,
-    transaction_execution_service_client::TransactionExecutionServiceClient,
-    view_function_call_result,
+use iota_grpc_types::{
+    google::rpc::{RetryInfo, Status as StatusProto},
+    v1::{
+        ledger_service::{GetServiceInfoRequest, ledger_service_client::LedgerServiceClient},
+        transaction_execution_service::{
+            SimulateTransactionsResponse, ViewFunctionCallItem, ViewFunctionCallsRequest,
+            simulate_transaction_result,
+            transaction_execution_service_client::TransactionExecutionServiceClient,
+            view_function_call_result,
+        },
+    },
 };
-use iota_sdk_types::{Transaction, TransactionDigest};
+use iota_sdk_types::{Address, GasPayment, Transaction, TransactionDigest, TransactionEffects};
+use iota_traffic_controller::TrafficController;
 use iota_types::{
+    effects::TestEffectsBuilder,
     error::{IotaError, UserInputError},
     messages_checkpoint::CheckpointSequenceNumber,
     quorum_driver_types::{
         ExecuteTransactionRequestV1, ExecuteTransactionResponseV1, QuorumDriverError,
     },
+    traffic_control::{ClientIdSource, PolicyConfig, PolicyType, SimulationGasLimitConfig, Weight},
     transaction_executor::{SimulateTransactionResult, TransactionExecutor, VmChecks},
 };
 use tonic::{Code, transport::Channel};
 use tracing_subscriber::{Registry, registry::LookupSpan};
 
-/// A `TransactionExecutor` that records the thread each simulation runs on
-/// and the names of the spans open around it, and fails the simulation.
+/// A `TransactionExecutor` that records the thread each simulation runs on and
+/// the names of the spans open around it. A simulation fails, or with
+/// `computation_cost` set succeeds at that cost, a storage cost of
+/// [`STORAGE_COST`], and `gas_price`.
 struct SimulationExecutor {
+    computation_cost: Option<u64>,
+    gas_price: u64,
     threads: Mutex<Vec<ThreadId>>,
     span_names: Mutex<Vec<Vec<&'static str>>>,
 }
@@ -54,8 +71,18 @@ struct SimulationExecutor {
 impl SimulationExecutor {
     fn new() -> Self {
         Self {
+            computation_cost: None,
+            gas_price: 1,
             threads: Mutex::default(),
             span_names: Mutex::default(),
+        }
+    }
+
+    fn costing(computation_cost: u64, gas_price: u64) -> Self {
+        Self {
+            computation_cost: Some(computation_cost),
+            gas_price,
+            ..Self::new()
         }
     }
 }
@@ -81,7 +108,31 @@ impl TransactionExecutor for SimulationExecutor {
             .unwrap()
             .push(std::thread::current().id());
         self.span_names.lock().unwrap().push(open_span_names());
-        Err(IotaError::Unknown("test simulations fail".to_string()))
+        let computation_cost = self
+            .computation_cost
+            .ok_or_else(|| IotaError::Unknown("test simulations fail".to_string()))?;
+        let (_digest, transaction, _effects) = create_test_transaction();
+        let mut effects = TestEffectsBuilder::new(transaction.data()).build();
+        let TransactionEffects::V1(effects_v1) = &mut effects else {
+            unreachable!("the test effects are V1")
+        };
+        effects_v1.gas_cost_summary.computation_cost = computation_cost;
+        effects_v1.gas_cost_summary.storage_cost = STORAGE_COST;
+        Ok(SimulateTransactionResult {
+            effects,
+            events: None,
+            input_objects: BTreeMap::new(),
+            output_objects: BTreeMap::new(),
+            execution_result: Ok(vec![]),
+            mock_gas_id: None,
+            suggested_gas_price: None,
+            gas_data: GasPayment {
+                objects: vec![],
+                owner: Address::ZERO,
+                price: self.gas_price,
+                budget: computation_cost,
+            },
+        })
     }
 
     async fn wait_for_checkpoint_inclusion(
@@ -223,6 +274,33 @@ async fn connect_with_reader(
     (handle, client)
 }
 
+/// Like [`connect`], with a traffic controller that blocks a client on its
+/// first client error, the given simulation gas limit and a computation
+/// limit of [`MAX_COMPUTATION`] for one transaction.
+async fn start_server_with_gas_limit_and_connect(
+    executor: Arc<dyn TransactionExecutor>,
+    simulation_gas_limit: Option<SimulationGasLimitConfig>,
+) -> (GrpcServerHandle, TransactionExecutionServiceClient<Channel>) {
+    let traffic_controller = Arc::new(TrafficController::init_for_test(PolicyConfig {
+        connection_blocklist_ttl_sec: 120,
+        error_policy_type: PolicyType::TestNConnIP(1),
+        spam_sample_rate: Weight::one(),
+        dry_run: false,
+        simulation_gas_limit,
+        ..Default::default()
+    }));
+    traffic_controller.set_max_simulation_computation(MAX_COMPUTATION);
+    let (handle, _reader) = start_test_server_with_traffic_controller(
+        Arc::new(MockGrpcStateReader::default()),
+        traffic_controller,
+        Some(executor),
+        ClientIdSource::SocketAddr,
+    )
+    .await;
+    let client = connect_client(&handle).await;
+    (handle, client)
+}
+
 /// Connects a client to the server of `handle`.
 async fn connect_client(handle: &GrpcServerHandle) -> TransactionExecutionServiceClient<Channel> {
     let channel = Channel::from_shared(format!("http://{}", handle.address()))
@@ -233,13 +311,25 @@ async fn connect_client(handle: &GrpcServerHandle) -> TransactionExecutionServic
     TransactionExecutionServiceClient::new(channel)
 }
 
+/// The computation limit of one transaction in these tests, in gas units.
+const MAX_COMPUTATION: u64 = 1_000;
+
+/// The storage cost of a simulation that succeeds in these tests. The node
+/// charges no storage; a charge of it would use up a balance much sooner.
+const STORAGE_COST: u64 = 10 * MAX_COMPUTATION;
+
 /// The status codes of the items of a simulation batch.
 async fn simulate(
     client: &mut TransactionExecutionServiceClient<Channel>,
     n: usize,
 ) -> Result<Vec<Code>, tonic::Status> {
     let response = client.simulate_transactions(simulate_request(n)).await?;
-    Ok(response
+    Ok(item_codes(response))
+}
+
+/// The status codes of the items of the answer to a simulation batch.
+fn item_codes(response: tonic::Response<SimulateTransactionsResponse>) -> Vec<Code> {
+    response
         .into_inner()
         .transaction_results
         .into_iter()
@@ -247,7 +337,29 @@ async fn simulate(
             Some(simulate_transaction_result::Result::Error(error)) => Code::from(error.code),
             _ => Code::Ok,
         })
-        .collect())
+        .collect()
+}
+
+/// Simulates one transaction that the server refuses, and returns the status
+/// of the refusal.
+async fn simulate_one_and_get_refusal(
+    client: &mut TransactionExecutionServiceClient<Channel>,
+) -> StatusProto {
+    let response = client
+        .simulate_transactions(simulate_request(1))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(simulate_transaction_result::Result::Error(error)) = response
+        .transaction_results
+        .into_iter()
+        .next()
+        .unwrap()
+        .result
+    else {
+        panic!("the simulation is refused");
+    };
+    error
 }
 
 /// On a runtime with a single thread, a simulation that ran on the thread
@@ -450,5 +562,219 @@ fn a_queued_view_function_call_whose_request_ended_does_not_start() {
         reader,
         VIEW_FUNCTION_CALLS_PATH,
         &request,
+    );
+}
+
+/// A simulation whose request ends while it waits for a thread of the
+/// blocking pool gives its gas back at once, before a thread takes its task.
+///
+/// The runtime has one thread, so the server drops the handler of the ended
+/// request before the client reads the answer. The `grpc-timeout` gives the
+/// handler 500 ms to queue its simulation: nothing outside the server tells
+/// when a task waits in the queue of the pool.
+#[test]
+fn a_queued_simulation_whose_request_ended_gives_its_gas_back_at_once() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // The balance holds two reservations.
+        let traffic_controller = Arc::new(TrafficController::init_for_test(PolicyConfig {
+            simulation_gas_limit: Some(SimulationGasLimitConfig {
+                gas_per_sec: 1,
+                burst_gas: 2 * MAX_COMPUTATION,
+            }),
+            dry_run: false,
+            ..Default::default()
+        }));
+        traffic_controller.set_max_simulation_computation(MAX_COMPUTATION);
+        let (open_gate, gate) = mpsc::channel();
+        let executor = Arc::new(GatedExecutor::new(0, gate));
+        let (handle, _reader) = start_test_server_with_traffic_controller(
+            Arc::new(MockGrpcStateReader::default()),
+            traffic_controller.clone(),
+            Some(executor.clone()),
+            ClientIdSource::SocketAddr,
+        )
+        .await;
+        let mut client = connect_client(&handle).await;
+        let holding_the_thread = tokio::spawn(async move { simulate(&mut client, 1).await });
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            executor.waiting_simulation_started.notified(),
+        )
+        .await
+        .expect("the simulation that takes the only thread of the pool must start");
+
+        assert_eq!(
+            call_with_grpc_timeout(
+                handle.address(),
+                SIMULATE_TRANSACTIONS_PATH,
+                &simulate_request(1),
+                Duration::from_millis(500)
+            )
+            .await,
+            Code::DeadlineExceeded
+        );
+        let same_client = traffic_controller
+            .check(&Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), &None)
+            .expect("the traffic controller serves the client");
+        assert!(
+            matches!(same_client.reserve_simulation_gas(), Ok(Some(_))),
+            "the queued simulation of the ended request still holds its gas"
+        );
+
+        open_gate.send(()).unwrap();
+        assert_eq!(holding_the_thread.await.unwrap().unwrap(), [Code::Internal]);
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        assert_eq!(executor.simulations.load(Ordering::Relaxed), 1);
+    });
+}
+
+/// A batch whose first items use up the client's gas balance has the later
+/// items refused, without an error weight, and the client's other requests
+/// are still served.
+#[tokio::test]
+async fn simulations_over_the_gas_limit_are_refused() {
+    // Each simulation reserves 1_000 and is charged 4_000 / 10 = 400 of it,
+    // so after three of them 800 of the 2_000 are left. A charge of the
+    // storage cost too would take the whole 1_000 each time.
+    let executor = Arc::new(SimulationExecutor::costing(4_000, 10));
+    let (handle, mut client) = start_server_with_gas_limit_and_connect(
+        executor,
+        Some(SimulationGasLimitConfig {
+            gas_per_sec: 1,
+            burst_gas: 2_000,
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        simulate(&mut client, 5).await.unwrap(),
+        [
+            Code::Ok,
+            Code::Ok,
+            Code::Ok,
+            Code::ResourceExhausted,
+            Code::ResourceExhausted
+        ]
+    );
+    let refusal = simulate_one_and_get_refusal(&mut client).await;
+    assert_eq!(Code::from(refusal.code), Code::ResourceExhausted);
+    let retry_secs: i64 = refusal
+        .message
+        .strip_prefix("too many simulations, retry in ")
+        .and_then(|rest| {
+            rest.strip_suffix("s, or earlier if your other simulations are still running")
+        })
+        .and_then(|secs| secs.parse().ok())
+        .unwrap_or_else(|| panic!("no retry time in {:?}", refusal.message));
+    // The client can read the same retry time without parsing the message.
+    assert_eq!(refusal.details.len(), 1);
+    let retry_info = refusal.details[0]
+        .to_msg::<RetryInfo>()
+        .expect("the detail is a RetryInfo");
+    assert_eq!(
+        retry_info.retry_delay.map(|delay| delay.seconds),
+        Some(retry_secs)
+    );
+
+    // The error policy blocks the client on its first client error, so the
+    // refusals must not have counted as one.
+    let mut ledger = LedgerServiceClient::new(
+        Channel::from_shared(format!("http://{}", handle.address()))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap(),
+    );
+    // The mock store has no checkpoints to report, so the handler answers
+    // with an internal error rather than the refusal of a blocked client.
+    let status = ledger
+        .get_service_info(GetServiceInfoRequest::default())
+        .await
+        .expect_err("the mock store has no checkpoints");
+    assert_eq!(status.code(), Code::Internal, "{status:?}");
+}
+
+/// The policies charge nobody for a request whose client IP the node cannot
+/// resolve, so the gas limit does not either: such requests are served past
+/// any balance, and are charged nothing, also after the balance of a client
+/// that the node resolves is used up.
+#[tokio::test]
+async fn a_client_with_no_resolved_address_has_no_simulation_gas_limit() {
+    // Each simulation is charged the whole balance of its client.
+    let executor = Arc::new(SimulationExecutor::costing(10 * MAX_COMPUTATION, 10));
+    let traffic_controller = Arc::new(TrafficController::init_for_test(PolicyConfig {
+        simulation_gas_limit: Some(SimulationGasLimitConfig {
+            gas_per_sec: 1,
+            burst_gas: MAX_COMPUTATION,
+        }),
+        dry_run: false,
+        ..Default::default()
+    }));
+    traffic_controller.set_max_simulation_computation(MAX_COMPUTATION);
+    let (handle, _reader) = start_test_server_with_traffic_controller(
+        Arc::new(MockGrpcStateReader::default()),
+        traffic_controller,
+        Some(executor.clone()),
+        ClientIdSource::XForwardedFor(1),
+    )
+    .await;
+    let mut client = connect_client(&handle).await;
+
+    let mut named = tonic::Request::new(simulate_request(3));
+    named
+        .metadata_mut()
+        .insert("x-forwarded-for", "198.51.100.7".parse().unwrap());
+    assert_eq!(
+        item_codes(client.simulate_transactions(named).await.unwrap()),
+        [Code::Ok, Code::ResourceExhausted, Code::ResourceExhausted]
+    );
+    // Without the header the node resolves no client.
+    assert_eq!(
+        simulate(&mut client, 3).await.unwrap(),
+        [Code::Ok, Code::Ok, Code::Ok]
+    );
+    assert_eq!(executor.threads.lock().unwrap().len(), 4);
+}
+
+/// A simulation that panics gives back the gas it reserved, and the server
+/// goes on to serve the client.
+#[tokio::test]
+async fn a_panicking_simulation_gives_its_gas_back() {
+    // The balance holds one reservation, so a simulation that kept its gas
+    // after its panic would have the next one refused for gas.
+    let (_handle, mut client) = start_server_with_gas_limit_and_connect(
+        Arc::new(PanickingExecutor),
+        Some(SimulationGasLimitConfig {
+            gas_per_sec: 1,
+            burst_gas: MAX_COMPUTATION,
+        }),
+    )
+    .await;
+    assert_eq!(
+        simulate(&mut client, 3).await.unwrap(),
+        [Code::Internal, Code::Internal, Code::Internal]
+    );
+    assert_eq!(simulate(&mut client, 1).await.unwrap(), [Code::Internal]);
+}
+
+#[tokio::test]
+async fn a_failed_simulation_gives_its_gas_back() {
+    let executor = Arc::new(SimulationExecutor::new());
+    let (_handle, mut client) = start_server_with_gas_limit_and_connect(
+        executor,
+        Some(SimulationGasLimitConfig {
+            gas_per_sec: 1,
+            burst_gas: MAX_COMPUTATION,
+        }),
+    )
+    .await;
+    assert_eq!(
+        simulate(&mut client, 3).await.unwrap(),
+        [Code::Internal, Code::Internal, Code::Internal]
     );
 }

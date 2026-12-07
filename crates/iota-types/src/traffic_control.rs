@@ -61,13 +61,22 @@ pub enum ClientIdSource {
     XForwardedFor(usize),
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct TrafficControlReconfigParams {
     pub error_threshold: Option<u64>,
     pub spam_threshold: Option<u64>,
     pub dry_run: Option<bool>,
     pub connection_blocklist_ttl_sec: Option<u64>,
     pub proxy_blocklist_ttl_sec: Option<u64>,
+    /// Sets `gas-per-sec` of the simulation gas limit. Turning the limit on
+    /// takes this and `simulation_burst_gas` together. Refused on a
+    /// validator, which serves no simulations.
+    pub simulation_gas_per_sec: Option<u64>,
+    /// Sets `burst-gas` of the simulation gas limit. Refused when it is below
+    /// the computation limit of one transaction in force, and on a validator.
+    /// In an answer, the `burst-gas` in force: the computation limit of one
+    /// transaction when the configured value is lower.
+    pub simulation_burst_gas: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -191,6 +200,26 @@ pub enum PolicyType {
     /// tests that do not expect request errors in order to verify that the
     /// error policy is not invoked
     TestPanicOnInvocation,
+}
+
+/// The gas each client may spend on simulations, the gRPC
+/// `SimulateTransactions` and `ViewFunctionCalls`, which run transactions for
+/// free. Each client has a gas balance that refills by `gas-per-sec` up to
+/// `burst-gas`. A simulation reserves the computation limit of one transaction
+/// (`max_gas_computation_bucket` of the protocol in force). It is refused
+/// while the balance of its client is below that amount. The client's other
+/// requests are still served. Both values are in gas units and must be above
+/// 0. `burst-gas` must be at least the computation limit of one transaction.
+/// If it is lower at node start or after an epoch change, the node uses the
+/// limit as `burst-gas` and logs an error. The admin API refuses a lower
+/// `burst-gas`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct SimulationGasLimitConfig {
+    /// How much gas a client's balance refills by each second.
+    pub gas_per_sec: u64,
+    /// The largest balance a client can save up.
+    pub burst_gas: u64,
 }
 
 /// What an access rule does with the clients it matches.
@@ -339,6 +368,11 @@ pub struct PolicyConfig {
     /// and what it does with every other client.
     #[serde(default, skip_serializing_if = "AccessRules::is_default")]
     pub access_rules: AccessRules,
+    /// The gas each client may spend on simulations. Absent, simulations have
+    /// no gas limit. A validator serves no simulations, so a validator config
+    /// that sets it fails to load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulation_gas_limit: Option<SimulationGasLimitConfig>,
     /// How many leading bits of an IPv6 address identify a client, from 32 to
     /// 128. The node cannot see how long a client's own network prefix is, so
     /// it assumes this length for every IPv6 client: the policies count, and
@@ -362,6 +396,7 @@ impl Default for PolicyConfig {
             dry_run: default_dry_run(),
             allow_list: None,
             access_rules: AccessRules::default(),
+            simulation_gas_limit: None,
             ipv6_prefix_len: default_ipv6_prefix_len(),
         }
     }
@@ -457,6 +492,43 @@ mod tests {
         let config: super::PolicyConfig = serde_json::from_str(r#"{"allow-list": null}"#).unwrap();
         assert_eq!(config.allow_list, None);
         assert!(config.access_rules.is_default());
+    }
+
+    /// The names that the operator docs use for the simulation gas limit.
+    #[test]
+    fn a_simulation_gas_limit_loads_from_its_config_names() {
+        let config: super::PolicyConfig = serde_json::from_str(
+            r#"{"simulation-gas-limit": {"gas-per-sec": 1000000, "burst-gas": 20000000}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.simulation_gas_limit,
+            Some(super::SimulationGasLimitConfig {
+                gas_per_sec: 1_000_000,
+                burst_gas: 20_000_000,
+            })
+        );
+        let config: super::PolicyConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.simulation_gas_limit, None);
+    }
+
+    /// A key of `simulation-gas-limit` that the node does not know loads and
+    /// changes nothing, as in the rest of the node config.
+    #[test]
+    fn an_unknown_simulation_gas_limit_key_loads_and_changes_nothing() {
+        let config: super::PolicyConfig = serde_json::from_str(
+            r#"{"simulation-gas-limit": {
+                "gas-per-sec": 1000000, "burst-gas": 20000000, "max-simulations": 4
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.simulation_gas_limit,
+            Some(super::SimulationGasLimitConfig {
+                gas_per_sec: 1_000_000,
+                burst_gas: 20_000_000,
+            })
+        );
     }
 
     /// Unlike any other key of `policy-config`, an unknown key of
