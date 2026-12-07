@@ -11,7 +11,10 @@ mod common;
 
 use std::{collections::HashMap, sync::Arc};
 
-use common::{MockGrpcStateReader, connect_state_client, owner_proto, start_test_server};
+use common::{
+    MockGrpcStateReader, connect_state_client, make_coin_mock, make_gas_coin, make_owned_entry,
+    owner_proto, start_test_server,
+};
 use iota_grpc_types::{
     field::FieldMaskUtil,
     v1::state_service::{
@@ -24,7 +27,6 @@ use iota_sdk_types::{
 use iota_types::{
     gas_coin::GasCoin,
     object::{MoveStructExt, OBJECT_START_VERSION, Object},
-    storage::{AccountOwnedObjectInfo, OwnedObjectCursor},
 };
 use prost_types::FieldMask;
 use tonic::transport::Channel;
@@ -32,23 +34,6 @@ use tonic::transport::Channel;
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/// Create a gas-coin `Object` owned by `owner` with the given `object_id`.
-fn make_gas_coin(owner: Address, object_id: ObjectId, balance: u64) -> Object {
-    let contents = GasCoin::new(object_id, balance).to_bcs_bytes();
-    let move_struct = MoveStruct::new_from_execution_with_limit(
-        StructTag::new_gas_coin(),
-        OBJECT_START_VERSION,
-        contents,
-        256,
-    )
-    .unwrap();
-    Object::new_move(
-        move_struct,
-        Owner::Address(owner),
-        TransactionDigest::GENESIS_MARKER,
-    )
-}
 
 /// Create a large gas-coin `Object` with `padding` extra bytes in BCS.
 fn make_large_gas_coin(
@@ -71,32 +56,6 @@ fn make_large_gas_coin(
         Owner::Address(owner),
         TransactionDigest::GENESIS_MARKER,
     )
-}
-
-/// Build an `(AccountOwnedObjectInfo, OwnedObjectCursor)` entry for the
-/// mock, with the cursor sorted by `(type_id_hash, params_hash,
-/// inverted_balance, object_id)`.
-fn make_owned_entry(
-    owner: Address,
-    object_id: ObjectId,
-    object_type: MoveObjectType,
-    type_id_hash: u64,
-    params_hash: u64,
-    balance: Option<u64>,
-) -> (AccountOwnedObjectInfo, OwnedObjectCursor) {
-    let info = AccountOwnedObjectInfo {
-        owner,
-        object_id,
-        version: OBJECT_START_VERSION,
-        object_type,
-    };
-    let cursor = OwnedObjectCursor {
-        object_type_identifier: type_id_hash,
-        object_type_params: params_hash,
-        inverted_balance: balance.map(|b| !b),
-        object_id,
-    };
-    (info, cursor)
 }
 
 /// Paginate through `ListOwnedObjects` collecting all responses.
@@ -137,60 +96,6 @@ async fn paginate_all(
         "cursor did not advance: exceeded {} pages for {expected_count} items",
         expected_count + 2
     );
-}
-
-/// Set up a mock with `count` gas-coin objects for a single owner.
-fn make_coin_mock(owner: Address, count: usize) -> (MockGrpcStateReader, Vec<ObjectId>) {
-    let coin_type: MoveObjectType = StructTag::new_gas_coin().into();
-    let type_id_hash = 42u64; // arbitrary stable hash for Coin
-    let params_hash = 99u64; // arbitrary stable hash for <IOTA>
-
-    let mut ids: Vec<ObjectId> = (0..count).map(|_| ObjectId::random()).collect();
-    // Sort IDs so the owner-index key ordering is deterministic (same type
-    // hash → sorted by inverted_balance then object_id).
-    ids.sort();
-
-    let mut objects = HashMap::new();
-    let mut owned_objects = Vec::new();
-
-    for (i, &id) in ids.iter().enumerate() {
-        let balance = 1000 - i as u64; // descending balance → ascending inverted_balance
-        let obj = make_gas_coin(owner, id, balance);
-        objects.insert(id, obj);
-
-        owned_objects.push(make_owned_entry(
-            owner,
-            id,
-            coin_type.clone(),
-            type_id_hash,
-            params_hash,
-            Some(balance),
-        ));
-    }
-
-    // Sort owned_objects by owner-index key order (type_id, params,
-    // inv_balance, id).
-    owned_objects.sort_by(|(_, a), (_, b)| {
-        (
-            a.object_type_identifier,
-            a.object_type_params,
-            a.inverted_balance,
-            a.object_id,
-        )
-            .cmp(&(
-                b.object_type_identifier,
-                b.object_type_params,
-                b.inverted_balance,
-                b.object_id,
-            ))
-    });
-
-    let mock = MockGrpcStateReader {
-        objects,
-        owned_objects,
-        ..Default::default()
-    };
-    (mock, ids)
 }
 
 // ---------------------------------------------------------------------------
