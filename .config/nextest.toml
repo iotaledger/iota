@@ -51,13 +51,12 @@ or (package(iota-faucet) and test(test_insufficient_balance_will_retry_success))
 '''
 
 [[profile.default.overrides]]
-# Run `cargo run --example` from inside the test, which rebuilds part of the
-# workspace, so they need the whole runner.
+# Runs `cargo run --example` from inside the test, which rebuilds part of the
+# workspace, so it needs the whole runner.
 threads-required = "num-test-threads"
 slow-timeout = { period = "120s", terminate-after = 5 }
 filter = '''
-(package(iota-core) and test(test_format))
-or (package(iota-open-rpc) and test(test_json_rpc_spec))
+package(iota-open-rpc) and test(test_json_rpc_spec)
 '''
 
 # Flaky tests get more retries but the default timeout.

@@ -99,16 +99,13 @@ test-utils = ["dep:iota-swarm-config"]
 
 [dev-dependencies]
 # external dependencies
-clap.workspace = true
 criterion.workspace = true
 expect-test.workspace = true
 fs_extra.workspace = true
 more-asserts = "0.3.1"
 num-bigint = "0.4.4"
-pretty_assertions.workspace = true
 proptest.workspace = true
 rstest.workspace = true
-serde-reflection.workspace = true
 serde_yaml.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
@@ -127,11 +124,6 @@ test-fuzz.workspace = true
 
 [target.'cfg(msim)'.dev-dependencies]
 test-cluster.workspace = true
-
-[[example]]
-name = "generate-format"
-path = "src/generate_format.rs"
-test = false
 
 [[bench]]
 name = "verified_cert_cache_bench"

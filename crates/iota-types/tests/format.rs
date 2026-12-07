@@ -3,9 +3,8 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::BTreeMap, fs::File, io::Write};
+use std::collections::BTreeMap;
 
-use clap::*;
 use iota_sdk_crypto::{
     Signer as _, ed25519::Ed25519PrivateKey, secp256k1::Secp256k1PrivateKey,
     secp256r1::Secp256r1PrivateKey,
@@ -47,11 +46,10 @@ use iota_types::{
     transaction::{CallArg, TransactionAPI, TransactionEnvelope},
 };
 use move_core_types::{account_address::AccountAddress, language_storage::ModuleId};
-use pretty_assertions::assert_str_eq;
 use rand::{SeedableRng, rngs::StdRng};
 use roaring::RoaringBitmap;
 use serde_reflection::{ContainerFormat, Format, Registry, Result, Samples, Tracer, TracerConfig};
-use typed_store::TypedStoreError;
+use typed_store_error::TypedStoreError;
 
 /// Generate a type format registry for IOTA types
 ///
@@ -679,48 +677,9 @@ fn get_registry() -> Result<Registry> {
     Ok(registry)
 }
 
-#[derive(Debug, Parser, Clone, Copy, ValueEnum)]
-enum Action {
-    Print,
-    Test,
-    Record,
-}
-
-#[derive(Debug, Parser)]
-#[command(
-    name = "IOTA format generator",
-    about = "Trace serde (de)serialization to generate format descriptions for IOTA types"
-)]
-struct Options {
-    #[arg(value_enum, default_value = "Print", ignore_case = true)]
-    action: Action,
-}
-
-const FILE_PATH: &str = "iota-core/tests/staged/iota.yaml";
-
-fn main() {
-    let options = Options::parse();
-    let registry = match get_registry() {
-        Ok(registry) => registry,
-        Err(e) => {
-            eprintln!("Error generating registry: {}", e.explanation());
-            std::process::exit(1);
-        }
-    };
-    match options.action {
-        Action::Print => {
-            let content = serde_yaml::to_string(&registry).unwrap();
-            println!("{content}");
-        }
-        Action::Record => {
-            let content = serde_yaml::to_string(&registry).unwrap();
-            let mut f = File::create(FILE_PATH).unwrap();
-            writeln!(f, "{content}").unwrap();
-        }
-        Action::Test => {
-            let reference = std::fs::read_to_string(FILE_PATH).unwrap();
-            let content: String = serde_yaml::to_string(&registry).unwrap() + "\n";
-            assert_str_eq!(&reference, &content);
-        }
-    }
+#[test]
+fn test_format() {
+    let registry =
+        get_registry().unwrap_or_else(|e| panic!("error generating registry: {}", e.explanation()));
+    insta::assert_yaml_snapshot!("iota.yaml", registry);
 }
