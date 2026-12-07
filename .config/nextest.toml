@@ -41,12 +41,13 @@ filter = '''
 
 [[profile.default.overrides]]
 # Slow tests that fail on a busy runner, so they run alone, with only 1 retry
-# (like the default) but a longer timeout.
+# (like the default) but a longer timeout. They start last, so the runner
+# doesn't have to empty for them in the middle of the run.
 threads-required = "num-test-threads"
 slow-timeout = { period = "120s", terminate-after = 5 }
+priority = -100
 filter = '''
-(package(iota-core) and (test(ensure_no_tombstone_fragmentation_in_stack_frame_after_flush) or test(ensure_no_tombstone_fragmentation_in_stack_frame_with_ignore_tombstones)))
-or (package(iota-cost) and test(test_good_snapshot))
+(package(iota-cost) and test(test_good_snapshot))
 or (package(iota-faucet) and test(test_insufficient_balance_will_retry_success))
 '''
 
@@ -69,8 +70,10 @@ or (package(iota-network-stack) and test(ip6))
 [[profile.default.overrides]]
 # #[sim_test] tests that must run alone in the simulator. The `ci` profile
 # lets them share the runner, because there they pass at once
-# (IOTA_SKIP_SIMTESTS).
+# (IOTA_SKIP_SIMTESTS). They start last, so the runner doesn't have to empty
+# for them in the middle of the run.
 threads-required = "num-test-threads"
+priority = -100
 slow-timeout = { period = "120s", terminate-after = 5 }
 filter = '''
 (package(iota-network) and test(test_byzantine_peer_handling))
@@ -80,6 +83,7 @@ filter = '''
 # Flaky #[sim_test] tests that must run alone in the simulator; see above.
 threads-required = "num-test-threads"
 retries = 4
+priority = -100
 filter = '''
 (package(iota) and (test(test_faucet_batch) or test(test_faucet_batch_concurrent_requests)))
 or (package(iota-e2e-tests) and (test(test_reconfig_with_committee_change_stress_determinism) or test(test_full_node_sync_flood_determinism) or test(test_passive_reconfig_determinism) or test(test_hash_collections) or test(test_net_determinism) or test(test_apy)))
@@ -93,6 +97,7 @@ package(transaction-fuzzer)
 or (package(iota-framework-tests) and binary(move_tests))
 or (package(starfish-core) and (test(/^authority_node::tests::/) or test(/^commit_syncer::fast::tests::/)))
 or package(iota-graphql-e2e-tests)
+or package(starfish-simtests)
 '''
 
 # Custom profiles are layered on top of the default profile.
