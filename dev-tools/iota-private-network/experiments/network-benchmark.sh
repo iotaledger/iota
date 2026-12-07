@@ -44,10 +44,20 @@ while getopts "g:n:s:b:l:r:d:w:M:o:L:D:X:" opt; do
     L) LATENCY_FILE="$OPTARG" ;;
     D) DUMP_FILE="$OPTARG" ;;
     X) PROTECT_VALIDATORS="$OPTARG" ;;
-    *) echo "Usage: $0 [-n num_validators] [-s seed] [-b percent_block] [-l percent_packet_loss] [-r percent_restart] [-d restart_duration] [-w restart_timeout] [-M restart_mode(preserve-consensus|full-reset|simple-restart)] [-g geodistributed_bool] [-o logfile] [-L latency_matrix.tsv] [-D dump_matrix.tsv] [-X protected_validators]"; exit 1 ;;
+    *) echo "Usage: $0 [-n num_validators] [-s seed] [-b percent_block] [-l percent_packet_loss] [-r percent_restart] [-d restart_duration] [-w restart_timeout] [-M restart_mode(preserve-consensus|full-reset|simple-restart)] [-g geodistributed_bool] [-o logfile] [-L latency_matrix.tsv] [-D dump_matrix.tsv] [-X protected_validators (space-separated, e.g. '1 3')]"; exit 1 ;;
   esac
 done
 shift $((OPTIND-1))
+
+# IFS above has no space, so split -X explicitly.
+PROTECT_ARR=()
+IFS=' ' read -ra PROTECT_ARR <<< "$PROTECT_VALIDATORS"
+for p in ${PROTECT_ARR[@]+"${PROTECT_ARR[@]}"}; do
+  if ! [[ "$p" =~ ^[1-9][0-9]*$ ]] || (( p > NUMBER_VALIDATORS )); then
+    echo "-X: '$p' is not a validator number from 1 to $NUMBER_VALIDATORS" >&2
+    exit 1
+  fi
+done
 
 
 
@@ -577,14 +587,10 @@ restart_loop() {
 
   # Build the pool of candidate (0-based) indices, excluding any 1-based
   # validator numbers listed in PROTECT_VALIDATORS (via -X).
-  # The script sets IFS=$'\n\t' at the top, so unquoted `$PROTECT_VALIDATORS`
-  # would not split on spaces — read explicitly into an array with space IFS.
-  local protect_arr=()
-  IFS=' ' read -ra protect_arr <<< "$PROTECT_VALIDATORS"
   is_protected() {
     local idx=$1
     local p
-    for p in ${protect_arr[@]+"${protect_arr[@]}"}; do
+    for p in ${PROTECT_ARR[@]+"${PROTECT_ARR[@]}"}; do
       [ "$(( p - 1 ))" = "$idx" ] && return 0
     done
     return 1
