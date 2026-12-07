@@ -1308,7 +1308,7 @@ mod tests {
         assert!(beyond > 0, "exploration must still put it first sometimes");
         assert!(
             (beyond as f64) / 10_000.0 < 0.02,
-            "beyond-window peer should rarely lead: {beyond}"
+            "beyond-window peer should lead only by exploration: {beyond}"
         );
     }
 
