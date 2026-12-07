@@ -1783,11 +1783,13 @@ struct ObservedStore {
     gate_after: Option<usize>,
     gate: watch::Sender<bool>,
     fail_download: Option<usize>,
-    // The index of a download, and how many attempts of that file fail with a
-    // transient error.
-    transient_failures: Option<(usize, usize)>,
+    // For each file that fails with a transient error: the index of a download
+    // of it, and how many of its attempts fail.
+    transient_failures: Vec<(usize, usize)>,
     fail_every_download: bool,
-    transiently_failing_path: Mutex<Option<String>>,
+    // The path of each file of `transient_failures`, and how many of its
+    // attempts fail.
+    transiently_failing_paths: Mutex<HashMap<String, usize>>,
     // An object file download that would make more than this many run at once
     // fails with HTTP 429.
     throttle_above: Option<usize>,
@@ -1819,9 +1821,9 @@ impl ObservedStore {
             gate_after: None,
             gate: watch::Sender::new(true),
             fail_download: None,
-            transient_failures: None,
+            transient_failures: Vec::new(),
             fail_every_download: false,
-            transiently_failing_path: Mutex::new(None),
+            transiently_failing_paths: Mutex::new(HashMap::new()),
             throttle_above: None,
             num_throttled: AtomicUsize::new(0),
             max_num_downloads_in_flight_after_throttling: AtomicUsize::new(0),
@@ -1858,10 +1860,21 @@ impl ObservedStore {
     }
 
     /// The first `count` attempts of the file whose download starts as number
-    /// `index` (from 0) fail with a transient error.
+    /// `index` (from 0) fail with a transient error. Each call adds one such
+    /// file.
     fn with_transient_failures(mut self, index: usize, count: usize) -> Self {
-        self.transient_failures = Some((index, count));
+        self.transient_failures.push((index, count));
         self
+    }
+
+    /// The files whose attempts [`Self::with_transient_failures`] makes fail.
+    fn transiently_failing_paths(&self) -> BTreeSet<String> {
+        self.transiently_failing_paths
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// Every attempt of every object file download fails with a transient
@@ -2036,12 +2049,19 @@ impl ObjectStoreGetExt for ObservedStore {
         if self.fail_every_download {
             return Err(anyhow::anyhow!("connection reset by the test"));
         }
-        if let Some((index, count)) = self.transient_failures {
-            let mut failing_path = self.transiently_failing_path.lock().unwrap();
-            if started == index {
-                *failing_path = Some(src.to_string());
+        {
+            let mut failing_paths = self.transiently_failing_paths.lock().unwrap();
+            if let Some(&(_, count)) = self
+                .transient_failures
+                .iter()
+                .find(|&&(index, _)| index == started)
+            {
+                failing_paths.insert(src.to_string(), count);
             }
-            if failing_path.as_deref() == Some(src.as_ref()) && num_earlier_attempts < count {
+            if failing_paths
+                .get(src.as_ref())
+                .is_some_and(|&count| num_earlier_attempts < count)
+            {
                 return Err(anyhow::anyhow!("connection reset by the test"));
             }
         }
@@ -3666,6 +3686,50 @@ async fn after_a_throttled_download_no_more_downloads_run_at_once_than_the_reduc
     assert!(
         logs.contains("Parallel downloads reduced from 4 to 2"),
         "{logs}"
+    );
+}
+
+/// A successful download starts the count of files that failed in a row
+/// again. With one download at a time, two failed files in a row end the
+/// restore. Here the first and the third file fail once, and the second file
+/// succeeds between them, so the restore goes on. One download at a time also
+/// makes the downloads end in the order they start.
+#[tokio::test]
+async fn downloads_that_fail_with_successes_between_them_do_not_end_the_restore() {
+    let mut fixture = RestoreFixture::new(
+        |store| {
+            store
+                .with_transient_failures(0, 1)
+                .with_transient_failures(2, 1)
+        },
+        1,
+    )
+    .await
+    .unwrap();
+    fixture.reader = fixture
+        .reader
+        .clone()
+        .with_download_retry_timeout(Duration::ZERO);
+    let restore_target = fixture.restore_target(InsertHook::None);
+    fixture.read(&restore_target).await.unwrap();
+    fixture.assert_restored().unwrap();
+
+    let failed_files = fixture.store.transiently_failing_paths();
+    let downloads = fixture.store.object_file_download_log();
+    let num_partitions = fixture.snapshot.num_partitions;
+    assert_eq!(downloads.len(), num_partitions + 2, "{downloads:?}");
+    assert_eq!(
+        BTreeSet::from([downloads[0].clone(), downloads[2].clone()]),
+        failed_files,
+        "the first and the third download must fail: {downloads:?}"
+    );
+    assert_eq!(
+        downloads[num_partitions..]
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+        failed_files,
+        "the failed files must be downloaded again after all the others: {downloads:?}"
     );
 }
 

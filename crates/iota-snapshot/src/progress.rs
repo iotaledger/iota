@@ -1066,12 +1066,18 @@ mod tests {
     }
 
     /// Store whose first `num_failed_attempts` download attempts go wrong as
-    /// `failed_attempt` says, and whose every later attempt returns `payload`.
+    /// `failed_attempt` says, and so do the attempts that
+    /// [`Self::with_failed_attempts_at`] names. Every other attempt returns
+    /// `payload`.
     struct FlakyStore {
         failed_attempt: FailedAttempt,
         num_failed_attempts: usize,
+        // Numbers of further attempts that go wrong, from 0.
+        failed_attempt_numbers: Vec<usize>,
         payload: Bytes,
         num_attempts: AtomicUsize,
+        // The path of every attempt, in order.
+        attempted_paths: Mutex<Vec<String>>,
     }
 
     impl FlakyStore {
@@ -1083,13 +1089,26 @@ mod tests {
             Self {
                 failed_attempt,
                 num_failed_attempts,
+                failed_attempt_numbers: Vec::new(),
                 payload: Bytes::from_static(payload),
                 num_attempts: AtomicUsize::new(0),
+                attempted_paths: Mutex::new(Vec::new()),
             }
+        }
+
+        /// The attempts with these numbers, from 0, go wrong too.
+        fn with_failed_attempts_at(mut self, attempt_numbers: &[usize]) -> Self {
+            self.failed_attempt_numbers = attempt_numbers.to_vec();
+            self
         }
 
         fn num_attempts(&self) -> usize {
             self.num_attempts.load(Ordering::SeqCst)
+        }
+
+        /// The path of every attempt, in order.
+        fn attempted_paths(&self) -> Vec<String> {
+            self.attempted_paths.lock().unwrap().clone()
         }
     }
 
@@ -1107,10 +1126,14 @@ mod tests {
 
         async fn get_bytes_with_progress(
             &self,
-            _src: &Path,
+            src: &Path,
             on_bytes: &(dyn Fn(u64) + Send + Sync),
         ) -> Result<Bytes> {
-            if self.num_attempts.fetch_add(1, Ordering::SeqCst) < self.num_failed_attempts {
+            self.attempted_paths.lock().unwrap().push(src.to_string());
+            let attempt_number = self.num_attempts.fetch_add(1, Ordering::SeqCst);
+            if attempt_number < self.num_failed_attempts
+                || self.failed_attempt_numbers.contains(&attempt_number)
+            {
                 match &self.failed_attempt {
                     FailedAttempt::Respond(response) => {
                         on_bytes(response.len() as u64);
@@ -1335,6 +1358,46 @@ mod tests {
             "{error:#}"
         );
         assert_eq!(src_store.num_attempts(), 2);
+    }
+
+    /// A successful download starts the count of files that failed in a row
+    /// again. With one download at a time, two failed files in a row end the
+    /// copy. Here the first and the third file fail once, and the second file
+    /// succeeds between them, so the copy goes on. One download at a time also
+    /// makes the downloads end in the order they start.
+    #[tokio::test]
+    async fn downloads_that_fail_with_successes_between_them_do_not_end_the_copy() {
+        let src_store = FlakyStore::new(FailedAttempt::FailAfterPartialChunk, 0, b"12345")
+            .with_failed_attempts_at(&[0, 2]);
+        let dest_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let files = ["a.ref", "b.ref", "c.ref"].map(|name| (Path::from(name), sha3(b"12345")));
+        let progress =
+            DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 3, Some(15));
+
+        copy_files_with_progress(
+            &files,
+            &src_store,
+            &dest_store,
+            1,
+            &progress,
+            Duration::ZERO,
+            &download_limiter(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            src_store.attempted_paths(),
+            ["a.ref", "b.ref", "c.ref", "a.ref", "c.ref"]
+        );
+        for (path, _) in &files {
+            assert_eq!(
+                dest_store.get_bytes(path).await.unwrap().to_vec(),
+                b"12345",
+                "{path}"
+            );
+        }
+        assert_eq!(progress.bar().position(), 15);
+        assert_eq!(progress.bar().message(), "3/3 files");
     }
 
     /// The run ends once as many files as the parallel downloads failed in a
