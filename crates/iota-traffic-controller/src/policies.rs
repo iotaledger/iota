@@ -21,7 +21,7 @@ use governor::{
     state::{InMemoryState, direct::NotKeyed},
 };
 use iota_common::fatal;
-use iota_types::traffic_control::{FreqThresholdConfig, PolicyType, Weight};
+use iota_types::traffic_control::{BlockReason, FreqThresholdConfig, PolicyType, Weight};
 use lru::LruCache;
 use parking_lot::Mutex;
 use prometheus_filtered::IntCounter;
@@ -97,6 +97,12 @@ pub struct TrafficTally {
     pub through_fullnode: Option<IpAddr>,
     pub error_info: Option<(Weight, String)>,
     pub spam_weight: Weight,
+    /// The items that the request returned, which the response-item limit of
+    /// the spam policy charges to `direct`.
+    pub response_items: u32,
+    /// The fields that the node rendered for the request, which the
+    /// rendered-field limit of the spam policy charges to `direct`.
+    pub rendered_fields: u32,
 }
 
 impl TrafficTally {
@@ -112,13 +118,73 @@ impl TrafficTally {
             through_fullnode,
             error_info,
             spam_weight,
+            response_items: 0,
+            rendered_fields: 0,
         }
     }
+}
+
+/// A limit of a `freq-threshold` spam policy on a count that each tally
+/// carries, charged to the direct client of the tally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CountLimit {
+    /// The limit on [`TrafficTally::response_items`].
+    ResponseItems,
+    /// The limit on [`TrafficTally::rendered_fields`].
+    RenderedFields,
+}
+
+impl CountLimit {
+    pub(super) const ALL: [Self; 2] = [Self::ResponseItems, Self::RenderedFields];
+
+    fn count(self, tally: &TrafficTally) -> u32 {
+        match self {
+            Self::ResponseItems => tally.response_items,
+            Self::RenderedFields => tally.rendered_fields,
+        }
+    }
+
+    /// The name of the limit in an error message, such as `response-item`.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::ResponseItems => "response-item",
+            Self::RenderedFields => "rendered-field",
+        }
+    }
+
+    fn config_key(self) -> &'static str {
+        match self {
+            Self::ResponseItems => "response-items-threshold",
+            Self::RenderedFields => "rendered-fields-threshold",
+        }
+    }
+
+    /// The reason of a block after a breach of the limit.
+    pub(super) fn block_reason(self) -> BlockReason {
+        match self {
+            Self::ResponseItems => BlockReason::ResponseItems,
+            Self::RenderedFields => BlockReason::RenderedFields,
+        }
+    }
+}
+
+/// The settings of a count limit in force.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CountLimitSettings {
+    /// `None` while the limit has no threshold.
+    pub threshold: Option<u64>,
+    /// Whether the limit charges the tallies. Never true without a threshold.
+    pub enabled: bool,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct PolicyResponse {
     pub block_client: Option<IpAddr>,
+    /// The reason of the block of `block_client`, when it is not the reason
+    /// of the policy: the client breached a count limit, and not the request
+    /// limit. Of the count limits, the first in [`CountLimit::ALL`] that the
+    /// client breached gives it.
+    pub block_client_reason: Option<BlockReason>,
     pub block_proxied_client: Option<IpAddr>,
 }
 
@@ -154,9 +220,16 @@ enum Limiter {
 
 impl Limiter {
     fn breaches(&self, client: IpAddr) -> bool {
+        self.breaches_n(client, NonZeroU32::MIN)
+    }
+
+    /// Whether charging `n` cells to `client` breaches the limit. A breach
+    /// takes no cells. A charge above the whole burst always breaches, also
+    /// for a client with a full burst.
+    fn breaches_n(&self, client: IpAddr, n: NonZeroU32) -> bool {
         match self {
             Self::BlockAll => true,
-            Self::Cells(cells) => cells.breaches(client),
+            Self::Cells(cells) => cells.breaches_n(client, n),
         }
     }
 
@@ -185,13 +258,16 @@ impl ClientCells {
         }
     }
 
-    fn breaches(&self, client: IpAddr) -> bool {
+    fn breaches_n(&self, client: IpAddr, n: NonZeroU32) -> bool {
+        // `check_n` fails with `InsufficientCapacity` for a charge above the
+        // whole burst.
+        let fits = |cell: &ClientRateLimiter| matches!(cell.check_n(n), Ok(Ok(())));
         let mut cells = self.cells.lock();
         if let Some(cell) = cells.get_mut(&client) {
-            return cell.check().is_err();
+            return !fits(cell);
         }
         let cell = RateLimiter::direct_with_clock(self.quota, &MonotonicClock);
-        let breached = cell.check().is_err();
+        let breached = !fits(&cell);
         // `push` returns the entry it displaced; at capacity that is another
         // client's state, which counts as an eviction.
         if let Some((evicted, _)) = cells.push(client, cell) {
@@ -223,12 +299,78 @@ impl DirectLimiter {
     }
 }
 
+/// The threshold of a count limit, and its limiter while the limit is on,
+/// swapped as one value on a change.
+struct CountLimiter {
+    threshold: Option<u64>,
+    /// `Some` exactly while the limit is on.
+    limiter: Option<Limiter>,
+}
+
+impl CountLimiter {
+    fn new(quota_kind: QuotaKind, settings: CountLimitSettings, evictions: &IntCounter) -> Self {
+        Self {
+            threshold: settings.threshold,
+            limiter: settings
+                .threshold
+                .filter(|_| settings.enabled)
+                .map(|threshold| quota_kind.limiter(threshold, evictions)),
+        }
+    }
+
+    fn settings(&self) -> CountLimitSettings {
+        CountLimitSettings {
+            threshold: self.threshold,
+            enabled: self.limiter.is_some(),
+        }
+    }
+}
+
+/// The response-item and the rendered-field limits of a policy.
+struct CountLimiters {
+    response_items: ArcSwap<CountLimiter>,
+    rendered_fields: ArcSwap<CountLimiter>,
+}
+
+impl CountLimiters {
+    /// The limits with the configured thresholds, each on when it has one.
+    fn new(
+        quota_kind: QuotaKind,
+        response_items_threshold: Option<u64>,
+        rendered_fields_threshold: Option<u64>,
+        evictions: &IntCounter,
+    ) -> Self {
+        let limiter = |limit: CountLimit, threshold: Option<u64>| {
+            let threshold =
+                threshold.map(|threshold| clamp_threshold(threshold, limit.config_key()));
+            let settings = CountLimitSettings {
+                threshold,
+                enabled: threshold.is_some(),
+            };
+            ArcSwap::from_pointee(CountLimiter::new(quota_kind, settings, evictions))
+        };
+        Self {
+            response_items: limiter(CountLimit::ResponseItems, response_items_threshold),
+            rendered_fields: limiter(CountLimit::RenderedFields, rendered_fields_threshold),
+        }
+    }
+
+    fn of(&self, limit: CountLimit) -> &ArcSwap<CountLimiter> {
+        match limit {
+            CountLimit::ResponseItems => &self.response_items,
+            CountLimit::RenderedFields => &self.rendered_fields,
+        }
+    }
+}
+
 /// Rate limits direct clients, and proxied clients when the policy configures a
 /// separate threshold for them.
 struct RateLimitPolicy {
     quota_kind: QuotaKind,
     direct: ArcSwap<DirectLimiter>,
     proxied: Option<Limiter>,
+    /// `None` for a policy that has no count limits.
+    count_limiters: Option<CountLimiters>,
     evictions: IntCounter,
 }
 
@@ -237,6 +379,7 @@ impl RateLimitPolicy {
         quota_kind: QuotaKind,
         direct_threshold: u64,
         proxied_threshold: Option<u64>,
+        count_limiters: Option<CountLimiters>,
         evictions: IntCounter,
     ) -> Self {
         Self {
@@ -246,6 +389,7 @@ impl RateLimitPolicy {
                 &evictions,
             )),
             proxied: proxied_threshold.map(|threshold| quota_kind.limiter(threshold, &evictions)),
+            count_limiters,
             quota_kind,
             evictions,
         }
@@ -253,16 +397,54 @@ impl RateLimitPolicy {
 
     fn charge(&self, tally: &TrafficTally) -> PolicyResponse {
         let direct = self.direct.load();
-        PolicyResponse {
-            block_client: tally
-                .direct
-                .filter(|client| direct.limiter.breaches(*client)),
+        let mut response = PolicyResponse {
             block_proxied_client: tally.through_fullnode.filter(|client| {
                 self.proxied
                     .as_ref()
                     .is_some_and(|limiter| limiter.breaches(*client))
             }),
+            ..Default::default()
+        };
+        if let Some(client) = tally.direct {
+            // Each limit is charged, also when another one breaches.
+            let requests = direct.limiter.breaches(client);
+            let breached_count_limit = CountLimit::ALL
+                .map(|limit| {
+                    self.breaches_count_limit(limit, client, tally)
+                        .then_some(limit)
+                })
+                .into_iter()
+                .flatten()
+                .next();
+            response.block_client = (requests || breached_count_limit.is_some()).then_some(client);
+            response.block_client_reason = breached_count_limit
+                .filter(|_| !requests)
+                .map(CountLimit::block_reason);
         }
+        response
+    }
+
+    /// Whether charging the count of `limit` in `tally` to `client` breaches
+    /// `limit`.
+    fn breaches_count_limit(
+        &self,
+        limit: CountLimit,
+        client: IpAddr,
+        tally: &TrafficTally,
+    ) -> bool {
+        let Some(count_limiters) = self.count_limiters.as_ref() else {
+            return false;
+        };
+        let count_limit = count_limiters.of(limit).load();
+        let Some(limiter) = count_limit.limiter.as_ref() else {
+            return false;
+        };
+        // A limiter with a threshold of 0 breaches on any call, so a count of 0
+        // must not reach it.
+        let Some(count) = NonZeroU32::new(limit.count(tally)) else {
+            return false;
+        };
+        limiter.breaches_n(client, count)
     }
 
     fn set_direct_threshold(&self, threshold: u64) {
@@ -299,18 +481,28 @@ impl TrafficControlPolicy {
                 client_threshold,
                 proxied_client_threshold,
                 burst_secs,
+                response_items_threshold,
+                rendered_fields_threshold,
+                ..
             }) => {
                 if *burst_secs == 0 {
                     fatal!("freq-threshold burst-secs must be more than zero");
                 }
+                let quota_kind = QuotaKind::Sustained {
+                    burst_secs: *burst_secs,
+                };
                 Policy::Limit(RateLimitPolicy::new(
-                    QuotaKind::Sustained {
-                        burst_secs: *burst_secs,
-                    },
+                    quota_kind,
                     clamp_threshold(*client_threshold, "client-threshold"),
                     Some(clamp_threshold(
                         *proxied_client_threshold,
                         "proxied-client-threshold",
+                    )),
+                    Some(CountLimiters::new(
+                        quota_kind,
+                        *response_items_threshold,
+                        *rendered_fields_threshold,
+                        &evictions,
                     )),
                     evictions,
                 ))
@@ -321,6 +513,7 @@ impl TrafficControlPolicy {
                     reset_period: exact_count_reset_period(connection_blocklist_ttl_sec),
                 },
                 *threshold,
+                None,
                 None,
                 evictions,
             )),
@@ -346,6 +539,55 @@ impl TrafficControlPolicy {
         }
     }
 
+    /// The settings of `limit` in force, or `None` for a policy that has no
+    /// count limits: any but `freq-threshold`.
+    pub(super) fn count_limit_settings(&self, limit: CountLimit) -> Option<CountLimitSettings> {
+        match &self.0 {
+            Policy::Limit(policy) => policy
+                .count_limiters
+                .as_ref()
+                .map(|count_limiters| count_limiters.of(limit).load().settings()),
+            _ => None,
+        }
+    }
+
+    /// Changes the threshold of `limit`, whether it is on, or both, in one
+    /// step for the tallies. A threshold alone also turns the limit on. A
+    /// limit with no threshold stays off. A change of the settings discards
+    /// the counts of every client; the same settings keep them. No-op for a
+    /// policy that has no count limits.
+    pub(super) fn set_count_limit(
+        &self,
+        limit: CountLimit,
+        threshold: Option<u64>,
+        enabled: Option<bool>,
+    ) {
+        let Policy::Limit(policy) = &self.0 else {
+            return;
+        };
+        let Some(count_limiters) = &policy.count_limiters else {
+            return;
+        };
+        count_limiters.of(limit).rcu(|current| {
+            let current_settings = current.settings();
+            let new_threshold = threshold.or(current_settings.threshold);
+            let settings = CountLimitSettings {
+                threshold: new_threshold,
+                enabled: new_threshold.is_some()
+                    && enabled.unwrap_or(threshold.is_some() || current_settings.enabled),
+            };
+            if settings == current_settings {
+                Arc::clone(current)
+            } else {
+                Arc::new(CountLimiter::new(
+                    policy.quota_kind,
+                    settings,
+                    &policy.evictions,
+                ))
+            }
+        });
+    }
+
     /// Drops what the policy counted for `client`, so that the client starts
     /// again with its whole burst.
     pub(super) fn forget(&self, client: IpAddr) {
@@ -353,6 +595,13 @@ impl TrafficControlPolicy {
             policy.direct.load().limiter.forget(client);
             if let Some(proxied) = &policy.proxied {
                 proxied.forget(client);
+            }
+            if let Some(count_limiters) = &policy.count_limiters {
+                for limit in CountLimit::ALL {
+                    if let Some(limiter) = &count_limiters.of(limit).load().limiter {
+                        limiter.forget(client);
+                    }
+                }
             }
         }
     }
@@ -393,6 +642,7 @@ mod tests {
                 client_threshold,
                 proxied_client_threshold,
                 burst_secs,
+                ..Default::default()
             }),
             0,
             evictions(),
@@ -534,6 +784,38 @@ mod tests {
         assert_eq!(policy.charge(&direct_tally(quiet)).block_client, None);
     }
 
+    /// A limiter of 10 cells per second with a burst of 100. It refills one
+    /// cell each 100 ms, so a test has seconds of slack before a refill
+    /// changes what it sees.
+    fn limiter_with_a_burst_of_100() -> Limiter {
+        QuotaKind::Sustained { burst_secs: 10 }.limiter(10, &evictions())
+    }
+
+    fn cells(n: u32) -> NonZeroU32 {
+        NonZeroU32::new(n).expect("a test charges at least one cell")
+    }
+
+    #[test]
+    fn a_charge_of_many_cells_takes_them_all() {
+        let limiter = limiter_with_a_burst_of_100();
+        let client = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        assert!(!limiter.breaches_n(client, cells(60)));
+        // 40 cells are left. The refill gives 60 cells only after 2 seconds.
+        assert!(limiter.breaches_n(client, cells(60)));
+        // The breach took no cells.
+        assert!(!limiter.breaches_n(client, cells(40)));
+        assert!(limiter.breaches_n(client, cells(30)));
+    }
+
+    #[test]
+    fn a_charge_above_the_whole_burst_breaches_also_with_a_full_burst() {
+        let limiter = limiter_with_a_burst_of_100();
+        let client = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        assert!(limiter.breaches_n(client, cells(101)));
+        assert!(!limiter.breaches_n(client, cells(100)));
+        assert!(limiter.breaches_n(client, cells(30)));
+    }
+
     #[test]
     fn test_reconfigured_threshold_takes_effect() {
         let policy = freq_threshold(1_000, 1_000, 5);
@@ -603,6 +885,171 @@ mod tests {
     fn test_overlarge_thresholds_are_clamped() {
         let policy = freq_threshold(2_000_000_000, 2_000_000_000, 5);
         assert_eq!(policy.client_threshold(), Some(MAX_CLIENT_THRESHOLD));
+    }
+
+    /// A `freq-threshold` policy whose request limit no test reaches, with a
+    /// burst of 10 seconds for the count limits.
+    fn count_limited(
+        response_items_threshold: Option<u64>,
+        rendered_fields_threshold: Option<u64>,
+    ) -> TrafficControlPolicy {
+        TrafficControlPolicy::from_policy_type(
+            &PolicyType::FreqThreshold(FreqThresholdConfig {
+                client_threshold: 1_000_000,
+                proxied_client_threshold: 1_000_000,
+                burst_secs: 10,
+                response_items_threshold,
+                rendered_fields_threshold,
+                ..Default::default()
+            }),
+            0,
+            evictions(),
+        )
+    }
+
+    fn counting(client: IpAddr, response_items: u32, rendered_fields: u32) -> TrafficTally {
+        let mut tally = direct_tally(client);
+        tally.response_items = response_items;
+        tally.rendered_fields = rendered_fields;
+        tally
+    }
+
+    /// A tally of one request of `client` that carries `count` for `limit`.
+    fn counting_for(limit: CountLimit, client: IpAddr, count: u32) -> TrafficTally {
+        match limit {
+            CountLimit::ResponseItems => counting(client, count, 0),
+            CountLimit::RenderedFields => counting(client, 0, count),
+        }
+    }
+
+    #[test]
+    fn each_count_limit_blocks_a_client_far_below_its_request_limit() {
+        // A burst of 100 for each limit.
+        let policy = count_limited(Some(10), Some(10));
+        let client = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        for limit in CountLimit::ALL {
+            let charge = |count| policy.charge(&counting_for(limit, client, count));
+            assert_eq!(charge(60).block_client, None, "{limit:?}");
+            let response = charge(60);
+            assert_eq!(response.block_client, Some(client), "{limit:?}");
+            assert_eq!(response.block_proxied_client, None, "{limit:?}");
+            // The breach took no cells.
+            assert_eq!(charge(40).block_client, None, "{limit:?}");
+        }
+    }
+
+    #[test]
+    fn each_count_limit_takes_the_cells_of_its_own_count() {
+        let policy = count_limited(Some(10), Some(10));
+        let client = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        assert_eq!(policy.charge(&counting(client, 60, 0)).block_client, None);
+        assert_eq!(policy.charge(&counting(client, 0, 60)).block_client, None);
+        assert_eq!(policy.charge(&counting(client, 40, 40)).block_client, None);
+        assert_eq!(
+            policy.charge(&counting(client, 30, 0)).block_client,
+            Some(client)
+        );
+        assert_eq!(
+            policy.charge(&counting(client, 0, 30)).block_client,
+            Some(client)
+        );
+    }
+
+    #[test]
+    fn each_limit_is_charged_also_when_another_one_breaches() {
+        let client = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        // The request limit and the response-item limit block on every
+        // charge; the rendered-field limit has a burst of 100.
+        let policy = TrafficControlPolicy::from_policy_type(
+            &PolicyType::FreqThreshold(FreqThresholdConfig {
+                client_threshold: 0,
+                proxied_client_threshold: 1_000_000,
+                burst_secs: 10,
+                response_items_threshold: Some(0),
+                rendered_fields_threshold: Some(10),
+                ..Default::default()
+            }),
+            0,
+            evictions(),
+        );
+        assert_eq!(
+            policy.charge(&counting(client, 1, 60)).block_client,
+            Some(client)
+        );
+        policy.set_client_threshold(1_000_000);
+        // 40 cells of the rendered-field burst are left.
+        assert_eq!(
+            policy.charge(&counting(client, 0, 60)).block_client,
+            Some(client)
+        );
+        assert_eq!(policy.charge(&counting(client, 0, 40)).block_client, None);
+    }
+
+    #[test]
+    fn a_count_of_zero_charges_nothing_also_at_a_threshold_of_zero() {
+        let policy = count_limited(Some(0), Some(0));
+        let client = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        for _ in 0..3 {
+            assert_eq!(policy.charge(&counting(client, 0, 0)).block_client, None);
+        }
+        for limit in CountLimit::ALL {
+            assert_eq!(
+                policy.charge(&counting_for(limit, client, 1)).block_client,
+                Some(client),
+                "{limit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_freq_threshold_policy_has_count_limits() {
+        let client = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let exact_count_policy = exact_count(1000, 60);
+        for limit in CountLimit::ALL {
+            let no_op = TrafficControlPolicy::from_policy_type(&PolicyType::NoOp, 0, evictions());
+            assert_eq!(no_op.count_limit_settings(limit), None);
+            assert_eq!(exact_count_policy.count_limit_settings(limit), None);
+            assert_eq!(
+                exact_count_policy
+                    .charge(&counting_for(limit, client, u32::MAX))
+                    .block_client,
+                None
+            );
+        }
+
+        let policy = count_limited(Some(5), None);
+        assert_eq!(
+            policy.count_limit_settings(CountLimit::ResponseItems),
+            Some(CountLimitSettings {
+                threshold: Some(5),
+                enabled: true
+            })
+        );
+        assert_eq!(
+            policy.count_limit_settings(CountLimit::RenderedFields),
+            Some(CountLimitSettings {
+                threshold: None,
+                enabled: false
+            })
+        );
+        assert_eq!(
+            policy.charge(&counting(client, 0, u32::MAX)).block_client,
+            None
+        );
+    }
+
+    #[test]
+    fn overlarge_count_limit_thresholds_are_clamped() {
+        let policy = count_limited(Some(2_000_000_000), Some(2_000_000_000));
+        for limit in CountLimit::ALL {
+            assert_eq!(
+                policy.count_limit_settings(limit),
+                Some(CountLimitSettings {
+                    threshold: Some(MAX_CLIENT_THRESHOLD),
+                    enabled: true
+                })
+            );
+        }
     }
 
     #[test]

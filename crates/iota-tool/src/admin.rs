@@ -140,6 +140,23 @@ struct SetArgs {
     /// Sets `burst-gas` of the simulation gas limit.
     #[arg(long, group = "settings")]
     simulation_burst_gas: Option<u64>,
+    /// Sets the threshold of the response-item limit of a `freq-threshold`
+    /// spam policy: the items per second that a client may get. Also turns
+    /// the limit on, unless `--response-items-enabled false` is given.
+    #[arg(long, group = "settings")]
+    response_items_threshold: Option<u64>,
+    /// Turns the response-item limit on or off. Off keeps the threshold.
+    #[arg(long, action = ArgAction::Set, group = "settings")]
+    response_items_enabled: Option<bool>,
+    /// Sets the threshold of the rendered-field limit of a `freq-threshold`
+    /// spam policy: the fields per second that the node may render for a
+    /// client. Also turns the limit on, unless `--rendered-fields-enabled
+    /// false` is given.
+    #[arg(long, group = "settings")]
+    rendered_fields_threshold: Option<u64>,
+    /// Turns the rendered-field limit on or off. Off keeps the threshold.
+    #[arg(long, action = ArgAction::Set, group = "settings")]
+    rendered_fields_enabled: Option<bool>,
     /// Do not ask to confirm `--default-action deny`.
     #[arg(long)]
     yes: bool,
@@ -270,6 +287,10 @@ impl TrafficControlCommand {
                     simulation_gas_per_sec: args.simulation_gas_per_sec,
                     simulation_burst_gas: args.simulation_burst_gas,
                     default_action: args.default_action.map(DefaultAction::from),
+                    response_items_threshold: args.response_items_threshold,
+                    response_items_enabled: args.response_items_enabled,
+                    rendered_fields_threshold: args.rendered_fields_threshold,
+                    rendered_fields_enabled: args.rendered_fields_enabled,
                 };
                 if params.default_action == Some(DefaultAction::Deny)
                     && !args.yes
@@ -890,6 +911,22 @@ fn print_status(status: &TrafficControlStatus, output: &mut Output<'_>) -> Resul
     table.set_header(["Setting", "Value"]);
     for (setting, value) in [
         ("spam threshold", threshold_or_off(status.spam_threshold)),
+        (
+            "response items threshold",
+            value_or_dash(status.response_items_threshold),
+        ),
+        (
+            "response items enabled",
+            value_or_dash(status.response_items_enabled),
+        ),
+        (
+            "rendered fields threshold",
+            value_or_dash(status.rendered_fields_threshold),
+        ),
+        (
+            "rendered fields enabled",
+            value_or_dash(status.rendered_fields_enabled),
+        ),
         ("error threshold", threshold_or_off(status.error_threshold)),
         ("dry run", status.dry_run.to_string()),
         (
@@ -1124,7 +1161,7 @@ mod tests {
         next.run(request).await
     }
 
-    /// Starts the real traffic control routes of a node that runs
+    /// Starts the real traffic control routes of a validator that runs
     /// `policy_config`, with one more route, `/text`, that answers text that
     /// is not JSON.
     async fn start_admin_server(policy_config: PolicyConfig) -> AdminServer {
@@ -1132,6 +1169,22 @@ mod tests {
             .with_policy_config(policy_config)
             .build()
             .await;
+        serve_traffic_control_routes(state).await
+    }
+
+    /// As [`start_admin_server`], for a fullnode.
+    async fn start_fullnode_admin_server(policy_config: PolicyConfig) -> AdminServer {
+        let state = TestAuthorityBuilder::new()
+            .with_policy_config(policy_config)
+            .as_fullnode()
+            .build()
+            .await;
+        serve_traffic_control_routes(state).await
+    }
+
+    /// Serves the real traffic control routes of `state`, with one more
+    /// route, `/text`, that answers text that is not JSON.
+    async fn serve_traffic_control_routes(state: Arc<AuthorityState>) -> AdminServer {
         let requests = Requests::default();
         let router = traffic_control_router(state.clone())
             .route("/text", get(|| async { "not JSON" }))
@@ -1263,7 +1316,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_passes_each_setting_to_the_node() {
-        let node = start_admin_server(policy()).await;
+        let node = start_fullnode_admin_server(policy()).await;
         run(
             &node.url,
             &[
@@ -1281,6 +1334,14 @@ mod tests {
                 "62",
                 "--default-action",
                 "deny",
+                "--response-items-threshold",
+                "1001",
+                "--response-items-enabled",
+                "false",
+                "--rendered-fields-threshold",
+                "1002",
+                "--rendered-fields-enabled",
+                "true",
                 "--yes",
             ],
         )
@@ -1299,36 +1360,51 @@ mod tests {
                 deny_rules: 0,
                 blocked_clients: 0,
                 simulation_gas_limit: None,
+                response_items_threshold: Some(1001),
+                response_items_enabled: Some(false),
+                rendered_fields_threshold: Some(1002),
+                rendered_fields_enabled: Some(true),
             }
         );
 
-        // The test node is a validator, which refuses the simulation gas
-        // settings, so the request shows how set passes them.
-        let error = run(
-            &node.url,
-            &[
-                "traffic-control",
-                "set",
-                "--simulation-gas-per-sec",
-                "1000001",
-                "--simulation-burst-gas",
-                "20000001",
-            ],
-        )
-        .await
-        .err()
-        .unwrap()
-        .to_string();
-        assert!(
-            error.starts_with("the node answered 400 Bad Request: "),
-            "{error}"
-        );
-        assert!(error.contains("validators serve no simulations"), "{error}");
+        // A validator refuses the simulation gas settings and the response
+        // limits, so these requests show how set passes them.
+        let validator = start_admin_server(policy()).await;
+        for (settings, query, refusal) in [
+            (
+                [
+                    "--simulation-gas-per-sec",
+                    "1000001",
+                    "--simulation-burst-gas",
+                    "20000001",
+                ]
+                .as_slice(),
+                "simulation_gas_per_sec=1000001&simulation_burst_gas=20000001",
+                "validators serve no simulations",
+            ),
+            (
+                ["--response-items-threshold", "1001"].as_slice(),
+                "response_items_threshold=1001",
+                "validators serve none of the reads that these limits count",
+            ),
+        ] {
+            let args = [["traffic-control", "set"].as_slice(), settings].concat();
+            let error = run(&validator.url, &args).await.err().unwrap().to_string();
+            assert!(
+                error.starts_with("the node answered 400 Bad Request: "),
+                "{error}"
+            );
+            assert!(error.contains(refusal), "{error}");
+            assert_eq!(
+                validator.requests().last().unwrap(),
+                &format!("POST /traffic-control?{query}")
+            );
+        }
+        let status = validator.status();
         assert_eq!(
-            node.requests().last().unwrap(),
-            "POST /traffic-control?simulation_gas_per_sec=1000001&simulation_burst_gas=20000001"
+            (status.simulation_gas_limit, status.response_items_threshold),
+            (None, None)
         );
-        assert_eq!(node.status().simulation_gas_limit, None);
     }
 
     #[tokio::test]
@@ -1802,11 +1878,19 @@ mod tests {
                 gas_per_sec: 1_000_000,
                 burst_gas: 20_000_000,
             }),
+            response_items_threshold: Some(2000),
+            response_items_enabled: Some(false),
+            rendered_fields_threshold: Some(3000),
+            rendered_fields_enabled: Some(true),
         };
         let without_limits = TrafficControlStatus {
             error_threshold: None,
             spam_threshold: None,
             simulation_gas_limit: None,
+            response_items_threshold: None,
+            response_items_enabled: None,
+            rendered_fields_threshold: None,
+            rendered_fields_enabled: None,
             ..status
         };
         for (status, rows) in [
@@ -1814,6 +1898,10 @@ mod tests {
                 status,
                 [
                     ("spam threshold", "1000"),
+                    ("response items threshold", "2000"),
+                    ("response items enabled", "false"),
+                    ("rendered fields threshold", "3000"),
+                    ("rendered fields enabled", "true"),
                     ("error threshold", "50"),
                     ("simulation gas per sec", "1000000"),
                     ("simulation burst gas", "20000000"),
@@ -1823,6 +1911,10 @@ mod tests {
                 without_limits,
                 [
                     ("spam threshold", "off"),
+                    ("response items threshold", "-"),
+                    ("response items enabled", "-"),
+                    ("rendered fields threshold", "-"),
+                    ("rendered fields enabled", "-"),
                     ("error threshold", "off"),
                     ("simulation gas per sec", "-"),
                     ("simulation burst gas", "-"),
@@ -2177,6 +2269,64 @@ mod tests {
         load(&path);
     }
 
+    /// `save` writes the response-item and the rendered-field limits in
+    /// force. A limit that is off has no key, also one that the node started
+    /// with, so the node starts with it off and its threshold is lost.
+    #[tokio::test]
+    async fn save_writes_the_limits_on_response_items_and_rendered_fields_that_are_on() {
+        let mut started_with = policy();
+        let PolicyType::FreqThreshold(spam) = &mut started_with.spam_policy_type else {
+            panic!("the spam policy rate limits");
+        };
+        spam.rendered_fields_threshold = Some(3000);
+        let node = start_fullnode_admin_server(started_with).await;
+        run(
+            &node.url,
+            &[
+                "traffic-control",
+                "set",
+                "--response-items-threshold",
+                "2000",
+                "--rendered-fields-enabled",
+                "false",
+            ],
+        )
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fullnode.yaml");
+        std::fs::write(&path, FULLNODE_CONFIG_TEMPLATE).unwrap();
+
+        let out = run(
+            &node.url,
+            &[
+                "traffic-control",
+                "save",
+                "--config",
+                path.to_str().unwrap(),
+                "--yes",
+            ],
+        )
+        .await
+        .unwrap()
+        .out;
+        assert!(out.contains("response-items-threshold: 2000\n"), "{out}");
+        assert!(!out.contains("rendered-fields-threshold"), "{out}");
+        let saved = load(&path)
+            .policy_config
+            .expect("the policy config is saved");
+        let PolicyType::FreqThreshold(spam) = &saved.spam_policy_type else {
+            panic!("the spam policy rate limits");
+        };
+        assert_eq!(
+            (
+                spam.response_items_threshold,
+                spam.rendered_fields_threshold
+            ),
+            (Some(2000), None)
+        );
+    }
+
     #[tokio::test]
     async fn save_writes_the_rules_in_the_order_that_the_node_holds_them() {
         let start = PolicyConfig {
@@ -2375,6 +2525,12 @@ mod tests {
             config.client_threshold = 5_000_000_000;
             config.proxied_client_threshold = 5_000_000_000;
         }
+        // Only the spam policy takes the response limits.
+        let PolicyType::FreqThreshold(spam) = &mut high_thresholds.spam_policy_type else {
+            panic!("the spam policy of the test is freq-threshold");
+        };
+        spam.response_items_threshold = Some(5_000_000_000);
+        spam.rendered_fields_threshold = Some(5_000_000_000);
         let node = start_admin_server(high_thresholds.clone()).await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fullnode.yaml");

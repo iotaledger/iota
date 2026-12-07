@@ -21,6 +21,7 @@ use std::{
     time::Instant,
 };
 
+use iota_common::fatal;
 use iota_types::{
     error::IotaError,
     traffic_control::{
@@ -31,6 +32,7 @@ use iota_types::{
     },
 };
 use ipnet::IpNet;
+use prometheus_filtered::IntGauge;
 use tracing::{error, warn};
 
 use self::{
@@ -41,7 +43,9 @@ use self::{
     metrics::TrafficControllerMetrics,
     simulation_gas::SimulationGasLimiter,
 };
-use crate::policies::{MAX_CLIENT_THRESHOLD, TrafficControlPolicy, TrafficTally};
+use crate::policies::{
+    CountLimit, CountLimitSettings, MAX_CLIENT_THRESHOLD, TrafficControlPolicy, TrafficTally,
+};
 pub use crate::simulation_gas::{SimulationGasRefusal, SimulationGasReservation};
 
 fn count_rules(rules: &AccessRules, action: AccessRuleAction) -> usize {
@@ -112,6 +116,18 @@ impl CheckedClient {
     /// type of its error, if it failed. Does nothing when an allow rule served
     /// the client at its check, so that no policy counts or blocks it.
     pub fn tally(&self, spam_weight: Weight, error_info: Option<(Weight, String)>) {
+        self.tally_with_response_counts(spam_weight, error_info, 0, 0);
+    }
+
+    /// As [`Self::tally`], and charges `response_items` and
+    /// `rendered_fields` against the count limits of the spam policy.
+    fn tally_with_response_counts(
+        &self,
+        spam_weight: Weight,
+        error_info: Option<(Weight, String)>,
+        response_items: u32,
+        rendered_fields: u32,
+    ) {
         if self.allowed {
             return;
         }
@@ -121,6 +137,8 @@ impl CheckedClient {
             through_fullnode: None,
             error_info,
             spam_weight,
+            response_items,
+            rendered_fields,
         });
     }
 
@@ -201,9 +219,19 @@ impl TrafficController {
     /// or a rule after a rule that holds all of its addresses, if a forwarder is
     /// a network of prefix length 0 or has host bits set, if a blocklist TTL
     /// exceeds the maximum, if `ipv6-prefix-len` is out of range, if a
-    /// `freq-threshold` policy has a `burst-secs` of 0, or if a value of
-    /// `simulation-gas-limit` is 0.
+    /// `freq-threshold` policy has a `burst-secs` of 0, if the error policy sets
+    /// `response-items-threshold` or `rendered-fields-threshold`, or if a value
+    /// of `simulation-gas-limit` is 0.
     pub fn init(policy_config: PolicyConfig, metrics: Arc<TrafficControllerMetrics>) -> Self {
+        if let PolicyType::FreqThreshold(error) = &policy_config.error_policy_type {
+            if error.response_items_threshold.is_some() || error.rendered_fields_threshold.is_some()
+            {
+                fatal!(
+                    "error-policy-type takes no response-items-threshold or \
+                     rendered-fields-threshold; only spam-policy-type limits them"
+                );
+            }
+        }
         let client_access = Arc::new(ClientAccessManager::new(&policy_config, metrics.clone()));
         let policies = Policies {
             spam: TrafficControlPolicy::from_policy_type(
@@ -247,6 +275,10 @@ impl TrafficController {
         let (connection_blocklist_ttl_sec, proxy_blocklist_ttl_sec) =
             self.client_access.blocklist_ttls_sec();
         let simulation_gas = self.simulation_gas.settings_in_force();
+        let [
+            (response_items_threshold, response_items_enabled),
+            (rendered_fields_threshold, rendered_fields_enabled),
+        ] = self.count_limits();
         TrafficControlReconfigParams {
             error_threshold: self.policies.error.client_threshold(),
             spam_threshold: self.policies.spam.client_threshold(),
@@ -256,7 +288,24 @@ impl TrafficController {
             simulation_gas_per_sec: simulation_gas.as_ref().map(|limit| limit.gas_per_sec),
             simulation_burst_gas: simulation_gas.map(|limit| limit.burst_gas),
             default_action: Some(self.client_access.access_rules().default),
+            response_items_threshold,
+            response_items_enabled,
+            rendered_fields_threshold,
+            rendered_fields_enabled,
         }
+    }
+
+    /// The threshold of each count limit of the spam policy, and whether the
+    /// limit is on, in the order of [`CountLimit::ALL`]. Whether it is on is
+    /// `None` for a spam policy that has no count limits.
+    fn count_limits(&self) -> [(Option<u64>, Option<bool>); 2] {
+        CountLimit::ALL.map(|limit| {
+            let settings = self.policies.spam.count_limit_settings(limit);
+            (
+                settings.and_then(|settings| settings.threshold),
+                settings.map(|settings| settings.enabled),
+            )
+        })
     }
 
     /// The settings in force, with the number of rules and of blocked
@@ -267,6 +316,10 @@ impl TrafficController {
         let (connection_blocklist_ttl_sec, proxy_blocklist_ttl_sec) =
             self.client_access.blocklist_ttls_sec();
         let rules = self.client_access.access_rules();
+        let [
+            (response_items_threshold, response_items_enabled),
+            (rendered_fields_threshold, rendered_fields_enabled),
+        ] = self.count_limits();
         TrafficControlStatus {
             error_threshold: self.policies.error.client_threshold(),
             spam_threshold: self.policies.spam.client_threshold(),
@@ -283,13 +336,18 @@ impl TrafficController {
                     burst_gas: limit.burst_gas,
                 }
             }),
+            response_items_threshold,
+            response_items_enabled,
+            rendered_fields_threshold,
+            rendered_fields_enabled,
         }
     }
 
     /// The settings in force in the shape of `policy-config`: the config the
     /// node started with, with every change the admin API made since. The
     /// simulation `burst-gas` is the configured one, also when the node raises
-    /// it to the computation limit of one transaction.
+    /// it to the computation limit of one transaction. A count limit that is
+    /// off has no threshold, also when the node started with one.
     pub fn runtime_policy_config(&self) -> PolicyConfig {
         let mut config = PolicyConfig::clone(&self.policy_config);
         let (connection_blocklist_ttl_sec, proxy_blocklist_ttl_sec) =
@@ -303,7 +361,11 @@ impl TrafficController {
         ] {
             match (policy_type, policy.client_threshold()) {
                 (PolicyType::FreqThreshold(freq), Some(threshold)) => {
-                    freq.client_threshold = threshold
+                    freq.client_threshold = threshold;
+                    freq.response_items_threshold =
+                        threshold_in_force(policy.count_limit_settings(CountLimit::ResponseItems));
+                    freq.rendered_fields_threshold =
+                        threshold_in_force(policy.count_limit_settings(CountLimit::RenderedFields));
                 }
                 (PolicyType::TestNConnIP(count), Some(threshold)) => *count = threshold,
                 _ => {}
@@ -540,8 +602,9 @@ impl TrafficController {
         Ok(self.client_access.remove_rule(action, parsed))
     }
 
-    /// Applies an operator initiated policy change. Changing a threshold
-    /// discards the accumulated rate limiter state of every tracked client.
+    /// Applies an operator initiated policy change. Changing a threshold, or
+    /// turning a count limit on, discards the accumulated rate limiter state of
+    /// every tracked client.
     pub fn admin_reconfigure(
         &self,
         params: TrafficControlReconfigParams,
@@ -555,7 +618,23 @@ impl TrafficController {
             simulation_gas_per_sec,
             simulation_burst_gas,
             default_action,
+            response_items_threshold,
+            response_items_enabled,
+            rendered_fields_threshold,
+            rendered_fields_enabled,
         } = params;
+        let count_limit_changes = [
+            (
+                CountLimit::ResponseItems,
+                response_items_threshold,
+                response_items_enabled,
+            ),
+            (
+                CountLimit::RenderedFields,
+                rendered_fields_threshold,
+                rendered_fields_enabled,
+            ),
+        ];
         let updates = [
             (
                 error_threshold,
@@ -582,6 +661,9 @@ impl TrafficController {
         self.simulation_gas
             .validate_reconfigure(simulation_gas_per_sec, simulation_burst_gas)
             .map_err(IotaError::InvalidAdminRequest)?;
+        for (limit, threshold, enabled) in count_limit_changes {
+            validate_count_limit_change(&self.policies.spam, limit, threshold, enabled)?;
+        }
         // Dry run goes on before the other changes and off after them, so that a
         // request checked meanwhile never meets a mix of the old and the new
         // settings that refuses more than both.
@@ -596,6 +678,14 @@ impl TrafficController {
         }
         self.simulation_gas
             .reconfigure(simulation_gas_per_sec, simulation_burst_gas);
+        for (limit, threshold, enabled) in count_limit_changes {
+            if threshold.is_some() || enabled.is_some() {
+                self.policies
+                    .spam
+                    .set_count_limit(limit, threshold, enabled);
+                set_count_limit_gauge(&self.metrics, &self.policies.spam, limit);
+            }
+        }
         if let Some(default_action) = default_action {
             let changed = self.client_access.set_default_action(default_action);
             if changed && default_action == DefaultAction::Deny {
@@ -714,6 +804,68 @@ fn validate_threshold(
     Ok(())
 }
 
+/// Rejects a change of `limit` of the spam policy that
+/// [`TrafficControlPolicy::set_count_limit`] must not apply.
+fn validate_count_limit_change(
+    spam: &TrafficControlPolicy,
+    limit: CountLimit,
+    threshold: Option<u64>,
+    enabled: Option<bool>,
+) -> Result<(), IotaError> {
+    if threshold.is_none() && enabled.is_none() {
+        return Ok(());
+    }
+    let invalid = |message| Err(IotaError::InvalidAdminRequest(message));
+    let name = limit.name();
+    let Some(settings) = spam.count_limit_settings(limit) else {
+        return invalid(format!(
+            "The spam policy has no {name} limit; only a freq-threshold spam policy has one"
+        ));
+    };
+    if let Some(threshold) = threshold {
+        if threshold > MAX_CLIENT_THRESHOLD {
+            return invalid(format!(
+                "Threshold {threshold} exceeds the maximum of {MAX_CLIENT_THRESHOLD}"
+            ));
+        }
+    }
+    if enabled == Some(true) && threshold.is_none() && settings.threshold.is_none() {
+        return invalid(format!(
+            "The {name} limit has no threshold to turn on; give its threshold too"
+        ));
+    }
+    Ok(())
+}
+
+/// The gauge of the threshold of `limit` of the spam policy.
+fn count_limit_gauge(metrics: &TrafficControllerMetrics, limit: CountLimit) -> &IntGauge {
+    match limit {
+        CountLimit::ResponseItems => &metrics.spam_response_items_threshold,
+        CountLimit::RenderedFields => &metrics.spam_rendered_fields_threshold,
+    }
+}
+
+/// Sets the gauge of `limit` of the spam policy `spam` to the threshold in
+/// force, or to -1 while the limit is off, since 0 is a threshold that blocks
+/// every client.
+fn set_count_limit_gauge(
+    metrics: &TrafficControllerMetrics,
+    spam: &TrafficControlPolicy,
+    limit: CountLimit,
+) {
+    count_limit_gauge(metrics, limit).set(
+        threshold_in_force(spam.count_limit_settings(limit))
+            .map_or(-1, |threshold| threshold as i64),
+    );
+}
+
+/// The threshold of a count limit while the limit is on.
+fn threshold_in_force(settings: Option<CountLimitSettings>) -> Option<u64> {
+    settings
+        .filter(|settings| settings.enabled)
+        .and_then(|settings| settings.threshold)
+}
+
 /// Reports the thresholds the policies enforce.
 fn set_policy_config_metrics(
     policies: &Policies,
@@ -725,6 +877,9 @@ fn set_policy_config_metrics(
     }
     if let Some(threshold) = policies.error.client_threshold() {
         metrics.error_client_threshold.set(threshold as i64);
+    }
+    for limit in CountLimit::ALL {
+        set_count_limit_gauge(metrics, &policies.spam, limit);
     }
     if let PolicyType::FreqThreshold(config) = &policy_config.spam_policy_type {
         metrics
@@ -739,8 +894,9 @@ fn set_policy_config_metrics(
 }
 
 /// `policy_config` with each threshold that the node clamps at start clamped
-/// as the node clamps it: the `client-threshold` and the
-/// `proxied-client-threshold` of a `freq-threshold` policy, to 10^9.
+/// as the node clamps it: the `client-threshold`, the
+/// `proxied-client-threshold`, the `response-items-threshold` and the
+/// `rendered-fields-threshold` of a `freq-threshold` policy, to 10^9.
 pub fn with_thresholds_clamped(policy_config: &PolicyConfig) -> PolicyConfig {
     let mut policy_config = policy_config.clone();
     for policy_type in [
@@ -749,9 +905,14 @@ pub fn with_thresholds_clamped(policy_config: &PolicyConfig) -> PolicyConfig {
     ] {
         if let PolicyType::FreqThreshold(config) = policy_type {
             for threshold in [
-                &mut config.client_threshold,
-                &mut config.proxied_client_threshold,
-            ] {
+                Some(&mut config.client_threshold),
+                Some(&mut config.proxied_client_threshold),
+                config.response_items_threshold.as_mut(),
+                config.rendered_fields_threshold.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 *threshold = (*threshold).min(MAX_CLIENT_THRESHOLD);
             }
         }
@@ -972,28 +1133,39 @@ mod tests {
 
     const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
 
-    /// The policy that the request breaches.
-    #[derive(Clone, Copy)]
+    /// The policy, or the count limit of the spam policy, that the request
+    /// breaches.
+    #[derive(Clone, Copy, Debug)]
     enum PolicyKind {
         Spam,
         Error,
+        Count(CountLimit),
     }
 
-    /// Blocks the direct client on every tally of the given policy.
+    const COUNT_KINDS: [PolicyKind; 2] = [
+        PolicyKind::Count(CountLimit::ResponseItems),
+        PolicyKind::Count(CountLimit::RenderedFields),
+    ];
+
+    const ALL_KINDS: [PolicyKind; 4] = [
+        PolicyKind::Spam,
+        PolicyKind::Error,
+        COUNT_KINDS[0],
+        COUNT_KINDS[1],
+    ];
+
+    /// Blocks the direct client on every tally of the given policy, or on
+    /// every tally that charges the given count limit.
     fn policy_config(dry_run: bool, kind: PolicyKind) -> PolicyConfig {
-        let error = matches!(kind, PolicyKind::Error);
         let blocking_policy = PolicyType::TestNConnIP(1);
+        let (spam_policy_type, error_policy_type) = match kind {
+            PolicyKind::Spam => (blocking_policy, PolicyType::NoOp),
+            PolicyKind::Error => (PolicyType::NoOp, blocking_policy),
+            PolicyKind::Count(limit) => (count_limited(limit, 0), PolicyType::NoOp),
+        };
         PolicyConfig {
-            spam_policy_type: if error {
-                PolicyType::NoOp
-            } else {
-                blocking_policy.clone()
-            },
-            error_policy_type: if error {
-                blocking_policy
-            } else {
-                PolicyType::NoOp
-            },
+            spam_policy_type,
+            error_policy_type,
             spam_sample_rate: Weight::one(),
             // A TTL of zero would block nothing.
             connection_blocklist_ttl_sec: 120,
@@ -1011,7 +1183,36 @@ mod tests {
     fn breach(kind: PolicyKind) -> TrafficTally {
         let error_info =
             matches!(kind, PolicyKind::Error).then(|| (Weight::one(), "error".to_string()));
-        TrafficTally::new(Some(CLIENT), None, error_info, Weight::one())
+        let mut tally = TrafficTally::new(Some(CLIENT), None, error_info, Weight::one());
+        if let PolicyKind::Count(limit) = kind {
+            (tally.response_items, tally.rendered_fields) = counts_for(limit, 1);
+        }
+        tally
+    }
+
+    /// The response items and the rendered fields of a tally that carries
+    /// `count` for `limit` alone.
+    fn counts_for(limit: CountLimit, count: u32) -> (u32, u32) {
+        match limit {
+            CountLimit::ResponseItems => (count, 0),
+            CountLimit::RenderedFields => (0, count),
+        }
+    }
+
+    /// A spam policy whose request limit no test reaches, with `limit` at
+    /// `threshold` per second and a burst of 10 seconds of it.
+    fn count_limited(limit: CountLimit, threshold: u64) -> PolicyType {
+        let mut config = FreqThresholdConfig {
+            client_threshold: 1_000_000,
+            proxied_client_threshold: 1_000_000,
+            burst_secs: 10,
+            ..Default::default()
+        };
+        match limit {
+            CountLimit::ResponseItems => config.response_items_threshold = Some(threshold),
+            CountLimit::RenderedFields => config.rendered_fields_threshold = Some(threshold),
+        }
+        PolicyType::FreqThreshold(config)
     }
 
     #[tokio::test]
@@ -1819,6 +2020,7 @@ mod tests {
             client_threshold,
             proxied_client_threshold: client_threshold,
             burst_secs: 5,
+            ..Default::default()
         })
     }
 
@@ -3369,17 +3571,28 @@ mod tests {
         );
     }
 
-    /// The tally of one request with the spam and the error weight of a
-    /// request that breaches the policy of `kind`.
+    /// The tally of one request with the spam and the error weight, and the
+    /// counts, of a request that breaches the policy of `kind`.
     fn tally_breaching(checked_client: &CheckedClient, kind: PolicyKind) {
         let error_info =
             matches!(kind, PolicyKind::Error).then(|| (Weight::one(), "error".to_string()));
-        checked_client.tally(Weight::one(), error_info);
+        match kind {
+            PolicyKind::Count(limit) => {
+                let (response_items, rendered_fields) = counts_for(limit, 1);
+                checked_client.tally_with_response_counts(
+                    Weight::one(),
+                    error_info,
+                    response_items,
+                    rendered_fields,
+                );
+            }
+            PolicyKind::Spam | PolicyKind::Error => checked_client.tally(Weight::one(), error_info),
+        }
     }
 
     #[tokio::test]
     async fn a_client_that_an_allow_rule_serves_is_not_tallied() {
-        for kind in [PolicyKind::Spam, PolicyKind::Error] {
+        for kind in ALL_KINDS {
             let controller = TrafficController::init_for_test(PolicyConfig {
                 access_rules: AccessRules {
                     rules: vec![AccessRule {
@@ -3408,7 +3621,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_client_that_no_allow_rule_serves_is_tallied() {
-        for kind in [PolicyKind::Spam, PolicyKind::Error] {
+        for kind in ALL_KINDS {
             let controller = TrafficController::init_for_test(policy_config(false, kind));
             let checked_client = controller.check(&Some(CLIENT), &None).unwrap();
             assert!(!checked_client.is_allowed());
@@ -3927,12 +4140,28 @@ mod tests {
                 ..Default::default()
             })
         };
-        let policy_config = PolicyConfig {
+        let mut policy_config = PolicyConfig {
             spam_policy_type: high(5_000_000_000),
             error_policy_type: high(MAX_CLIENT_THRESHOLD - 1),
             ..Default::default()
         };
+        let PolicyType::FreqThreshold(spam) = &mut policy_config.spam_policy_type else {
+            unreachable!("the spam policy is freq-threshold");
+        };
+        spam.response_items_threshold = Some(5_000_000_000);
+        spam.rendered_fields_threshold = Some(MAX_CLIENT_THRESHOLD - 1);
         let clamped = with_thresholds_clamped(&policy_config);
+        let count_thresholds = |policy_type: &PolicyType| match policy_type {
+            PolicyType::FreqThreshold(config) => (
+                config.response_items_threshold,
+                config.rendered_fields_threshold,
+            ),
+            _ => panic!("the policies of the test are freq-threshold"),
+        };
+        assert_eq!(
+            count_thresholds(&clamped.spam_policy_type),
+            (Some(MAX_CLIENT_THRESHOLD), Some(MAX_CLIENT_THRESHOLD - 1))
+        );
         let thresholds = |policy_type: &PolicyType| match policy_type {
             PolicyType::FreqThreshold(config) => {
                 (config.client_threshold, config.proxied_client_threshold)
@@ -3951,6 +4180,10 @@ mod tests {
         assert_eq!(
             thresholds(&node.spam_policy_type).0,
             thresholds(&clamped.spam_policy_type).0
+        );
+        assert_eq!(
+            count_thresholds(&node.spam_policy_type),
+            count_thresholds(&clamped.spam_policy_type)
         );
         let test_policy = PolicyConfig {
             spam_policy_type: PolicyType::TestNConnIP(5_000_000_000),
@@ -4228,6 +4461,868 @@ mod tests {
                     false,
                 );
             }
+        }
+    }
+    /// The reason that the blocklist and the block line give a block after a
+    /// breach of `limit`.
+    fn count_limit_reason(limit: CountLimit) -> BlockReason {
+        limit.block_reason()
+    }
+
+    /// Charges `count` for `limit` in one request of `client`, which the
+    /// node checks first. The node tallies no request that it refuses, nor one
+    /// that an allow rule serves.
+    fn charge_count(controller: &TrafficController, client: IpAddr, limit: CountLimit, count: u32) {
+        if let Ok(checked_client) = controller.check(&Some(client), &None) {
+            let (response_items, rendered_fields) = counts_for(limit, count);
+            checked_client.tally_with_response_counts(
+                Weight::one(),
+                None,
+                response_items,
+                rendered_fields,
+            );
+        }
+    }
+
+    /// Asserts the goals of [`assert_the_block_line_goals`] for the key of
+    /// `row` after a breach of `limit`, and that the blocklist and each block
+    /// line of the key give the reason of the limit.
+    fn assert_the_count_limit_goals(
+        controller: &TrafficController,
+        row: &KeyRow,
+        lines: &[String],
+        expected: Expected,
+        limit: CountLimit,
+    ) {
+        assert_the_block_line_goals(controller, row, lines, expected);
+        let reason = count_limit_reason(limit);
+        let context = format!("{}, {limit:?}, lines: {lines:#?}", row.key);
+        for block in controller.blocklist(100).clients {
+            if block.client == row.key {
+                assert_eq!(block.reason, reason, "{context}");
+            }
+        }
+        let line_of_the_key = format!("client_blocked client={} ", row.key);
+        for line in lines.iter().filter(|line| line.contains(&line_of_the_key)) {
+            assert!(line.contains(&format!(" reason={reason} ")), "{context}");
+        }
+    }
+
+    /// A breach of a count limit blocks the key of its client. The block
+    /// line follows the rules of every other breach. Two addresses of one
+    /// key, also an IPv4 address and its IPv4-mapped form, share the cells of
+    /// the limit, and an allow rule that serves the whole key keeps it from
+    /// being charged.
+    #[tokio::test]
+    async fn a_breach_of_a_count_limit_blocks_the_key_of_its_client() {
+        let second_address_of_the_ipv6_key = address("2001:db8:1:2::9");
+        for limit in CountLimit::ALL {
+            for (row, with_allow_rule, second_address, expected) in [
+                (
+                    ipv4_key(),
+                    false,
+                    address("::ffff:10.0.0.1"),
+                    BLOCKED_AND_BANNED,
+                ),
+                (
+                    ipv6_key_that_an_allow_rule_serves_whole(),
+                    false,
+                    second_address_of_the_ipv6_key,
+                    BLOCKED_AND_BANNED,
+                ),
+                (
+                    ipv6_key_with_an_allowed_address_inside(),
+                    true,
+                    second_address_of_the_ipv6_key,
+                    BLOCKED_AND_BANNED,
+                ),
+                (
+                    ipv6_key_that_an_allow_rule_serves_whole(),
+                    true,
+                    second_address_of_the_ipv6_key,
+                    NOT_BLOCKED,
+                ),
+            ] {
+                let controller = TrafficController::init_for_test(PolicyConfig {
+                    spam_policy_type: count_limited(limit, 10),
+                    ..policy_config_for(&row, false, with_allow_rule)
+                });
+                // Each charge takes 60 of the burst of 100, so only the
+                // second one breaches, and only when both share the cells.
+                let log = capture_plain(|| {
+                    for client in [row.neighbour, second_address] {
+                        charge_count(&controller, client, limit, 60);
+                    }
+                });
+                assert_the_count_limit_goals(&controller, &row, &log.lines(), expected, limit);
+            }
+        }
+    }
+
+    /// A user that a forwarder names is charged as the user: a breach blocks
+    /// the user with no block line, and leaves the forwarder and its other
+    /// users served. The own requests of the forwarder are charged to the key
+    /// of the forwarder, and a breach there blocks the key with no block
+    /// line, but leaves the users of the forwarder served.
+    #[tokio::test]
+    async fn a_count_limit_charges_a_user_that_a_forwarder_names_as_the_user() {
+        let other_user = || {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                FORWARDED_CLIENT_IP_HEADER,
+                http::HeaderValue::from_static("198.51.100.8"),
+            );
+            headers
+        };
+        for limit in CountLimit::ALL {
+            let (response_items, rendered_fields) = counts_for(limit, 101);
+            for (row, forwarder) in [
+                ipv6_key_with_a_forwarder_inside(),
+                ipv4_key_of_a_forwarder(),
+            ] {
+                let controller_with_a_forwarder = || {
+                    let mut policy_config = PolicyConfig {
+                        spam_policy_type: count_limited(limit, 10),
+                        ..policy_config_for(&row, false, false)
+                    };
+                    policy_config.access_rules.forwarders = vec![forwarder.to_string()];
+                    TrafficController::init_for_test(policy_config)
+                };
+                let context = format!("{}, {limit:?}", row.key);
+
+                let controller = controller_with_a_forwarder();
+                let log = capture_plain(|| {
+                    check_request_of_the_user_of(&controller, forwarder)
+                        .expect("the user is served")
+                        .tally_with_response_counts(
+                            Weight::one(),
+                            None,
+                            response_items,
+                            rendered_fields,
+                        );
+                });
+                let lines = log.lines();
+                assert_the_block_line_goals_with_a_forwarder(
+                    &controller,
+                    &row,
+                    forwarder,
+                    &lines,
+                    NOT_BLOCKED,
+                    true,
+                );
+                assert_eq!(log.block_lines(), Vec::<String>::new(), "{context}");
+                assert!(
+                    controller
+                        .check(&Some(USER_OF_THE_FORWARDER), &None)
+                        .is_err(),
+                    "{context}"
+                );
+                let [blocked] = controller.blocklist(10).clients.try_into().unwrap();
+                assert_eq!(
+                    (blocked.client, blocked.reason),
+                    (USER_OF_THE_FORWARDER.to_string(), count_limit_reason(limit)),
+                    "{context}"
+                );
+                assert!(
+                    controller
+                        .resolve_forwarded_client_and_check(Some(forwarder), &other_user())
+                        .is_ok(),
+                    "{context}"
+                );
+
+                let controller = controller_with_a_forwarder();
+                let log = capture_plain(|| {
+                    controller
+                        .resolve_forwarded_client_and_check(
+                            Some(forwarder),
+                            &http::HeaderMap::new(),
+                        )
+                        .expect("the forwarder is served")
+                        .tally_with_response_counts(
+                            Weight::one(),
+                            None,
+                            response_items,
+                            rendered_fields,
+                        );
+                });
+                assert_the_block_line_goals_with_a_forwarder(
+                    &controller,
+                    &row,
+                    forwarder,
+                    &log.lines(),
+                    BLOCKED_WITH_NO_LINE,
+                    false,
+                );
+                assert_the_count_limit_goals(
+                    &controller,
+                    &row,
+                    &log.lines(),
+                    BLOCKED_WITH_NO_LINE,
+                    limit,
+                );
+            }
+        }
+    }
+
+    /// The requests that a user sends itself and the requests in which a
+    /// forwarder names it share the cells of a count limit. A breach in its
+    /// own request logs the block line.
+    #[tokio::test]
+    async fn the_own_requests_of_a_user_and_those_that_a_forwarder_names_share_a_count_limit() {
+        for limit in CountLimit::ALL {
+            let mut policy_config = PolicyConfig {
+                spam_policy_type: count_limited(limit, 10),
+                ..policy_config(false, PolicyKind::Spam)
+            };
+            policy_config.access_rules.forwarders = vec![FORWARDER.to_string()];
+            let controller = TrafficController::init_for_test(policy_config);
+            let (response_items, rendered_fields) = counts_for(limit, 60);
+            let log = capture_plain(|| {
+                check_request_forwarded_for_client(&controller)
+                    .expect("the user is served")
+                    .tally_with_response_counts(
+                        Weight::one(),
+                        None,
+                        response_items,
+                        rendered_fields,
+                    );
+                charge_count(&controller, CLIENT, limit, 60);
+            });
+            let [line] = log.block_lines().try_into().unwrap();
+            assert!(
+                line.ends_with(&format!(
+                    "client_blocked client=10.0.0.1 reason={} ttl_secs=120",
+                    count_limit_reason(limit)
+                )),
+                "{line}"
+            );
+            assert!(check_request_forwarded_for_client(&controller).is_err());
+        }
+    }
+
+    /// A request that breaches the request limit and a count limit blocks
+    /// with the reason `spam`. Of the count limits, the response-item limit
+    /// gives the reason when both breach. A breach of a count limit does not
+    /// give its reason to the block of a client behind a fullnode, which only
+    /// the request limit blocks.
+    #[tokio::test]
+    async fn a_request_that_breaches_several_limits_blocks_with_the_reason_of_the_first() {
+        let behind_a_fullnode = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        for (client_threshold, response_items, rendered_fields, reason) in [
+            (0, 1, 1, BlockReason::Spam),
+            (0, 0, 0, BlockReason::Spam),
+            (1_000_000, 1, 1, BlockReason::ResponseItems),
+            (1_000_000, 1, 0, BlockReason::ResponseItems),
+            (1_000_000, 0, 1, BlockReason::RenderedFields),
+        ] {
+            let context = format!("{client_threshold}, {response_items}, {rendered_fields}");
+            let controller = TrafficController::init_for_test(PolicyConfig {
+                spam_policy_type: PolicyType::FreqThreshold(FreqThresholdConfig {
+                    client_threshold,
+                    // Blocks every client behind a fullnode.
+                    proxied_client_threshold: 0,
+                    burst_secs: 10,
+                    response_items_threshold: Some(0),
+                    rendered_fields_threshold: Some(0),
+                    ..Default::default()
+                }),
+                ..policy_config(false, PolicyKind::Spam)
+            });
+            let mut tally =
+                TrafficTally::new(Some(CLIENT), Some(behind_a_fullnode), None, Weight::one());
+            tally.response_items = response_items;
+            tally.rendered_fields = rendered_fields;
+            let log = capture_plain(|| controller.tally(tally));
+            let [line] = log.block_lines().try_into().unwrap();
+            assert!(
+                line.ends_with(&format!(
+                    "client_blocked client=10.0.0.1 reason={reason} ttl_secs=120"
+                )),
+                "{context}: {line}"
+            );
+            let listed = controller
+                .blocklist(10)
+                .clients
+                .into_iter()
+                .map(|block| (block.client, block.proxied, block.reason))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                listed,
+                [
+                    ("10.0.0.1".to_string(), false, reason),
+                    ("192.0.2.1".to_string(), true, BlockReason::Spam),
+                ],
+                "{context}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dry_run_serves_a_breach_of_a_count_limit_and_logs_it_when_dry_run_goes_off() {
+        for kind in COUNT_KINDS {
+            let PolicyKind::Count(limit) = kind else {
+                unreachable!("a count kind");
+            };
+            let controller = TrafficController::init_for_test(policy_config(true, kind));
+            let log = capture_plain(|| controller.tally(breach(kind)));
+            assert_eq!(log.block_lines(), Vec::<String>::new(), "{kind:?}");
+            let [listed] = controller.blocklist(10).clients.try_into().unwrap();
+            assert_eq!(
+                (listed.client.as_str(), listed.reason),
+                ("10.0.0.1", count_limit_reason(limit)),
+                "{kind:?}"
+            );
+            assert!(controller.check(&Some(CLIENT), &None).is_ok(), "{kind:?}");
+            assert_eq!(
+                controller.metrics.num_dry_run_blocked_requests.get(),
+                1,
+                "{kind:?}"
+            );
+
+            let log = capture_plain(|| turn_dry_run_off(&controller));
+            let [line] = log.block_lines().try_into().unwrap();
+            assert!(
+                line.ends_with(&format!(
+                    "client_blocked client=10.0.0.1 reason={} ttl_secs=120",
+                    count_limit_reason(limit)
+                )),
+                "{line}"
+            );
+            assert!(controller.check(&Some(CLIENT), &None).is_err(), "{kind:?}");
+        }
+    }
+
+    /// The count limits charge only the tallies that the spam policy samples,
+    /// as the request limit does.
+    #[tokio::test]
+    async fn the_count_limits_charge_only_the_tallies_that_the_spam_policy_samples() {
+        for kind in COUNT_KINDS {
+            for (spam_sample_rate, spam_weight, charged) in [
+                (Weight::one(), Weight::one(), true),
+                (Weight::zero(), Weight::one(), false),
+                (Weight::one(), Weight::zero(), false),
+            ] {
+                let context = format!(
+                    "{kind:?}, rate {}, weight {}",
+                    spam_sample_rate.value(),
+                    spam_weight.value()
+                );
+                let controller = TrafficController::init_for_test(PolicyConfig {
+                    spam_sample_rate,
+                    ..policy_config(false, kind)
+                });
+                let mut tally = breach(kind);
+                tally.spam_weight = spam_weight;
+                controller.tally(tally);
+                assert_eq!(controller.metrics.tallies.get(), 1, "{context}");
+                assert_eq!(
+                    controller.metrics.tally_handled.get(),
+                    u64::from(charged),
+                    "{context}"
+                );
+                assert_eq!(
+                    controller.check(&Some(CLIENT), &None).is_err(),
+                    charged,
+                    "{context}"
+                );
+            }
+        }
+    }
+
+    /// Every tally in production carries counts of 0 yet. They charge no
+    /// count limit, also at a threshold of 0, which breaches on any charge.
+    #[tokio::test]
+    async fn a_tally_with_no_counts_charges_no_count_limit() {
+        for kind in COUNT_KINDS {
+            let controller = TrafficController::init_for_test(policy_config(false, kind));
+            let checked_client = controller.check(&Some(CLIENT), &None).unwrap();
+            for _ in 0..3 {
+                checked_client.tally(Weight::one(), None);
+            }
+            assert_eq!(controller.metrics.tally_handled.get(), 3, "{kind:?}");
+            assert!(controller.check(&Some(CLIENT), &None).is_ok(), "{kind:?}");
+
+            tally_breaching(&checked_client, kind);
+            assert!(controller.check(&Some(CLIENT), &None).is_err(), "{kind:?}");
+        }
+    }
+
+    /// A count limit charges the direct client of a tally only: not a client
+    /// whose IP the node could not resolve, nor a client behind a fullnode.
+    #[tokio::test]
+    async fn a_count_limit_charges_neither_an_unresolved_client_nor_a_client_behind_a_fullnode() {
+        for kind in COUNT_KINDS {
+            let controller = TrafficController::init_for_test(policy_config(false, kind));
+            for _ in 0..3 {
+                tally_breaching(&controller.check(&None, &None).unwrap(), kind);
+                let mut behind_a_fullnode = breach(kind);
+                behind_a_fullnode.direct = None;
+                behind_a_fullnode.through_fullnode = Some(CLIENT);
+                controller.tally(behind_a_fullnode);
+            }
+            assert_eq!(controller.metrics.tally_handled.get(), 6, "{kind:?}");
+            assert_eq!(
+                controller.blocklist(10),
+                BlockedClients::default(),
+                "{kind:?}"
+            );
+            assert!(controller.check(&None, &None).is_ok(), "{kind:?}");
+            assert!(controller.check(&None, &Some(CLIENT)).is_ok(), "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unblock_resets_the_count_limits_of_the_client() {
+        for limit in CountLimit::ALL {
+            let controller = TrafficController::init_for_test(PolicyConfig {
+                spam_policy_type: count_limited(limit, 10),
+                ..policy_config(false, PolicyKind::Spam)
+            });
+            // The burst is 100.
+            charge_count(&controller, CLIENT, limit, 60);
+            charge_count(&controller, CLIENT, limit, 60);
+            assert!(controller.check(&Some(CLIENT), &None).is_err(), "{limit:?}");
+
+            assert!(controller.unblock_client("10.0.0.1").unwrap());
+            // 40 cells were left before the unblock.
+            charge_count(&controller, CLIENT, limit, 60);
+            assert!(controller.check(&Some(CLIENT), &None).is_ok(), "{limit:?}");
+            charge_count(&controller, CLIENT, limit, 60);
+            assert!(controller.check(&Some(CLIENT), &None).is_err(), "{limit:?}");
+        }
+    }
+
+    /// The count limits belong to the spam policy alone, and an error policy
+    /// that sets one stops the node, as a config the node cannot apply does.
+    #[tokio::test]
+    async fn an_error_policy_with_a_count_limit_stops_the_node() {
+        for limit in CountLimit::ALL {
+            let policy_type = count_limited(limit, 10);
+            let started = TrafficController::init_for_test(PolicyConfig {
+                spam_policy_type: policy_type.clone(),
+                ..Default::default()
+            });
+            assert_eq!(
+                started.policies.spam.count_limit_settings(limit),
+                Some(CountLimitSettings {
+                    threshold: Some(10),
+                    enabled: true
+                })
+            );
+
+            let panic = std::panic::catch_unwind(|| {
+                TrafficController::init_for_test(PolicyConfig {
+                    error_policy_type: policy_type,
+                    ..Default::default()
+                })
+            })
+            .expect_err("the node does not start");
+            let message = panic
+                .downcast_ref::<&str>()
+                .map(|message| message.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .expect("a panic message");
+            assert_eq!(
+                message,
+                "error-policy-type takes no response-items-threshold or \
+                 rendered-fields-threshold; only spam-policy-type limits them",
+                "{limit:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_count_limit_gauges_show_the_thresholds_in_force() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            spam_policy_type: PolicyType::FreqThreshold(FreqThresholdConfig {
+                response_items_threshold: Some(7),
+                rendered_fields_threshold: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert_eq!(controller.metrics.spam_response_items_threshold.get(), 7);
+        assert_eq!(controller.metrics.spam_rendered_fields_threshold.get(), 0);
+
+        for spam_policy_type in [
+            PolicyType::FreqThreshold(FreqThresholdConfig::default()),
+            PolicyType::TestNConnIP(5),
+            PolicyType::NoOp,
+        ] {
+            let controller = TrafficController::init_for_test(PolicyConfig {
+                spam_policy_type,
+                ..Default::default()
+            });
+            assert_eq!(controller.metrics.spam_response_items_threshold.get(), -1);
+            assert_eq!(controller.metrics.spam_rendered_fields_threshold.get(), -1);
+        }
+    }
+
+    /// A request of the admin API that changes only `limit`, to `threshold`
+    /// and `enabled`.
+    fn count_limit_change(
+        limit: CountLimit,
+        threshold: Option<u64>,
+        enabled: Option<bool>,
+    ) -> TrafficControlReconfigParams {
+        match limit {
+            CountLimit::ResponseItems => TrafficControlReconfigParams {
+                response_items_threshold: threshold,
+                response_items_enabled: enabled,
+                ..Default::default()
+            },
+            CountLimit::RenderedFields => TrafficControlReconfigParams {
+                rendered_fields_threshold: threshold,
+                rendered_fields_enabled: enabled,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// The threshold and whether it is on of `limit` in `state`, as the admin
+    /// API answers them.
+    fn count_limit_in(
+        state: &TrafficControlReconfigParams,
+        limit: CountLimit,
+    ) -> (Option<u64>, Option<bool>) {
+        match limit {
+            CountLimit::ResponseItems => {
+                (state.response_items_threshold, state.response_items_enabled)
+            }
+            CountLimit::RenderedFields => (
+                state.rendered_fields_threshold,
+                state.rendered_fields_enabled,
+            ),
+        }
+    }
+
+    /// A spam policy whose request limit no test reaches, with no count
+    /// limit.
+    fn without_count_limits() -> PolicyType {
+        PolicyType::FreqThreshold(FreqThresholdConfig {
+            client_threshold: 1_000_000,
+            proxied_client_threshold: 1_000_000,
+            burst_secs: 10,
+            ..Default::default()
+        })
+    }
+
+    /// The admin API turns a count limit on with a threshold alone, turns it
+    /// off and on again with `enabled`, and keeps its threshold while it is
+    /// off. The answer, the settings in force and the gauge show each step,
+    /// and the other count limit stays as it was.
+    #[tokio::test]
+    async fn the_admin_api_turns_a_count_limit_on_and_off() {
+        for limit in CountLimit::ALL {
+            let [other] = CountLimit::ALL
+                .into_iter()
+                .filter(|other| *other != limit)
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let controller = TrafficController::init_for_test(PolicyConfig {
+                spam_policy_type: without_count_limits(),
+                ..policy_config(false, PolicyKind::Spam)
+            });
+            let breach_blocks = || {
+                charge_count(&controller, CLIENT, limit, 1);
+                let blocked = controller.check(&Some(CLIENT), &None).is_err();
+                controller.unblock_client("10.0.0.1").unwrap();
+                blocked
+            };
+            let gauge = |limit| count_limit_gauge(&controller.metrics, limit).get();
+            assert_eq!(
+                count_limit_in(&controller.get_current_state(), limit),
+                (None, Some(false))
+            );
+            assert_eq!(gauge(limit), -1);
+            assert!(!breach_blocks(), "{limit:?}");
+
+            for (change, expected, gauge_value, blocks) in [
+                ((Some(0), None), (Some(0), Some(true)), 0, true),
+                ((None, Some(false)), (Some(0), Some(false)), -1, false),
+                ((None, Some(true)), (Some(0), Some(true)), 0, true),
+                ((Some(5), Some(false)), (Some(5), Some(false)), -1, false),
+                ((Some(7), None), (Some(7), Some(true)), 7, false),
+            ] {
+                let context = format!("{limit:?}, {change:?}");
+                let answer = controller
+                    .admin_reconfigure(count_limit_change(limit, change.0, change.1))
+                    .unwrap();
+                assert_eq!(count_limit_in(&answer, limit), expected, "{context}");
+                assert_eq!(
+                    count_limit_in(&controller.get_current_state(), limit),
+                    expected,
+                    "{context}"
+                );
+                assert_eq!(gauge(limit), gauge_value, "{context}");
+                assert_eq!(breach_blocks(), blocks, "{context}");
+                assert_eq!(
+                    count_limit_in(&answer, other),
+                    (None, Some(false)),
+                    "{context}"
+                );
+                assert_eq!(gauge(other), -1, "{context}");
+            }
+        }
+    }
+
+    /// A rejected change of a count limit applies nothing, not even the valid
+    /// settings of the same request.
+    #[tokio::test]
+    async fn the_admin_api_rejects_a_count_limit_change_that_it_cannot_apply() {
+        for limit in CountLimit::ALL {
+            for (spam_policy_type, change, message) in [
+                (
+                    without_count_limits(),
+                    (None, Some(true)),
+                    "limit has no threshold to turn on",
+                ),
+                (
+                    without_count_limits(),
+                    (Some(MAX_CLIENT_THRESHOLD + 1), None),
+                    "exceeds the maximum",
+                ),
+                (
+                    PolicyType::NoOp,
+                    (Some(10), None),
+                    "only a freq-threshold spam policy has one",
+                ),
+                (
+                    PolicyType::TestNConnIP(5),
+                    (None, Some(false)),
+                    "only a freq-threshold spam policy has one",
+                ),
+            ] {
+                let context = format!("{limit:?}, {spam_policy_type:?}, {change:?}");
+                let controller = TrafficController::init_for_test(PolicyConfig {
+                    spam_policy_type,
+                    ..policy_config(false, PolicyKind::Spam)
+                });
+                let before = controller.get_current_state();
+                let gauges = || {
+                    CountLimit::ALL.map(|limit| count_limit_gauge(&controller.metrics, limit).get())
+                };
+                let gauges_before = gauges();
+                let result = controller.admin_reconfigure(TrafficControlReconfigParams {
+                    dry_run: Some(true),
+                    connection_blocklist_ttl_sec: Some(5),
+                    ..count_limit_change(limit, change.0, change.1)
+                });
+                assert!(
+                    matches!(&result, Err(IotaError::InvalidAdminRequest(text)) if text.contains(message)),
+                    "{context}: {result:?}"
+                );
+                let after = controller.get_current_state();
+                assert_eq!(
+                    (after.dry_run, after.connection_blocklist_ttl_sec),
+                    (before.dry_run, before.connection_blocklist_ttl_sec),
+                    "{context}"
+                );
+                for limit in CountLimit::ALL {
+                    assert_eq!(
+                        count_limit_in(&after, limit),
+                        count_limit_in(&before, limit),
+                        "{context}"
+                    );
+                }
+                assert_eq!(gauges(), gauges_before, "{context}");
+            }
+        }
+    }
+
+    /// A request with the settings in force keeps what the count limit
+    /// counted for each client. A new threshold, or turning the limit off and
+    /// on, starts each client again with its whole burst. Blocks in force
+    /// stay.
+    #[tokio::test]
+    async fn the_same_count_limit_settings_keep_the_counts_and_a_change_resets_them() {
+        let client = |last| IpAddr::V4(Ipv4Addr::new(10, 0, 0, last));
+        for limit in CountLimit::ALL {
+            let controller = TrafficController::init_for_test(PolicyConfig {
+                spam_policy_type: count_limited(limit, 10),
+                ..policy_config(false, PolicyKind::Spam)
+            });
+            let reconfigure = |threshold, enabled| {
+                controller
+                    .admin_reconfigure(count_limit_change(limit, threshold, enabled))
+                    .unwrap();
+            };
+            let served = |client| controller.check(&Some(client), &None).is_ok();
+            // Each charge takes 60 of a burst of 100, or of 110 at 11 per
+            // second.
+            let blocked = client(1);
+            charge_count(&controller, blocked, limit, 60);
+            charge_count(&controller, blocked, limit, 60);
+            assert!(!served(blocked), "{limit:?}");
+
+            let kept = client(2);
+            charge_count(&controller, kept, limit, 60);
+            reconfigure(Some(10), Some(true));
+            charge_count(&controller, kept, limit, 60);
+            assert!(!served(kept), "{limit:?}");
+
+            for (reset, case, change) in [
+                (client(3), "a new threshold", [(Some(11), None)].as_slice()),
+                (
+                    client(4),
+                    "off and on",
+                    &[(None, Some(false)), (None, Some(true))],
+                ),
+            ] {
+                charge_count(&controller, reset, limit, 60);
+                for (threshold, enabled) in change {
+                    reconfigure(*threshold, *enabled);
+                }
+                charge_count(&controller, reset, limit, 60);
+                assert!(served(reset), "{limit:?}, {case}");
+            }
+            assert!(!served(blocked), "{limit:?}");
+            assert!(!served(kept), "{limit:?}");
+        }
+    }
+
+    /// Turning a count limit off keeps the blocks that it made, with their
+    /// reason. Under dry run the block line comes when dry run goes off.
+    #[tokio::test]
+    async fn turning_a_count_limit_off_keeps_the_blocks_that_it_made() {
+        for kind in COUNT_KINDS {
+            let PolicyKind::Count(limit) = kind else {
+                unreachable!("a count kind");
+            };
+            for dry_run in [false, true] {
+                let context = format!("{kind:?}, dry run {dry_run}");
+                let controller = TrafficController::init_for_test(policy_config(dry_run, kind));
+                let log = capture_plain(|| {
+                    controller.tally(breach(kind));
+                    controller
+                        .admin_reconfigure(count_limit_change(limit, None, Some(false)))
+                        .unwrap();
+                    if dry_run {
+                        turn_dry_run_off(&controller);
+                    }
+                });
+                let [line] = log.block_lines().try_into().unwrap();
+                assert!(
+                    line.ends_with(&format!(
+                        "client_blocked client=10.0.0.1 reason={} ttl_secs=120",
+                        count_limit_reason(limit)
+                    )),
+                    "{context}: {line}"
+                );
+                let [listed] = controller.blocklist(10).clients.try_into().unwrap();
+                assert_eq!(listed.reason, count_limit_reason(limit), "{context}");
+                assert!(controller.check(&Some(CLIENT), &None).is_err(), "{context}");
+            }
+        }
+    }
+
+    /// A request that turns a count limit off with a threshold of 0 blocks no
+    /// client, also with tallies at the same time: the tallies see the
+    /// threshold of 0 only together with the limit turned off.
+    #[tokio::test]
+    async fn turning_a_count_limit_off_with_a_threshold_of_0_blocks_no_client_meanwhile() {
+        for limit in CountLimit::ALL {
+            let controller = TrafficController::init_for_test(PolicyConfig {
+                spam_policy_type: count_limited(limit, 1_000_000),
+                ..policy_config(false, PolicyKind::Spam)
+            });
+            let changes_done = std::sync::atomic::AtomicBool::new(false);
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..1000 {
+                        for (threshold, enabled) in [(0, false), (1_000_000, true)] {
+                            controller
+                                .admin_reconfigure(count_limit_change(
+                                    limit,
+                                    Some(threshold),
+                                    Some(enabled),
+                                ))
+                                .unwrap();
+                        }
+                    }
+                    changes_done.store(true, std::sync::atomic::Ordering::Release);
+                });
+                start.wait();
+                let (response_items, rendered_fields) = counts_for(limit, 1);
+                while !changes_done.load(std::sync::atomic::Ordering::Acquire) {
+                    let mut tally = TrafficTally::new(Some(CLIENT), None, None, Weight::one());
+                    tally.response_items = response_items;
+                    tally.rendered_fields = rendered_fields;
+                    controller.tally(tally);
+                }
+            });
+            assert_eq!(
+                controller.blocklist(10),
+                BlockedClients::default(),
+                "{limit:?}"
+            );
+        }
+    }
+
+    /// The status and the runtime config show the count limits in force. A
+    /// limit that is off has no threshold in the runtime config, also one
+    /// that the node started with, so that a saved config does what the node
+    /// does now.
+    #[tokio::test]
+    async fn the_status_and_the_runtime_config_show_the_count_limits_in_force() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            spam_policy_type: PolicyType::FreqThreshold(FreqThresholdConfig {
+                client_threshold: 100,
+                response_items_threshold: Some(2000),
+                rendered_fields_threshold: Some(3000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        controller
+            .admin_reconfigure(TrafficControlReconfigParams {
+                response_items_enabled: Some(false),
+                rendered_fields_threshold: Some(4000),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let status = controller.status();
+        assert_eq!(
+            (
+                status.response_items_threshold,
+                status.response_items_enabled,
+                status.rendered_fields_threshold,
+                status.rendered_fields_enabled,
+            ),
+            (Some(2000), Some(false), Some(4000), Some(true))
+        );
+        let config = controller.runtime_policy_config();
+        let PolicyType::FreqThreshold(spam) = &config.spam_policy_type else {
+            panic!("the spam policy rate limits");
+        };
+        assert_eq!(
+            (
+                spam.client_threshold,
+                spam.response_items_threshold,
+                spam.rendered_fields_threshold,
+            ),
+            (100, None, Some(4000))
+        );
+
+        for spam_policy_type in [PolicyType::NoOp, PolicyType::TestNConnIP(5)] {
+            let status = TrafficController::init_for_test(PolicyConfig {
+                spam_policy_type,
+                ..Default::default()
+            })
+            .status();
+            assert_eq!(
+                (
+                    status.response_items_threshold,
+                    status.response_items_enabled,
+                    status.rendered_fields_threshold,
+                    status.rendered_fields_enabled,
+                ),
+                (None, None, None, None)
+            );
         }
     }
 }
