@@ -233,6 +233,20 @@ impl TallyHandle {
         }
     }
 
+    /// Account for the items of a list read that the call tallied as one
+    /// request: each of the `count` items counts as one response item, and
+    /// contributes `rendered_fields_per_item` rendered fields. No item counts
+    /// as a request for the spam policy. Call [`Self::tally_item`] for the
+    /// request itself. The tally of each item is its own, so
+    /// `spam-sample-rate` samples each item.
+    pub fn tally_response_items_of_one_request(&self, count: usize, rendered_fields_per_item: u32) {
+        for _ in 0..count {
+            self.0
+                .checked_client
+                .tally_response_counts_only(1, rendered_fields_per_item);
+        }
+    }
+
     /// Start to account for one item of a batch response. The returned guard
     /// tallies the item once, as [`Self::tally_item`] does: with the code
     /// passed to [`ItemTallyGuard::tally`], or with `Code::Ok` when it is

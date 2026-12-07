@@ -1449,7 +1449,8 @@ struct ReadCase {
     cells: Cells,
 }
 
-/// A read of `n` items that charges `rendered_fields` rendered fields.
+/// A read of `n` items that charges `rendered_fields` rendered fields, and one
+/// request for each item.
 fn case(name: &'static str, read: Read, n: u64, rendered_fields: u64) -> ReadCase {
     ReadCase {
         name,
@@ -1459,6 +1460,18 @@ fn case(name: &'static str, read: Read, n: u64, rendered_fields: u64) -> ReadCas
             response_items: n,
             rendered_fields,
         },
+    }
+}
+
+/// A list read of `n` items that charges `rendered_fields` rendered fields, and
+/// one request for the whole call.
+fn list_case(name: &'static str, read: Read, n: u64, rendered_fields: u64) -> ReadCase {
+    ReadCase {
+        cells: Cells {
+            requests: 1,
+            ..case(name, read, n, rendered_fields).cells
+        },
+        ..case(name, read, n, rendered_fields)
     }
 }
 
@@ -1485,25 +1498,25 @@ fn read_cases() -> Vec<ReadCase> {
             3,
             0,
         ),
-        case(
+        list_case(
             "list_owned_objects, json",
             Read::OwnedObjects("json", 3),
             3,
             3,
         ),
-        case(
+        list_case(
             "list_owned_objects",
             Read::OwnedObjects("reference", 3),
             3,
             0,
         ),
-        case(
+        list_case(
             "list_dynamic_fields, json_name, field_object json and child_object display",
             Read::DynamicFields("json_name,field_object.json,child_object.display", 2),
             2,
             2 * (1 + 1 + 2),
         ),
-        case(
+        list_case(
             "list_dynamic_fields",
             Read::DynamicFields("field_id", 2),
             2,
@@ -1584,6 +1597,30 @@ async fn a_read_charges_the_cells_of_its_items_to_each_limit() {
         for limit in Limit::ALL {
             assert_a_read_charges(&case, limit).await;
         }
+    }
+}
+
+/// A list read charges one request for the call, however many items its page
+/// holds. With the spam limit at two cells, one item per request would breach
+/// it.
+#[tokio::test]
+async fn a_page_of_many_items_costs_one_spam_request() {
+    for case in [
+        list_case(
+            "list_owned_objects, 20 items",
+            Read::OwnedObjects("json", 20),
+            20,
+            20,
+        ),
+        list_case(
+            "list_dynamic_fields, 20 items",
+            Read::DynamicFields("field_id", 20),
+            20,
+            0,
+        ),
+    ] {
+        assert_eq!(case.cells.requests, 1);
+        assert_a_read_charges(&case, Limit::Spam).await;
     }
 }
 

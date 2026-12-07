@@ -231,10 +231,10 @@ pub struct FreqThresholdConfig {
     /// client: the items, such as objects or transactions, that the node
     /// returns to it. The gRPC reads `GetObjects`, `GetTransactions`,
     /// `ListOwnedObjects` and `ListDynamicFields` charge one for each item
-    /// that they return. Absent, the limit is off. Only `spam-policy-type`
-    /// takes it: the node does not start with it under `error-policy-type`.
-    /// The node charges only the items that `spam-sample-rate` samples, as for
-    /// `client-threshold`. The burst is `burst-secs` of this rate. Zero blocks
+    /// that they return, and one request for the call to `client-threshold`. Absent, the limit is
+    /// off. Only `spam-policy-type` takes it: the node does not start with it under
+    /// `error-policy-type`. The node charges only the items that `spam-sample-rate` samples,
+    /// as for `client-threshold`. The burst is `burst-secs` of this rate. Zero blocks
     /// every client that gets an item; values above 10^9 are clamped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_items_threshold: Option<u64>,

@@ -202,9 +202,13 @@ A read that returns many items, or for which the node renders the JSON or the Di
 - `response-items-threshold`: the items per second, such as objects or transactions, that the node returns to a client.
 - `rendered-fields-threshold`: the fields per second that the node renders for a client, such as the JSON or the Display of an object.
 
-The node charges these limits for four reads of the gRPC API: `GetObjects` and `GetTransactions` of the ledger service, and `ListOwnedObjects` and `ListDynamicFields` of the state service. It charges each item that a read returns, also an item that holds an error, such as an object that the node does not have. One item charges:
+The node charges these limits for four reads of the gRPC API: `GetObjects` and `GetTransactions` of the ledger service, and `ListOwnedObjects` and `ListDynamicFields` of the state service. It charges each item that a read returns, also an item that holds an error, such as an object that the node does not have. The two limits count what the node returns. `client-threshold` counts what the client asks for:
 
-- one request to `client-threshold`;
+- `GetObjects` and `GetTransactions` charge one request to `client-threshold` for each item, and at least one request for the call.
+- `ListOwnedObjects` and `ListDynamicFields` charge one request to `client-threshold` for the call, however many items the page holds.
+
+Each returned item, for all four reads, charges:
+
 - one item to `response-items-threshold`;
 - the rendered fields that the read mask names for the item to `rendered-fields-threshold`.
 
