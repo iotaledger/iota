@@ -21,8 +21,8 @@ use dashmap::{DashMap, mapref::entry::Entry};
 use iota_common::fatal;
 use iota_metrics::spawn_monitored_task;
 use iota_types::traffic_control::{
-    AccessRuleAction, AccessRules, BlockReason, BlockedClient, BlockedClients, ClientIdSource,
-    DefaultAction, FORWARDED_CLIENT_IP_HEADER, PolicyConfig,
+    AccessRule, AccessRuleAction, AccessRuleAdded, AccessRules, BlockReason, BlockedClient,
+    BlockedClients, ClientIdSource, DefaultAction, FORWARDED_CLIENT_IP_HEADER, PolicyConfig,
 };
 use ipnet::{IpNet, Ipv4Net};
 use parking_lot::{Mutex, ReentrantMutex};
@@ -48,45 +48,21 @@ pub(crate) const MAX_BLOCKLIST_TTL_SEC: u64 = 30 * 24 * 60 * 60;
 struct Block {
     expiration: SystemTime,
     reason: BlockReason,
-    /// The expiration that the last block log line of this block gave, if a
-    /// line was logged. Dry run blocks without logging, so that it logs
-    /// nothing for clients it still serves.
-    logged_until: Option<SystemTime>,
+    /// Whether the block line of this block was logged. Dry run blocks
+    /// without logging, so that it logs nothing for clients it still serves.
+    logged: bool,
     /// Whether a block of the client came from a request that it sent to
-    /// this node itself, or from a manual block. A client that only trusted
-    /// forwarders named never connects to this node, so a host firewall
-    /// cannot act on its block, and the block logs no line.
+    /// this node itself. A client that only trusted forwarders named never
+    /// connects to this node, so a host firewall cannot act on its block, and
+    /// the block logs no line.
     connects_to_this_node: bool,
-    /// When the manual block of an operator that is part of this block ends,
-    /// if one is: at the end of the TTL that the operator gave, also when a
-    /// breach makes the block last longer, or the block lasted longer
-    /// already. Only a manual block stops the requests in which a forwarder
-    /// names a user.
-    manual_until: Option<SystemTime>,
 }
 
 impl Block {
-    /// The reason that the admin API and the block lines show at `now`:
-    /// `manual` while the manual block of an operator is in force, also when
-    /// a breach makes the block last longer. Otherwise the reason of the block
-    /// that sets the expiration.
-    fn listed_reason(&self, now: SystemTime) -> BlockReason {
-        if self.manual_until.is_some_and(|until| now < until) {
-            BlockReason::Manual
-        } else {
-            self.reason
-        }
-    }
-
-    /// Whether the block needs a block log line: none was logged, or a manual
-    /// block outlasts the logged one, so that the firewall keeps its ban as
-    /// long. A breach that outlasts the logged block does not, since it can
-    /// repeat on every request.
+    /// Whether the block needs a block log line: none was logged, and the
+    /// client connects to this node.
     fn needs_log_line(&self) -> bool {
-        self.connects_to_this_node
-            && self.logged_until.is_none_or(|logged_until| {
-                self.reason == BlockReason::Manual && self.expiration > logged_until
-            })
+        self.connects_to_this_node && !self.logged
     }
 }
 
@@ -205,15 +181,6 @@ impl Blocklist {
             || blocked(&prefix(proxied_client), &self.proxied_clients)
     }
 
-    /// Whether the direct client `client` has a manual block of an operator
-    /// in force. A breach does not make the manual block last longer.
-    fn blocks_manually(&self, client: IpAddr) -> bool {
-        let now = SystemTime::now();
-        self.clients
-            .get(&client_prefix(client, self.ipv6_prefix_len))
-            .is_some_and(|block| block.manual_until.is_some_and(|until| now < until))
-    }
-
     /// Refuses each client that a policy reports as breaching it, except a
     /// direct client whose address `direct_client_address`, or whose whole
     /// key, an allow rule decides for. The addresses in `response` must
@@ -251,64 +218,7 @@ impl Blocklist {
         connects_to_this_node: bool,
         rules: &ArcSwap<RuleSet>,
     ) {
-        self.block_client_for(
-            client,
-            IpNet::from(address.to_canonical()),
-            reason,
-            self.ttls.connection_blocklist_ttl_sec(),
-            connects_to_this_node,
-            rules,
-        );
-    }
-
-    /// Refuses the direct client `client` for `ttl_secs` with the reason
-    /// `manual`, unless an allow rule decides for `target`, the address or
-    /// the prefix in `client` that the operator named. Returns its block in
-    /// force, or `None` when an unblock at the same time dropped it. Logs the
-    /// block line outside dry run, also when the block outlasts one whose line
-    /// was logged.
-    fn block_manually(
-        &self,
-        client: IpAddr,
-        target: IpNet,
-        ttl_secs: u64,
-        rules: &ArcSwap<RuleSet>,
-    ) -> Option<BlockedClient> {
-        let connects_to_this_node = true;
-        self.block_client_for(
-            client,
-            target,
-            BlockReason::Manual,
-            ttl_secs,
-            connects_to_this_node,
-            rules,
-        );
-        let block = self.clients.get(&client)?;
-        let proxied = false;
-        self.describe(
-            client,
-            proxied,
-            block.reason,
-            block.expiration,
-            block.manual_until,
-            SystemTime::now(),
-        )
-    }
-
-    /// Refuses `client` for `ttl_secs`, as [`Self::block_client`] does, unless
-    /// an allow rule decides for `decided_for`: the address that breached a
-    /// policy, or the address or the prefix that an operator named. A breach
-    /// also blocks nothing when an allow rule decides for the whole key
-    /// `client`.
-    fn block_client_for(
-        &self,
-        client: IpAddr,
-        decided_for: IpNet,
-        reason: BlockReason,
-        ttl_secs: u64,
-        connects_to_this_node: bool,
-        rules: &ArcSwap<RuleSet>,
-    ) {
+        let address = IpNet::from(address.to_canonical());
         if insert_block(
             &self.clients,
             &self.metrics.connection_ip_blocklist_len,
@@ -318,19 +228,19 @@ impl Blocklist {
             connects_to_this_node,
             || {
                 let rules = rules.load();
-                // The address or the network at hand decides, not the other addresses of the key.
-                let allowed = rules.allow_rule_deciding_for(&decided_for).is_some()
-                    // A rule change lifts such a block, so a breach must not make it again.
-                    || (reason != BlockReason::Manual && self.allow_rule_decides_for(&rules, client));
+                // The address at hand decides, not the other addresses of the key.
+                // A rule change lifts a block of a key that an allow rule decides for as a
+                // whole, so a breach must not make it again.
+                let allowed = rules.allow_rule_deciding_for(&address).is_some()
+                    || self.allow_rule_decides_for(&rules, client);
                 (!allowed).then(|| !rules.dry_run && self.may_log_block_line(&rules, client))
             },
         ) {
             let _log_lines = self.log_lines.lock();
             // An unblock may have dropped the block since, and logged its line.
             let line = self.clients.get(&client).and_then(|block| {
-                let now = SystemTime::now();
-                let seconds_left = seconds_left(block.logged_until?, now)?;
-                Some((block.listed_reason(now), seconds_left))
+                let seconds_left = seconds_left(block.expiration, SystemTime::now())?;
+                Some((block.reason, seconds_left))
             });
             if let Some((line_reason, line_ttl_secs)) = line {
                 log_block(client, self.ipv6_prefix_len, line_reason, line_ttl_secs);
@@ -479,29 +389,21 @@ impl Blocklist {
             let mut blocks_in_map = map
                 .iter()
                 .filter(|entry| now < entry.value().expiration)
-                .map(|entry| {
-                    let block = entry.value();
-                    (
-                        *entry.key(),
-                        block.listed_reason(now),
-                        block.expiration,
-                        block.manual_until,
-                    )
-                })
+                .map(|entry| (*entry.key(), entry.value().reason, entry.value().expiration))
                 .collect::<Vec<_>>();
             blocks_in_map.sort_unstable_by_key(|(client, ..)| *client);
-            blocks.extend(blocks_in_map.into_iter().map(
-                |(client, reason, expiration, manual_until)| {
-                    (client, proxied, reason, expiration, manual_until)
-                },
-            ));
+            blocks.extend(
+                blocks_in_map
+                    .into_iter()
+                    .map(|(client, reason, expiration)| (client, proxied, reason, expiration)),
+            );
         }
         let omitted = blocks.len().saturating_sub(limit);
         blocks.truncate(limit);
         let clients = blocks
             .into_iter()
-            .filter_map(|(client, proxied, reason, expiration, manual_until)| {
-                self.describe(client, proxied, reason, expiration, manual_until, now)
+            .filter_map(|(client, proxied, reason, expiration)| {
+                self.describe(client, proxied, reason, expiration, now)
             })
             .collect();
         BlockedClients { clients, omitted }
@@ -515,7 +417,6 @@ impl Blocklist {
         proxied: bool,
         reason: BlockReason,
         expiration: SystemTime,
-        manual_until: Option<SystemTime>,
         now: SystemTime,
     ) -> Option<BlockedClient> {
         Some(BlockedClient {
@@ -523,7 +424,6 @@ impl Blocklist {
             proxied,
             reason,
             seconds_left: seconds_left(expiration, now)?,
-            manual_seconds_left: manual_until.and_then(|until| seconds_left(until, now)),
         })
     }
 
@@ -550,12 +450,8 @@ impl Blocklist {
             {
                 continue;
             }
-            block.logged_until = Some(block.expiration);
-            unlogged.push((
-                client,
-                block.listed_reason(now),
-                remaining.as_secs_f64().ceil() as u64,
-            ));
+            block.logged = true;
+            unlogged.push((client, block.reason, remaining.as_secs_f64().ceil() as u64));
         }
         for (client, reason, ttl_secs) in unlogged {
             log_block(client, self.ipv6_prefix_len, reason, ttl_secs);
@@ -989,7 +885,7 @@ impl ClientAccessManager {
                 })
                 .collect(),
             default: rules.default,
-            forwarders: names(&rules.forwarders),
+            forwarders: rules.forwarders.iter().map(IpNet::to_string).collect(),
         }
     }
 
@@ -1031,29 +927,25 @@ impl ClientAccessManager {
     }
 
     /// Whether to serve a request in which `forwarder` names `user`, under
-    /// `rules`, with dry run considered. A deny rule or a manual block of the
-    /// forwarder refuses the request, unless an allow rule decides for the
-    /// forwarder. A block that a policy gave the forwarder for its own
-    /// requests does not. Otherwise `user` is checked as [`Self::check`]
-    /// checks a client, except that the default action does not apply: a
-    /// user that no rule decides for is limited. An allow rule of the
-    /// forwarder does not serve its users. A request that the forwarder check
-    /// does not refuse is counted as forwarded. Under dry run, a request that
-    /// the forwarder check would refuse is counted once, as refused for the
-    /// forwarder.
+    /// `rules`, with dry run considered. A deny rule that decides for the
+    /// forwarder refuses the request. An allow rule that decides for the
+    /// forwarder does not, and neither does a block that a policy gave the
+    /// forwarder for its own requests. Otherwise `user` is checked as
+    /// [`Self::check`] checks a client, except that the default action does
+    /// not apply: a user that no rule decides for is limited. An allow rule of
+    /// the forwarder does not serve its users. A request that the forwarder
+    /// check does not refuse is counted as forwarded. Under dry run, a request
+    /// that the forwarder check would refuse is counted once, as refused for
+    /// the forwarder.
     fn check_forwarder_then_user(
         &self,
         rules: &RuleSet,
         forwarder: IpAddr,
         user: IpAddr,
     ) -> ClientAccess {
-        let forwarder_refusal = match rules.list_of_deciding_rule(&Some(forwarder)) {
-            Some(AccessRuleList::Deny) => Some(Refusal::DenyRule),
-            Some(AccessRuleList::Allow) => None,
-            None => self
-                .blocklist
-                .blocks_manually(forwarder)
-                .then_some(Refusal::Blocklist),
+        let forwarder_refusal = match rules.deciding_action(&Some(forwarder)) {
+            Some(AccessRuleAction::Deny) => Some(Refusal::DenyRule),
+            Some(AccessRuleAction::Allow) | None => None,
         };
         let forwarder = Some(forwarder);
         let user = Some(user);
@@ -1420,8 +1312,8 @@ fn blocked(client: &Option<IpAddr>, blocklist: &BlockMap) -> bool {
 /// blocks nothing, and so does a `decide` that returns `None`. Otherwise
 /// `decide` returns whether to log. Returns whether to log the block: when a
 /// block of the client in force came from a client that connects to this
-/// node, once per block rather than once per breach, again once the block has
-/// expired, and again when a manual block outlasts the logged one.
+/// node, once per block rather than once per breach, and again once the block
+/// has expired.
 fn insert_block(
     blocklist: &BlockMap,
     len_gauge: &IntGauge,
@@ -1452,29 +1344,14 @@ fn insert_block(
             entry.insert(Block {
                 expiration,
                 reason,
-                logged_until: log.then_some(expiration),
+                logged: log,
                 connects_to_this_node,
-                manual_until: (reason == BlockReason::Manual).then_some(expiration),
             });
             log
         }
         Entry::Occupied(mut entry) => {
             let block = entry.get_mut();
             let active = now < block.expiration;
-            let manual_until = if reason == BlockReason::Manual {
-                // The TTL that the operator gave sets the end of the manual
-                // block, also under a longer block. A longer manual block in
-                // force keeps its end.
-                Some(
-                    block
-                        .manual_until
-                        .filter(|until| active && *until > expiration)
-                        .unwrap_or(expiration),
-                )
-            } else {
-                // A breach does not make the manual block last longer.
-                block.manual_until.filter(|_| active)
-            };
             // A breach never shortens an active block, so that the block lasts
             // at least as long as its log line told the firewall. The block
             // that sets the expiration gives the reason.
@@ -1486,10 +1363,9 @@ fn insert_block(
             *block = Block {
                 expiration,
                 reason,
-                logged_until: block.logged_until.filter(|_| active),
+                logged: block.logged && active,
                 connects_to_this_node: connects_to_this_node
                     || (active && block.connects_to_this_node),
-                manual_until,
             };
             let log = log && !block.logged;
             if log {
@@ -1540,7 +1416,7 @@ async fn run_clear_blocklists_loop(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::net::Ipv4Addr;
 
     use super::*;
@@ -1668,23 +1544,22 @@ mod tests {
         log
     }
 
-    /// The block line gives the block that the node keeps. Here a manual block
-    /// that dry run kept from the log is in force when dry run goes off. A
-    /// breach comes after the new rules are in force, and before the blocks
-    /// that dry run kept from the log are logged. The breach is shorter, so
-    /// the node keeps the manual block, and the breach logs the line: with the
-    /// reason and the seconds left of the manual block, as the listing gives
-    /// them.
+    /// The block line gives the block that the node keeps. Here a spam block
+    /// that dry run kept from the log is in force, and a shorter TTL is set
+    /// since. When dry run goes off, a breach comes after the new rules are in
+    /// force, and before the blocks that dry run kept from the log are logged.
+    /// The breach is shorter, so the node keeps the spam block, and the breach
+    /// logs the line: with the reason and the seconds left of the spam block,
+    /// as the listing gives them.
     #[tokio::test]
     async fn a_shorter_breach_logs_the_line_of_the_block_that_the_node_keeps() {
         for (breaching, key) in [
             (CLIENT, "10.0.0.1"),
             (v6([0x2001, 0xdb8, 1, 2, 0, 0, 0, 9]), "2001:db8:1:2::/64"),
         ] {
-            let manager = manager(base_policy_config(true, 120));
-            manager
-                .block_manually(parse_access_rule(manual_target).unwrap(), 300)
-                .unwrap();
+            let manager = manager(base_policy_config(true, 300));
+            manager.block_client(breaching, BlockReason::Spam);
+            manager.reconfigure(None, Some(120), None);
             let log = act_while_dry_run_goes_off(&manager, || {
                 manager.block_client(breaching, BlockReason::Error);
             });
@@ -1709,31 +1584,6 @@ mod tests {
                 log.lines()
             );
         }
-    }
-
-    /// The line that a breach logs while dry run goes off gives the reason
-    /// that the listing gives: `manual` for a manual block that a breach
-    /// extended under dry run.
-    #[tokio::test]
-    async fn a_breach_while_dry_run_goes_off_logs_the_listed_reason_of_the_block() {
-        let manager = manager(base_policy_config(true, 120));
-        manager.block_manually(IpNet::from(CLIENT), 60).unwrap();
-        // The breach extends the block to the connection TTL, 120 seconds.
-        manager.block_client(CLIENT, BlockReason::Spam);
-        let log = act_while_dry_run_goes_off(&manager, || {
-            manager.block_client(CLIENT, BlockReason::Error);
-        });
-
-        let [listed] = manager.blocklist(10).clients.try_into().unwrap();
-        assert_eq!(
-            (listed.client.as_str(), listed.reason),
-            ("10.0.0.1", BlockReason::Manual)
-        );
-        let [line] = log.block_lines().try_into().unwrap();
-        let (_, ttl_secs) = line
-            .split_once("client_blocked client=10.0.0.1 reason=manual ttl_secs=")
-            .unwrap_or_else(|| panic!("{line}"));
-        assert!(["119", "120"].contains(&ttl_secs), "{line}");
     }
 
     #[tokio::test]
@@ -1846,10 +1696,10 @@ mod tests {
         }
     }
 
-    /// A policy config with the allow rules `allow` and the deny rules `deny`
-    /// in a valid order: the rule with the longer prefix first. A rule that
-    /// does not parse comes first, and keeps its place among the others.
-    fn with_rules(allow: &[&str], deny: &[&str], default: DefaultAction) -> PolicyConfig {
+    /// The allow rules `allow` and the deny rules `deny` in a valid order: the
+    /// rule with the longer prefix first. A rule that does not parse comes
+    /// first, and keeps its place among the others.
+    pub(crate) fn rules_in_a_valid_order(allow: &[&str], deny: &[&str]) -> Vec<AccessRule> {
         let mut rules: Vec<_> = allow
             .iter()
             .map(|network| (AccessRuleAction::Allow, *network))
@@ -1863,7 +1713,26 @@ mod tests {
                 parse_access_rule(network).map_or(u8::MAX, |network| network.prefix_len()),
             )
         });
-        with_ordered_rules(&rules, default)
+        rules
+            .into_iter()
+            .map(|(action, network)| AccessRule {
+                action,
+                network: network.to_string(),
+            })
+            .collect()
+    }
+
+    /// A policy config with the allow rules `allow` and the deny rules `deny`
+    /// in a valid order, see [`rules_in_a_valid_order`].
+    fn with_rules(allow: &[&str], deny: &[&str], default: DefaultAction) -> PolicyConfig {
+        PolicyConfig {
+            access_rules: AccessRules {
+                rules: rules_in_a_valid_order(allow, deny),
+                default,
+                ..Default::default()
+            },
+            ..base_policy_config(false, 120)
+        }
     }
 
     fn ip(address: &str) -> Option<IpAddr> {
@@ -2500,7 +2369,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_deny_rule_or_a_manual_block_of_the_forwarder_refuses_the_users_it_names() {
+    async fn a_deny_rule_of_the_forwarder_refuses_the_users_it_names_and_a_policy_block_does_not() {
         let forwarder: IpAddr = "10.0.0.5".parse().unwrap();
         let user_request = |manager: &ClientAccessManager| {
             manager.resolve_forwarded_client_and_check(Some(forwarder), &[b"198.51.100.7"])
@@ -2528,65 +2397,10 @@ mod tests {
             user_request(&manager),
             (named_by_forwarder("198.51.100.7"), ClientAccess::Limited)
         );
-        manager.block_manually(IpNet::from(forwarder), 300).unwrap();
-        assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Refused);
-        assert_eq!(
-            user_request(&manager),
-            (named_by_forwarder("198.51.100.7"), ClientAccess::Refused)
-        );
-    }
-
-    /// A manual block that a breach extends is still listed as manual, and
-    /// still refuses the users of the forwarder, until an unblock.
-    #[tokio::test]
-    async fn a_manual_block_of_a_forwarder_that_a_breach_extends_still_refuses_its_users() {
-        let manager = manager(with_forwarders(&["10.0.0.5"]));
-        let forwarder = ip("10.0.0.5").unwrap();
-        manager.block_manually(IpNet::from(forwarder), 60).unwrap();
-        // The breach blocks for the connection TTL, 120 seconds.
-        manager.block_client(forwarder, BlockReason::Spam);
-        assert_eq!(manager.blocklist(10).clients[0].reason, BlockReason::Manual);
-        assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Refused);
-        assert_eq!(
-            forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
-            ClientAccess::Refused
-        );
-
-        assert!(manager.unblock(forwarder));
-        manager.block_client(forwarder, BlockReason::Spam);
-        assert_eq!(
-            forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
-            ClientAccess::Limited
-        );
-    }
-
-    /// A rule change drops the blocks of the clients that an allow rule
-    /// decides for. A forwarder is no allow rule, so its manual block stays,
-    /// and still refuses the users that it names.
-    #[tokio::test]
-    async fn a_manual_block_of_a_forwarder_stays_manual_after_a_rule_change() {
-        let manager = manager(with_forwarders(&["10.0.0.5"]));
-        let forwarder = ip("10.0.0.5").unwrap();
-        manager.block_manually(IpNet::from(forwarder), 300).unwrap();
-
-        manager
-            .add_rule(
-                AccessRuleList::Allow,
-                parse_access_rule("198.51.100.7").unwrap(),
-            )
-            .unwrap();
-        let blocks = manager.blocklist(10).clients;
-        assert_eq!(blocks.len(), 1, "{blocks:?}");
-        assert_eq!(blocks[0].reason, BlockReason::Manual);
-        assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Refused);
-        assert_eq!(
-            forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
-            ClientAccess::Refused
-        );
     }
 
     #[tokio::test]
-    async fn under_dry_run_only_a_manual_block_of_the_forwarder_is_counted_for_its_users() {
+    async fn under_dry_run_a_policy_block_of_the_forwarder_is_counted_for_its_own_requests_only() {
         let manager = manager(PolicyConfig {
             dry_run: true,
             ..with_forwarders(&["10.0.0.5"])
@@ -2600,13 +2414,6 @@ mod tests {
         assert_eq!(manager.metrics.num_dry_run_blocked_requests.get(), 0);
         assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Limited);
         assert_eq!(manager.metrics.num_dry_run_blocked_requests.get(), 1);
-
-        manager.block_manually(IpNet::from(forwarder), 300).unwrap();
-        assert_eq!(
-            forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
-            ClientAccess::Limited
-        );
-        assert_eq!(manager.metrics.num_dry_run_blocked_requests.get(), 2);
         assert_eq!(manager.metrics.requests_blocked_at_protocol.get(), 0);
     }
 
@@ -2700,7 +2507,7 @@ mod tests {
         assert_eq!(user_access(b"198.51.100.8"), ClientAccess::Limited);
         manager
             .add_rule(
-                AccessRuleList::Allow,
+                AccessRuleAction::Allow,
                 parse_access_rule("198.51.100.8").unwrap(),
             )
             .unwrap();
@@ -2713,7 +2520,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_longer_deny_rule_inside_an_allowed_network_refuses_a_forwarder_or_a_user() {
+    async fn a_deny_rule_inside_an_allowed_network_refuses_a_forwarder_or_a_user() {
         let manager = manager(add_forwarders(
             &["10.0.0.0/24"],
             with_rules(
@@ -2740,10 +2547,12 @@ mod tests {
         // must follow the snapshot alone.
         let manager = manager(with_forwarders(&[]));
         let snapshot = |deny: &[&str]| RuleSet {
-            allow: vec![],
-            deny: deny
+            rules: deny
                 .iter()
-                .map(|rule| parse_access_rule(rule).unwrap())
+                .map(|rule| Rule {
+                    action: AccessRuleAction::Deny,
+                    network: parse_access_rule(rule).unwrap(),
+                })
                 .collect(),
             default: DefaultAction::Limit,
             forwarders: vec![parse_access_rule("10.0.0.5").unwrap()],
@@ -2920,28 +2729,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_manual_block_of_a_forwarder_is_accepted_and_refuses_its_own_and_forwarded_requests()
-    {
-        for (default, own_access) in [
-            (DefaultAction::Limit, ClientAccess::Limited),
-            (DefaultAction::Deny, ClientAccess::Limited),
-        ] {
+    async fn a_policy_block_of_a_forwarder_refuses_its_own_requests_and_not_the_users_it_names() {
+        for default in [DefaultAction::Limit, DefaultAction::Deny] {
             let manager = manager(add_forwarders(
                 &["10.0.0.5"],
                 with_rules(&["198.51.100.7"], &[], default),
             ));
-            assert_eq!(own_request(&manager, "10.0.0.5"), own_access);
+            assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Limited);
             assert_eq!(
                 forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
                 ClientAccess::Allowed
             );
-            manager
-                .block_manually(IpNet::from(ip("10.0.0.5").unwrap()), 300)
-                .expect("a forwarder has no allow rule");
+            manager.block_client(ip("10.0.0.5").unwrap(), BlockReason::Spam);
             assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Refused);
             assert_eq!(
                 forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
-                ClientAccess::Refused
+                ClientAccess::Allowed
             );
         }
     }
@@ -2959,7 +2762,7 @@ mod tests {
         );
         manager
             .add_rule(
-                AccessRuleList::Allow,
+                AccessRuleAction::Allow,
                 parse_access_rule("10.0.0.5").unwrap(),
             )
             .unwrap();
@@ -3028,15 +2831,13 @@ mod tests {
             &["10.0.0.5"],
             with_rules(&[], &[], DefaultAction::Limit),
         )));
-        manager
-            .block_manually(IpNet::from(ip("10.0.0.5").unwrap()), 300)
-            .unwrap();
+        manager.block_client(ip("10.0.0.5").unwrap(), BlockReason::Spam);
         assert_eq!(own_request(&manager, "10.0.0.5"), ClientAccess::Limited);
         assert_eq!(
             forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
             ClientAccess::Limited
         );
-        assert_eq!(manager.metrics.num_dry_run_blocked_requests.get(), 2);
+        assert_eq!(manager.metrics.num_dry_run_blocked_requests.get(), 1);
         assert_eq!(manager.metrics.requests_blocked_at_protocol.get(), 0);
     }
 
@@ -3651,6 +3452,7 @@ mod tests {
                 })
                 .collect(),
             default: DefaultAction::Limit,
+            forwarders: vec![],
             dry_run: false,
         }
     }

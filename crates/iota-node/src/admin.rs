@@ -894,52 +894,6 @@ fn traffic_control_blocklist_response(
     json_response(state.traffic_control_blocklist(limit.unwrap_or(DEFAULT_BLOCKLIST_LIMIT)))
 }
 
-async fn block_traffic_control_client(
-    State(state): State<Arc<AuthorityState>>,
-    Query(query): Query<ManualBlockQuery>,
-) -> (StatusCode, String) {
-    block_traffic_control_client_response(&state, query)
-}
-
-fn block_traffic_control_client_response(
-    state: &AuthorityState,
-    ManualBlockQuery { client, ttl_sec }: ManualBlockQuery,
-) -> (StatusCode, String) {
-    change_response(
-        state
-            .block_traffic_control_client(&client, ttl_sec)
-            .map(|block| {
-                let dry_run_note = if state.traffic_control_dry_run().unwrap_or(false) {
-                    " Dry run is on, so the node still serves it."
-                } else {
-                    ""
-                };
-                // Every accepted manual block sets the manual block of the client.
-                info!(client =% block.client, ttl_sec, "Traffic control client blocked");
-                let new_block_is_in_force =
-                    block.reason == BlockReason::Manual && block.seconds_left <= ttl_sec;
-                if new_block_is_in_force {
-                    format!(
-                        "Blocked {} for {} seconds.{dry_run_note}",
-                        block.client, block.seconds_left
-                    )
-                } else {
-                    let manual_block_end = match block.manual_seconds_left {
-                        Some(manual) if manual != block.seconds_left => {
-                            format!(" The manual block ends in {manual} seconds.")
-                        }
-                        _ => String::new(),
-                    };
-                    format!(
-                        "{} keeps the longer block in force: {} seconds left, with the reason \
-                         {}.{manual_block_end}{dry_run_note}",
-                        block.client, block.seconds_left, block.reason
-                    )
-                }
-            }),
-    )
-}
-
 async fn unblock_traffic_control_client(
     State(state): State<Arc<AuthorityState>>,
     Query(query): Query<UnblockQuery>,
@@ -1753,39 +1707,6 @@ mod tests {
         }
     }
 
-    /// A manual block of a client that a longer block of a breach refuses
-    /// keeps that block in force. The answer gives the reason of that block,
-    /// and when the manual block ends.
-    #[tokio::test]
-    async fn the_answer_to_a_manual_block_under_a_longer_block_gives_its_reason_and_end() {
-        let state = authority(Some(PolicyConfig {
-            spam_policy_type: iota_types::traffic_control::PolicyType::TestNConnIP(1),
-            spam_sample_rate: iota_types::traffic_control::Weight::one(),
-            connection_blocklist_ttl_sec: 600,
-            dry_run: false,
-            ..Default::default()
-        }))
-        .await;
-        state
-            .traffic_controller
-            .clone()
-            .unwrap()
-            .check(&Some("203.0.113.9".parse().unwrap()), &None)
-            .expect("the node serves the client")
-            .tally(iota_types::traffic_control::Weight::one(), None);
-        let (status, body) =
-            block_traffic_control_client_response(&state, query("/?client=203.0.113.9&ttl_sec=60"));
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert!(
-            body.starts_with("203.0.113.9 keeps the longer block in force: "),
-            "{body}"
-        );
-        assert!(
-            body.contains(", with the reason spam. The manual block ends in 60 seconds."),
-            "{body}"
-        );
-    }
-
     /// Each change of traffic control through the admin API logs one info
     /// line with what it changed. A refused request logs no line, and neither
     /// does a request that changes nothing.
@@ -1891,32 +1812,6 @@ mod tests {
                     "INFO iota_node::admin: Traffic control access rule removed action=allow \
                      network=198.51.100.0/24",
                 ),
-            ),
-            (
-                "POST",
-                "/traffic-control/blocklist?client=2001:db8:1:2::5&ttl_sec=60",
-                StatusCode::OK,
-                Some(
-                    "INFO iota_node::admin: Traffic control client blocked \
-                     client=2001:db8:1:2::/64 ttl_sec=60",
-                ),
-            ),
-            // The longer block of the prefix stays in force, and the manual
-            // block is set.
-            (
-                "POST",
-                "/traffic-control/blocklist?client=2001:db8:1:2::9&ttl_sec=30",
-                StatusCode::OK,
-                Some(
-                    "INFO iota_node::admin: Traffic control client blocked \
-                     client=2001:db8:1:2::/64 ttl_sec=30",
-                ),
-            ),
-            (
-                "POST",
-                "/traffic-control/blocklist?client=203.0.113.9&ttl_sec=0",
-                StatusCode::BAD_REQUEST,
-                None,
             ),
             (
                 "DELETE",
@@ -2131,8 +2026,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(DEFAULT_DENY_WARNING), "{body}");
         for advice in [
-            "On a validator this also refuses the other nodes that send it requests.",
-            "With `x-forwarded-for`, allow rules cannot admit them",
+            "On a validator, the other nodes that send it requests need allow rules too.",
+            "With `x-forwarded-for`, a request without that header matches no allow rule.",
         ] {
             assert!(body.contains(advice), "{body}");
         }
