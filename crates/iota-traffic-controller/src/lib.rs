@@ -6309,6 +6309,7 @@ mod tests {
                 client_threshold: threshold,
                 proxied_client_threshold: threshold,
                 burst_secs: 5,
+                ..Default::default()
             })
         };
         let mut policy_config = PolicyConfig {
@@ -6795,7 +6796,6 @@ mod tests {
                     burst_secs: 10,
                     response_items_threshold: Some(0),
                     rendered_fields_threshold: Some(0),
-                    ..Default::default()
                 }),
                 ..policy_config(false, PolicyKind::Spam)
             });
