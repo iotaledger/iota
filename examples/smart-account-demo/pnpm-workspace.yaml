@@ -1,0 +1,7 @@
+# Keeps this example out of the pnpm workspace at the repository root.
+packages: []
+
+# Neither needs its install script here.
+allowBuilds:
+  esbuild: false
+  protobufjs: false
