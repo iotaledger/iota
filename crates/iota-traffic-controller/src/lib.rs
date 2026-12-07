@@ -3319,6 +3319,7 @@ mod tests {
                     network: CLIENT.to_string(),
                 }],
                 default: DefaultAction::Deny,
+                ..Default::default()
             },
             dry_run: false,
             ..Default::default()
