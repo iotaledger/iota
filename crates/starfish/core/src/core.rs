@@ -3431,7 +3431,7 @@ mod test {
         let mut core_catch_up = core_fixture_catch_up.core;
         let (missing_references, missing_transactions) = core_catch_up
             .add_commit_sync_headers_and_transactions(block_headers, transactions)
-            .expect("We should not fail with certified commits");
+            .expect("adding commit sync headers and transactions should succeed");
         assert!(missing_references.is_empty());
         let first_missing_transaction_from_skipped = *missing_transactions
             .iter()
