@@ -113,7 +113,7 @@ use iota_types::{
         ProtocolConfig, SupportedProtocolVersions, SupportedProtocolVersionsWithHashes,
     },
     traffic_control::{
-        AccessRuleList, AccessRules, BlockedClient, BlockedClients, PolicyConfig,
+        AccessRuleAction, AccessRuleAdded, AccessRules, BlockedClients, PolicyConfig,
         SimulationGasBalances, TrafficControlReconfigParams, TrafficControlStatus,
     },
     transaction::*,
@@ -2707,37 +2707,38 @@ impl AuthorityState {
         Ok(self.traffic_controller_for_admin()?.access_rules())
     }
 
-    /// Adds an access rule to `list`, and returns whether `list` did not hold
-    /// it already.
+    /// Adds the access rule `action` `network`, and returns where the node put
+    /// it.
     ///
     /// # Errors
     ///
     /// `InvalidAdminRequest` when traffic control is off on this node, when
-    /// `rule` is neither an IP address nor a CIDR network, or has host bits
-    /// set, or when the other list holds the same network.
+    /// `network` is neither an IP address nor a CIDR network, or has host bits
+    /// set, or when the rules hold the same network with the other action.
     pub fn add_traffic_control_access_rule(
         &self,
-        list: AccessRuleList,
-        rule: &str,
-    ) -> IotaResult<bool> {
+        action: AccessRuleAction,
+        network: &str,
+    ) -> IotaResult<AccessRuleAdded> {
         self.traffic_controller_for_admin()?
-            .add_access_rule(list, rule)
+            .add_access_rule(action, network)
     }
 
-    /// Removes an access rule from `list`, and returns whether `list` held it.
+    /// Removes the access rule `action` `network`, and returns whether the
+    /// rules held it.
     ///
     /// # Errors
     ///
     /// `InvalidAdminRequest` when traffic control is off on this node, or when
-    /// `rule` is neither an IP address nor a CIDR network, or has host bits
+    /// `network` is neither an IP address nor a CIDR network, or has host bits
     /// set.
     pub fn remove_traffic_control_access_rule(
         &self,
-        list: AccessRuleList,
-        rule: &str,
+        action: AccessRuleAction,
+        network: &str,
     ) -> IotaResult<bool> {
         self.traffic_controller_for_admin()?
-            .remove_access_rule(list, rule)
+            .remove_access_rule(action, network)
     }
 
     /// The name of the access rule `rule` as the node holds it, such as
@@ -2768,22 +2769,6 @@ impl AuthorityState {
     /// `InvalidAdminRequest` when traffic control is off on this node.
     pub fn traffic_control_blocklist(&self, limit: usize) -> IotaResult<BlockedClients> {
         Ok(self.traffic_controller_for_admin()?.blocklist(limit))
-    }
-
-    /// Refuses `client`, an IP address or an IPv6 prefix as the blocklist
-    /// names it, for `ttl_sec` seconds, and returns its block in force.
-    ///
-    /// # Errors
-    ///
-    /// `InvalidAdminRequest` when traffic control is off on this node, or when
-    /// [`TrafficController::block_client_manually`] rejects the block.
-    pub fn block_traffic_control_client(
-        &self,
-        client: &str,
-        ttl_sec: u64,
-    ) -> IotaResult<BlockedClient> {
-        self.traffic_controller_for_admin()?
-            .block_client_manually(client, ttl_sec)
     }
 
     /// Drops the blocks of `client`, an IP address or an IPv6 prefix as the

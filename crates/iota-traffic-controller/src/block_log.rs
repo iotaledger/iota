@@ -178,11 +178,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_manual_block_and_an_unblock_name_the_client() {
+    fn a_block_and_an_unblock_name_the_client() {
         let v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
         assert_eq!(
-            block_log_line(v4, 64, BlockReason::Manual, 60),
-            "client_blocked client=203.0.113.7 reason=manual ttl_secs=60"
+            block_log_line(v4, 64, BlockReason::Spam, 60),
+            "client_blocked client=203.0.113.7 reason=spam ttl_secs=60"
         );
         let prefix = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0, 0, 0, 0));
         assert_eq!(
