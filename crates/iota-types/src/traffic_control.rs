@@ -460,6 +460,62 @@ mod tests {
         assert_eq!(config.access_rules.deny, ["192.0.2.0/24"]);
     }
 
+    /// A key that `policy-config` does not know loads and changes nothing,
+    /// at each level, as in the rest of the node config.
+    #[test]
+    fn an_unknown_policy_config_key_loads_and_changes_nothing() {
+        let known = r#"{
+            "client-id-source": "socket-addr",
+            "spam-policy-type": {"freq-threshold": {"client-threshold": 7}},
+            "error-policy-type": {"freq-threshold": {"client-threshold": 3}},
+            "dry-run": false
+        }"#;
+        let with_unknown = r#"{
+            "client-id-source": "socket-addr",
+            "spam-policy-type": {"freq-threshold": {"client-threshold": 7, "unknown-key": 1}},
+            "error-policy-type": {"freq-threshold": {"client-threshold": 3, "unknown-key": 1}},
+            "dry-run": false,
+            "unknown-key": 1
+        }"#;
+        let known: super::PolicyConfig = serde_json::from_str(known).unwrap();
+        let loaded: super::PolicyConfig = serde_json::from_str(with_unknown).unwrap();
+        assert_eq!(
+            serde_json::to_value(&loaded).unwrap(),
+            serde_json::to_value(&known).unwrap()
+        );
+    }
+
+    /// The keys that earlier versions read load like any unknown key, and a
+    /// saved config does not hold them.
+    #[test]
+    fn the_keys_that_earlier_versions_read_load_and_are_not_saved() {
+        let with_old_keys = r#"{
+            "spam-policy-type": {"freq-threshold": {
+                "client-threshold": 7,
+                "update-interval-secs": 1,
+                "sketch-capacity": 50000,
+                "sketch-probability": 0.999,
+                "sketch-tolerance": 0.2
+            }},
+            "channel-capacity": 6000
+        }"#;
+        let config: super::PolicyConfig = serde_json::from_str(with_old_keys).unwrap();
+        let super::PolicyType::FreqThreshold(spam) = &config.spam_policy_type else {
+            panic!("the spam policy is freq-threshold");
+        };
+        assert_eq!(spam.client_threshold, 7);
+        let saved = serde_json::to_string(&config).unwrap();
+        for key in [
+            "channel-capacity",
+            "update-interval-secs",
+            "sketch-capacity",
+            "sketch-probability",
+            "sketch-tolerance",
+        ] {
+            assert!(!saved.contains(key), "{saved}");
+        }
+    }
+
     #[test]
     fn the_former_burst_key_still_parses() {
         let config: super::FreqThresholdConfig =

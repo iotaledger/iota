@@ -954,6 +954,36 @@ mod tests {
         assert_eq!(controller.metrics.unresolved_client_requests.get(), 1);
     }
 
+    /// A key that no version reads loads and changes nothing, so the node
+    /// logs nothing about it. The keys that earlier versions read are such
+    /// keys.
+    #[tokio::test]
+    async fn keys_that_the_node_does_not_read_log_no_warning() {
+        let policy_config: PolicyConfig = serde_json::from_str(
+            r#"{
+                "spam-policy-type": {"freq-threshold": {
+                    "client-threshold": 1000,
+                    "update-interval-secs": 1,
+                    "sketch-capacity": 50000,
+                    "sketch-probability": 0.999,
+                    "sketch-tolerance": 0.2,
+                    "unknown-key": 1
+                }},
+                "error-policy-type": {"freq-threshold": {"client-threshold": 50}},
+                "channel-capacity": 6000,
+                "unknown-key": 1
+            }"#,
+        )
+        .unwrap();
+        let log = capture_plain(|| drop(TrafficController::init_for_test(policy_config)));
+        let warnings = log
+            .lines()
+            .into_iter()
+            .filter(|line| line.contains("WARN"))
+            .collect::<Vec<_>>();
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
     fn denying_by_default() -> TrafficController {
         TrafficController::init_for_test(PolicyConfig {
             access_rules: AccessRules {
