@@ -585,8 +585,8 @@ impl Core {
     )> {
         let _scope = monitored_scope("Core::add_commit_sync_headers_and_transactions");
 
-        // Transactions must be added before processing commits to ensure they are
-        // available when creating new commits.
+        // Add the transactions first: accepting the headers can create commits that need
+        // them.
         if !transactions.is_empty() {
             self.add_transactions(transactions, DataSource::CommitSyncer)?;
         }
