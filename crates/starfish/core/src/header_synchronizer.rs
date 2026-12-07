@@ -326,10 +326,11 @@ impl HeaderSynchronizerHandle {
         missing_block_refs: BTreeSet<BlockRef>,
         peer_index: AuthorityIndex,
     ) -> ConsensusResult<()> {
-        if peer_index == self.context.own_index {
+        // Only our own index has no fetch task.
+        let Some(sender) = self.fetch_block_senders.get(&peer_index) else {
             error!("We should never attempt to fetch block headers from our own node");
             return Ok(());
-        }
+        };
 
         // Skip while fast commit syncer is active — headers for committed ranges
         // will be supplied by fast sync's reinitialization. Prevents racing with
@@ -354,15 +355,10 @@ impl HeaderSynchronizerHandle {
         // will handle any still missing blocks in next run. The slot is reserved
         // before locking, so refs are never locked for a full queue while another
         // peer could fetch them.
-        let permit = self
-            .fetch_block_senders
-            .get(&peer_index)
-            .expect("Fatal error, sender should be present")
-            .try_reserve()
-            .map_err(|err| match err {
-                TrySendError::Full(()) => ConsensusError::SynchronizerSaturated(peer_index),
-                TrySendError::Closed(()) => ConsensusError::Shutdown,
-            })?;
+        let permit = sender.try_reserve().map_err(|err| match err {
+            TrySendError::Full(()) => ConsensusError::SynchronizerSaturated(peer_index),
+            TrySendError::Closed(()) => ConsensusError::Shutdown,
+        })?;
 
         let Some(blocks_guard) = self.inflight_block_headers_map.lock_headers(
             missing_block_refs,
