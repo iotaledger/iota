@@ -1224,18 +1224,40 @@ mod tests {
         }
 
         /// Missing transactions are tolerated (the transaction synchronizer
-        /// fetches them later) and record no misbehavior.
+        /// fetches them later) and record no misbehavior. The result holds
+        /// every header in commit order and only the returned transaction.
         #[tokio::test]
         async fn tolerates_missing_transactions_without_misbehavior() {
             let context = Arc::new(Context::new_for_test(4).0);
             let (commits, block_headers, mut transactions) = two_commit_response(&context);
             transactions.truncate(1);
+            let expected_block_headers = block_headers.clone();
+            let returned_transaction_ref =
+                bcs::from_bytes::<SerializedTransactionsV2>(&transactions[0])
+                    .unwrap()
+                    .transaction_ref;
 
             let (result, inner) =
                 run_fetch_once(commits, block_headers, transactions, context).await;
 
             let certified = result.unwrap();
             assert_eq!(certified.commits.len(), 2);
+            assert_eq!(
+                certified
+                    .block_headers
+                    .iter()
+                    .map(|header| header.serialized().clone())
+                    .collect::<Vec<_>>(),
+                expected_block_headers
+            );
+            assert_eq!(
+                certified
+                    .transactions
+                    .iter()
+                    .map(|transaction| transaction.transaction_ref())
+                    .collect::<Vec<_>>(),
+                vec![returned_transaction_ref]
+            );
             assert_unprovable_faults(&inner, vec![0; 4]);
         }
 
