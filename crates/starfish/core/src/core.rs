@@ -1270,9 +1270,7 @@ impl Core {
         verified_block
     }
 
-    /// Runs commit rule to attempt to commit additional blocks from the DAG. If
-    /// any `certified_commits` are provided, then it will attempt to commit
-    /// those first before trying to commit any further leaders.
+    /// Runs commit rule to attempt to commit additional blocks from the DAG.
     #[instrument(level = "trace", skip_all)]
     fn try_commit(
         &mut self,
@@ -1324,9 +1322,6 @@ impl Core {
                 fail_point!("consensus-after-leader-schedule-change");
             }
             assert!(commits_until_update > 0);
-
-            // Always try to process the synced commits first. If there are certified
-            // commits to process then the decided leaders and the commits will be returned.
 
             let mut decided_leaders = self.committer.try_decide(self.last_finalized_leader);
 
