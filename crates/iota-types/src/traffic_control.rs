@@ -512,6 +512,25 @@ mod tests {
         assert_eq!(config.simulation_gas_limit, None);
     }
 
+    /// A key of `simulation-gas-limit` that the node does not know loads and
+    /// changes nothing, as in the rest of the node config.
+    #[test]
+    fn an_unknown_simulation_gas_limit_key_loads_and_changes_nothing() {
+        let config: super::PolicyConfig = serde_json::from_str(
+            r#"{"simulation-gas-limit": {
+                "gas-per-sec": 1000000, "burst-gas": 20000000, "max-simulations": 4
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.simulation_gas_limit,
+            Some(super::SimulationGasLimitConfig {
+                gas_per_sec: 1_000_000,
+                burst_gas: 20_000_000,
+            })
+        );
+    }
+
     /// Unlike any other key of `policy-config`, an unknown key of
     /// `access-rules` stops the node: a misspelled `rules` would drop every rule.
     #[test]
