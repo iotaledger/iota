@@ -2713,7 +2713,10 @@ mod tests {
         assert_eq!(
             config.access_rules,
             AccessRules {
-                rules: vec![],
+                rules: vec![AccessRule {
+                    action: AccessRuleAction::Allow,
+                    network: "198.51.100.0/24".to_string(),
+                }],
                 default: DefaultAction::Deny,
                 forwarders: vec![],
             }
