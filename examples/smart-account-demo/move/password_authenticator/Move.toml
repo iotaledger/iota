@@ -1,0 +1,9 @@
+[package]
+name = "password_authenticator"
+edition = "2024"
+
+[dependencies]
+Iota = { local = "../../../../crates/iota-framework/packages/iota-framework" }
+
+[addresses]
+password_authenticator = "0x0"
