@@ -331,7 +331,6 @@ impl<C: NetworkClient> RegularCommitSyncer<C> {
                     .join(","),
             );
 
-            // Compare the fetched transactions with those the commits list.
             let expected_transactions: BTreeSet<TransactionRef> = commits
                 .iter()
                 .flat_map(|c| c.committed_transactions())
