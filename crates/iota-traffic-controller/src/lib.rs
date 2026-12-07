@@ -22,7 +22,7 @@ use std::{
 use iota_types::{
     error::IotaError,
     traffic_control::{
-        AccessRuleList, ClientIdSource, PolicyConfig, PolicyType, TrafficControlReconfigParams,
+        AccessRuleAction, ClientIdSource, PolicyConfig, PolicyType, TrafficControlReconfigParams,
     },
 };
 use tracing::error;
@@ -33,6 +33,10 @@ use self::{
     metrics::TrafficControllerMetrics,
 };
 use crate::policies::{MAX_CLIENT_THRESHOLD, TrafficControlPolicy, TrafficTally};
+
+fn invalid_access_rule(network: &str, error: String) -> IotaError {
+    IotaError::InvalidAdminRequest(format!("{network:?}: {error}"))
+}
 
 /// The spam and error policies.
 struct Policies {
@@ -96,9 +100,10 @@ impl TrafficController {
     /// # Panics
     ///
     /// If an access rule is neither an IP address nor a CIDR network, if it
-    /// has host bits set, if a network is both an allow rule and a deny rule,
-    /// if a blocklist TTL exceeds the maximum, if `ipv6-prefix-len` is out of
-    /// range, or if a `freq-threshold` policy has a `burst-secs` of 0.
+    /// has host bits set, if `access-rules.rules` holds the same network twice
+    /// or a rule after a rule that holds all of its addresses, if a blocklist
+    /// TTL exceeds the maximum, if `ipv6-prefix-len` is out of range, or if a
+    /// `freq-threshold` policy has a `burst-secs` of 0.
     pub fn init(policy_config: PolicyConfig, metrics: Arc<TrafficControllerMetrics>) -> Self {
         let client_access = Arc::new(ClientAccessManager::new(&policy_config, metrics.clone()));
         let policies = Policies {
@@ -144,33 +149,44 @@ impl TrafficController {
         }
     }
 
-    /// Adds an access rule, an IP address or a CIDR network, to `list`, and
-    /// returns whether the list did not hold it already. The next check
-    /// applies it. The rule lasts until the node restarts.
+    /// Adds the access rule `action` `network`, where `network` is an IP
+    /// address or a CIDR network, and returns whether the rules did not hold
+    /// it already. The next check applies it. The node puts the rule before the
+    /// first rule that holds `network`, or at the end. The rule lasts until
+    /// the node restarts.
     ///
     /// # Errors
     ///
-    /// [`IotaError::InvalidAdminRequest`] if `rule` is neither an IP address
-    /// nor a CIDR network, if it has host bits set, or if the other list holds
-    /// the same network. A rejected rule changes nothing.
-    pub fn add_access_rule(&self, list: AccessRuleList, rule: &str) -> Result<bool, IotaError> {
-        let invalid = |err| IotaError::InvalidAdminRequest(format!("{rule:?}: {err}"));
-        let network = parse_access_rule(rule).map_err(invalid)?;
-        self.client_access.add_rule(list, network).map_err(invalid)
+    /// [`IotaError::InvalidAdminRequest`] if `network` is neither an IP
+    /// address nor a CIDR network, if it has host bits set, or if the rules
+    /// hold the same network with the other action. A rejected rule changes
+    /// nothing.
+    pub fn add_access_rule(
+        &self,
+        action: AccessRuleAction,
+        network: &str,
+    ) -> Result<bool, IotaError> {
+        let parsed = parse_access_rule(network).map_err(|err| invalid_access_rule(network, err))?;
+        self.client_access
+            .add_rule(action, parsed)
+            .map_err(IotaError::InvalidAdminRequest)
     }
 
-    /// Removes an access rule from `list`, and returns whether the list held
-    /// it. The rule is compared in its canonical form, so
+    /// Removes the access rule `action` `network`, and returns whether the
+    /// rules held it. The network is compared in its canonical form, so
     /// `::ffff:198.51.100.0/120` removes `198.51.100.0/24`.
     ///
     /// # Errors
     ///
-    /// [`IotaError::InvalidAdminRequest`] if `rule` is neither an IP address
-    /// nor a CIDR network, or if it has host bits set.
-    pub fn remove_access_rule(&self, list: AccessRuleList, rule: &str) -> Result<bool, IotaError> {
-        let rule = parse_access_rule(rule)
-            .map_err(|err| IotaError::InvalidAdminRequest(format!("{rule:?}: {err}")))?;
-        Ok(self.client_access.remove_rule(list, rule))
+    /// [`IotaError::InvalidAdminRequest`] if `network` is neither an IP
+    /// address nor a CIDR network, or if it has host bits set.
+    pub fn remove_access_rule(
+        &self,
+        action: AccessRuleAction,
+        network: &str,
+    ) -> Result<bool, IotaError> {
+        let parsed = parse_access_rule(network).map_err(|err| invalid_access_rule(network, err))?;
+        Ok(self.client_access.remove_rule(action, parsed))
     }
 
     /// Applies an operator initiated policy change. Changing a threshold
@@ -467,7 +483,8 @@ mod tests {
 
     use iota_macros::sim_test;
     use iota_types::traffic_control::{
-        AccessRules, DefaultAction, FreqThresholdConfig, Weight, default_blocklist_ttl_sec,
+        AccessRule, AccessRuleAction, AccessRules, DefaultAction, FreqThresholdConfig, Weight,
+        default_blocklist_ttl_sec,
     };
 
     use super::*;
@@ -987,7 +1004,10 @@ mod tests {
     fn denying_by_default() -> TrafficController {
         TrafficController::init_for_test(PolicyConfig {
             access_rules: AccessRules {
-                allow: vec![CLIENT.to_string()],
+                rules: vec![AccessRule {
+                    action: AccessRuleAction::Allow,
+                    network: CLIENT.to_string(),
+                }],
                 default: DefaultAction::Deny,
                 ..Default::default()
             },
@@ -1007,7 +1027,7 @@ mod tests {
 
         // A block the client got before its rule was added does not refuse it.
         controller
-            .add_access_rule(AccessRuleList::Allow, &CLIENT.to_string())
+            .add_access_rule(AccessRuleAction::Allow, &CLIENT.to_string())
             .unwrap();
         assert_eq!(
             controller.check(&Some(CLIENT), &None),
@@ -1039,7 +1059,7 @@ mod tests {
         let stranger = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
         assert!(
             controller
-                .add_access_rule(AccessRuleList::Allow, "10.0.0.0/24")
+                .add_access_rule(AccessRuleAction::Allow, "10.0.0.0/24")
                 .unwrap()
         );
         assert_eq!(
@@ -1048,7 +1068,7 @@ mod tests {
         );
         assert!(
             controller
-                .remove_access_rule(AccessRuleList::Allow, "::ffff:10.0.0.0/120")
+                .remove_access_rule(AccessRuleAction::Allow, "::ffff:10.0.0.0/120")
                 .unwrap()
         );
         assert_eq!(
@@ -1064,7 +1084,7 @@ mod tests {
         let controller = denying_by_default();
         let stranger = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
         let error = controller
-            .add_access_rule(AccessRuleList::Allow, "10.0.0.5/24")
+            .add_access_rule(AccessRuleAction::Allow, "10.0.0.5/24")
             .unwrap_err();
         assert!(matches!(error, IotaError::InvalidAdminRequest(_)));
         assert_eq!(
@@ -1078,10 +1098,10 @@ mod tests {
         );
 
         controller
-            .add_access_rule(AccessRuleList::Allow, "10.0.0.0/24")
+            .add_access_rule(AccessRuleAction::Allow, "10.0.0.0/24")
             .unwrap();
         let error = controller
-            .remove_access_rule(AccessRuleList::Allow, "10.0.0.7/24")
+            .remove_access_rule(AccessRuleAction::Allow, "10.0.0.7/24")
             .unwrap_err();
         assert!(matches!(error, IotaError::InvalidAdminRequest(_)));
         assert_eq!(
@@ -1099,36 +1119,61 @@ mod tests {
     async fn the_admin_api_rejects_an_invalid_access_rule() {
         let controller = denying_by_default();
         assert!(matches!(
-            controller.add_access_rule(AccessRuleList::Deny, "10.0.0.0/40"),
+            controller.add_access_rule(AccessRuleAction::Deny, "10.0.0.0/40"),
             Err(IotaError::InvalidAdminRequest(_))
         ));
     }
 
-    /// A network cannot be both allowed and denied, however the request
+    /// The same network cannot be both allowed and denied, however the request
     /// writes it, and a rejected request changes no rule.
     #[tokio::test]
-    async fn the_admin_api_rejects_a_network_that_the_other_list_holds() {
+    async fn the_admin_api_rejects_the_same_network_with_the_other_action() {
         let controller = TrafficController::init_for_test(PolicyConfig {
             access_rules: AccessRules {
-                allow: vec!["10.0.0.0/24".to_string()],
-                deny: vec!["192.0.2.7".to_string()],
+                rules: vec![
+                    AccessRule {
+                        action: AccessRuleAction::Allow,
+                        network: "10.0.0.0/24".to_string(),
+                    },
+                    AccessRule {
+                        action: AccessRuleAction::Deny,
+                        network: "192.0.2.7".to_string(),
+                    },
+                ],
                 ..Default::default()
             },
             dry_run: false,
             ..Default::default()
         });
-        for (list, rule, held) in [
-            (AccessRuleList::Deny, "10.0.0.0/24", "10.0.0.0/24"),
-            (AccessRuleList::Deny, "::ffff:10.0.0.0/120", "10.0.0.0/24"),
-            (AccessRuleList::Allow, "192.0.2.7/32", "192.0.2.7/32"),
-            (AccessRuleList::Allow, "::ffff:192.0.2.7", "192.0.2.7/32"),
+        for (action, network, message) in [
+            (
+                AccessRuleAction::Deny,
+                "10.0.0.0/24",
+                "Cannot add deny 10.0.0.0/24: the rules hold allow 10.0.0.0/24. Remove it first.",
+            ),
+            (
+                AccessRuleAction::Deny,
+                "::ffff:10.0.0.0/120",
+                "Cannot add deny 10.0.0.0/24: the rules hold allow 10.0.0.0/24. Remove it first.",
+            ),
+            (
+                AccessRuleAction::Allow,
+                "192.0.2.7/32",
+                "Cannot add allow 192.0.2.7/32: the rules hold deny 192.0.2.7/32. Remove it \
+                 first.",
+            ),
+            (
+                AccessRuleAction::Allow,
+                "::ffff:192.0.2.7",
+                "Cannot add allow 192.0.2.7/32: the rules hold deny 192.0.2.7/32. Remove it \
+                 first.",
+            ),
         ] {
-            let Err(IotaError::InvalidAdminRequest(message)) =
-                controller.add_access_rule(list, rule)
-            else {
-                panic!("{list:?} {rule} must be rejected");
-            };
-            assert!(message.contains(held), "{message}");
+            assert_eq!(
+                controller.add_access_rule(action, network),
+                Err(IotaError::InvalidAdminRequest(message.to_string())),
+                "{action} {network}"
+            );
         }
         assert_eq!(
             controller.check(&Some(CLIENT), &None),
@@ -1141,11 +1186,11 @@ mod tests {
         assert_eq!(controller.metrics.allow_rules.get(), 1);
         assert_eq!(controller.metrics.deny_rules.get(), 1);
 
-        // A network inside a network of the other list is not the same
+        // A network inside a network with the other action is not the same
         // network.
         assert!(
             controller
-                .add_access_rule(AccessRuleList::Deny, "10.0.0.7")
+                .add_access_rule(AccessRuleAction::Deny, "10.0.0.7")
                 .unwrap()
         );
     }

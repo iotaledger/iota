@@ -544,7 +544,8 @@ mod traffic_tally_tests {
         error::IotaError,
         messages_grpc::SystemStateRequest,
         traffic_control::{
-            AccessRuleList, AccessRules, ClientIdSource, PolicyConfig, PolicyType, Weight,
+            AccessRule, AccessRuleAction, AccessRules, ClientIdSource, PolicyConfig, PolicyType,
+            Weight,
         },
     };
 
@@ -581,7 +582,10 @@ mod traffic_tally_tests {
             spam_sample_rate: Weight::one(),
             dry_run: false,
             access_rules: AccessRules {
-                allow: vec![allowed.to_string()],
+                rules: vec![AccessRule {
+                    action: AccessRuleAction::Allow,
+                    network: allowed.to_string(),
+                }],
                 ..Default::default()
             },
             ..Default::default()
@@ -616,7 +620,7 @@ mod traffic_tally_tests {
                 .expect("the node serves an allowed client");
         }
         traffic_controller
-            .remove_access_rule(AccessRuleList::Allow, &client.to_string())
+            .remove_access_rule(AccessRuleAction::Allow, &client.to_string())
             .unwrap();
         assert_eq!(
             traffic_controller.check(&Some(client), &None),
@@ -654,7 +658,7 @@ mod traffic_tally_tests {
             assert_eq!(status.code(), tonic::Code::Internal, "{status}");
         }
         traffic_controller
-            .remove_access_rule(AccessRuleList::Allow, &client.to_string())
+            .remove_access_rule(AccessRuleAction::Allow, &client.to_string())
             .unwrap();
         assert_eq!(
             traffic_controller.check(&Some(client), &None),
@@ -679,7 +683,10 @@ mod traffic_tally_tests {
                 error_policy_type: PolicyType::TestNConnIP(1),
                 dry_run: false,
                 access_rules: AccessRules {
-                    allow: vec![CLIENT.to_string()],
+                    rules: vec![AccessRule {
+                        action: AccessRuleAction::Allow,
+                        network: CLIENT.to_string(),
+                    }],
                     ..Default::default()
                 },
                 ..Default::default()
@@ -694,7 +701,7 @@ mod traffic_tally_tests {
             Some(IotaError::InvalidAuthenticator),
         );
         traffic_controller
-            .remove_access_rule(AccessRuleList::Allow, &CLIENT.to_string())
+            .remove_access_rule(AccessRuleAction::Allow, &CLIENT.to_string())
             .unwrap();
         assert_eq!(
             traffic_controller.check(&Some(CLIENT), &None),

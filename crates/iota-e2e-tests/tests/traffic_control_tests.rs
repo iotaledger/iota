@@ -30,8 +30,8 @@ use iota_types::{
     messages_grpc::{GetTxStatusRequest, TxStatusQuery, TxStatusUpdate},
     quorum_driver_types::ExecuteTransactionRequestType,
     traffic_control::{
-        AccessRules, DefaultAction, FreqThresholdConfig, PolicyConfig, PolicyType,
-        TrafficControlReconfigParams, Weight,
+        AccessRule, AccessRuleAction, AccessRules, DefaultAction, FreqThresholdConfig,
+        PolicyConfig, PolicyType, TrafficControlReconfigParams, Weight,
     },
     transaction::{SenderSignedTransactionAPI, TransactionEnvelope},
 };
@@ -636,7 +636,13 @@ async fn test_traffic_sim_default_deny() {
         proxy_blocklist_ttl_sec: 1,
         // first two clients allowed, rest refused
         access_rules: AccessRules {
-            allow: vec![String::from("127.0.0.0"), String::from("127.0.0.1")],
+            rules: ["127.0.0.0", "127.0.0.1"]
+                .into_iter()
+                .map(|network| AccessRule {
+                    action: AccessRuleAction::Allow,
+                    network: network.to_string(),
+                })
+                .collect(),
             default: DefaultAction::Deny,
             ..Default::default()
         },
