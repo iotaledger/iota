@@ -99,6 +99,9 @@ pub struct TrafficTally {
     /// The fields that the node rendered for the request, which the
     /// rendered-field limit of the spam policy charges to `direct`.
     pub rendered_fields: u32,
+    /// Whether the tally is one request for the request limits. A tally that
+    /// only carries the counts of a response is not.
+    pub is_request: bool,
 }
 
 impl TrafficTally {
@@ -115,6 +118,7 @@ impl TrafficTally {
             spam_weight,
             response_items: 0,
             rendered_fields: 0,
+            is_request: true,
         }
     }
 }
@@ -394,15 +398,17 @@ impl RateLimitPolicy {
         let direct = self.direct.load();
         let mut response = PolicyResponse {
             block_proxied_client: tally.through_fullnode.filter(|client| {
-                self.proxied
-                    .as_ref()
-                    .is_some_and(|limiter| limiter.breaches(*client))
+                tally.is_request
+                    && self
+                        .proxied
+                        .as_ref()
+                        .is_some_and(|limiter| limiter.breaches(*client))
             }),
             ..Default::default()
         };
         if let Some(client) = tally.direct {
             // Each limit is charged, also when another one breaches.
-            let requests = direct.limiter.breaches(client);
+            let requests = tally.is_request && direct.limiter.breaches(client);
             let breached_count_limit = CountLimit::ALL
                 .map(|limit| {
                     self.breaches_count_limit(limit, client, tally)

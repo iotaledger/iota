@@ -144,6 +144,32 @@ impl CheckedClient {
         response_items: u32,
         rendered_fields: u32,
     ) {
+        self.tally_counts(
+            spam_weight,
+            error_info,
+            response_items,
+            rendered_fields,
+            true,
+        );
+    }
+
+    /// Charges `response_items` and `rendered_fields` against the count
+    /// limits of the spam policy only. It charges no request limit, so a caller
+    /// that tallied the request already does not charge it twice. Like any
+    /// tally, `spam-sample-rate` samples it. Call it once for each item, so
+    /// that the sampling is per item.
+    pub fn tally_response_counts_only(&self, response_items: u32, rendered_fields: u32) {
+        self.tally_counts(Weight::one(), None, response_items, rendered_fields, false);
+    }
+
+    fn tally_counts(
+        &self,
+        spam_weight: Weight,
+        error_info: Option<(Weight, String)>,
+        response_items: u32,
+        rendered_fields: u32,
+        is_request: bool,
+    ) {
         if !self.is_charged() {
             return;
         }
@@ -154,6 +180,7 @@ impl CheckedClient {
             spam_weight,
             response_items,
             rendered_fields,
+            is_request,
         });
     }
 
@@ -6033,6 +6060,77 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A charge of counts alone is one tally for each call, and the spam
+    /// policy samples it as it samples any tally. It charges no request limit,
+    /// so any number of them leaves the request limit as it was.
+    #[tokio::test]
+    async fn a_charge_of_counts_alone_is_sampled_per_tally_and_charges_no_request() {
+        for limit in CountLimit::ALL {
+            for (spam_sample_rate, charged) in [(Weight::one(), true), (Weight::zero(), false)] {
+                let context = format!("{limit:?}, rate {}", spam_sample_rate.value());
+                // The request limit holds one cell, and the count limit breaches
+                // on any charge.
+                let PolicyType::FreqThreshold(mut spam) = count_limited(limit, 0) else {
+                    unreachable!()
+                };
+                spam.client_threshold = 1;
+                spam.burst_secs = 1;
+                let controller = TrafficController::init_for_test(PolicyConfig {
+                    spam_policy_type: PolicyType::FreqThreshold(spam),
+                    spam_sample_rate,
+                    connection_blocklist_ttl_sec: 120,
+                    dry_run: false,
+                    ..PolicyConfig::default()
+                });
+                let checked_client = controller.check(&Some(CLIENT), &None).unwrap();
+                let (response_items, rendered_fields) = counts_for(limit, 1);
+                for _ in 0..3 {
+                    checked_client.tally_response_counts_only(response_items, rendered_fields);
+                }
+                assert_eq!(controller.metrics.tallies.get(), 3, "{context}");
+                assert_eq!(
+                    controller.metrics.tally_handled.get(),
+                    if charged { 3 } else { 0 },
+                    "{context}"
+                );
+                assert_eq!(
+                    controller.check(&Some(CLIENT), &None).is_err(),
+                    charged,
+                    "{context}: the count limit"
+                );
+            }
+        }
+    }
+
+    /// Counts alone never charge the request limit: with a count limit that
+    /// never breaches, the one cell of the request limit is still there after
+    /// many of them.
+    #[tokio::test]
+    async fn a_charge_of_counts_alone_leaves_the_request_limit_as_it_was() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            spam_policy_type: PolicyType::FreqThreshold(FreqThresholdConfig {
+                client_threshold: 1,
+                burst_secs: 1,
+                response_items_threshold: Some(1_000_000),
+                rendered_fields_threshold: Some(1_000_000),
+                ..Default::default()
+            }),
+            spam_sample_rate: Weight::one(),
+            connection_blocklist_ttl_sec: 120,
+            dry_run: false,
+            ..PolicyConfig::default()
+        });
+        let checked_client = controller.check(&Some(CLIENT), &None).unwrap();
+        for _ in 0..5 {
+            checked_client.tally_response_counts_only(1, 1);
+        }
+        assert!(controller.check(&Some(CLIENT), &None).is_ok());
+        checked_client.tally(Weight::one(), None);
+        assert!(controller.check(&Some(CLIENT), &None).is_ok());
+        checked_client.tally(Weight::one(), None);
+        assert!(controller.check(&Some(CLIENT), &None).is_err());
     }
 
     /// A tally that carries counts of 0 charges no count limit, also at a
