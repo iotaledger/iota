@@ -2,13 +2,15 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::str::FromStr;
+use std::{
+    net::{IpAddr, SocketAddr},
+    str::FromStr,
+};
 
 use async_graphql::{connection::Connection, *};
 use fastcrypto::encoding::{Base64, Encoding};
 use iota_indexer::apis::{ReadApi, SimulationFields};
 use iota_json::IotaJsonValue;
-use iota_json_rpc_api::{ReadApiServer, WriteApiServer};
 use iota_json_rpc_types::IotaTypeTag;
 use iota_sdk_types::{
     GasPayment, ObjectReference, StructTag, Transaction, TransactionExpiration, TransactionKind,
@@ -110,15 +112,17 @@ impl Query {
             .extend()?;
         let write_api = get_write_api(ctx).extend()?;
         let results = write_api
-            .view_function_call(
-                // The fullnode limits the simulation when the write API
-                // forwards it.
-                &axum::http::Extensions::new(),
+            .view_function_call_impl(
                 function_name,
                 type_args,
                 call_args,
+                // The fullnode charges the simulation to this user when it
+                // lists this service as a forwarder.
+                client_ip(ctx).extend()?,
             )
-            .await?;
+            .await
+            .map_err(Error::from)
+            .extend()?;
 
         results.try_into().extend()
     }
@@ -207,6 +211,9 @@ impl Query {
                     execution_error: true,
                     ..Default::default()
                 },
+                // The fullnode charges the simulation to this user when it
+                // lists this service as a forwarder.
+                client_ip(ctx).extend()?,
             )
             .await
             .map_err(Error::from)
@@ -221,10 +228,11 @@ impl Query {
         ctx: &Context<'_>,
         digest: Digest,
     ) -> Result<bool> {
-        Ok(ctx
-            .data::<ReadApi>()?
-            .is_transaction_indexed_on_node(digest.into())
-            .await?)
+        ctx.data::<ReadApi>()?
+            .is_transaction_indexed_on_node(digest.into(), client_ip(ctx).extend()?)
+            .await
+            .map_err(Error::from)
+            .extend()
     }
 
     /// Look up an Owner by its IotaAddress.
@@ -637,6 +645,19 @@ impl Query {
             .await
             .extend()
     }
+}
+
+/// The IP address of the client of the request, which this service names to
+/// the fullnode for each call that it makes for the client.
+///
+/// # Errors
+///
+/// When the request carries no client address, so that this service does not
+/// call the fullnode for a client that it cannot name.
+pub(crate) fn client_ip(ctx: &Context<'_>) -> Result<IpAddr, Error> {
+    ctx.data_opt::<SocketAddr>()
+        .map(SocketAddr::ip)
+        .ok_or_else(|| Error::Internal("The request carries no client IP address".to_string()))
 }
 
 fn deserialize_tx_data<T>(tx_bytes: &str) -> Result<T>

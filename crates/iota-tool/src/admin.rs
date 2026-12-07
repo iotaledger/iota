@@ -120,14 +120,16 @@ struct SetArgs {
     dry_run: Option<bool>,
     /// Sets how long the node blocks a client that breaches the spam or error
     /// policy, in seconds. The client is the address that connects to the
-    /// node, or the one that `client-id-source` names.
+    /// node, the one that `client-id-source` names, or a user that a trusted
+    /// forwarder names.
     #[arg(long, group = "settings")]
     connection_blocklist_ttl_sec: Option<u64>,
     /// Sets how long a client behind a fullnode stays blocked, in seconds.
     #[arg(long, group = "settings")]
     proxy_blocklist_ttl_sec: Option<u64>,
     /// Sets the default action of the access rules. Outside dry run, `deny`
-    /// refuses every client that no allow rule names. On a validator, the other
+    /// refuses every client that no allow rule names, except the listed
+    /// forwarders and the users that they name. On a validator, the other
     /// nodes that send it requests need allow rules too.
     #[arg(long, group = "settings")]
     default_action: Option<DefaultActionArg>,
@@ -949,6 +951,9 @@ fn print_rules(rules: &AccessRules, output: &mut Output<'_>) -> Result<()> {
         ]);
     }
     writeln!(output.out, "{table}")?;
+    if !rules.forwarders.is_empty() {
+        writeln!(output.out, "Forwarders: {}", rules.forwarders.join(", "))?;
+    }
     writeln!(
         output.out,
         "Default action: {}",
@@ -1684,7 +1689,9 @@ mod tests {
 
     #[tokio::test]
     async fn listings_print_as_tables_or_json() {
-        let node = start_admin_server(blocking_policy()).await;
+        let mut policy_config = blocking_policy();
+        policy_config.access_rules.forwarders = vec!["10.0.0.5".to_string()];
+        let node = start_admin_server(policy_config).await;
         for client in ["203.0.113.9", "203.0.113.10", "203.0.113.11"] {
             node.block_by_breach(client);
         }
@@ -1717,17 +1724,15 @@ mod tests {
             .await
             .unwrap()
             .out;
-        let row = out
-            .lines()
-            .find(|line| line.contains("198.51.100.0/24"))
-            .unwrap_or_else(|| panic!("no row of the rule: {out}"));
-        let cells = row
-            .split(['|', '│'])
-            .map(str::trim)
-            .filter(|cell| !cell.is_empty())
-            .collect::<Vec<_>>();
-        assert_eq!(cells, ["1", "allow", "198.51.100.0/24"], "{out}");
-        assert!(out.ends_with("Default action: limit\n"), "{out}");
+        assert_eq!(
+            row_cells(&out, "1"),
+            ["1", "allow", "198.51.100.0/24"],
+            "{out}"
+        );
+        assert!(
+            out.ends_with("Forwarders: 10.0.0.5/32\nDefault action: limit\n"),
+            "{out}"
+        );
     }
 
     #[tokio::test]
@@ -1760,8 +1765,8 @@ mod tests {
         );
     }
 
-    /// The value in the row of `setting` of the status table `table`.
-    fn status_row(table: &str, setting: &str) -> String {
+    /// The cells of the row of `table` whose first cell is `first`.
+    fn row_cells(table: &str, first: &str) -> Vec<String> {
         table
             .lines()
             .find_map(|line| {
@@ -1769,10 +1774,16 @@ mod tests {
                     .split(['|', '│'])
                     .map(str::trim)
                     .filter(|cell| !cell.is_empty())
+                    .map(str::to_string)
                     .collect::<Vec<_>>();
-                (cells.first() == Some(&setting)).then(|| cells[1].to_string())
+                (cells.first().map(String::as_str) == Some(first)).then_some(cells)
             })
-            .unwrap_or_else(|| panic!("no row {setting:?} in\n{table}"))
+            .unwrap_or_else(|| panic!("no row {first:?} in\n{table}"))
+    }
+
+    /// The value in the row of `setting` of the status table `table`.
+    fn status_row(table: &str, setting: &str) -> String {
+        row_cells(table, setting)[1].clone()
     }
 
     #[test]
@@ -1898,11 +1909,8 @@ mod tests {
                 dry_run,
                 "{out}"
             );
-            assert!(
-                out.lines()
-                    .any(|line| line.contains("203.0.113.9") && line.contains("spam")),
-                "{out}"
-            );
+            let cells = row_cells(&out, "203.0.113.9");
+            assert_eq!(cells[..3], ["203.0.113.9", "false", "spam"], "{out}");
             let out = run(&node.url, &["--json", "traffic-control", "blocklist"])
                 .await
                 .unwrap()
@@ -1919,6 +1927,58 @@ mod tests {
                 "dry run {dry_run}"
             );
         }
+    }
+
+    /// The blocklist table has one row for each block, with its reason and
+    /// seconds left.
+    #[test]
+    fn the_blocklist_table_shows_the_reason_and_the_seconds_left_of_each_block() {
+        use iota_types::traffic_control::{BlockReason, BlockedClient};
+
+        let blocklist = BlockedClients {
+            clients: vec![
+                BlockedClient {
+                    client: "203.0.113.9".to_string(),
+                    proxied: false,
+                    reason: BlockReason::Error,
+                    seconds_left: 3000,
+                },
+                BlockedClient {
+                    client: "203.0.113.10".to_string(),
+                    proxied: true,
+                    reason: BlockReason::Spam,
+                    seconds_left: 50,
+                },
+            ],
+            omitted: 0,
+        };
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+        print_blocklist(
+            &blocklist,
+            false,
+            &mut Output {
+                out: &mut out,
+                notes: &mut notes,
+                json: false,
+            },
+        )
+        .unwrap();
+        let table = String::from_utf8(out).unwrap();
+        assert_eq!(
+            row_cells(&table, "Client"),
+            ["Client", "Through a fullnode", "Reason", "Seconds left"],
+            "{table}"
+        );
+        assert_eq!(
+            row_cells(&table, "203.0.113.9"),
+            ["203.0.113.9", "false", "error", "3000"],
+            "{table}"
+        );
+        assert_eq!(
+            row_cells(&table, "203.0.113.10"),
+            ["203.0.113.10", "true", "spam", "50"],
+            "{table}"
+        );
     }
 
     #[test]
@@ -2261,6 +2321,8 @@ mod tests {
                     rule(AccessRuleAction::Allow, "::ffff:198.51.100.0/120"),
                     rule(AccessRuleAction::Deny, "2001:db8::1"),
                 ],
+                // The node reports it as 10.0.0.5/32.
+                forwarders: vec!["10.0.0.5".to_string()],
                 ..Default::default()
             },
             ..policy()

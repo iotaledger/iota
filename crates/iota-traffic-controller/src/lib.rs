@@ -25,9 +25,9 @@ use iota_types::{
     error::IotaError,
     traffic_control::{
         AccessRule, AccessRuleAction, AccessRuleAdded, AccessRules, BlockReason, BlockedClients,
-        ClientGasBalance, ClientIdSource, DEFAULT_DENY_WARNING, DefaultAction, PolicyConfig,
-        PolicyType, SimulationGasBalances, SimulationGasLimitStatus, TrafficControlReconfigParams,
-        TrafficControlStatus, Weight,
+        ClientGasBalance, ClientIdSource, DEFAULT_DENY_WARNING, DefaultAction,
+        FORWARDED_CLIENT_IP_HEADER, PolicyConfig, PolicyType, SimulationGasBalances,
+        SimulationGasLimitStatus, TrafficControlReconfigParams, TrafficControlStatus, Weight,
     },
 };
 use ipnet::IpNet;
@@ -35,7 +35,9 @@ use tracing::{error, warn};
 
 use self::{
     block_log::client_name,
-    client_access::{ClientAccessManager, client_prefix, ipv6_prefix_len_of, parse_access_rule},
+    client_access::{
+        ClientAccessManager, RequestClient, client_prefix, ipv6_prefix_len_of, parse_access_rule,
+    },
     metrics::TrafficControllerMetrics,
     simulation_gas::SimulationGasLimiter,
 };
@@ -89,9 +91,17 @@ pub struct CheckedClient {
     traffic_controller: TrafficController,
     ip: Option<IpAddr>,
     allowed: bool,
+    /// Whether a trusted forwarder named the client in the request.
+    named_by_forwarder: bool,
 }
 
 impl CheckedClient {
+    /// The IP address that the check matched and that the tallies charge, or
+    /// `None` when the node could not resolve one.
+    pub fn ip(&self) -> Option<IpAddr> {
+        self.ip
+    }
+
     /// Whether an allow rule serves the client.
     pub fn is_allowed(&self) -> bool {
         self.allowed
@@ -107,6 +117,7 @@ impl CheckedClient {
         }
         self.traffic_controller.tally(TrafficTally {
             direct: self.ip,
+            direct_named_by_forwarder: self.named_by_forwarder,
             through_fullnode: None,
             error_info,
             spam_weight,
@@ -187,8 +198,9 @@ impl TrafficController {
     ///
     /// If an access rule is neither an IP address nor a CIDR network, if it
     /// has host bits set, if `access-rules.rules` holds the same network twice
-    /// or a rule after a rule that holds all of its addresses, if a blocklist
-    /// TTL exceeds the maximum, if `ipv6-prefix-len` is out of range, if a
+    /// or a rule after a rule that holds all of its addresses, if a forwarder is
+    /// a network of prefix length 0 or has host bits set, if a blocklist TTL
+    /// exceeds the maximum, if `ipv6-prefix-len` is out of range, if a
     /// `freq-threshold` policy has a `burst-secs` of 0, or if a value of
     /// `simulation-gas-limit` is 0.
     pub fn init(policy_config: PolicyConfig, metrics: Arc<TrafficControllerMetrics>) -> Self {
@@ -300,6 +312,33 @@ impl TrafficController {
         config.access_rules = self.client_access.access_rules();
         config.simulation_gas_limit = self.simulation_gas.settings();
         config
+    }
+
+    /// Whether to serve a request that `client` sent with `headers`, with dry
+    /// run considered. Returns the client to tally the request through, or
+    /// [`ClientRefused`]. A forwarder can name a user in one
+    /// [`FORWARDED_CLIENT_IP_HEADER`] header. A deny rule that decides for the
+    /// forwarder then refuses the request. An allow rule that decides for it,
+    /// and a block that a policy gave the forwarder, do not. Otherwise the user is
+    /// checked as [`Self::check`] checks a client, except that the default action does not
+    /// apply, and is the client returned. Any other request is `client`'s own, checked as
+    /// [`Self::check`] does: also a forwarder's request whose header is there but names no user
+    /// that the node takes.
+    pub fn resolve_forwarded_client_and_check(
+        &self,
+        client: Option<IpAddr>,
+        headers: &http::HeaderMap,
+    ) -> Result<CheckedClient, ClientRefused> {
+        let forwarded: Vec<&[u8]> = headers
+            .get_all(FORWARDED_CLIENT_IP_HEADER)
+            .iter()
+            .map(http::HeaderValue::as_bytes)
+            .collect();
+        let (client, access) = self
+            .client_access
+            .resolve_forwarded_client_and_check(client, &forwarded);
+        let named_by_forwarder = matches!(client, RequestClient::NamedByForwarder(_));
+        self.checked_client(client.ip(), named_by_forwarder, access)
     }
 
     /// The access rules in force, each in its canonical form.
@@ -593,8 +632,12 @@ impl TrafficController {
         if tally.spam_weight.is_sampled() && self.policy_config.spam_sample_rate.is_sampled() {
             let response = policies.spam.charge(&tally);
             self.metrics.tally_handled.inc();
-            self.client_access
-                .block(response, BlockReason::Spam, direct_client_address);
+            self.client_access.block(
+                response,
+                BlockReason::Spam,
+                direct_client_address,
+                tally.direct_named_by_forwarder,
+            );
         }
         if let Some((error_weight, error_type)) = &tally.error_info {
             if error_weight.is_sampled() {
@@ -604,8 +647,12 @@ impl TrafficController {
                     .inc();
                 let response = policies.error.charge(&tally);
                 self.metrics.error_tally_handled.inc();
-                self.client_access
-                    .block(response, BlockReason::Error, direct_client_address);
+                self.client_access.block(
+                    response,
+                    BlockReason::Error,
+                    direct_client_address,
+                    tally.direct_named_by_forwarder,
+                );
             }
         }
     }
@@ -622,13 +669,25 @@ impl TrafficController {
         proxied_client: &Option<IpAddr>,
     ) -> Result<CheckedClient, ClientRefused> {
         let access = self.client_access.check(client, proxied_client);
+        let named_by_forwarder = false;
+        self.checked_client(*client, named_by_forwarder, access)
+    }
+
+    /// `client` with the decision `access`, or [`ClientRefused`].
+    fn checked_client(
+        &self,
+        client: Option<IpAddr>,
+        named_by_forwarder: bool,
+        access: ClientAccess,
+    ) -> Result<CheckedClient, ClientRefused> {
         if !access.is_served() {
             return Err(ClientRefused);
         }
         Ok(CheckedClient {
             traffic_controller: self.clone(),
-            ip: *client,
+            ip: client,
             allowed: access == ClientAccess::Allowed,
+            named_by_forwarder,
         })
     }
 }
@@ -723,6 +782,15 @@ pub fn canonical_access_rules(rules: &AccessRules) -> Result<AccessRules, String
     Ok(AccessRules {
         rules: canonical,
         default: rules.default,
+        forwarders: rules
+            .forwarders
+            .iter()
+            .map(|rule| {
+                parse_access_rule(rule)
+                    .map(|network| network.to_string())
+                    .map_err(|err| format!("access rule {rule:?}: {err}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
     })
 }
 
@@ -899,7 +967,7 @@ mod tests {
     use super::*;
     use crate::{
         block_log::tests::{CapturedLog, capture_plain, capture_plain_into},
-        client_access::MAX_BLOCKLIST_TTL_SEC,
+        client_access::{MAX_BLOCKLIST_TTL_SEC, tests::rules_in_a_valid_order},
     };
 
     const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
@@ -1093,6 +1161,544 @@ mod tests {
         });
         assert!(!controller.check(&None, &Some(CLIENT)).is_ok());
         assert_eq!(log.block_lines(), Vec::<String>::new());
+    }
+
+    const FORWARDER: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+
+    /// [`policy_config`] for the spam policy, with [`FORWARDER`] as a
+    /// forwarder.
+    fn policy_config_with_a_forwarder(dry_run: bool) -> PolicyConfig {
+        let mut policy_config = policy_config(dry_run, PolicyKind::Spam);
+        policy_config.access_rules.forwarders = vec![FORWARDER.to_string()];
+        policy_config
+    }
+
+    /// Checks a request in which [`FORWARDER`] names [`CLIENT`].
+    fn check_request_forwarded_for_client(
+        controller: &TrafficController,
+    ) -> Result<CheckedClient, ClientRefused> {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            FORWARDED_CLIENT_IP_HEADER,
+            http::HeaderValue::from_static("10.0.0.1"),
+        );
+        controller.resolve_forwarded_client_and_check(Some(FORWARDER), &headers)
+    }
+
+    fn turn_dry_run_off(controller: &TrafficController) {
+        controller
+            .admin_reconfigure(TrafficControlReconfigParams {
+                dry_run: Some(false),
+                ..Default::default()
+            })
+            .expect("the request changes only the dry-run flag");
+    }
+
+    #[tokio::test]
+    async fn a_block_of_a_client_that_a_forwarder_names_is_not_logged() {
+        let controller = TrafficController::init_for_test(policy_config_with_a_forwarder(false));
+        let client = check_request_forwarded_for_client(&controller).unwrap();
+        let log = capture_plain(|| client.tally(Weight::one(), None));
+        assert_eq!(log.block_lines(), Vec::<String>::new());
+        assert!(check_request_forwarded_for_client(&controller).is_err());
+        assert!(controller.check(&Some(CLIENT), &None).is_err());
+    }
+
+    #[tokio::test]
+    async fn turning_dry_run_off_does_not_log_the_block_of_a_client_that_a_forwarder_names() {
+        let controller = TrafficController::init_for_test(policy_config_with_a_forwarder(true));
+        check_request_forwarded_for_client(&controller)
+            .unwrap()
+            .tally(Weight::one(), None);
+        let log = capture_plain(|| turn_dry_run_off(&controller));
+        assert_eq!(log.block_lines(), Vec::<String>::new());
+        assert!(check_request_forwarded_for_client(&controller).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_client_that_breaches_on_its_own_gets_the_block_line_also_after_a_forwarder_named_it()
+    {
+        let controller = TrafficController::init_for_test(policy_config_with_a_forwarder(true));
+        let client = check_request_forwarded_for_client(&controller).unwrap();
+        client.tally(Weight::one(), None);
+        controller.tally(breach(PolicyKind::Spam));
+        client.tally(Weight::one(), None);
+        let log = capture_plain(|| turn_dry_run_off(&controller));
+        let [line] = log.block_lines().try_into().unwrap();
+        assert!(
+            line.ends_with("client_blocked client=10.0.0.1 reason=spam ttl_secs=120"),
+            "{line}"
+        );
+    }
+
+    /// The client of a request in the case table of the default action for
+    /// listed forwarders.
+    #[derive(Clone, Copy, Debug)]
+    enum CaseRequest {
+        /// The own request of this address, with no client IP header.
+        Own(Option<&'static str>),
+        /// [`FORWARDER`] names this user.
+        NamedBy(&'static str),
+    }
+
+    /// What the node does with the request of a case.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum CaseOutcome {
+        Refused,
+        /// Served, and limited by the policies and the gas limit.
+        Limited,
+        /// Served, and limited by nothing.
+        Allowed,
+    }
+
+    /// A row of the case table of the default action for listed forwarders:
+    /// the name of the case, the default action, the allow rules, the deny
+    /// rules, the request, and what the node does with it.
+    type Case = (
+        &'static str,
+        DefaultAction,
+        &'static [&'static str],
+        &'static [&'static str],
+        CaseRequest,
+        CaseOutcome,
+    );
+
+    /// Checks `request` with `controller`.
+    fn check_case_request(
+        controller: &TrafficController,
+        request: CaseRequest,
+    ) -> Result<CheckedClient, ClientRefused> {
+        match request {
+            CaseRequest::Own(client) => controller.resolve_forwarded_client_and_check(
+                client.map(|client| client.parse().unwrap()),
+                &http::HeaderMap::new(),
+            ),
+            CaseRequest::NamedBy(user) => {
+                let mut headers = http::HeaderMap::new();
+                headers.insert(
+                    FORWARDED_CLIENT_IP_HEADER,
+                    http::HeaderValue::from_static(user),
+                );
+                controller.resolve_forwarded_client_and_check(Some(FORWARDER), &headers)
+            }
+        }
+    }
+
+    /// The default action decides only for direct clients that are not listed
+    /// forwarders. For the own requests of a listed forwarder, and for the
+    /// users that it names, a request that no rule decides for is limited,
+    /// also under `default: deny`. Rules and blocks decide as for any client.
+    /// Each row asserts what the request does after the decision: a limited
+    /// request is charged to the gas limit and tallied, so that the spam
+    /// policy blocks its client; an allowed one is charged nothing.
+    #[tokio::test]
+    async fn the_default_action_limits_a_listed_forwarder_and_the_users_it_names() {
+        use CaseOutcome::*;
+        use CaseRequest::*;
+        use DefaultAction::{Deny, Limit};
+        const USER: &str = "198.51.100.7";
+        let cases: [Case; 16] = [
+            (
+                "own request",
+                Deny,
+                &[],
+                &[],
+                Own(Some("10.0.0.5")),
+                Limited,
+            ),
+            (
+                "own request, IPv4-mapped",
+                Deny,
+                &[],
+                &[],
+                Own(Some("::ffff:10.0.0.5")),
+                Limited,
+            ),
+            ("named user", Deny, &[], &[], NamedBy(USER), Limited),
+            (
+                "unlisted direct client",
+                Deny,
+                &[],
+                &[],
+                Own(Some("203.0.113.9")),
+                Refused,
+            ),
+            ("no resolved client", Deny, &[], &[], Own(None), Refused),
+            (
+                "deny rule on the user",
+                Deny,
+                &[],
+                &[USER],
+                NamedBy(USER),
+                Refused,
+            ),
+            (
+                "allow rule on the user",
+                Deny,
+                &[USER],
+                &[],
+                NamedBy(USER),
+                Allowed,
+            ),
+            (
+                "deny rule on the forwarder",
+                Deny,
+                &[],
+                &["10.0.0.5"],
+                Own(Some("10.0.0.5")),
+                Refused,
+            ),
+            (
+                "deny rule on the forwarder",
+                Deny,
+                &[],
+                &["10.0.0.5"],
+                NamedBy(USER),
+                Refused,
+            ),
+            (
+                "allow rule on the forwarder",
+                Deny,
+                &["10.0.0.5"],
+                &[],
+                Own(Some("10.0.0.5")),
+                Allowed,
+            ),
+            (
+                "allow rule on the forwarder",
+                Deny,
+                &["10.0.0.5"],
+                &[],
+                NamedBy(USER),
+                Limited,
+            ),
+            (
+                "deny rule on the network",
+                Deny,
+                &[],
+                &["198.51.100.0/24"],
+                NamedBy(USER),
+                Refused,
+            ),
+            (
+                "own request",
+                Limit,
+                &[],
+                &[],
+                Own(Some("10.0.0.5")),
+                Limited,
+            ),
+            ("named user", Limit, &[], &[], NamedBy(USER), Limited),
+            (
+                "unlisted direct client",
+                Limit,
+                &[],
+                &[],
+                Own(Some("203.0.113.9")),
+                Limited,
+            ),
+            (
+                "deny rule on the user",
+                Limit,
+                &[],
+                &[USER],
+                NamedBy(USER),
+                Refused,
+            ),
+        ];
+        for (case, default, allow, deny, request, expected) in cases {
+            let context = format!("{case}, default {default:?}, {request:?}");
+            let mut policy_config = policy_config_with_a_forwarder(false);
+            policy_config.access_rules.default = default;
+            policy_config.access_rules.rules = rules_in_a_valid_order(allow, deny);
+            // One reservation takes the whole gas balance.
+            policy_config.simulation_gas_limit = Some(SimulationGasLimitConfig {
+                gas_per_sec: 1,
+                burst_gas: 100,
+            });
+            let controller = TrafficController::init_for_test(policy_config);
+            controller.set_max_simulation_computation(100);
+
+            let checked = check_case_request(&controller, request);
+            let outcome = match &checked {
+                Err(_) => Refused,
+                Ok(client) if client.is_allowed() => Allowed,
+                Ok(_) => Limited,
+            };
+            assert_eq!(outcome, expected, "{context}");
+            let Ok(client) = checked else {
+                continue;
+            };
+            let reservation = client.reserve_simulation_gas().unwrap();
+            assert_eq!(reservation.is_some(), expected == Limited, "{context}");
+            // The spam policy blocks on the first tally.
+            let log = capture_plain(|| client.tally(Weight::one(), None));
+            assert_eq!(
+                check_case_request(&controller, request).is_err(),
+                expected == Limited,
+                "{context}"
+            );
+            // Only a client that connects to the node and is no forwarder gets
+            // a block line.
+            let block_lines =
+                usize::from(expected == Limited && matches!(request, Own(Some("203.0.113.9"))));
+            assert_eq!(log.block_lines().len(), block_lines, "{context}");
+        }
+    }
+
+    /// Dry run counts the requests that the default action, a rule or a block
+    /// would refuse, as before. The own requests of a listed forwarder and the
+    /// users that it names are not refused under `default: deny`, so dry run
+    /// counts nothing for them.
+    #[tokio::test]
+    async fn dry_run_counts_no_default_deny_for_a_listed_forwarder_and_its_users() {
+        let mut policy_config = policy_config_with_a_forwarder(true);
+        policy_config.access_rules.default = DefaultAction::Deny;
+        policy_config.access_rules.rules = rules_in_a_valid_order(&[], &["198.51.100.8"]);
+        let controller = TrafficController::init_for_test(policy_config);
+        let metrics = &controller.metrics;
+        for request in [
+            CaseRequest::Own(Some("10.0.0.5")),
+            CaseRequest::NamedBy("198.51.100.7"),
+        ] {
+            assert!(check_case_request(&controller, request).is_ok());
+        }
+        assert_eq!(metrics.num_dry_run_default_deny_requests.get(), 0);
+        assert!(check_case_request(&controller, CaseRequest::Own(Some("203.0.113.9"))).is_ok());
+        assert_eq!(metrics.num_dry_run_default_deny_requests.get(), 1);
+        assert!(check_case_request(&controller, CaseRequest::NamedBy("198.51.100.8")).is_ok());
+        assert_eq!(metrics.num_dry_run_deny_rule_requests.get(), 1);
+        assert_eq!(metrics.num_dry_run_default_deny_requests.get(), 1);
+    }
+
+    /// A forwarder's request with no client IP header is decided as the
+    /// request of any client, except that the default action does not apply:
+    /// it is tallied and its gas is limited, also under the default action
+    /// `deny`, and an allow rule of the forwarder frees it. The users that the
+    /// forwarder names are still decided on their own.
+    #[tokio::test]
+    async fn the_own_requests_of_a_forwarder_are_decided_as_for_any_client() {
+        // The spam policy blocks on every tally, and one reservation takes the
+        // whole gas balance.
+        let controller_with = |default, allow: &[IpAddr]| {
+            let mut policy_config = policy_config_with_a_forwarder(false);
+            policy_config.access_rules.default = default;
+            let allow: Vec<String> = allow.iter().map(IpAddr::to_string).collect();
+            policy_config.access_rules.rules =
+                rules_in_a_valid_order(&allow.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
+            policy_config.simulation_gas_limit = Some(SimulationGasLimitConfig {
+                gas_per_sec: 1,
+                burst_gas: 100,
+            });
+            let controller = TrafficController::init_for_test(policy_config);
+            controller.set_max_simulation_computation(100);
+            controller
+        };
+        let own_request = |controller: &TrafficController| {
+            controller.resolve_forwarded_client_and_check(Some(FORWARDER), &http::HeaderMap::new())
+        };
+
+        let controller = controller_with(DefaultAction::Limit, &[]);
+        let forwarder = own_request(&controller).expect("the forwarder is served");
+        assert!(!forwarder.is_allowed());
+        let _held = forwarder
+            .reserve_simulation_gas()
+            .unwrap()
+            .expect("the limit is on");
+        assert!(forwarder.reserve_simulation_gas().is_err());
+        forwarder.tally(Weight::one(), None);
+        assert!(own_request(&controller).is_err());
+
+        let controller = controller_with(DefaultAction::Deny, &[]);
+        let forwarder = own_request(&controller).expect("the default action does not apply");
+        assert!(!forwarder.is_allowed());
+
+        let controller = controller_with(DefaultAction::Deny, &[FORWARDER]);
+        let forwarder = own_request(&controller).expect("an allow rule serves the forwarder");
+        assert!(forwarder.is_allowed());
+        assert!(matches!(forwarder.reserve_simulation_gas(), Ok(None)));
+        // The allow rule of the forwarder does not free the user it names.
+        let user = check_request_forwarded_for_client(&controller)
+            .expect("the default action does not apply to the user");
+        assert!(!user.is_allowed());
+    }
+
+    /// A forwarder request whose client IP header names no usable user is the
+    /// forwarder's own request, as a request with no header, also under dry
+    /// run: the rules decide it for the forwarder, and it is tallied on the
+    /// key of the forwarder, not on the address that the header names. So a
+    /// breach blocks the own requests of the forwarder, while a user that it
+    /// names is still served. A loopback address is no usable user from a
+    /// forwarder that does not connect over loopback itself.
+    #[tokio::test]
+    async fn a_forwarder_request_whose_header_names_no_usable_user_is_its_own() {
+        let request_naming = |value: &'static str| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                FORWARDED_CLIENT_IP_HEADER,
+                http::HeaderValue::from_static(value),
+            );
+            headers
+        };
+        let headers = [
+            "not-an-address",
+            "198.51.100.7, 198.51.100.8",
+            "10.0.1.7",
+            "0.0.0.0",
+            "::",
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+        ];
+        for value in headers {
+            for dry_run in [false, true] {
+                let context = format!("{value}, dry run {dry_run}");
+                // The spam policy blocks on every tally. A deny rule for the
+                // loopback address shows that the rules decide for the
+                // forwarder, not for the address in the header.
+                let mut policy_config = policy_config(dry_run, PolicyKind::Spam);
+                policy_config.access_rules.forwarders =
+                    vec![FORWARDER.to_string(), "10.0.1.0/24".to_string()];
+                policy_config.access_rules.rules = rules_in_a_valid_order(&[], &["127.0.0.1"]);
+                let controller = TrafficController::init_for_test(policy_config);
+                let log = capture_plain(|| {
+                    let request = controller
+                        .resolve_forwarded_client_and_check(Some(FORWARDER), &request_naming(value))
+                        .unwrap_or_else(|_| panic!("{context}: the request is served"));
+                    assert_eq!(request.ip(), Some(FORWARDER), "{context}");
+                    assert!(!request.is_allowed(), "{context}");
+                    request.tally(Weight::one(), None);
+                });
+                assert_eq!(
+                    controller.metrics.forwarder_requests_naming_no_user.get(),
+                    1,
+                    "{context}"
+                );
+                assert_eq!(controller.metrics.forwarded_requests.get(), 0, "{context}");
+                let warnings = log
+                    .lines()
+                    .into_iter()
+                    .filter(|line| line.contains("WARN"))
+                    .collect::<Vec<_>>();
+                assert_eq!(warnings.len(), 1, "{context}: {warnings:#?}");
+                assert!(
+                    warnings[0].contains("The node takes the request as the forwarder's own"),
+                    "{context}: {warnings:#?}"
+                );
+                // The key of the forwarder breached, and gets no block line.
+                assert_eq!(log.block_lines(), Vec::<String>::new(), "{context}");
+                let own = controller
+                    .resolve_forwarded_client_and_check(Some(FORWARDER), &http::HeaderMap::new());
+                assert_eq!(own.is_err(), !dry_run, "{context}");
+                let user = check_request_forwarded_for_client(&controller)
+                    .unwrap_or_else(|_| panic!("{context}: a user that it names is served"));
+                assert_eq!(user.ip(), Some(CLIENT), "{context}");
+                // The address in the header is not charged.
+                let blocked = controller
+                    .blocklist(10)
+                    .clients
+                    .into_iter()
+                    .map(|block| block.client)
+                    .collect::<Vec<_>>();
+                assert_eq!(blocked, ["10.0.0.5"], "{context}");
+            }
+        }
+    }
+
+    /// A deny rule of the forwarder refuses its request whose header names no
+    /// usable user, as it refuses its own requests.
+    #[tokio::test]
+    async fn a_deny_rule_of_a_forwarder_refuses_its_request_naming_no_user() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            FORWARDED_CLIENT_IP_HEADER,
+            http::HeaderValue::from_static("127.0.0.1"),
+        );
+        let mut policy_config = policy_config_with_a_forwarder(false);
+        policy_config.access_rules.rules =
+            rules_in_a_valid_order(&[], &[FORWARDER.to_string().as_str()]);
+        let controller = TrafficController::init_for_test(policy_config);
+        assert!(
+            controller
+                .resolve_forwarded_client_and_check(Some(FORWARDER), &headers)
+                .is_err()
+        );
+    }
+
+    /// The spam policy blocks the forwarder for its own requests. That block
+    /// refuses its own requests, but not the users that it names. It gets no
+    /// block line, since its key holds a forwarder.
+    #[tokio::test]
+    async fn a_policy_block_of_a_forwarder_refuses_only_its_own_requests() {
+        let controller = TrafficController::init_for_test(policy_config_with_a_forwarder(false));
+        let own_request = || {
+            controller.resolve_forwarded_client_and_check(Some(FORWARDER), &http::HeaderMap::new())
+        };
+        let log = capture_plain(|| {
+            own_request()
+                .expect("the forwarder is served")
+                .tally(Weight::one(), None);
+        });
+        assert_eq!(log.block_lines(), Vec::<String>::new());
+        assert!(own_request().is_err());
+        let user =
+            check_request_forwarded_for_client(&controller).expect("the user of the forwarder");
+        assert_eq!(user.ip(), Some(CLIENT));
+    }
+
+    /// A request with the client IP header from a client that is no forwarder
+    /// is the client's own, and is counted. The header name is written as a
+    /// client may send it.
+    #[tokio::test]
+    async fn a_request_with_the_client_ip_header_from_a_client_that_is_no_forwarder_is_counted() {
+        let controller = TrafficController::init_for_test(policy_config_with_a_forwarder(false));
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::HeaderName::from_bytes(b"X-Iota-Client-Ip").unwrap(),
+            http::HeaderValue::from_static("198.51.100.7"),
+        );
+        let client = controller
+            .resolve_forwarded_client_and_check(Some(CLIENT), &headers)
+            .unwrap();
+        assert_eq!(client.ip(), Some(CLIENT));
+        assert_eq!(
+            controller
+                .metrics
+                .client_ip_header_requests_from_non_forwarders
+                .get(),
+            1
+        );
+        let client = controller
+            .resolve_forwarded_client_and_check(Some(FORWARDER), &http::HeaderMap::new())
+            .unwrap();
+        assert_eq!(client.ip(), Some(FORWARDER));
+        check_request_forwarded_for_client(&controller).unwrap();
+        assert_eq!(
+            controller
+                .metrics
+                .client_ip_header_requests_from_non_forwarders
+                .get(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn the_unblock_of_a_logged_block_is_logged_also_after_a_forwarder_named_the_client() {
+        let controller = TrafficController::init_for_test(policy_config_with_a_forwarder(false));
+        let client = check_request_forwarded_for_client(&controller).unwrap();
+        let log = capture_plain(|| {
+            controller.tally(breach(PolicyKind::Spam));
+            client.tally(Weight::one(), None);
+            assert!(controller.unblock_client("10.0.0.1").unwrap());
+        });
+        assert_eq!(log.block_lines().len(), 1);
+        assert!(
+            log.lines()
+                .iter()
+                .any(|line| line.ends_with("client_unblocked client=10.0.0.1")),
+            "{:?}",
+            log.lines()
+        );
     }
 
     #[tokio::test]
@@ -2107,8 +2713,9 @@ mod tests {
         assert_eq!(
             config.access_rules,
             AccessRules {
+                rules: vec![],
                 default: DefaultAction::Deny,
-                ..access_rules(&[(AccessRuleAction::Allow, "198.51.100.0/24")])
+                forwarders: vec![],
             }
         );
         assert_eq!(
@@ -2885,12 +3492,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removing_a_longer_deny_rule_inside_an_allowed_network_lifts_the_block_inside() {
+    async fn removing_a_deny_rule_inside_an_allowed_network_lifts_the_block_inside() {
         let controller = TrafficController::init_for_test(PolicyConfig {
-            access_rules: access_rules(&[
-                (AccessRuleAction::Deny, &CLIENT.to_string()),
-                (AccessRuleAction::Allow, "10.0.0.0/24"),
-            ]),
+            access_rules: AccessRules {
+                rules: rules_in_a_valid_order(&["10.0.0.0/24"], &[CLIENT.to_string().as_str()]),
+                default: DefaultAction::Limit,
+                forwarders: vec![],
+            },
             ..policy_config(false, PolicyKind::Spam)
         });
         block_by_breach(&controller, CLIENT);
@@ -3000,7 +3608,12 @@ mod tests {
     /// A controller for `row` whose spam policy blocks on every tally, with
     /// the allow rule of the row when `with_allow_rule`.
     fn controller_for(row: &KeyRow, dry_run: bool, with_allow_rule: bool) -> TrafficController {
-        TrafficController::init_for_test(PolicyConfig {
+        TrafficController::init_for_test(policy_config_for(row, dry_run, with_allow_rule))
+    }
+
+    /// The policy config of [`controller_for`].
+    fn policy_config_for(row: &KeyRow, dry_run: bool, with_allow_rule: bool) -> PolicyConfig {
+        PolicyConfig {
             ipv6_prefix_len: row.ipv6_prefix_len,
             access_rules: access_rules(
                 &with_allow_rule
@@ -3009,7 +3622,7 @@ mod tests {
                     .collect::<Vec<_>>(),
             ),
             ..policy_config(dry_run, PolicyKind::Spam)
-        })
+        }
     }
 
     /// A request of `client` that the node checks, and whose tally breaches
@@ -3042,6 +3655,12 @@ mod tests {
         blocked: true,
         neighbour_refused: true,
         banned: true,
+    };
+
+    const BLOCKED_WITH_NO_LINE: Expected = Expected {
+        blocked: true,
+        neighbour_refused: true,
+        banned: false,
     };
 
     /// The clients that a firewall which acts on `lines` bans: each client
@@ -3357,6 +3976,7 @@ mod tests {
                 rule(AccessRuleAction::Allow, "::ffff:10.0.0.0/104"),
             ],
             default: DefaultAction::Deny,
+            forwarders: vec!["::ffff:10.0.0.0/120".to_string()],
         };
         let controller = TrafficController::init_for_test(PolicyConfig {
             access_rules: rules.clone(),
@@ -3373,6 +3993,7 @@ mod tests {
                 rule(AccessRuleAction::Allow, "10.0.0.0/8"),
             ]
         );
+        assert_eq!(canonical.forwarders, ["10.0.0.0/24"]);
         let error = canonical_access_rules(&AccessRules {
             rules: vec![rule(AccessRuleAction::Deny, "10.0.0.300")],
             ..Default::default()
@@ -3381,63 +4002,232 @@ mod tests {
         assert!(error.starts_with("access rule \"10.0.0.300\""), "{error}");
     }
 
-    /// The first rule that holds the whole key decides for it, whatever rules
-    /// sit inside the key or hold the allow rule. A deny rule inside the key
-    /// that comes before the allow rule, and a wider deny rule that the allow
-    /// rule is put before, both leave the allow rule as the rule that decides
-    /// for the key, so the block is lifted.
+    /// A key that holds the listed forwarder `2001:db8:1:2::5`, with the
+    /// neighbour `2001:db8:1:2::9`. Its allow rule, for another address of the
+    /// key, is in force only where a test adds it.
+    fn ipv6_key_with_a_forwarder_inside() -> (KeyRow, IpAddr) {
+        let row = KeyRow {
+            ipv6_prefix_len: 64,
+            key: "2001:db8:1:2::/64",
+            allow_rule: "2001:db8:1:2::7",
+            neighbour: address("2001:db8:1:2::9"),
+            allowed: address("2001:db8:1:2::7"),
+        };
+        (row, address("2001:db8:1:2::5"))
+    }
+
+    /// The key of the listed IPv4 forwarder [`FORWARDER`] itself.
+    fn ipv4_key_of_a_forwarder() -> (KeyRow, IpAddr) {
+        let row = KeyRow {
+            ipv6_prefix_len: 64,
+            key: "10.0.0.5",
+            allow_rule: "10.0.0.5",
+            neighbour: FORWARDER,
+            allowed: FORWARDER,
+        };
+        (row, FORWARDER)
+    }
+
+    /// A controller as [`controller_for`] gives it, with `forwarder` as a
+    /// forwarder.
+    fn controller_with_a_forwarder_for(
+        row: &KeyRow,
+        forwarder: IpAddr,
+        dry_run: bool,
+        with_allow_rule: bool,
+    ) -> TrafficController {
+        let mut policy_config = policy_config_for(row, dry_run, with_allow_rule);
+        policy_config.access_rules.forwarders = vec![forwarder.to_string()];
+        TrafficController::init_for_test(policy_config)
+    }
+
+    /// The user that the forwarders of the block line tests name.
+    const USER_OF_THE_FORWARDER: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+
+    /// Checks a request in which `forwarder` names [`USER_OF_THE_FORWARDER`].
+    fn check_request_of_the_user_of(
+        controller: &TrafficController,
+        forwarder: IpAddr,
+    ) -> Result<CheckedClient, ClientRefused> {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            FORWARDED_CLIENT_IP_HEADER,
+            USER_OF_THE_FORWARDER.to_string().parse().unwrap(),
+        );
+        controller.resolve_forwarded_client_and_check(Some(forwarder), &headers)
+    }
+
+    /// Asserts the goals of [`assert_the_block_line_goals`] for the key of
+    /// `row`, which holds the listed forwarder `forwarder`, and these:
+    /// - the node decides the own requests of the forwarder as those of the neighbour, since for
+    ///   them it is a client like any other;
+    /// - the node refuses the requests in which the forwarder names a user exactly when
+    ///   `users_refused`;
+    /// - a firewall bans no key that holds a forwarder, since that would cut off the users that it
+    ///   names.
+    fn assert_the_block_line_goals_with_a_forwarder(
+        controller: &TrafficController,
+        row: &KeyRow,
+        forwarder: IpAddr,
+        lines: &[String],
+        expected: Expected,
+        users_refused: bool,
+    ) {
+        assert_the_block_line_goals(controller, row, lines, expected);
+        let context = format!("{}, {expected:?}, lines: {lines:#?}", row.key);
+        let own_request =
+            controller.resolve_forwarded_client_and_check(Some(forwarder), &http::HeaderMap::new());
+        assert_eq!(
+            own_request.is_err(),
+            expected.neighbour_refused,
+            "{context}"
+        );
+        assert_eq!(
+            check_request_of_the_user_of(controller, forwarder).is_err(),
+            users_refused,
+            "{context}"
+        );
+        assert!(
+            !banned_by_the_block_lines(lines).contains(row.key),
+            "a firewall bans a forwarder: {context}"
+        );
+    }
+
+    /// A breach of the neighbour, or of the forwarder in its own requests,
+    /// blocks the key with no block line. The block refuses the own requests
+    /// of the forwarder, but not the users that it names. A breach of a key
+    /// that holds no forwarder still logs its line.
     #[tokio::test]
-    async fn an_allow_rule_lifts_a_block_whatever_deny_rules_are_inside_the_key_or_hold_the_rule() {
-        for (denied_before, dry_run) in [
-            ("2001:db8:1:2::9", false),
-            ("2001:db8:1:2::9", true),
-            ("2001:db8::/32", false),
-            ("2001:db8::/32", true),
+    async fn a_breach_inside_the_key_of_a_forwarder_blocks_it_with_no_block_line() {
+        for ((row, forwarder), other_client, line_of_the_other_client) in [
+            (
+                ipv4_key_of_a_forwarder(),
+                CLIENT,
+                "client_blocked client=10.0.0.1 reason=spam ttl_secs=120",
+            ),
+            (
+                ipv6_key_with_a_forwarder_inside(),
+                address("2001:db8:1:3::9"),
+                "client_blocked client=2001:db8:1:3::/64 reason=spam ttl_secs=120",
+            ),
         ] {
-            let row = ipv6_key_that_an_allow_rule_serves_whole();
-            let context = format!("deny {denied_before}, dry run {dry_run}");
-            let controller = controller_for(&row, dry_run, false);
+            for breaching in [row.neighbour, forwarder] {
+                let controller = controller_with_a_forwarder_for(&row, forwarder, false, false);
+                let log = capture_plain(|| {
+                    let own_request = controller
+                        .resolve_forwarded_client_and_check(
+                            Some(breaching),
+                            &http::HeaderMap::new(),
+                        )
+                        .unwrap();
+                    own_request.tally(Weight::one(), None);
+                });
+                assert_the_block_line_goals_with_a_forwarder(
+                    &controller,
+                    &row,
+                    forwarder,
+                    &log.lines(),
+                    BLOCKED_WITH_NO_LINE,
+                    false,
+                );
+
+                let log = capture_plain(|| breach_of(&controller, other_client));
+                let [line] = log.block_lines().try_into().unwrap();
+                assert!(line.ends_with(line_of_the_other_client), "{line}");
+            }
+        }
+    }
+
+    /// A block of the key of a forwarder under dry run gets no block line when
+    /// dry run goes off, also when an allow rule for another address of the
+    /// key went in meanwhile. An unblock still logs its unblock line, as every
+    /// unblock does, so that a firewall can lift a ban from before the
+    /// forwarder was listed.
+    #[tokio::test]
+    async fn dry_run_going_off_logs_no_line_for_the_key_of_a_forwarder_and_an_unblock_logs_one() {
+        for (row, forwarder, add_allow_rule) in [
+            (ipv6_key_with_a_forwarder_inside(), false),
+            (ipv6_key_with_a_forwarder_inside(), true),
+            (ipv4_key_of_a_forwarder(), false),
+        ]
+        .map(|((row, forwarder), add_allow_rule)| (row, forwarder, add_allow_rule))
+        {
+            let controller = controller_with_a_forwarder_for(&row, forwarder, true, false);
             let log = CapturedLog::default();
-            capture_plain_into(&log, || breach_of(&controller, row.neighbour));
-            let blocked = Expected {
-                neighbour_refused: !dry_run,
-                banned: !dry_run,
-                ..BLOCKED_AND_BANNED
+            capture_plain_into(&log, || {
+                breach_of(&controller, row.neighbour);
+                if add_allow_rule {
+                    controller
+                        .add_access_rule(AccessRuleAction::Allow, row.allow_rule)
+                        .unwrap();
+                }
+            });
+            let under_dry_run = Expected {
+                neighbour_refused: false,
+                ..BLOCKED_WITH_NO_LINE
             };
-            assert_the_block_line_goals(&controller, &row, &log.lines(), blocked);
+            assert_the_block_line_goals_with_a_forwarder(
+                &controller,
+                &row,
+                forwarder,
+                &log.lines(),
+                under_dry_run,
+                false,
+            );
+
+            capture_plain_into(&log, || set_dry_run(&controller, false));
+            assert_the_block_line_goals_with_a_forwarder(
+                &controller,
+                &row,
+                forwarder,
+                &log.lines(),
+                BLOCKED_WITH_NO_LINE,
+                false,
+            );
 
             capture_plain_into(&log, || {
-                controller
-                    .add_access_rule(AccessRuleAction::Deny, denied_before)
-                    .unwrap();
+                assert!(controller.unblock_client(row.key).unwrap());
             });
-            assert_the_block_line_goals(&controller, &row, &log.lines(), blocked);
+            assert_the_block_line_goals_with_a_forwarder(
+                &controller,
+                &row,
+                forwarder,
+                &log.lines(),
+                NOT_BLOCKED,
+                false,
+            );
+            assert_eq!(unblock_lines_of(row.key, &log.lines()), 1, "{}", row.key);
+        }
+    }
 
-            capture_plain_into(&log, || {
-                controller
-                    .add_access_rule(AccessRuleAction::Allow, row.allow_rule)
-                    .unwrap();
-            });
-            assert_the_block_line_goals(&controller, &row, &log.lines(), NOT_BLOCKED);
-            assert_eq!(
-                unblock_lines_of(row.key, &log.lines()),
-                usize::from(!dry_run),
-                "{context}: {:#?}",
-                log.lines()
-            );
-            assert_eq!(
-                controller
-                    .access_rules()
-                    .rules
-                    .last()
-                    .map(|rule| rule.action),
-                Some(if denied_before.contains('/') {
-                    AccessRuleAction::Deny
-                } else {
-                    AccessRuleAction::Allow
-                }),
-                "{context}"
-            );
+    /// A block after a breach in the key of a forwarder stops only the own
+    /// requests of the forwarder, and not the requests in which it names a
+    /// user. The block gets no block line.
+    #[tokio::test]
+    async fn a_breach_in_the_key_of_a_forwarder_stops_only_its_own_requests() {
+        let (ipv6_row, ipv6_forwarder) = ipv6_key_with_a_forwarder_inside();
+        let (ipv4_row, ipv4_forwarder) = ipv4_key_of_a_forwarder();
+        for (row, forwarder) in [(&ipv6_row, ipv6_forwarder), (&ipv4_row, ipv4_forwarder)] {
+            for breaching in [row.neighbour, forwarder] {
+                let controller = controller_with_a_forwarder_for(row, forwarder, false, false);
+                let log = capture_plain(|| {
+                    controller
+                        .resolve_forwarded_client_and_check(
+                            Some(breaching),
+                            &http::HeaderMap::new(),
+                        )
+                        .unwrap()
+                        .tally(Weight::one(), None);
+                });
+                assert_the_block_line_goals_with_a_forwarder(
+                    &controller,
+                    row,
+                    forwarder,
+                    &log.lines(),
+                    BLOCKED_WITH_NO_LINE,
+                    false,
+                );
+            }
         }
     }
 }

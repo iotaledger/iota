@@ -79,18 +79,18 @@ pub struct TrafficControlReconfigParams {
     /// transaction when the configured value is lower.
     pub simulation_burst_gas: Option<u64>,
     /// Sets the default action of the access rules. Outside dry run, `deny`
-    /// refuses every client that no allow rule names. On a validator this also
-    /// refuses the other nodes that send it requests.
+    /// refuses every client that no allow rule names, except the listed
+    /// forwarders and the users that they name. On a validator, the other
+    /// nodes that send it requests need allow rules too.
     pub default_action: Option<DefaultAction>,
 }
 
 /// What the default action `deny`, set at runtime, refuses. The admin API
 /// answer and the node log give it.
 pub const DEFAULT_DENY_WARNING: &str = "Outside dry run, the default action deny refuses every \
-    client that no allow rule names. On a validator this also refuses the other nodes that send \
-    it requests. With `client-id-source: socket-addr`, add allow rules for them first. With \
-    `x-forwarded-for`, allow rules cannot admit them: their requests carry no x-forwarded-for \
-    header, so the node resolves no client to match.";
+    client that no allow rule names, except the listed forwarders and the users that they name. \
+    On a validator, the other nodes that send it requests need allow rules too. With \
+    `x-forwarded-for`, a request without that header matches no allow rule.";
 
 /// The query of the admin API routes `POST` and `DELETE
 /// /traffic-control/access-rules`.
@@ -431,7 +431,8 @@ pub enum DefaultAction {
 ///    node refuses the client.
 /// 2. The blocklist: when no rule matches, the node refuses a client that a policy blocked, until
 ///    the block expires.
-/// 3. `default`: what the node does with every other client.
+/// 3. `default`: what the node does with every other client. It does not apply to a listed
+///    forwarder or to a user that a forwarder names: the node limits them, also under `deny`.
 ///
 /// A rule is an IP address, or a network in CIDR notation such as
 /// `198.51.100.0/24`. It matches the full address of the client that connects
@@ -450,6 +451,26 @@ pub enum DefaultAction {
 /// `198.51.100.7/24`, stops the node too, because it can mean the network or
 /// the address.
 ///
+/// `forwarders` names the services, such as GraphQL and the indexer, that
+/// call a fullnode for their own users. They name each user in the
+/// [`FORWARDED_CLIENT_IP_HEADER`] header. A deny rule that decides for the
+/// forwarder refuses such a request; an allow rule that decides for it, and a
+/// block that a policy gave the forwarder, do not. Otherwise
+/// the fullnode takes the user as the client of the request, for the rules
+/// and every policy, and does not count the forwarder. The default action
+/// does not apply to the user: a user that no rule decides for is limited.
+/// The header is ignored from any other client. A forwarder's request with no
+/// such header is the forwarder's own, and the fullnode checks it as the
+/// request of any client, except that the default action does not apply. So
+/// is a forwarder's request whose header does not hold exactly one IP
+/// address, or names a forwarder, an unspecified address, or a loopback
+/// address while the forwarder does not connect over loopback.
+/// Validators do not apply `forwarders`, and a validator does not start with
+/// them set. A node does not start with a forwarder of prefix length 0, since
+/// every client could then name any user. Nor does it start with a forwarder
+/// whose host bits are set, such as `10.0.0.5/24`, since it could mean the
+/// network or the address.
+///
 /// ```yaml
 /// access-rules:
 ///   rules:
@@ -458,6 +479,8 @@ pub enum DefaultAction {
 ///     - action: deny
 ///       network: "192.0.2.0/24"
 ///   default: limit
+///   forwarders:
+///     - 10.0.0.5
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -466,6 +489,8 @@ pub struct AccessRules {
     pub rules: Vec<AccessRule>,
     #[serde(default)]
     pub default: DefaultAction,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwarders: Vec<String>,
 }
 
 impl AccessRules {
@@ -474,6 +499,10 @@ impl AccessRules {
         *self == Self::default()
     }
 }
+
+/// The header in which a forwarder (see [`AccessRules`]) names the user it
+/// calls the node for, as an IP address.
+pub const FORWARDED_CLIENT_IP_HEADER: &str = "x-iota-client-ip";
 
 /// The error a config that sets `allow-list` fails to load with.
 const ALLOW_LIST_REMOVED: &str = "`allow-list` is no longer supported. To serve only the \
@@ -693,6 +722,19 @@ mod tests {
         );
     }
 
+    /// The names that the operator docs use for the trusted forwarders.
+    #[test]
+    fn forwarders_load_from_their_config_names() {
+        let config: super::PolicyConfig = serde_json::from_str(
+            r#"{"access-rules": {"forwarders": ["10.0.0.5", "2001:db8::/64"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.access_rules.forwarders,
+            ["10.0.0.5", "2001:db8::/64"]
+        );
+    }
+
     /// Unlike any other key of `policy-config`, an unknown key of
     /// `access-rules` stops the node: a misspelled `rules` would drop every rule.
     #[test]
@@ -743,6 +785,7 @@ mod tests {
                 rule(Allow, "10.0.0.0/8"),
             ],
             default: super::DefaultAction::Deny,
+            forwarders: vec![],
         };
         let saved = serde_json::to_string(&access_rules).unwrap();
         assert_eq!(
@@ -892,7 +935,8 @@ mod tests {
                 "allow-list": null,
                 "access-rules": {
                     "rules": [{"action": "allow", "network": "10.0.0.1"}],
-                    "default": "limit"
+                    "default": "limit",
+                    "forwarders": ["10.0.0.2"]
                 },
                 "ipv6-prefix-len": 64,
                 "simulation-gas-limit": {"gas-per-sec": 1000000, "burst-gas": 20000000}
@@ -906,6 +950,7 @@ mod tests {
                 network: "10.0.0.1".to_string(),
             }]
         );
+        assert_eq!(config.access_rules.forwarders, ["10.0.0.2"]);
         assert_eq!(config.ipv6_prefix_len, 64);
         assert_eq!(
             config.simulation_gas_limit,

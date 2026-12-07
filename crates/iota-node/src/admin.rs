@@ -2026,8 +2026,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(DEFAULT_DENY_WARNING), "{body}");
         for advice in [
-            "On a validator this also refuses the other nodes that send it requests.",
-            "With `x-forwarded-for`, allow rules cannot admit them",
+            "On a validator, the other nodes that send it requests need allow rules too.",
+            "With `x-forwarded-for`, a request without that header matches no allow rule.",
         ] {
             assert!(body.contains(advice), "{body}");
         }

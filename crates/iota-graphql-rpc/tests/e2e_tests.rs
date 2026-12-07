@@ -741,6 +741,226 @@ mod tests {
         assert!(res.get("results").unwrap().is_array());
     }
 
+    /// GraphQL names the client of each call that it makes to the fullnode
+    /// for a client, such as a dry run, an execution or a lookup, to the
+    /// fullnode, which lists the GraphQL server as a forwarder. It passes a
+    /// refusal of the fullnode on with the code `TOO_MANY_REQUESTS`. The
+    /// fullnode denies `127.0.0.2`, so only a request from that address is
+    /// refused.
+    // Other systems than Linux do not send 127.0.0.2 to the loopback interface
+    // by default.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial]
+    async fn test_calls_for_a_client_name_it_to_the_fullnode() {
+        use std::net::IpAddr;
+
+        use iota_json_rpc_types::ObjectChange;
+        use iota_sdk_types::Owner;
+        use iota_types::traffic_control::{AccessRules, PolicyConfig};
+
+        const DENIED_CLIENT: &str = "127.0.0.2";
+        // GraphQL names the address that connects to it, and the fullnode
+        // takes a request that names a forwarder as the forwarder's own.
+        const OTHER_CLIENT: &str = "127.0.0.3";
+        let _guard = telemetry_subscribers::TelemetryConfig::new()
+            .with_env()
+            .init();
+        let connection_config = ConnectionConfig::default();
+        let cluster =
+            iota_graphql_rpc::test_infra::cluster::start_cluster_with_fullnode_policy_config(
+                connection_config.clone(),
+                None,
+                ServiceConfig::test_defaults(),
+                Some(PolicyConfig {
+                    access_rules: AccessRules {
+                        deny: vec![DENIED_CLIENT.to_string()],
+                        // The GraphQL server calls the fullnode from loopback.
+                        forwarders: vec!["127.0.0.1".to_string(), "::1".to_string()],
+                        ..Default::default()
+                    },
+                    dry_run: false,
+                    ..Default::default()
+                }),
+            )
+            .await;
+
+        let test_cluster = &cluster.validator_fullnode_handle;
+        let publish = test_cluster
+            .test_transaction_builder_with_sender(test_cluster.get_address_0())
+            .await
+            .publish_examples("view_functions")
+            .build();
+        let object_changes = test_cluster
+            .wallet
+            .execute_transaction_must_succeed(test_cluster.wallet.sign_transaction(&publish))
+            .await
+            .object_changes
+            .expect("the response has the object changes");
+        let package_id = object_changes
+            .iter()
+            .find_map(|change| match change {
+                ObjectChange::Published { package_id, .. } => Some(*package_id),
+                _ => None,
+            })
+            .expect("the package is published");
+        let counter_id = object_changes
+            .iter()
+            .find_map(|change| match change {
+                ObjectChange::Created {
+                    object_id,
+                    owner: Owner::Shared(_),
+                    ..
+                } => Some(*object_id),
+                _ => None,
+            })
+            .expect("the package creates a shared counter");
+
+        let dry_run = json!({
+            "query": "query ($tx: String!) { dryRunTransactionBlock(txBytes: $tx) { error } }",
+            "variables": { "tx": cluster.build_transfer_iota_for_test().await.to_base64() },
+        });
+        let view_call = json!({
+            "query": format!(
+                r#"{{ moveViewCall(functionName: "{package_id}::counter::value", arguments: ["{counter_id}"]) {{ error }} }}"#
+            ),
+        });
+        let signed_tx = cluster.sign_transaction(&cluster.build_transfer_iota_for_test().await);
+        let (tx_bytes, sigs) = signed_tx.to_tx_bytes_and_signatures();
+        let execution = json!({
+            "query": "mutation ($tx: String!, $sigs: [String!]!) { \
+                executeTransactionBlock(txBytes: $tx, signatures: $sigs) { errors } }",
+            "variables": {
+                "tx": tx_bytes.encoded(),
+                "sigs": sigs.iter().map(|sig| sig.encoded()).collect::<Vec<_>>(),
+            },
+        });
+        let lookup = json!({
+            "query": format!(
+                r#"{{ isTransactionIndexedOnNode(digest: "{}") }}"#,
+                signed_tx.digest()
+            ),
+        });
+        let url = format!(
+            "http://{}:{}/",
+            connection_config.host, connection_config.port
+        );
+        let denied_client = reqwest::Client::builder()
+            .local_address(DENIED_CLIENT.parse::<IpAddr>().unwrap())
+            .build()
+            .unwrap();
+        let other_client = reqwest::Client::builder()
+            .local_address(OTHER_CLIENT.parse::<IpAddr>().unwrap())
+            .build()
+            .unwrap();
+        let post = async |client: &reqwest::Client, request: &serde_json::Value| {
+            client
+                .post(&url)
+                .json(request)
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        };
+
+        // The view call needs the package and the counter in the database of
+        // the indexer, so wait until it is served to a client the fullnode
+        // does not deny.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while post(&other_client, &view_call)
+                .await
+                .get("errors")
+                .is_some()
+            {
+                sleep(Duration::from_millis(500)).await;
+            }
+        })
+        .await
+        .expect("the view call is served to a client that the fullnode does not deny");
+        for request in [&view_call, &dry_run] {
+            let response = post(&other_client, request).await;
+            assert!(response.get("errors").is_none(), "{response}");
+        }
+
+        let mut not_refused = Vec::new();
+        for (query, request) in [
+            ("dryRunTransactionBlock", &dry_run),
+            ("moveViewCall", &view_call),
+            ("executeTransactionBlock", &execution),
+            ("isTransactionIndexedOnNode", &lookup),
+        ] {
+            let response = post(&denied_client, request).await;
+            if response["errors"][0]["extensions"]["code"] != "TOO_MANY_REQUESTS" {
+                not_refused.push(format!("{query}: {response}"));
+            }
+        }
+        assert!(
+            not_refused.is_empty(),
+            "queries of the denied client that were not refused: {not_refused:#?}"
+        );
+        // The fullnode serves the same execution and lookup to a client that
+        // it does not deny.
+        let response = post(&other_client, &execution).await;
+        assert!(response.get("errors").is_none(), "{response}");
+        assert!(
+            response["data"]["executeTransactionBlock"]["errors"].is_null(),
+            "{response}"
+        );
+        let response = post(&other_client, &lookup).await;
+        assert!(response.get("errors").is_none(), "{response}");
+    }
+
+    /// A view call that fails in the indexer reaches the client with the
+    /// message of the indexer error and the code `INTERNAL_SERVER_ERROR`.
+    #[tokio::test]
+    #[serial]
+    async fn test_a_failed_view_call_reaches_the_client_with_the_message_of_the_indexer() {
+        use std::str::FromStr;
+
+        use iota_indexer::errors::IndexerError;
+        use iota_json_rpc_types::MoveFunctionName;
+
+        const FUNCTION_NAME: &str = "not_a_function";
+        let _guard = telemetry_subscribers::TelemetryConfig::new()
+            .with_env()
+            .init();
+        let connection_config = ConnectionConfig::default();
+        let _cluster = iota_graphql_rpc::test_infra::cluster::start_cluster(
+            connection_config.clone(),
+            None,
+            ServiceConfig::test_defaults(),
+        )
+        .await;
+
+        let response = reqwest::Client::new()
+            .post(format!(
+                "http://{}:{}/",
+                connection_config.host, connection_config.port
+            ))
+            .json(&json!({
+                "query": format!(r#"{{ moveViewCall(functionName: "{FUNCTION_NAME}") {{ error }} }}"#),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        let indexer_error =
+            IndexerError::from(MoveFunctionName::from_str(FUNCTION_NAME).unwrap_err());
+        assert_eq!(
+            response["errors"][0]["message"],
+            format!("Internal error occurred while processing request: {indexer_error}"),
+            "{response}"
+        );
+        assert_eq!(
+            response["errors"][0]["extensions"]["code"], "INTERNAL_SERVER_ERROR",
+            "{response}"
+        );
+    }
+
     // Test dry run where the transaction kind is provided instead of the full
     // transaction.
     #[tokio::test]

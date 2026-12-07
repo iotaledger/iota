@@ -2,14 +2,14 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
+use std::{net::IpAddr, sync::Arc};
 
 use async_trait::async_trait;
 use fastcrypto::encoding::Base64;
 use futures::TryFutureExt;
-use iota_grpc_client::{GrpcClient, read_mask_fields::SimulateField};
+use iota_grpc_client::{GrpcClient, HeadersInterceptor, read_mask_fields::SimulateField};
 use iota_json::IotaJsonValue;
-use iota_json_rpc::IotaRpcModule;
+use iota_json_rpc::{IotaRpcModule, axum_router::RequestClientIp};
 use iota_json_rpc_api::WriteApiServer;
 use iota_json_rpc_types::{
     BalanceChange, DevInspectArgs, DevInspectResults, DryRunTransactionBlockResponse,
@@ -26,6 +26,7 @@ use iota_sdk_types::{
 use iota_transaction_builder::TransactionBuilder;
 use iota_types::{
     effects::TransactionEffectsAPI, error::ExecutionError, iota_serde::BigInt, object::Object,
+    traffic_control::FORWARDED_CLIENT_IP_HEADER,
 };
 use jsonrpsee::{Extensions, RpcModule, core::RpcResult};
 
@@ -124,11 +125,16 @@ impl WriteApi {
     /// for, so callers never deal with it directly. Every dry run and dev
     /// inspect goes through this, so the simulation and its conversions live in
     /// one place.
+    ///
+    /// `client_ip` is the IP address of the user that the simulation runs
+    /// for. The fullnode charges the simulation to that user when it lists
+    /// this indexer as a forwarder.
     pub async fn simulate_transaction(
         &self,
         tx: Transaction,
         skip_checks: bool,
         fields: SimulationFields,
+        client_ip: IpAddr,
     ) -> IndexerResult<SimulationOutput> {
         let mut read_mask = SIMULATE_CORE_READ_MASK.to_vec();
         if fields.transaction {
@@ -160,6 +166,11 @@ impl WriteApi {
 
         let response = self
             .fullnode_grpc_client
+            .clone()
+            .with_headers(forwarded_client_headers(
+                &self.fullnode_grpc_client,
+                client_ip,
+            ))
             .simulate_transaction(tx)
             .skip_checks(skip_checks)
             .read_mask(read_mask)
@@ -251,9 +262,55 @@ impl WriteApi {
         })
     }
 
+    /// Runs a Move view function for the user at `client_ip`, as
+    /// [`WriteApiServer::view_function_call`] does. `client_ip` is as in
+    /// [`Self::simulate_transaction`].
+    pub async fn view_function_call_impl(
+        &self,
+        function_name: String,
+        type_args: Option<Vec<IotaTypeTag>>,
+        arguments: Vec<IotaJsonValue>,
+        client_ip: IpAddr,
+    ) -> IndexerResult<IotaMoveViewCallResults> {
+        let MoveFunctionName {
+            package,
+            module,
+            function,
+        } = function_name.as_str().parse()?;
+        let sender = Address::ZERO;
+        let tx_kind = self
+            .transaction_builder
+            .move_view_call_tx_kind(
+                package,
+                &module,
+                &function,
+                type_args.unwrap_or_default(),
+                arguments,
+            )
+            .await?;
+        let tx_bytes = Base64::from_bytes(&tx_kind.to_bcs());
+        let dev_inspect_results = self
+            .dev_inspect_transaction_block_impl(
+                sender,
+                tx_bytes,
+                None,
+                None,
+                client_ip,
+                &self.package_resolver,
+            )
+            .await?;
+        IotaMoveViewCallResults::from_dev_inspect_results(
+            self.package_resolver.package_store().clone(),
+            dev_inspect_results,
+        )
+        .await
+        .map_err(IndexerError::from)
+    }
+
     async fn dry_run_transaction_block_impl(
         &self,
         tx_bytes: Base64,
+        client_ip: IpAddr,
         package_resolver: &Arc<Resolver<impl PackageStore>>,
     ) -> IndexerResult<DryRunTransactionBlockResponse> {
         let tx = bcs::from_bytes::<Transaction>(&tx_bytes.to_vec()?)?;
@@ -269,6 +326,7 @@ impl WriteApi {
                     object_changes: true,
                     ..Default::default()
                 },
+                client_ip,
             )
             .await?;
 
@@ -327,6 +385,7 @@ impl WriteApi {
         tx_bytes: Base64,
         gas_price: Option<BigInt<u64>>,
         additional_args: Option<DevInspectArgs>,
+        client_ip: IpAddr,
         package_resolver: &Arc<Resolver<impl PackageStore>>,
     ) -> IndexerResult<DevInspectResults> {
         let DevInspectArgs {
@@ -368,6 +427,7 @@ impl WriteApi {
                     execution_error: true,
                     ..Default::default()
                 },
+                client_ip,
             )
             .await?;
 
@@ -434,16 +494,67 @@ impl OptimisticWriteApi {
         &self.optimistic_tx_executor
     }
 
+    /// See [`WriteApi::simulate_transaction`].
     pub async fn simulate_transaction(
         &self,
         tx: Transaction,
         skip_checks: bool,
         fields: SimulationFields,
+        client_ip: IpAddr,
     ) -> IndexerResult<SimulationOutput> {
         self.write_api
-            .simulate_transaction(tx, skip_checks, fields)
+            .simulate_transaction(tx, skip_checks, fields, client_ip)
             .await
     }
+
+    /// See [`WriteApi::view_function_call_impl`].
+    pub async fn view_function_call_impl(
+        &self,
+        function_name: String,
+        type_args: Option<Vec<IotaTypeTag>>,
+        arguments: Vec<IotaJsonValue>,
+        client_ip: IpAddr,
+    ) -> IndexerResult<IotaMoveViewCallResults> {
+        self.write_api
+            .view_function_call_impl(function_name, type_args, arguments, client_ip)
+            .await
+    }
+}
+
+/// The headers of `fullnode_grpc_client`, with `client_ip` named in the
+/// [`FORWARDED_CLIENT_IP_HEADER`] header. Use it for each call that the indexer
+/// makes to the fullnode for a user: the fullnode charges a call with no such
+/// header to the indexer itself, so that all its users share its limits.
+///
+/// # Panics
+///
+/// Never: the text of an IP address is a valid header value.
+pub(crate) fn forwarded_client_headers(
+    fullnode_grpc_client: &GrpcClient,
+    client_ip: IpAddr,
+) -> HeadersInterceptor {
+    let mut headers = fullnode_grpc_client.headers().clone();
+    let value = tonic::metadata::MetadataValue::try_from(client_ip.to_string())
+        .expect("an IP address is a valid header value");
+    headers
+        .headers_mut()
+        .insert(FORWARDED_CLIENT_IP_HEADER, value);
+    headers
+}
+
+/// The IP address of the user of a JSON-RPC request, which the indexer names
+/// to the fullnode.
+///
+/// # Errors
+///
+/// When the request carries no [`RequestClientIp`], so that the indexer does
+/// not call the fullnode for a user that it cannot name.
+pub(crate) fn client_ip_of_request(ext: &Extensions) -> IndexerResult<IpAddr> {
+    ext.get::<RequestClientIp>()
+        .map(|client_ip| client_ip.0)
+        .ok_or_else(|| {
+            IndexerError::Generic("the request carries no client IP address".to_string())
+        })
 }
 
 #[async_trait]
@@ -452,6 +563,7 @@ impl WriteApiServer for WriteApi {
     /// [`OptimisticWriteApi`] to execute transactions.
     async fn execute_transaction_block(
         &self,
+        _ext: &Extensions,
         _tx_bytes: Base64,
         _signatures: Vec<Base64>,
         _options: Option<IotaTransactionBlockResponseOptions>,
@@ -465,7 +577,7 @@ impl WriteApiServer for WriteApi {
 
     async fn dev_inspect_transaction_block(
         &self,
-        _ext: &Extensions,
+        ext: &Extensions,
         sender_address: Address,
         tx_bytes: Base64,
         gas_price: Option<BigInt<u64>>,
@@ -477,6 +589,7 @@ impl WriteApiServer for WriteApi {
             tx_bytes,
             gas_price,
             additional_args,
+            client_ip_of_request(ext)?,
             &self.package_resolver,
         )
         .await
@@ -485,12 +598,16 @@ impl WriteApiServer for WriteApi {
 
     async fn dry_run_transaction_block(
         &self,
-        _ext: &Extensions,
+        ext: &Extensions,
         tx_bytes: Base64,
     ) -> RpcResult<DryRunTransactionBlockResponse> {
-        self.dry_run_transaction_block_impl(tx_bytes, &self.package_resolver)
-            .await
-            .map_err(Into::into)
+        self.dry_run_transaction_block_impl(
+            tx_bytes,
+            client_ip_of_request(ext)?,
+            &self.package_resolver,
+        )
+        .await
+        .map_err(Into::into)
     }
 
     async fn view_function_call(
@@ -500,33 +617,14 @@ impl WriteApiServer for WriteApi {
         type_args: Option<Vec<IotaTypeTag>>,
         arguments: Vec<IotaJsonValue>,
     ) -> RpcResult<IotaMoveViewCallResults> {
-        let MoveFunctionName {
-            package,
-            module,
-            function,
-        } = function_name.as_str().parse().map_err(IndexerError::from)?;
-        let sender = Address::ZERO;
-        let tx_kind = self
-            .transaction_builder
-            .move_view_call_tx_kind(
-                package,
-                &module,
-                &function,
-                type_args.unwrap_or_default(),
-                arguments,
-            )
-            .await
-            .map_err(IndexerError::from)?;
-        let tx_bytes = Base64::from_bytes(&tx_kind.to_bcs());
-        let dev_inspect_results = self
-            .dev_inspect_transaction_block(ext, sender, tx_bytes, None, None, None)
-            .await?;
-        Ok(IotaMoveViewCallResults::from_dev_inspect_results(
-            self.package_resolver.package_store().clone(),
-            dev_inspect_results,
+        self.view_function_call_impl(
+            function_name,
+            type_args,
+            arguments,
+            client_ip_of_request(ext)?,
         )
         .await
-        .map_err(IndexerError::from)?)
+        .map_err(Into::into)
     }
 }
 
@@ -534,6 +632,7 @@ impl WriteApiServer for WriteApi {
 impl WriteApiServer for OptimisticWriteApi {
     async fn execute_transaction_block(
         &self,
+        ext: &Extensions,
         tx_bytes: Base64,
         signatures: Vec<Base64>,
         options: Option<IotaTransactionBlockResponseOptions>,
@@ -541,7 +640,7 @@ impl WriteApiServer for OptimisticWriteApi {
     ) -> RpcResult<IotaTransactionBlockResponse> {
         let ingestion_path = self
             .optimistic_tx_executor
-            .execute_and_index_transaction(tx_bytes, signatures)
+            .execute_and_index_transaction(tx_bytes, signatures, client_ip_of_request(ext)?)
             .await?;
         Ok(self
             .build_response(ingestion_path, options.unwrap_or_default())
@@ -609,5 +708,36 @@ impl IotaRpcModule for OptimisticWriteApi {
 
     fn rpc_doc_module() -> Module {
         iota_json_rpc_api::WriteApiOpenRpc::module_doc()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_simulation_names_its_client_to_the_fullnode() {
+        let client = GrpcClient::new("http://127.0.0.1:9000").unwrap();
+        let headers = forwarded_client_headers(&client, "198.51.100.7".parse().unwrap());
+        assert_eq!(
+            headers.headers().get(FORWARDED_CLIENT_IP_HEADER).unwrap(),
+            "198.51.100.7"
+        );
+    }
+
+    /// A request with no client IP address is refused before the indexer
+    /// calls the fullnode, so that the call is not taken as the indexer's own.
+    #[test]
+    fn a_request_without_a_client_ip_address_is_refused() {
+        assert!(matches!(
+            client_ip_of_request(&Extensions::new()),
+            Err(IndexerError::Generic(_))
+        ));
+        let mut ext = Extensions::new();
+        ext.insert(RequestClientIp("198.51.100.7".parse().unwrap()));
+        assert_eq!(
+            client_ip_of_request(&ext).unwrap(),
+            "198.51.100.7".parse::<IpAddr>().unwrap()
+        );
     }
 }

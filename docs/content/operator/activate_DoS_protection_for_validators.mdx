@@ -52,7 +52,8 @@ policy-config:
         network: "203.0.113.7"
       - action: deny  # Refused
         network: "192.0.2.0/24"
-    default: limit  # or deny: refuse every client that no allow rule names
+    default: limit  # or deny: refuse every client that no allow rule names, except listed forwarders and the users they name
+    forwarders: ["10.0.0.5"]  # Fullnode only, a validator does not start with it: services that name their users in x-iota-client-ip
   
   # How long to block direct client IPs (in seconds)
   connection-blocklist-ttl-sec: 60
@@ -148,7 +149,7 @@ Without a `dry-run` key the node runs in dry run, and refuses no client. Add `dr
 
 ## Simulation Gas Limit
 
-A fullnode simulates transactions for free: gRPC `SimulateTransactions` and `ViewFunctionCalls`, and JSON-RPC `iota_dryRunTransactionBlock`, `iota_devInspectTransactionBlock` and `iota_view`. A validator serves no simulations, so a validator configuration that sets `simulation-gas-limit` fails to load. With `simulation-gas-limit` set, each client has a gas balance that refills by `gas-per-sec` up to `burst-gas`. When a simulation starts, it reserves the computation limit of one transaction (`max_gas_computation_bucket` of the protocol, currently 5,000,000 gas units). When it ends, it gets back what it did not use. The node refuses a simulation while the balance of its client is below that reservation, and the refusal says when to retry, in its message and in a field that a client can read: gRPC answers the item with `RESOURCE_EXHAUSTED` and a `RetryInfo` detail, and JSON-RPC answers with the `ServerIsBusy` error code (-32009), `simulation_gas_limit_reached` in `data.reason`, and the seconds in `data.retry_after_secs`. The refusal also says that the client can retry earlier if its other simulations are still running, because the end of any of them gives gas back. The node still serves the client's other requests, and a refusal does not count toward the error policy. A client is charged its computation cost in gas units, at most the computation limit of one transaction; storage is not charged.
+A fullnode simulates transactions for free: gRPC `SimulateTransactions` and `ViewFunctionCalls`, and JSON-RPC `iota_dryRunTransactionBlock`, `iota_devInspectTransactionBlock` and `iota_view`. A validator serves no simulations, so a validator configuration that sets `simulation-gas-limit` fails to load. With `simulation-gas-limit` set, each client has a gas balance that refills by `gas-per-sec` up to `burst-gas`. When a simulation starts, it reserves the computation limit of one transaction (`max_gas_computation_bucket` of the protocol, currently 5,000,000 gas units). When it ends, it gets back what it did not use. The node refuses a simulation while the balance of its client is below that reservation, and the refusal says when to retry, in its message and in a field that a client can read: gRPC answers the item with `RESOURCE_EXHAUSTED` and a `RetryInfo` detail, and JSON-RPC answers with the `ServerIsBusy` error code (-32009), `simulation_gas_limit_reached` in `data.reason`, and the seconds in `data.retry_after_secs`. An indexer that simulates through the fullnode passes the refusal on to its JSON-RPC clients in the same form. The refusal also says that the client can retry earlier if its other simulations are still running, because the end of any of them gives gas back. The node still serves the client's other requests, and a refusal does not count toward the error policy. A client is charged its computation cost in gas units, at most the computation limit of one transaction; storage is not charged.
 
 Set the limit in the `policy-config` of a fullnode. Omit the field for no limit:
 
@@ -163,7 +164,7 @@ Both values must be above 0, and `burst-gas` must be at least the computation li
 
 A simulation reserves the computation limit of one transaction when it starts. So `burst-gas` divided by that limit is the number of simulations that one client can run at the same time, however little each one uses: four with the example values. Size `burst-gas` for that number too, not only for the gas rate. All clients behind one IP share this number, such as many users behind one NAT, or the users of a GraphQL server or an indexer.
 
-The policies count an IPv6 client by its `ipv6-prefix-len` prefix, and so does the gas limit: the addresses of one prefix share one balance. Clients whose IP the node cannot resolve have no gas limit, as the policies do not count them either. Clients that an allow rule serves have no gas limit. A GraphQL server or an indexer simulates through the fullnode's gRPC API, so all of its users share the balance of its IP. Do not give either one an allow rule for that reason: simulation through it would then have no limit. In dry run mode the node serves a simulation over the limit, and counts it in `traffic_control_num_dry_run_simulation_gas_refusals`.
+The policies count an IPv6 client by its `ipv6-prefix-len` prefix, and so does the gas limit: the addresses of one prefix share one balance. Clients whose IP the node cannot resolve have no gas limit, as the policies do not count them either. Clients that an allow rule serves have no gas limit. A GraphQL server or an indexer simulates through the fullnode's gRPC API, so all of its users share the balance of its IP, unless the fullnode lists it as a forwarder (see "Trusted Forwarders" below). Do not give either one an allow rule: simulation through a service that the fullnode does not list would then have no limit. For a listed forwarder, an allow rule frees the requests that it sends for itself from every limit, and, while the service names no users, the requests of all its users. It gives the users that the forwarder names nothing: they are limited under either default action. In dry run mode the node serves a simulation over the limit, and counts it in `traffic_control_num_dry_run_simulation_gas_refusals`.
 
 The admin API changes the values at runtime. It can turn the limit on for a node whose `policy-config` has no `simulation-gas-limit`, given both values, but it cannot turn the limit off. It refuses a `burst-gas` below the computation limit of one transaction in force. On a validator it refuses both values:
 
@@ -172,6 +173,56 @@ curl -X POST 'http://127.0.0.1:1337/traffic-control?simulation_gas_per_sec=10000
 ```
 
 The change lasts until the node restarts. The balances are kept, and cut to a lower `burst-gas` at their next refill.
+
+## Trusted Forwarders
+
+A GraphQL server and an indexer call the gRPC API of a fullnode for their users: for dry runs, dev inspects, view calls, the execution of transactions, and the question whether the fullnode indexed a transaction. For each of these calls they name the user in the `x-iota-client-ip` header. List them in `access-rules.forwarders` of the fullnode, so that the fullnode treats each user as its own client:
+
+```yaml
+policy-config:
+  access-rules:
+    forwarders: ["10.0.0.5", "10.0.1.0/24"]
+```
+
+A forwarder in the list gets two things: the fullnode reads the user from the header of its requests, and the default action does not apply to it or to the users that it names. Otherwise its own requests are those of a client like any other. So you can list a service before it names its users. Until it does, its users share its limits, including one gas balance. Under either default action, a listed service and the users that it names are limited: the default action `deny` refuses only the direct clients that are not listed forwarders.
+
+- **A request that the forwarder sends for itself** has no header. The fullnode decides it with the access rules and then the blocklist. When neither decides, the fullnode serves it and limits it, also under `default: deny`. The policies count it, and the simulation gas limit applies to it. An allow rule for the forwarder frees these requests from every limit; while the service names no users, that holds for every user too.
+- **Block lines**: the node logs no `client_blocked` line for a block of a client that holds a listed forwarder: the forwarder itself, the IPv6 prefix of the forwarder, or an address in a listed forwarder network. This holds for a breach in the own requests of the forwarder, for a breach of another address in its IPv6 prefix, and when dry run goes off. A host firewall that acts on the line would otherwise ban the forwarder, and with it all its users. The node still keeps the block, and the block refuses the own requests of the forwarder while it holds. An unblock still logs the `client_unblocked` line, as every unblock does. A firewall may still ban the address of a service from before you listed it: after you list a service, unblock its address once.
+- **A request whose header names no usable user**: the header is there more than once, or its value is not one IP address, or it names an address that the fullnode does not take as a user (see below). The fullnode takes the request as the forwarder's own, as a request with no header, also under dry run. So all such requests of a service share its limits. `traffic_control_forwarder_requests_naming_no_user` counts these requests.
+- **A request that names a user**: a deny rule that decides for the forwarder refuses it. An allow rule that decides for the forwarder does not. A block that the spam or error policy gives the forwarder for its own requests refuses only those, not the requests that name a user. Otherwise the request is the user's. The access rules, the blocklist, the spam and error policies and the simulation gas limit apply to the user as to a direct client. The default action does not: a user that no rule decides for is limited, also under `default: deny`. An allow rule of the forwarder gives its users nothing. `traffic_control_forwarded_requests` counts these requests.
+- Under dry run the fullnode counts a refusal once, and serves the request.
+- To stop a forwarder while the node runs, add a deny rule for it. A deny rule for a wider network, such as `10.0.0.0/8`, also stops it, unless an allow rule for the forwarder decides. The same network cannot have both actions, so a forwarder with an allow rule is stopped in two steps: remove the allow rule, then add a deny rule. The list of forwarders changes only with the configuration.
+- The users that a forwarder names count against `client-threshold` of the policies, as direct clients do. `proxied-client-threshold` and `proxy-blocklist-ttl-sec` have no effect on them.
+- Before you set a simulation gas limit, make sure that each listed service names its users. Until it does, all its users share one gas balance.
+
+The list:
+
+- A forwarder is an IP address or a CIDR network, written like an access rule.
+- The node does not start with a forwarder of prefix length 0: `0.0.0.0/0`, `::/0`, or `::ffff:0:0/96`, which reads as `0.0.0.0/0`. It matches every client, so every client could name any user.
+- The node does not start with a forwarder whose host bits are set, such as `10.0.0.5/24`. Write `10.0.0.0/24` for the network, or `10.0.0.5` for the address.
+- List only the addresses of the services themselves. Do not list a proxy, a load balancer, a NAT address that other hosts share, or a wide network that other clients also pass through. Each of those clients could then name any user in the header, also one that an allow rule serves.
+- The fullnode does not take an address that the list holds as a user. So a user inside a listed network counts as a forwarder, and the requests that name it are the forwarder's own.
+- For a service that connects over IPv6, list its IPv6 prefix of `ipv6-prefix-len` bits, as the policies count the prefix as one client. List its IPv4 address too when it can also connect over IPv4.
+- For a service on the host of the fullnode, list both `127.0.0.1` and `::1`. A loopback address that a remote service names is taken as the service's own request, so all such requests share the limits of the service.
+- List the address from which the service connects, as the fullnode sees it. A service in a container reaches the fullnode over the network of its container runtime, as in the Docker Compose setup of this repository. The fullnode then sees the address of the container on that network, not a loopback address.
+- Validators do not apply `forwarders`, so a validator does not start with `forwarders` set.
+
+The header:
+
+- The fullnode does not take an address that the forwarders list matches, or an unspecified address (`0.0.0.0` or `::`), as a user. Nor does it take a loopback address, such as `127.0.0.1` or `::1`, from a forwarder that does not connect over loopback itself: a remote service has no user on the loopback of the fullnode. This holds also for the IPv4-mapped IPv6 form of each address. A forwarder that connects over loopback may name a loopback address.
+- When a forwarder sends the header, but the header names no one IP address or names such an address, the fullnode takes the request as the forwarder's own and logs a warning that shows the header, on every such request. A request with no header logs nothing.
+- The fullnode ignores the header from every other client. `traffic_control_client_ip_header_requests_from_non_forwarders` counts these requests. A count above zero can mean that a service names its users, but the fullnode does not list it. The fullnode logs nothing for these requests, since any client can send the header.
+- The fullnode trusts the header by the IP address of the forwarder alone. With `client-id-source: socket-addr`, the forwarder must connect to the fullnode directly, or through a proxy that keeps the address of the forwarder.
+- With `client-id-source: x-forwarded-for`, the forwarders match the client that the `x-forwarded-for` header names, and the node logs a warning at startup. The forwarder must then reach the fullnode through the proxy. A client that reaches the node port directly writes the whole header, so it can name a forwarder, and then name any user, also one that an allow rule serves.
+
+GraphQL and the indexer:
+
+- They name the address that connects to them. They send it to the fullnode they call, whether or not that fullnode lists them.
+- The indexer runs as two processes. The writer reads checkpoints and names no users. Under `default: limit` it needs no entry in the list. Under `default: deny` the fullnode refuses it, unless the list holds it or an allow rule names it. The JSON-RPC reader (`iota-indexer json-rpc-service`) names its users, and can run as several instances. List the address of each reader instance. It can differ from the address of the writer.
+- A proxy or a load balancer in front of GraphQL or the indexer is not supported together with traffic control. The service then names the proxy, not the user, so all users behind the proxy share one client: the proxy, or the service itself when the fullnode does not take the address of the proxy as a user.
+- When the fullnode refuses a call of the indexer (`RESOURCE_EXHAUSTED`), the indexer answers with the `ServerIsBusy` error code (-32009) and the message of the fullnode. This holds for every call of the indexer to the fullnode. GraphQL answers a refused call with the code `TOO_MANY_REQUESTS` and the message of the fullnode.
+
+`iota-tool admin traffic-control access-rules list` and `GET /traffic-control/access-rules` show the forwarders. They are set in the configuration only.
 
 ## Non-Proxy Mode Configuration
 
@@ -338,11 +389,15 @@ A deny rule or `default_action=deny` that you add at runtime applies to new call
 
 `blocklist` shows at most `limit` blocks, and `simulation-gas-balances` at most `top` balances, 200 by default. A listing says how many entries it left out. A client with a full gas balance is not listed. The node does not list what the spam and error policies counted for a client.
 
-When the node blocks a client after a breach of the spam or error policy, it logs the line `client_blocked client=<client> reason=<spam|error> ttl_secs=<seconds>` at level `info` under the log target `iota_node::client_blocked`, outside dry run. Host firewall tools such as fail2ban and CrowdSec can act on this line. Deny rules, the default action `deny`, and blocks of clients that reach the node through a fullnode refuse requests without this line.
+When the node blocks a client after a breach of the spam or error policy, it logs the line `client_blocked client=<client> reason=<spam|error> ttl_secs=<seconds>` at level `info` under the log target `iota_node::client_blocked`, outside dry run. Host firewall tools such as fail2ban and CrowdSec can act on this line. Deny rules, the default action `deny`, and blocks of clients that reach the node through a fullnode refuse requests without this line. The node logs no block line for these blocks either:
+
+- A block after a breach of a user that a trusted forwarder names. Such a user does not connect to the node, so a host firewall cannot act on its block. A breach in the own requests of that client still logs the line, unless the next item holds.
+- A block of a client that holds a listed forwarder: the forwarder itself, or an IPv6 prefix with a forwarder in it. A firewall ban would also cut off the users that the forwarder names. The block still refuses the own requests of the forwarder, and never the requests in which the forwarder names a user.
 
 An unblock (`DELETE /traffic-control/blocklist`) takes an IP address, or an IPv6 prefix as the blocklist names it, such as `2001:db8:1:2::/64`:
 
 - An unblock of an IPv6 address lifts the block of its whole `ipv6-prefix-len` prefix. The answers name the client as the blocklist names it, such as `2001:db8:1:2::/64` for `2001:db8:1:2::5`, and an IPv4-mapped address by its IPv4 address.
+- Under dry run the node keeps the block, but still serves the client.
 - An unblock also removes the block of the client where it reached the node through a fullnode. It resets what the spam and error policies counted for the client, and its gas balance, also when the client had no block; otherwise the next request of the client would block it again.
 - An unblock logs a `client_unblocked client=<client>` line under the same log target, `iota_node::client_blocked`, so a firewall that acts on the block line can lift its ban. The node logs it also when it holds no block for the client. A firewall ban outlives a restart of the node, while the blocklist does not, so an unblock after a restart still lifts the ban. A firewall ignores the unban of an address that it does not ban.
 
@@ -364,7 +419,7 @@ An allow rule can serve only part of an IPv6 prefix that the policies count as o
 - The node itself still serves the addresses that the allow rule decides for, since the allow rules decide before the blocklist. A firewall that acts on the block line bans the whole prefix, so it also cuts off these addresses.
 - An allow rule for part of a blocked prefix does not lift the block, nor the firewall ban. An allow rule that holds the whole prefix lifts both.
 
-Outside dry run, `default_action=deny` refuses every client that no allow rule names. On a validator this also refuses the other nodes that send it requests. With `client-id-source: socket-addr`, add allow rules for them first. With `x-forwarded-for`, allow rules cannot admit them, as [Proxy Mode Configuration](#proxy-mode-configuration) explains.
+Outside dry run, `default_action=deny` refuses every client that no allow rule names, except the listed forwarders and the users that they name. On a validator, the other nodes that send it requests need allow rules too. With `client-id-source: x-forwarded-for`, a request without that header matches no allow rule, as [Proxy Mode Configuration](#proxy-mode-configuration) explains.
 
 A rejected request answers `400 Bad Request` with the reason. The node also rejects a request with a query parameter that the route does not take, and the answer names that parameter. A `DELETE` of a rule or a block that does not exist answers `200 OK` and says so.
 
@@ -388,6 +443,9 @@ After enabling the `TrafficController`, monitor your node's metrics to ensure le
 - `traffic_control_simulation_gas_per_sec` and `traffic_control_simulation_burst_gas`
 - `rate_limiter_evictions`: the client states that the spam and error policies and the simulation gas limit dropped, because each keeps at most 100,000 clients. A client whose state was dropped starts again with a fresh count and a full gas balance.
 - `traffic_control_unresolved_client_requests`
+- `traffic_control_forwarded_requests`
+- `traffic_control_forwarder_requests_naming_no_user`
+- `traffic_control_client_ip_header_requests_from_non_forwarders`
 - `connection_blocklist_ttl_sec`
 - `proxy_blocklist_ttl_sec`
 

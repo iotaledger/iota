@@ -19,6 +19,7 @@ pub(crate) mod code {
     pub const DATA_PRUNED: &str = "DATA_PRUNED";
     pub const INTERNAL_SERVER_ERROR: &str = "INTERNAL_SERVER_ERROR";
     pub const REQUEST_TIMEOUT: &str = "REQUEST_TIMEOUT";
+    pub const TOO_MANY_REQUESTS: &str = "TOO_MANY_REQUESTS";
     pub const UNKNOWN: &str = "UNKNOWN";
 }
 
@@ -96,6 +97,10 @@ pub enum Error {
     ServerInit(String),
     #[error("Unsupported feature: {0}")]
     UnsupportedFeature(String),
+    /// The fullnode refused the request for now, and the client can retry it
+    /// later.
+    #[error("{0}")]
+    TooManyRequests(String),
 }
 
 impl ErrorExtensions for Error {
@@ -129,6 +134,9 @@ impl ErrorExtensions for Error {
             Error::UnsupportedFeature(_) => {
                 e.set("code", code::BAD_REQUEST);
             }
+            Error::TooManyRequests(_) => {
+                e.set("code", code::TOO_MANY_REQUESTS);
+            }
         })
     }
 }
@@ -143,6 +151,7 @@ impl From<IndexerError> for Error {
                 message,
                 oldest_available_checkpoint,
             },
+            IndexerError::ServerIsBusy { message, .. } => Error::TooManyRequests(message),
             _ => Error::Internal(e.to_string()),
         }
     }
@@ -155,5 +164,31 @@ impl From<IndexerStreamingError> for Error {
             | IndexerStreamingError::NotFound(_) => Error::Client(e.to_string()),
             _ => Error::Internal(e.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A refusal of the fullnode reaches a GraphQL client with the code
+    /// `TOO_MANY_REQUESTS` and the message of the fullnode.
+    #[test]
+    fn a_refusal_of_the_fullnode_reaches_the_client_as_a_refusal() {
+        let error = Error::from(IndexerError::ServerIsBusy {
+            message: "Too many requests".to_string(),
+            retry_after_secs: None,
+        })
+        .extend();
+        assert_eq!(error.message, "Too many requests");
+        assert_eq!(
+            error.extensions.unwrap().get("code"),
+            Some(&async_graphql::Value::from(code::TOO_MANY_REQUESTS))
+        );
+        let error = Error::from(IndexerError::Grpc("down".to_string())).extend();
+        assert_eq!(
+            error.extensions.unwrap().get("code"),
+            Some(&async_graphql::Value::from(code::INTERNAL_SERVER_ERROR))
+        );
     }
 }

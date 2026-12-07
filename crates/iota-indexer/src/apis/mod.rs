@@ -10,6 +10,7 @@ pub(crate) use move_utils::MoveUtilsApi;
 pub use read_api::ReadApi;
 pub(crate) use transaction_builder_api::TransactionBuilderApi;
 pub use write_api::{OptimisticWriteApi, SimulationFields, SimulationOutput, WriteApi};
+pub(crate) use write_api::{client_ip_of_request, forwarded_client_headers};
 
 mod coin_api;
 pub(crate) mod common;
