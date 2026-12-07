@@ -17,8 +17,8 @@ use comfy_table::Table;
 use iota_config::{Config, NodeConfig, node::default_admin_interface_address};
 use iota_traffic_controller::{canonical_access_rules, with_thresholds_clamped};
 use iota_types::traffic_control::{
-    AccessRuleChangeQuery, AccessRuleList, AccessRules, BlockedClients, BlocklistQuery,
-    DEFAULT_DENY_WARNING, DefaultAction, ManualBlockQuery, PolicyConfig, SimulationGasBalances,
+    AccessRuleAction, AccessRuleChangeQuery, AccessRules, BlockedClients, BlocklistQuery,
+    DEFAULT_DENY_WARNING, DefaultAction, PolicyConfig, SimulationGasBalances,
     SimulationGasBalancesQuery, TRAFFIC_CONTROL_ACCESS_RULES_ROUTE,
     TRAFFIC_CONTROL_BLOCKLIST_ROUTE, TRAFFIC_CONTROL_CONFIG_ROUTE, TRAFFIC_CONTROL_ROUTE,
     TRAFFIC_CONTROL_SIMULATION_GAS_BALANCES_ROUTE, TrafficControlReconfigParams,
@@ -70,19 +70,6 @@ enum TrafficControlCommand {
         /// default number.
         #[arg(long)]
         limit: Option<usize>,
-    },
-    /// Block a client: refuse the requests whose client it is. The client of
-    /// a request is the address that connects to the node, or the one that
-    /// `client-id-source` names. A block does not refuse requests that reach
-    /// the node through a fullnode. An IPv6 address is blocked with its whole
-    /// `ipv6-prefix-len` prefix.
-    Block {
-        /// The IP address, or the IPv6 prefix as the blocklist names it, such
-        /// as `2001:db8:1:2::/64`.
-        client: String,
-        /// How long to block the client, in seconds.
-        #[arg(long)]
-        ttl: u64,
     },
     /// Remove the blocks of a client. Also reset what the spam and error
     /// policies counted for it, and its simulation gas balance, also when it
@@ -173,9 +160,10 @@ impl From<DefaultActionArg> for DefaultAction {
 
 #[derive(Debug, Subcommand)]
 enum AccessRulesCommand {
-    /// Show the access rules.
+    /// Show the access rules in the order in which the node checks them.
     List,
-    /// Add a rule.
+    /// Add a rule. The node puts it before the first rule that holds it, or
+    /// at the end.
     Add(RuleChange),
     /// Remove a rule.
     Remove(RuleChange),
@@ -183,23 +171,23 @@ enum AccessRulesCommand {
 
 #[derive(Args, Debug)]
 struct RuleChange {
-    /// The list of the rule.
-    list: AccessRuleListArg,
+    /// What the rule does with the clients it names.
+    action: AccessRuleActionArg,
     /// An IP address or a CIDR network.
-    client: String,
+    network: String,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum AccessRuleListArg {
+enum AccessRuleActionArg {
     Allow,
     Deny,
 }
 
-impl From<AccessRuleListArg> for AccessRuleList {
-    fn from(list: AccessRuleListArg) -> Self {
-        match list {
-            AccessRuleListArg::Allow => Self::Allow,
-            AccessRuleListArg::Deny => Self::Deny,
+impl From<AccessRuleActionArg> for AccessRuleAction {
+    fn from(action: AccessRuleActionArg) -> Self {
+        match action {
+            AccessRuleActionArg::Allow => Self::Allow,
+            AccessRuleActionArg::Deny => Self::Deny,
         }
     }
 }
@@ -328,19 +316,6 @@ impl TrafficControlCommand {
                     .await?;
                 print_blocklist(&blocklist, dry_run, output)?;
             }
-            Self::Block { client, ttl } => {
-                let answer = admin_api
-                    .change(
-                        Method::POST,
-                        TRAFFIC_CONTROL_BLOCKLIST_ROUTE,
-                        &ManualBlockQuery {
-                            client,
-                            ttl_sec: ttl,
-                        },
-                    )
-                    .await?;
-                print_answer(&answer, output)?;
-            }
             Self::Unblock { client } => {
                 let answer = admin_api
                     .change(
@@ -394,8 +369,8 @@ async fn change_rule(
             method,
             TRAFFIC_CONTROL_ACCESS_RULES_ROUTE,
             &AccessRuleChangeQuery {
-                list: change.list.into(),
-                client: change.client,
+                action: change.action.into(),
+                network: change.network,
             },
         )
         .await?;
@@ -965,11 +940,13 @@ fn print_rules(rules: &AccessRules, output: &mut Output<'_>) -> Result<()> {
         return print_json(rules, output.out);
     }
     let mut table = Table::new();
-    table.set_header(["List", "Rule"]);
-    for (list, rules) in [("allow", &rules.allow), ("deny", &rules.deny)] {
-        for rule in rules {
-            table.add_row([list, rule]);
-        }
+    table.set_header(["#", "Action", "Network"]);
+    for (position, rule) in rules.rules.iter().enumerate() {
+        table.add_row([
+            (position + 1).to_string(),
+            rule.action.to_string(),
+            rule.network.clone(),
+        ]);
     }
     writeln!(output.out, "{table}")?;
     writeln!(
@@ -1055,7 +1032,7 @@ mod tests {
     use iota_core::authority::{AuthorityState, test_authority_builder::TestAuthorityBuilder};
     use iota_node::admin::traffic_control_router;
     use iota_types::traffic_control::{
-        ClientGasBalance, DEFAULT_DENY_WARNING, PolicyType, SimulationGasLimitConfig,
+        AccessRule, ClientGasBalance, DEFAULT_DENY_WARNING, PolicyType, SimulationGasLimitConfig,
         SimulationGasLimitStatus, Weight,
     };
 
@@ -1070,14 +1047,30 @@ mod tests {
     const FULLNODE_CONFIG_TEMPLATE: &str =
         include_str!("../../iota-config/data/fullnode-template.yaml");
 
+    fn rule(action: AccessRuleAction, network: &str) -> AccessRule {
+        AccessRule {
+            action,
+            network: network.to_string(),
+        }
+    }
+
     fn policy() -> PolicyConfig {
         PolicyConfig {
             dry_run: false,
             access_rules: AccessRules {
-                allow: vec!["198.51.100.0/24".to_string()],
+                rules: vec![rule(AccessRuleAction::Allow, "198.51.100.0/24")],
                 ..Default::default()
             },
             ..PolicyConfig::default_dos_protection_policy()
+        }
+    }
+
+    /// `policy()` with a spam policy that blocks a client at its first tally.
+    fn blocking_policy() -> PolicyConfig {
+        PolicyConfig {
+            spam_policy_type: PolicyType::TestNConnIP(1),
+            spam_sample_rate: Weight::one(),
+            ..policy()
         }
     }
 
@@ -1090,6 +1083,19 @@ mod tests {
     }
 
     impl AdminServer {
+        /// Blocks `client` by a breach of the spam policy, as a request of the
+        /// client that the node tallies does. The node must run
+        /// `blocking_policy()`.
+        fn block_by_breach(&self, client: &str) {
+            self.state
+                .traffic_controller
+                .clone()
+                .unwrap()
+                .check(&Some(client.parse().unwrap()), &None)
+                .expect("the node serves the client")
+                .tally(Weight::one(), None);
+        }
+
         fn requests(&self) -> Vec<String> {
             self.requests.lock().unwrap().clone()
         }
@@ -1451,7 +1457,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             printed.out,
-            format!("Added 203.0.113.0/24 to the allow rules.\n{UNTIL_RESTART}")
+            format!("Added allow 203.0.113.0/24 at the end of the rules.\n{UNTIL_RESTART}")
         );
         assert_eq!(printed.notes, format!("{SAVE_HINT}\n"));
         let printed = run(
@@ -1468,12 +1474,15 @@ mod tests {
         .unwrap();
         assert_eq!(
             printed.out,
-            format!("The deny rules do not hold 192.0.2.0/24.\n{UNTIL_RESTART}")
+            format!("The rules do not hold deny 192.0.2.0/24.\n{UNTIL_RESTART}")
         );
         assert_eq!(printed.notes, format!("{SAVE_HINT}\n"));
         assert_eq!(
-            node.state.traffic_control_access_rules().unwrap().allow,
-            ["198.51.100.0/24", "203.0.113.0/24"]
+            node.state.traffic_control_access_rules().unwrap().rules,
+            [
+                rule(AccessRuleAction::Allow, "198.51.100.0/24"),
+                rule(AccessRuleAction::Allow, "203.0.113.0/24"),
+            ]
         );
         // A block is not part of the config, so there is nothing to save.
         let printed = run(&node.url, &["traffic-control", "unblock", "203.0.113.9"])
@@ -1484,15 +1493,15 @@ mod tests {
         assert_eq!(
             node.requests(),
             [
-                "POST /traffic-control/access-rules?list=allow&client=203.0.113.0%2F24",
-                "DELETE /traffic-control/access-rules?list=deny&client=192.0.2.0%2F24",
+                "POST /traffic-control/access-rules?action=allow&network=203.0.113.0%2F24",
+                "DELETE /traffic-control/access-rules?action=deny&network=192.0.2.0%2F24",
                 "DELETE /traffic-control/blocklist?client=203.0.113.9",
             ]
         );
     }
 
     #[tokio::test]
-    async fn access_rules_add_prints_the_refusal_of_a_network_that_the_other_list_holds() {
+    async fn access_rules_add_prints_the_refusal_of_the_same_network_with_the_other_action() {
         let node = start_admin_server(policy()).await;
         let error = run(
             &node.url,
@@ -1514,14 +1523,16 @@ mod tests {
         );
         assert!(
             error.contains(
-                "Cannot add 198.51.100.0/24 to the deny rules: the allow rules hold it. Remove it \
-                 from the allow rules first."
+                "Cannot add deny 198.51.100.0/24: the rules hold allow 198.51.100.0/24. Remove \
+                 it first."
             ),
             "{error}"
         );
         let rules = node.state.traffic_control_access_rules().unwrap();
-        assert_eq!(rules.allow, ["198.51.100.0/24"]);
-        assert!(rules.deny.is_empty(), "{rules:?}");
+        assert_eq!(
+            rules.rules,
+            [rule(AccessRuleAction::Allow, "198.51.100.0/24")]
+        );
     }
 
     #[tokio::test]
@@ -1531,10 +1542,9 @@ mod tests {
             &node.url,
             &[
                 "traffic-control",
-                "block",
-                "203.0.113.9",
-                "--ttl",
-                "9999999",
+                "set",
+                "--connection-blocklist-ttl-sec",
+                "99999999",
             ],
         )
         .await
@@ -1542,8 +1552,8 @@ mod tests {
         .unwrap();
         assert!(
             error.to_string().starts_with(
-                "the node answered 400 Bad Request: Invalid admin request: The TTL of a manual \
-                 block must be between 1 and "
+                "the node answered 400 Bad Request: Invalid admin request: The connection \
+                 blocklist TTL 99999999 exceeds the maximum of "
             ),
             "{error}"
         );
@@ -1607,6 +1617,20 @@ mod tests {
     }
 
     #[test]
+    fn there_is_no_command_to_block_a_client() {
+        let error = AdminCommand::try_parse_from([
+            "admin",
+            "traffic-control",
+            "block",
+            "203.0.113.9",
+            "--ttl",
+            "60",
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+    }
+
+    #[test]
     fn the_admin_url_is_by_default_the_default_admin_address_of_a_node() {
         let command = AdminCommand::try_parse_from(["admin", "traffic-control", "status"]).unwrap();
         assert_eq!(command.admin_url, None);
@@ -1628,20 +1652,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn block_and_listings_send_their_queries() {
+    async fn listings_send_their_queries() {
         let node = start_admin_server(policy()).await;
-        let printed = run(
-            &node.url,
-            &["traffic-control", "block", "203.0.113.9", "--ttl", "3600"],
-        )
-        .await
-        .unwrap();
-        assert!(
-            printed.out.starts_with("Blocked 203.0.113.9 for "),
-            "{}",
-            printed.out
-        );
-        assert!(printed.out.ends_with(UNTIL_RESTART), "{}", printed.out);
         run(
             &node.url,
             &["traffic-control", "blocklist", "--limit", "100"],
@@ -1662,7 +1674,6 @@ mod tests {
         assert_eq!(
             node.requests(),
             [
-                "POST /traffic-control/blocklist?client=203.0.113.9&ttl_sec=3600",
                 "GET /traffic-control?",
                 "GET /traffic-control/blocklist?limit=100",
                 "GET /traffic-control/simulation-gas-balances?top=5",
@@ -1673,20 +1684,15 @@ mod tests {
 
     #[tokio::test]
     async fn listings_print_as_tables_or_json() {
-        let node = start_admin_server(policy()).await;
+        let node = start_admin_server(blocking_policy()).await;
         for client in ["203.0.113.9", "203.0.113.10", "203.0.113.11"] {
-            run(
-                &node.url,
-                &["traffic-control", "block", client, "--ttl", "3600"],
-            )
-            .await
-            .unwrap();
+            node.block_by_breach(client);
         }
         let out = run(&node.url, &["traffic-control", "blocklist", "--limit", "1"])
             .await
             .unwrap()
             .out;
-        assert!(out.contains("manual"), "{out}");
+        assert!(out.contains("spam"), "{out}");
         assert!(
             out.ends_with("2 more blocked clients not shown.\n"),
             "{out}"
@@ -1711,19 +1717,23 @@ mod tests {
             .await
             .unwrap()
             .out;
-        assert!(out.contains("198.51.100.0/24"), "{out}");
+        let row = out
+            .lines()
+            .find(|line| line.contains("198.51.100.0/24"))
+            .unwrap_or_else(|| panic!("no row of the rule: {out}"));
+        let cells = row
+            .split(['|', '│'])
+            .map(str::trim)
+            .filter(|cell| !cell.is_empty())
+            .collect::<Vec<_>>();
+        assert_eq!(cells, ["1", "allow", "198.51.100.0/24"], "{out}");
         assert!(out.ends_with("Default action: limit\n"), "{out}");
     }
 
     #[tokio::test]
     async fn listings_print_what_the_node_answers_as_json() {
-        let node = start_admin_server(policy()).await;
-        run(
-            &node.url,
-            &["traffic-control", "block", "203.0.113.9", "--ttl", "3600"],
-        )
-        .await
-        .unwrap();
+        let node = start_admin_server(blocking_policy()).await;
+        node.block_by_breach("203.0.113.9");
         let json = |args: &'static [&'static str]| {
             let url = node.url.clone();
             async move {
@@ -1875,15 +1885,10 @@ mod tests {
         for dry_run in [true, false] {
             let node = start_admin_server(PolicyConfig {
                 dry_run,
-                ..policy()
+                ..blocking_policy()
             })
             .await;
-            run(
-                &node.url,
-                &["traffic-control", "block", "203.0.113.9", "--ttl", "3600"],
-            )
-            .await
-            .unwrap();
+            node.block_by_breach("203.0.113.9");
             let out = run(&node.url, &["traffic-control", "blocklist"])
                 .await
                 .unwrap()
@@ -1895,7 +1900,7 @@ mod tests {
             );
             assert!(
                 out.lines()
-                    .any(|line| line.contains("203.0.113.9") && line.contains("manual")),
+                    .any(|line| line.contains("203.0.113.9") && line.contains("spam")),
                 "{out}"
             );
             let out = run(&node.url, &["--json", "traffic-control", "blocklist"])
@@ -1907,7 +1912,6 @@ mod tests {
             assert_eq!(
                 node.requests(),
                 [
-                    "POST /traffic-control/blocklist?client=203.0.113.9&ttl_sec=3600",
                     "GET /traffic-control?",
                     "GET /traffic-control/blocklist?",
                     "GET /traffic-control/blocklist?",
@@ -2114,14 +2118,149 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn save_writes_the_rules_in_the_order_that_the_node_holds_them() {
+        let start = PolicyConfig {
+            access_rules: AccessRules {
+                rules: vec![
+                    rule(AccessRuleAction::Deny, "198.51.100.7/32"),
+                    rule(AccessRuleAction::Allow, "198.51.100.0/24"),
+                ],
+                ..Default::default()
+            },
+            ..policy()
+        };
+        let node = start_admin_server(start.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fullnode.yaml");
+        let mut config: serde_yaml::Mapping =
+            serde_yaml::from_str(FULLNODE_CONFIG_TEMPLATE).unwrap();
+        config.insert(
+            "policy-config".into(),
+            serde_yaml::to_value(&start).unwrap(),
+        );
+        std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+
+        let printed = run(
+            &node.url,
+            &[
+                "traffic-control",
+                "access-rules",
+                "add",
+                "deny",
+                "198.51.100.0/25",
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            printed.out,
+            format!(
+                "Added deny 198.51.100.0/25 before allow 198.51.100.0/24, which holds it.\n\
+                 {UNTIL_RESTART}"
+            )
+        );
+        let held = vec![
+            rule(AccessRuleAction::Deny, "198.51.100.7/32"),
+            rule(AccessRuleAction::Deny, "198.51.100.0/25"),
+            rule(AccessRuleAction::Allow, "198.51.100.0/24"),
+        ];
+        assert_eq!(
+            node.state.traffic_control_access_rules().unwrap().rules,
+            held
+        );
+
+        run(
+            &node.url,
+            &[
+                "traffic-control",
+                "save",
+                "--config",
+                path.to_str().unwrap(),
+                "--yes",
+            ],
+        )
+        .await
+        .unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let positions = [
+            "198.51.100.7/32",
+            "198.51.100.0/25",
+            "network: 198.51.100.0/24",
+        ]
+        .map(|network| {
+            saved
+                .find(network)
+                .unwrap_or_else(|| panic!("{network}: {saved}"))
+        });
+        assert!(positions.is_sorted(), "{saved}");
+        let loaded = load(&path).policy_config.unwrap();
+        assert_eq!(loaded.access_rules.rules, held);
+    }
+
+    #[tokio::test]
+    async fn save_sees_the_same_rules_in_another_order_as_a_change() {
+        let rules = |networks: [&str; 2]| PolicyConfig {
+            access_rules: AccessRules {
+                rules: networks
+                    .map(|network| rule(AccessRuleAction::Deny, network))
+                    .to_vec(),
+                ..Default::default()
+            },
+            ..policy()
+        };
+        let node = start_admin_server(rules(["192.0.2.0/24", "198.51.100.0/24"])).await;
+        for (file_order, changed) in [
+            (["192.0.2.0/24", "198.51.100.0/24"], false),
+            (["198.51.100.0/24", "192.0.2.0/24"], true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("fullnode.yaml");
+            let mut config: serde_yaml::Mapping =
+                serde_yaml::from_str(FULLNODE_CONFIG_TEMPLATE).unwrap();
+            config.insert(
+                "policy-config".into(),
+                serde_yaml::to_value(rules(file_order)).unwrap(),
+            );
+            std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+            let out = run(
+                &node.url,
+                &[
+                    "traffic-control",
+                    "save",
+                    "--config",
+                    path.to_str().unwrap(),
+                    "--yes",
+                ],
+            )
+            .await
+            .unwrap()
+            .out;
+            assert_eq!(
+                out.contains("--- policy-config\n+++ policy-config\n"),
+                changed,
+                "{file_order:?}: {out}"
+            );
+            assert_eq!(
+                out.contains("The node config already holds the settings in force."),
+                !changed,
+                "{file_order:?}: {out}"
+            );
+            assert_eq!(
+                load(&path).policy_config.unwrap().access_rules.rules,
+                node.state.traffic_control_access_rules().unwrap().rules
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn save_finds_no_change_in_rules_that_the_node_holds_in_canonical_form() {
         let plain_rules = PolicyConfig {
             access_rules: AccessRules {
-                allow: vec![
-                    "203.0.113.7".to_string(),
-                    "::ffff:198.51.100.0/120".to_string(),
+                rules: vec![
+                    rule(AccessRuleAction::Allow, "203.0.113.7"),
+                    rule(AccessRuleAction::Allow, "::ffff:198.51.100.0/120"),
+                    rule(AccessRuleAction::Deny, "2001:db8::1"),
                 ],
-                deny: vec!["2001:db8::1".to_string()],
                 ..Default::default()
             },
             ..policy()
