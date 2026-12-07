@@ -177,43 +177,19 @@ jobs:
     if: (!cancelled() && inputs.runSimtest && (inputs.isRust || inputs.isPgIntegration || inputs.isMoveExampleUsedByOthers))
     timeout-minutes: 90
     runs-on: [self-hosted-x64]
+    # No Postgres: the tests that need it are behind the `pg_integration`
+    # feature, which the simtests don't enable, or are the iota-indexer
+    # rpc-tests, which they leave out.
     env:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgrespw
-      POSTGRES_HOST: localhost
-      POSTGRES_PORT: 5432
       # Full debug info for every linked test binary makes the build several
       # times larger and slower to link. Limited debug info still gives file
       # and line numbers in backtraces.
       CARGO_PROFILE_SIMULATOR_DEBUG: limited
-    # we always start the postgres container, even if not all tests need it
-    services:
-      postgres:
-        image: postgres:15
-        env:
-          POSTGRES_PASSWORD: postgrespw
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-          --name postgres_container
-        ports:
-          - 5432:5432
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      - name: Setup db
-        run: |
-          PGPASSWORD=$POSTGRES_PASSWORD psql -h localhost -U $POSTGRES_USER -c 'CREATE DATABASE iota_indexer;' -c 'ALTER SYSTEM SET max_connections = 500;'
-
-      - run: docker restart --time 0 postgres_container
-
-      - run: sleep 5
-
       - name: rust tests
         # test using filters, to only include changed crates and all their dependent crates.
-        # "RESTART_POSTGRES" is set in the env variables above.
         run: |
           ARGS="--run-sim-tests"
           if [ "${{ inputs.isRust }}" = "true" ]; then
