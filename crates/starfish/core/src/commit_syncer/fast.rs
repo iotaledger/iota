@@ -84,9 +84,9 @@ pub(crate) enum FastSyncPauseSource {
     /// `RegularCommitSyncer::try_start_fetches` skipped moving ranges
     /// from `pending_fetches` into `inflight_fetches`.
     RegularStartFetches,
-    /// `HeaderSynchronizer` dropped a `FetchBlockHeaders` command
+    /// `HeaderSynchronizerHandle::fetch_headers` dropped a live fetch
     /// instead of dispatching it.
-    HeaderCommand,
+    HeaderLiveFetch,
     /// `HeaderSynchronizer`'s periodic scheduler tick skipped starting
     /// a new sync task.
     HeaderScheduler,
@@ -97,7 +97,7 @@ impl FastSyncPauseSource {
         match self {
             Self::RegularSchedule => "regular_schedule",
             Self::RegularStartFetches => "regular_start_fetches",
-            Self::HeaderCommand => "header_command",
+            Self::HeaderLiveFetch => "header_live_fetch",
             Self::HeaderScheduler => "header_scheduler",
         }
     }
