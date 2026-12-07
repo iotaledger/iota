@@ -637,6 +637,7 @@ mod tests {
                 client_threshold,
                 proxied_client_threshold,
                 burst_secs,
+                ..Default::default()
             }),
             0,
             evictions(),
