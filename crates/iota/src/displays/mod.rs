@@ -6,6 +6,7 @@ mod dev_inspect;
 mod dry_run;
 mod dry_run_tx_block;
 mod executed_transaction;
+pub use executed_transaction::ExecutedTransactionDisplay;
 mod gas_cost_summary;
 mod ptb_preview;
 mod status;

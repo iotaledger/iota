@@ -333,7 +333,7 @@ impl PTB {
                     transaction_response,
                 )));
             }
-            IotaClientCommandResult::ExecutedTransaction(executed) => executed,
+            IotaClientCommandResult::ExecutedTransaction(executed, _) => executed,
             IotaClientCommandResult::DevInspect(response) => {
                 return Ok(PTBCommandResult::DevInspect(response));
             }
@@ -374,7 +374,10 @@ impl PTB {
                 Ok(PTBCommandResult::Summary(summary))
             }
         } else {
-            let result = IotaClientCommandResult::ExecutedTransaction(executed);
+            let result = IotaClientCommandResult::ExecutedTransaction(
+                executed,
+                crate::client_commands::DisplayOption::all(),
+            );
             if program_metadata.json_set {
                 Ok(PTBCommandResult::Json(
                     serde_json::to_value(&result)

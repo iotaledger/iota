@@ -151,14 +151,20 @@ pub async fn verify_package(
     package_path: impl AsRef<Path>,
 ) -> anyhow::Result<(Network, AddressLookup)> {
     move_package::package_hooks::register_package_hooks(Box::new(IotaPackageHooks));
-    // TODO(rvantonder): use config RPC URL instead of hardcoded URLs
-    let network_url = match network {
-        Network::Mainnet => MAINNET_URL,
-        Network::Testnet => TESTNET_URL,
-        Network::Devnet => DEVNET_URL,
-        Network::Localnet => LOCALNET_URL,
+    // The node endpoints default to the public ones for the network, but a
+    // deployment pointed at a private/self-hosted fullnode can override them
+    // with `IOTA_SOURCE_VALIDATION_RPC_URL` / `IOTA_SOURCE_VALIDATION_GRPC_URL`.
+    let network_url = match std::env::var("IOTA_SOURCE_VALIDATION_RPC_URL") {
+        Ok(url) => url,
+        Err(_) => match network {
+            Network::Mainnet => MAINNET_URL,
+            Network::Testnet => TESTNET_URL,
+            Network::Devnet => DEVNET_URL,
+            Network::Localnet => LOCALNET_URL,
+        }
+        .to_string(),
     };
-    let client = IotaClientBuilder::default().build(network_url).await?;
+    let client = IotaClientBuilder::default().build(&network_url).await?;
     let chain_id = client.read_api().get_chain_identifier().await?;
     let protocol_config = client.read_api().get_protocol_config(None).await?;
     let mut config =
@@ -175,11 +181,14 @@ pub async fn verify_package(
     };
     let compiled_package = build_config.build(package_path.as_ref())?;
 
-    let grpc_client = match network {
-        Network::Mainnet => GrpcClient::new_mainnet(),
-        Network::Testnet => GrpcClient::new_testnet(),
-        Network::Devnet => GrpcClient::new_devnet(),
-        Network::Localnet => GrpcClient::new_localnet(),
+    let grpc_client = match std::env::var("IOTA_SOURCE_VALIDATION_GRPC_URL") {
+        Ok(url) => GrpcClient::new(url),
+        Err(_) => match network {
+            Network::Mainnet => GrpcClient::new_mainnet(),
+            Network::Testnet => GrpcClient::new_testnet(),
+            Network::Devnet => GrpcClient::new_devnet(),
+            Network::Localnet => GrpcClient::new_localnet(),
+        },
     }?;
 
     BytecodeSourceVerifier::new(&grpc_client)

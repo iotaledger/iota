@@ -758,6 +758,21 @@ pub enum DisplayOption {
     BalanceChanges,
 }
 
+impl DisplayOption {
+    /// Every section, i.e. the default when `--display` is not narrowed.
+    pub fn all() -> HashSet<DisplayOption> {
+        [
+            DisplayOption::Input,
+            DisplayOption::Effects,
+            DisplayOption::Events,
+            DisplayOption::ObjectChanges,
+            DisplayOption::BalanceChanges,
+        ]
+        .into_iter()
+        .collect()
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct FaucetResponse {
     error: Option<String>,
@@ -1086,7 +1101,7 @@ impl IotaClientCommands {
                 )
                 .await?;
 
-                if let IotaClientCommandResult::ExecutedTransaction(ref executed) = result {
+                if let IotaClientCommandResult::ExecutedTransaction(ref executed, _) = result {
                     if let Err(e) = update_lock_file(
                         context,
                         LockCommand::Upgrade,
@@ -1203,7 +1218,7 @@ impl IotaClientCommands {
                 )
                 .await?;
 
-                if let IotaClientCommandResult::ExecutedTransaction(ref executed) = result {
+                if let IotaClientCommandResult::ExecutedTransaction(ref executed, _) = result {
                     if let Err(e) = update_lock_file(
                         context,
                         LockCommand::Publish,
@@ -1358,7 +1373,10 @@ impl IotaClientCommands {
                     .into_iter()
                     .next()
                     .ok_or_else(|| anyhow!("transaction {digest} not found"))??;
-                IotaClientCommandResult::ExecutedTransaction(Box::new(executed))
+                IotaClientCommandResult::ExecutedTransaction(
+                    Box::new(executed),
+                    DisplayOption::all(),
+                )
             }
             IotaClientCommands::Call {
                 package,
@@ -1889,13 +1907,19 @@ impl IotaClientCommands {
                 let transaction = TransactionEnvelope::from_user_sig_data(data, sigs);
 
                 let executed = context.execute_transaction_may_fail(transaction).await?;
-                IotaClientCommandResult::ExecutedTransaction(Box::new(executed))
+                IotaClientCommandResult::ExecutedTransaction(
+                    Box::new(executed),
+                    DisplayOption::all(),
+                )
             }
             IotaClientCommands::ExecuteCombinedSignedTx { signed_tx_bytes } => {
                 let tx = SenderSignedTransaction::from_base64(&signed_tx_bytes).map_err(|_| anyhow!("Failed to parse SenderSignedTransaction bytes, check if it matches the output of iota client commands with --serialize-signed-transaction"))?;
                 let transaction = Envelope::<SenderSignedTransaction, EmptySignInfo>::new(tx);
                 let executed = context.execute_transaction_may_fail(transaction).await?;
-                IotaClientCommandResult::ExecutedTransaction(Box::new(executed))
+                IotaClientCommandResult::ExecutedTransaction(
+                    Box::new(executed),
+                    DisplayOption::all(),
+                )
             }
             IotaClientCommands::Sign {
                 address,
@@ -2591,8 +2615,15 @@ impl Display for IotaClientCommandResult {
             IotaClientCommandResult::TransactionBlock(response) => {
                 write!(writer, "{response}")?;
             }
-            IotaClientCommandResult::ExecutedTransaction(executed) => {
-                write!(writer, "{}", Pretty(&**executed))?;
+            IotaClientCommandResult::ExecutedTransaction(executed, sections) => {
+                write!(
+                    writer,
+                    "{}",
+                    crate::displays::ExecutedTransactionDisplay {
+                        executed: &**executed,
+                        sections,
+                    }
+                )?;
             }
             IotaClientCommandResult::RawObject(object) => {
                 let raw_object = match object.data() {
@@ -3200,6 +3231,7 @@ pub enum IotaClientCommandResult {
             serialize_with = "crate::executed_transaction_response::serialize_executed_transaction"
         )]
         Box<iota_grpc_types::v1::transaction::ExecutedTransaction>,
+        #[serde(skip)] HashSet<DisplayOption>,
     ),
     Gas(Vec<GasCoin>),
     NewAddress(NewAddressOutput),
@@ -3707,9 +3739,9 @@ pub(crate) async fn dry_run_or_execute_or_serialize(
         serialize_unsigned_transaction,
         serialize_signed_transaction,
         sender,
-        // The native `ExecutedTransaction` display always renders the full
-        // result, so the per-field selection no longer applies.
-        display: _,
+        // The sections (`--display`) the `ExecutedTransaction` result should
+        // render; carried into the result so the display honors the selection.
+        display,
         auth_call_args,
         auth_type_args,
         sponsor_auth_call_args,
@@ -3904,11 +3936,22 @@ pub(crate) async fn dry_run_or_execute_or_serialize(
                 .and_then(|e| e.effects())
                 .map_err(|e| anyhow!("missing effects in execution result: {e}"))?;
             if !matches!(effects.status(), iota_sdk_types::ExecutionStatus::Success) {
-                bail!("Error executing transaction: {:?}", effects.status());
+                // Resolve a Move abort into a readable Clever Error where possible.
+                let grpc_client = context.get_grpc_client().await?;
+                match crate::clever_error_rendering::render_clever_error_opt(
+                    effects.status(),
+                    &grpc_client,
+                )
+                .await
+                {
+                    Some(rendered) => bail!("Error executing transaction: {rendered}"),
+                    None => bail!("Error executing transaction: {:?}", effects.status()),
+                }
             }
-            Ok(IotaClientCommandResult::ExecutedTransaction(Box::new(
-                executed,
-            )))
+            Ok(IotaClientCommandResult::ExecutedTransaction(
+                Box::new(executed),
+                display,
+            ))
         }
     }
 }
