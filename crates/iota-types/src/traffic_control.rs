@@ -528,8 +528,8 @@ mod tests {
             (r#"{"network": "10.0.0.1"}"#, "missing field `action`"),
             (r#"{"action": "allow"}"#, "missing field `network`"),
             (
-                r#"{"action": "alow", "network": "10.0.0.1"}"#,
-                "unknown variant `alow`, expected `allow` or `deny`",
+                r#"{"action": "permit", "network": "10.0.0.1"}"#,
+                "unknown variant `permit`, expected `allow` or `deny`",
             ),
         ] {
             let error_text = serde_json::from_str::<super::PolicyConfig>(&format!(
