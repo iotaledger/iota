@@ -1269,7 +1269,10 @@ mod tests {
         for kind in [PolicyKind::Spam, PolicyKind::Error] {
             let controller = TrafficController::init_for_test(PolicyConfig {
                 access_rules: AccessRules {
-                    allow: vec![CLIENT.to_string()],
+                    rules: vec![AccessRule {
+                        action: AccessRuleAction::Allow,
+                        network: CLIENT.to_string(),
+                    }],
                     ..Default::default()
                 },
                 ..policy_config(false, kind)
@@ -1280,7 +1283,7 @@ mod tests {
             // The decision of the check holds for its tallies, also after the
             // rule is gone.
             controller
-                .remove_access_rule(AccessRuleList::Allow, &CLIENT.to_string())
+                .remove_access_rule(AccessRuleAction::Allow, &CLIENT.to_string())
                 .unwrap();
             for _ in 0..3 {
                 tally_breaching(&checked_client, kind);
@@ -1317,7 +1320,10 @@ mod tests {
         for dry_run in [false, true] {
             let controller = TrafficController::init_for_test(PolicyConfig {
                 access_rules: AccessRules {
-                    deny: vec![CLIENT.to_string()],
+                    rules: vec![AccessRule {
+                        action: AccessRuleAction::Deny,
+                        network: CLIENT.to_string(),
+                    }],
                     ..Default::default()
                 },
                 ..policy_config(dry_run, PolicyKind::Spam)
@@ -1342,12 +1348,12 @@ mod tests {
 
         // A rule added after the check does not spare the tally.
         controller
-            .add_access_rule(AccessRuleList::Allow, &CLIENT.to_string())
+            .add_access_rule(AccessRuleAction::Allow, &CLIENT.to_string())
             .unwrap();
         tally_breaching(&checked_client, PolicyKind::Spam);
         assert_eq!(controller.metrics.tallies.get(), 1);
         controller
-            .remove_access_rule(AccessRuleList::Allow, &CLIENT.to_string())
+            .remove_access_rule(AccessRuleAction::Allow, &CLIENT.to_string())
             .unwrap();
         assert_eq!(
             controller.check(&Some(CLIENT), &None).unwrap_err(),
