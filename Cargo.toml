@@ -200,9 +200,91 @@ strip = 'none'
 # For convenience.
 strip = 'none'
 
-[profile.test.package.move-compiler]
+[profile.dev.package.move-compiler]
 # opt-level 2 for move-compiler reduces the size of some of its
 # (recursive) stack frames by up to 10x, avoiding stack overflows.
+opt-level = 2
+
+# Tests spend most of their time compiling, verifying and running Move code and
+# doing cryptography. Unoptimized, these crates make test runs much slower.
+# Set on the dev profile, which the test profile inherits, so that the
+# `cargo run` some tests do reuses what the test build already compiled.
+[profile.dev.package.move-symbol-pool]
+opt-level = 2
+
+[profile.dev.package.move-core-types]
+opt-level = 2
+
+[profile.dev.package.move-binary-format]
+opt-level = 2
+
+[profile.dev.package.move-bytecode-verifier]
+opt-level = 2
+
+[profile.dev.package.move-bytecode-verifier-meter]
+opt-level = 2
+
+[profile.dev.package.move-borrow-graph]
+opt-level = 2
+
+[profile.dev.package.move-regex-borrow-graph]
+opt-level = 2
+
+[profile.dev.package.move-abstract-interpreter]
+opt-level = 2
+
+[profile.dev.package.move-abstract-stack]
+opt-level = 2
+
+[profile.dev.package.move-vm-runtime]
+opt-level = 2
+
+[profile.dev.package.move-vm-config]
+opt-level = 2
+
+[profile.dev.package.move-unit-test]
+opt-level = 2
+
+[profile.dev.package.move-ir-types]
+opt-level = 2
+
+[profile.dev.package.move-command-line-common]
+opt-level = 2
+
+[profile.dev.package.move-bytecode-source-map]
+opt-level = 2
+
+[profile.dev.package.ark-bn254]
+opt-level = 2
+
+[profile.dev.package.ark-ec]
+opt-level = 2
+
+[profile.dev.package.ark-ff]
+opt-level = 2
+
+[profile.dev.package.ark-groth16]
+opt-level = 2
+
+[profile.dev.package.ark-poly]
+opt-level = 2
+
+[profile.dev.package.ark-serialize]
+opt-level = 2
+
+[profile.dev.package.ark-std]
+opt-level = 2
+
+[profile.dev.package.fastcrypto]
+opt-level = 2
+
+[profile.dev.package.fastcrypto-zkp]
+opt-level = 2
+
+[profile.dev.package.fastcrypto-vdf]
+opt-level = 2
+
+[profile.dev.package.iota-move-natives-latest]
 opt-level = 2
 
 [profile.simulator]
@@ -298,7 +380,7 @@ jsonrpsee = { version = "0.24", features = ["server", "macros", "client-core", "
 lru = "0.12"
 mockall = "0.11.4"
 moka = { version = "0.12.12", default-features = false, features = ["sync"] }
-msim = { git = "https://github.com/iotaledger/iota-sim.git", rev = "c1614cba95bde47819471ae90ed9207182548a40", package = "msim" }
+msim = { git = "https://github.com/iotaledger/iota-sim.git", rev = "78dcb6e81b16a772fff2579db9ed0fbf83b20ef3", package = "msim" }
 multiaddr = "0.18.2"
 nonempty = "0.9.0"
 num_cpus = "1.15.0"
