@@ -2978,10 +2978,11 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn synchronizer_periodic_task_when_commit_lagging_with_missing_blocks_in_acceptable_thresholds()
      {
-        // GIVEN a round threshold below the per-request cap, so the threshold
-        // alone decides which missing headers are requested.
+        // GIVEN a per-request cap above the 30 missing headers within the round
+        // threshold, so the threshold alone decides which are requested.
         let (mut context, _) = Context::new_for_test(4);
         context.parameters.commit_sync_batch_size = 10;
+        context.parameters.max_headers_per_header_sync_fetch = 100;
 
         let context = Arc::new(context);
         let block_verifier = Arc::new(NoopBlockVerifier {});
