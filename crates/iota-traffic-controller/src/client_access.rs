@@ -1819,7 +1819,8 @@ mod tests {
                  {holder} so that it decides for its addresses, or remove it"
             ))
         };
-        let table: Vec<(Vec<(AccessRuleAction, &str)>, Result<(), String>)> = vec![
+        type Rules<'a> = Vec<(AccessRuleAction, &'a str)>;
+        let table: Vec<(Rules, Result<(), String>)> = vec![
             // The same network twice, with the same and the other action, in
             // each way to write it.
             (
@@ -2085,7 +2086,7 @@ mod tests {
         ];
         for (list, line) in refused {
             assert!(rule_set(&list).check_order().is_err(), "{list:?}");
-            let differences = decision_differences(&[list.clone()], &[]);
+            let differences = decision_differences(std::slice::from_ref(&list), &[]);
             assert!(
                 differences.contains(&line.to_string()),
                 "{list:?}: {differences:#?}"
