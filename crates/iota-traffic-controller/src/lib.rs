@@ -134,8 +134,10 @@ impl CheckedClient {
     }
 
     /// As [`Self::tally`], and charges `response_items` and
-    /// `rendered_fields` against the count limits of the spam policy.
-    fn tally_with_response_counts(
+    /// `rendered_fields` against the count limits of the spam policy. A
+    /// response that carries many items or renders many fields reports them
+    /// here.
+    pub fn tally_with_response_counts(
         &self,
         spam_weight: Weight,
         error_info: Option<(Weight, String)>,
