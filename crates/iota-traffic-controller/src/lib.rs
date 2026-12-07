@@ -24,7 +24,7 @@ use std::{
 use iota_types::{
     error::IotaError,
     traffic_control::{
-        AccessRuleAction, AccessRuleAdded, AccessRules, BlockReason, BlockedClients,
+        AccessRule, AccessRuleAction, AccessRuleAdded, AccessRules, BlockReason, BlockedClients,
         ClientGasBalance, ClientIdSource, DEFAULT_DENY_WARNING, DefaultAction, PolicyConfig,
         PolicyType, SimulationGasBalances, SimulationGasLimitStatus, TrafficControlReconfigParams,
         TrafficControlStatus, Weight,
@@ -708,19 +708,20 @@ pub fn with_thresholds_clamped(policy_config: &PolicyConfig) -> PolicyConfig {
 /// For a rule that is neither an IP address nor a CIDR network, or that has
 /// host bits set, the rule and why it does not parse.
 pub fn canonical_access_rules(rules: &AccessRules) -> Result<AccessRules, String> {
-    let canonical = |rules: &[String]| {
-        rules
-            .iter()
-            .map(|rule| {
-                parse_access_rule(rule)
-                    .map(|network| network.to_string())
-                    .map_err(|err| format!("access rule {rule:?}: {err}"))
-            })
-            .collect::<Result<Vec<_>, _>>()
-    };
+    let canonical = rules
+        .rules
+        .iter()
+        .map(|rule| {
+            parse_access_rule(&rule.network)
+                .map(|network| AccessRule {
+                    action: rule.action,
+                    network: network.to_string(),
+                })
+                .map_err(|err| format!("access rule {:?}: {err}", rule.network))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(AccessRules {
-        allow: canonical(&rules.allow)?,
-        deny: canonical(&rules.deny)?,
+        rules: canonical,
         default: rules.default,
     })
 }
@@ -3344,11 +3345,16 @@ mod tests {
 
     #[tokio::test]
     async fn canonical_access_rules_are_the_rules_the_admin_api_reports() {
+        let rule = |action, network: &str| AccessRule {
+            action,
+            network: network.to_string(),
+        };
         let rules = AccessRules {
-            allow: vec!["203.0.113.7".to_string(), "::ffff:10.0.0.0/104".to_string()],
-            deny: vec![
-                "2001:db8::1".to_string(),
-                "::ffff:198.51.100.0/120".to_string(),
+            rules: vec![
+                rule(AccessRuleAction::Deny, "2001:db8::1"),
+                rule(AccessRuleAction::Allow, "203.0.113.7"),
+                rule(AccessRuleAction::Deny, "::ffff:198.51.100.0/120"),
+                rule(AccessRuleAction::Allow, "::ffff:10.0.0.0/104"),
             ],
             default: DefaultAction::Deny,
         };
@@ -3358,12 +3364,80 @@ mod tests {
         });
         let canonical = canonical_access_rules(&rules).unwrap();
         assert_eq!(canonical, controller.access_rules());
-        assert_eq!(canonical.allow, ["203.0.113.7/32", "10.0.0.0/8"]);
+        assert_eq!(
+            canonical.rules,
+            [
+                rule(AccessRuleAction::Deny, "2001:db8::1/128"),
+                rule(AccessRuleAction::Allow, "203.0.113.7/32"),
+                rule(AccessRuleAction::Deny, "198.51.100.0/24"),
+                rule(AccessRuleAction::Allow, "10.0.0.0/8"),
+            ]
+        );
         let error = canonical_access_rules(&AccessRules {
-            deny: vec!["10.0.0.300".to_string()],
+            rules: vec![rule(AccessRuleAction::Deny, "10.0.0.300")],
             ..Default::default()
         })
         .unwrap_err();
         assert!(error.starts_with("access rule \"10.0.0.300\""), "{error}");
+    }
+
+    /// The first rule that holds the whole key decides for it, whatever rules
+    /// sit inside the key or hold the allow rule. A deny rule inside the key
+    /// that comes before the allow rule, and a wider deny rule that the allow
+    /// rule is put before, both leave the allow rule as the rule that decides
+    /// for the key, so the block is lifted.
+    #[tokio::test]
+    async fn an_allow_rule_lifts_a_block_whatever_deny_rules_are_inside_the_key_or_hold_the_rule() {
+        for (denied_before, dry_run) in [
+            ("2001:db8:1:2::9", false),
+            ("2001:db8:1:2::9", true),
+            ("2001:db8::/32", false),
+            ("2001:db8::/32", true),
+        ] {
+            let row = ipv6_key_that_an_allow_rule_serves_whole();
+            let context = format!("deny {denied_before}, dry run {dry_run}");
+            let controller = controller_for(&row, dry_run, false);
+            let log = CapturedLog::default();
+            capture_plain_into(&log, || breach_of(&controller, row.neighbour));
+            let blocked = Expected {
+                neighbour_refused: !dry_run,
+                banned: !dry_run,
+                ..BLOCKED_AND_BANNED
+            };
+            assert_the_block_line_goals(&controller, &row, &log.lines(), blocked);
+
+            capture_plain_into(&log, || {
+                controller
+                    .add_access_rule(AccessRuleAction::Deny, denied_before)
+                    .unwrap();
+            });
+            assert_the_block_line_goals(&controller, &row, &log.lines(), blocked);
+
+            capture_plain_into(&log, || {
+                controller
+                    .add_access_rule(AccessRuleAction::Allow, row.allow_rule)
+                    .unwrap();
+            });
+            assert_the_block_line_goals(&controller, &row, &log.lines(), NOT_BLOCKED);
+            assert_eq!(
+                unblock_lines_of(row.key, &log.lines()),
+                usize::from(!dry_run),
+                "{context}: {:#?}",
+                log.lines()
+            );
+            assert_eq!(
+                controller
+                    .access_rules()
+                    .rules
+                    .last()
+                    .map(|rule| rule.action),
+                Some(if denied_before.contains('/') {
+                    AccessRuleAction::Deny
+                } else {
+                    AccessRuleAction::Allow
+                }),
+                "{context}"
+            );
+        }
     }
 }

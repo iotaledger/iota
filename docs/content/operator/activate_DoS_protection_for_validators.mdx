@@ -316,9 +316,10 @@ A deny rule or `default_action=deny` that you add at runtime applies to new call
 | `DELETE /traffic-control/blocklist?client=203.0.113.9` | Removes the block of a client, and resets its policy counts and gas balance, also when it had no block |
 | `GET /traffic-control/simulation-gas-balances?top=20` | Shows the clients with the lowest simulation gas balances |
 
-`iota-tool admin traffic-control` calls these routes. Its commands are `status`, `set`, `access-rules list`, `access-rules add|remove allow|deny <client>`, `blocklist`, `block <client> --ttl <seconds>`, `unblock <client>` and `simulation-gas-balances`:
+`iota-tool admin traffic-control` calls these routes. Its commands are `status`, `set`, `access-rules list`, `access-rules add|remove allow|deny <network>`, `blocklist`, `unblock <client>` and `simulation-gas-balances`:
 
-- Listings print tables. With `--json`, the commands print JSON.
+- Listings print tables. With `--json`, the commands print JSON. `access-rules list` shows the rules in the order in which the node checks them.
+- `save` writes the rules in the order that the node holds them.
 - `status` shows `off` for the threshold of a spam or error policy that is off.
 - Under dry run, `blocklist` prints the line `Dry run is on: the node serves these clients` above its table.
 - The changes print the answer of the node. `set` writes that answer to standard error, then prints the settings in force.

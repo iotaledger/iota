@@ -40,8 +40,7 @@ use iota_types::{
     traffic_control::{
         AccessRule, AccessRuleAction, AccessRules, DefaultAction, FreqThresholdConfig,
         PolicyConfig, PolicyType, SimulationGasLimitConfig, TRAFFIC_CONTROL_ROUTE,
-        TrafficControlReconfigParams,
-        TrafficControlStatus, Weight,
+        TrafficControlReconfigParams, TrafficControlStatus, Weight,
     },
     transaction::{SenderSignedTransactionAPI, TransactionEnvelope},
 };
