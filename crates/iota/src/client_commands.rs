@@ -56,9 +56,8 @@ use iota_sdk_transaction_builder::{TransactionBuilderLedgerClient, unresolved};
 use iota_sdk_types::{
     Address, Argument, Command, GasCostSummary, Identifier, MoveAuthenticatorV1, MovePackage,
     MovePackageData, ObjectData, ObjectId, ObjectReference, ObjectType, Owner,
-    SenderSignedTransaction,
-    SharedObjectReference, SignatureScheme, StructTag, Transaction, TransactionDigest,
-    TransactionKind, TypeTag, UserSignature, Version,
+    SenderSignedTransaction, SharedObjectReference, SignatureScheme, StructTag, Transaction,
+    TransactionDigest, TransactionKind, TypeTag, UserSignature, Version,
     crypto::{Intent, IntentMessage},
 };
 use iota_source_validation::{BytecodeSourceVerifier, ValidationMode};
@@ -1306,17 +1305,20 @@ impl IotaClientCommands {
             }
             IotaClientCommands::Object { id, bcs } => {
                 let client = context.get_grpc_client().await?;
-                let object = client
+                let proto_object = client
                     .objects([id])
-                    .read_mask(ObjectField::BCS)
+                    .read_mask([ObjectField::BCS, ObjectField::JSON])
                     .await?
                     .into_inner()
                     .into_iter()
                     .next()
-                    .ok_or_else(|| anyhow!("object {id} not found"))??
-                    .object()?;
+                    .ok_or_else(|| anyhow!("object {id} not found"))??;
+                let object = proto_object.object()?;
                 if !bcs {
-                    IotaClientCommandResult::Object(object)
+                    // The node renders the Move contents from its index, so the
+                    // parsed content is shown without decoding the type layout
+                    // client-side.
+                    IotaClientCommandResult::Object(object, proto_object.json().ok())
                 } else {
                     IotaClientCommandResult::RawObject(object)
                 }
@@ -2499,8 +2501,9 @@ impl Display for IotaClientCommandResult {
 
                 write!(f, "{table}")?
             }
-            IotaClientCommandResult::Object(object) => {
-                let object = ObjectOutput::from(object);
+            IotaClientCommandResult::Object(object, content) => {
+                let mut object = ObjectOutput::from(object);
+                object.content = content.clone();
                 let json_obj = json!(&object);
                 let mut table = json_to_table(&json_obj);
                 table.with(TableStyle::rounded().horizontals([]));
@@ -2741,8 +2744,12 @@ impl Debug for IotaClientCommandResult {
                     .collect::<Vec<_>>();
                 Ok(serde_json::to_string_pretty(&gas_coins)?)
             }
-            IotaClientCommandResult::Object(object)
-            | IotaClientCommandResult::RawObject(object) => {
+            IotaClientCommandResult::Object(object, content) => {
+                let mut output = ObjectOutput::from(object);
+                output.content = content.clone();
+                Ok(serde_json::to_string_pretty(&output)?)
+            }
+            IotaClientCommandResult::RawObject(object) => {
                 Ok(serde_json::to_string_pretty(&object)?)
             }
             _ => Ok(serde_json::to_string_pretty(self)?),
@@ -2755,7 +2762,7 @@ impl IotaClientCommandResult {
     pub fn objects_response(&self) -> Option<Vec<iota_sdk_types::Object>> {
         use IotaClientCommandResult::*;
         match self {
-            Object(o) | RawObject(o) => Some(vec![o.clone()]),
+            Object(o, _) | RawObject(o) => Some(vec![o.clone()]),
             Objects(o) => Some(o.clone()),
             _ => None,
         }
@@ -2802,7 +2809,7 @@ impl IotaClientCommandResult {
             | IotaClientCommandResult::NewAddress(_)
             | IotaClientCommandResult::NewEnv(_)
             | IotaClientCommandResult::NoOutput
-            | IotaClientCommandResult::Object(_)
+            | IotaClientCommandResult::Object(_, _)
             | IotaClientCommandResult::Objects(_)
             | IotaClientCommandResult::RawObject(_)
             | IotaClientCommandResult::RemoveAddress(_)
@@ -2877,13 +2884,16 @@ pub struct DynamicFieldNameOutput {
     /// Move type of the dynamic field's name.
     #[serde(rename = "type")]
     pub type_: String,
+    /// The name value, rendered as JSON by the node. Left out when the node did
+    /// not return it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<serde_json::Value>,
 }
 
 /// Build a [`DynamicFieldEntry`] from the gRPC `DynamicField`.
 ///
-/// The parsed name value is not reconstructed: decoding it to JSON needs the
-/// Move type layout, which the gRPC read API does not return. Only the name's
-/// Move type and its BCS bytes are surfaced.
+/// The name's Move type, its BCS bytes, and the node's JSON rendering of the
+/// name value (`json_name`) are surfaced.
 fn dynamic_field_entry(
     df: &iota_grpc_types::v1::dynamic_field::DynamicField,
 ) -> anyhow::Result<DynamicFieldEntry> {
@@ -2950,7 +2960,10 @@ fn dynamic_field_entry(
     };
 
     Ok(DynamicFieldEntry {
-        name: DynamicFieldNameOutput { type_: name_type },
+        name: DynamicFieldNameOutput {
+            type_: name_type,
+            value: df.json_name().ok(),
+        },
         bcs_name,
         type_,
         object_type,
@@ -3012,6 +3025,10 @@ pub struct ObjectOutput {
     pub owner: Owner,
     pub prev_tx: TransactionDigest,
     pub storage_rebate: u64,
+    /// The object's Move contents, rendered as JSON by the node. Populated for
+    /// the `object` command; left out when the node did not return it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<serde_json::Value>,
 }
 
 impl From<&iota_sdk_types::Object> for ObjectOutput {
@@ -3030,6 +3047,7 @@ impl From<&iota_sdk_types::Object> for ObjectOutput {
             owner: *obj.owner(),
             prev_tx: obj.previous_transaction(),
             storage_rebate: obj.storage_rebate(),
+            content: None,
         }
     }
 }
@@ -3131,7 +3149,7 @@ pub enum IotaClientCommandResult {
     NewAddress(NewAddressOutput),
     NewEnv(IotaEnv),
     NoOutput,
-    Object(iota_sdk_types::Object),
+    Object(iota_sdk_types::Object, Option<serde_json::Value>),
     Objects(Vec<iota_sdk_types::Object>),
     RawObject(iota_sdk_types::Object),
     RemoveAddress(Address),
