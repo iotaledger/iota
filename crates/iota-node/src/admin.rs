@@ -20,7 +20,7 @@ use iota_types::{
     crypto::{RandomnessPartialSignature, RandomnessSignature},
     error::{IotaError, IotaResult},
     traffic_control::{
-        AccessRuleList, BlockReason, DEFAULT_DENY_WARNING, DefaultAction,
+        AccessRuleAction, AccessRuleAdded, DEFAULT_DENY_WARNING, DefaultAction,
         TrafficControlReconfigParams,
     },
 };
@@ -98,22 +98,22 @@ use crate::IotaNode;
 //
 //  $ curl 'http://127.0.0.1:1337/traffic-control/config'
 //
-// View, add and remove access rules, where `list` is `allow` or `deny` and
-// `client` an IP address or a CIDR network
+// View, add and remove access rules, where `action` is `allow` or `deny` and
+// `network` an IP address or a CIDR network. The node puts a new rule before
+// the first rule that holds its network, or at the end.
 //
 //  $ curl 'http://127.0.0.1:1337/traffic-control/access-rules'
-//  $ curl -X POST 'http://127.0.0.1:1337/traffic-control/access-rules?list=allow&client=198.51.100.0/24'
-//  $ curl -X DELETE 'http://127.0.0.1:1337/traffic-control/access-rules?list=allow&client=198.51.100.0/24'
+//  $ curl -X POST 'http://127.0.0.1:1337/traffic-control/access-rules?action=allow&network=198.51.100.0/24'
+//  $ curl -X DELETE 'http://127.0.0.1:1337/traffic-control/access-rules?action=allow&network=198.51.100.0/24'
 //
 // View the blocked clients, at most `limit` of them (200 by default)
 //
 //  $ curl 'http://127.0.0.1:1337/traffic-control/blocklist?limit=100'
 //
-// Block a client for `ttl_sec` seconds, and unblock it. An unblock also resets
-// what the spam and error policies counted for the client and its simulation
-// gas balance, also when the client had no block.
+// Unblock a client. An unblock also resets what the spam and error policies
+// counted for the client and its simulation gas balance, also when the client
+// had no block.
 //
-//  $ curl -X POST 'http://127.0.0.1:1337/traffic-control/blocklist?client=203.0.113.9&ttl_sec=3600'
 //  $ curl -X DELETE 'http://127.0.0.1:1337/traffic-control/blocklist?client=203.0.113.9'
 //
 // View up to `top` clients with the lowest simulation gas balances, 200 by
@@ -256,10 +256,6 @@ fn traffic_control_router(state: Arc<AuthorityState>) -> Router {
             delete(remove_traffic_control_access_rule),
         )
         .route(TRAFFIC_CONTROL_BLOCKLIST, get(traffic_control_blocklist))
-        .route(
-            TRAFFIC_CONTROL_BLOCKLIST,
-            post(block_traffic_control_client),
-        )
         .route(
             TRAFFIC_CONTROL_BLOCKLIST,
             delete(unblock_traffic_control_client),
@@ -816,16 +812,8 @@ fn traffic_control_access_rules_response(state: &AuthorityState) -> Response {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AccessRuleChangeQuery {
-    list: AccessRuleList,
-    client: String,
-}
-
-/// The name of `list` in the admin API.
-fn list_name(list: AccessRuleList) -> &'static str {
-    match list {
-        AccessRuleList::Allow => "allow",
-        AccessRuleList::Deny => "deny",
-    }
+    action: AccessRuleAction,
+    network: String,
 }
 
 async fn add_traffic_control_access_rule(
@@ -837,25 +825,32 @@ async fn add_traffic_control_access_rule(
 
 fn add_traffic_control_access_rule_response(
     state: &AuthorityState,
-    AccessRuleChangeQuery { list, client }: AccessRuleChangeQuery,
+    AccessRuleChangeQuery { action, network }: AccessRuleChangeQuery,
 ) -> (StatusCode, String) {
-    let list_name = list_name(list);
     change_response(
         state
-            .add_traffic_control_access_rule(list, &client)
-            .and_then(|added| Ok((added, state.traffic_control_access_rule_name(&client)?)))
-            .inspect(|(added, client)| {
-                if *added {
+            .add_traffic_control_access_rule(action, &network)
+            .and_then(|added| Ok((added, state.traffic_control_access_rule_name(&network)?)))
+            .inspect(|(added, network)| {
+                if *added != AccessRuleAdded::AlreadyHeld {
                     info!(
-                        list =% list_name,
-                        network =% client,
+                        action =% action,
+                        network =% network,
                         "Traffic control access rule added"
                     );
                 }
             })
-            .map(|(added, client)| match added {
-                true => format!("Added {client} to the {list_name} rules."),
-                false => format!("The {list_name} rules already hold {client}."),
+            .map(|(added, network)| match added {
+                AccessRuleAdded::AlreadyHeld => {
+                    format!("The rules already hold {action} {network}.")
+                }
+                AccessRuleAdded::Before(holder) => format!(
+                    "Added {action} {network} before {} {}, which holds it.",
+                    holder.action, holder.network
+                ),
+                AccessRuleAdded::AtEnd => {
+                    format!("Added {action} {network} at the end of the rules.")
+                }
             }),
     )
 }
@@ -869,25 +864,24 @@ async fn remove_traffic_control_access_rule(
 
 fn remove_traffic_control_access_rule_response(
     state: &AuthorityState,
-    AccessRuleChangeQuery { list, client }: AccessRuleChangeQuery,
+    AccessRuleChangeQuery { action, network }: AccessRuleChangeQuery,
 ) -> (StatusCode, String) {
-    let list_name = list_name(list);
     change_response(
         state
-            .remove_traffic_control_access_rule(list, &client)
-            .and_then(|removed| Ok((removed, state.traffic_control_access_rule_name(&client)?)))
-            .inspect(|(removed, client)| {
+            .remove_traffic_control_access_rule(action, &network)
+            .and_then(|removed| Ok((removed, state.traffic_control_access_rule_name(&network)?)))
+            .inspect(|(removed, network)| {
                 if *removed {
                     info!(
-                        list =% list_name,
-                        network =% client,
+                        action =% action,
+                        network =% network,
                         "Traffic control access rule removed"
                     );
                 }
             })
-            .map(|(removed, client)| match removed {
-                true => format!("Removed {client} from the {list_name} rules."),
-                false => format!("The {list_name} rules do not hold {client}."),
+            .map(|(removed, network)| match removed {
+                true => format!("Removed {action} {network}."),
+                false => format!("The rules do not hold {action} {network}."),
             }),
     )
 }
@@ -912,53 +906,6 @@ fn traffic_control_blocklist_response(
 ) -> Response {
     const DEFAULT_BLOCKLIST_LIMIT: usize = 200;
     json_response(state.traffic_control_blocklist(limit.unwrap_or(DEFAULT_BLOCKLIST_LIMIT)))
-}
-
-/// The query of `POST /traffic-control/blocklist`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ManualBlockQuery {
-    client: String,
-    ttl_sec: u64,
-}
-
-async fn block_traffic_control_client(
-    State(state): State<Arc<AuthorityState>>,
-    Query(query): Query<ManualBlockQuery>,
-) -> (StatusCode, String) {
-    block_traffic_control_client_response(&state, query)
-}
-
-fn block_traffic_control_client_response(
-    state: &AuthorityState,
-    ManualBlockQuery { client, ttl_sec }: ManualBlockQuery,
-) -> (StatusCode, String) {
-    change_response(
-        state
-            .block_traffic_control_client(&client, ttl_sec)
-            .map(|block| {
-                let dry_run_note = if state.traffic_control_dry_run().unwrap_or(false) {
-                    " Dry run is on, so the node still serves it."
-                } else {
-                    ""
-                };
-                let new_block_is_in_force =
-                    block.reason == BlockReason::Manual && block.seconds_left <= ttl_sec;
-                if new_block_is_in_force {
-                    info!(client =% block.client, ttl_sec, "Traffic control client blocked");
-                    format!(
-                        "Blocked {} for {} seconds.{dry_run_note}",
-                        block.client, block.seconds_left
-                    )
-                } else {
-                    format!(
-                        "{} keeps the longer block in force: {} seconds left, with the reason \
-                         {}.{dry_run_note}",
-                        block.client, block.seconds_left, block.reason
-                    )
-                }
-            }),
-    )
 }
 
 /// The query of `DELETE /traffic-control/blocklist`.
@@ -1070,8 +1017,9 @@ mod tests {
     use axum::{body::to_bytes, extract::Query, http::Uri};
     use iota_core::authority::test_authority_builder::TestAuthorityBuilder;
     use iota_types::traffic_control::{
-        AccessRules, BlockedClients, PolicyConfig, PolicyType, SimulationGasBalances,
-        SimulationGasLimitConfig, SimulationGasLimitStatus, TrafficControlStatus,
+        AccessRule, AccessRules, BlockReason, BlockedClients, PolicyConfig, PolicyType,
+        SimulationGasBalances, SimulationGasLimitConfig, SimulationGasLimitStatus,
+        TrafficControlStatus, Weight,
     };
     use serde::de::DeserializeOwned;
     use tower::ServiceExt;
@@ -1106,18 +1054,49 @@ mod tests {
         .await
     }
 
+    /// A config whose spam policy blocks a client at its first tally.
+    fn blocking_policy_config() -> PolicyConfig {
+        PolicyConfig {
+            spam_policy_type: PolicyType::TestNConnIP(1),
+            spam_sample_rate: Weight::one(),
+            dry_run: false,
+            ..Default::default()
+        }
+    }
+
+    /// Blocks `client` by a breach of the spam policy of `state`, as a request
+    /// of the client that the node tallies does. The config of `state` must
+    /// block at the first tally, as `blocking_policy_config` does.
+    fn block_by_breach(state: &AuthorityState, client: &str) {
+        state
+            .traffic_controller
+            .clone()
+            .unwrap()
+            .check(&Some(client.parse().unwrap()), &None)
+            .expect("the node serves the client")
+            .tally(Weight::one(), None);
+    }
+
+    /// The rules in the order given, which must be a valid order.
+    fn access_rules(rules: &[(AccessRuleAction, &str)]) -> AccessRules {
+        AccessRules {
+            rules: rules
+                .iter()
+                .map(|(action, network)| AccessRule {
+                    action: *action,
+                    network: network.to_string(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn the_traffic_control_routes_read_their_queries() {
         let change: AccessRuleChangeQuery =
-            query("/traffic-control/access-rules?list=deny&client=192.0.2.0/24");
-        assert_eq!(change.list, AccessRuleList::Deny);
-        assert_eq!(change.client, "192.0.2.0/24");
-        let block: ManualBlockQuery =
-            query("/traffic-control/blocklist?client=203.0.113.9&ttl_sec=3600");
-        assert_eq!(
-            (block.client.as_str(), block.ttl_sec),
-            ("203.0.113.9", 3600)
-        );
+            query("/traffic-control/access-rules?action=deny&network=192.0.2.0/24");
+        assert_eq!(change.action, AccessRuleAction::Deny);
+        assert_eq!(change.network, "192.0.2.0/24");
         let unblock: UnblockQuery = query("/traffic-control/blocklist?client=203.0.113.9");
         assert_eq!(unblock.client, "203.0.113.9");
         assert_eq!(
@@ -1157,12 +1136,11 @@ mod tests {
     #[tokio::test]
     async fn the_admin_router_serves_the_traffic_control_routes() {
         let state = authority(Some(PolicyConfig {
-            dry_run: false,
             simulation_gas_limit: Some(SimulationGasLimitConfig {
                 gas_per_sec: 1,
                 burst_gas: 100,
             }),
-            ..Default::default()
+            ..blocking_policy_config()
         }))
         .await;
         let send = |method, uri| send_to_traffic_control_router(&state, method, uri);
@@ -1181,35 +1159,30 @@ mod tests {
             serde_json::from_str(&ok(send("GET", "/traffic-control/config").await)).unwrap();
         assert_eq!(config.access_rules.default, DefaultAction::Limit);
 
-        let rule = "/traffic-control/access-rules?list=deny&client=192.0.2.0/24";
+        let rule = "/traffic-control/access-rules?action=deny&network=192.0.2.0/24";
         let body = ok(send("POST", rule).await);
         assert!(
-            body.starts_with("Added 192.0.2.0/24 to the deny rules."),
+            body.starts_with("Added deny 192.0.2.0/24 at the end of the rules."),
             "{body}"
         );
         let rules: AccessRules =
             serde_json::from_str(&ok(send("GET", "/traffic-control/access-rules").await)).unwrap();
-        assert_eq!(rules.deny, ["192.0.2.0/24"]);
-        let body = ok(send("DELETE", rule).await);
-        assert!(
-            body.starts_with("Removed 192.0.2.0/24 from the deny rules."),
-            "{body}"
+        assert_eq!(
+            rules,
+            access_rules(&[(AccessRuleAction::Deny, "192.0.2.0/24")])
         );
+        let body = ok(send("DELETE", rule).await);
+        assert!(body.starts_with("Removed deny 192.0.2.0/24."), "{body}");
         let rules: AccessRules =
             serde_json::from_str(&ok(send("GET", "/traffic-control/access-rules").await)).unwrap();
-        assert_eq!(rules.deny, Vec::<String>::new());
+        assert_eq!(rules, AccessRules::default());
         let body = ok(send("DELETE", rule).await);
         assert!(
-            body.starts_with("The deny rules do not hold 192.0.2.0/24."),
+            body.starts_with("The rules do not hold deny 192.0.2.0/24."),
             "{body}"
         );
 
-        let body = ok(send(
-            "POST",
-            "/traffic-control/blocklist?client=203.0.113.9&ttl_sec=60",
-        )
-        .await);
-        assert!(body.starts_with("Blocked 203.0.113.9 for "), "{body}");
+        block_by_breach(&state, "203.0.113.9");
         let blocklist: BlockedClients =
             serde_json::from_str(&ok(send("GET", "/traffic-control/blocklist?limit=10").await))
                 .unwrap();
@@ -1252,10 +1225,7 @@ mod tests {
     #[tokio::test]
     async fn the_admin_router_rejects_an_access_rule_with_host_bits() {
         let state = authority(Some(PolicyConfig {
-            access_rules: AccessRules {
-                allow: vec!["198.51.100.0/24".to_string()],
-                ..Default::default()
-            },
+            access_rules: access_rules(&[(AccessRuleAction::Allow, "198.51.100.0/24")]),
             ..Default::default()
         }))
         .await;
@@ -1263,7 +1233,7 @@ mod tests {
             let (status, body) = send_to_traffic_control_router(
                 &state,
                 method,
-                "/traffic-control/access-rules?list=allow&client=198.51.100.7/24",
+                "/traffic-control/access-rules?action=allow&network=198.51.100.7/24",
             )
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{method}: {body}");
@@ -1278,33 +1248,35 @@ mod tests {
             send_to_traffic_control_router(&state, "GET", "/traffic-control/access-rules").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let rules: AccessRules = serde_json::from_str(&body).unwrap();
-        assert_eq!(rules.allow, ["198.51.100.0/24"]);
+        assert_eq!(
+            rules,
+            access_rules(&[(AccessRuleAction::Allow, "198.51.100.0/24")])
+        );
     }
 
-    /// An access rule for a network that the other list holds answers 400,
-    /// however the request writes it, with the list to remove the network
-    /// from first, and changes no rule.
+    /// An access rule for the same network as a rule with the other action
+    /// answers 400, however the request writes the network, and changes no
+    /// rule.
     #[tokio::test]
-    async fn the_admin_router_rejects_a_network_that_the_other_access_rule_list_holds() {
+    async fn the_admin_router_rejects_the_same_network_with_the_other_action() {
         let state = authority(Some(PolicyConfig {
-            access_rules: AccessRules {
-                allow: vec!["198.51.100.0/24".to_string()],
-                deny: vec!["192.0.2.7".to_string()],
-                ..Default::default()
-            },
+            access_rules: access_rules(&[
+                (AccessRuleAction::Deny, "192.0.2.7"),
+                (AccessRuleAction::Allow, "198.51.100.0/24"),
+            ]),
             ..Default::default()
         }))
         .await;
         for (uri, answer) in [
             (
-                "/traffic-control/access-rules?list=deny&client=::ffff:198.51.100.0/120",
-                "Invalid admin request: \"::ffff:198.51.100.0/120\": Cannot add 198.51.100.0/24 to \
-                 the deny rules: the allow rules hold it. Remove it from the allow rules first.\n",
+                "/traffic-control/access-rules?action=deny&network=::ffff:198.51.100.0/120",
+                "Invalid admin request: Cannot add deny 198.51.100.0/24: the rules hold allow \
+                 198.51.100.0/24. Remove it first.\n",
             ),
             (
-                "/traffic-control/access-rules?list=allow&client=::ffff:192.0.2.7",
-                "Invalid admin request: \"::ffff:192.0.2.7\": Cannot add 192.0.2.7/32 to the allow \
-                 rules: the deny rules hold it. Remove it from the deny rules first.\n",
+                "/traffic-control/access-rules?action=allow&network=::ffff:192.0.2.7",
+                "Invalid admin request: Cannot add allow 192.0.2.7/32: the rules hold deny \
+                 192.0.2.7/32. Remove it first.\n",
             ),
         ] {
             let (status, body) = send_to_traffic_control_router(&state, "POST", uri).await;
@@ -1318,89 +1290,34 @@ mod tests {
             send_to_traffic_control_router(&state, "GET", "/traffic-control/access-rules").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let rules: AccessRules = serde_json::from_str(&body).unwrap();
-        assert_eq!(rules.allow, ["198.51.100.0/24"]);
-        assert_eq!(rules.deny, ["192.0.2.7/32"]);
+        assert_eq!(
+            rules,
+            access_rules(&[
+                (AccessRuleAction::Deny, "192.0.2.7/32"),
+                (AccessRuleAction::Allow, "198.51.100.0/24"),
+            ])
+        );
 
-        // A network inside a network of the other list is another network.
+        // A network inside a network with the other action is another network.
         let (status, body) = send_to_traffic_control_router(
             &state,
             "POST",
-            "/traffic-control/access-rules?list=deny&client=198.51.100.7",
+            "/traffic-control/access-rules?action=deny&network=198.51.100.7",
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
-    /// The node refuses a manual block only where an allow rule decides for
-    /// the address or the IPv6 prefix as written. An allow rule for one
-    /// address of a prefix does not refuse a block of the prefix, nor of
-    /// another address in it.
+    /// The answers to an unblock name the client as the blocklist names it: the
+    /// IPv6 prefix of an address, and the IPv4 address of an IPv4-mapped
+    /// address. An unblock of another address of a blocked prefix lifts the
+    /// block of the prefix.
     #[tokio::test]
-    async fn the_admin_router_refuses_a_manual_block_only_where_an_allow_rule_decides_for_it() {
-        let state = authority(Some(PolicyConfig {
-            access_rules: AccessRules {
-                allow: vec!["2001:db8:1:2::7".to_string(), "2001:db8:2::/48".to_string()],
-                ..Default::default()
-            },
-            dry_run: false,
-            ..Default::default()
-        }))
-        .await;
-        for (uri, answer) in [
-            (
-                "/traffic-control/blocklist?client=2001:db8:1:2::5&ttl_sec=60",
-                (
-                    StatusCode::OK,
-                    "Blocked 2001:db8:1:2::/64 for 60 seconds.\nThe change lasts until the node \
-                     restarts.\n",
-                ),
-            ),
-            (
-                "/traffic-control/blocklist?client=2001:db8:1:2::7&ttl_sec=60",
-                (
-                    StatusCode::BAD_REQUEST,
-                    "Invalid admin request: The allow rule 2001:db8:1:2::7/128 serves \
-                     2001:db8:1:2::7; remove the rule first\n",
-                ),
-            ),
-            (
-                "/traffic-control/blocklist?client=2001:db8:2:2::/64&ttl_sec=60",
-                (
-                    StatusCode::BAD_REQUEST,
-                    "Invalid admin request: The allow rule 2001:db8:2::/48 serves \
-                     2001:db8:2:2::/64; remove the rule first\n",
-                ),
-            ),
-        ] {
-            let (status, body) = send_to_traffic_control_router(&state, "POST", uri).await;
-            assert_eq!((status, body.as_str()), answer, "{uri}");
-        }
-    }
-
-    /// The answers to a block and an unblock name the client as the blocklist
-    /// names it: the IPv6 prefix of an address, and the IPv4 address of an
-    /// IPv4-mapped address. An unblock of another address of a blocked prefix
-    /// lifts the block of the prefix.
-    #[tokio::test]
-    async fn the_admin_router_names_the_client_as_the_blocklist_does_in_block_and_unblock_answers()
-    {
-        let state = authority(Some(PolicyConfig {
-            dry_run: false,
-            ..Default::default()
-        }))
-        .await;
+    async fn the_admin_router_names_the_client_as_the_blocklist_does_in_unblock_answers() {
+        let state = authority(Some(blocking_policy_config())).await;
+        block_by_breach(&state, "2001:db8:1:2::5");
+        block_by_breach(&state, "203.0.113.9");
         for (method, uri, answer) in [
-            (
-                "POST",
-                "/traffic-control/blocklist?client=2001:db8:1:2::5&ttl_sec=60",
-                "Blocked 2001:db8:1:2::/64 for 60 seconds.",
-            ),
-            (
-                "POST",
-                "/traffic-control/blocklist?client=2001:db8:1:2::9&ttl_sec=30",
-                "2001:db8:1:2::/64 keeps the longer block in force: 60 seconds left, with the \
-                 reason manual.",
-            ),
             (
                 "DELETE",
                 "/traffic-control/blocklist?client=2001:db8:1:2::9",
@@ -1411,11 +1328,6 @@ mod tests {
                 "/traffic-control/blocklist?client=2001:db8:1:2::5",
                 "2001:db8:1:2::/64 had no block in force; what the spam and error policies \
                  counted for it and its simulation gas balance were reset.",
-            ),
-            (
-                "POST",
-                "/traffic-control/blocklist?client=::ffff:203.0.113.9&ttl_sec=60",
-                "Blocked 203.0.113.9 for 60 seconds.",
             ),
             (
                 "DELETE",
@@ -1444,6 +1356,193 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let blocklist: BlockedClients = serde_json::from_str(&body).unwrap();
         assert_eq!(blocklist, BlockedClients::default());
+    }
+
+    /// A new access rule goes directly before the first rule that holds its
+    /// network, or at the end. Each answer names the place. The list, the
+    /// config and the log show the same order. The same rule again, and a
+    /// rule that the other action holds, change nothing and log nothing.
+    #[tokio::test]
+    async fn the_admin_router_puts_a_new_access_rule_before_the_first_rule_that_holds_it() {
+        use AccessRuleAction::{Allow, Deny};
+        let state = authority(Some(PolicyConfig {
+            access_rules: access_rules(&[(Allow, "10.0.0.0/8"), (Deny, "0.0.0.0/0")]),
+            dry_run: false,
+            ..Default::default()
+        }))
+        .await;
+        let log = CapturedLog::default();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .without_time()
+                .with_writer(log.clone())
+                .finish(),
+        );
+        let until_restart = format!("\n{UNTIL_RESTART_NOTE}");
+        let held = |rules: &[(AccessRuleAction, &str)]| access_rules(rules);
+        let mut expected = vec![(Allow, "10.0.0.0/8"), (Deny, "0.0.0.0/0")];
+        for (action, network, status, answer, line, rules) in [
+            (
+                "deny",
+                "10.1.2.0/24",
+                StatusCode::OK,
+                "Added deny 10.1.2.0/24 before allow 10.0.0.0/8, which holds it.",
+                Some("action=deny network=10.1.2.0/24"),
+                vec![
+                    (Deny, "10.1.2.0/24"),
+                    (Allow, "10.0.0.0/8"),
+                    (Deny, "0.0.0.0/0"),
+                ],
+            ),
+            (
+                "allow",
+                "::ffff:10.1.0.0/112",
+                StatusCode::OK,
+                "Added allow 10.1.0.0/16 before allow 10.0.0.0/8, which holds it.",
+                Some("action=allow network=10.1.0.0/16"),
+                vec![
+                    (Deny, "10.1.2.0/24"),
+                    (Allow, "10.1.0.0/16"),
+                    (Allow, "10.0.0.0/8"),
+                    (Deny, "0.0.0.0/0"),
+                ],
+            ),
+            (
+                "deny",
+                "2001:db8::/32",
+                StatusCode::OK,
+                "Added deny 2001:db8::/32 at the end of the rules.",
+                Some("action=deny network=2001:db8::/32"),
+                vec![
+                    (Deny, "10.1.2.0/24"),
+                    (Allow, "10.1.0.0/16"),
+                    (Allow, "10.0.0.0/8"),
+                    (Deny, "0.0.0.0/0"),
+                    (Deny, "2001:db8::/32"),
+                ],
+            ),
+            (
+                "deny",
+                "10.1.2.0/24",
+                StatusCode::OK,
+                "The rules already hold deny 10.1.2.0/24.",
+                None,
+                vec![
+                    (Deny, "10.1.2.0/24"),
+                    (Allow, "10.1.0.0/16"),
+                    (Allow, "10.0.0.0/8"),
+                    (Deny, "0.0.0.0/0"),
+                    (Deny, "2001:db8::/32"),
+                ],
+            ),
+        ] {
+            let uri = format!("/traffic-control/access-rules?action={action}&network={network}");
+            let logged = log.admin_lines().len();
+            let (answer_status, body) = send_to_traffic_control_router(&state, "POST", &uri).await;
+            assert_eq!(
+                (answer_status, body.as_str()),
+                (status, format!("{answer}{until_restart}").as_str()),
+                "{uri}"
+            );
+            expected = rules;
+            assert_eq!(
+                log.admin_lines()[logged..],
+                Vec::from_iter(line.map(|line| format!(
+                    "INFO iota_node::admin: Traffic control access rule added {line}"
+                ))),
+                "{uri}"
+            );
+            let (_, listed) =
+                send_to_traffic_control_router(&state, "GET", "/traffic-control/access-rules")
+                    .await;
+            assert_eq!(
+                serde_json::from_str::<AccessRules>(&listed).unwrap(),
+                held(&expected),
+                "{uri}"
+            );
+            let (_, config) =
+                send_to_traffic_control_router(&state, "GET", "/traffic-control/config").await;
+            assert_eq!(
+                serde_json::from_str::<PolicyConfig>(&config)
+                    .unwrap()
+                    .access_rules,
+                held(&expected),
+                "{uri}"
+            );
+        }
+        // The same network with the other action: nothing changes.
+        let logged = log.admin_lines().len();
+        let (status, body) = send_to_traffic_control_router(
+            &state,
+            "POST",
+            "/traffic-control/access-rules?action=allow&network=10.1.2.0/24",
+        )
+        .await;
+        assert_eq!(
+            (status, body.as_str()),
+            (
+                StatusCode::BAD_REQUEST,
+                "Invalid admin request: Cannot add allow 10.1.2.0/24: the rules hold deny \
+                 10.1.2.0/24. Remove it first.\n"
+            )
+        );
+        assert_eq!(log.admin_lines().len(), logged);
+        let (_, listed) =
+            send_to_traffic_control_router(&state, "GET", "/traffic-control/access-rules").await;
+        assert_eq!(
+            serde_json::from_str::<AccessRules>(&listed).unwrap(),
+            held(&expected)
+        );
+    }
+
+    /// An unblock of a network answers 400, with what an unblock takes and how
+    /// to refuse a network. Other text that is no client answers as before. No
+    /// request changes the blocklist.
+    #[tokio::test]
+    async fn an_unblock_of_a_network_says_how_to_refuse_a_network() {
+        let state = authority(Some(blocking_policy_config())).await;
+        block_by_breach(&state, "203.0.113.9");
+        let network = |client: &str| {
+            format!(
+                "Invalid admin request: {client:?} is a network. An unblock takes one IP \
+                 address, or one IPv6 prefix of 64 bits as the blocklist names it. To refuse a \
+                 network, add a deny rule, or block the network in the host firewall\n"
+            )
+        };
+        let no_client = |client: &str| {
+            format!(
+                "Invalid admin request: {client:?} is not an IP address, nor an IPv6 prefix as the \
+                 blocklist names it\n"
+            )
+        };
+        for (uri, answer) in [
+            (
+                "/traffic-control/blocklist?client=203.0.113.0/24",
+                network("203.0.113.0/24"),
+            ),
+            (
+                "/traffic-control/blocklist?client=2001:db8:abcd::/48",
+                network("2001:db8:abcd::/48"),
+            ),
+            (
+                "/traffic-control/blocklist?client=not-an-address",
+                no_client("not-an-address"),
+            ),
+            (
+                "/traffic-control/blocklist?client=203.0.113.0/to",
+                no_client("203.0.113.0/to"),
+            ),
+        ] {
+            let (status, body) = send_to_traffic_control_router(&state, "DELETE", uri).await;
+            assert_eq!(
+                (status, body.as_str()),
+                (StatusCode::BAD_REQUEST, answer.as_str()),
+                "{uri}"
+            );
+        }
+        let blocklist = state.traffic_control_blocklist(10).unwrap();
+        assert_eq!(blocklist.clients.len(), 1, "{blocklist:?}");
     }
 
     /// A validator serves no simulations, so it refuses each simulation gas
@@ -1611,23 +1710,23 @@ mod tests {
     #[tokio::test]
     async fn the_admin_router_names_an_access_rule_as_the_node_holds_it() {
         let state = authority(Some(PolicyConfig::default())).await;
-        let change = "/?list=allow&client=::ffff:198.51.100.0/120";
+        let change = "/?action=allow&network=::ffff:198.51.100.0/120";
         for (response, expected) in [
             (
                 add_traffic_control_access_rule_response(&state, query(change)),
-                "Added 198.51.100.0/24 to the allow rules.",
+                "Added allow 198.51.100.0/24 at the end of the rules.",
             ),
             (
                 add_traffic_control_access_rule_response(&state, query(change)),
-                "The allow rules already hold 198.51.100.0/24.",
+                "The rules already hold allow 198.51.100.0/24.",
             ),
             (
                 remove_traffic_control_access_rule_response(&state, query(change)),
-                "Removed 198.51.100.0/24 from the allow rules.",
+                "Removed allow 198.51.100.0/24.",
             ),
             (
                 remove_traffic_control_access_rule_response(&state, query(change)),
-                "The allow rules do not hold 198.51.100.0/24.",
+                "The rules do not hold allow 198.51.100.0/24.",
             ),
         ] {
             let (status, body) = response;
@@ -1642,10 +1741,7 @@ mod tests {
     #[tokio::test]
     async fn the_admin_router_logs_each_change_of_traffic_control() {
         let state = authority(Some(PolicyConfig {
-            access_rules: AccessRules {
-                deny: vec!["192.0.2.0/24".to_string()],
-                ..Default::default()
-            },
+            access_rules: access_rules(&[(AccessRuleAction::Deny, "192.0.2.0/24")]),
             dry_run: false,
             ..Default::default()
         }))
@@ -1689,83 +1785,61 @@ mod tests {
             ),
             (
                 "POST",
-                "/traffic-control/access-rules?list=allow&client=10.0.0.1",
+                "/traffic-control/access-rules?action=allow&network=10.0.0.1",
                 StatusCode::OK,
                 Some(
-                    "INFO iota_node::admin: Traffic control access rule added list=allow \
+                    "INFO iota_node::admin: Traffic control access rule added action=allow \
                      network=10.0.0.1/32",
                 ),
             ),
             // The allow rules hold it already.
             (
                 "POST",
-                "/traffic-control/access-rules?list=allow&client=10.0.0.1",
+                "/traffic-control/access-rules?action=allow&network=10.0.0.1",
                 StatusCode::OK,
                 None,
             ),
             // The deny rules hold it.
             (
                 "POST",
-                "/traffic-control/access-rules?list=allow&client=192.0.2.0/24",
+                "/traffic-control/access-rules?action=allow&network=192.0.2.0/24",
                 StatusCode::BAD_REQUEST,
                 None,
             ),
             (
                 "DELETE",
-                "/traffic-control/access-rules?list=allow&client=10.0.0.1",
+                "/traffic-control/access-rules?action=allow&network=10.0.0.1",
                 StatusCode::OK,
                 Some(
-                    "INFO iota_node::admin: Traffic control access rule removed list=allow \
+                    "INFO iota_node::admin: Traffic control access rule removed action=allow \
                      network=10.0.0.1/32",
                 ),
             ),
             // The allow rules no longer hold it.
             (
                 "DELETE",
-                "/traffic-control/access-rules?list=allow&client=10.0.0.1",
+                "/traffic-control/access-rules?action=allow&network=10.0.0.1",
                 StatusCode::OK,
                 None,
             ),
             // The node holds the rule as the IPv4 network.
             (
                 "POST",
-                "/traffic-control/access-rules?list=allow&client=::ffff:198.51.100.0/120",
+                "/traffic-control/access-rules?action=allow&network=::ffff:198.51.100.0/120",
                 StatusCode::OK,
                 Some(
-                    "INFO iota_node::admin: Traffic control access rule added list=allow \
+                    "INFO iota_node::admin: Traffic control access rule added action=allow \
                      network=198.51.100.0/24",
                 ),
             ),
             (
                 "DELETE",
-                "/traffic-control/access-rules?list=allow&client=::ffff:198.51.100.0/120",
+                "/traffic-control/access-rules?action=allow&network=::ffff:198.51.100.0/120",
                 StatusCode::OK,
                 Some(
-                    "INFO iota_node::admin: Traffic control access rule removed list=allow \
+                    "INFO iota_node::admin: Traffic control access rule removed action=allow \
                      network=198.51.100.0/24",
                 ),
-            ),
-            (
-                "POST",
-                "/traffic-control/blocklist?client=2001:db8:1:2::5&ttl_sec=60",
-                StatusCode::OK,
-                Some(
-                    "INFO iota_node::admin: Traffic control client blocked \
-                     client=2001:db8:1:2::/64 ttl_sec=60",
-                ),
-            ),
-            // The longer block of the prefix stays in force.
-            (
-                "POST",
-                "/traffic-control/blocklist?client=2001:db8:1:2::9&ttl_sec=30",
-                StatusCode::OK,
-                None,
-            ),
-            (
-                "POST",
-                "/traffic-control/blocklist?client=203.0.113.9&ttl_sec=0",
-                StatusCode::BAD_REQUEST,
-                None,
             ),
             (
                 "DELETE",
@@ -1812,12 +1886,12 @@ mod tests {
             ("GET", "/traffic-control/rules", StatusCode::NOT_FOUND),
             (
                 "POST",
-                "/traffic-control/rules/add?list=deny&client=192.0.2.0/24",
+                "/traffic-control/rules/add?action=deny&network=192.0.2.0/24",
                 StatusCode::NOT_FOUND,
             ),
             (
                 "POST",
-                "/traffic-control/rules/remove?list=deny&client=192.0.2.0/24",
+                "/traffic-control/rules/remove?action=deny&network=192.0.2.0/24",
                 StatusCode::NOT_FOUND,
             ),
             (
@@ -1838,11 +1912,16 @@ mod tests {
             ),
             (
                 "PUT",
-                "/traffic-control/access-rules?list=deny&client=192.0.2.0/24",
+                "/traffic-control/access-rules?action=deny&network=192.0.2.0/24",
                 StatusCode::METHOD_NOT_ALLOWED,
             ),
             (
                 "PUT",
+                "/traffic-control/blocklist?client=203.0.113.9&ttl_sec=60",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (
+                "POST",
                 "/traffic-control/blocklist?client=203.0.113.9&ttl_sec=60",
                 StatusCode::METHOD_NOT_ALLOWED,
             ),
@@ -1884,21 +1963,21 @@ mod tests {
             ("GET", "/traffic-control/config?limit=5", "limit"),
             ("GET", "/traffic-control/access-rules?list=allow", "list"),
             (
+                "GET",
+                "/traffic-control/access-rules?action=allow",
+                "action",
+            ),
+            (
                 "POST",
-                "/traffic-control/access-rules?list=allow&client=192.0.2.1&ttl_sec=60",
+                "/traffic-control/access-rules?action=allow&network=192.0.2.1&ttl_sec=60",
                 "ttl_sec",
             ),
             (
                 "DELETE",
-                "/traffic-control/access-rules?list=allow&client=192.0.2.1&ttl_sec=60",
+                "/traffic-control/access-rules?action=allow&network=192.0.2.1&ttl_sec=60",
                 "ttl_sec",
             ),
             ("GET", "/traffic-control/blocklist?top=5", "top"),
-            (
-                "POST",
-                "/traffic-control/blocklist?client=192.0.2.1&ttl_sec=60&ttl=60",
-                "ttl",
-            ),
             (
                 "DELETE",
                 "/traffic-control/blocklist?client=192.0.2.1&ttl_sec=60",
@@ -1926,13 +2005,12 @@ mod tests {
             traffic_control_response(&state, TrafficControlReconfigParams::default()).await,
             add_traffic_control_access_rule_response(
                 &state,
-                query("/?list=allow&client=192.0.2.1"),
+                query("/?action=allow&network=192.0.2.1"),
             ),
             remove_traffic_control_access_rule_response(
                 &state,
-                query("/?list=allow&client=192.0.2.1"),
+                query("/?action=allow&network=192.0.2.1"),
             ),
-            block_traffic_control_client_response(&state, query("/?client=192.0.2.1&ttl_sec=9")),
             unblock_traffic_control_client_response(&state, query("/?client=192.0.2.1")),
         ];
         for response in [
@@ -1952,11 +2030,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_routes_change_and_report_traffic_control() {
-        let state = authority(Some(PolicyConfig {
-            dry_run: false,
-            ..Default::default()
-        }))
-        .await;
+        let state = authority(Some(blocking_policy_config())).await;
 
         let status: TrafficControlStatus =
             json(traffic_control_status_response(&state, Ok(()))).await;
@@ -1980,8 +2054,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(DEFAULT_DENY_WARNING), "{body}");
         for advice in [
-            "On a validator, the other nodes that send it requests need allow rules too.",
-            "With `x-forwarded-for`, a request without that header matches no allow rule.",
+            "On a validator this also refuses the other nodes that send it requests.",
+            "With `x-forwarded-for`, allow rules cannot admit them",
         ] {
             assert!(body.contains(advice), "{body}");
         }
@@ -1994,42 +2068,30 @@ mod tests {
 
         let (status, body) = add_traffic_control_access_rule_response(
             &state,
-            query("/?list=allow&client=198.51.100.7"),
+            query("/?action=allow&network=198.51.100.7"),
         );
         assert_eq!(status, StatusCode::OK);
         assert!(
-            body.starts_with("Added 198.51.100.7/32 to the allow rules."),
+            body.starts_with("Added allow 198.51.100.7/32 at the end of the rules."),
             "{body}"
         );
         assert!(body.ends_with(UNTIL_RESTART_NOTE), "{body}");
         let rules: AccessRules = json(traffic_control_access_rules_response(&state)).await;
-        assert_eq!(rules.allow, ["198.51.100.7/32"]);
+        assert_eq!(
+            rules,
+            access_rules(&[(AccessRuleAction::Allow, "198.51.100.7/32")])
+        );
         let (_, body) = remove_traffic_control_access_rule_response(
             &state,
-            query("/?list=allow&client=198.51.100.7"),
+            query("/?action=allow&network=198.51.100.7"),
         );
-        assert!(
-            body.starts_with("Removed 198.51.100.7/32 from the allow rules."),
-            "{body}"
-        );
+        assert!(body.starts_with("Removed allow 198.51.100.7/32."), "{body}");
 
-        let (status, body) = block_traffic_control_client_response(
-            &state,
-            query("/?client=203.0.113.9&ttl_sec=3600"),
-        );
-        assert_eq!(status, StatusCode::OK);
-        assert!(body.starts_with("Blocked 203.0.113.9 for "), "{body}");
-        assert!(!body.contains("Dry run is on"), "{body}");
-        let (_, body) =
-            block_traffic_control_client_response(&state, query("/?client=203.0.113.9&ttl_sec=60"));
-        assert!(
-            body.starts_with("203.0.113.9 keeps the longer block in force: "),
-            "{body}"
-        );
+        block_by_breach(&state, "203.0.113.9");
         let blocklist: BlockedClients =
             json(traffic_control_blocklist_response(&state, query("/"))).await;
         assert_eq!(blocklist.clients.len(), 1);
-        assert_eq!(blocklist.clients[0].reason, BlockReason::Manual);
+        assert_eq!(blocklist.clients[0].reason, BlockReason::Spam);
 
         let (status, body) =
             unblock_traffic_control_client_response(&state, query("/?client=203.0.113.9"));
@@ -2045,32 +2107,34 @@ mod tests {
 
     #[tokio::test]
     async fn the_traffic_control_routes_change_what_the_node_serves() {
-        let state = authority(Some(PolicyConfig {
-            dry_run: false,
-            ..Default::default()
-        }))
-        .await;
+        let state = authority(Some(blocking_policy_config())).await;
         let controller = state.traffic_controller.clone().unwrap();
         let client = "192.0.2.1".parse().unwrap();
         let served = || controller.check(&Some(client), &None).is_ok();
         assert!(served());
 
-        add_traffic_control_access_rule_response(&state, query("/?list=deny&client=192.0.2.0/24"));
+        add_traffic_control_access_rule_response(
+            &state,
+            query("/?action=deny&network=192.0.2.0/24"),
+        );
         assert!(!served());
         remove_traffic_control_access_rule_response(
             &state,
-            query("/?list=deny&client=192.0.2.0/24"),
+            query("/?action=deny&network=192.0.2.0/24"),
         );
         assert!(served());
 
-        block_traffic_control_client_response(&state, query("/?client=192.0.2.1&ttl_sec=60"));
+        block_by_breach(&state, "192.0.2.1");
         assert!(!served());
         // An allow rule lifts the block, so the client stays served without it.
-        add_traffic_control_access_rule_response(&state, query("/?list=allow&client=192.0.2.1"));
+        add_traffic_control_access_rule_response(&state, query("/?action=allow&network=192.0.2.1"));
         assert!(served());
-        remove_traffic_control_access_rule_response(&state, query("/?list=allow&client=192.0.2.1"));
+        remove_traffic_control_access_rule_response(
+            &state,
+            query("/?action=allow&network=192.0.2.1"),
+        );
         assert!(served());
-        block_traffic_control_client_response(&state, query("/?client=192.0.2.1&ttl_sec=60"));
+        block_by_breach(&state, "192.0.2.1");
         assert!(!served());
         unblock_traffic_control_client_response(&state, query("/?client=192.0.2.1"));
         assert!(served());
@@ -2079,22 +2143,6 @@ mod tests {
         assert!(!served());
         traffic_control_response(&state, query("/?default_action=limit")).await;
         assert!(served());
-    }
-
-    #[tokio::test]
-    async fn a_manual_block_under_dry_run_says_the_node_still_serves_the_client() {
-        let state = authority(Some(PolicyConfig {
-            dry_run: true,
-            ..Default::default()
-        }))
-        .await;
-        let (status, body) =
-            block_traffic_control_client_response(&state, query("/?client=203.0.113.9&ttl_sec=60"));
-        assert_eq!(status, StatusCode::OK);
-        assert!(
-            body.contains("Dry run is on, so the node still serves it."),
-            "{body}"
-        );
     }
 
     /// A threshold for a policy that is off answers 400. The answer names the
@@ -2153,75 +2201,11 @@ mod tests {
         );
     }
 
-    /// A manual block or an unblock of a network answers 400, with what a
-    /// manual block takes and how to refuse a network. Other text that is no
-    /// client answers as before. No request changes the blocklist.
-    #[tokio::test]
-    async fn a_manual_block_of_a_network_says_how_to_refuse_a_network() {
-        let state = authority(Some(PolicyConfig {
-            dry_run: false,
-            ..Default::default()
-        }))
-        .await;
-        let network = |client: &str| {
-            format!(
-                "Invalid admin request: {client:?} is a network. A manual block takes one IP \
-                 address, or one IPv6 prefix of 64 bits as the blocklist names it. To refuse a \
-                 network, add a deny rule, or block the network in the host firewall\n"
-            )
-        };
-        let no_client = |client: &str| {
-            format!(
-                "Invalid admin request: {client:?} is not an IP address, nor an IPv6 prefix as the \
-                 blocklist names it\n"
-            )
-        };
-        for (method, uri, answer) in [
-            (
-                "POST",
-                "/traffic-control/blocklist?client=203.0.113.0/24&ttl_sec=60",
-                network("203.0.113.0/24"),
-            ),
-            (
-                "POST",
-                "/traffic-control/blocklist?client=2001:db8:abcd::/48&ttl_sec=60",
-                network("2001:db8:abcd::/48"),
-            ),
-            (
-                "DELETE",
-                "/traffic-control/blocklist?client=203.0.113.0/24",
-                network("203.0.113.0/24"),
-            ),
-            (
-                "POST",
-                "/traffic-control/blocklist?client=not-an-address&ttl_sec=60",
-                no_client("not-an-address"),
-            ),
-            (
-                "DELETE",
-                "/traffic-control/blocklist?client=203.0.113.0/to",
-                no_client("203.0.113.0/to"),
-            ),
-        ] {
-            let (status, body) = send_to_traffic_control_router(&state, method, uri).await;
-            assert_eq!(
-                (status, body.as_str()),
-                (StatusCode::BAD_REQUEST, answer.as_str()),
-                "{method} {uri}"
-            );
-        }
-        let (status, body) =
-            send_to_traffic_control_router(&state, "GET", "/traffic-control/blocklist").await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let blocklist: BlockedClients = serde_json::from_str(&body).unwrap();
-        assert_eq!(blocklist, BlockedClients::default());
-    }
-
     #[tokio::test]
     async fn a_rejected_change_answers_bad_request() {
         let state = authority(Some(PolicyConfig::default())).await;
         let (status, body) =
-            block_traffic_control_client_response(&state, query("/?client=203.0.113.9&ttl_sec=0"));
+            add_traffic_control_access_rule_response(&state, query("/?action=deny&network=no-ip"));
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         let (status, _) = error_response(IotaError::Unknown("failed".to_string()));
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
