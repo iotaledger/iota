@@ -57,9 +57,6 @@ impl GraphQLStore {
 
     /// Fetch the chain parameters a [`LocalVm`](crate::LocalVm) needs.
     ///
-    /// The chain identifier comes from the node, so chain-gated protocol
-    /// features match the real chain.
-    ///
     /// # Errors
     ///
     /// Returns [`VmSdkError::Store`] if a query fails or epoch fields are
