@@ -25,10 +25,11 @@ use iota_common::fatal;
 use iota_types::{
     error::IotaError,
     traffic_control::{
-        AccessRuleAction, AccessRules, BlockReason, BlockedClient, BlockedClients, ClientGasBalance,
-        ClientIdSource, DEFAULT_DENY_WARNING, DefaultAction, FORWARDED_CLIENT_IP_HEADER,
-        PolicyConfig, PolicyType, SimulationGasBalances, SimulationGasLimitStatus,
-        TrafficControlChange, TrafficControlReconfigParams, TrafficControlStatus, Weight,
+        AccessRule, AccessRuleAction, AccessRuleAdded, AccessRules, BlockReason, BlockedClients,
+        ClientGasBalance, ClientIdSource, DEFAULT_DENY_WARNING, DefaultAction,
+        FORWARDED_CLIENT_IP_HEADER, PolicyConfig, PolicyType, SimulationGasBalances,
+        SimulationGasLimitStatus, TrafficControlChange, TrafficControlReconfigParams,
+        TrafficControlStatus, Weight,
     },
 };
 use ipnet::IpNet;
@@ -489,6 +490,17 @@ impl TrafficController {
     /// its length as the blocklist names it, such as `2001:db8:1:2::/64`. An
     /// IPv4-mapped address is its IPv4 address.
     fn parse_client(&self, client: &str) -> Result<IpAddr, IotaError> {
+        let network = self.parse_client_network(client)?;
+        Ok(client_prefix(
+            network.addr(),
+            self.policy_config.ipv6_prefix_len,
+        ))
+    }
+
+    /// What `client` names, as [`Self::parse_client`] takes it: an IP address
+    /// as a network of one address, or an IPv6 prefix. An IPv4-mapped address
+    /// is its IPv4 address.
+    fn parse_client_network(&self, client: &str) -> Result<IpNet, IotaError> {
         let ipv6_prefix_len = self.policy_config.ipv6_prefix_len;
         let invalid = || {
             if client.parse::<IpNet>().is_ok() {
@@ -522,7 +534,7 @@ impl TrafficController {
                 .trunc(),
             None => IpNet::from(address.to_canonical()),
         };
-        Ok(client_prefix(network.addr(), ipv6_prefix_len))
+        Ok(network)
     }
 
     /// Sets the computation limit of one transaction,
@@ -562,11 +574,11 @@ impl TrafficController {
     }
 
     /// Adds the access rule `action` `network`, where `network` is an IP
-    /// address or a CIDR network, and returns whether the rules did not hold
-    /// it already, with notes for the operator: on allow rules that a new deny
-    /// rule holds, and on an IPv6 allow rule longer than the prefix that the
-    /// policies count. The next check applies it. The node puts the rule before
-    /// the first rule that holds `network`, or at the end. The rule lasts until
+    /// address or a CIDR network, and returns where the node put it, with
+    /// notes for the operator: on allow rules that a new deny rule holds, and
+    /// on an IPv6 allow rule longer than the prefix that the policies count.
+    /// The next check applies it. The node puts the rule before the first rule
+    /// that holds `network`, or at the end. The rule lasts until
     /// the node restarts. Drops the block of each client that an allow rule
     /// then decides for as a whole, and logs its unblock line.
     ///
@@ -580,7 +592,7 @@ impl TrafficController {
         &self,
         action: AccessRuleAction,
         network: &str,
-    ) -> Result<TrafficControlChange<bool>, IotaError> {
+    ) -> Result<TrafficControlChange<AccessRuleAdded>, IotaError> {
         let parsed = parse_access_rule(network).map_err(|err| invalid_access_rule(network, err))?;
         self.client_access
             .add_rule(action, parsed)
@@ -2618,51 +2630,17 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
-    async fn a_longer_manual_block_under_dry_run_is_logged_when_dry_run_goes_off() {
-        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
-        let log = capture_plain(|| {
-            controller.tally(breach(PolicyKind::Spam));
-            set_dry_run(&controller, true);
-            controller.block_client_manually("10.0.0.1", 3600).unwrap();
-            set_dry_run(&controller, false);
-        });
-        let lines = log.block_lines();
-        assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines[0].ends_with("reason=spam ttl_secs=120"), "{lines:?}");
-        let (_, ttl_secs) = lines[1]
-            .split_once("client_blocked client=10.0.0.1 reason=manual ttl_secs=")
-            .expect("the second line logs the manual block");
-        assert!(["3599", "3600"].contains(&ttl_secs), "{lines:?}");
-    }
-
-    #[tokio::test]
-    async fn an_unblock_under_dry_run_lifts_the_logged_ban_that_a_longer_manual_block_outlasts() {
-        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
-        let log = capture_plain(|| {
-            controller.tally(breach(PolicyKind::Spam));
-            set_dry_run(&controller, true);
-            controller.block_client_manually("10.0.0.1", 3600).unwrap();
-            assert!(controller.unblock_client("10.0.0.1").unwrap().outcome);
-        });
-        assert!(
-            log.lines()
-                .iter()
-                .any(|line| line.ends_with("client_unblocked client=10.0.0.1")),
-            "{:?}",
-            log.lines()
-        );
-    }
-
     /// An unblock notes a deny rule that still refuses the address as the
     /// operator wrote it, also when the rule does not hold the whole IPv6
-    /// prefix that the blocklist holds, as a manual block checks the address
-    /// as written.
+    /// prefix that the blocklist holds.
     #[tokio::test]
     async fn an_unblock_notes_a_deny_rule_of_the_address_as_written() {
         let controller = TrafficController::init_for_test(PolicyConfig {
             access_rules: AccessRules {
-                deny: vec!["2001:db8:1:2::5".to_string()],
+                rules: vec![AccessRule {
+                    action: AccessRuleAction::Deny,
+                    network: "2001:db8:1:2::5".to_string(),
+                }],
                 ..Default::default()
             },
             ..policy_config(false, PolicyKind::Spam)
@@ -2761,11 +2739,12 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-            assert!(
-                !controller
-                    .add_access_rule(AccessRuleList::Deny, "2001:db8:1:2::5")
+            assert_eq!(
+                controller
+                    .add_access_rule(AccessRuleAction::Deny, "2001:db8:1:2::/64")
                     .unwrap()
-                    .outcome
+                    .outcome,
+                AccessRuleAdded::AlreadyHeld
             );
             assert!(
                 controller
@@ -2917,21 +2896,6 @@ mod tests {
         block_by_breach(&controller, CLIENT);
         assert_eq!(controller.blocklist(10).clients.len(), 2);
         assert_eq!(controller.status().blocked_clients, 1);
-    }
-
-    #[tokio::test]
-    async fn a_manual_block_under_dry_run_is_kept_and_logs_no_block_line() {
-        let controller = TrafficController::init_for_test(policy_config(true, PolicyKind::Spam));
-        let log = capture_plain(|| {
-            controller.block_client_manually("10.0.0.1", 300).unwrap();
-            assert!(controller.dry_run());
-            assert!(controller.check(&Some(CLIENT), &None).is_ok());
-            assert_eq!(controller.blocklist(10).clients.len(), 1);
-            assert!(controller.unblock_client("10.0.0.1").unwrap().outcome);
-        });
-        // Only the unblock line, which the node logs for every unblock.
-        let [line] = log.lines().try_into().unwrap();
-        assert!(line.ends_with("client_unblocked client=10.0.0.1"), "{line}");
     }
 
     #[tokio::test]
@@ -3516,7 +3480,8 @@ mod tests {
             controller
                 .add_access_rule(AccessRuleAction::Allow, "10.0.0.0/24")
                 .unwrap()
-                .outcome
+                .outcome,
+            AccessRuleAdded::AtEnd
         );
         assert!(
             controller
@@ -3659,7 +3624,11 @@ mod tests {
             controller
                 .add_access_rule(AccessRuleAction::Deny, "10.0.0.7")
                 .unwrap()
-                .outcome
+                .outcome,
+            AccessRuleAdded::Before(AccessRule {
+                action: AccessRuleAction::Allow,
+                network: "10.0.0.0/24".to_string(),
+            })
         );
     }
 

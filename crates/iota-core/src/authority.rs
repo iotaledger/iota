@@ -113,7 +113,7 @@ use iota_types::{
         ProtocolConfig, SupportedProtocolVersions, SupportedProtocolVersionsWithHashes,
     },
     traffic_control::{
-        AccessRuleList, AccessRules, BlockedClient, BlockedClients, PolicyConfig,
+        AccessRuleAction, AccessRuleAdded, AccessRules, BlockedClients, PolicyConfig,
         SimulationGasBalances, TrafficControlChange, TrafficControlReconfigParams,
         TrafficControlStatus,
     },
@@ -2743,35 +2743,35 @@ impl AuthorityState {
         Ok(self.traffic_controller_for_admin()?.access_rules())
     }
 
-    /// Adds an access rule to `list`, and returns whether `list` did not hold
-    /// it already, with notes for the operator.
+    /// Adds the access rule `action` `network`, and returns where the node put
+    /// it, with notes for the operator.
     ///
     /// # Errors
     ///
     /// `InvalidAdminRequest` when traffic control is off on this node, when
-    /// `network` is neither an IP address nor a CIDR network, or has host bits
+    /// `network` is neither an IP address nor a CIDR network or has host bits
     /// set, or when the rules hold the same network with the other action.
     pub fn add_traffic_control_access_rule(
         &self,
-        list: AccessRuleList,
-        rule: &str,
-    ) -> IotaResult<TrafficControlChange<bool>> {
+        action: AccessRuleAction,
+        network: &str,
+    ) -> IotaResult<TrafficControlChange<AccessRuleAdded>> {
         self.traffic_controller_for_admin()?
             .add_access_rule(action, network)
     }
 
-    /// Removes an access rule from `list`, and returns whether `list` held it,
-    /// with notes for the operator.
+    /// Removes the access rule `action` `network`, and returns whether the
+    /// rules held it, with notes for the operator.
     ///
     /// # Errors
     ///
     /// `InvalidAdminRequest` when traffic control is off on this node, or when
-    /// `network` is neither an IP address nor a CIDR network, or has host bits
+    /// `network` is neither an IP address nor a CIDR network or has host bits
     /// set.
     pub fn remove_traffic_control_access_rule(
         &self,
-        list: AccessRuleList,
-        rule: &str,
+        action: AccessRuleAction,
+        network: &str,
     ) -> IotaResult<TrafficControlChange<bool>> {
         self.traffic_controller_for_admin()?
             .remove_access_rule(action, network)
