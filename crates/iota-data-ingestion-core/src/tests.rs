@@ -1078,6 +1078,28 @@ mod backfill {
         backfill::source::BackfillSource,
     };
 
+    /// Converts an inclusive range of checkpoints into a Vec in the requested order.
+    fn order_checkpoints(
+        range: RangeInclusive<CheckpointSequenceNumber>,
+        order: IngestionOrder,
+    ) -> Vec<CheckpointSequenceNumber> {
+        let mut checkpoints = range.collect::<Vec<_>>();
+        if order.is_descending() {
+            checkpoints.reverse();
+        }
+        checkpoints
+    }
+
+    /// Runs the backfill and fails the test if it does not end in time.
+    async fn run_with_timeout<W: Worker + 'static>(
+        executor: BackfillExecutor<W>,
+        range: RangeInclusive<CheckpointSequenceNumber>,
+    ) -> IngestionResult<Option<CheckpointSequenceNumber>> {
+        timeout(Duration::from_secs(30), executor.run(range))
+            .await
+            .expect("the backfill did not end in time")
+    }
+
     /// Serves any range.
     struct TestSource;
 
@@ -1088,11 +1110,7 @@ mod backfill {
             range: RangeInclusive<CheckpointSequenceNumber>,
             order: IngestionOrder,
         ) -> IngestionResult<BoxStream<'_, IngestionResult<CheckpointData>>> {
-            let mut sequence_numbers = range.collect::<Vec<_>>();
-            if order.is_descending() {
-                sequence_numbers.reverse();
-            }
-            Ok(futures::stream::iter(sequence_numbers)
+            Ok(futures::stream::iter(order_checkpoints(range, order))
                 .map(|sequence_number| {
                     Ok(mock_checkpoint_data_with_opt(sequence_number, 0, vec![]))
                 })
@@ -1136,11 +1154,9 @@ mod backfill {
     #[tokio::test]
     async fn commits_every_checkpoint_in_the_requested_order(#[case] order: IngestionOrder) {
         let committed = Arc::new(Mutex::new(vec![]));
-        let options = BackfillOptions {
-            order,
-            worker_concurrency: 4,
-            ..Default::default()
-        };
+        let options = BackfillOptions::default()
+            .with_order(order)
+            .with_worker_concurrency(NonZeroUsize::new(4).unwrap());
         let executor = BackfillExecutor::with_source_and_reducer(
             Box::new(TestSource),
             TestWorker,
@@ -1148,15 +1164,9 @@ mod backfill {
             CancellationToken::new(),
             TestReducer(committed.clone()),
         );
-        let last = timeout(Duration::from_secs(30), executor.run(0..=20))
-            .await
-            .expect("the backfill did not finish")
-            .unwrap();
+        let last = run_with_timeout(executor, 0..=20).await.unwrap();
 
-        let mut expected = (0..=20).collect::<Vec<_>>();
-        if order.is_descending() {
-            expected.reverse();
-        }
+        let expected = order_checkpoints(0..=20, order);
         assert_eq!(last, expected.last().copied());
         assert_eq!(*committed.lock().unwrap(), expected);
     }
@@ -1189,36 +1199,28 @@ mod backfill {
         source: impl BackfillSource + 'static,
         worker: W,
     ) -> IngestionResult<Option<CheckpointSequenceNumber>> {
-        let options = BackfillOptions {
-            order,
-            backoff: ExponentialBackoff {
-                initial_interval: Duration::from_millis(1),
-                max_elapsed_time: Some(Duration::from_millis(50)),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let options = BackfillOptions::default()
+            .with_order(order)
+            .with_backoff(short_backoff());
         let executor = BackfillExecutor::with_source(
             Box::new(source),
             worker,
             options,
             CancellationToken::new(),
         );
-        timeout(Duration::from_secs(30), executor.run(0..=20))
-            .await
-            .expect("the backfill did not finish")
+        run_with_timeout(executor, 0..=20).await
     }
 
     #[rstest]
-    #[case::in_the_middle_ascending(
+    #[case::inside_the_range_ascending(
         IngestionOrder::Ascending,
-        10,
-        "worker pool shutdown error: `stopped before checkpoint 10 of 0..=20 was processed`"
+        5,
+        "worker pool shutdown error: `stopped before checkpoint 5 of 0..=20 was processed`"
     )]
-    #[case::in_the_middle_descending(
+    #[case::inside_the_range_descending(
         IngestionOrder::Descending,
-        10,
-        "worker pool shutdown error: `stopped before checkpoint 10 of 0..=20 was processed`"
+        5,
+        "worker pool shutdown error: `stopped before checkpoint 5 of 0..=20 was processed`"
     )]
     #[case::on_the_first_checkpoint_ascending(
         IngestionOrder::Ascending,
@@ -1276,32 +1278,26 @@ mod backfill {
     #[case::ascending(IngestionOrder::Ascending)]
     #[case::descending(IngestionOrder::Descending)]
     #[tokio::test]
-    async fn shuts_down_gracefully_when_the_caller_cancels(#[case] order: IngestionOrder) {
+    async fn finishes_the_checkpoint_in_progress_when_cancelled(#[case] order: IngestionOrder) {
         let token = CancellationToken::new();
         let processed = Arc::new(Mutex::new(vec![]));
         let worker = CancellingWorker {
-            cancel_at: 10,
+            cancel_at: 5,
             token: token.clone(),
             processed: processed.clone(),
         };
-        let options = BackfillOptions {
-            order,
-            ..Default::default()
-        };
+        let options = BackfillOptions::default().with_order(order);
         let executor = BackfillExecutor::with_source(Box::new(TestSource), worker, options, token);
-        let last_processed = timeout(Duration::from_secs(30), executor.run(0..=20))
-            .await
-            .expect("the backfill did not stop")
-            .unwrap();
+        let last_processed = run_with_timeout(executor, 0..=20).await.unwrap();
 
         // With one worker the checkpoint in progress is finished, and none after it is started.
         let expected: Vec<_> = if order.is_descending() {
-            (10..=20).rev().collect()
+            (5..=20).rev().collect()
         } else {
-            (0..=10).collect()
+            (0..=5).collect()
         };
         assert_eq!(*processed.lock().unwrap(), expected);
-        assert_eq!(last_processed, Some(10));
+        assert_eq!(last_processed, Some(5));
     }
 
     #[rstest]
@@ -1322,30 +1318,26 @@ mod backfill {
             .with_order(order)
             .with_worker_concurrency(NonZeroUsize::new(4).unwrap());
         let executor = BackfillExecutor::with_source(Box::new(TestSource), worker, options, token);
-        let last_processed = timeout(Duration::from_secs(30), executor.run(0..=200))
+        let last_processed = run_with_timeout(executor, 0..=200)
             .await
-            .expect("the backfill did not stop")
             .unwrap()
             .expect("some checkpoints are processed before the cancel");
 
         let processed = processed.lock().unwrap();
-        let mut in_order = (0..=200).collect::<Vec<CheckpointSequenceNumber>>();
-        if order.is_descending() {
-            in_order.reverse();
-        }
-        let reported_at = in_order
+        let checkpoints = order_checkpoints(0..=200, order);
+        let reported_at = checkpoints
             .iter()
             .position(|checkpoint| *checkpoint == last_processed)
             .unwrap();
         // Every checkpoint up to the reported one is processed, without a gap.
-        for checkpoint in &in_order[..=reported_at] {
+        for checkpoint in &checkpoints[..=reported_at] {
             assert!(
                 processed.contains(checkpoint),
                 "checkpoint {checkpoint} comes before the reported {last_processed} but was not processed"
             );
         }
         // The run of processed checkpoints ends at the reported one.
-        if let Some(next) = in_order.get(reported_at + 1) {
+        if let Some(next) = checkpoints.get(reported_at + 1) {
             assert!(
                 !processed.contains(next),
                 "checkpoint {next} was processed but the report stopped at {last_processed}"
@@ -1380,11 +1372,7 @@ mod backfill {
             range: RangeInclusive<CheckpointSequenceNumber>,
             order: IngestionOrder,
         ) -> IngestionResult<BoxStream<'_, IngestionResult<CheckpointData>>> {
-            let mut sequence_numbers = range.collect::<Vec<_>>();
-            if order.is_descending() {
-                sequence_numbers.reverse();
-            }
-            let numbers = futures::stream::iter(sequence_numbers);
+            let numbers = futures::stream::iter(order_checkpoints(range, order));
             let is_not_18 =
                 |number: &CheckpointSequenceNumber| futures::future::ready(*number != 18);
             let checkpoint = |number| Ok(mock_checkpoint_data_with_opt(number, 0, vec![]));
@@ -1463,6 +1451,28 @@ mod backfill {
         assert_eq!(err.to_string(), expected_error);
     }
 
+    /// Signals when it has processed the given checkpoint.
+    struct NotifyingWorker {
+        notify_at: CheckpointSequenceNumber,
+        signal: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl Worker for NotifyingWorker {
+        type Message = ();
+        type Error = IngestionError;
+
+        async fn process_checkpoint(
+            &self,
+            checkpoint: Arc<CheckpointData>,
+        ) -> Result<Self::Message, Self::Error> {
+            if checkpoint.checkpoint_summary.sequence_number == self.notify_at {
+                self.signal.notify_one();
+            }
+            Ok(())
+        }
+    }
+
     #[rstest]
     #[case::ascending(IngestionOrder::Ascending, 17)]
     #[case::descending(IngestionOrder::Descending, 19)]
@@ -1472,27 +1482,28 @@ mod backfill {
         #[case] last_before_the_hang: CheckpointSequenceNumber,
     ) {
         let token = CancellationToken::new();
-        let processed = Arc::new(Mutex::new(vec![]));
-        // The store never returns checkpoint 18, so the run has nothing left to do after this
-        // checkpoint and only the cancel can end it.
-        let worker = CancellingWorker {
-            cancel_at: last_before_the_hang,
-            token: token.clone(),
-            processed: processed.clone(),
-        };
-        let options = BackfillOptions {
-            order,
-            ..Default::default()
+        let signal = Arc::new(Notify::new());
+        let worker = NotifyingWorker {
+            notify_at: last_before_the_hang,
+            signal: signal.clone(),
         };
         let executor = BackfillExecutor::with_source(
             Box::new(FaultySource(Fault::Hangs)),
             worker,
-            options,
-            token,
+            BackfillOptions::default().with_order(order),
+            token.clone(),
         );
-        let last_processed = timeout(Duration::from_secs(30), executor.run(0..=20))
+        let mut run = tokio::spawn(executor.run(0..=20));
+        timeout(Duration::from_secs(30), signal.notified())
+            .await
+            .expect("the worker did not reach the last delivered checkpoint");
+        // The store never returns checkpoint 18, so the run has nothing left to do and waits.
+        assert!(timeout(Duration::from_millis(100), &mut run).await.is_err());
+        token.cancel();
+        let last_processed = timeout(Duration::from_secs(30), run)
             .await
             .expect("the backfill did not stop")
+            .expect("the backfill panicked")
             .unwrap();
 
         assert_eq!(last_processed, Some(last_before_the_hang));
@@ -1518,15 +1529,9 @@ mod backfill {
     ) {
         // The pool reports a checkpoint only after its commit, so no checkpoint counts as
         // processed here.
-        let options = BackfillOptions {
-            order,
-            backoff: ExponentialBackoff {
-                initial_interval: Duration::from_millis(1),
-                max_elapsed_time: Some(Duration::from_millis(50)),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let options = BackfillOptions::default()
+            .with_order(order)
+            .with_backoff(short_backoff());
         let executor = BackfillExecutor::with_source_and_reducer(
             Box::new(TestSource),
             TestWorker,
@@ -1534,10 +1539,7 @@ mod backfill {
             CancellationToken::new(),
             FailingReducer,
         );
-        let err = timeout(Duration::from_secs(30), executor.run(0..=20))
-            .await
-            .expect("the backfill did not finish")
-            .unwrap_err();
+        let err = run_with_timeout(executor, 0..=20).await.unwrap_err();
         assert_eq!(
             err.to_string(),
             format!(
@@ -1586,10 +1588,7 @@ mod backfill {
             BackfillOptions::default().with_order(order),
             token,
         );
-        let last_processed = timeout(Duration::from_secs(30), executor.run(0..=20))
-            .await
-            .expect("the backfill did not stop")
-            .unwrap();
+        let last_processed = run_with_timeout(executor, 0..=20).await.unwrap();
         assert_eq!(last_processed, None);
     }
 
@@ -1634,23 +1633,19 @@ mod backfill {
             range: RangeInclusive<CheckpointSequenceNumber>,
             order: IngestionOrder,
         ) -> IngestionResult<BoxStream<'_, IngestionResult<CheckpointData>>> {
-            let mut sequence_numbers = range.collect::<Vec<_>>();
-            if order.is_descending() {
-                sequence_numbers.reverse();
-            }
+            let sequence_numbers = order_checkpoints(range, order);
             // One mock is built and copied, since building thousands of them takes seconds.
             let mock = mock_checkpoint_data_with_opt(0, 0, vec![]);
             Ok(futures::stream::iter(sequence_numbers)
                 .map(move |sequence_number| {
                     let limit = MAX_CHECKPOINTS_IN_PROGRESS as u64;
-                    let returned = self.returned.load(Ordering::SeqCst);
+                    let returned = self.returned.fetch_add(1, Ordering::SeqCst);
                     let in_progress = returned - self.processed.load(Ordering::SeqCst);
                     if in_progress >= limit {
                         return Err(IngestionError::HistoryRead(format!(
                             "asked for a checkpoint while {in_progress} are in progress"
                         )));
                     }
-                    self.returned.store(returned + 1, Ordering::SeqCst);
                     if returned + 1 == limit {
                         self.limit_reached.notify_one();
                     }
@@ -1756,10 +1751,7 @@ mod backfill {
             TestReducer(committed.clone()),
         )
         .unwrap();
-        let last = timeout(Duration::from_secs(30), executor.run(range))
-            .await
-            .expect("the backfill did not finish")
-            .unwrap();
+        let last = run_with_timeout(executor, range).await.unwrap();
 
         assert_eq!(last, expected.last().copied());
         assert_eq!(*committed.lock().unwrap(), expected);
@@ -1783,10 +1775,7 @@ mod backfill {
             CancellationToken::new(),
         )
         .unwrap();
-        let err = timeout(Duration::from_secs(30), executor.run(0..=4))
-            .await
-            .expect("the backfill did not finish")
-            .unwrap_err();
+        let err = run_with_timeout(executor, 0..=4).await.unwrap_err();
         assert_eq!(
             err.to_string(),
             "reading historical data failed: `checkpoints 0..=4 are not all stored, the historical store holds 0..4`"
