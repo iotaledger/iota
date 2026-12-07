@@ -16,6 +16,7 @@ use std::{
 use anyhow::bail;
 use fastcrypto::{encoding::Base64, hash::HashFunction};
 use iota_protocol_config::ProtocolConfig;
+use iota_sdk_move_types::iota_framework::public_key::PublicKey as MovePublicKey;
 use iota_sdk_types::{
     AccountClaimKind, Address, Argument, CanceledTransaction, CertificateDigest, Command,
     ConsensusCommitDigest, ConsensusCommitPrologueV1, ConsensusDeterminedVersionAssignments,
@@ -45,7 +46,6 @@ use crate::{
     message_envelope::{Envelope, Message, TrustedEnvelope, VerifiedEnvelope},
     messages_checkpoint::CheckpointTimestamp,
     move_authenticator::MoveAuthenticatorExt,
-    move_public_key::MovePublicKey,
     object::Object,
     programmable_transaction_builder::ProgrammableTransactionBuilder,
     signature::VerifyParams,
@@ -81,6 +81,10 @@ mod messages_tests;
 #[path = "unit_tests/claim_account_validity_tests.rs"]
 mod claim_account_validity_tests;
 
+#[cfg(test)]
+#[path = "unit_tests/claim_account_public_key_tests.rs"]
+mod claim_account_public_key_tests;
+
 /// Type alias for the SDK's `Input` type, used as transaction call arguments.
 pub type CallArg = Input;
 
@@ -99,8 +103,9 @@ fn input_object_version_validity_check(version: Version) -> UserInputResult {
     Ok(())
 }
 
-/// Rejects an identifier that move-core rejects. The SDK `Identifier` also
-/// accepts `<SELF>`, which no module or type can be named.
+/// Rejects an identifier that move-core rejects. An SDK `Identifier` built
+/// without validation can hold one: the SDK does not validate the module name
+/// of a `MoveCall` that it decodes from BCS.
 pub fn move_core_identifier_validity_check(identifier: &Identifier) -> UserInputResult {
     fp_ensure!(
         move_core_types::identifier::Identifier::is_valid(identifier.as_str()),
@@ -1204,9 +1209,11 @@ impl TransactionKindExt for TransactionKind {
                             },
                         )?;
                     }
-                    _ => unimplemented!(
-                        "a new AccountClaimKind enum variant was added and needs to be handled"
-                    ),
+                    _ => {
+                        return Err(UserInputError::Unsupported(
+                            "unsupported claim account kind".to_string(),
+                        ));
+                    }
                 }
             }
             _ => unimplemented!(
@@ -2937,7 +2944,9 @@ fn check_claimed_key_derives_sender(data: &Transaction) -> UserInputResult {
     let smart = match &claim.kind {
         AccountClaimKind::SmartAccount(smart) => smart,
         _ => {
-            unimplemented!("a new AccountClaimKind enum variant was added and needs to be handled")
+            return Err(UserInputError::Unsupported(
+                "unsupported claim account kind".to_string(),
+            ));
         }
     };
 
@@ -2953,11 +2962,12 @@ fn check_claimed_key_derives_sender(data: &Transaction) -> UserInputResult {
                 error: format!("invalid claimed public key: {error}"),
             }
         })?;
-    let derived = public_key
-        .address()
-        .map_err(|error| UserInputError::IncorrectUserSignature {
-            error: format!("invalid claimed public key: {error}"),
-        })?;
+    let derived =
+        public_key
+            .derive_address()
+            .map_err(|error| UserInputError::IncorrectUserSignature {
+                error: format!("invalid claimed public key: {error}"),
+            })?;
     fp_ensure!(
         derived == data.sender(),
         UserInputError::IncorrectUserSignature {
@@ -2996,29 +3006,36 @@ pub fn claim_account_min_gas_budget(
 /// [`claim_account_min_gas_budget`] of `data` at its own gas price and key
 /// size. `None` for every transaction kind other than `ClaimAccount`, and when
 /// the claim kind is disabled.
+///
+/// # Errors
+///
+/// [`UserInputError::Unsupported`] for an `AccountClaimKind` this node does
+/// not know.
 pub(crate) fn claim_account_min_gas_budget_of_transaction(
     data: &Transaction,
     config: &ProtocolConfig,
-) -> Option<u64> {
+) -> UserInputResult<Option<u64>> {
     if !config.enable_claim_account_transaction() {
-        return None;
+        return Ok(None);
     }
     let TransactionKind::ClaimAccount(claim) = data.kind() else {
-        return None;
+        return Ok(None);
     };
     let smart = match &claim.kind {
         AccountClaimKind::SmartAccount(smart) => smart,
         _ => {
-            unimplemented!("a new AccountClaimKind enum variant was added and needs to be handled")
+            return Err(UserInputError::Unsupported(
+                "unsupported claim account kind".to_string(),
+            ));
         }
     };
     // The cost scales with the declared gas price and the key bytes the claim
     // stores, so the floor does too.
-    Some(claim_account_min_gas_budget(
+    Ok(Some(claim_account_min_gas_budget(
         config,
         data.gas_price(),
         smart.public_key_raw_bytes.len() as u64,
-    ))
+    )))
 }
 
 /// Requires a `ClaimAccount`'s gas budget to cover the claim pipeline at the
@@ -3028,11 +3045,16 @@ pub(crate) fn claim_account_min_gas_budget_of_transaction(
 ///
 /// Reads the gas price and the gas budget, so a simulation can only run it
 /// once it has filled in the ones its caller left unset.
+///
+/// # Errors
+///
+/// - [`UserInputError::GasBudgetTooLow`] when the budget does not cover the claim.
+/// - [`UserInputError::Unsupported`] for an `AccountClaimKind` this node does not know.
 pub fn check_claim_account_gas_budget(
     data: &Transaction,
     config: &ProtocolConfig,
 ) -> UserInputResult {
-    let Some(min_budget) = claim_account_min_gas_budget_of_transaction(data, config) else {
+    let Some(min_budget) = claim_account_min_gas_budget_of_transaction(data, config)? else {
         return Ok(());
     };
     fp_ensure!(

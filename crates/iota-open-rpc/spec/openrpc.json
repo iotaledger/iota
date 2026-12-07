@@ -12,7 +12,7 @@
       "name": "Apache-2.0",
       "url": "https://raw.githubusercontent.com/iotaledger/iota/main/LICENSE"
     },
-    "version": "1.38.0-alpha"
+    "version": "1.39.0-alpha"
   },
   "methods": [
     {
@@ -1338,7 +1338,7 @@
                 "disallow_self_identifier": true,
                 "disallow_self_identifier_in_transactions": true,
                 "enable_builtin_move_authenticators": true,
-                "enable_claim_account_transaction": false,
+                "enable_claim_account_transaction": true,
                 "enable_group_ops_native_function_msm": true,
                 "enable_move_authentication": true,
                 "enable_move_authentication_for_sponsor": true,
@@ -1353,6 +1353,7 @@
                 "max_ptb_value_size_v2": true,
                 "metadata_in_module_bytes": true,
                 "meter_instantiation_loops": true,
+                "meter_packages_of_attested_transactions": true,
                 "minimize_child_object_mutations": true,
                 "move_authenticator_type_arg_packages_as_inputs": true,
                 "move_native_tx_context": true,
@@ -1368,6 +1369,7 @@
                 "pre_consensus_sponsor_only_move_authentication": false,
                 "protocol_defined_base_fee": true,
                 "publish_package_metadata": true,
+                "refuted_attestation_charges_nobody": true,
                 "reject_immutable_account_creation": true,
                 "reject_immutable_account_objects": true,
                 "reject_partially_signed_mixed_ed25519_multisig": true,
@@ -1376,10 +1378,12 @@
                 "report_move_authentication_error": true,
                 "rethrow_serialization_type_layout_errors": true,
                 "secp256r1_ecrecover_checks_x_below_p": true,
+                "secp256r1_strict_public_keys": true,
                 "select_committee_from_eligible_validators": true,
                 "select_committee_supporting_next_epoch_version": true,
                 "separate_gas_price_feedback_mechanism_for_randomness": true,
                 "track_non_committee_eligible_validators": true,
+                "type_layout_cache_v2": true,
                 "uncompressed_g1_group_elements": true,
                 "validate_identifier_inputs": true,
                 "validate_input_object_versions": true,
@@ -1452,14 +1456,21 @@
                 "bcs_per_byte_serialized_cost": {
                   "u64": "2"
                 },
+                "bcs_per_input_abstract_unit_cost": {
+                  "u64": "20"
+                },
                 "binary_address_identifiers": {
                   "u16": "100"
                 },
                 "binary_constant_pool": {
                   "u16": "4000"
                 },
-                "binary_enum_def_instantiations": null,
-                "binary_enum_defs": null,
+                "binary_enum_def_instantiations": {
+                  "u16": "100"
+                },
+                "binary_enum_defs": {
+                  "u16": "200"
+                },
                 "binary_field_handles": {
                   "u16": "500"
                 },
@@ -1528,13 +1539,20 @@
                 "checkpoint_summary_version_specific_data": {
                   "u64": "2"
                 },
-                "claim_account_max_computation_units": null,
-                "claim_account_storage_bytes_bound": null,
+                "claim_account_max_computation_units": {
+                  "u64": "5000"
+                },
+                "claim_account_storage_bytes_bound": {
+                  "u64": "2000"
+                },
                 "config_read_setting_impl_cost_base": {
                   "u64": "100"
                 },
                 "config_read_setting_impl_cost_per_byte": {
                   "u64": "40"
+                },
+                "consensus_absent_rounds_min_gap": {
+                  "u64": "60"
                 },
                 "consensus_bad_nodes_stake_threshold": {
                   "u64": "20"
@@ -1976,6 +1994,12 @@
                 "max_generic_instantiation_length": {
                   "u64": "32"
                 },
+                "max_generic_instantiation_type_nodes_per_function": {
+                  "u64": "10000"
+                },
+                "max_generic_instantiation_type_nodes_per_module": {
+                  "u64": "500000"
+                },
                 "max_input_objects": {
                   "u64": "2048"
                 },
@@ -2157,6 +2181,9 @@
                 "object_record_new_uid_cost_base": {
                   "u64": "52"
                 },
+                "object_runtime_max_loaded_child_value_size": {
+                  "u64": "5000000"
+                },
                 "object_runtime_max_num_cached_objects": {
                   "u64": "1000"
                 },
@@ -2188,7 +2215,22 @@
                   "u64": "341"
                 },
                 "public_key_verify_builtin_authenticator_signature_impl_cost_base": {
-                  "u64": "0"
+                  "u64": "500"
+                },
+                "public_key_verify_builtin_authenticator_signature_impl_cost_per_byte": {
+                  "u64": "1"
+                },
+                "public_key_verify_builtin_authenticator_signature_impl_ed25519_cost": {
+                  "u64": "2600"
+                },
+                "public_key_verify_builtin_authenticator_signature_impl_passkey_cost": {
+                  "u64": "5000"
+                },
+                "public_key_verify_builtin_authenticator_signature_impl_secp256k1_cost": {
+                  "u64": "2100"
+                },
+                "public_key_verify_builtin_authenticator_signature_impl_secp256r1_cost": {
+                  "u64": "4900"
                 },
                 "public_key_verify_personal_message_signature_impl_cost_base": {
                   "u64": "4225"
@@ -2218,7 +2260,7 @@
                   "u64": "10000"
                 },
                 "scorer_version": {
-                  "u16": "2"
+                  "u16": "3"
                 },
                 "smart_account_builtin_authenticator_key_proof_message_cost_base": {
                   "u64": "52"
@@ -4585,6 +4627,48 @@
           }
         }
       ]
+    },
+    {
+      "name": "iotax_getSmartAccounts",
+      "tags": [
+        {
+          "name": "Extended API"
+        }
+      ],
+      "description": "Return the ids of the `SmartAccount` objects that have the public key with the given `key_id` attached.",
+      "params": [
+        {
+          "name": "key_id",
+          "description": "The hash of the public key: blake2b256(scheme flag || raw public key bytes).",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/Base58"
+          }
+        },
+        {
+          "name": "cursor",
+          "description": "An optional paging cursor. If provided, the query will start from the next item after the specified cursor. Default to start from the first item if not specified.",
+          "schema": {
+            "$ref": "#/components/schemas/ObjectID"
+          }
+        },
+        {
+          "name": "limit",
+          "description": "Maximum item returned per page, default to [QUERY_MAX_RESULT_LIMIT] if not specified.",
+          "schema": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          }
+        }
+      ],
+      "result": {
+        "name": "Page<ObjectIdSchema,ObjectIdSchema>",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/Page_for_ObjectID_and_ObjectID"
+        }
+      }
     },
     {
       "name": "iotax_getStakes",
@@ -11022,6 +11106,42 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/OwnedObjectCursor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "oldestAvailableCheckpoint": {
+            "description": "The oldest checkpoint this response can contain data from.\n\nAnything before it has been pruned and may be missing from the response.\n\nAbsent for methods that do not return historical data, and for servers that do not report it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "Page_for_ObjectID_and_ObjectID": {
+        "description": "`next_cursor` points to the last item in the page; Reading with `next_cursor` will start from the next item after `next_cursor` if `next_cursor` is `Some`, otherwise it will start from the first item.",
+        "type": "object",
+        "required": [
+          "data",
+          "hasNextPage"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ObjectID"
+            }
+          },
+          "hasNextPage": {
+            "type": "boolean"
+          },
+          "nextCursor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ObjectID"
               },
               {
                 "type": "null"

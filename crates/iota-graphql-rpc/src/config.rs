@@ -161,6 +161,9 @@ pub struct Limits {
     pub max_query_nodes: u32,
     /// Maximum number of output nodes allowed in the response.
     pub max_output_nodes: u32,
+    /// Maximum number of introspection fields and list items allowed in the
+    /// response.
+    pub max_introspection_output_nodes: u32,
     /// Maximum size in bytes allowed for the `txBytes` and `signatures` fields
     /// of a GraphQL mutation request in the `executeTransactionBlock` node,
     /// and for the `txBytes` of a `dryRunTransactionBlock` node.
@@ -191,10 +194,13 @@ pub struct Limits {
     pub max_type_argument_depth: u32,
     /// Maximum number of type parameters a type can have.
     pub max_type_argument_width: u32,
-    /// Maximum size of a fully qualified type.
+    /// Maximum number of datatypes processed and nodes in each type tag during resolution.
     pub max_type_nodes: u32,
     /// Maximum deph of a move value.
     pub max_move_value_depth: u32,
+    /// Maximum cumulative number of layout and type-tag nodes constructed or
+    /// copied.
+    pub max_type_resolution_work: u32,
     /// Maximum number of transaction ids that can be passed to a
     /// `TransactionBlockFilter` or to `transactions_by_digests`.
     pub max_transaction_ids: u32,
@@ -345,6 +351,15 @@ impl ServiceConfig {
         try_into_int(self.limits.max_output_nodes).extend()
     }
 
+    /// The maximum number of introspection fields and list items in a GraphQL
+    /// response.
+    ///
+    /// The service counts each field and each list item of `__schema` and
+    /// `__type` as it resolves them, and fails the request above this limit.
+    pub async fn max_introspection_output_nodes(&self) -> Result<i32> {
+        try_into_int(self.limits.max_introspection_output_nodes).extend()
+    }
+
     /// Maximum estimated cost of a database query used to serve a GraphQL
     /// request.  This is measured in the same units that the database uses
     /// in EXPLAIN queries.
@@ -411,8 +426,8 @@ impl ServiceConfig {
         try_into_int(self.limits.max_type_argument_width).extend()
     }
 
-    /// Maximum number of structs that need to be processed when calculating the
-    /// layout of a single Move Type.
+    /// Maximum number of datatypes processed and nodes in each type tag during
+    /// resolution.
     async fn max_type_nodes(&self) -> Result<i32> {
         try_into_int(self.limits.max_type_nodes).extend()
     }
@@ -421,6 +436,12 @@ impl ServiceConfig {
     /// a single Move Type.
     async fn max_move_value_depth(&self) -> Result<i32> {
         try_into_int(self.limits.max_move_value_depth).extend()
+    }
+
+    /// Maximum cumulative number of layout and type-tag nodes constructed or
+    /// copied.
+    async fn max_type_resolution_work(&self) -> Result<i32> {
+        try_into_int(self.limits.max_type_resolution_work).extend()
     }
 
     /// Maximum number of transaction ids that can be passed to a
@@ -520,6 +541,7 @@ impl Limits {
             max_type_argument_width: self.max_type_argument_width as usize,
             max_type_nodes: self.max_type_nodes as usize,
             max_move_value_depth: self.max_move_value_depth as usize,
+            max_type_resolution_work: self.max_type_resolution_work as usize,
         }
     }
 }
@@ -575,6 +597,7 @@ impl Default for Limits {
             max_query_depth: 20,
             max_query_nodes: 300,
             max_output_nodes: 100_000,
+            max_introspection_output_nodes: 25_000,
             max_query_payload_size: 5_000,
             max_db_query_cost: 20_000,
             default_page_size: DEFAULT_PAGE_SIZE,
@@ -594,6 +617,8 @@ impl Default for Limits {
             max_type_nodes: 256,
             // <https://github.com/iotaledger/iota/blob/4b934f87acae862cecbcbefb3da34cabb79805aa/crates/iota-protocol-config/src/lib.rs#L1988>
             max_move_value_depth: 128,
+            max_type_resolution_work: iota_package_resolver::DEFAULT_MAX_TYPE_RESOLUTION_WORK
+                as u32,
             // Filter-specific limits, such as the number of transaction ids that can be specified
             // for the `TransactionBlockFilter`.
             max_transaction_ids: 1000,
@@ -657,6 +682,7 @@ mod tests {
                 max-query-depth = 100
                 max-query-nodes = 300
                 max-output-nodes = 200000
+                max-introspection-output-nodes = 50000
                 max-tx-payload-size = 174763
                 max-query-payload-size = 2000
                 max-db-query-cost = 50
@@ -668,6 +694,7 @@ mod tests {
                 max-type-argument-width = 64
                 max-type-nodes = 128
                 max-move-value-depth = 256
+                max-type-resolution-work = 5000
                 max-transaction-ids = 11
                 max-subscription-recovery-checkpoints = 500
                 max-active-subscriptions = 20
@@ -680,6 +707,7 @@ mod tests {
                 max_query_depth: 100,
                 max_query_nodes: 300,
                 max_output_nodes: 200000,
+                max_introspection_output_nodes: 50000,
                 max_tx_payload_size: 174763,
                 max_query_payload_size: 2000,
                 max_db_query_cost: 50,
@@ -691,6 +719,7 @@ mod tests {
                 max_type_argument_width: 64,
                 max_type_nodes: 128,
                 max_move_value_depth: 256,
+                max_type_resolution_work: 5000,
                 max_transaction_ids: 11,
                 max_subscription_recovery_checkpoints: NonZeroU32::new(500).unwrap(),
                 max_active_subscriptions: NonZeroU32::new(20).unwrap(),
@@ -746,6 +775,7 @@ mod tests {
                 max-query-depth = 42
                 max-query-nodes = 320
                 max-output-nodes = 200000
+                max-introspection-output-nodes = 40000
                 max-tx-payload-size = 181017
                 max-query-payload-size = 200
                 max-db-query-cost = 20
@@ -757,6 +787,7 @@ mod tests {
                 max-type-argument-width = 64
                 max-type-nodes = 128
                 max-move-value-depth = 256
+                max-type-resolution-work = 4200
                 max-transaction-ids = 42
                 max-subscription-recovery-checkpoints = 4200
                 max-active-subscriptions = 42
@@ -772,6 +803,7 @@ mod tests {
                 max_query_depth: 42,
                 max_query_nodes: 320,
                 max_output_nodes: 200000,
+                max_introspection_output_nodes: 40000,
                 max_tx_payload_size: 181017,
                 max_query_payload_size: 200,
                 max_db_query_cost: 20,
@@ -783,6 +815,7 @@ mod tests {
                 max_type_argument_width: 64,
                 max_type_nodes: 128,
                 max_move_value_depth: 256,
+                max_type_resolution_work: 4200,
                 max_transaction_ids: 42,
                 max_subscription_recovery_checkpoints: NonZeroU32::new(4200).unwrap(),
                 max_active_subscriptions: NonZeroU32::new(42).unwrap(),

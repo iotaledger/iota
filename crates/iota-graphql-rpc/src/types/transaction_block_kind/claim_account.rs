@@ -1,13 +1,13 @@
 // Copyright (c) 2026 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use async_graphql::{Object, SimpleObject, Union};
+use async_graphql::{ErrorExtensions, Object, Result, SimpleObject, Union};
 use iota_sdk_types::{
     AccountClaimKind as NativeAccountClaimKind,
     ClaimAccountTransaction as NativeClaimAccountTransaction,
 };
 
-use crate::types::base64::Base64;
+use crate::{error::Error, types::base64::Base64};
 
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct ClaimAccountTransaction {
@@ -18,17 +18,15 @@ pub(crate) struct ClaimAccountTransaction {
 #[Object]
 impl ClaimAccountTransaction {
     /// The type of account created by the claim.
-    async fn kind(&self) -> AccountClaimKind {
+    async fn kind(&self) -> Result<AccountClaimKind> {
         match &self.native.kind {
             NativeAccountClaimKind::SmartAccount(smart) => {
-                AccountClaimKind::SmartAccount(SmartAccountClaim {
+                Ok(AccountClaimKind::SmartAccount(SmartAccountClaim {
                     public_key_scheme: smart.public_key_scheme,
                     public_key_raw_bytes: Base64::from(smart.public_key_raw_bytes.as_slice()),
-                })
+                }))
             }
-            _ => unimplemented!(
-                "a new AccountClaimKind enum variant was added and needs to be handled"
-            ),
+            _ => Err(Error::Internal("unknown AccountClaimKind variant".to_string()).extend()),
         }
     }
 }

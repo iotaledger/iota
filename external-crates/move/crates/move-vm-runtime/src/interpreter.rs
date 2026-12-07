@@ -986,9 +986,8 @@ impl Frame {
                 interpreter.operand_stack.push(Value::bool(false))?;
             }
             Bytecode::CopyLoc(idx) => {
-                // TODO(Gas): We should charge gas before copying the value.
+                gas_meter.charge_copy_loc(locals.copy_loc_view(*idx as usize)?)?;
                 let local = locals.copy_loc(*idx as usize)?;
-                gas_meter.charge_copy_loc(&local)?;
                 interpreter.operand_stack.push(local)?;
             }
             Bytecode::MoveLoc(idx) => {

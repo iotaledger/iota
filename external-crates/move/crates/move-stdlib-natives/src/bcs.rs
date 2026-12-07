@@ -7,7 +7,7 @@ use std::{collections::VecDeque, sync::Arc};
 
 use move_binary_format::errors::PartialVMResult;
 use move_core_types::{
-    gas_algebra::{InternalGas, InternalGasPerByte, NumBytes},
+    gas_algebra::{InternalGas, InternalGasPerAbstractMemoryUnit, InternalGasPerByte, NumBytes},
     vm_status::sub_status::NFE_BCS_SERIALIZATION_FAILURE,
 };
 use move_vm_runtime::{
@@ -19,6 +19,7 @@ use move_vm_types::{
     natives::function::NativeResult,
     pop_arg,
     values::{Value, values_impl::Reference},
+    views::ValueView,
 };
 use smallvec::smallvec;
 
@@ -26,16 +27,16 @@ use crate::helpers::make_module_natives;
 /// ****************************************************************************
 /// native fun to_bytes
 ///
-///   gas cost: size_of(val_type) * input_unit_cost +        | get type layout
-///             size_of(val) * input_unit_cost +             | serialize value
-///             max(size_of(output), 1) * output_unit_cost
+///   gas cost: size_of(input) * per_input_abstract_unit +
+///             max(size_of(output), legacy_min_output_size) * per_byte_serialized
 ///
-/// If any of the first two steps fails, a partial cost + an
-/// additional failure_cost will be charged.
+/// If getting the type layout or serializing the value fails, `failure` is
+/// charged on top of what was charged so far.
 ///
 /// ****************************************************************************
 #[derive(Debug, Clone)]
 pub struct ToBytesGasParameters {
+    pub per_input_abstract_unit: Option<InternalGasPerAbstractMemoryUnit>,
     pub per_byte_serialized: InternalGasPerByte,
     pub legacy_min_output_size: NumBytes,
     pub failure: InternalGas,
@@ -71,9 +72,13 @@ fn native_to_bytes(
             ));
         }
     };
+    if let Some(per_input_abstract_unit) = gas_params.per_input_abstract_unit {
+        let size = ref_to_val.abstract_memory_size(true);
+        native_charge_gas_early_exit!(context, per_input_abstract_unit * size);
+    }
+
     // serialize value
-    let val = ref_to_val.read_ref()?;
-    let serialized_value = match val.simple_serialize(&layout) {
+    let serialized_value = match ref_to_val.simple_serialize(&layout)? {
         Some(serialized_value) => serialized_value,
         None => {
             // If we run out of gas when charging for failure, we don't want the

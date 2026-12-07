@@ -4,10 +4,10 @@
 
 use std::str::FromStr;
 
-use iota_protocol_config::ProtocolConfig;
+use iota_protocol_config::{OverrideGuard, ProtocolConfig};
 use iota_sdk_types::{
-    Command, ExecutionError, ExecutionStatus, ObjectId, TransactionEffects, TypeArgumentError,
-    TypeTag,
+    Address, Command, ExecutionError, ExecutionStatus, Identifier, ObjectId, StructTag,
+    TransactionEffects, TypeArgumentError, TypeTag,
 };
 use iota_types::{
     crypto::{AccountPrivateKey, get_key_pair},
@@ -426,10 +426,7 @@ async fn test_nested_type_param_different_package() {
 #[tokio::test]
 #[cfg_attr(msim, ignore)]
 async fn test_self_type_name_in_move_call_type_argument() {
-    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-        config.set_disallow_self_identifier_in_transactions_for_testing(false);
-        config
-    });
+    let _guard = self_identifier_checks_off();
     let effects = call_move_with_self_type_argument().await.unwrap();
 
     assert_eq!(effects.status(), &type_not_found_failure());
@@ -446,10 +443,7 @@ async fn test_self_type_name_in_move_call_type_argument_rejected_at_signing() {
 #[tokio::test]
 #[cfg_attr(msim, ignore)]
 async fn test_self_type_name_in_make_move_vec_type() {
-    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-        config.set_disallow_self_identifier_in_transactions_for_testing(false);
-        config
-    });
+    let _guard = self_identifier_checks_off();
     let effects = make_move_vec_with_self_type().await.unwrap();
 
     assert_eq!(effects.status(), &type_not_found_failure());
@@ -515,10 +509,25 @@ fn assert_self_identifier_rejected(error: IotaError) {
     );
 }
 
-/// `0x2::iota::<SELF>`: the SDK accepts `<SELF>` as an identifier, move-core
-/// rejects it.
+/// `0x2::iota::<SELF>`, built without validation: neither the SDK nor
+/// move-core accepts `<SELF>` as an identifier.
 fn self_type_tag() -> TypeTag {
-    TypeTag::from_str("0x2::iota::<SELF>").unwrap()
+    TypeTag::Struct(Box::new(StructTag::new(
+        Address::FRAMEWORK,
+        Identifier::from_static("iota"),
+        Identifier::new_unchecked("<SELF>"),
+        vec![],
+    )))
+}
+
+/// Turns off both checks that reject `<SELF>` at signing, so that a
+/// transaction carrying it reaches execution.
+fn self_identifier_checks_off() -> OverrideGuard {
+    ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_validate_identifier_inputs_for_testing(false);
+        config.set_disallow_self_identifier_in_transactions_for_testing(false);
+        config
+    })
 }
 
 /// The status of a transaction whose first command fails to load its first

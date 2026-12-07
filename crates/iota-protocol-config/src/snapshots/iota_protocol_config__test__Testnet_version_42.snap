@@ -40,12 +40,14 @@ feature_flags:
   enable_move_authentication_for_sponsor: true
   pass_validator_scores_to_advance_epoch: true
   calculate_validator_scores: true
+  adjust_rewards_by_score: true
   consensus_fast_commit_sync: true
   consensus_block_restrictions: true
   move_native_tx_context: true
   additional_borrow_checks: true
   consensus_starfish_speed: true
   always_advance_dkg_to_resolution: true
+  enable_pcool_flow: true
   pcool_skip_immutable_object_locks: true
   pcool_verifier_limits_from_protocol_config: true
   validator_metadata_verify_v2: true
@@ -73,8 +75,13 @@ feature_flags:
   deprecate_global_storage_ops: true
   meter_instantiation_loops: true
   move_authenticator_type_arg_packages_as_inputs: true
+  enable_validator_attestation: true
   consensus_commit_transactions_once_traversed: true
   secp256r1_ecrecover_checks_x_below_p: true
+  refuted_attestation_charges_nobody: true
+  secp256r1_strict_public_keys: true
+  meter_packages_of_attested_transactions: true
+  type_layout_cache_v2: true
 max_tx_size_bytes: 131072
 max_input_objects: 2048
 max_size_written_objects: 5000000
@@ -105,11 +112,13 @@ binary_function_defs: 1000
 binary_field_handles: 500
 binary_field_instantiations: 250
 binary_friend_decls: 100
+binary_enum_defs: 200
+binary_enum_def_instantiations: 100
 max_move_object_size: 256000
 max_move_package_size: 102400
 max_publish_or_upgrade_per_ptb: 5
 max_tx_gas: 50000000000
-max_auth_gas: 20000
+max_auth_gas: 1000000
 max_gas_price: 100000
 max_gas_computation_bucket: 5000000
 gas_rounding_step: 1000
@@ -356,12 +365,16 @@ consensus_max_num_transactions_in_block: 512
 max_deferral_rounds_for_congestion_control: 10
 min_checkpoint_interval_ms: 200
 checkpoint_rate_window_size: 20
-checkpoint_summary_version_specific_data: 1
+checkpoint_summary_version_specific_data: 2
+attestation_max_refuted_units_squared: 100000000
+attestation_freshness_window_commits: 12000
 max_soft_bundle_size: 5
 max_accumulated_txn_cost_per_object_in_mysticeti_commit: 10
 max_committee_members_count: 100
+deny_rule_update_max_entries_per_tx: 1000
 consensus_gc_depth: 60
 max_congestion_limit_overshoot_per_commit: 100
+pcool_deterministic_validation_horizon_distance: 4
 scorer_version: 1
 auth_context_digest_cost_base: 30
 auth_context_tx_data_bytes_cost_base: 30
@@ -380,6 +393,12 @@ validator_low_stake_threshold: 5500000000000000
 validator_very_low_stake_threshold: 5000000000000000
 validator_low_stake_grace_period: 7
 max_move_system_package_size: 204800
+public_key_verify_builtin_authenticator_signature_impl_cost_base: 500
+public_key_verify_builtin_authenticator_signature_impl_cost_per_byte: 1
+public_key_verify_builtin_authenticator_signature_impl_ed25519_cost: 2600
+public_key_verify_builtin_authenticator_signature_impl_secp256k1_cost: 2100
+public_key_verify_builtin_authenticator_signature_impl_secp256r1_cost: 4900
+public_key_verify_builtin_authenticator_signature_impl_passkey_cost: 5000
 ed25519_ed25519_validate_pubkey_cost_base: 170
 ecdsa_k1_secp256k1_validate_pubkey_cost_base: 176
 ecdsa_r1_secp256r1_validate_pubkey_cost_base: 325
@@ -389,3 +408,7 @@ public_key_verify_personal_message_signature_impl_cost_base: 4225
 public_key_verify_personal_message_signature_impl_msg_cost_per_byte: 2
 public_key_verify_personal_message_signature_impl_sig_cost_per_byte: 2
 tx_context_chain_identifier_cost_base: 30
+object_runtime_max_loaded_child_value_size: 5000000
+max_generic_instantiation_type_nodes_per_function: 10000
+max_generic_instantiation_type_nodes_per_module: 500000
+bcs_per_input_abstract_unit_cost: 20

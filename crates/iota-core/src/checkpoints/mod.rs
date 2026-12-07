@@ -51,8 +51,8 @@ use iota_types::{
     messages_checkpoint::{
         CertifiedCheckpointSummary, CheckpointContentsExt, CheckpointRequest, CheckpointResponse,
         CheckpointSequenceNumber, CheckpointSignatureMessage, CheckpointSummaryExt,
-        CheckpointSummaryResponse, CheckpointTimestamp, FullCheckpointContents,
-        SignedCheckpointSummary, TrustedCheckpoint, VerifiedCheckpoint, VerifiedCheckpointContents,
+        CheckpointSummaryResponse, CheckpointTimestamp, FullCheckpointContents, TrustedCheckpoint,
+        VerifiedCheckpoint, VerifiedCheckpointContents,
     },
     messages_consensus::ConsensusTransactionKey,
     storage::EpochInfoV2,
@@ -1634,6 +1634,14 @@ pub struct CheckpointSignatureAggregator {
     digest: CheckpointDigest,
     /// Aggregates voting stake for each signed checkpoint proposal by authority
     signatures_by_digest: MultiStakeAggregator<CheckpointDigest, CheckpointSummary, true>,
+    /// The first summary other than the local one that each validator signed.
+    /// Its further ones are ignored, so the number of summaries aggregated
+    /// stays within the committee size.
+    other_digest_by_signer: HashMap<AuthorityName, CheckpointDigest>,
+    /// Whether this aggregator already reported a split brain.
+    split_brain_reported: bool,
+    /// The other summary that already reached a quorum, if any.
+    remote_fork_digest: Option<CheckpointDigest>,
     store: Arc<CheckpointStore>,
     state: Arc<AuthorityState>,
     metrics: Arc<CheckpointMetrics>,
@@ -2450,7 +2458,7 @@ impl CheckpointBuilder {
                     .protocol_config()
                     .pass_calculated_validator_scores_to_advance_epoch()
                 {
-                    self.epoch_store.scoreboard.current_scores()
+                    self.epoch_store.scoreboard.scores_for_change_epoch()
                 } else {
                     // Give everyone in the committee the max score
                     vec![MAX_SCORE; self.epoch_store.committee().num_members()]
@@ -2475,9 +2483,17 @@ impl CheckpointBuilder {
                         &mut signatures,
                         &mut attestations,
                         sequence_number,
-                        scores,
+                        scores.clone(),
                     )
                     .await?;
+                // Reported only for a transaction that was created and that
+                // carries the scores, which only `ChangeEpochV4` does.
+                let protocol_config = self.epoch_store.protocol_config();
+                if protocol_config.select_committee_from_eligible_validators()
+                    && protocol_config.pass_validator_scores_to_advance_epoch()
+                {
+                    self.report_advance_epoch_scores(&scores);
+                }
 
                 // The system epoch info event can be `None` in case if the `advance_epoch`
                 // Move function call failed and was executed in the safe mode.
@@ -2646,6 +2662,25 @@ impl CheckpointBuilder {
             .and_then(|data| data.attestation_totals().cloned())
             .unwrap_or_default()
             .with_records(attestations)
+    }
+
+    /// Sets `advance_epoch_scores` to `scores`, which hold the score of each
+    /// member of this epoch's committee, by authority index.
+    fn report_advance_epoch_scores(&self, scores: &[u64]) {
+        // The gauge still holds the scores of the epoch change before this
+        // one, also for validators that have left the committee since.
+        self.metrics.advance_epoch_scores.reset();
+        for (authority_index, &score) in (0u32..).zip(scores) {
+            let hostname = self
+                .epoch_store
+                .hostname_by_authority_index(authority_index);
+            if let Some(hostname) = hostname {
+                self.metrics
+                    .advance_epoch_scores
+                    .with_label_values(&[hostname])
+                    .set(i64::try_from(score).unwrap_or(i64::MAX));
+            }
+        }
     }
 
     fn get_epoch_total_gas_cost(
@@ -2940,6 +2975,9 @@ impl CheckpointAggregator {
                     signatures_by_digest: MultiStakeAggregator::new(
                         self.epoch_store.committee().clone(),
                     ),
+                    other_digest_by_signer: HashMap::new(),
+                    split_brain_reported: false,
+                    remote_fork_digest: None,
                     store: self.store.clone(),
                     state: self.state.clone(),
                     metrics: self.metrics.clone(),
@@ -3035,11 +3073,43 @@ impl CheckpointSignatureAggregator {
         data: CheckpointSignatureMessage,
     ) -> Result<AuthorityStrongQuorumSignInfo, ()> {
         let their_digest = *data.summary.digest();
-        let (_, signature) = data.summary.into_data_and_sig();
-        let author = signature.authority;
-        let envelope =
-            SignedCheckpointSummary::new_from_data_and_sig(self.summary.clone(), signature);
-        match self.signatures_by_digest.insert(their_digest, envelope) {
+        let author = data.summary.auth_sig().authority;
+        // Another signature of an already reported summary would only
+        // aggregate and verify the quorum again.
+        if self.remote_fork_digest == Some(their_digest) {
+            return Err(());
+        }
+        // A validator that signs many summaries of one checkpoint must not
+        // make this node aggregate them all. Its signature of the local
+        // summary always counts, so it can still help certify. A dropped
+        // signature leaves its signer counted as having voted, through the
+        // summary it signed first, so signing again cannot hide a split.
+        if their_digest != self.digest
+            && self
+                .other_digest_by_signer
+                .get(&author)
+                .is_some_and(|first| *first != their_digest)
+        {
+            self.metrics
+                .conflicting_checkpoint_signatures
+                .with_label_values(&[&format!("{:?}", author.concise())])
+                .inc();
+            debug!(
+                checkpoint_seq = self.summary.sequence_number,
+                "Ignoring checkpoint signature from validator {:?}: it already signed another summary",
+                author.concise(),
+            );
+            return Err(());
+        }
+        // The signature stays with the summary its signer signed, so that a
+        // quorum on another summary than the local one verifies and is found.
+        let result = self.signatures_by_digest.insert(their_digest, data.summary);
+        if their_digest != self.digest && !matches!(result, InsertResult::Failed { .. }) {
+            self.other_digest_by_signer
+                .entry(author)
+                .or_insert(their_digest);
+        }
+        match result {
             // ignore repeated signatures
             InsertResult::Failed {
                 error:
@@ -3063,13 +3133,14 @@ impl CheckpointSignatureAggregator {
                 // we do verify the signature so we know that the author signed
                 // the message at some point.
                 if their_digest != self.digest {
+                    self.remote_fork_digest = Some(their_digest);
                     self.metrics.remote_checkpoint_forks.inc();
-                    warn!(
+                    error!(
                         checkpoint_seq = self.summary.sequence_number,
-                        "Validator {:?} has mismatching checkpoint digest {}, we have digest {}",
-                        author.concise(),
+                        "A quorum of validators signed checkpoint digest {}, this node has digest {}. Validator {:?} completed the quorum",
                         their_digest,
-                        self.digest
+                        self.digest,
+                        author.concise()
                     );
                     return Err(());
                 }
@@ -3088,13 +3159,15 @@ impl CheckpointSignatureAggregator {
     /// Check if there is a split brain condition in checkpoint signature
     /// aggregation, defined as any state wherein it is no longer possible
     /// to achieve quorum on a checkpoint proposal, irrespective of the
-    /// outcome of any outstanding votes.
-    fn check_for_split_brain(&self) {
+    /// outcome of any outstanding votes. Reports it the first time it holds,
+    /// not again for each further signature.
+    fn check_for_split_brain(&mut self) {
         debug!(
             checkpoint_seq = self.summary.sequence_number,
             "Checking for split brain condition"
         );
-        if self.signatures_by_digest.quorum_unreachable() {
+        if !self.split_brain_reported && self.signatures_by_digest.quorum_unreachable() {
+            self.split_brain_reported = true;
             // TODO: at this point we should immediately halt processing
             // of new transaction certificates to avoid building on top of
             // forked output
@@ -3238,7 +3311,12 @@ async fn diagnose_split_brain(
                     checkpoint: Some(CheckpointSummaryResponse::Certified(_)),
                     contents: _,
                 } => {
-                    panic!("Expected pending checkpoint, but got certified checkpoint");
+                    // The reply is a peer's choice, so it must not stop this node.
+                    error!(
+                        "Validator {:?} returned a certified checkpoint {:?} for fork diagnostics, expected a pending one",
+                        name, local_summary.sequence_number
+                    );
+                    None
                 }
                 CheckpointResponse {
                     checkpoint: None,
@@ -4067,19 +4145,36 @@ mod tests {
         );
     }
 
-    // A validator does not verify its own consensus blocks, so under the P-COOL
-    // flow its own signature must reach its aggregator when it is submitted,
-    // without waiting for the consensus handler to process the commit that
-    // includes it. The copy that the handler delivers later, and a signature
-    // made again for the same summary after a restart, must be the same bytes
-    // and be ignored.
-    #[tokio::test]
-    async fn own_checkpoint_signature_reaches_aggregator_without_consensus() {
+    /// Validator 0 of a committee under the P-COOL flow, with checkpoint 0
+    /// built and its own signature of it submitted and stored.
+    struct ValidatorWithBuiltCheckpoint {
+        network_config: iota_swarm_config::network_config::NetworkConfig,
+        state: Arc<AuthorityState>,
+        epoch_store: Arc<AuthorityPerEpochStore>,
+        checkpoint_store: Arc<CheckpointStore>,
+        checkpoint_service: Arc<CheckpointService>,
+        aggregator: CheckpointAggregator,
+        summary: CheckpointSummary,
+        /// What the validator submitted to consensus.
+        submitted: mpsc::Receiver<ConsensusTransaction>,
+        /// What the service needs for as long as it is used.
+        _kept_alive: Box<dyn std::any::Any>,
+    }
+
+    /// [`ValidatorWithBuiltCheckpoint`] in a committee of four members.
+    async fn validator_with_built_checkpoint() -> ValidatorWithBuiltCheckpoint {
+        validator_with_built_checkpoint_in_committee_of(4).await
+    }
+
+    /// As [`validator_with_built_checkpoint`], in a committee of
+    /// `committee_size` members.
+    async fn validator_with_built_checkpoint_in_committee_of(
+        committee_size: usize,
+    ) -> ValidatorWithBuiltCheckpoint {
         let network_config =
             iota_swarm_config::network_config_builder::ConfigBuilder::new_with_temp_dir()
-                .committee_size(std::num::NonZeroUsize::new(4).unwrap())
+                .committee_size(std::num::NonZeroUsize::new(committee_size).unwrap())
                 .build();
-        let validator_key = |i: usize| network_config.validator_configs()[i].authority_key_pair();
         let state = TestAuthorityBuilder::new()
             .with_network_config(&network_config, 0)
             .build()
@@ -4111,7 +4206,7 @@ mod tests {
             .epoch_store_for_testing()
             .test_insert_user_signature(digest, vec![signature]);
 
-        let (submitted_tx, mut submitted) = mpsc::channel::<ConsensusTransaction>(10);
+        let (submitted_tx, submitted) = mpsc::channel::<ConsensusTransaction>(10);
         let output = SubmitCheckpointToConsensus {
             sender: submitted_tx,
             signer: state.secret.clone(),
@@ -4119,11 +4214,11 @@ mod tests {
             next_reconfiguration_timestamp_ms: u64::MAX,
             metrics: CheckpointMetrics::new_for_tests(),
         };
-        let (certified_output, _certified_result) = mpsc::channel::<CertifiedCheckpointSummary>(10);
+        let (certified_output, certified_result) = mpsc::channel::<CertifiedCheckpointSummary>(10);
 
         let tmp_dir = iota_common::tempdir();
         let checkpoint_store = CheckpointStore::new(tmp_dir.path());
-        let epoch_store = state.epoch_store_for_testing();
+        let epoch_store = state.epoch_store_for_testing().clone();
 
         let global_state_hasher = Arc::new(GlobalStateHasher::new_for_tests(
             state.get_global_state_hash_store().clone(),
@@ -4141,7 +4236,7 @@ mod tests {
             3,
             100_000,
         );
-        let (builder, mut aggregator, _hasher) = checkpoint_service.state.lock().take_unstarted();
+        let (builder, aggregator, hasher) = checkpoint_service.state.lock().take_unstarted();
 
         checkpoint_service
             .write_and_notify_checkpoint_for_testing(&epoch_store, p(0, vec![digest], 0))
@@ -4160,6 +4255,47 @@ mod tests {
             .write_checkpoints(details.checkpoint_height, new_checkpoints)
             .await
             .unwrap();
+
+        ValidatorWithBuiltCheckpoint {
+            network_config,
+            state,
+            epoch_store,
+            checkpoint_store,
+            checkpoint_service,
+            aggregator,
+            summary,
+            submitted,
+            _kept_alive: Box::new((
+                tmp_dir,
+                global_state_hasher,
+                certified_result,
+                builder,
+                hasher,
+            )),
+        }
+    }
+
+    // A validator does not verify its own consensus blocks, so under the P-COOL
+    // flow its own signature must reach its aggregator when it is submitted,
+    // without waiting for the consensus handler to process the commit that
+    // includes it. The copy that the handler delivers later, and a signature
+    // made again for the same summary after a restart, must be the same bytes
+    // and be ignored.
+    #[tokio::test]
+    async fn own_checkpoint_signature_reaches_aggregator_without_consensus() {
+        let ValidatorWithBuiltCheckpoint {
+            network_config,
+            state,
+            epoch_store,
+            checkpoint_service,
+            mut aggregator,
+            summary,
+            mut submitted,
+            // Bound, so it lives as long as the test.
+            _kept_alive,
+            ..
+        } = validator_with_built_checkpoint().await;
+        let validator_key = |i: usize| network_config.validator_configs()[i].authority_key_pair();
 
         // The signature was submitted to consensus, but nothing delivers it back
         // yet. Take the copy the consensus handler would see after the round trip.
@@ -4265,6 +4401,206 @@ mod tests {
         let certified = aggregator.run_inner().unwrap();
         assert_eq!(certified.len(), 1);
         assert_eq!(certified[0].digest(), &summary.digest());
+    }
+
+    /// A block with the signature of `signer` for each of `summaries`, verified
+    /// by `validator` as a block from a peer.
+    fn verify_block_of_checkpoint_signatures(
+        validator: &ValidatorWithBuiltCheckpoint,
+        signer: usize,
+        summaries: &[CheckpointSummary],
+    ) {
+        use starfish_core::TransactionVerifier as _;
+
+        use crate::consensus_validator::{IotaTxValidator, IotaTxValidatorMetrics};
+
+        let key = validator.network_config.validator_configs()[signer].authority_key_pair();
+        let block: Vec<Vec<u8>> = summaries
+            .iter()
+            .map(|summary| {
+                let message = CheckpointSignatureMessage {
+                    summary: SignedCheckpointSummary::new(
+                        summary.epoch,
+                        summary.clone(),
+                        key,
+                        key.public().into(),
+                    ),
+                };
+                bcs::to_bytes(&ConsensusTransaction::new_checkpoint_signature_message(
+                    message,
+                ))
+                .unwrap()
+            })
+            .collect();
+        IotaTxValidator::new(
+            validator.epoch_store.clone(),
+            validator.checkpoint_service.clone(),
+            IotaTxValidatorMetrics::new(&Default::default()),
+        )
+        .verify_batch(&block.iter().map(Vec::as_slice).collect::<Vec<_>>())
+        .unwrap();
+    }
+
+    /// `count` summaries of the checkpoint of `summary` that differ from it
+    /// and from each other.
+    fn other_summaries(summary: &CheckpointSummary, count: u64) -> Vec<CheckpointSummary> {
+        (1..=count)
+            .map(|offset| CheckpointSummary {
+                timestamp_ms: summary.timestamp_ms + offset,
+                ..summary.clone()
+            })
+            .collect()
+    }
+
+    /// How many signatures of `signer` the aggregator ignored because it had
+    /// already signed another summary.
+    fn conflicting_signatures(validator: &ValidatorWithBuiltCheckpoint, signer: usize) -> u64 {
+        let name: AuthorityName = validator.network_config.validator_configs()[signer]
+            .authority_key_pair()
+            .public()
+            .into();
+        validator
+            .aggregator
+            .metrics
+            .conflicting_checkpoint_signatures
+            .with_label_values(&[&format!("{:?}", name.concise())])
+            .get()
+    }
+
+    /// A member that signed other summaries of a checkpoint still counts with
+    /// its signature of the local one. Here that signature is needed for the
+    /// quorum.
+    #[tokio::test]
+    async fn member_that_signed_other_summaries_counts_for_the_local_one() {
+        let mut validator = validator_with_built_checkpoint().await;
+        let summary = validator.summary.clone();
+
+        verify_block_of_checkpoint_signatures(&validator, 1, &other_summaries(&summary, 3));
+        verify_block_of_checkpoint_signatures(&validator, 1, std::slice::from_ref(&summary));
+        assert!(validator.aggregator.run_inner().unwrap().is_empty());
+
+        verify_block_of_checkpoint_signatures(&validator, 2, std::slice::from_ref(&summary));
+        let certified = validator.aggregator.run_inner().unwrap();
+        assert_eq!(certified.len(), 1);
+        assert_eq!(certified[0].digest(), &summary.digest());
+        assert_eq!(conflicting_signatures(&validator, 1), 2);
+    }
+
+    /// A quorum of the other members signs another summary of the checkpoint
+    /// than the one this validator built. Their signatures are verified against
+    /// the summary they signed, so they stay, and the remote fork is counted
+    /// once. A further signature of that summary is not aggregated.
+    #[tokio::test]
+    async fn quorum_on_another_summary_is_counted_as_a_remote_fork() {
+        let mut validator = validator_with_built_checkpoint_in_committee_of(7).await;
+        let summary = validator.summary.clone();
+        let other = other_summaries(&summary, 1).remove(0);
+        let remote_forks = |validator: &ValidatorWithBuiltCheckpoint| {
+            validator.aggregator.metrics.remote_checkpoint_forks.get()
+        };
+        let signers_of_other = |validator: &ValidatorWithBuiltCheckpoint| {
+            let current = validator.aggregator.current.as_ref().unwrap();
+            current.signatures_by_digest.get_all_unique_values()[&other.digest()]
+                .0
+                .len()
+        };
+
+        // Four of seven members are below the quorum.
+        for signer in 1..=4 {
+            verify_block_of_checkpoint_signatures(&validator, signer, std::slice::from_ref(&other));
+        }
+        assert!(validator.aggregator.run_inner().unwrap().is_empty());
+        assert_eq!(remote_forks(&validator), 0);
+        assert_eq!(signers_of_other(&validator), 4);
+
+        // The fifth reaches it, and the sixth is skipped.
+        for signer in [5, 6] {
+            verify_block_of_checkpoint_signatures(&validator, signer, std::slice::from_ref(&other));
+            assert!(validator.aggregator.run_inner().unwrap().is_empty());
+            assert_eq!(remote_forks(&validator), 1);
+            assert_eq!(signers_of_other(&validator), 5);
+        }
+        assert!(
+            !validator
+                .aggregator
+                .current
+                .as_ref()
+                .unwrap()
+                .split_brain_reported
+        );
+    }
+
+    /// The fork diagnostics ask a validator that signed another summary for
+    /// its checkpoint. A reply with a certified checkpoint, which an honest
+    /// validator never gives to that request, is skipped and does not stop
+    /// the node.
+    #[tokio::test]
+    async fn fork_diagnostics_skip_a_certified_reply() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// Replies with the certificate and counts the requests.
+        struct CertifiedReply(CertifiedCheckpointSummary, Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl iota_network::api::ValidatorPeer for CertifiedReply {
+            async fn get_checkpoint(
+                &self,
+                _request: tonic::Request<iota_network::api::GetCheckpointRequest>,
+            ) -> Result<tonic::Response<iota_network::api::GetCheckpointResponse>, tonic::Status>
+            {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                let response = CheckpointResponse {
+                    checkpoint: Some(CheckpointSummaryResponse::Certified(self.0.clone())),
+                    contents: None,
+                };
+                Ok(tonic::Response::new(response.try_into().unwrap()))
+            }
+        }
+
+        use iota_types::committee::CommitteeTrait as _;
+
+        let validator = validator_with_built_checkpoint().await;
+        let summary = validator.summary.clone();
+        let peer_config = &validator.network_config.validator_configs()[1];
+        let peer: AuthorityName = peer_config.authority_key_pair().public().into();
+        let peer_weight = validator.epoch_store.committee().weight(&peer);
+        let peer_summary = &other_summaries(&summary, 1)[0];
+
+        // Nothing checks the certificate before the reply is matched, so one
+        // without signatures will do.
+        let certificate = CertifiedCheckpointSummary::new_from_data_and_sig(
+            summary.clone(),
+            AuthorityStrongQuorumSignInfo {
+                epoch: summary.epoch,
+                signature: Default::default(),
+                signers_map: Default::default(),
+            },
+        );
+        let requests = Arc::new(AtomicUsize::new(0));
+        let tls_config = iota_tls::create_rustls_server_config(
+            peer_config.network_private_key(),
+            iota_network_stack::server::IOTA_TLS_SERVER_NAME.to_string(),
+        );
+        let _server = iota_network_stack::config::Config::new()
+            .server_builder()
+            .add_service(iota_network::api::ValidatorPeerServer::new(CertifiedReply(
+                certificate,
+                requests.clone(),
+            )))
+            .bind(&peer_config.network_address, Some(tls_config))
+            .await
+            .unwrap();
+
+        let diagnostics = tokio::spawn(diagnose_split_brain(
+            BTreeMap::from([(peer_summary.digest(), (vec![peer], peer_weight))]),
+            summary,
+            validator.state.clone(),
+            validator.checkpoint_store.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(60), diagnostics)
+            .await
+            .expect("the diagnostics must finish")
+            .expect("a peer's reply must not make the diagnostics panic");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 
     /// The summary certifies only the records other than `Valid`, each at

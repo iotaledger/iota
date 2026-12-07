@@ -19,8 +19,8 @@ use iota_macros::{register_fail_point_async, sim_test};
 use iota_node::IotaNodeHandle;
 use iota_protocol_config::ProtocolConfig;
 use iota_sdk_types::{
-    Event, ExecutionError, ExecutionStatus, ObjectId, SharedObjectReference, TransactionDigest,
-    TransactionEffects, Version,
+    Event, ExecutionError, ExecutionStatus, ObjectId, ObjectReference, SharedObjectReference,
+    TransactionDigest, TransactionEffects, Version,
 };
 use iota_swarm_config::genesis_config::{AccountConfig, DEFAULT_GAS_AMOUNT};
 use iota_test_transaction_builder::{
@@ -177,7 +177,8 @@ async fn shared_object_deletion_multiple_times_pcool_flow() {
         }])
         .build()
         .await;
-    let (package, counter) = publish_basics_package_and_make_counter(&test_cluster.wallet).await;
+    let (package, counter) =
+        publish_basics_package_and_make_counter_on_every_validator(&test_cluster).await;
     let deletions = sign_counter_deletions(
         &test_cluster,
         package.object_id,
@@ -271,7 +272,8 @@ async fn shared_object_deletion_multiple_times_cert_racing_pcool_flow() {
         }])
         .build()
         .await;
-    let (package, counter) = publish_basics_package_and_make_counter(&test_cluster.wallet).await;
+    let (package, counter) =
+        publish_basics_package_and_make_counter_on_every_validator(&test_cluster).await;
     let deletions = sign_counter_deletions(
         &test_cluster,
         package.object_id,
@@ -420,7 +422,8 @@ async fn shared_object_deletion_multi_certs_pcool_flow() {
         .with_epoch_duration_ms(600_000)
         .build()
         .await;
-    let (package, counter) = publish_basics_package_and_make_counter(&test_cluster.wallet).await;
+    let (package, counter) =
+        publish_basics_package_and_make_counter_on_every_validator(&test_cluster).await;
     let package_id = package.object_id;
     let counter_id = counter.object_id;
     let counter_initial_shared_version = counter.version;
@@ -985,6 +988,32 @@ async fn replay_shared_object_transaction() {
 
         version = Some(curr);
     }
+}
+
+/// Publishes the `basics` package and makes a counter, and returns once every
+/// validator has executed the counter's creation. A validator that has not
+/// executed it yet rejects a transaction that uses the counter.
+async fn publish_basics_package_and_make_counter_on_every_validator(
+    test_cluster: &TestCluster,
+) -> (ObjectReference, ObjectReference) {
+    let (package, counter) = publish_basics_package_and_make_counter(&test_cluster.wallet).await;
+    let creation = test_cluster
+        .get_object_from_fullnode_store(&counter.object_id)
+        .await
+        .unwrap()
+        .previous_transaction;
+    for validator in test_cluster.all_validator_handles() {
+        timeout(
+            Duration::from_secs(120),
+            validator
+                .state()
+                .get_transaction_cache_reader()
+                .notify_read_executed_effects_for_testing("", &[creation]),
+        )
+        .await
+        .expect("every validator must execute the counter's creation");
+    }
+    (package, counter)
 }
 
 /// Signs one deletion of the counter `counter_id` for each gas coin of the

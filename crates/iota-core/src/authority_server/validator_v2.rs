@@ -490,6 +490,28 @@ impl ValidatorService {
             }
         };
 
+        // Check if already executed. Transient cache errors are treated as
+        // "not found" — consensus handles dedup, so the normal submission
+        // flow continues safely. Before the overload checks, so that a
+        // resubmission still gets its effects while the validator sheds.
+        if let Some(effects) = state
+            .get_transaction_cache_reader()
+            .try_get_executed_effects(&tx_digest)
+            .ok()
+            .flatten()
+        {
+            return (build_executed(effects), Weight::one());
+        }
+
+        // A validator whose execution is overloaded sheds a share of the dry
+        // runs, which use the same cores. Before the slot, so nothing is spent
+        // on a submission it refuses.
+        if epoch_store.protocol_config().enable_validator_attestation() {
+            if let Err(e) = state.check_authority_overload_for_attestation(transaction.data()) {
+                return reject_for_overload(metrics, e);
+            }
+        }
+
         // Take this transaction's slot in the consensus queue and run the
         // overload checks against the queue at that moment, which also counts
         // admissions still in progress. Returning before the submission below
@@ -499,24 +521,21 @@ impl ValidatorService {
             Err(e) => return reject_for_overload(metrics, e),
         };
 
+        // A validator that is behind attests at old object versions, which the
+        // judge refutes once they are older than the freshness window. This
+        // check reads storage, so it comes after the ones that do not.
+        if epoch_store.protocol_config().enable_validator_attestation() {
+            if let Err(e) = state.check_execution_lag_for_attestation() {
+                return reject_for_overload(metrics, e);
+            }
+        }
+
         // Validate transaction.
         if checks_admitted_validity() {
             if let Err(e) = transaction.validity_check(&epoch_store.tx_validity_check_context()) {
                 let weight = normalize(&e);
                 return (TxStatusUpdate::Rejected { error: e }, weight);
             }
-        }
-
-        // Check if already executed. Transient cache errors are treated as
-        // "not found" — consensus handles dedup, so the normal submission
-        // flow continues safely.
-        if let Some(effects) = state
-            .get_transaction_cache_reader()
-            .try_get_executed_effects(&tx_digest)
-            .ok()
-            .flatten()
-        {
-            return (build_executed(effects), Weight::one());
         }
 
         // Suppress duplicate resubmissions of a transaction that is still in

@@ -1065,7 +1065,7 @@
     ]
   },
   "42": {
-    "git_revision": "b2bde0ac9da0dae9ea46660a2a2646b9a9a38924",
+    "git_revision": "ecc0642f7d57bce5969c3b9a9dc59946aacf386f",
     "packages": [
       {
         "name": "MoveStdlib",

@@ -36,8 +36,12 @@ impl AuthenticatorTrait for PasskeyAuthenticator {
         &self,
         digest: &SigningDigest,
         author: Address,
-        _aux_verify_data: &VerifyParams,
+        aux_verify_data: &VerifyParams,
     ) -> IotaResult {
+        // TODO(https://github.com/iotaledger/iota-rust-sdk/issues/1880): remove
+        // once the SDK verifiers take the strict secp256r1 option.
+        aux_verify_data.reject_compact_secp256r1_key(self.public_key().inner())?;
+
         PasskeyVerifier::new()
             .with_address(author)
             .verify(digest, self)

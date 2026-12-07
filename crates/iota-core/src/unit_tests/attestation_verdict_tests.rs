@@ -10,16 +10,15 @@
 //! attestation is refuted when authentication failed at exactly the recorded
 //! state, a recorded version is ahead of the executed one or was not superseded
 //! this epoch, or the re-run rejects; a deleted authenticator input is judged
-//! like a changed one. When the gas owner's own authentication fails, a refuted
-//! or undecided attestation charges nobody, and the gas owner pays only when
-//! the account is at fault, because authentication passes at the attested
-//! state; a gas owner that authorized the transaction, as a sponsor signing
-//! with its key, pays as for any failure. Most tests rotate the account after
-//! the transaction is built - its key or its authenticator function - so the
-//! same transaction authenticates differently at two versions of the same
-//! account. One test checks the attestor's dry run instead: a transaction
-//! whose gas coin and authenticator name one object at two versions is refused
-//! before any input is read.
+//! like a changed one. A refuted or undecided attestation charges nobody, and
+//! the gas owner pays only when the account is at fault, because
+//! authentication passes at the attested state; a gas owner that authorized
+//! the transaction always pays without `refuted_attestation_charges_nobody`.
+//! Most tests rotate the account after the transaction is built - its key or
+//! its authenticator function - so the same transaction authenticates
+//! differently at two versions of the same account. One test checks the
+//! attestor's dry run instead: a transaction whose gas coin and authenticator
+//! name one object at two versions is refused before any input is read.
 
 use iota_protocol_config::{PerObjectCongestionControlMode, ProtocolConfig};
 use iota_sdk_types::{ExecutionError, ExecutionStatus, GasCostSummary, Owner, TransactionEffects};
@@ -60,6 +59,7 @@ fn attestation_config_with(
         config.set_enable_pcool_flow_for_testing(true);
         config.set_enable_validator_attestation_for_testing(true);
         config.set_checkpoint_summary_version_specific_data_for_testing(2);
+        config.set_refuted_attestation_charges_nobody_for_testing(true);
         // Every submission is a commit of its own, so the previous commit's
         // writes must already be visible to the next one.
         config.set_pcool_deterministic_validation_horizon_distance_for_testing(1);
@@ -414,14 +414,43 @@ async fn deleted_authenticator_input_failing_at_the_recorded_version_is_recorded
     assert_refuted(&env, &effects);
 }
 
-/// A sponsor that signed with its key authorized the transaction, so the
-/// engine charges it for the sender's failed authentication like any failed
-/// transaction, without asking the judge. The judge is asked afterwards, for
-/// the record alone: the authentication fails at the recorded versions, so the
-/// attestation is refuted although the effects charge the failure.
+/// A sponsor that signed with its key is charged no more than an account
+/// would be: the authentication fails at the recorded versions, so the
+/// attestation is refuted, nobody pays, and the record carries the units of
+/// one failed authentication run.
 #[tokio::test]
-async fn sponsored_failed_authentication_charges_the_sponsor_and_is_recorded_refuted() {
+async fn sponsored_failed_authentication_charges_nobody_and_is_recorded_refuted() {
     let _guard = attestation_config(None);
+
+    let mut env = AbstractAccountTestEnv::new().await;
+    let (_, unrelated_key): (_, AccountPrivateKey) = get_key_pair();
+
+    // The same failure without a sponsor first, to learn what one failed
+    // authentication run costs.
+    let tx = env.account_transaction_signed_with(&unrelated_key);
+    let attestation = env.attest_with_account_version(env.account_ref().version());
+    let effects = env.submit(tx, Some(attestation)).await;
+    let one_run_units = assert_refuted(&env, &effects);
+
+    let tx = env.sponsored_account_transaction_signed_with(&unrelated_key);
+    let attestation = env.attest_with_account_version(env.account_ref().version());
+    let gas_coin_before = gas_coin(&env, &tx);
+    let effects = env.submit(tx, Some(attestation)).await;
+
+    assert_move_authentication_error(&effects);
+    let gas_coin_after = env.object(&gas_coin_before.id());
+    assert_not_charged(&effects, &gas_coin_before, &gas_coin_after);
+    assert_eq!(assert_refuted(&env, &effects), one_run_units);
+}
+
+/// Without `refuted_attestation_charges_nobody`, the engine charges such a
+/// sponsor without asking the judge, which is asked afterwards for the record
+/// alone.
+#[tokio::test]
+async fn sponsored_failed_authentication_charges_the_sponsor_without_the_flag() {
+    let _guard = attestation_config_with(None, |config| {
+        config.set_refuted_attestation_charges_nobody_for_testing(false);
+    });
 
     let mut env = AbstractAccountTestEnv::new().await;
 
@@ -440,6 +469,30 @@ async fn sponsored_failed_authentication_charges_the_sponsor_and_is_recorded_ref
         "the sponsor's coin pays"
     );
     assert_refuted(&env, &effects);
+}
+
+/// A sponsor that signed with its key pays when the account is at fault: the
+/// attestation was honest and a key rotation made the authentication fail
+/// afterwards, so the judge's re-run passes at the recorded versions.
+#[tokio::test]
+async fn sponsored_honest_attestation_of_a_rotated_account_is_recorded_valid_and_charged() {
+    let _guard = attestation_config(None);
+
+    let mut env = AbstractAccountTestEnv::new().await;
+    let tx = env.sponsored_account_transaction();
+    let attestation = env.attest(&tx);
+    env.rotate_owner_key().await;
+
+    let effects = env.submit(tx, Some(attestation)).await;
+
+    assert_move_authentication_error(&effects);
+    assert_record(&env, &effects, AttestationVerdict::Valid);
+    assert_charged(&effects);
+    assert_eq!(
+        effects.gas_object().owner(),
+        &Owner::Address(env.funder()),
+        "the sponsor's coin pays"
+    );
 }
 
 /// Under [`cancelling_config()`], submits two account transactions in one
@@ -513,6 +566,122 @@ async fn cancelled_attested_transaction_counts_for_its_attestor() {
             .get(),
         1
     );
+}
+
+/// The hostname of the attestor at index 0, which every attestation of these
+/// tests names.
+fn attestor_hostname(env: &AbstractAccountTestEnv) -> String {
+    let epoch_store = env.authority.epoch_store_for_testing();
+    let attestor = epoch_store.committee().authority_by_index(0).unwrap();
+    let hostnames = epoch_store
+        .epoch_start_state()
+        .get_authority_names_to_hostnames();
+
+    hostnames[attestor].clone()
+}
+
+/// The number of verdicts of the kind `verdict` counted for the attestor of
+/// these tests.
+fn counted_verdicts(env: &AbstractAccountTestEnv, verdict: &str) -> u64 {
+    env.authority
+        .metrics
+        .attestation_verdicts_total
+        .with_label_values(&[attestor_hostname(env).as_str(), verdict])
+        .get()
+}
+
+/// The units of refuted verdicts counted for the attestor of these tests.
+fn counted_refuted_units(env: &AbstractAccountTestEnv) -> u64 {
+    env.authority
+        .metrics
+        .attestation_refuted_units
+        .with_label_values(&[attestor_hostname(env).as_str()])
+        .get()
+}
+
+/// A valid attestation is counted as a `valid` verdict under its attestor's
+/// hostname, and adds no refuted units.
+#[tokio::test]
+async fn valid_attestation_counts_for_its_attestor() {
+    let _guard = attestation_config(None);
+
+    let mut env = AbstractAccountTestEnv::new().await;
+    let tx = env.account_transaction();
+    let attestation = env.attest(&tx);
+    let valid_before = counted_verdicts(&env, "valid");
+    let effects = env.submit(tx, Some(attestation)).await;
+
+    assert_record(&env, &effects, AttestationVerdict::Valid);
+    assert_eq!(counted_verdicts(&env, "valid"), valid_before + 1);
+    assert_eq!(counted_verdicts(&env, "refuted"), 0);
+    assert_eq!(counted_refuted_units(&env), 0);
+}
+
+/// A refuted attestation is counted as a `refuted` verdict under its
+/// attestor's hostname, with the units of its record.
+#[tokio::test]
+async fn refuted_attestation_counts_for_its_attestor_with_its_units() {
+    let _guard = attestation_config(None);
+
+    let mut env = AbstractAccountTestEnv::new().await;
+
+    // Signed with a key the account has never held, so authentication fails
+    // at the one version the attestor recorded, the account's current one.
+    let (_, unrelated_key): (_, AccountPrivateKey) = get_key_pair();
+    let tx = env.account_transaction_signed_with(&unrelated_key);
+    let attestation = env.attest_with_account_version(env.account_ref().version());
+    let effects = env.submit(tx, Some(attestation)).await;
+
+    let units = assert_refuted(&env, &effects);
+    assert_eq!(counted_verdicts(&env, "refuted"), 1);
+    assert_eq!(counted_refuted_units(&env), units);
+}
+
+/// A node executing from a checkpoint counts the certified record of a
+/// transaction, and nothing for a transaction without one.
+#[tokio::test]
+async fn certified_record_counts_for_its_attestor() {
+    let _guard = attestation_config(None);
+
+    let mut env = AbstractAccountTestEnv::new().await;
+    let (_, unrelated_key): (_, AccountPrivateKey) = get_key_pair();
+
+    let record = AttestationRecord {
+        attestor: 0,
+        verdict: AttestationVerdict::Refuted { units: 7 },
+    };
+    let tx = env.account_transaction_signed_with(&unrelated_key);
+    let attestation = env.attest_with_account_version(env.account_ref().version());
+    let effects = env
+        .submit_with_source(
+            tx,
+            Some(attestation),
+            Some(AttestationSource::Certified(Some(record))),
+        )
+        .await;
+
+    assert_eq!(
+        env.attestation_record(effects.transaction_digest()),
+        Some(record)
+    );
+    assert_eq!(counted_verdicts(&env, "refuted"), 1);
+    assert_eq!(counted_refuted_units(&env), 7);
+
+    let valid_before = counted_verdicts(&env, "valid");
+    let tx = env.account_transaction_signed_with(&unrelated_key);
+    let attestation = env.attest_with_account_version(env.account_ref().version());
+    let effects = env
+        .submit_with_source(
+            tx,
+            Some(attestation),
+            Some(AttestationSource::Certified(None)),
+        )
+        .await;
+
+    assert_eq!(env.attestation_record(effects.transaction_digest()), None);
+    assert_eq!(counted_verdicts(&env, "valid"), valid_before);
+    assert_eq!(counted_verdicts(&env, "refuted"), 1);
+    assert_eq!(counted_refuted_units(&env), 7);
 }
 
 /// A node executing from a checkpoint has no record for a valid attestation,
@@ -600,6 +769,35 @@ async fn certified_undecided_record_charges_nobody_without_a_judge() {
     );
 }
 
+/// As above, with a sponsor that signed: a certified undecided record charges
+/// the sponsor nothing either.
+#[tokio::test]
+async fn certified_undecided_record_charges_no_sponsor_without_a_judge() {
+    let _guard = attestation_config(None);
+
+    let mut env = AbstractAccountTestEnv::new().await;
+    let tx = env.sponsored_account_transaction();
+    let attestation = env.attest(&tx);
+    env.rotate_owner_key().await;
+
+    let record = AttestationRecord {
+        attestor: 0,
+        verdict: AttestationVerdict::Undecided,
+    };
+    let gas_coin_before = gas_coin(&env, &tx);
+    let effects = env
+        .submit_with_source(
+            tx,
+            Some(attestation),
+            Some(AttestationSource::Certified(Some(record))),
+        )
+        .await;
+
+    assert_move_authentication_error(&effects);
+    let gas_coin_after = env.object(&gas_coin_before.id());
+    assert_not_charged(&effects, &gas_coin_before, &gas_coin_after);
+}
+
 /// Only the records other than [`AttestationVerdict::Valid`] are certified, so
 /// a checkpoint without a record for the transaction means a valid
 /// attestation: the account is charged, although the judge would have refuted
@@ -624,6 +822,34 @@ async fn certified_valid_attestation_charges_the_gas_owner_without_a_judge() {
     assert_move_authentication_error(&effects);
     assert_charged(&effects);
     assert_eq!(env.attestation_record(effects.transaction_digest()), None);
+}
+
+/// As above, with a sponsor that signed: without a certified record the
+/// sponsor is charged.
+#[tokio::test]
+async fn certified_valid_attestation_charges_the_sponsor_without_a_judge() {
+    let _guard = attestation_config(None);
+
+    let mut env = AbstractAccountTestEnv::new().await;
+    let (_, unrelated_key): (_, AccountPrivateKey) = get_key_pair();
+    let tx = env.sponsored_account_transaction_signed_with(&unrelated_key);
+    let attestation = env.attest_with_account_version(env.account_ref().version());
+
+    let effects = env
+        .submit_with_source(
+            tx,
+            Some(attestation),
+            Some(AttestationSource::Certified(None)),
+        )
+        .await;
+
+    assert_move_authentication_error(&effects);
+    assert_charged(&effects);
+    assert_eq!(
+        effects.gas_object().owner(),
+        &Owner::Address(env.funder()),
+        "the sponsor's coin pays"
+    );
 }
 
 /// Executes `tx` judged on `validator`, then on `node` with the record the
@@ -662,7 +888,8 @@ async fn assert_certified_record_reproduces_the_judged_effects(
 /// wrote. Two environments with the same state execute the same attested
 /// transaction, the first judging it and the second applying the record the
 /// first one stored: once with the account at fault, where the gas owner
-/// pays, and once with the attestor at fault, where nobody pays.
+/// pays, and once with the attestor at fault, where nobody pays, and the same
+/// with a sponsor.
 #[tokio::test]
 async fn certified_record_reproduces_the_judged_effects() {
     let _guard = attestation_config(None);
@@ -670,9 +897,12 @@ async fn certified_record_reproduces_the_judged_effects() {
     let (mut validator, node) = AbstractAccountTestEnv::new_pair().await;
 
     // The account at fault: attested before a key rotation, which both
-    // environments apply alike.
+    // environments apply alike. Once paid by the account, and once by a
+    // sponsor that signed.
     let tx = validator.account_transaction();
     let attestation = validator.attest(&tx);
+    let sponsored_tx = validator.sponsored_account_transaction();
+    let sponsored_attestation = validator.attest(&sponsored_tx);
     let (_, new_key): (_, AccountPrivateKey) = get_key_pair();
     let rotation = validator.rotate_owner_key_transaction(&new_key);
     for env in [&validator, &node] {
@@ -684,11 +914,23 @@ async fn certified_record_reproduces_the_judged_effects() {
         );
     }
     assert_certified_record_reproduces_the_judged_effects(&validator, &node, tx, attestation).await;
+    assert_certified_record_reproduces_the_judged_effects(
+        &validator,
+        &node,
+        sponsored_tx,
+        sponsored_attestation,
+    )
+    .await;
 
     // The attestor at fault: signed with a key the account has never held and
     // attested at the current version.
     let (_, unrelated_key): (_, AccountPrivateKey) = get_key_pair();
     let tx = validator.account_transaction_signed_with(&unrelated_key);
+    let attestation = validator.attest_with_account_version(validator.account_ref().version());
+    assert_certified_record_reproduces_the_judged_effects(&validator, &node, tx, attestation).await;
+
+    // The attestor at fault again, with a sponsor that signed.
+    let tx = validator.sponsored_account_transaction_signed_with(&unrelated_key);
     let attestation = validator.attest_with_account_version(validator.account_ref().version());
     assert_certified_record_reproduces_the_judged_effects(&validator, &node, tx, attestation).await;
 }

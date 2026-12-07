@@ -2,6 +2,8 @@
 // Modifications Copyright (c) 2026 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use iota_grpc_types::{
     field::FieldMaskTree,
     v1::{
@@ -9,7 +11,7 @@ use iota_grpc_types::{
         checkpoint::{Checkpoint, CheckpointContents, CheckpointSummary},
         epoch::{EpochCloseProof, ProtocolAttributes, ProtocolConfig, ProtocolFeatureFlags},
         event::{Event, Events},
-        object::{Object, Objects},
+        object::{Display, DisplayField, Object, Objects},
         signatures::{UserSignature, UserSignatures},
         transaction::{ExecutedTransaction, Transaction, TransactionEffects, TransactionEvents},
         types::{Address, ObjectReference},
@@ -19,7 +21,12 @@ use iota_grpc_types::{
 use iota_protocol_config::ProtocolConfig as IotaProtocolConfig;
 use iota_types::iota_sdk_types_conversions::SdkTypeConversionError;
 
-use crate::{error::RpcError, validation::object_id_proto};
+use crate::{
+    GrpcReader,
+    error::RpcError,
+    utils::{mask_names_field, render_json_with_layout},
+    validation::object_id_proto,
+};
 
 pub trait Merge<T> {
     type Error;
@@ -323,24 +330,214 @@ impl Merge<&Object> for Object {
     }
 }
 
-impl Merge<Option<Vec<iota_types::object::Object>>> for Objects {
-    type Error = RpcError;
+/// Builds an [`Object`] proto and, when the read mask names them explicitly,
+/// renders `json` from the object's Move contents and `display` from its type's
+/// on-chain Display template.
+///
+/// Both need Move type-layout resolution via the reader (and `display` a
+/// display-index lookup), so they are gated with [`mask_names_field`]: a bare
+/// parent or `*` wildcard does not pull them in. Packages have no Move contents
+/// and never get a `json` or `display`.
+pub(crate) fn merge_object(
+    source: iota_types::object::Object,
+    reader: &Arc<GrpcReader>,
+    max_json_move_value_size: usize,
+    mask: &FieldMaskTree,
+) -> Result<Object, RpcError> {
+    merge_object_with_layout(source, reader, max_json_move_value_size, mask, None)
+}
 
-    fn merge(
-        &mut self,
-        source: Option<Vec<iota_types::object::Object>>,
-        mask: &FieldMaskTree,
-    ) -> Result<(), Self::Error> {
-        // Use mask directly — Objects is a transparent wrapper
-        if let Some(objects) = source {
-            self.objects = objects
-                .into_iter()
-                .map(|obj| Object::merge_from(obj, mask))
-                .collect::<Result<Vec<_>, _>>()?;
-        }
+/// Like [`merge_object`], but renders `json`/`display` from an already-resolved
+/// Move type layout instead of resolving it again through the reader.
+///
+/// `layout`, when `Some`, must be the layout of `source`'s own type. Pass `None`
+/// to resolve it on demand, which is what [`merge_object`] does. A caller that
+/// has already resolved the layout for another reason (e.g. to decode the
+/// object's fields) passes it here so the same type is not resolved twice.
+pub(crate) fn merge_object_with_layout(
+    source: iota_types::object::Object,
+    reader: &Arc<GrpcReader>,
+    max_json_move_value_size: usize,
+    mask: &FieldMaskTree,
+    layout: Option<&move_core_types::annotated_value::MoveTypeLayout>,
+) -> Result<Object, RpcError> {
+    let wants_json = mask_names_field(mask, Object::JSON_FIELD.name);
+    let wants_display = mask_names_field(mask, Object::DISPLAY_FIELD.name);
 
-        Ok(())
+    // None of the object fields can be produced without the SDK conversion, so
+    // skip it (and its possible failure) when the mask asks for nothing we would
+    // populate. Mirrors the short-circuit in `Merge<iota_types::object::Object>`
+    // and keeps empty-mask reads cheap on the streaming path.
+    if !mask.contains(Object::REFERENCE_FIELD.name)
+        && !mask.contains(Object::BCS_FIELD.name)
+        && !wants_json
+        && !wants_display
+    {
+        return Ok(Object::default());
     }
+
+    let sdk_object: iota_sdk_types::Object =
+        source.try_into().map_err(|e: SdkTypeConversionError| {
+            RpcError::from(e).with_context("failed to convert object")
+        })?;
+
+    let mut object = Object::default();
+    object.merge(&sdk_object, mask)?;
+
+    // `json` and `display` both render from the object's Move type layout. When
+    // the caller did not supply it, resolve it once here and share the whole
+    // outcome: `json` renders from the layout when it resolves and is otherwise
+    // best-effort, while `display` reports the specific failure (below) rather
+    // than resolving the same type a second time.
+    let own_layout = match (
+        layout.is_none() && (wants_json || wants_display),
+        sdk_object.data(),
+    ) {
+        (true, iota_sdk_types::ObjectData::Struct(move_struct)) => {
+            Some(reader.get_type_layout(&move_struct.type_tag()))
+        }
+        _ => None,
+    };
+    let json_layout = layout.or_else(|| {
+        own_layout
+            .as_ref()
+            .and_then(|resolved| resolved.as_ref().ok())
+            .and_then(|layout| layout.as_ref())
+    });
+
+    if wants_json {
+        if let iota_sdk_types::ObjectData::Struct(move_struct) = sdk_object.data() {
+            object.json = json_layout.and_then(|layout| {
+                render_json_with_layout(max_json_move_value_size, layout, move_struct.contents())
+            });
+        }
+    }
+
+    if wants_display {
+        object.display = render_object_display(&sdk_object, reader, layout, own_layout.as_ref())?;
+    }
+
+    Ok(object)
+}
+
+/// Renders an object's on-chain Display template, or `None` when its type has
+/// no Display (or it is not a Move object).
+///
+/// A failure that applies to the whole template — the type's layout cannot be
+/// resolved — yields a [`Display`] carrying only its top-level `error`. A
+/// single field that fails to render yields a [`DisplayField`] carrying that
+/// field's `error`, leaving the rest intact.
+fn render_object_display(
+    sdk_object: &iota_sdk_types::Object,
+    reader: &Arc<GrpcReader>,
+    caller_layout: Option<&move_core_types::annotated_value::MoveTypeLayout>,
+    resolved_layout: Option<
+        &anyhow::Result<Option<move_core_types::annotated_value::MoveTypeLayout>>,
+    >,
+) -> Result<Option<Display>, RpcError> {
+    use iota_types::object::MoveStructExt;
+
+    let iota_sdk_types::ObjectData::Struct(move_struct) = sdk_object.data() else {
+        return Ok(None);
+    };
+    let type_tag = move_struct.type_tag();
+    let iota_sdk_types::TypeTag::Struct(struct_tag) = &type_tag else {
+        return Ok(None);
+    };
+
+    let template_fields = match reader.get_display_fields(struct_tag) {
+        Ok(Some(template_fields)) => template_fields,
+        Ok(None) => return Ok(None),
+        // Best-effort, like `json`: a display-index read error surfaces as a
+        // Display carrying the error rather than failing the object — so one
+        // object's failure does not abort a whole `list_owned_objects` page.
+        Err(e) => {
+            return Ok(Some(Display::default().with_error(display_error_status(e))));
+        }
+    };
+
+    // Interpolate the templates against the object's annotated Move value,
+    // reusing the layout the caller resolved once (shared with `json` when both
+    // were requested) instead of resolving the same type again here.
+    use move_core_types::annotated_value::MoveTypeLayout;
+    let layout = match caller_layout {
+        Some(MoveTypeLayout::Struct(layout)) => layout,
+        Some(_) => {
+            return Ok(Some(
+                Display::default().with_error(display_error_status("unresolved type layout")),
+            ));
+        }
+        None => match resolved_layout {
+            Some(Ok(Some(MoveTypeLayout::Struct(layout)))) => layout,
+            Some(Ok(_)) | None => {
+                return Ok(Some(
+                    Display::default().with_error(display_error_status("unresolved type layout")),
+                ));
+            }
+            Some(Err(e)) => {
+                return Ok(Some(Display::default().with_error(display_error_status(e))));
+            }
+        },
+    };
+    // Display renders against the raw annotated Move struct, the representation
+    // GraphQL uses (`DisplayFieldLookup for MoveStruct`). JSON-RPC renders against
+    // the flattened `IotaMoveStruct` instead, so a template that indexes into a
+    // framework wrapper (e.g. `{id.id}`) resolves here but not there; ordinary
+    // templates (`{name}`, `{image_url}`) render identically on both.
+    let move_value = match move_struct.to_move_struct(layout) {
+        Ok(move_value) => move_value,
+        Err(e) => {
+            return Ok(Some(Display::default().with_error(display_error_status(e))));
+        }
+    };
+
+    let mut output_budget = iota_json_rpc_types::MAX_DISPLAY_OUTPUT_SIZE;
+    let fields = template_fields
+        .iter()
+        .map(|(name, template)| {
+            let field = DisplayField::default().with_name(name.clone());
+            match iota_json_rpc_types::render_display_template(
+                template,
+                &move_value,
+                &mut output_budget,
+            ) {
+                Ok(value) => field.with_value(value),
+                Err(e) => field.with_error(display_error_status(e)),
+            }
+        })
+        .collect();
+
+    Ok(Some(Display::default().with_fields(fields)))
+}
+
+/// A `google.rpc.Status` for a Display rendering failure.
+fn display_error_status(error: impl std::fmt::Display) -> iota_grpc_types::google::rpc::Status {
+    RpcError::internal().with_context(error).into_status_proto()
+}
+
+/// Builds a proto [`Objects`] from owned objects, rendering each through
+/// [`merge_object`] so their object fields are populated the same way as a
+/// direct object read, including any server-rendered field a reader-less
+/// conversion cannot produce.
+///
+/// The transaction and checkpoint paths hold their objects as
+/// `iota_types::object::Object` and carry the reader needed to resolve them,
+/// so they render here instead of through a reader-less conversion that could
+/// only fill `reference`/`bcs`.
+pub(crate) fn merge_objects(
+    source: Option<Vec<iota_types::object::Object>>,
+    reader: &Arc<GrpcReader>,
+    max_json_move_value_size: usize,
+    mask: &FieldMaskTree,
+) -> Result<Objects, RpcError> {
+    let mut objects = Objects::default();
+    if let Some(source) = source {
+        objects.objects = source
+            .into_iter()
+            .map(|obj| merge_object(obj, reader, max_json_move_value_size, mask))
+            .collect::<Result<Vec<_>, _>>()?;
+    }
+    Ok(objects)
 }
 
 impl Merge<&Objects> for Objects {

@@ -112,6 +112,9 @@ mod simtests {
                 // test sets.
                 max_load_shedding_percentage: 0,
                 overload_monitor_interval: Duration::from_secs(1),
+                // Keeps admission from shedding the local overload, so the
+                // transactions reach consensus and are shed there.
+                check_system_overload_at_signing: false,
                 ..Default::default()
             })
             .build()

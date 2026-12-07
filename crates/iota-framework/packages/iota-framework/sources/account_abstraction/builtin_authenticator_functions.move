@@ -114,9 +114,9 @@ public struct PublicKeyFieldName has copy, drop, store {}
 /// The built-in authenticator verifies the signature with the public key attached to the
 /// account (see `attach_public_key`), using that key's signature scheme.
 ///
-/// `MoveAuthenticator` must carry exactly one call argument — the signature — and no
-/// type arguments. `call_args[0]` must be a `Pure` argument containing a BCS-encoded
-/// `vector<u8>` whose decoded bytes are the flag-prefixed signature wire format of the
+/// `MoveAuthenticator` must carry exactly one call argument — the signature — and no type
+/// arguments; the executor passes `Account`. `call_args[0]` must be a `Pure` argument holding a
+/// BCS-encoded `vector<u8>` whose decoded bytes are the flag-prefixed signature wire format of the
 /// attached key's scheme, signing `IntentMessage(Intent::iota_transaction(), TransactionData)`:
 ///
 /// ```

@@ -920,6 +920,16 @@ impl<T: Send + Sync, V: store::SimulatorStore + Send + Sync> GrpcIndexes for Sim
         Ok(None)
     }
 
+    fn account_key_iter_by_id(
+        &self,
+        _key_id: [u8; 32],
+        _cursor: Option<iota_sdk_types::ObjectId>,
+    ) -> iota_types::storage::error::Result<
+        Box<dyn Iterator<Item = iota_types::storage::AccountKeyIteratorItem> + '_>,
+    > {
+        Ok(Box::new(std::iter::empty()))
+    }
+
     fn package_versions_iter(
         &self,
         _original_package_id: iota_sdk_types::ObjectId,
@@ -928,6 +938,13 @@ impl<T: Send + Sync, V: store::SimulatorStore + Send + Sync> GrpcIndexes for Sim
         Box<dyn Iterator<Item = iota_types::storage::PackageVersionIteratorItem> + '_>,
     > {
         Ok(Box::new(std::iter::empty()))
+    }
+
+    fn get_display_fields(
+        &self,
+        _object_type: &StructTag,
+    ) -> iota_types::storage::error::Result<Option<Vec<(String, String)>>> {
+        Ok(None)
     }
 }
 

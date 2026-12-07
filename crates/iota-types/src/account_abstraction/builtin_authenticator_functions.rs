@@ -1,48 +1,23 @@
 // Copyright (c) 2026 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use iota_sdk_types::{Address, Identifier, StructTag};
-use serde::{Deserialize, Serialize};
+use fastcrypto::hash::HashFunction;
+use iota_sdk_move_types::iota_framework::public_key::PublicKey;
+use iota_sdk_types::Identifier;
 
 use crate::{
     IOTA_FRAMEWORK_PACKAGE_ID,
-    account_abstraction::authenticator_function::AuthenticatorFunctionRefV1,
+    account_abstraction::authenticator_function::AuthenticatorFunctionRefV1, crypto::DefaultHash,
 };
 
 pub const BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME: Identifier =
     Identifier::from_static("builtin_authenticator_functions");
-
-pub const PUBLIC_KEY_FIELD_NAME_STRUCT_NAME: Identifier =
-    Identifier::from_static("PublicKeyFieldName");
 
 pub const BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME: &str = "builtin_authenticator_v1";
 
 /// The `#[error]` code of `builtin_authenticator_functions::EInvalidSignature`,
 /// the abort raised when the built-in authenticator rejects a signature.
 pub const INVALID_SIGNATURE_ERROR_CODE: u64 = 20;
-
-#[derive(Debug, Default, Serialize, Deserialize, Clone, Eq, PartialEq)]
-pub struct PublicKeyFieldName {
-    // This field is required to make a Rust struct compatible with an empty Move one.
-    // An empty Move struct contains a 1-byte dummy bool field because empty fields are not
-    // allowed in the bytecode.
-    dummy_field: bool,
-}
-
-impl PublicKeyFieldName {
-    pub fn tag() -> StructTag {
-        StructTag::new(
-            Address::FRAMEWORK,
-            BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME,
-            PUBLIC_KEY_FIELD_NAME_STRUCT_NAME,
-            Vec::new(),
-        )
-    }
-
-    pub fn to_bcs_bytes(&self) -> Vec<u8> {
-        bcs::to_bytes(&self).expect("PublicKeyFieldName is always BCS-serializable")
-    }
-}
 
 /// Returns an authentication function that references the built-in
 /// authenticator.
@@ -60,6 +35,21 @@ pub fn is_builtin_authenticator_function_ref(
     authenticator_function_ref: &AuthenticatorFunctionRefV1,
 ) -> bool {
     *authenticator_function_ref == builtin_authenticator_function_ref_v1()
+}
+
+/// The id a public key is keyed on in the RPC `account_key` index: the
+/// Blake2b-256 hash of the scheme flag followed by the raw key bytes. For
+/// MultiSig the raw bytes are the BCS-encoded committee.
+///
+/// For a Secp256k1, Secp256r1 or Passkey key it equals the key's address. It
+/// differs for an Ed25519 key, whose address hashes the key without the flag,
+/// and for a MultiSig key, whose address hashes another encoding of the
+/// committee.
+pub fn account_key_id(key: &PublicKey) -> [u8; 32] {
+    let mut hasher = DefaultHash::default();
+    hasher.update([key.scheme.flag]);
+    hasher.update(&key.raw_bytes);
+    hasher.finalize().digest
 }
 
 #[cfg(test)]

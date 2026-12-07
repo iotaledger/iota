@@ -2,14 +2,22 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
+use diesel::connection::BoxableConnection;
 use iota_common::random_util::TempDir;
 use iota_indexer::{
-    models::obj_indices::StoredObjectVersion, store::PgIndexerStore, test_utils::DBInitHook,
+    errors::Context,
+    insert_or_ignore_into,
+    models::{obj_indices::StoredObjectVersion, transactions::TxGlobalOrder},
+    schema::tx_global_order,
+    store::PgIndexerStore,
+    test_utils::DBInitHook,
+    transactional_blocking_with_retry,
 };
 use iota_sdk_types::{
-    Address, ObjectId, ObjectReference, OwnedObjectReference, Transaction, TransactionEffects,
+    Address, ObjectId, ObjectReference, OwnedObjectReference, Transaction, TransactionDigest,
+    TransactionEffects,
 };
 use iota_types::{
     effects::TransactionEffectsAPI,
@@ -38,6 +46,30 @@ macro_rules! read_only_blocking {
     }};
 }
 pub(crate) use read_only_blocking;
+
+/// Returns a hook that inserts the `tx_global_order` row of `digest`
+/// without sequence numbers, as optimistic indexing does before the
+/// checkpoint arrives.
+pub(crate) fn emulate_insertion_order_set_earlier_by_optimistic_indexing(
+    digest: TransactionDigest,
+) -> DBInitHook {
+    Box::new(move |pg_store: &PgIndexerStore| {
+        transactional_blocking_with_retry!(
+            &pg_store.blocking_cp(),
+            |conn| {
+                let insertable = TxGlobalOrder {
+                    tx_digest: digest.bytes().to_vec(),
+                    optimistic_sequence_number: None,
+                    tx_sequence_number: None,
+                };
+                insert_or_ignore_into!(tx_global_order::table, insertable, conn);
+                Ok::<(), IndexerError>(())
+            },
+            Duration::from_secs(60)
+        )
+        .unwrap()
+    })
+}
 
 pub(crate) struct TestSim {
     pub(crate) inner: Arc<Simulacrum>,
@@ -71,6 +103,17 @@ impl TestSim {
         )
         .await;
         pg_store
+    }
+
+    /// Returns the chain identifier: the digest of the genesis checkpoint.
+    pub(crate) fn chain_identifier(&self) -> [u8; 32] {
+        self.inner.with_store(|store| {
+            *store
+                .get_checkpoint_by_sequence_number(0)
+                .expect("the genesis checkpoint exists")
+                .digest()
+                .bytes()
+        })
     }
 
     /// Returns the address of the first account in the keystore.

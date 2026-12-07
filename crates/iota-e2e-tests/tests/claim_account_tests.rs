@@ -27,8 +27,6 @@ async fn test_claim_account_succeeds() {
 
     telemetry_subscribers::init_for_testing();
 
-    let _guard = enable_claim_account();
-
     let test_cluster = TestClusterBuilder::new()
         .with_epoch_duration_ms(20000)
         .build()
@@ -116,8 +114,6 @@ async fn test_claim_account_twice_is_rejected() {
 
     telemetry_subscribers::init_for_testing();
 
-    let _guard = enable_claim_account();
-
     let test_cluster = TestClusterBuilder::new()
         .with_epoch_duration_ms(20000)
         .build()
@@ -200,8 +196,7 @@ async fn test_claim_account_twice_is_rejected() {
 }
 
 /// Verify that a `ClaimAccountTransaction` is rejected at validity-check time
-/// with the default config of a local network, where
-/// `enable_claim_account_transaction` is disabled.
+/// when `enable_claim_account_transaction` is off, as on testnet and mainnet.
 #[cfg(msim)]
 #[sim_test]
 async fn test_claim_account_rejected_when_disabled() {
@@ -216,6 +211,7 @@ async fn test_claim_account_rejected_when_disabled() {
 
     telemetry_subscribers::init_for_testing();
 
+    let _guard = disable_claim_account();
     let test_cluster = TestClusterBuilder::new().build().await;
 
     let owner: Address = test_cluster
@@ -286,8 +282,6 @@ async fn test_claim_account_rejected_with_invalid_public_key() {
 
     telemetry_subscribers::init_for_testing();
 
-    let _guard = enable_claim_account();
-
     let test_cluster = TestClusterBuilder::new().build().await;
 
     let owner: Address = test_cluster
@@ -342,6 +336,7 @@ async fn test_claim_account_at_the_gas_floor_succeeds() {
     use iota_json_rpc_types::IotaTransactionBlockEffectsAPI;
     use iota_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
     use iota_sdk_crypto::{Signer, ed25519::Ed25519PrivateKey, simple::SimpleKeypair};
+    use iota_sdk_move_types::iota_framework::public_key::PublicKey as MovePublicKey;
     use iota_sdk_types::{
         ClaimAccountTransaction, SignatureScheme, SmartAccountClaim, Transaction, TransactionKind,
         UserSignature,
@@ -350,15 +345,12 @@ async fn test_claim_account_at_the_gas_floor_succeeds() {
             MultisigCommittee, MultisigMember, SimpleSignature,
         },
     };
-    use iota_types::{
-        move_public_key::MovePublicKey,
-        transaction::{TransactionAPI, TransactionEnvelope, claim_account_min_gas_budget},
+    use iota_types::transaction::{
+        TransactionAPI, TransactionEnvelope, claim_account_min_gas_budget,
     };
     use rand::{SeedableRng, rngs::StdRng};
 
     telemetry_subscribers::init_for_testing();
-
-    let _guard = enable_claim_account();
 
     let test_cluster = TestClusterBuilder::new().build().await;
     let rgp = test_cluster.get_reference_gas_price().await;
@@ -384,7 +376,7 @@ async fn test_claim_account_at_the_gas_floor_succeeds() {
         claim.public_key_raw_bytes.clone(),
     )
     .expect("a valid multisig key")
-    .address()
+    .derive_address()
     .expect("a multisig key derives an address");
     let budget = claim_account_min_gas_budget(
         &protocol_config,
@@ -447,8 +439,6 @@ async fn test_claim_account_rejected_when_key_does_not_derive_sender() {
     };
 
     telemetry_subscribers::init_for_testing();
-
-    let _guard = enable_claim_account();
 
     let test_cluster = TestClusterBuilder::new().build().await;
 
@@ -535,6 +525,7 @@ async fn test_claim_account_from_a_faulty_validator_is_refused_when_disabled() {
 
     telemetry_subscribers::init_for_testing();
 
+    let _guard = disable_claim_account();
     let test_cluster = TestClusterBuilder::new().build().await;
     let mut addresses = test_cluster
         .wallet
@@ -808,8 +799,6 @@ async fn run_second_claim_after_account_mutations(second_claim_with_newer_gas: b
 
     telemetry_subscribers::init_for_testing();
 
-    let _guard = enable_claim_account();
-
     let test_cluster = TestClusterBuilder::new()
         .with_epoch_duration_ms(600_000)
         .build()
@@ -982,93 +971,6 @@ async fn run_second_claim_after_account_mutations(second_claim_with_newer_gas: b
     assert!(effects.status().is_ok(), "{:?}", effects.status());
 }
 
-/// Two claims of one address sent at the same time: exactly one is kept.
-#[cfg(msim)]
-#[sim_test]
-async fn test_concurrent_claims_of_one_address_keep_one() {
-    use iota_json_rpc_types::IotaTransactionBlockEffectsAPI;
-    use iota_keys::keystore::AccountKeystore;
-    use iota_sdk_crypto::simple::SimpleKeypair;
-    use iota_sdk_types::{
-        Address, ClaimAccountTransaction, ObjectId, ObjectReference, SmartAccountClaim,
-        Transaction, TransactionKind,
-    };
-    use iota_types::transaction::{
-        TEST_ONLY_GAS_UNIT_FOR_HEAVY_COMPUTATION_STORAGE, TransactionAPI,
-    };
-
-    telemetry_subscribers::init_for_testing();
-
-    let _guard = enable_claim_account();
-
-    let test_cluster = TestClusterBuilder::new().build().await;
-    let owner: Address = test_cluster
-        .wallet
-        .config()
-        .keystore()
-        .addresses()
-        .into_iter()
-        .next()
-        .expect("wallet must have at least one account");
-    let keypair: SimpleKeypair = test_cluster
-        .wallet
-        .config()
-        .keystore()
-        .get_key(&owner)
-        .expect("keypair must exist for owner")
-        .as_keypair()
-        .expect("stored key must be a keypair")
-        .clone();
-    let rgp = test_cluster.get_reference_gas_price().await;
-    let coins = test_cluster
-        .wallet
-        .get_gas_objects_owned_by_address(owner, None)
-        .await
-        .expect("gas lookup must succeed");
-    let claim_tx = |gas: ObjectReference| {
-        let (public_key_scheme, public_key_raw_bytes) = claim_public_key(&keypair);
-        test_cluster.wallet.sign_transaction(&Transaction::new(
-            TransactionKind::new_claim_account(ClaimAccountTransaction::new_smart_account(
-                SmartAccountClaim {
-                    public_key_scheme,
-                    public_key_raw_bytes,
-                },
-            )),
-            owner,
-            gas,
-            rgp * TEST_ONLY_GAS_UNIT_FOR_HEAVY_COMPUTATION_STORAGE,
-            rgp,
-        ))
-    };
-    let (first, second) = (claim_tx(coins[0]), claim_tx(coins[1]));
-
-    let (first, second) = tokio::join!(
-        test_cluster.wallet.execute_transaction_may_fail(first),
-        test_cluster.wallet.execute_transaction_may_fail(second),
-    );
-    let succeeded = [&first, &second]
-        .into_iter()
-        .filter(|result| {
-            result.as_ref().is_ok_and(|response| {
-                response
-                    .effects
-                    .as_ref()
-                    .is_some_and(|effects| effects.status().is_ok())
-            })
-        })
-        .count();
-    assert_eq!(
-        succeeded, 1,
-        "exactly one claim must succeed; got {first:?} and {second:?}"
-    );
-    assert!(
-        test_cluster
-            .get_object_from_fullnode_store(&ObjectId::from(owner))
-            .await
-            .is_some()
-    );
-}
-
 /// An address claimed in an earlier epoch cannot be claimed again.
 #[cfg(msim)]
 #[sim_test]
@@ -1085,8 +987,6 @@ async fn test_claim_in_a_later_epoch_is_rejected() {
     };
 
     telemetry_subscribers::init_for_testing();
-
-    let _guard = enable_claim_account();
 
     let test_cluster = TestClusterBuilder::new().build().await;
     let owner: Address = test_cluster
@@ -1163,8 +1063,6 @@ async fn test_plain_signature_for_a_claimed_address_is_rejected() {
     };
 
     telemetry_subscribers::init_for_testing();
-
-    let _guard = enable_claim_account();
 
     let test_cluster = TestClusterBuilder::new().build().await;
     let owner: Address = test_cluster
@@ -1266,15 +1164,13 @@ async fn test_plain_signature_for_a_claimed_address_is_rejected() {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Turn on `enable_claim_account_transaction`, which no protocol version
-/// enables yet, with the bounds on a claim's cost that it needs, until the
-/// returned guard is dropped.
+/// Turns `enable_claim_account_transaction` off until the returned guard is
+/// dropped. The override is thread-local, so it reaches the nodes only in the
+/// simulator, which runs them on the test's thread.
 #[cfg(msim)]
-fn enable_claim_account() -> iota_protocol_config::OverrideGuard {
+fn disable_claim_account() -> iota_protocol_config::OverrideGuard {
     iota_protocol_config::ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-        config.set_claim_account_max_computation_units_for_testing(5_000);
-        config.set_claim_account_storage_bytes_bound_for_testing(2_000);
-        config.set_enable_claim_account_transaction_for_testing(true);
+        config.set_enable_claim_account_transaction_for_testing(false);
         config
     })
 }
@@ -1379,4 +1275,725 @@ fn created_smart_accounts(
 fn claim_public_key(kp: &iota_sdk_crypto::simple::SimpleKeypair) -> (u8, Vec<u8>) {
     let public_key = kp.public_key();
     (public_key.scheme().to_u8(), public_key.as_ref().to_vec())
+}
+
+// ---------------------------------------------------------------------------
+// Claims that reach a commit: sponsors, races through two validators, and
+// transactions a faulty validator admits
+// ---------------------------------------------------------------------------
+
+/// The Ed25519 keypair the wallet holds for `address`.
+#[cfg(msim)]
+fn wallet_keypair(
+    test_cluster: &test_cluster::TestCluster,
+    address: iota_sdk_types::Address,
+) -> iota_sdk_crypto::simple::SimpleKeypair {
+    use iota_keys::keystore::AccountKeystore;
+
+    test_cluster
+        .wallet
+        .config()
+        .keystore()
+        .get_key(&address)
+        .expect("the wallet holds the address's key")
+        .as_keypair()
+        .expect("stored key must be a keypair")
+        .clone()
+}
+
+/// A `ClaimAccount` of `owner` with `keypair`'s key, paid with `gas`,
+/// unsigned.
+#[cfg(msim)]
+fn claim_transaction(
+    keypair: &iota_sdk_crypto::simple::SimpleKeypair,
+    owner: iota_sdk_types::Address,
+    gas: iota_sdk_types::ObjectReference,
+    gas_price: u64,
+) -> iota_sdk_types::Transaction {
+    use iota_sdk_types::{
+        ClaimAccountTransaction, SmartAccountClaim, Transaction, TransactionKind,
+    };
+    use iota_types::transaction::TransactionAPI;
+
+    let (public_key_scheme, public_key_raw_bytes) = claim_public_key(keypair);
+    Transaction::new(
+        TransactionKind::new_claim_account(ClaimAccountTransaction::new_smart_account(
+            SmartAccountClaim {
+                public_key_scheme,
+                public_key_raw_bytes,
+            },
+        )),
+        owner,
+        gas,
+        gas_price * iota_types::transaction::TEST_ONLY_GAS_UNIT_FOR_HEAVY_COMPUTATION_STORAGE,
+        gas_price,
+    )
+}
+
+/// Submits `transaction` to `validator` alone and returns its answer.
+#[cfg(msim)]
+async fn submit_to(
+    test_cluster: &test_cluster::TestCluster,
+    validator: &iota_types::base_types::AuthorityName,
+    transaction: iota_types::transaction::TransactionEnvelope,
+) -> iota_types::messages_grpc::TxStatusUpdate {
+    use std::net::SocketAddr;
+
+    use iota_core::authority_client::validator_v2::ValidatorV2API;
+
+    let mut answers = test_cluster.authority_aggregator().authority_clients[validator]
+        .authority_client()
+        .clone()
+        .submit_tx(
+            vec![transaction],
+            Some(SocketAddr::new([127, 0, 0, 1].into(), 0)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answers.len(), 1);
+    answers.remove(0).1
+}
+
+/// Submits `transaction` to `validator`, which skips its validity and input
+/// checks, as a faulty validator can, so that it reaches a commit.
+#[cfg(msim)]
+async fn submit_through_a_faulty_validator(
+    test_cluster: &test_cluster::TestCluster,
+    validator: &iota_types::base_types::AuthorityName,
+    transaction: iota_types::transaction::TransactionEnvelope,
+) {
+    use iota_macros::{clear_fail_point, register_fail_point_if};
+    use iota_types::messages_grpc::TxStatusUpdate;
+
+    let faulty_sim_id = test_cluster
+        .swarm
+        .node(validator)
+        .unwrap()
+        .get_node_handle()
+        .unwrap()
+        .with(|_| iota_simulator::current_simnode_id());
+    for fail_point in ["admit-without-validity-check", "admit-without-input-checks"] {
+        register_fail_point_if(fail_point, move || {
+            iota_simulator::current_simnode_id() == faulty_sim_id
+        });
+    }
+    let answer = submit_to(test_cluster, validator, transaction).await;
+    clear_fail_point("admit-without-validity-check");
+    clear_fail_point("admit-without-input-checks");
+    assert!(
+        matches!(answer, TxStatusUpdate::Submitted),
+        "the faulty validator must submit the transaction, got {answer:?}"
+    );
+}
+
+/// How many transactions each validator has dropped at a commit.
+#[cfg(msim)]
+fn drops_at_a_commit(test_cluster: &test_cluster::TestCluster) -> Vec<u64> {
+    test_cluster
+        .all_validator_handles()
+        .iter()
+        .map(|handle| {
+            handle.with(|node| {
+                node.state()
+                    .metrics
+                    .consensus_handler_validation_dropped_transactions
+                    .get()
+            })
+        })
+        .collect()
+}
+
+/// What each validator records as the final drop of `digest`, waiting up to
+/// a minute for it; `None` where it records none.
+#[cfg(msim)]
+async fn drops_on_every_validator(
+    test_cluster: &test_cluster::TestCluster,
+    digest: iota_sdk_types::TransactionDigest,
+) -> Vec<Option<iota_types::error::IotaError>> {
+    let mut drops = vec![];
+    for handle in test_cluster.all_validator_handles() {
+        drops.push(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                handle.with_async(|node| async move {
+                    node.state()
+                        .epoch_store_for_testing()
+                        .notify_read_dropped_digests(digest)
+                        .await
+                }),
+            )
+            .await
+            .ok(),
+        );
+    }
+    drops
+}
+
+/// Whether each node of the cluster, the fullnode included, executed
+/// `digest`.
+#[cfg(msim)]
+fn executed_on_every_node(
+    test_cluster: &test_cluster::TestCluster,
+    digest: iota_sdk_types::TransactionDigest,
+) -> Vec<bool> {
+    test_cluster
+        .all_node_handles()
+        .iter()
+        .map(|handle| {
+            handle.with(|node| {
+                node.state()
+                    .get_transaction_cache_reader()
+                    .try_get_executed_effects(&digest)
+                    .unwrap()
+                    .is_some()
+            })
+        })
+        .collect()
+}
+
+/// Waits until the fullnode has executed `count` more checkpoints.
+#[cfg(msim)]
+async fn wait_for_checkpoints(test_cluster: &test_cluster::TestCluster, count: u64) {
+    let highest = || {
+        test_cluster.fullnode_handle.iota_node.with(|node| {
+            node.state()
+                .get_checkpoint_store()
+                .get_highest_executed_checkpoint_seq_number()
+                .unwrap()
+                .unwrap_or_default()
+        })
+    };
+    let target = highest() + count;
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        while highest() < target {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the fullnode must execute more checkpoints");
+}
+
+/// Another address pays for a claim: the claim creates the account at the
+/// sender's address, the sponsor's coin pays, and the sponsor still sends with
+/// its plain signature.
+#[cfg(msim)]
+#[sim_test]
+async fn sponsored_claim_account_succeeds() {
+    use iota_keys::keystore::AccountKeystore;
+    use iota_sdk_types::{ObjectId, UserSignature, crypto::Intent};
+    use iota_types::{
+        effects::TransactionEffectsAPI,
+        transaction::{TransactionAPI, TransactionEnvelope},
+    };
+
+    telemetry_subscribers::init_for_testing();
+    let test_cluster = TestClusterBuilder::new().build().await;
+    let sender = test_cluster.get_address_0();
+    let sponsor = test_cluster.get_address_1();
+    let rgp = test_cluster.get_reference_gas_price().await;
+    let sponsor_gas = first_gas_coin(&test_cluster.wallet, sponsor).await;
+    let mut tx = claim_transaction(
+        &wallet_keypair(&test_cluster, sender),
+        sender,
+        sponsor_gas,
+        rgp,
+    );
+    tx.gas_data_mut().owner = sponsor;
+    let keystore = test_cluster.wallet.config().keystore();
+    let signatures = [sender, sponsor]
+        .iter()
+        .map(|signer| {
+            UserSignature::Simple(
+                keystore
+                    .sign_secure(signer, &tx, Intent::iota_transaction())
+                    .unwrap(),
+            )
+        })
+        .collect();
+
+    let effects = test_cluster
+        .execute_transaction(TransactionEnvelope::from_user_sig_data(tx, signatures))
+        .await;
+
+    assert!(effects.status().is_success(), "{:?}", effects.status());
+    assert_eq!(
+        effects.gas_object().reference().object_id,
+        sponsor_gas.object_id
+    );
+    let account = effects
+        .created()
+        .into_iter()
+        .find(|created| matches!(created.owner(), Owner::Shared(_)))
+        .expect("the claim creates the account");
+    assert_eq!(account.reference().object_id, ObjectId::from(sender));
+    let transfer = test_cluster
+        .test_transaction_builder_with_sender(sponsor)
+        .await
+        .transfer_iota(Some(1), sender)
+        .build();
+    let effects = test_cluster.sign_and_execute_transaction(&transfer).await;
+    assert!(effects.status().is_success(), "{:?}", effects.status());
+}
+
+/// Two claims of one address submitted to two validators at once, so that no
+/// validator's soft lock sees both: both reach consensus, and post-consensus
+/// validation keeps one. Every node executes the same one; every validator
+/// drops the other with `AccountAlreadyExplicit` and tells its submitter, and
+/// its gas coin keeps its version.
+#[cfg(msim)]
+#[sim_test]
+async fn claims_sent_to_two_validators_keep_one() {
+    use iota_sdk_types::ObjectId;
+    use iota_types::{
+        error::{IotaError, UserInputError},
+        messages_grpc::TxStatusUpdate,
+    };
+
+    telemetry_subscribers::init_for_testing();
+    let test_cluster = TestClusterBuilder::new().build().await;
+    let owner = test_cluster.get_address_0();
+    let keypair = wallet_keypair(&test_cluster, owner);
+    let rgp = test_cluster.get_reference_gas_price().await;
+    let coins = test_cluster
+        .wallet
+        .get_gas_objects_owned_by_address(owner, None)
+        .await
+        .unwrap();
+    let claims = [coins[0], coins[1]].map(|gas| {
+        test_cluster
+            .wallet
+            .sign_transaction(&claim_transaction(&keypair, owner, gas, rgp))
+    });
+    let validators = test_cluster.get_validator_pubkeys();
+
+    let answers = tokio::join!(
+        submit_to(&test_cluster, &validators[0], claims[0].clone()),
+        submit_to(&test_cluster, &validators[1], claims[1].clone()),
+    );
+
+    assert!(
+        matches!(
+            answers,
+            (TxStatusUpdate::Submitted, TxStatusUpdate::Submitted)
+        ),
+        "{answers:?}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while test_cluster
+            .get_object_from_fullnode_store(&ObjectId::from(owner))
+            .await
+            .is_none()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("one claim must create the account");
+    let executed: Vec<_> = claims
+        .iter()
+        .map(|claim| executed_on_every_node(&test_cluster, *claim.digest()))
+        .collect();
+    let winner = executed
+        .iter()
+        .position(|nodes| nodes.iter().any(|executed| *executed))
+        .expect("a node executed one of the claims");
+    let loser = 1 - winner;
+    wait_for_checkpoints(&test_cluster, 5).await;
+    assert!(
+        executed_on_every_node(&test_cluster, *claims[winner].digest())
+            .iter()
+            .all(|executed| *executed)
+    );
+    assert!(
+        executed_on_every_node(&test_cluster, *claims[loser].digest())
+            .iter()
+            .all(|executed| !*executed)
+    );
+    let already_explicit: IotaError =
+        UserInputError::AccountAlreadyExplicit { address: owner }.into();
+    assert!(
+        drops_on_every_validator(&test_cluster, *claims[loser].digest())
+            .await
+            .iter()
+            .all(|drop| drop.as_ref() == Some(&already_explicit))
+    );
+    let loser_gas = [coins[0], coins[1]][loser];
+    assert_eq!(
+        test_cluster
+            .get_latest_object_ref(&loser_gas.object_id)
+            .await,
+        loser_gas
+    );
+}
+
+/// A claim of each wallet address submitted to one validator while a
+/// plain-signed transfer of the address is submitted to another: the claim
+/// is admitted and always executes, and the transfer either executes on every
+/// node or on none, as post-consensus validation kept it before the claim or
+/// dropped it after. A transfer that executes is in its claim's consensus
+/// commit or in an earlier one. A transfer refused at admission because its
+/// validator already executed the claim executes on no node. Which outcome an
+/// address gets depends on the seed, and one run may see only one of them; the
+/// unit tests of post-consensus validation check both orders in one commit.
+#[cfg(msim)]
+#[sim_test]
+async fn claim_racing_a_plain_signed_transfer_has_one_outcome_on_every_node() {
+    use futures::future::join_all;
+    use iota_types::{
+        effects::TransactionEffectsAPI,
+        error::{IotaError, UserInputError},
+        messages_grpc::TxStatusUpdate,
+    };
+
+    telemetry_subscribers::init_for_testing();
+    let test_cluster = TestClusterBuilder::new().build().await;
+    let rgp = test_cluster.get_reference_gas_price().await;
+    let validators = test_cluster.get_validator_pubkeys();
+    let owners = test_cluster.get_addresses();
+    let mut pairs = vec![];
+    for &owner in &owners {
+        let keypair = wallet_keypair(&test_cluster, owner);
+        let coins = test_cluster
+            .wallet
+            .get_gas_objects_owned_by_address(owner, None)
+            .await
+            .unwrap();
+        let claim = test_cluster
+            .wallet
+            .sign_transaction(&claim_transaction(&keypair, owner, coins[0], rgp));
+        let transfer = test_cluster.wallet.sign_transaction(
+            &iota_test_transaction_builder::TestTransactionBuilder::new(owner, coins[1], rgp)
+                .transfer_iota(Some(1), iota_sdk_types::Address::ZERO)
+                .build(),
+        );
+        pairs.push((claim, transfer));
+    }
+
+    let answers = join_all(pairs.iter().flat_map(|(claim, transfer)| {
+        [
+            submit_to(&test_cluster, &validators[0], claim.clone()),
+            submit_to(&test_cluster, &validators[1], transfer.clone()),
+        ]
+    }))
+    .await;
+    let mut refused_transfers = std::collections::HashSet::new();
+    for (((claim, transfer), answers), owner) in pairs.iter().zip(answers.chunks(2)).zip(&owners) {
+        assert!(
+            matches!(answers[0], TxStatusUpdate::Submitted),
+            "claim {}: {:?}",
+            claim.digest(),
+            answers[0]
+        );
+        match &answers[1] {
+            TxStatusUpdate::Submitted => {}
+            TxStatusUpdate::Rejected { error }
+                if *error
+                    == IotaError::from(UserInputError::PlainSignatureForExplicitAccount {
+                        address: *owner,
+                    }) =>
+            {
+                refused_transfers.insert(*transfer.digest());
+            }
+            answer => panic!("transfer {}: {answer:?}", transfer.digest()),
+        }
+    }
+
+    let claims: Vec<_> = pairs.iter().map(|(claim, _)| *claim.digest()).collect();
+    let effects = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        test_cluster
+            .fullnode_handle
+            .iota_node
+            .with_async(|node| async move {
+                node.state()
+                    .get_transaction_cache_reader()
+                    .try_notify_read_executed_effects("", &claims)
+                    .await
+            }),
+    )
+    .await
+    .expect("every claim must execute")
+    .unwrap();
+    assert!(effects.iter().all(|effects| effects.status().is_success()));
+    wait_for_checkpoints(&test_cluster, 10).await;
+    let commits = consensus_commits(&test_cluster);
+    for (claim, transfer) in &pairs {
+        let executed = executed_on_every_node(&test_cluster, *transfer.digest());
+        assert!(
+            executed.iter().all(|on_node| *on_node == executed[0]),
+            "transfer {}: {executed:?}",
+            transfer.digest()
+        );
+        assert!(
+            !(executed[0] && refused_transfers.contains(transfer.digest())),
+            "transfer {} was refused at admission, but it executed",
+            transfer.digest()
+        );
+        // Checkpoints keep the order of commits but not the consensus order
+        // inside one, so only a transfer in a later commit than its claim is
+        // known to be sequenced after it.
+        if executed[0] {
+            assert!(
+                commits[transfer.digest()] <= commits[claim.digest()],
+                "transfer {} executed, but it is in a later commit than its claim",
+                transfer.digest()
+            );
+        }
+    }
+}
+
+/// The consensus commit of each transaction in the fullnode's checkpoints,
+/// numbered in commit order. A checkpoint lists each commit's consensus commit
+/// prologue first and then the commit's other transactions, sorted by digest
+/// rather than in consensus order.
+#[cfg(msim)]
+fn consensus_commits(
+    test_cluster: &test_cluster::TestCluster,
+) -> std::collections::HashMap<iota_sdk_types::TransactionDigest, u64> {
+    use iota_types::transaction::TransactionAPI;
+
+    test_cluster.fullnode_handle.iota_node.with(|node| {
+        let state = node.state();
+        let store = state.get_checkpoint_store();
+        let highest = store
+            .get_highest_executed_checkpoint_seq_number()
+            .unwrap()
+            .expect("the fullnode executed checkpoints");
+        let mut commit = 0;
+        let mut commits = std::collections::HashMap::new();
+        for sequence_number in 0..=highest {
+            let checkpoint = store
+                .get_checkpoint_by_sequence_number(sequence_number)
+                .unwrap()
+                .expect("the fullnode holds the checkpoints it executed");
+            let contents = store
+                .get_checkpoint_contents(&checkpoint.contents_digest)
+                .unwrap()
+                .expect("the fullnode holds the contents of its checkpoints");
+            for digests in contents.transactions() {
+                let transaction = state
+                    .get_transaction_cache_reader()
+                    .get_transaction_block(&digests.transaction)
+                    .expect("the fullnode holds the transactions of its checkpoints");
+                if matches!(
+                    transaction.data().transaction().kind(),
+                    iota_sdk_types::TransactionKind::ConsensusCommitPrologueV1(_)
+                ) {
+                    commit += 1;
+                }
+                commits.insert(digests.transaction, commit);
+            }
+        }
+        commits
+    })
+}
+
+/// After a claim executed, a validator that skips its admission checks puts a
+/// second claim of the address in a block. Every validator drops it at the
+/// commit with `AccountAlreadyExplicit`, nobody executes it, and the account
+/// and the claim's gas coin are left as they were.
+#[cfg(msim)]
+#[sim_test]
+async fn second_claim_admitted_by_a_faulty_validator_is_dropped_at_the_commit() {
+    use iota_sdk_types::ObjectId;
+    use iota_types::error::{IotaError, UserInputError};
+
+    telemetry_subscribers::init_for_testing();
+    let test_cluster = TestClusterBuilder::new().build().await;
+    let owner = test_cluster.get_address_0();
+    let keypair = wallet_keypair(&test_cluster, owner);
+    let rgp = test_cluster.get_reference_gas_price().await;
+    let first = claim_transaction(
+        &keypair,
+        owner,
+        first_gas_coin(&test_cluster.wallet, owner).await,
+        rgp,
+    );
+    test_cluster
+        .wallet
+        .execute_transaction_may_fail(test_cluster.wallet.sign_transaction(&first))
+        .await
+        .expect("the first claim must execute");
+    let account = test_cluster
+        .get_latest_object_ref(&ObjectId::from(owner))
+        .await;
+    let gas = first_gas_coin(&test_cluster.wallet, owner).await;
+    let second = test_cluster
+        .wallet
+        .sign_transaction(&claim_transaction(&keypair, owner, gas, rgp));
+    let digest = *second.digest();
+
+    submit_through_a_faulty_validator(
+        &test_cluster,
+        &test_cluster.get_validator_pubkeys()[0],
+        second,
+    )
+    .await;
+
+    let already_explicit: IotaError =
+        UserInputError::AccountAlreadyExplicit { address: owner }.into();
+    assert_eq!(
+        drops_on_every_validator(&test_cluster, digest).await,
+        vec![Some(already_explicit); test_cluster.all_validator_handles().len()]
+    );
+    wait_for_checkpoints(&test_cluster, 5).await;
+    assert!(
+        executed_on_every_node(&test_cluster, digest)
+            .iter()
+            .all(|executed| !*executed)
+    );
+    assert_eq!(
+        test_cluster
+            .get_latest_object_ref(&ObjectId::from(owner))
+            .await,
+        account
+    );
+    assert_eq!(
+        test_cluster.get_latest_object_ref(&gas.object_id).await,
+        gas
+    );
+}
+
+/// After a claim executed, a validator that skips its admission checks submits
+/// a transfer of the address signed with its plain signature. Every validator
+/// drops it at a commit, no node executes it and its gas coin keeps its
+/// version. The same transfer signed through the account's built-in
+/// authenticator, with the same digest, then executes. The commit saves the
+/// plain-signed copy's drop as a dropped copy, which
+/// `notify_read_dropped_digests` does not report, so the drop is seen in each
+/// validator's count of drops at a commit, and the unit tests of
+/// post-consensus validation check its error.
+#[cfg(msim)]
+#[sim_test]
+async fn plain_signature_admitted_by_a_faulty_validator_is_dropped_at_the_commit() {
+    use iota_json_rpc_types::IotaTransactionBlockEffectsAPI;
+    use iota_sdk_types::ObjectId;
+
+    telemetry_subscribers::init_for_testing();
+    let test_cluster = TestClusterBuilder::new().build().await;
+    let owner = test_cluster.get_address_0();
+    let keypair = wallet_keypair(&test_cluster, owner);
+    let rgp = test_cluster.get_reference_gas_price().await;
+    let claim = claim_transaction(
+        &keypair,
+        owner,
+        first_gas_coin(&test_cluster.wallet, owner).await,
+        rgp,
+    );
+    let response = test_cluster
+        .wallet
+        .execute_transaction_may_fail(test_cluster.wallet.sign_transaction(&claim))
+        .await
+        .expect("the claim must execute");
+    let effects = response.effects.expect("response must include effects");
+    let Owner::Shared(initial_shared_version) = effects
+        .created()
+        .iter()
+        .find(|created| created.reference.object_id == ObjectId::from(owner))
+        .expect("the claim creates the account")
+        .owner
+        .clone()
+    else {
+        panic!("the account must be shared");
+    };
+    let gas = first_gas_coin(&test_cluster.wallet, owner).await;
+    let transfer = iota_test_transaction_builder::TestTransactionBuilder::new(owner, gas, rgp)
+        .transfer_iota(Some(1), iota_sdk_types::Address::ZERO)
+        .with_gas_budget(
+            rgp * iota_types::transaction::TEST_ONLY_GAS_UNIT_FOR_HEAVY_COMPUTATION_STORAGE,
+        )
+        .build();
+    let plain = test_cluster.wallet.sign_transaction(&transfer);
+    let digest = *plain.digest();
+    let drops_before = drops_at_a_commit(&test_cluster);
+
+    submit_through_a_faulty_validator(
+        &test_cluster,
+        &test_cluster.get_validator_pubkeys()[0],
+        plain,
+    )
+    .await;
+
+    wait_for_checkpoints(&test_cluster, 10).await;
+    let drops_after = drops_at_a_commit(&test_cluster);
+    assert!(
+        drops_before
+            .iter()
+            .zip(&drops_after)
+            .all(|(before, after)| after > before),
+        "every validator must drop the transfer at a commit: {drops_before:?} -> {drops_after:?}"
+    );
+    assert!(
+        executed_on_every_node(&test_cluster, digest)
+            .iter()
+            .all(|executed| !*executed)
+    );
+    assert_eq!(
+        test_cluster.get_latest_object_ref(&gas.object_id).await,
+        gas
+    );
+    let response =
+        execute_as_claimed_account(&test_cluster, &keypair, transfer, initial_shared_version).await;
+    assert_eq!(response.digest, digest);
+    let effects = response.effects.expect("response must include effects");
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+}
+
+/// A validator that skips its admission checks puts in a block a claim whose
+/// key does not derive its sender, signed by the sender. Block verification
+/// does not run the validity check, so the block is accepted, and every
+/// validator drops the claim at the commit with the validity error. The
+/// rightful claim of the address then executes.
+#[cfg(msim)]
+#[sim_test]
+async fn claim_whose_key_does_not_derive_the_sender_from_a_faulty_validator_is_dropped_at_the_commit()
+ {
+    use iota_json_rpc_types::IotaTransactionBlockEffectsAPI;
+    use iota_types::error::{IotaError, UserInputError};
+
+    telemetry_subscribers::init_for_testing();
+    let test_cluster = TestClusterBuilder::new().build().await;
+    let owner = test_cluster.get_address_0();
+    let other = test_cluster.get_address_1();
+    let rgp = test_cluster.get_reference_gas_price().await;
+    let coins = test_cluster
+        .wallet
+        .get_gas_objects_owned_by_address(owner, None)
+        .await
+        .unwrap();
+    let mismatched = test_cluster.wallet.sign_transaction(&claim_transaction(
+        &wallet_keypair(&test_cluster, other),
+        owner,
+        coins[0],
+        rgp,
+    ));
+    let digest = *mismatched.digest();
+
+    submit_through_a_faulty_validator(
+        &test_cluster,
+        &test_cluster.get_validator_pubkeys()[0],
+        mismatched,
+    )
+    .await;
+
+    let mismatch: IotaError = UserInputError::IncorrectUserSignature {
+        error: format!("claimed public key derives {other} but the sender is {owner}"),
+    }
+    .into();
+    assert_eq!(
+        drops_on_every_validator(&test_cluster, digest).await,
+        vec![Some(mismatch); test_cluster.all_validator_handles().len()]
+    );
+    let response = test_cluster
+        .wallet
+        .execute_transaction_may_fail(test_cluster.wallet.sign_transaction(&claim_transaction(
+            &wallet_keypair(&test_cluster, owner),
+            owner,
+            coins[1],
+            rgp,
+        )))
+        .await
+        .expect("the rightful claim must execute");
+    let effects = response.effects.expect("response must include effects");
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
 }

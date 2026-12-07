@@ -84,6 +84,18 @@ fun create_multisig_key_multiple_signers() {
 }
 
 #[test]
+fun create_multisig_key_secp256r1_member_in_compact_encoding() {
+    // Multisig with a Secp256r1 member in the SEC1 compact encoding (prefix 0x05). Member keys
+    // are not checked, so the key is created.
+    // vec_len(1) | tag(2=Secp256r1) | key(33B) | weight(1) | threshold_le(1)
+    let raw = x"0102056b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296010100";
+    let public_key = public_key::create(signature_scheme::multisig(), raw);
+
+    assert_eq(public_key.scheme(), signature_scheme::multisig());
+    assert_ref_eq(public_key.raw_bytes(), &raw);
+}
+
+#[test]
 fun create_multisig_key_secp256k1_member_not_on_curve() {
     // Multisig with a Secp256k1 member whose bytes are all-zero (prefix 0x00 is invalid). Member
     // keys are not checked against their curves, so the key is created.
@@ -239,6 +251,23 @@ fun create_secp256r1_uncompressed_key_aborts() {
 #[expected_failure(abort_code = iota::public_key::EInvalidPublicKeyBytes)]
 fun create_passkey_uncompressed_key_aborts() {
     public_key::create(signature_scheme::passkey(), SECP256R1_G_UNCOMPRESSED);
+}
+
+/// The secp256r1 generator point in the SEC1 compact encoding (prefix 0x05), which decodes to
+/// the generator point.
+const SECP256R1_G_COMPACT: vector<u8> =
+    x"056b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296";
+
+#[test]
+#[expected_failure(abort_code = iota::public_key::EInvalidPublicKeyBytes)]
+fun create_secp256r1_compact_key_aborts() {
+    public_key::create(signature_scheme::secp256r1(), SECP256R1_G_COMPACT);
+}
+
+#[test]
+#[expected_failure(abort_code = iota::public_key::EInvalidPublicKeyBytes)]
+fun create_passkey_compact_key_aborts() {
+    public_key::create(signature_scheme::passkey(), SECP256R1_G_COMPACT);
 }
 
 #[test]
@@ -558,6 +587,31 @@ fun to_iota_address_vectors() {
         public_key::from_prefixed_bytes(MULTISIG_SECP256K1_SECP256R1_PK).to_iota_address(),
         MULTISIG_SECP256K1_SECP256R1_ADDR,
     );
+}
+
+// `create` rejects these keys first, so these tests call the native directly.
+
+#[test]
+#[expected_failure(abort_code = iota::public_key::EAddressDerivationFailed)]
+fun to_iota_address_impl_unknown_flag_aborts() {
+    // 0x05 is not a recognized scheme
+    public_key::to_iota_address_impl_for_testing(
+        0x05,
+        &x"02337cca2171fdbfcfd657fa59881f46269f1e590b5ffab6023686c7ad2ecc2c1c",
+    );
+}
+
+#[test]
+#[expected_failure(abort_code = iota::public_key::EAddressDerivationFailed)]
+fun to_iota_address_impl_wrong_length_aborts() {
+    // 1 raw byte — ed25519 requires 32
+    public_key::to_iota_address_impl_for_testing(signature_scheme::ed25519().flag(), &x"00");
+}
+
+#[test]
+#[expected_failure(abort_code = iota::public_key::EAddressDerivationFailed)]
+fun to_iota_address_impl_malformed_multisig_aborts() {
+    public_key::to_iota_address_impl_for_testing(signature_scheme::multisig().flag(), &x"00");
 }
 
 // === verify_personal_message_signature ===

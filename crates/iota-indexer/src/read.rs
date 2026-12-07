@@ -34,12 +34,13 @@ use iota_json_rpc_types::{
     TransactionFilter, TransactionFilterV2,
 };
 use iota_package_resolver::{
-    Package, PackageStore, PackageStoreWithLruCache, Resolver, error::Error as PackageResolverError,
+    Limits, Package, PackageStore, PackageStoreWithLruCache, Resolver,
+    error::Error as PackageResolverError,
 };
 use iota_sdk_move_types::iota_framework::{balance::Supply, vec_map::VecMap};
 use iota_sdk_types::{
-    Address, CheckpointDigest, ObjectId, StructTag, TransactionDigest, TransactionEvents, TypeTag,
-    Version,
+    Address, CheckpointDigest, Digest, ObjectId, StructTag, TransactionDigest, TransactionEvents,
+    TypeTag, Version,
 };
 use iota_transaction_builder::DataReader;
 use iota_types::{
@@ -93,7 +94,7 @@ use crate::{
     schema::{
         address_metrics, addresses, chain_identifier, checkpoints, display, epochs, events,
         objects, objects_version, optimistic_transactions, packages, pruner_cp_watermark,
-        transactions, tx_global_order,
+        smart_account_keys, transactions, tx_global_order,
     },
     store::{diesel_macro::*, package_resolver::IndexerStorePackageResolver},
     types::{IndexerResult, OwnerType},
@@ -200,7 +201,8 @@ impl IndexerReader {
     pub fn new(pool: ConnectionPool, watermark_cache: WatermarkCache) -> Self {
         let indexer_store_pkg_resolver = IndexerStorePackageResolver::new(pool.clone());
         let package_cache = PackageStoreWithLruCache::new(indexer_store_pkg_resolver);
-        let package_resolver = Arc::new(Resolver::new(package_cache));
+        let package_resolver =
+            Arc::new(Resolver::new_with_limits(package_cache, Limits::default()));
         let obj_type_cache = Arc::new(Mutex::new(SizedCache::with_size(10000)));
         Self {
             pool,
@@ -2311,6 +2313,46 @@ impl IndexerReader {
             this.get_dynamic_fields_raw(parent_object_id, cursor, limit)
         })
         .await
+    }
+
+    pub async fn get_smart_accounts_in_blocking_task(
+        &self,
+        key_id: Digest,
+        cursor: Option<ObjectId>,
+        limit: usize,
+    ) -> Result<Vec<ObjectId>, IndexerError> {
+        self.spawn_blocking(move |this| this.get_smart_accounts(key_id, cursor, limit))
+            .await
+    }
+
+    fn get_smart_accounts(
+        &self,
+        key_id: Digest,
+        cursor: Option<ObjectId>,
+        limit: usize,
+    ) -> Result<Vec<ObjectId>, IndexerError> {
+        let account_ids: Vec<Vec<u8>> = read_only_blocking!(&self.pool, |conn| {
+            let mut query = smart_account_keys::table
+                .filter(smart_account_keys::key_id.eq(key_id.into_bytes().to_vec()))
+                .select(smart_account_keys::account_id)
+                .order(smart_account_keys::account_id.asc())
+                .limit(limit as i64)
+                .into_boxed();
+            if let Some(cursor) = cursor {
+                query = query.filter(smart_account_keys::account_id.gt(cursor.as_bytes().to_vec()));
+            }
+            query.load::<Vec<u8>>(conn)
+        })?;
+        account_ids
+            .into_iter()
+            .map(|id| {
+                ObjectId::from_bytes(&id).map_err(|e| {
+                    IndexerError::PersistentStorageDataCorruption(format!(
+                        "failed to convert {id:?} to account_id for smart_account_keys with key_id {key_id}: {e}"
+                    ))
+                })
+            })
+            .collect()
     }
 
     fn get_dynamic_fields_raw(

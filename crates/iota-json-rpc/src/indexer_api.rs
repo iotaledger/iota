@@ -17,7 +17,7 @@ use iota_json_rpc_types::{
     DynamicFieldPage, EventFilter, EventPage, IotaNameRecord, IotaObjectDataFilter,
     IotaObjectDataOptions, IotaObjectResponse, IotaObjectResponseError, IotaObjectResponseQuery,
     IotaTransactionBlockResponse, IotaTransactionBlockResponseQuery,
-    IotaTransactionBlockResponseQueryV2, ObjectsPage, OwnedObjectCursor, Page,
+    IotaTransactionBlockResponseQueryV2, ObjectsPage, OwnedObjectCursor, Page, SmartAccountsPage,
     TransactionBlocksPage,
 };
 use iota_metrics::spawn_monitored_blocking;
@@ -27,7 +27,7 @@ use iota_names::{
 };
 use iota_open_rpc::Module;
 use iota_sdk_move_types::iota_framework::dynamic_field::Field;
-use iota_sdk_types::{Address, ObjectId, TransactionDigest, TypeTag};
+use iota_sdk_types::{Address, Digest, ObjectId, TransactionDigest, TypeTag};
 use iota_storage::key_value_store::TransactionKeyValueStore;
 use iota_types::{
     base_types::ObjectInfo, dynamic_field::DynamicFieldName, error::UserInputError, event::EventID,
@@ -107,7 +107,6 @@ impl<R: ReadApiServer> IndexerApi<R> {
                 let layout = self.state.get_object_layout(&object)?;
                 object_response(
                     &self.state,
-                    &self.transaction_kv_store,
                     ObjectRead::Exists(object.object_ref(), object, layout),
                     &options.unwrap_or_default(),
                 )
@@ -173,9 +172,11 @@ impl<R: ReadApiServer> IndexerApiServer for IndexerApi<R> {
                             Ok(ObjectRead::Exists(object.object_ref(), object, layout))
                         })
                         .collect::<Result<Vec<_>, Error>>()?;
-                    try_join_all(reads.into_iter().map(|read| {
-                        object_response(&self.state, &self.transaction_kv_store, read, &options)
-                    }))
+                    try_join_all(
+                        reads
+                            .into_iter()
+                            .map(|read| object_response(&self.state, read, &options)),
+                    )
                     .await?
                 }
                 false => page
@@ -391,6 +392,33 @@ impl<R: ReadApiServer> IndexerApiServer for IndexerApi<R> {
                 .inc_by(resolved.len() as u64);
             Ok(DynamicFieldPage {
                 data: resolved,
+                next_cursor,
+                has_next_page,
+                oldest_available_checkpoint: None,
+            })
+        }
+        .trace()
+        .await
+    }
+
+    #[instrument(skip(self))]
+    async fn get_smart_accounts(
+        &self,
+        key_id: Digest,
+        cursor: Option<ObjectId>,
+        limit: Option<usize>,
+    ) -> RpcResult<SmartAccountsPage> {
+        async move {
+            let limit = cap_page_limit(limit);
+            let mut data = self
+                .state
+                .get_smart_accounts(key_id, cursor, limit + 1)
+                .map_err(Error::from)?;
+            let has_next_page = data.len() > limit;
+            data.truncate(limit);
+            let next_cursor = data.last().copied();
+            Ok(SmartAccountsPage {
+                data,
                 next_cursor,
                 has_next_page,
                 oldest_available_checkpoint: None,

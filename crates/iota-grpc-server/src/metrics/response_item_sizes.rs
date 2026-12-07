@@ -16,6 +16,7 @@ pub(crate) enum ResponseItemKind {
     Checkpoint,
     DynamicField,
     OwnedObject,
+    SmartAccount,
 }
 
 /// Adds up the sizes of the messages of one checkpoint while the stream builds

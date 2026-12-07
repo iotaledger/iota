@@ -727,6 +727,7 @@ def generate_compose_file(
         lines.append("      - --amount=200000000000")
         lines.append("      - --max-request-per-second=50")
         lines.append("      - --ttl-expiration=150")
+        lines.append("      - --fullnode-grpc-url=http://fullnode-1:50051")
         lines.append("    ports:")
         lines.append('      - "127.0.0.1:5003:5003/tcp"')
         lines.append("    networks:")

@@ -84,6 +84,11 @@ echo "build date:                 $BUILD_DATE"
 echo "git revision:               $GIT_REVISION"
 echo
 
+# Each image builds only its own packages with `-p`, so every feature in
+# CARGO_BUILD_FEATURES must exist in the package of the image's main binary, or
+# cargo fails. Images that build several binaries apply it only to the first
+# one, and iota-tools does not use it.
+
 # Check if we should use cache mounts
 if [ "${DOCKER_BUILDKIT:-0}" = "1" ]; then
 	print_step "Cache mounts enabled - creating temporary Dockerfile with cache support"

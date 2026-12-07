@@ -10,12 +10,19 @@ use std::{
     collections::{BTreeSet, HashMap, hash_map::Entry},
     hash::Hasher,
     ops::Bound,
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
+use iota_sdk_move_types::iota_framework::{
+    builtin_authenticator_functions::PublicKeyFieldName,
+    display::{Display, VersionUpdated},
+    dynamic_field::Field,
+    public_key::PublicKey,
+    vec_map::VecMap,
+};
 use iota_sdk_types::{
-    Address, ObjectId, ObjectReference, Owner, StructTag, TransactionDigest, TransactionEffects,
-    TransactionEvents, TransactionEventsDigest, TypeTag, Version,
+    Address, Event, ObjectId, ObjectReference, Owner, StructTag, TransactionDigest,
+    TransactionEffects, TransactionEvents, TransactionEventsDigest, TypeTag, Version,
 };
 use iota_types::{
     base_types::TxSequenceNumber,
@@ -32,6 +39,7 @@ use move_core_types::{
     account_address::AccountAddress, identifier::Identifier, language_storage::ModuleId,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tracing::error;
 use typed_store::{
     DBMapUtils, TypedStoreError,
     database::Database,
@@ -47,6 +55,28 @@ use crate::epoch_buckets::{BucketReopen, bucket_metrics_label};
 pub enum IndexGroup {
     JsonRpc,
     Grpc,
+}
+
+/// Whether a store serving `groups` maintains the tables shared by the JSON-RPC
+/// and gRPC groups. Both groups maintain `display` and `account_key`, so the
+/// per-table gates below share this membership while staying distinct, in case
+/// a future group maintains one table but not the other.
+fn maintains_shared_tables(groups: &BTreeSet<IndexGroup>) -> bool {
+    groups.contains(&IndexGroup::JsonRpc) || groups.contains(&IndexGroup::Grpc)
+}
+
+/// Whether a store serving `groups` maintains the shared `display` table, so
+/// every write path that fills `display` gates on this rather than on a single
+/// group.
+pub(super) fn maintains_display(groups: &BTreeSet<IndexGroup>) -> bool {
+    maintains_shared_tables(groups)
+}
+
+/// Whether a store serving `groups` maintains the shared `account_key` table,
+/// so every write path that fills `account_key` gates on this rather than on a
+/// single group.
+pub(super) fn maintains_account_key(groups: &BTreeSet<IndexGroup>) -> bool {
+    maintains_shared_tables(groups)
 }
 
 /// A singleton stored in the `meta` table.
@@ -354,6 +384,128 @@ pub(super) fn merge_coin_into(
     }
 }
 
+/// Key of the `display` table: one entry per type that has a published
+/// Display template.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub(crate) struct DisplayIndexKey {
+    pub(super) object_type: StructTag,
+}
+
+/// Display index value: the `Display<T>` object the template came from, its
+/// version, and the template as `(field, template)` pairs in publication order.
+/// The object id lets the seed tell one `Display<T>` of a type from another, so
+/// it never overwrites the event path's row with a different object's template.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub(crate) struct DisplayIndexInfo {
+    pub(super) object_id: ObjectId,
+    pub(super) version: u16,
+    pub(super) fields: Vec<(String, String)>,
+}
+
+/// The display row `event` contributes, when it is a
+/// `DisplayVersionUpdatedEvent<T>`; keyed by the displayed type `T`.
+pub(super) fn try_create_display_index_info(
+    event: &Event,
+) -> Option<(DisplayIndexKey, DisplayIndexInfo)> {
+    if !event.struct_tag.is_display_version_updated() {
+        return None;
+    }
+    let [TypeTag::Struct(object_type)] = event.struct_tag.type_params() else {
+        return None;
+    };
+    let display_event: VersionUpdated<()> = bcs::from_bytes(&event.contents).ok()?;
+    let fields: VecMap<String, String> = display_event.fields.try_into().ok()?;
+    let fields = fields
+        .contents
+        .into_iter()
+        .map(|entry| (entry.key, entry.value))
+        .collect();
+
+    Some((
+        DisplayIndexKey {
+            object_type: (**object_type).clone(),
+        },
+        DisplayIndexInfo {
+            object_id: display_event.id.bytes,
+            version: display_event.version,
+            fields,
+        },
+    ))
+}
+
+/// The display row a live `0x2::display::Display<T>` object contributes, keyed
+/// by the displayed type `T`.
+///
+/// Lets a rebuild or a formal-snapshot restore seed the display table from the
+/// live object set, which a node keeps even after pruning the checkpoints that
+/// carried the `DisplayVersionUpdatedEvent`s.
+pub(super) fn try_create_display_index_info_from_object(
+    object: &Object,
+) -> Option<(DisplayIndexKey, DisplayIndexInfo)> {
+    let move_object = object.data.as_opt_struct()?;
+    let struct_tag = move_object.struct_tag();
+    if !is_display(struct_tag) {
+        return None;
+    }
+    let [TypeTag::Struct(object_type)] = struct_tag.type_params() else {
+        return None;
+    };
+    let display: Display<()> = bcs::from_bytes(move_object.contents()).ok()?;
+    // Version 0 is a `Display<T>` created but never published with
+    // `update_version`, so the event path recorded no template for it. The
+    // seed carries only published templates, to match.
+    if display.version == 0 {
+        return None;
+    }
+    let fields: VecMap<String, String> = display.fields.try_into().ok()?;
+    let fields = fields
+        .contents
+        .into_iter()
+        .map(|entry| (entry.key, entry.value))
+        .collect();
+
+    Some((
+        DisplayIndexKey {
+            object_type: (**object_type).clone(),
+        },
+        DisplayIndexInfo {
+            object_id: object.id(),
+            version: display.version,
+            fields,
+        },
+    ))
+}
+
+/// Whether `struct_tag` is `0x2::display::Display<T>`.
+fn is_display(struct_tag: &StructTag) -> bool {
+    use iota_sdk_types::Identifier;
+    const DISPLAY_STRUCT_NAME: Identifier = Identifier::from_static("Display");
+    struct_tag.address() == Address::FRAMEWORK
+        && struct_tag.module() == &Identifier::DISPLAY_MODULE
+        && struct_tag.name() == &DISPLAY_STRUCT_NAME
+}
+
+/// Keeps the display row with the highest `(version, object id)` gathered for a
+/// type so far. The object id breaks ties so the result does not depend on the
+/// order the events or live objects are merged in.
+pub(super) fn merge_display_into(
+    index: &mut HashMap<DisplayIndexKey, DisplayIndexInfo>,
+    key: DisplayIndexKey,
+    info: DisplayIndexInfo,
+) {
+    match index.entry(key) {
+        Entry::Occupied(mut occupied) => {
+            let current = occupied.get();
+            if (info.version, info.object_id) > (current.version, current.object_id) {
+                occupied.insert(info);
+            }
+        }
+        Entry::Vacant(vacant) => {
+            vacant.insert(info);
+        }
+    }
+}
+
 /// Whether the object is a `Field` object of a dynamic field — the only
 /// objects the dynamic-field index stores.
 pub(super) fn is_dynamic_field(object: &Object) -> bool {
@@ -361,6 +513,73 @@ pub(super) fn is_dynamic_field(object: &Object) -> bool {
         .data
         .as_opt_struct()
         .is_some_and(|move_object| move_object.struct_tag().is_dynamic_field())
+}
+
+/// Key of the `account_key` table: a public key and a `SmartAccount` it is
+/// attached to.
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub(crate) struct AccountKeyIndexKey {
+    /// The key's [`account_key_id`].
+    pub(crate) key_id: [u8; 32],
+    /// The account the key is attached to.
+    pub(crate) account_id: ObjectId,
+}
+
+pub(crate) use iota_types::account_abstraction::builtin_authenticator_functions::account_key_id;
+
+/// `0x2::dynamic_field::Field<PublicKeyFieldName, PublicKey>`, the field that
+/// holds the public key of an account's built-in authenticator.
+static ACCOUNT_KEY_FIELD_TYPE: LazyLock<StructTag> = LazyLock::new(|| {
+    StructTag::new_dynamic_field(
+        StructTag::new_public_key_field_name(),
+        StructTag::new(
+            Address::FRAMEWORK,
+            iota_sdk_types::Identifier::from_static("public_key"),
+            iota_sdk_types::Identifier::from_static("PublicKey"),
+            Vec::new(),
+        ),
+    )
+});
+
+/// The `account_key` row of `object`, when it is the field that holds the
+/// public key of an account's built-in authenticator.
+///
+/// The row does not check the type of the account; see [`is_smart_account`].
+pub(super) fn try_create_account_key(object: &Object) -> Option<AccountKeyIndexKey> {
+    let Owner::Object(account_id) = object.owner else {
+        return None;
+    };
+    let move_object = object.data.as_opt_struct()?;
+    if move_object.struct_tag() != &*ACCOUNT_KEY_FIELD_TYPE {
+        return None;
+    }
+    let field: Field<PublicKeyFieldName, PublicKey> = match bcs::from_bytes(move_object.contents())
+    {
+        Ok(field) => field,
+        Err(e) => {
+            error!(
+                object_id = %object.id(),
+                "cannot decode the public key field of an account: {e}"
+            );
+            return None;
+        }
+    };
+    Some(AccountKeyIndexKey {
+        key_id: account_key_id(&field.value),
+        account_id,
+    })
+}
+
+/// Whether `object` is a `0x2::smart_account::SmartAccount`, the only account
+/// type whose keys the `account_key` table holds.
+pub(super) fn is_smart_account(object: &Object) -> bool {
+    // A key is attached to a `SmartAccount` only with a signature by that key,
+    // so nobody can make another key's lookup list their account. Any other
+    // object can attach any key.
+    object
+        .data
+        .as_opt_struct()
+        .is_some_and(|move_object| move_object.struct_tag().is_smart_account())
 }
 
 /// The coin metadata row `object` contributes, when it is a `CoinMetadata<T>`,
@@ -712,9 +931,9 @@ impl HistoryBucket {
 /// tables live in per-epoch column families of the same database
 /// (`HistoryBucket`).
 ///
-/// `owner`, `dynamic_field` and `coin` are shared by both API groups;
-/// `package_version` is gRPC-only. JSON-RPC reads coin balances from
-/// `owner`.
+/// `owner`, `dynamic_field`, `coin`, `display` and `account_key` are shared by
+/// both API groups; `package_version` is gRPC-only. JSON-RPC reads coin
+/// balances from `owner`.
 #[derive(DBMapUtils)]
 pub struct IndexStoreTables {
     /// A singleton that stores metadata information on the DB.
@@ -764,4 +983,40 @@ pub struct IndexStoreTables {
     /// version, allowing efficient listing of all versions of a package.
     /// gRPC-only.
     pub package_version: DBMap<PackageVersionKey, PackageVersionInfo>,
+
+    /// The latest published Display template of each type, keyed by the
+    /// displayed type. Shared by both API groups.
+    ///
+    /// Kept current from the `DisplayVersionUpdatedEvent`s of each indexed
+    /// checkpoint, and seeded for the checkpoints a node no longer holds from
+    /// the live `Display<T>` objects: by the live object scan of a rebuild or
+    /// restore, and, when `display_backfilled` is behind `watermark`, by a
+    /// scan at startup.
+    pub(super) display: DBMap<DisplayIndexKey, DisplayIndexInfo>,
+
+    /// The checkpoint up to which the `display` table is current.
+    ///
+    /// Set by the live object scan that seeds the table, and advanced with
+    /// each checkpoint indexed after it. A value below `watermark`, or none on
+    /// a store that has indexed a checkpoint, means checkpoints were indexed
+    /// without the table: by a binary that predates it or does not maintain
+    /// it. The next open then seeds the table again from the live object
+    /// set. Unlike `history_watermark` it is not lowered or
+    /// resumed: an interrupted scan re-runs in full on the next open.
+    pub(super) display_backfilled: DBMap<(), CheckpointSequenceNumber>,
+
+    /// The `SmartAccount`s each built-in authenticator public key is attached
+    /// to, keyed by the key's [`account_key_id`] and the account's id.
+    /// Shared by both API groups.
+    ///
+    /// Kept current from the key fields each indexed checkpoint writes or
+    /// removes, and seeded from the live key fields: by the live object scan
+    /// of a rebuild or restore, and, when `account_key_backfilled` is behind
+    /// `watermark`, by a scan at startup.
+    pub(super) account_key: DBMap<AccountKeyIndexKey, ()>,
+
+    /// The checkpoint up to which the `account_key` table is current, like
+    /// `display_backfilled` for the `display` table, except that the table is
+    /// cleared before it is seeded again.
+    pub(super) account_key_backfilled: DBMap<(), CheckpointSequenceNumber>,
 }

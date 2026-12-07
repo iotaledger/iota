@@ -419,6 +419,21 @@ impl NativesCostTable {
                     public_key_verify_builtin_authenticator_signature_impl_cost_base: protocol_config
                         .public_key_verify_builtin_authenticator_signature_impl_cost_base_as_option()
                         .map(Into::into),
+                    public_key_verify_builtin_authenticator_signature_impl_cost_per_byte: protocol_config
+                        .public_key_verify_builtin_authenticator_signature_impl_cost_per_byte_as_option()
+                        .map(Into::into),
+                    public_key_verify_builtin_authenticator_signature_impl_ed25519_cost: protocol_config
+                        .public_key_verify_builtin_authenticator_signature_impl_ed25519_cost_as_option()
+                        .map(Into::into),
+                    public_key_verify_builtin_authenticator_signature_impl_secp256k1_cost: protocol_config
+                        .public_key_verify_builtin_authenticator_signature_impl_secp256k1_cost_as_option()
+                        .map(Into::into),
+                    public_key_verify_builtin_authenticator_signature_impl_secp256r1_cost: protocol_config
+                        .public_key_verify_builtin_authenticator_signature_impl_secp256r1_cost_as_option()
+                        .map(Into::into),
+                    public_key_verify_builtin_authenticator_signature_impl_passkey_cost: protocol_config
+                        .public_key_verify_builtin_authenticator_signature_impl_passkey_cost_as_option()
+                        .map(Into::into),
                 },
             smart_account_builtin_authenticator_key_proof_message_cost_params:
                 SmartAccountBuiltinAuthenticatorKeyProofMessageCostParams {
@@ -927,6 +942,9 @@ pub fn make_stdlib_gas_params_for_protocol_config(
     GasParameters::new(
         MSN::bcs::GasParameters {
             to_bytes: MSN::bcs::ToBytesGasParameters {
+                per_input_abstract_unit: protocol_config
+                    .bcs_per_input_abstract_unit_cost_as_option()
+                    .map(Into::into),
                 per_byte_serialized: get_gas_cost_or_default!(
                     bcs_per_byte_serialized_cost_as_option
                 ),

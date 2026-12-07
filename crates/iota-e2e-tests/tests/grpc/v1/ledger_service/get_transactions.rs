@@ -202,6 +202,66 @@ async fn get_transactions_readmask_scenarios() {
 }
 
 #[sim_test]
+async fn get_transactions_renders_object_json() {
+    let (test_cluster, client) = setup_grpc_test(Some(1), None).await;
+
+    let mut ledger_client = client.ledger_service_client();
+
+    // A transfer mutates the sender's gas coin, so both the input and output
+    // object sets contain a `Coin<IOTA>` Move struct whose `json` renders from
+    // its type layout.
+    let transaction_digest = execute_transaction_and_get_digest(&test_cluster).await;
+
+    let request = GetTransactionsRequest::default()
+        .with_requests(TransactionRequests::default().with_requests(vec![
+                TransactionRequest::default().with_digest(
+                    iota_grpc_types::v1::types::Digest::default()
+                        .with_digest(transaction_digest.bytes().to_vec()),
+                ),
+            ]))
+        .with_read_mask(FieldMask::from_paths([
+            "input_objects.json",
+            "output_objects.json",
+        ]));
+
+    let mut stream = ledger_client
+        .get_transactions(request)
+        .await
+        .unwrap()
+        .into_inner();
+
+    let mut input_json_rendered = false;
+    let mut output_json_rendered = false;
+    while let Some(response) = stream.next().await {
+        let response = response.unwrap();
+        for tx_result in &response.transaction_results {
+            if let Some(transaction_result::Result::ExecutedTransaction(transaction)) =
+                &tx_result.result
+            {
+                if let Some(objects) = &transaction.input_objects {
+                    input_json_rendered |= objects.objects.iter().any(|o| o.json.is_some());
+                }
+                if let Some(objects) = &transaction.output_objects {
+                    output_json_rendered |= objects.objects.iter().any(|o| o.json.is_some());
+                }
+            }
+        }
+        if !response.has_next {
+            break;
+        }
+    }
+
+    assert!(
+        output_json_rendered,
+        "output objects should render json when the mask selects output_objects.json"
+    );
+    assert!(
+        input_json_rendered,
+        "input objects should render json when the mask selects input_objects.json"
+    );
+}
+
+#[sim_test]
 async fn get_transactions_derived_changes() {
     use iota_test_transaction_builder::make_transfer_iota_transaction;
     use iota_types::transaction::TransactionAPI as _;

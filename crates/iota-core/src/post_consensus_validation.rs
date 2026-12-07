@@ -147,6 +147,9 @@ pub enum PostConsensusDecision {
     /// digest do not share. Another copy can be kept when sequenced, so the
     /// drop is not the final status of the digest.
     DroppedCopy,
+    /// Like [`Self::DroppedCopy`], for an input not visible at the horizon
+    /// yet: this copy can also be kept when sequenced again.
+    DroppedCopyInputNotVisibleYet,
 }
 
 /// A post-consensus validation decision as saved, so a replay of the commit
@@ -786,8 +789,8 @@ pub async fn validate_and_resolve_conflicts(
         // is read for the deny check of its package, both as of the
         // horizon. The coin deny list is read as of the horizon too. An
         // attested transaction runs the input checks execution runs, gas
-        // included, and the checks on receiving objects; the publish
-        // verifier stays at execution.
+        // included, the checks on receiving objects and, with
+        // `meter_packages_of_attested_transactions`, the publish verifier.
         let checked = checked.and_then(|verdict| {
             let verdicts = &authority_state
                 .metrics
@@ -1291,7 +1294,10 @@ fn dependency_verdict(
             PostConsensusDecision::Kept => DependencyVerdict::Pending,
             PostConsensusDecision::Dropped => DependencyVerdict::Failed,
             PostConsensusDecision::DroppedInputNotVisibleYet
-            | PostConsensusDecision::DroppedCopy => DependencyVerdict::NotVisibleYet,
+            | PostConsensusDecision::DroppedCopy
+            | PostConsensusDecision::DroppedCopyInputNotVisibleYet => {
+                DependencyVerdict::NotVisibleYet
+            }
         });
     }
     // One reloaded from deferral at this commit is decided above, as it is
@@ -1351,9 +1357,7 @@ impl CommitDecisions {
 
     /// Records the drop of one copy of `digest` with `error`. `missing` is
     /// whether an input was not visible at the horizon. A drop that may come
-    /// from the copy's own signatures leaves the digest open for a later copy;
-    /// it is saved as [`PostConsensusDecision::DroppedCopy`] unless an input
-    /// was not visible, which is not final either.
+    /// from the copy's own signatures leaves the digest open for a later copy.
     fn drop_copy(
         &mut self,
         digest: TransactionDigest,
@@ -1365,7 +1369,7 @@ impl CommitDecisions {
             self.verdicts.insert(
                 digest,
                 (
-                    PostConsensusDecision::DroppedInputNotVisibleYet,
+                    PostConsensusDecision::DroppedCopyInputNotVisibleYet,
                     Some(error),
                 ),
             );
