@@ -895,7 +895,6 @@ mod tests {
                 burst_secs: 10,
                 response_items_threshold,
                 rendered_fields_threshold,
-                ..Default::default()
             }),
             0,
             evictions(),
@@ -962,7 +961,6 @@ mod tests {
                 burst_secs: 10,
                 response_items_threshold: Some(0),
                 rendered_fields_threshold: Some(10),
-                ..Default::default()
             }),
             0,
             evictions(),
