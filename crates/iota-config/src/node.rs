@@ -1900,7 +1900,10 @@ mod tests {
     use iota_sdk_crypto::simple::SimpleKeypair;
     use iota_types::{
         crypto::{AuthorityKeyPair, NetworkPrivateKey, get_key_pair_from_rng},
-        traffic_control::PolicyConfig,
+        traffic_control::{
+            AccessRule, AccessRuleAction, AccessRules, FreqThresholdConfig, PolicyConfig,
+            PolicyType, SimulationGasLimitConfig, Weight,
+        },
     };
     use rand::{SeedableRng, rngs::StdRng};
     use serde::Serialize;
@@ -2091,6 +2094,349 @@ mod tests {
         assert_eq!(config.num_epochs_to_retain(), None);
         assert_eq!(config.num_epochs_to_retain_for_checkpoints(), None);
         assert_eq!(config.num_epochs_to_retain_for_indexes(), None);
+    }
+
+    /// The `policy-config` of a fullnode config whose text ends with
+    /// `policy_config`, loaded as the node loads its config file.
+    fn load_policy_config(policy_config: &str) -> Option<PolicyConfig> {
+        serde_yaml::from_str::<NodeConfig>(&format!("{TEMPLATE}\n{policy_config}"))
+            .unwrap_or_else(|err| panic!("{policy_config}: {err}"))
+            .policy_config
+    }
+
+    /// `section`, the YAML of a `policy-config`, loaded from the JSON text
+    /// that the admin API answers and `iota-tool` reads.
+    fn load_policy_config_from_json(section: &str) -> PolicyConfig {
+        let json =
+            serde_json::to_string(&serde_yaml::from_str::<serde_json::Value>(section).unwrap())
+                .unwrap();
+        serde_json::from_str(&json).unwrap_or_else(|err| panic!("{json}: {err}"))
+    }
+
+    /// The keys of a `freq-threshold` policy: `client-threshold`,
+    /// `proxied-client-threshold`, `burst-secs`, `response-items-threshold`
+    /// and `rendered-fields-threshold`.
+    fn freq_threshold_keys(policy_type: &PolicyType) -> (u64, u64, u64, Option<u64>, Option<u64>) {
+        let PolicyType::FreqThreshold(config) = policy_type else {
+            panic!("not a freq-threshold policy: {policy_type:?}");
+        };
+        (
+            config.client_threshold,
+            config.proxied_client_threshold,
+            config.burst_secs,
+            config.response_items_threshold,
+            config.rendered_fields_threshold,
+        )
+    }
+
+    /// A node with no `policy-config` runs the default DoS protection policy.
+    #[test]
+    fn a_node_with_no_policy_config_runs_the_default_dos_protection_policy() {
+        let policy_config = load_policy_config("").unwrap();
+        assert_eq!(
+            freq_threshold_keys(&policy_config.spam_policy_type),
+            (1000, 10, 5, None, None)
+        );
+        assert_eq!(
+            freq_threshold_keys(&policy_config.error_policy_type),
+            (50, 10, 5, None, None)
+        );
+        assert_eq!(policy_config.spam_sample_rate.value(), 1.0);
+        assert!(policy_config.dry_run);
+        assert_eq!(
+            (
+                policy_config.connection_blocklist_ttl_sec,
+                policy_config.proxy_blocklist_ttl_sec,
+                policy_config.ipv6_prefix_len,
+            ),
+            (60, 60, 64)
+        );
+        assert!(policy_config.access_rules.is_default());
+        assert_eq!(policy_config.simulation_gas_limit, None);
+        assert_eq!(
+            as_yaml(&policy_config),
+            as_yaml(&PolicyConfig::default_dos_protection_policy())
+        );
+        // `null` turns traffic control off.
+        assert!(load_policy_config("policy-config: ~").is_none());
+    }
+
+    /// A key that `policy-config` does not set has the effect that it has
+    /// when the whole `policy-config` is missing: the value of the default DoS
+    /// protection policy. Each row is a `policy-config`, and how it differs
+    /// from that policy. Each row loads as YAML in a node config, and as the
+    /// JSON text that the admin API answers.
+    #[test]
+    fn a_policy_config_key_that_is_not_set_takes_the_value_of_the_default_policy() {
+        let default = PolicyConfig::default_dos_protection_policy;
+        let with = |change: fn(&mut PolicyConfig)| {
+            let mut policy_config = default();
+            change(&mut policy_config);
+            policy_config
+        };
+        let rows: [(&str, PolicyConfig); 15] = [
+            ("{}", default()),
+            ("{dry-run: false}", with(|p| p.dry_run = false)),
+            (
+                "{simulation-gas-limit: {gas-per-sec: 1000000, burst-gas: 20000000}}",
+                with(|p| {
+                    p.simulation_gas_limit = Some(SimulationGasLimitConfig {
+                        gas_per_sec: 1_000_000,
+                        burst_gas: 20_000_000,
+                    })
+                }),
+            ),
+            (
+                "{access-rules: {rules: [{action: allow, network: 10.0.0.1}]}}",
+                with(|p| {
+                    p.access_rules = AccessRules {
+                        rules: vec![AccessRule {
+                            action: AccessRuleAction::Allow,
+                            network: "10.0.0.1".to_string(),
+                        }],
+                        ..AccessRules::default()
+                    }
+                }),
+            ),
+            ("{spam-policy-type: {freq-threshold: {}}}", default()),
+            ("{spam-policy-type: {freq-threshold: null}}", default()),
+            ("{spam-policy-type: {FreqThreshold: {}}}", default()),
+            ("{error-policy-type: {freq-threshold: {}}}", default()),
+            ("{error-policy-type: {freq-threshold: null}}", default()),
+            (
+                "{spam-policy-type: NoOp}",
+                with(|p| p.spam_policy_type = PolicyType::NoOp),
+            ),
+            (
+                "{error-policy-type: NoOp}",
+                with(|p| p.error_policy_type = PolicyType::NoOp),
+            ),
+            (
+                "{spam-sample-rate: 0.5}",
+                with(|p| p.spam_sample_rate = Weight::new(0.5).unwrap()),
+            ),
+            (
+                "{error-policy-type: {freq-threshold: {window-size-secs: 9}}}",
+                with(|p| {
+                    p.error_policy_type = PolicyType::FreqThreshold(FreqThresholdConfig {
+                        client_threshold: 50,
+                        burst_secs: 9,
+                        ..FreqThresholdConfig::default()
+                    })
+                }),
+            ),
+            // The keys that earlier versions read load, and have no effect.
+            (
+                "{channel-capacity: 6000, spam-policy-type: {freq-threshold: \
+                 {update-interval-secs: 1}}}",
+                default(),
+            ),
+            (
+                "{error-policy-type: {freq-threshold: {sketch-capacity: 50000}}}",
+                default(),
+            ),
+        ];
+        for (section, expected) in rows {
+            let loaded = load_policy_config(&format!("policy-config: {section}")).unwrap();
+            assert_eq!(as_yaml(&loaded), as_yaml(&expected), "{section}");
+            let from_json = load_policy_config_from_json(section);
+            assert_eq!(as_yaml(&from_json), as_yaml(&expected), "{section} as JSON");
+        }
+        // A `freq-threshold` with an empty value, as an operator writes it.
+        let loaded =
+            load_policy_config("policy-config:\n  spam-policy-type:\n    freq-threshold:\n")
+                .unwrap();
+        assert_eq!(as_yaml(&loaded), as_yaml(&default()));
+    }
+
+    /// Each key of a `freq-threshold` policy that the config does not set
+    /// takes the value of the policy of its role in the default DoS
+    /// protection policy: the role decides `client-threshold`. The other
+    /// keys of the row keep the values that the config sets.
+    #[test]
+    fn a_freq_threshold_key_that_is_not_set_takes_the_value_of_its_role() {
+        const SET: [(&str, u64); 5] = [
+            ("client-threshold", 7),
+            ("proxied-client-threshold", 8),
+            ("burst-secs", 9),
+            ("response-items-threshold", 11),
+            ("rendered-fields-threshold", 12),
+        ];
+        // The error policy takes no response limits.
+        for (policy_key, keys, default) in [
+            ("spam-policy-type", &SET[..], (1000, 10, 5)),
+            ("error-policy-type", &SET[..3], (50, 10, 5)),
+        ] {
+            for (missing, _) in keys {
+                let section = keys
+                    .iter()
+                    .filter(|(key, _)| key != missing)
+                    .map(|(key, value)| format!("{key}: {value}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let section = format!("{{{policy_key}: {{freq-threshold: {{{section}}}}}}}");
+                let value = |key: &str, default: u64| {
+                    if key == *missing {
+                        default
+                    } else {
+                        SET.iter().find(|(set, _)| *set == key).unwrap().1
+                    }
+                };
+                let limit = |key: &str| {
+                    (keys.iter().any(|(set, _)| *set == key) && key != *missing)
+                        .then(|| value(key, 0))
+                };
+                let expected = (
+                    value("client-threshold", default.0),
+                    value("proxied-client-threshold", default.1),
+                    value("burst-secs", default.2),
+                    limit("response-items-threshold"),
+                    limit("rendered-fields-threshold"),
+                );
+                for policy_config in [
+                    load_policy_config(&format!("policy-config: {section}")).unwrap(),
+                    load_policy_config_from_json(&section),
+                ] {
+                    let (policy_type, other, other_default) = match policy_key {
+                        "spam-policy-type" => (
+                            &policy_config.spam_policy_type,
+                            &policy_config.error_policy_type,
+                            (50, 10, 5, None, None),
+                        ),
+                        _ => (
+                            &policy_config.error_policy_type,
+                            &policy_config.spam_policy_type,
+                            (1000, 10, 5, None, None),
+                        ),
+                    };
+                    assert_eq!(freq_threshold_keys(policy_type), expected, "{section}");
+                    assert_eq!(freq_threshold_keys(other), other_default, "{section}");
+                }
+            }
+        }
+    }
+
+    /// A config cannot write a `freq-threshold` policy as a bare name: the
+    /// policy needs a map, also an empty one. Develop refuses it the same way.
+    #[test]
+    fn a_freq_threshold_policy_as_a_bare_name_fails_to_load() {
+        let error = serde_yaml::from_str::<NodeConfig>(&format!(
+            "{TEMPLATE}\npolicy-config:\n  spam-policy-type: freq-threshold\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("expected newtype variant"), "{error}");
+    }
+
+    /// `iota-tool admin traffic-control save` and `GET /traffic-control/config`
+    /// write the whole policy, with each policy type, also `NoOp`. A saved
+    /// config loads to the same policy, as YAML and as JSON.
+    #[test]
+    fn a_saved_policy_config_loads_to_the_same_policy() {
+        for section in [
+            "",
+            "policy-config: {}",
+            "policy-config: {dry-run: false}",
+            "policy-config: {spam-policy-type: NoOp, error-policy-type: NoOp}",
+            "policy-config: {spam-policy-type: {freq-threshold: {client-threshold: 7}}}",
+            "policy-config: {error-policy-type: {freq-threshold: {burst-secs: 9}}, \
+             spam-sample-rate: 0.5}",
+        ] {
+            let config: NodeConfig =
+                serde_yaml::from_str(&format!("{TEMPLATE}\n{section}")).unwrap();
+            let policy_config = config.policy_config.clone().unwrap();
+            assert_eq!(
+                as_yaml(&round_trip(&config).policy_config),
+                as_yaml(&config.policy_config),
+                "{section}"
+            );
+            let from_json: PolicyConfig =
+                serde_json::from_str(&serde_json::to_string(&policy_config).unwrap()).unwrap();
+            assert_eq!(as_yaml(&from_json), as_yaml(&policy_config), "{section}");
+        }
+    }
+
+    /// The `policy-config` that `iota-tool fire-drill` of versions before
+    /// v1.31 saved: the default DoS protection policy with every key, including
+    /// the keys that later versions removed.
+    const POLICY_CONFIG_WITH_REMOVED_KEYS: &str = "policy-config:
+  client-id-source: socket-addr
+  spam-policy-type:
+    freq-threshold:
+      client-threshold: 1000
+      window-size-secs: 5
+      update-interval-secs: 1
+      sketch-capacity: 50000
+      sketch-probability: 0.999
+      sketch-tolerance: 0.2
+  error-policy-type:
+    freq-threshold:
+      client-threshold: 50
+      window-size-secs: 5
+      update-interval-secs: 1
+      sketch-capacity: 50000
+      sketch-probability: 0.999
+      sketch-tolerance: 0.2
+  channel-capacity: 6000
+  spam-sample-rate: 1.0
+  dry-run: true
+";
+
+    /// A key that `policy-config` does not know loads and changes nothing, at
+    /// each level that a node config writes: `policy-config` and the
+    /// `freq-threshold` of each policy.
+    #[test]
+    fn an_unknown_policy_config_key_loads_and_changes_nothing() {
+        let load = |policy_config: &str| -> NodeConfig {
+            serde_yaml::from_str(&format!("{TEMPLATE}\npolicy-config:\n{policy_config}")).unwrap()
+        };
+        let known = "  spam-policy-type: {freq-threshold: {client-threshold: 7}}\n  \
+                     error-policy-type: {freq-threshold: {burst-secs: 9}}\n  dry-run: false\n";
+        let with_unknown_keys = "  spam-policy-type: {freq-threshold: {client-threshold: 7, \
+                                 unknown-key: 1}}\n  \
+                                 error-policy-type: {freq-threshold: {burst-secs: 9, \
+                                 unknown-key: 1}}\n  dry-run: false\n  unknown-key: 1\n";
+        assert_eq!(
+            as_yaml(&load(with_unknown_keys).policy_config),
+            as_yaml(&load(known).policy_config)
+        );
+    }
+
+    /// Tools of earlier versions wrote the keys that later versions removed
+    /// into saved configs. The node loads them like any key it does not know,
+    /// and a saved config holds none of them.
+    #[test]
+    fn a_config_with_the_removed_policy_config_keys_loads_and_saves_without_them() {
+        let config: NodeConfig =
+            serde_yaml::from_str(&format!("{TEMPLATE}\n{POLICY_CONFIG_WITH_REMOVED_KEYS}"))
+                .unwrap();
+        let policy_config = config.policy_config.as_ref().unwrap();
+        let PolicyType::FreqThreshold(spam_policy) = &policy_config.spam_policy_type else {
+            panic!("the spam policy is freq-threshold");
+        };
+        assert_eq!(spam_policy.client_threshold, 1000);
+        assert_eq!(spam_policy.burst_secs, 5);
+
+        let saved = serde_yaml::to_string(&config).unwrap();
+        for key in [
+            "channel-capacity",
+            "update-interval-secs",
+            "sketch-capacity",
+            "sketch-probability",
+            "sketch-tolerance",
+        ] {
+            assert!(
+                saved
+                    .lines()
+                    .all(|line| !line.trim_start().starts_with(&format!("{key}:"))),
+                "{saved}"
+            );
+        }
+        let saved: NodeConfig = serde_yaml::from_str(&saved).unwrap();
+        assert_eq!(
+            as_yaml(&saved.policy_config.unwrap()),
+            as_yaml(policy_config)
+        );
     }
 
     #[test]
