@@ -120,7 +120,7 @@ A call that passes validation but fails during execution (for example, a view th
 
 A node can limit how much each client asks of it, and refuse a call for now. The node counts by IP address, so all callers behind one address share these limits. It answers with the error code -32009 in two forms:
 
-- `Too many requests`, with no `data`: the node refuses every request of your client for a while. The client sent too many requests or caused too many errors, or the operator blocked it. Back off: wait before you retry, and wait longer after each new refusal. A refusal by a rule of the operator does not end when you wait.
+- `Too many requests`, with no `data`: the node refuses every request of your client for a while. The client sent too many requests or caused too many errors. Back off: wait before you retry, and wait longer after each new refusal. A refusal by a rule of the operator does not end when you wait.
 - A refusal of a simulation: `iota_view`, `iota_dryRunTransactionBlock` and `iota_devInspectTransactionBlock` share one gas balance for each client. `data.reason` is `simulation_gas_limit_reached`, and `data.retry_after_secs` gives the seconds to wait. The message gives the same time. The node still serves the other requests of your client.
 
 ```json
