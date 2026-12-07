@@ -1005,9 +1005,9 @@ mod tests {
     use axum::{body::to_bytes, extract::Query, http::Uri};
     use iota_core::authority::test_authority_builder::TestAuthorityBuilder;
     use iota_types::traffic_control::{
-        AccessRules, BlockedClients, FreqThresholdConfig, PolicyConfig, PolicyType,
-        SimulationGasBalances, SimulationGasLimitConfig, SimulationGasLimitStatus,
-        TrafficControlStatus,
+        AccessRule, AccessRuleAction, AccessRules, BlockReason, BlockedClients,
+        FreqThresholdConfig, PolicyConfig, PolicyType, SimulationGasBalances,
+        SimulationGasLimitConfig, SimulationGasLimitStatus, TrafficControlStatus, Weight,
     };
     use serde::de::DeserializeOwned;
     use tower::ServiceExt;
@@ -1048,6 +1048,43 @@ mod tests {
             .as_fullnode()
             .build()
             .await
+    }
+
+    /// A config whose spam policy blocks a client at its first tally.
+    fn blocking_policy_config() -> PolicyConfig {
+        PolicyConfig {
+            spam_policy_type: PolicyType::TestNConnIP(1),
+            spam_sample_rate: Weight::one(),
+            dry_run: false,
+            ..Default::default()
+        }
+    }
+
+    /// Blocks `client` by a breach of the spam policy of `state`, as a request
+    /// of the client that the node tallies does. The config of `state` must
+    /// block at the first tally, as `blocking_policy_config` does.
+    fn block_by_breach(state: &AuthorityState, client: &str) {
+        state
+            .traffic_controller
+            .clone()
+            .unwrap()
+            .check(&Some(client.parse().unwrap()), &None)
+            .expect("the node serves the client")
+            .tally(Weight::one(), None);
+    }
+
+    /// The rules in the order given, which must be a valid order.
+    fn access_rules(rules: &[(AccessRuleAction, &str)]) -> AccessRules {
+        AccessRules {
+            rules: rules
+                .iter()
+                .map(|(action, network)| AccessRule {
+                    action: *action,
+                    network: network.to_string(),
+                })
+                .collect(),
+            ..Default::default()
+        }
     }
 
     #[test]
