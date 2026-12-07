@@ -16,7 +16,9 @@ use iota_json_rpc_api::{
     CLIENT_TARGET_API_VERSION_HEADER, TRANSACTION_EXECUTION_CLIENT_ERROR_CODE,
     TRANSACTION_NOT_FOUND_ERROR_CODE,
 };
-use iota_traffic_controller::{CheckedClient, ClientIpStatus, TrafficController, get_client_ip};
+use iota_traffic_controller::{
+    CheckedClient, ClientIpStatus, SimulationGasReservation, TrafficController, get_client_ip,
+};
 use iota_types::traffic_control::{ClientIdSource, PolicyConfig, Weight};
 use jsonrpsee::{
     ConnectionId, Extensions, MethodCallback, MethodKind, MethodResponse,
@@ -29,7 +31,7 @@ use jsonrpsee::{
 use serde_json::value::RawValue;
 use tracing::error;
 
-use crate::{logger::Logger, routing_layer::RpcRouter};
+use crate::{error::Error, logger::Logger, routing_layer::RpcRouter};
 
 pub const MAX_RESPONSE_SIZE: u32 = 2 << 30;
 const TOO_MANY_REQUESTS_MSG: &str = "Too many requests";
@@ -66,13 +68,33 @@ impl<L> JsonRpcService<L> {
     }
 }
 
+/// Reserves gas for one simulation of the request's client. Refused while the
+/// client is over its simulation gas limit. `None` when the request has no gas
+/// limit: traffic control is off, no simulation gas limit is set, an allow
+/// rule serves the client, or the extensions carry no checked client.
+pub(crate) fn reserve_simulation_gas(
+    extensions: &Extensions,
+) -> Result<Option<SimulationGasReservation>, Error> {
+    let Some(checked_client) = extensions.get::<CheckedClient>() else {
+        return Ok(None);
+    };
+    Ok(checked_client.reserve_simulation_gas()?)
+}
+
 impl<L: Logger> JsonRpcService<L> {
-    fn call_data(&self) -> CallData<'_, L> {
+    /// The call data of one request. Its extensions are the service's, with
+    /// the request's checked client added when traffic control is on, so that
+    /// a simulation method reserves gas from that client's balance.
+    fn call_data(&self, checked_client: Option<&CheckedClient>) -> CallData<'_, L> {
+        let mut extensions = self.extensions.clone();
+        if let Some(checked_client) = checked_client {
+            extensions.insert(checked_client.clone());
+        }
         CallData {
             logger: &self.logger,
             methods: &self.methods,
             rpc_router: &self.rpc_router,
-            extensions: &self.extensions,
+            extensions,
             max_response_body_size: MAX_RESPONSE_SIZE,
             request_start: self.logger.on_request(),
         }
@@ -185,7 +207,7 @@ async fn process_raw_request<L: Logger>(
     checked_client: Option<&CheckedClient>,
 ) -> MethodResponse {
     let response = if let Ok(request) = serde_json::from_str::<Request>(raw_request) {
-        process_request(request, api_version, service.call_data()).await
+        process_request(request, api_version, service.call_data(checked_client)).await
     } else if let Ok(_batch) = serde_json::from_str::<Vec<&RawValue>>(raw_request) {
         MethodResponse::error(
             Id::Null,
@@ -264,12 +286,15 @@ mod tests {
     };
     use iota_traffic_controller::TrafficController;
     use iota_types::traffic_control::{
-        AccessRule, AccessRuleAction, AccessRules, ClientIdSource, PolicyConfig, PolicyType, Weight,
+        AccessRule, AccessRuleAction, AccessRules, ClientIdSource, PolicyConfig, PolicyType,
+        SimulationGasLimitConfig, Weight,
     };
     use jsonrpsee::{Extensions, core::server::Methods, types::ErrorCode};
     use tower::ServiceExt;
 
-    use super::{JsonRpcService, TOO_MANY_REQUESTS_MSG, json_rpc_handler, normalize};
+    use super::{
+        JsonRpcService, TOO_MANY_REQUESTS_MSG, json_rpc_handler, normalize, reserve_simulation_gas,
+    };
     use crate::routing_layer::RpcRouter;
 
     const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
@@ -289,19 +314,33 @@ mod tests {
         error_policy_type: PolicyType,
         access_rules: AccessRules,
     ) -> (axum::Router, Arc<TrafficController>) {
+        router_with_policy_config_and_methods(
+            PolicyConfig {
+                spam_policy_type,
+                error_policy_type,
+                access_rules,
+                ..Default::default()
+            },
+            Methods::new(),
+        )
+    }
+
+    /// A JSON-RPC router serving `methods`, whose traffic controller runs
+    /// `policy_config` without dry run.
+    fn router_with_policy_config_and_methods(
+        policy_config: PolicyConfig,
+        methods: Methods,
+    ) -> (axum::Router, Arc<TrafficController>) {
         let policy_config = PolicyConfig {
-            client_id_source: ClientIdSource::SocketAddr,
             connection_blocklist_ttl_sec: 120,
-            spam_policy_type,
-            error_policy_type,
             spam_sample_rate: Weight::one(),
             dry_run: false,
-            access_rules,
-            ..Default::default()
+            ..policy_config
         };
         let traffic_controller = Arc::new(TrafficController::init_for_test(policy_config.clone()));
+        traffic_controller.set_max_simulation_computation(100);
         let service = JsonRpcService::new(
-            Methods::new(),
+            methods,
             RpcRouter::new(HashMap::new(), false),
             (),
             Some(traffic_controller.clone()),
@@ -377,6 +416,136 @@ mod tests {
             .remove_access_rule(AccessRuleAction::Allow, &CLIENT.ip().to_string())
             .unwrap();
         assert!(traffic_controller.check(&Some(CLIENT.ip()), &None).is_ok());
+    }
+
+    /// A module with one method, `test_simulate`, that reserves simulation gas
+    /// as the simulation methods do, and answers whether it reserved any.
+    fn simulating_methods() -> Methods {
+        let mut module = jsonrpsee::RpcModule::new(());
+        module
+            .register_method("test_simulate", |_, _, extensions| {
+                reserve_simulation_gas(extensions)
+                    .map(|reservation| reservation.is_some())
+                    .map_err(jsonrpsee::core::ClientError::from)
+                    .map_err(iota_json_rpc_api::error_object_from_rpc)
+            })
+            .unwrap();
+        module.into()
+    }
+
+    /// A gas limit of 100, equal to the computation limit of one transaction
+    /// that [`router_with_policy_config_and_methods`] sets, so that one held
+    /// reservation takes the whole balance, and an error policy that blocks a
+    /// client on its first error.
+    fn gas_limited(access_rules: AccessRules) -> PolicyConfig {
+        PolicyConfig {
+            error_policy_type: PolicyType::TestNConnIP(1),
+            simulation_gas_limit: Some(SimulationGasLimitConfig {
+                gas_per_sec: 1,
+                burst_gas: 100,
+            }),
+            access_rules,
+            ..Default::default()
+        }
+    }
+
+    /// A method that reserves simulation gas, as the simulation methods do,
+    /// is refused with `ServerIsBusy` once its client is over the limit. Its
+    /// `data.reason` tells it from the other refusals with that code, and the
+    /// time to retry is in the message and in `data.retry_after_secs`. The
+    /// refusal does not feed the error policy, so the client is not blocked.
+    #[tokio::test]
+    async fn a_simulation_over_the_gas_limit_is_refused_as_busy() {
+        let (router, traffic_controller) = router_with_policy_config_and_methods(
+            gas_limited(AccessRules::default()),
+            simulating_methods(),
+        );
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"test_simulate"}"#;
+
+        // Hold the whole balance, so that the request finds none left.
+        let _held = traffic_controller
+            .check(&Some(CLIENT.ip()), &None)
+            .unwrap()
+            .reserve_simulation_gas()
+            .unwrap();
+        let (_, body) = send(&router, Some("application/json"), request).await;
+        let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let error = &response["error"];
+        assert_eq!(error["code"], ErrorCode::ServerIsBusy.code(), "{body}");
+        assert_eq!(
+            error["data"]["reason"], "simulation_gas_limit_reached",
+            "{body}"
+        );
+        let retry_secs: u64 = error["message"]
+            .as_str()
+            .and_then(|message| message.strip_prefix("too many simulations, retry in "))
+            .and_then(|rest| {
+                rest.strip_suffix("s, or earlier if your other simulations are still running")
+            })
+            .and_then(|secs| secs.parse().ok())
+            .unwrap_or_else(|| panic!("no retry time in the message: {body}"));
+        // The client can read the same retry time without parsing the message.
+        assert_eq!(error["data"]["retry_after_secs"], retry_secs, "{body}");
+        assert!(traffic_controller.check(&Some(CLIENT.ip()), &None).is_ok());
+    }
+
+    /// The decision of the traffic controller reaches the simulation methods,
+    /// so a client that an allow rule serves has no gas limit, while the same
+    /// client without the rule reserves gas.
+    #[tokio::test]
+    async fn an_allowed_client_reserves_no_simulation_gas() {
+        let (router, traffic_controller) = router_with_policy_config_and_methods(
+            gas_limited(AccessRules::default()),
+            simulating_methods(),
+        );
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"test_simulate"}"#;
+        let (_, body) = send(&router, Some("application/json"), request).await;
+        assert!(
+            body.contains(r#""result":true"#),
+            "without an allow rule the request reserves gas: {body}"
+        );
+
+        // Hold the whole balance of the client's address while no rule allows
+        // it, then allow it.
+        let _held = traffic_controller
+            .check(&Some(CLIENT.ip()), &None)
+            .unwrap()
+            .reserve_simulation_gas()
+            .unwrap();
+        traffic_controller
+            .add_access_rule(AccessRuleAction::Allow, &CLIENT.ip().to_string())
+            .unwrap();
+        let (_, body) = send(&router, Some("application/json"), request).await;
+        assert!(
+            body.contains(r#""result":false"#),
+            "with an allow rule the request reserves no gas and is not refused: {body}"
+        );
+    }
+
+    /// The policies charge nobody for a request whose client IP the node
+    /// cannot resolve, so it reserves no simulation gas either. With
+    /// `x-forwarded-for` and no header, the node resolves no client.
+    #[tokio::test]
+    async fn a_client_with_no_resolved_address_reserves_no_simulation_gas() {
+        let (router, traffic_controller) = router_with_policy_config_and_methods(
+            PolicyConfig {
+                client_id_source: ClientIdSource::XForwardedFor(1),
+                ..gas_limited(AccessRules::default())
+            },
+            simulating_methods(),
+        );
+        // The balance of a resolved client is used up meanwhile.
+        let _held = traffic_controller
+            .check(&Some(CLIENT.ip()), &None)
+            .unwrap()
+            .reserve_simulation_gas()
+            .unwrap()
+            .expect("the limit is on");
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"test_simulate"}"#;
+        for _ in 0..2 {
+            let (_, body) = send(&router, Some("application/json"), request).await;
+            assert!(body.contains(r#""result":false"#), "{body}");
+        }
     }
 
     /// A body the `Json` extractor rejects keeps its status and is tallied, and
@@ -472,12 +641,7 @@ async fn process_request<L: Logger>(
         Some((name, method)) => match method {
             MethodCallback::Sync(callback) => {
                 logger.on_call(name, params.clone(), MethodKind::MethodCall);
-                (callback)(
-                    id,
-                    params,
-                    max_response_body_size as usize,
-                    extensions.clone(),
-                )
+                (callback)(id, params, max_response_body_size as usize, extensions)
             }
             MethodCallback::Async(callback) => {
                 logger.on_call(name, params.clone(), MethodKind::MethodCall);
@@ -490,7 +654,7 @@ async fn process_request<L: Logger>(
                     params,
                     conn_id,
                     max_response_body_size as usize,
-                    extensions.clone(),
+                    extensions,
                 )
                 .await
             }
@@ -525,7 +689,7 @@ pub(crate) struct CallData<'a, L: Logger> {
     logger: &'a L,
     methods: &'a Methods,
     rpc_router: &'a RpcRouter,
-    extensions: &'a Extensions,
+    extensions: Extensions,
     max_response_body_size: u32,
     request_start: L::Instant,
 }

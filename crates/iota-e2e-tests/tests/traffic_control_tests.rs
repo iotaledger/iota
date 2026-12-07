@@ -16,17 +16,19 @@ use iota_core::authority_client::{
 };
 use iota_json_rpc_api::TRANSACTION_NOT_FOUND_ERROR_CODE;
 use iota_json_rpc_types::{
+    DevInspectResults, DryRunTransactionBlockResponse, IotaMoveViewCallResults, IotaObjectResponse,
     IotaTransactionBlockEffectsAPI, IotaTransactionBlockResponse,
-    IotaTransactionBlockResponseOptions,
+    IotaTransactionBlockResponseOptions, ObjectChange,
 };
 use iota_macros::sim_test;
 use iota_network::default_iota_network_config;
 use iota_protocol_config::ProtocolConfig;
-use iota_sdk_types::{TransactionDigest, UserSignature};
+use iota_sdk_types::{Owner, TransactionDigest, UserSignature};
 use iota_swarm_config::network_config_builder::ConfigBuilder;
 use iota_test_transaction_builder::{TestTransactionBuilder, batch_make_transfer_transactions};
 use iota_traffic_controller::sim::TrafficSim;
 use iota_types::{
+    base_types::random_object_ref,
     error::IotaError,
     messages_grpc::{GetTxStatusRequest, TxStatusQuery, TxStatusUpdate},
     quorum_driver_types::ExecuteTransactionRequestType,
@@ -36,7 +38,10 @@ use iota_types::{
     },
     transaction::{SenderSignedTransactionAPI, TransactionEnvelope},
 };
-use jsonrpsee::{core::client::ClientT, rpc_params};
+use jsonrpsee::{
+    core::{client::ClientT, params::ArrayParams},
+    rpc_params,
+};
 use test_cluster::{TestCluster, TestClusterBuilder, override_pcool_flow};
 
 #[tokio::test]
@@ -428,6 +433,287 @@ async fn test_fullnode_simulation_gas_limit() -> Result<(), anyhow::Error> {
         "{error}"
     );
     Ok(())
+}
+
+/// A fullnode charges a client's JSON-RPC dry runs, dev inspects and view
+/// calls to the client's simulation gas balance, which its gRPC simulations
+/// share, at the gas price the simulation ran with. It refuses them with
+/// `ServerIsBusy` once the balance is below the computation limit of one
+/// transaction, and still serves the client's other requests.
+#[tokio::test]
+async fn test_fullnode_json_rpc_simulation_gas_limit() -> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+    let computation_limit =
+        ProtocolConfig::get_for_max_version_UNSAFE().max_gas_computation_bucket();
+    let policy_config = PolicyConfig {
+        // Room for two reservations of the computation limit. It refills too
+        // slowly to matter here.
+        simulation_gas_limit: Some(SimulationGasLimitConfig {
+            gas_per_sec: 1,
+            burst_gas: 2 * computation_limit,
+        }),
+        // A refusal must not feed the error policy.
+        error_policy_type: PolicyType::TestNConnIP(1),
+        dry_run: false,
+        ..Default::default()
+    };
+    let test_cluster = TestClusterBuilder::new()
+        .with_fullnode_policy_config(Some(policy_config))
+        .build()
+        .await;
+    let jsonrpc_client = &test_cluster.fullnode_handle.rpc_client;
+    let view_call = publish_view_functions_example(&test_cluster).await;
+    let (sender, gas) = test_cluster.wallet.get_one_gas_object().await?.unwrap();
+    let reference_gas_price = test_cluster.get_reference_gas_price().await;
+    let transaction = TestTransactionBuilder::new(sender, gas, reference_gas_price)
+        .transfer_iota(None, sender)
+        .build();
+    let (transaction_bytes, kind_bytes) = transaction_and_kind_bytes(&transaction);
+
+    // A view call and a dev inspect leave the gas price to the simulation.
+    // Each is charged the little it used at that price, so the balance stays
+    // above the computation limit for the dry run. A charge of the whole
+    // computation limit would leave too little for it.
+    let results: IotaMoveViewCallResults = jsonrpc_client
+        .request("iota_view", view_call.clone())
+        .await
+        .expect("a view call is within the limit");
+    assert!(results.error().is_none(), "{results:?}");
+    let results: DevInspectResults = jsonrpc_client
+        .request(
+            "iota_devInspectTransactionBlock",
+            rpc_params![sender, kind_bytes.clone()],
+        )
+        .await
+        .expect("a dev inspect is within the limit");
+    assert!(results.error.is_none(), "{results:?}");
+    let _: DryRunTransactionBlockResponse = jsonrpc_client
+        .request(
+            "iota_dryRunTransactionBlock",
+            rpc_params![transaction_bytes.clone()],
+        )
+        .await
+        .expect("a dry run is within the limit");
+    // The balance is cut to the new burst at its next refill.
+    test_cluster
+        .fullnode_handle
+        .iota_node
+        .state()
+        .reconfigure_traffic_control(TrafficControlReconfigParams {
+            simulation_burst_gas: Some(computation_limit),
+            ..Default::default()
+        })
+        .await?;
+    let _: DryRunTransactionBlockResponse = jsonrpc_client
+        .request(
+            "iota_dryRunTransactionBlock",
+            rpc_params![transaction_bytes.clone()],
+        )
+        .await
+        .expect("a full balance is within the limit");
+
+    let error = jsonrpc_client
+        .request::<DryRunTransactionBlockResponse, _>(
+            "iota_dryRunTransactionBlock",
+            rpc_params![transaction_bytes],
+        )
+        .await
+        .expect_err("the dry run left the balance below the computation limit");
+    assert_simulation_gas_refusal(error);
+    let error = jsonrpc_client
+        .request::<DevInspectResults, _>(
+            "iota_devInspectTransactionBlock",
+            rpc_params![sender, kind_bytes],
+        )
+        .await
+        .expect_err("a dev inspect over the limit is refused");
+    assert_simulation_gas_refusal(error);
+    let error = jsonrpc_client
+        .request::<IotaMoveViewCallResults, _>("iota_view", view_call)
+        .await
+        .expect_err("a view call over the limit is refused");
+    assert_simulation_gas_refusal(error);
+    // gRPC simulations take from the same balance.
+    let error = test_cluster
+        .grpc_client()
+        .simulate_transaction(transaction)
+        .await
+        .expect_err("a gRPC simulation over the limit is refused");
+    assert!(
+        error
+            .to_string()
+            .contains("too many simulations, retry in "),
+        "{error}"
+    );
+    let _: IotaObjectResponse = jsonrpc_client
+        .request("iota_getObject", rpc_params![gas.object_id])
+        .await
+        .expect("the client's other requests are served");
+    Ok(())
+}
+
+/// A JSON-RPC simulation gives back all the gas it reserved when it fails
+/// before it runs. A view call, which runs as a dev inspect, is charged what it
+/// ran.
+#[tokio::test]
+async fn test_fullnode_json_rpc_simulation_gives_back_unused_gas() -> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+    let protocol_config = ProtocolConfig::get_for_max_version_UNSAFE();
+    let computation_limit = protocol_config.max_gas_computation_bucket();
+    let policy_config = PolicyConfig {
+        // One reservation of the computation limit, and less spare gas than the
+        // gas rounding step that a simulation is charged at least. It refills
+        // too slowly to matter here.
+        simulation_gas_limit: Some(SimulationGasLimitConfig {
+            gas_per_sec: 1,
+            burst_gas: computation_limit + protocol_config.gas_rounding_step() / 2,
+        }),
+        dry_run: false,
+        ..Default::default()
+    };
+    let test_cluster = TestClusterBuilder::new()
+        .with_fullnode_policy_config(Some(policy_config))
+        .build()
+        .await;
+    let jsonrpc_client = &test_cluster.fullnode_handle.rpc_client;
+    let view_call = publish_view_functions_example(&test_cluster).await;
+    let (sender, gas) = test_cluster.wallet.get_one_gas_object().await?.unwrap();
+    let reference_gas_price = test_cluster.get_reference_gas_price().await;
+    let (_, kind_bytes) = transaction_and_kind_bytes(
+        &TestTransactionBuilder::new(sender, gas, reference_gas_price)
+            .transfer_iota(None, sender)
+            .build(),
+    );
+    // A transfer of an object that does not exist fails before it runs.
+    let (failing_transaction_bytes, failing_kind_bytes) = transaction_and_kind_bytes(
+        &TestTransactionBuilder::new(sender, gas, reference_gas_price)
+            .transfer(random_object_ref(), sender)
+            .build(),
+    );
+    let server_is_busy = jsonrpsee::types::error::ErrorCode::ServerIsBusy.code();
+    let error_code = |error: jsonrpsee::core::ClientError| match error {
+        jsonrpsee::core::ClientError::Call(error) => error.code(),
+        other => panic!("expected an error from the method, got {other}"),
+    };
+
+    // Without a refund the second attempt would be refused for gas.
+    for _ in 0..2 {
+        let error = jsonrpc_client
+            .request::<DryRunTransactionBlockResponse, _>(
+                "iota_dryRunTransactionBlock",
+                rpc_params![failing_transaction_bytes.clone()],
+            )
+            .await
+            .expect_err("a dry run of a missing object fails");
+        assert_ne!(error_code(error), server_is_busy);
+        let error = jsonrpc_client
+            .request::<DevInspectResults, _>(
+                "iota_devInspectTransactionBlock",
+                rpc_params![sender, failing_kind_bytes.clone()],
+            )
+            .await
+            .expect_err("a dev inspect of a missing object fails");
+        assert_ne!(error_code(error), server_is_busy);
+    }
+
+    // Each failed simulation gave its gas back, so the balance is still full.
+    // The view call is charged at least the gas rounding step, which leaves
+    // less than the computation limit.
+    let results: IotaMoveViewCallResults = jsonrpc_client
+        .request("iota_view", view_call)
+        .await
+        .expect("a full balance is within the limit");
+    assert!(results.error().is_none(), "{results:?}");
+    let error = jsonrpc_client
+        .request::<DevInspectResults, _>(
+            "iota_devInspectTransactionBlock",
+            rpc_params![sender, kind_bytes],
+        )
+        .await
+        .expect_err("the view call left the balance below the computation limit");
+    assert_simulation_gas_refusal(error);
+    Ok(())
+}
+
+/// Publishes the `view_functions` example package, and returns the parameters
+/// of an `iota_view` call of its `counter::value` on the shared counter that
+/// the package creates.
+async fn publish_view_functions_example(test_cluster: &TestCluster) -> ArrayParams {
+    let publish = test_cluster
+        .test_transaction_builder_with_sender(test_cluster.get_address_0())
+        .await
+        .publish_examples("view_functions")
+        .build();
+    let object_changes = test_cluster
+        .wallet
+        .execute_transaction_must_succeed(test_cluster.wallet.sign_transaction(&publish))
+        .await
+        .object_changes
+        .expect("the response has the object changes");
+    let package_id = object_changes
+        .iter()
+        .find_map(|change| match change {
+            ObjectChange::Published { package_id, .. } => Some(*package_id),
+            _ => None,
+        })
+        .expect("the package is published");
+    let counter_id = object_changes
+        .iter()
+        .find_map(|change| match change {
+            ObjectChange::Created {
+                object_id,
+                owner: Owner::Shared(_),
+                ..
+            } => Some(*object_id),
+            _ => None,
+        })
+        .expect("the package creates a shared counter");
+    rpc_params![
+        format!("{package_id}::counter::value"),
+        Option::<Vec<String>>::None,
+        vec![counter_id.to_string()]
+    ]
+}
+
+/// The BCS bytes of `transaction` and of its kind, as JSON-RPC dry runs and
+/// dev inspects take them.
+fn transaction_and_kind_bytes(transaction: &iota_sdk_types::Transaction) -> (Base64, Base64) {
+    let iota_sdk_types::Transaction::V1(transaction_v1) = transaction else {
+        unreachable!("the test transactions are V1")
+    };
+    (
+        Base64::from_bytes(&bcs::to_bytes(transaction).unwrap()),
+        Base64::from_bytes(&bcs::to_bytes(&transaction_v1.kind).unwrap()),
+    )
+}
+
+/// Asserts that `error` is the refusal of a simulation over its client's gas
+/// limit: `ServerIsBusy` with `data.reason` `simulation_gas_limit_reached`,
+/// and the time to retry in the message and in `data.retry_after_secs`.
+fn assert_simulation_gas_refusal(error: jsonrpsee::core::ClientError) {
+    let error = match error {
+        jsonrpsee::core::ClientError::Call(error) => error,
+        other => panic!("expected an error from the method, got {other}"),
+    };
+    assert_eq!(
+        error.code(),
+        jsonrpsee::types::error::ErrorCode::ServerIsBusy.code(),
+        "{error}"
+    );
+    let retry_secs: u64 = error
+        .message()
+        .strip_prefix("too many simulations, retry in ")
+        .and_then(|rest| {
+            rest.strip_suffix("s, or earlier if your other simulations are still running")
+        })
+        .and_then(|secs| secs.parse().ok())
+        .unwrap_or_else(|| panic!("no retry time in the message: {error}"));
+    // The client can read the same retry time without parsing the message.
+    let data: serde_json::Value =
+        serde_json::from_str(error.data().expect("the refusal has data").get())
+            .expect("the data is JSON");
+    assert_eq!(data["retry_after_secs"], retry_secs, "{error}");
+    assert_eq!(data["reason"], "simulation_gas_limit_reached", "{error}");
 }
 
 #[tokio::test]
