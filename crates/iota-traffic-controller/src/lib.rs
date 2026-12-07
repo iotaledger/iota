@@ -629,8 +629,7 @@ mod tests {
     use iota_macros::sim_test;
     use iota_types::traffic_control::{
         AccessRule, AccessRuleAction, AccessRules, DefaultAction, FreqThresholdConfig,
-        SimulationGasLimitConfig, Weight,
-        default_blocklist_ttl_sec,
+        SimulationGasLimitConfig, Weight, default_blocklist_ttl_sec,
     };
 
     use super::*;
@@ -1247,7 +1246,13 @@ mod tests {
     fn gas_limited(dry_run: bool, allow: Vec<String>) -> TrafficController {
         let controller = TrafficController::init_for_test(PolicyConfig {
             access_rules: AccessRules {
-                allow,
+                rules: allow
+                    .into_iter()
+                    .map(|network| AccessRule {
+                        action: AccessRuleAction::Allow,
+                        network,
+                    })
+                    .collect(),
                 ..Default::default()
             },
             simulation_gas_limit: Some(SimulationGasLimitConfig {
