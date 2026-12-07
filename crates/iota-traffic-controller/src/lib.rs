@@ -3470,7 +3470,6 @@ mod tests {
                 client_threshold: threshold,
                 proxied_client_threshold: threshold,
                 burst_secs: 5,
-                ..Default::default()
             })
         };
         let policy_config = PolicyConfig {
