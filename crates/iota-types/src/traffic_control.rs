@@ -229,17 +229,23 @@ pub struct FreqThresholdConfig {
     pub burst_secs: u64,
     /// Sustained response items per second allowed from a single direct
     /// client: the items, such as objects or transactions, that the node
-    /// returns to it. Absent, the limit is off. Only `spam-policy-type` takes
-    /// it: the node does not start with it under `error-policy-type`. The
-    /// node charges only the requests that `spam-sample-rate` samples, as for
-    /// `client-threshold`. The burst is `burst-secs` of this rate, and one
-    /// charge above the whole burst blocks the client at once. Zero blocks
+    /// returns to it. The gRPC reads `GetObjects`, `GetTransactions`,
+    /// `ListOwnedObjects` and `ListDynamicFields` charge one for each item
+    /// that they return. Absent, the limit is off. Only `spam-policy-type`
+    /// takes it: the node does not start with it under `error-policy-type`.
+    /// The node charges only the items that `spam-sample-rate` samples, as for
+    /// `client-threshold`. The burst is `burst-secs` of this rate. Zero blocks
     /// every client that gets an item; values above 10^9 are clamped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_items_threshold: Option<u64>,
     /// Sustained rendered fields per second allowed from a single direct
     /// client: the fields that the node renders for it, such as the JSON or
-    /// the Display of an object. Otherwise as `response-items-threshold`.
+    /// the Display of an object. The reads of `response-items-threshold` charge
+    /// for each item the rendered fields that their read mask names: `json` of
+    /// an object 1, `display` 2, `json_name` of a dynamic field 1 (and `json` 1,
+    /// `display` 2 of its `field_object` and `child_object`), `json_contents` of
+    /// the events of a transaction 1. One item that charges more than the whole
+    /// burst blocks the client at once. Otherwise as `response-items-threshold`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rendered_fields_threshold: Option<u64>,
 }

@@ -4892,8 +4892,8 @@ mod tests {
         }
     }
 
-    /// Every tally in production carries counts of 0 yet. They charge no
-    /// count limit, also at a threshold of 0, which breaches on any charge.
+    /// A tally that carries counts of 0 charges no count limit, also at a
+    /// threshold of 0, which breaches on any charge.
     #[tokio::test]
     async fn a_tally_with_no_counts_charges_no_count_limit() {
         for kind in COUNT_KINDS {
