@@ -2029,7 +2029,7 @@ fn dry_run_request_add_stake() {
 async fn calls_for_a_client_name_it_to_the_fullnode() -> Result<(), anyhow::Error> {
     use std::{net::IpAddr, time::Duration};
 
-    use iota_types::traffic_control::{AccessRules, PolicyConfig};
+    use iota_types::traffic_control::{AccessRule, AccessRuleAction, AccessRules, PolicyConfig};
     use jsonrpsee::types::error::ErrorCode;
     use serde_json::json;
 
@@ -2042,7 +2042,10 @@ async fn calls_for_a_client_name_it_to_the_fullnode() -> Result<(), anyhow::Erro
     const OTHER_CLIENT: &str = "127.0.0.3";
     let policy_config = PolicyConfig {
         access_rules: AccessRules {
-            deny: vec![DENIED_CLIENT.to_string()],
+            rules: vec![AccessRule {
+                action: AccessRuleAction::Deny,
+                network: DENIED_CLIENT.to_string(),
+            }],
             // The indexer calls the fullnode from loopback.
             forwarders: vec!["127.0.0.1".to_string(), "::1".to_string()],
             ..Default::default()

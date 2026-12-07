@@ -757,7 +757,9 @@ mod tests {
 
         use iota_json_rpc_types::ObjectChange;
         use iota_sdk_types::Owner;
-        use iota_types::traffic_control::{AccessRules, PolicyConfig};
+        use iota_types::traffic_control::{
+            AccessRule, AccessRuleAction, AccessRules, PolicyConfig,
+        };
 
         const DENIED_CLIENT: &str = "127.0.0.2";
         // GraphQL names the address that connects to it, and the fullnode
@@ -774,7 +776,10 @@ mod tests {
                 ServiceConfig::test_defaults(),
                 Some(PolicyConfig {
                     access_rules: AccessRules {
-                        deny: vec![DENIED_CLIENT.to_string()],
+                        rules: vec![AccessRule {
+                            action: AccessRuleAction::Deny,
+                            network: DENIED_CLIENT.to_string(),
+                        }],
                         // The GraphQL server calls the fullnode from loopback.
                         forwarders: vec!["127.0.0.1".to_string(), "::1".to_string()],
                         ..Default::default()
