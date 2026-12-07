@@ -645,6 +645,13 @@ impl RuleSet {
         (holder.action == AccessRuleAction::Deny && !allow_inside).then_some(holder.network)
     }
 
+    fn count(&self, action: AccessRuleAction) -> usize {
+        self.rules
+            .iter()
+            .filter(|rule| rule.action == action)
+            .count()
+    }
+
     /// The allow rule that decides for `network` as a whole, if one does: the
     /// first rule that holds all of the network, when it is an allow rule.
     /// Rules inside the network do not count. For an address, this is the rule
@@ -658,64 +665,71 @@ impl RuleSet {
     }
 
     /// An allow rule that decides for at least one address of `network`, if
-    /// any: an allow rule that overlaps the network, unless one longer deny
-    /// rule holds all of the overlap. When several longer deny rules cover the
-    /// overlap only together, it still names the allow rule.
+    /// any: an allow rule that overlaps the network, unless a deny rule before
+    /// it holds all of the overlap. When several deny rules before it cover
+    /// the overlap only together, it still names the allow rule.
     fn allow_rule_deciding_inside(&self, network: &IpNet) -> Option<IpNet> {
-        self.allow.iter().copied().find(|allow| {
-            let overlap = if allow.contains(network) {
-                *network
-            } else if network.contains(allow) {
-                *allow
-            } else {
-                return false;
-            };
-            !self
-                .deny
-                .iter()
-                .any(|deny| deny.prefix_len() > allow.prefix_len() && deny.contains(&overlap))
-        })
+        self.rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule.action == AccessRuleAction::Allow)
+            .find(|(index, rule)| {
+                let allow = rule.network;
+                let overlap = if allow.contains(network) {
+                    *network
+                } else if network.contains(&allow) {
+                    allow
+                } else {
+                    return false;
+                };
+                !self.rules[..*index].iter().any(|earlier| {
+                    earlier.action == AccessRuleAction::Deny && earlier.network.contains(&overlap)
+                })
+            })
+            .map(|(_, rule)| rule.network)
     }
 
     /// The deny rule that decides for every address of `network`, if one
-    /// does: the longest deny rule that holds the network, when no allow rule
+    /// does: the first deny rule that holds the network, when no allow rule
     /// decides for an address of it.
     fn deny_rule_deciding_for_all_of(&self, network: &IpNet) -> Option<IpNet> {
         if self.allow_rule_deciding_inside(network).is_some() {
             return None;
         }
-        self.deny
+        self.rules
             .iter()
-            .filter(|deny| deny.contains(network))
-            .max_by_key(|deny| deny.prefix_len())
-            .copied()
+            .filter(|rule| rule.action == AccessRuleAction::Deny)
+            .find(|rule| rule.network.contains(network))
+            .map(|rule| rule.network)
     }
 
     /// The note for rules without an allow rule under the default action
     /// `deny`, if these rules are such.
     fn no_allow_rule_left_note(&self) -> Option<String> {
-        (self.allow.is_empty() && self.default == DefaultAction::Deny).then(|| {
-            let refused = if self.forwarders.is_empty() {
-                "every client"
-            } else {
-                "every client except the listed forwarders and the users that they name"
-            };
-            format!(
-                "No allow rule is left, and the default action is deny. Outside dry run, the \
+        (self.count(AccessRuleAction::Allow) == 0 && self.default == DefaultAction::Deny).then(
+            || {
+                let refused = if self.forwarders.is_empty() {
+                    "every client"
+                } else {
+                    "every client except the listed forwarders and the users that they name"
+                };
+                format!(
+                    "No allow rule is left, and the default action is deny. Outside dry run, the \
                  node refuses {refused}."
-            )
-        })
+                )
+            },
+        )
     }
 
-    /// The note for the deny rule `deny`, if it holds longer allow rules,
-    /// which still decide for their addresses.
+    /// The note for the deny rule `deny`, if it holds allow rules, which come
+    /// before it and still decide for their addresses.
     fn allow_rules_inside_note(&self, deny: IpNet) -> Option<String> {
         const MAX_LISTED_RULES: usize = 5;
         let inside = self
-            .allow
+            .rules
             .iter()
-            .filter(|allow| allow.prefix_len() > deny.prefix_len() && deny.contains(*allow))
-            .map(IpNet::to_string)
+            .filter(|rule| rule.action == AccessRuleAction::Allow && deny.contains(&rule.network))
+            .map(|rule| rule.network.to_string())
             .collect::<Vec<_>>();
         match inside.as_slice() {
             [] => None,
@@ -1129,26 +1143,25 @@ impl ClientAccessManager {
         ClientAccess::Refused
     }
 
-    /// Adds the rule `action` `network`, and returns whether it was not there
-    /// already, with notes on what the new rules leave in force. The next check
-    /// applies it. The node puts the rule directly before the first rule that
-    /// holds the network, or at the end when no rule holds it, so that the rules
-    /// stay in a valid order. Drops the direct block of each client that an
-    /// allow rule then decides for as a whole. Logs the unblock line only for a
-    /// block in force whose block line was logged. Rejects a network that a rule
-    /// with the other action holds as the same network, and then changes
-    /// nothing.
+    /// Adds the rule `action` `network`, and returns where it went, with
+    /// notes on what the new rules leave in force. The next check applies it.
+    /// The node puts the rule directly before the first rule that holds the
+    /// network, or at the end when no rule holds it, so that the rules stay in
+    /// a valid order. Drops the direct block of each client that an allow rule
+    /// then decides for as a whole. Logs the unblock line only for a block in
+    /// force whose block line was logged. Rejects a network that a rule with
+    /// the other action holds as the same network, and then changes nothing.
     pub(crate) fn add_rule(
         &self,
         action: AccessRuleAction,
         network: IpNet,
-    ) -> Result<TrafficControlChange<bool>, String> {
+    ) -> Result<TrafficControlChange<AccessRuleAdded>, String> {
         let ipv6_prefix_len = self.blocklist.ipv6_prefix_len;
         self.update_rules(|rules| {
             if let Some(same) = rules.rules.iter().find(|rule| rule.network == network) {
                 return if same.action == action {
                     Ok(TrafficControlChange {
-                        outcome: false,
+                        outcome: AccessRuleAdded::AlreadyHeld,
                         notes: Vec::new(),
                     })
                 } else {
@@ -1158,18 +1171,30 @@ impl ClientAccessManager {
                 };
             }
             let new_rule = Rule { action, network };
-            let holder = rules
+            let outcome = match rules
                 .rules
                 .iter()
                 .position(|rule| rule.network.contains(&network))
-                .unwrap_or(rules.rules.len());
-            rules.rules.insert(place, Rule { action, network });
+            {
+                Some(place) => {
+                    let holder = rules.rules[place];
+                    rules.rules.insert(place, new_rule);
+                    AccessRuleAdded::Before(AccessRule {
+                        action: holder.action,
+                        network: holder.network.to_string(),
+                    })
+                }
+                None => {
+                    rules.rules.push(new_rule);
+                    AccessRuleAdded::AtEnd
+                }
+            };
             let notes = match action {
                 AccessRuleAction::Allow => long_ipv6_allow_rule_note(network, ipv6_prefix_len),
                 AccessRuleAction::Deny => rules.allow_rules_inside_note(network),
             };
             Ok(TrafficControlChange {
-                outcome: true,
+                outcome,
                 notes: notes.into_iter().collect(),
             })
         })
@@ -1221,48 +1246,11 @@ impl ClientAccessManager {
         outcome
     }
 
-    /// Refuses the direct client that holds `target`, the IP address or the
-    /// IPv6 prefix as the blocklist names it that an operator named, for
-    /// `ttl_sec` seconds with the reason `manual`, and returns its block in
-    /// force. Logs the block line outside dry run. A block in force that lasts
-    /// longer keeps its expiration and its reason. Rejects a TTL of 0 or above
-    /// [`MAX_BLOCKLIST_TTL_SEC`], and a target that an allow rule decides for:
-    /// an address, or a prefix as a whole.
-    pub(crate) fn block_manually(
-        &self,
-        target: IpNet,
-        ttl_sec: u64,
-    ) -> Result<BlockedClient, String> {
-        if !(1..=MAX_BLOCKLIST_TTL_SEC).contains(&ttl_sec) {
-            return Err(format!(
-                "The TTL of a manual block must be between 1 and {MAX_BLOCKLIST_TTL_SEC} seconds"
-            ));
-        }
-        let client = client_prefix(target.addr(), self.blocklist.ipv6_prefix_len);
-        // Held until the block is in, so that no allow rule for the client is
-        // added in between.
-        let _update = self.rules_update.lock();
-        if let Some(rule) = self.rules.load().allow_rule_deciding_for(&target) {
-            return Err(format!(
-                "The allow rule {rule} serves {}; remove the rule first",
-                target_name(&target)
-            ));
-        }
-        self.blocklist
-            .block_manually(client, target, ttl_sec, &self.rules)
-            .ok_or_else(|| {
-                format!(
-                    "An unblock of {} at the same time dropped the block",
-                    client_name(client, self.blocklist.ipv6_prefix_len)
-                )
-            })
-    }
-
     /// Drops the blocks of the client that holds `target`, the IP address or
     /// the IPv6 prefix as the blocklist names it that an operator named, and
     /// returns whether it had one in force. Notes a deny rule that still
     /// refuses the whole client, or else the address or the prefix as the
-    /// operator wrote it, as a manual block checks it.
+    /// operator wrote it.
     pub(crate) fn unblock(&self, target: IpNet) -> TrafficControlChange<bool> {
         let ipv6_prefix_len = self.blocklist.ipv6_prefix_len;
         let client = client_prefix(target.addr(), ipv6_prefix_len);
@@ -2103,6 +2091,15 @@ pub(crate) mod tests {
                 ..Default::default()
             };
             self.block(response, reason, Some(client));
+        }
+
+        /// Adds the rule, and returns where it went.
+        fn added_at(
+            &self,
+            action: AccessRuleAction,
+            network: IpNet,
+        ) -> Result<AccessRuleAdded, String> {
+            self.add_rule(action, network).map(|change| change.outcome)
         }
 
         /// Blocks `client`, which reached this node through a fullnode, as a
@@ -3695,43 +3692,30 @@ pub(crate) mod tests {
     async fn a_rule_changed_at_runtime_applies_to_the_next_check() {
         let manager = manager(base_policy_config(false, 120));
         let rule = parse_access_rule("10.0.0.0/24").unwrap();
-        assert!(
-            manager
-                .add_rule(AccessRuleAction::Deny, rule)
-                .unwrap()
-                .outcome
+        assert_eq!(
+            manager.added_at(AccessRuleAction::Deny, rule),
+            Ok(AccessRuleAdded::AtEnd)
         );
-        assert!(
-            !manager
-                .add_rule(AccessRuleAction::Deny, rule)
-                .unwrap()
-                .outcome
+        assert_eq!(
+            manager.added_at(AccessRuleAction::Deny, rule),
+            Ok(AccessRuleAdded::AlreadyHeld)
         );
         assert_eq!(manager.check(&Some(CLIENT), &None), ClientAccess::Refused);
 
-        assert!(
-            manager
-                .add_rule(
-                    AccessRuleAction::Allow,
-                    parse_access_rule("10.0.0.1").unwrap()
-                )
-                .unwrap()
-                .outcome
+        assert_eq!(
+            manager.added_at(
+                AccessRuleAction::Allow,
+                parse_access_rule("10.0.0.1").unwrap()
+            ),
+            Ok(AccessRuleAdded::Before(AccessRule {
+                action: AccessRuleAction::Deny,
+                network: "10.0.0.0/24".to_string(),
+            }))
         );
         assert_eq!(manager.check(&Some(CLIENT), &None), ClientAccess::Allowed);
 
-        assert!(
-            manager
-                .add_rule(AccessRuleAction::Deny, rule)
-                .unwrap()
-                .outcome
-        );
-        assert!(
-            !manager
-                .add_rule(AccessRuleAction::Deny, rule)
-                .unwrap()
-                .outcome
-        );
+        assert!(manager.remove_rule(AccessRuleAction::Deny, rule).outcome);
+        assert!(!manager.remove_rule(AccessRuleAction::Deny, rule).outcome);
         assert_eq!(manager.check(&ip("10.0.0.2"), &None), ClientAccess::Limited);
     }
 
@@ -3754,7 +3738,7 @@ pub(crate) mod tests {
         network: &str,
     ) -> (Result<AccessRuleAdded, String>, Vec<String>) {
         let manager = manager(with_ordered_rules(start, DefaultAction::Limit));
-        let result = manager.add_rule(action, parse_access_rule(network).unwrap());
+        let result = manager.added_at(action, parse_access_rule(network).unwrap());
         assert_eq!(manager.rules.load().check_order(), Ok(()), "{network}");
         let held = held_rules(&manager);
         (result, held)
@@ -3900,8 +3884,11 @@ pub(crate) mod tests {
             ],
             DefaultAction::Limit,
         ));
-        let remove =
-            |action, network| manager.remove_rule(action, parse_access_rule(network).unwrap());
+        let remove = |action, network| {
+            manager
+                .remove_rule(action, parse_access_rule(network).unwrap())
+                .outcome
+        };
         // The same network with the other action is another rule.
         assert!(!remove(Allow, "10.0.0.0/8"));
         assert_eq!(held_rules(&manager).len(), 3);
@@ -3929,18 +3916,10 @@ pub(crate) mod tests {
                     start.wait();
                     for rule in 0..RULES_PER_THREAD {
                         let rule = IpNet::from(address(thread, rule));
-        assert!(
-            manager
-                .add_rule(AccessRuleAction::Deny, rule)
-                .unwrap()
-                .outcome
-        );
-        assert!(
-            !manager
-                .add_rule(AccessRuleAction::Deny, rule)
-                .unwrap()
-                .outcome
-        );
+                        assert_eq!(
+                            manager.added_at(AccessRuleAction::Allow, rule),
+                            Ok(AccessRuleAdded::AtEnd)
+                        );
                     }
                 });
             }
@@ -3981,23 +3960,23 @@ pub(crate) mod tests {
             DefaultAction::Deny,
         ));
         assert_eq!(
-            two_allow_rules.remove_rule(AccessRuleList::Allow, rule("10.0.0.1")),
+            two_allow_rules.remove_rule(AccessRuleAction::Allow, rule("10.0.0.1")),
             change_with_notes(true, &[])
         );
         assert_eq!(
-            two_allow_rules.remove_rule(AccessRuleList::Allow, rule("10.0.0.2")),
+            two_allow_rules.remove_rule(AccessRuleAction::Allow, rule("10.0.0.2")),
             change_with_notes(true, &[NO_ALLOW_RULE_LEFT])
         );
         // Nothing changed, so there is nothing to note.
         assert_eq!(
-            two_allow_rules.remove_rule(AccessRuleList::Allow, rule("10.0.0.2")),
+            two_allow_rules.remove_rule(AccessRuleAction::Allow, rule("10.0.0.2")),
             change_with_notes(false, &[])
         );
 
         // Under the default action `limit` the node still serves the clients.
         let default_limit = manager(with_rules(&["10.0.0.1"], &[], DefaultAction::Limit));
         assert_eq!(
-            default_limit.remove_rule(AccessRuleList::Allow, rule("10.0.0.1")),
+            default_limit.remove_rule(AccessRuleAction::Allow, rule("10.0.0.1")),
             change_with_notes(true, &[])
         );
 
@@ -4008,7 +3987,7 @@ pub(crate) mod tests {
             with_rules(&["10.0.0.1"], &[], DefaultAction::Deny),
         ));
         assert_eq!(
-            with_a_forwarder.remove_rule(AccessRuleList::Allow, rule("10.0.0.1")),
+            with_a_forwarder.remove_rule(AccessRuleAction::Allow, rule("10.0.0.1")),
             change_with_notes(
                 true,
                 &[
@@ -4102,7 +4081,7 @@ pub(crate) mod tests {
                 "10.0.0.0/7",
                 true,
                 &[
-                    "The allow rules 10.0.0.0/8, 10.1.0.1/32, 10.2.0.0/16 and 10.3.0.0/16 inside \
+                    "The allow rules 10.1.0.1/32, 10.2.0.0/16, 10.3.0.0/16 and 10.0.0.0/8 inside \
                    10.0.0.0/7 still serve their addresses.",
                 ][..],
             ),
@@ -4110,23 +4089,26 @@ pub(crate) mod tests {
             ("198.51.100.0/24", true, &[][..]),
         ] {
             assert_eq!(
-                manager.add_rule(AccessRuleList::Deny, rule(deny_rule)),
-                Ok(change_with_notes(added, notes)),
+                manager
+                    .add_rule(AccessRuleAction::Deny, rule(deny_rule))
+                    .map(|change| (change.outcome != AccessRuleAdded::AlreadyHeld, change.notes)),
+                Ok((added, change_with_notes((), notes).notes)),
                 "{deny_rule}"
             );
         }
 
         for allow_rule in ["10.4.0.1", "10.5.0.1"] {
             manager
-                .add_rule(AccessRuleList::Allow, rule(allow_rule))
+                .add_rule(AccessRuleAction::Allow, rule(allow_rule))
                 .unwrap();
         }
         assert_eq!(
-            manager.add_rule(AccessRuleList::Deny, rule("0.0.0.0/0")),
-            Ok(change_with_notes(
-                true,
-                &["7 allow rules inside 0.0.0.0/0 still serve their addresses."]
-            ))
+            manager
+                .add_rule(AccessRuleAction::Deny, rule("0.0.0.0/0"))
+                .map(|change| change.notes),
+            Ok(vec![
+                "7 allow rules inside 0.0.0.0/0 still serve their addresses.".to_string()
+            ])
         );
     }
 
@@ -4204,8 +4186,10 @@ pub(crate) mod tests {
                 ..base_policy_config(false, 120)
             });
             assert_eq!(
-                manager.add_rule(AccessRuleList::Allow, rule(allow_rule)),
-                Ok(change_with_notes(true, notes)),
+                manager
+                    .add_rule(AccessRuleAction::Allow, rule(allow_rule))
+                    .map(|change| (change.outcome != AccessRuleAdded::AlreadyHeld, change.notes)),
+                Ok((true, change_with_notes((), notes).notes)),
                 "{allow_rule}"
             );
         }
@@ -4737,39 +4721,7 @@ pub(crate) mod tests {
     #[test]
     fn a_list_that_loads_decides_as_the_longest_prefix_did() {
         use AccessRuleAction::{Allow, Deny};
-        let lists = vec![
-            vec![(Deny, "198.51.100.7"), (Allow, "198.51.100.0/24")],
-            vec![(Allow, "192.0.2.7"), (Deny, "192.0.2.0/24")],
-            vec![
-                (Allow, "10.1.2.0/24"),
-                (Deny, "10.1.0.0/16"),
-                (Allow, "10.0.0.0/8"),
-            ],
-            vec![(Allow, "203.0.113.0/25"), (Deny, "203.0.113.128/25")],
-            vec![(Deny, "203.0.113.128/25"), (Allow, "203.0.113.0/25")],
-            vec![(Allow, "203.0.113.0/24"), (Deny, "0.0.0.0/0")],
-            vec![(Allow, "192.0.2.1/32"), (Deny, "192.0.2.2/32")],
-            vec![
-                (Deny, "2001:db8:1:2::5/128"),
-                (Allow, "2001:db8:1:2::/64"),
-                (Deny, "2001:db8::/32"),
-            ],
-            vec![(Allow, "2001:db8::/32"), (Deny, "::/0")],
-            vec![(Deny, "::1"), (Allow, "::/0")],
-            vec![(Deny, "::/0"), (Allow, "0.0.0.0/0")],
-            vec![(Allow, "0.0.0.0/0"), (Deny, "::/0")],
-            vec![(Deny, "10.0.0.0/16"), (Allow, "::ffff:10.0.0.0/104")],
-            vec![
-                (Allow, "10.0.0.0/25"),
-                (Allow, "10.0.0.128/25"),
-                (Deny, "10.0.0.0/24"),
-            ],
-            vec![
-                (Allow, "2001:db8:1::/64"),
-                (Deny, "2001:db8:1::/48"),
-                (Allow, "2001:db8::/32"),
-            ],
-        ];
+        let lists = valid_lists();
         for (index, list) in lists.iter().enumerate() {
             assert_eq!(rule_set(list).check_order(), Ok(()), "list {index}");
         }
@@ -4901,6 +4853,45 @@ pub(crate) mod tests {
         differences
     }
 
+    /// The lists that the check accepts, which the comparisons with the
+    /// earlier form with two lists run on.
+    fn valid_lists() -> Vec<Vec<(AccessRuleAction, &'static str)>> {
+        use AccessRuleAction::{Allow, Deny};
+        vec![
+            vec![(Deny, "198.51.100.7"), (Allow, "198.51.100.0/24")],
+            vec![(Allow, "192.0.2.7"), (Deny, "192.0.2.0/24")],
+            vec![
+                (Allow, "10.1.2.0/24"),
+                (Deny, "10.1.0.0/16"),
+                (Allow, "10.0.0.0/8"),
+            ],
+            vec![(Allow, "203.0.113.0/25"), (Deny, "203.0.113.128/25")],
+            vec![(Deny, "203.0.113.128/25"), (Allow, "203.0.113.0/25")],
+            vec![(Allow, "203.0.113.0/24"), (Deny, "0.0.0.0/0")],
+            vec![(Allow, "192.0.2.1/32"), (Deny, "192.0.2.2/32")],
+            vec![
+                (Deny, "2001:db8:1:2::5/128"),
+                (Allow, "2001:db8:1:2::/64"),
+                (Deny, "2001:db8::/32"),
+            ],
+            vec![(Allow, "2001:db8::/32"), (Deny, "::/0")],
+            vec![(Deny, "::1"), (Allow, "::/0")],
+            vec![(Deny, "::/0"), (Allow, "0.0.0.0/0")],
+            vec![(Allow, "0.0.0.0/0"), (Deny, "::/0")],
+            vec![(Deny, "10.0.0.0/16"), (Allow, "::ffff:10.0.0.0/104")],
+            vec![
+                (Allow, "10.0.0.0/25"),
+                (Allow, "10.0.0.128/25"),
+                (Deny, "10.0.0.0/24"),
+            ],
+            vec![
+                (Allow, "2001:db8:1::/64"),
+                (Deny, "2001:db8:1::/48"),
+                (Allow, "2001:db8::/32"),
+            ],
+        ]
+    }
+
     /// For every list that the check accepts, the allow rule that decides for
     /// a network as a whole is the one that the longest prefix gives. The lift
     /// of blocks and the check of a breach use it.
@@ -4969,6 +4960,128 @@ pub(crate) mod tests {
         for (list, line) in refused {
             assert!(rule_set(&list).check_order().is_err(), "{list:?}");
             let differences = allow_rule_differences(std::slice::from_ref(&list), &[]);
+            assert!(
+                differences.contains(&line.to_string()),
+                "{list:?}: {differences:#?}"
+            );
+        }
+    }
+
+    /// The allow rule that decided for at least one address of `network` in the
+    /// earlier form with two lists: an allow rule that overlaps the network,
+    /// unless one longer deny rule holds all of the overlap.
+    fn longest_prefix_allow_rule_deciding_inside(
+        rules: &RuleSet,
+        network: &IpNet,
+    ) -> Option<IpNet> {
+        let of = |action| {
+            rules
+                .rules
+                .iter()
+                .filter(move |rule| rule.action == action)
+                .map(|rule| rule.network)
+        };
+        of(AccessRuleAction::Allow).find(|allow| {
+            let overlap = if allow.contains(network) {
+                *network
+            } else if network.contains(allow) {
+                *allow
+            } else {
+                return false;
+            };
+            !of(AccessRuleAction::Deny)
+                .any(|deny| deny.prefix_len() > allow.prefix_len() && deny.contains(&overlap))
+        })
+    }
+
+    /// The deny rule that decided for every address of `network` in the
+    /// earlier form with two lists: the longest deny rule that holds the
+    /// network, when no allow rule decides for an address of it.
+    fn longest_prefix_deny_rule_deciding_for_all_of(
+        rules: &RuleSet,
+        network: &IpNet,
+    ) -> Option<IpNet> {
+        if longest_prefix_allow_rule_deciding_inside(rules, network).is_some() {
+            return None;
+        }
+        rules
+            .rules
+            .iter()
+            .filter(|rule| rule.action == AccessRuleAction::Deny && rule.network.contains(network))
+            .map(|rule| rule.network)
+            .max_by_key(IpNet::prefix_len)
+    }
+
+    /// The lines that tell where the rule order and the longest prefix decide
+    /// differently for the helpers of the notes, over the networks around each
+    /// list.
+    fn note_helper_differences(
+        lists: &[Vec<(AccessRuleAction, &str)>],
+        extra: &[&str],
+    ) -> Vec<String> {
+        let mut differences = Vec::new();
+        for (index, list) in lists.iter().enumerate() {
+            let rules = rule_set(list);
+            for network in networks_around(&rules, extra) {
+                for (name, order, longest) in [
+                    (
+                        "allow rule inside",
+                        rules.allow_rule_deciding_inside(&network),
+                        longest_prefix_allow_rule_deciding_inside(&rules, &network),
+                    ),
+                    (
+                        "deny rule for all of",
+                        rules.deny_rule_deciding_for_all_of(&network),
+                        longest_prefix_deny_rule_deciding_for_all_of(&rules, &network),
+                    ),
+                ] {
+                    if order != longest {
+                        differences.push(format!(
+                            "list {index}, network {network}, {name}: rule order {order:?}, \
+                             longest prefix {longest:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        differences
+    }
+
+    /// For every list that the check accepts, the helpers of the notes name the
+    /// rules that the longest prefix gave in the earlier form with two lists.
+    #[test]
+    fn the_helpers_of_the_notes_name_the_rules_that_the_longest_prefix_gave() {
+        let lists = valid_lists();
+        let extra = [
+            "8.8.8.8/32",
+            "2001:4860::/64",
+            "10.0.0.0/23",
+            "2001:db8:1:2::/64",
+        ];
+        let differences = note_helper_differences(&lists, &extra);
+        assert!(differences.is_empty(), "{differences:#?}");
+    }
+
+    /// The comparison can find a difference: for lists that the check
+    /// refuses, a helper of the notes differs from the longest prefix.
+    #[test]
+    fn the_comparison_of_the_note_helpers_finds_the_difference_in_a_list_that_the_check_refuses() {
+        use AccessRuleAction::{Allow, Deny};
+        let refused = [
+            (
+                vec![(Allow, "198.51.100.0/24"), (Deny, "198.51.100.7")],
+                "list 0, network 198.51.100.7/32, allow rule inside: rule order \
+                 Some(198.51.100.0/24), longest prefix None",
+            ),
+            (
+                vec![(Deny, "10.0.0.0/8"), (Allow, "10.1.0.0/16")],
+                "list 0, network 10.1.0.0/16, allow rule inside: rule order None, longest \
+                 prefix Some(10.1.0.0/16)",
+            ),
+        ];
+        for (list, line) in refused {
+            assert!(rule_set(&list).check_order().is_err(), "{list:?}");
+            let differences = note_helper_differences(&[list.clone()], &[]);
             assert!(
                 differences.contains(&line.to_string()),
                 "{list:?}: {differences:#?}"
