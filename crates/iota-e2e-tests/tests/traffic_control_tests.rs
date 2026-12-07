@@ -1065,7 +1065,6 @@ async fn test_traffic_sim_default_deny() {
                 })
                 .collect(),
             default: DefaultAction::Deny,
-            ..Default::default()
         },
         dry_run: false,
         ..Default::default()
