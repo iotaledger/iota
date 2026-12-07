@@ -726,7 +726,8 @@ class RustTestOrchestrator:
                 # which rather should be run by "cargo nextest" and also not in parallel. "shared_test_runtime" feature flag should actually be used here,
                 # but since we filter by "rpc-tests", there are no "shared_test_runtime" tests in the scope and it is fine to run with "all-features" here,
                 # which reduces compilation time because we already run the nextest tests with "all-features" beforehand.
-                rpc_test_cmd = "cargo test --profile simulator --package iota-indexer --test rpc-tests --all-features"
+                # It runs over the whole workspace with the default profile, like the nextest run above, so cargo reuses that build.
+                rpc_test_cmd = "cargo test --workspace --all-features --test rpc-tests"
                 if self.config['no_capture']:
                     rpc_test_cmd += " --nocapture"
                 if self.config.get('no_fail_fast'):
