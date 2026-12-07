@@ -338,7 +338,7 @@ impl HeaderSynchronizerHandle {
         if paused_by_fast_sync(
             self.fast_sync_active.as_ref(),
             &self.context.metrics.node_metrics,
-            FastSyncPauseSource::HeaderCommand,
+            FastSyncPauseSource::HeaderLiveFetch,
         ) {
             return Ok(());
         }
