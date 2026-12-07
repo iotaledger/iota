@@ -3,6 +3,7 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod clever_error_rendering;
 pub mod client_commands;
 #[macro_use]
 pub mod client_ptb;
