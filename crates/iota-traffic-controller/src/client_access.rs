@@ -4874,7 +4874,6 @@ pub(crate) mod tests {
     /// place a new rule itself.
     #[test]
     fn a_list_that_loads_decides_as_the_longest_prefix_did() {
-        use AccessRuleAction::{Allow, Deny};
         let lists = valid_lists();
         for (index, list) in lists.iter().enumerate() {
             assert_eq!(rule_set(list).check_order(), Ok(()), "list {index}");
@@ -5236,7 +5235,7 @@ pub(crate) mod tests {
         ];
         for (list, line) in refused {
             assert!(rule_set(&list).check_order().is_err(), "{list:?}");
-            let differences = note_helper_differences(&[list.clone()], &[]);
+            let differences = note_helper_differences(std::slice::from_ref(&list), &[]);
             assert!(
                 differences.contains(&line.to_string()),
                 "{list:?}: {differences:#?}"
