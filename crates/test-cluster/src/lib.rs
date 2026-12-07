@@ -125,7 +125,7 @@ pub struct TestCluster {
     pub wallet: WalletContext,
     pub fullnode_handle: FullNodeHandle,
     faucet: Option<Faucet>,
-    _test_speed_overrides: Option<BaseOverrideGuard>,
+    _randomness_override: Option<BaseOverrideGuard>,
 }
 
 /// Sets environment variables while alive, and gives each the value it had
@@ -1513,7 +1513,7 @@ impl TestClusterBuilder {
         // config. Real-time tests keep production timing. Fewer threshold BLS
         // shares and a longer round interval cut the CPU cost of randomness,
         // which dominates idle simulated networks.
-        let test_speed_overrides = cfg!(msim).then(|| {
+        let randomness_override = cfg!(msim).then(|| {
             ProtocolConfig::apply_base_overrides_for_testing(|_, mut cfg| {
                 if cfg
                     .random_beacon_reduction_lower_bound_as_option()
@@ -1584,7 +1584,7 @@ impl TestClusterBuilder {
             wallet,
             fullnode_handle,
             faucet,
-            _test_speed_overrides: test_speed_overrides,
+            _randomness_override: randomness_override,
         };
         test_cluster.wait_for_checkpoint(0, None).await;
         test_cluster
