@@ -292,12 +292,12 @@ async fn read_and_contain_transactions(
     store
         .write(WriteBatch::default().transactions(written_transactions.clone()))
         .unwrap();
-    let read_serialized = |refs: &[TransactionRef]| -> Vec<Option<Bytes>> {
+    let read_transactions = |refs: &[TransactionRef]| -> Vec<Option<(TransactionRef, Bytes)>> {
         store
             .read_verified_transactions(refs)
             .unwrap()
             .into_iter()
-            .map(|transactions| transactions.map(|t| t.serialized().clone()))
+            .map(|transactions| transactions.map(|t| (t.transaction_ref(), t.serialized().clone())))
             .collect()
     };
 
@@ -307,9 +307,9 @@ async fn read_and_contain_transactions(
         .collect();
     let expected: Vec<_> = written_transactions
         .iter()
-        .map(|t| Some(t.serialized().clone()))
+        .map(|t| Some((t.transaction_ref(), t.serialized().clone())))
         .collect();
-    assert_eq!(read_serialized(&refs), expected);
+    assert_eq!(read_transactions(&refs), expected);
     assert_eq!(
         store.contains_transactions(&refs).unwrap(),
         vec![true; refs.len()]
@@ -323,7 +323,7 @@ async fn read_and_contain_transactions(
     };
     let mixed_refs = [refs[3], missing_ref, refs[1], refs[5]];
     assert_eq!(
-        read_serialized(&mixed_refs),
+        read_transactions(&mixed_refs),
         vec![
             expected[3].clone(),
             None,
