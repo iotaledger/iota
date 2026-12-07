@@ -3418,8 +3418,8 @@ mod test {
                 break;
             }
         }
-        // Now the node that tries to catch up will sync the certified commits
-        // The commits contain only the headers
+        // Now the node that tries to catch up gets the headers and transactions of the
+        // committed sub-dags, the same way commit sync passes them to Core.
         let block_headers = sub_dags_and_commits
             .iter()
             .flat_map(|(sub_dag, _)| sub_dag.headers.clone())
