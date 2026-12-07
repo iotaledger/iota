@@ -6,21 +6,25 @@ use std::{net::SocketAddr, str::FromStr, sync::Arc};
 
 use axum::{
     Router,
-    extract::{Query, State},
+    extract::{Query, State, rejection::QueryRejection},
     http::StatusCode,
     response::{IntoResponse as _, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use base64::Engine;
 use humantime::parse_duration;
+use iota_core::authority::AuthorityState;
 use iota_sdk_types::RandomnessRound;
 use iota_types::{
     base_types::AuthorityName,
     crypto::{RandomnessPartialSignature, RandomnessSignature},
-    error::IotaError,
-    traffic_control::TrafficControlReconfigParams,
+    error::{IotaError, IotaResult},
+    traffic_control::{
+        AccessRuleAction, AccessRuleAdded, DEFAULT_DENY_WARNING, DefaultAction,
+        TrafficControlReconfigParams,
+    },
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use telemetry_subscribers::{TelemetryError, TracingHandle};
 use tokio::sync::oneshot;
 use tracing::info;
@@ -75,11 +79,49 @@ use crate::IotaNode;
 //
 // Reconfigure traffic control policy
 //
-//  $ curl 'http://127.0.0.1:1337/traffic-control?error_threshold=100&spam_threshold=100&dry_run=true&connection_blocklist_ttl_sec=60&proxy_blocklist_ttl_sec=60'
+//  $ curl -X POST 'http://127.0.0.1:1337/traffic-control?error_threshold=100&spam_threshold=100&dry_run=true&connection_blocklist_ttl_sec=60&proxy_blocklist_ttl_sec=60'
 //
 // Set the simulation gas limit; turning it on takes both values
 //
 //  $ curl -X POST 'http://127.0.0.1:1337/traffic-control?simulation_gas_per_sec=1000000&simulation_burst_gas=20000000'
+//
+// Set the default action of the access rules, `limit` or `deny`
+//
+//  $ curl -X POST 'http://127.0.0.1:1337/traffic-control?default_action=deny'
+//
+// View the traffic control settings in force, as JSON
+//
+//  $ curl 'http://127.0.0.1:1337/traffic-control'
+//
+// View the traffic control settings in force in the shape of `policy-config`,
+// as JSON
+//
+//  $ curl 'http://127.0.0.1:1337/traffic-control/config'
+//
+// View, add and remove access rules, where `action` is `allow` or `deny` and
+// `network` an IP address or a CIDR network. The node puts a new rule before
+// the first rule that holds its network, or at the end.
+//
+//  $ curl 'http://127.0.0.1:1337/traffic-control/access-rules'
+//  $ curl -X POST 'http://127.0.0.1:1337/traffic-control/access-rules?action=allow&network=198.51.100.0/24'
+//  $ curl -X DELETE 'http://127.0.0.1:1337/traffic-control/access-rules?action=allow&network=198.51.100.0/24'
+//
+// View the blocked clients, at most `limit` of them (200 by default)
+//
+//  $ curl 'http://127.0.0.1:1337/traffic-control/blocklist?limit=100'
+//
+// Unblock a client. An unblock also resets what the spam and error policies
+// counted for the client and its simulation gas balance, also when the client
+// had no block.
+//
+//  $ curl -X DELETE 'http://127.0.0.1:1337/traffic-control/blocklist?client=203.0.113.9'
+//
+// View up to `top` clients with the lowest simulation gas balances, 200 by
+// default
+//
+//  $ curl 'http://127.0.0.1:1337/traffic-control/simulation-gas-balances?top=20'
+//
+// Every traffic control change lasts until the node restarts.
 //
 // View the Prometheus metrics filter: the directives currently in effect and
 // the startup directives (config with the METRICS_FILTER env var merged over
@@ -118,6 +160,13 @@ const RANDOMNESS_INJECT_PARTIAL_SIGS_ROUTE: &str = "/randomness-inject-partial-s
 const RANDOMNESS_INJECT_FULL_SIG_ROUTE: &str = "/randomness-inject-full-sig";
 const FLAMEGRAPH_ROUTE: &str = "/flamegraph";
 const TRAFFIC_CONTROL: &str = "/traffic-control";
+const TRAFFIC_CONTROL_CONFIG: &str = "/traffic-control/config";
+const TRAFFIC_CONTROL_ACCESS_RULES: &str = "/traffic-control/access-rules";
+const TRAFFIC_CONTROL_BLOCKLIST: &str = "/traffic-control/blocklist";
+const TRAFFIC_CONTROL_SIMULATION_GAS_BALANCES: &str = "/traffic-control/simulation-gas-balances";
+
+/// Ends the response to every traffic control change.
+const UNTIL_RESTART_NOTE: &str = "The change lasts until the node restarts.\n";
 const METRICS_FILTER_ROUTE: &str = "/metrics/filters";
 const METRICS_FILTER_RESET_ROUTE: &str = "/metrics/filters/reset";
 
@@ -132,6 +181,7 @@ pub async fn run_admin_server(
     tracing_handle: TracingHandle,
 ) {
     let filter = tracing_handle.get_log().unwrap();
+    let traffic_control_routes = traffic_control_router(node.state());
 
     let app_state = AppState {
         node,
@@ -164,11 +214,11 @@ pub async fn run_admin_server(
             post(randomness_inject_full_sig),
         )
         .route(FLAMEGRAPH_ROUTE, get(flamegraph))
-        .route(TRAFFIC_CONTROL, post(traffic_control))
         .route(METRICS_FILTER_ROUTE, get(get_metrics_filter))
         .route(METRICS_FILTER_ROUTE, post(set_metrics_filter))
         .route(METRICS_FILTER_RESET_ROUTE, post(reset_metrics_filter))
-        .with_state(Arc::new(app_state));
+        .with_state(Arc::new(app_state))
+        .merge(traffic_control_routes);
 
     info!(
         filter =% filter,
@@ -185,6 +235,36 @@ pub async fn run_admin_server(
     )
     .await
     .unwrap();
+}
+
+/// The routes that read and change the traffic control of `state`.
+fn traffic_control_router(state: Arc<AuthorityState>) -> Router {
+    Router::new()
+        .route(TRAFFIC_CONTROL, post(traffic_control))
+        .route(TRAFFIC_CONTROL, get(traffic_control_status))
+        .route(TRAFFIC_CONTROL_CONFIG, get(traffic_control_config))
+        .route(
+            TRAFFIC_CONTROL_ACCESS_RULES,
+            get(traffic_control_access_rules),
+        )
+        .route(
+            TRAFFIC_CONTROL_ACCESS_RULES,
+            post(add_traffic_control_access_rule),
+        )
+        .route(
+            TRAFFIC_CONTROL_ACCESS_RULES,
+            delete(remove_traffic_control_access_rule),
+        )
+        .route(TRAFFIC_CONTROL_BLOCKLIST, get(traffic_control_blocklist))
+        .route(
+            TRAFFIC_CONTROL_BLOCKLIST,
+            delete(unblock_traffic_control_client),
+        )
+        .route(
+            TRAFFIC_CONTROL_SIMULATION_GAS_BALANCES,
+            get(traffic_control_simulation_gas_balances),
+        )
+        .with_state(state)
 }
 
 #[derive(Deserialize)]
@@ -597,11 +677,26 @@ async fn flamegraph(State(state): State<Arc<AppState>>, query: Query<Flamegraph>
 }
 
 async fn traffic_control(
-    State(state): State<Arc<AppState>>,
-    args: Query<TrafficControlReconfigParams>,
+    State(state): State<Arc<AuthorityState>>,
+    Query(params): Query<TrafficControlReconfigParams>,
 ) -> (StatusCode, String) {
-    let Query(params) = args;
-    match state.node.state().reconfigure_traffic_control(params).await {
+    traffic_control_response(&state, params).await
+}
+
+async fn traffic_control_response(
+    state: &AuthorityState,
+    params: TrafficControlReconfigParams,
+) -> (StatusCode, String) {
+    let sets_default_deny = params.default_action == Some(DefaultAction::Deny);
+    let settings_before = state.traffic_control_settings().ok();
+    match state
+        .reconfigure_traffic_control(params.clone())
+        .await
+        .inspect(|settings| {
+            if settings_before.as_ref() != Some(settings) {
+                info!(settings =? params, "Traffic control settings updated");
+            }
+        }) {
         Ok(updated_state) => (
             StatusCode::OK,
             format!(
@@ -612,7 +707,9 @@ async fn traffic_control(
                  Connection blocklist TTL sec: {:?}\n\
                  Proxy blocklist TTL sec: {:?}\n\
                  Simulation gas per sec: {:?}\n\
-                 Simulation burst gas: {:?}\n",
+                 Simulation burst gas: {:?}\n\
+                 Default action: {:?}\n\
+                 {}{UNTIL_RESTART_NOTE}",
                 updated_state.error_threshold,
                 updated_state.spam_threshold,
                 updated_state.dry_run,
@@ -620,10 +717,252 @@ async fn traffic_control(
                 updated_state.proxy_blocklist_ttl_sec,
                 updated_state.simulation_gas_per_sec,
                 updated_state.simulation_burst_gas,
+                updated_state.default_action,
+                if sets_default_deny {
+                    format!("Warning: {DEFAULT_DENY_WARNING}\n")
+                } else {
+                    String::new()
+                },
             ),
         ),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        Err(err) => error_response(err),
     }
+}
+
+/// A JSON response with `result`, or the error.
+fn json_response<T: Serialize>(result: IotaResult<T>) -> Response {
+    match result {
+        Ok(value) => axum::Json(value).into_response(),
+        Err(err) => error_response(err).into_response(),
+    }
+}
+
+/// A text response to a change, or the error.
+fn change_response(result: IotaResult<String>) -> (StatusCode, String) {
+    match result {
+        Ok(message) => (StatusCode::OK, format!("{message}\n{UNTIL_RESTART_NOTE}")),
+        Err(err) => error_response(err),
+    }
+}
+
+/// `400 Bad Request` for a request the node rejects, otherwise `500`.
+fn error_response(err: IotaError) -> (StatusCode, String) {
+    let status = if matches!(err, IotaError::InvalidAdminRequest(_)) {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    (status, format!("{err}\n"))
+}
+
+/// The query of a traffic control route that takes no parameters.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoQueryParameters {}
+
+/// The traffic control settings in force, as JSON. Rejects every query
+/// parameter.
+async fn traffic_control_status(
+    State(state): State<Arc<AuthorityState>>,
+    query: Result<Query<NoQueryParameters>, QueryRejection>,
+) -> Response {
+    traffic_control_status_response(&state, query.map(|_| ()))
+}
+
+fn traffic_control_status_response(
+    state: &AuthorityState,
+    query: Result<(), QueryRejection>,
+) -> Response {
+    if let Err(rejection) = query {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!(
+                "{}; use POST to change the settings\n",
+                rejection.body_text()
+            ),
+        )
+            .into_response();
+    }
+    json_response(state.traffic_control_status())
+}
+
+async fn traffic_control_config(
+    State(state): State<Arc<AuthorityState>>,
+    _: Query<NoQueryParameters>,
+) -> Response {
+    traffic_control_config_response(&state)
+}
+
+fn traffic_control_config_response(state: &AuthorityState) -> Response {
+    json_response(state.traffic_control_policy_config())
+}
+
+async fn traffic_control_access_rules(
+    State(state): State<Arc<AuthorityState>>,
+    _: Query<NoQueryParameters>,
+) -> Response {
+    traffic_control_access_rules_response(&state)
+}
+
+fn traffic_control_access_rules_response(state: &AuthorityState) -> Response {
+    json_response(state.traffic_control_access_rules())
+}
+
+/// The query of `POST` and `DELETE /traffic-control/access-rules`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccessRuleChangeQuery {
+    action: AccessRuleAction,
+    network: String,
+}
+
+async fn add_traffic_control_access_rule(
+    State(state): State<Arc<AuthorityState>>,
+    Query(change): Query<AccessRuleChangeQuery>,
+) -> (StatusCode, String) {
+    add_traffic_control_access_rule_response(&state, change)
+}
+
+fn add_traffic_control_access_rule_response(
+    state: &AuthorityState,
+    AccessRuleChangeQuery { action, network }: AccessRuleChangeQuery,
+) -> (StatusCode, String) {
+    change_response(
+        state
+            .add_traffic_control_access_rule(action, &network)
+            .and_then(|added| Ok((added, state.traffic_control_access_rule_name(&network)?)))
+            .inspect(|(added, network)| {
+                if *added != AccessRuleAdded::AlreadyHeld {
+                    info!(
+                        action =% action,
+                        network =% network,
+                        "Traffic control access rule added"
+                    );
+                }
+            })
+            .map(|(added, network)| match added {
+                AccessRuleAdded::AlreadyHeld => {
+                    format!("The rules already hold {action} {network}.")
+                }
+                AccessRuleAdded::Before(holder) => format!(
+                    "Added {action} {network} before {} {}, which holds it.",
+                    holder.action, holder.network
+                ),
+                AccessRuleAdded::AtEnd => {
+                    format!("Added {action} {network} at the end of the rules.")
+                }
+            }),
+    )
+}
+
+async fn remove_traffic_control_access_rule(
+    State(state): State<Arc<AuthorityState>>,
+    Query(change): Query<AccessRuleChangeQuery>,
+) -> (StatusCode, String) {
+    remove_traffic_control_access_rule_response(&state, change)
+}
+
+fn remove_traffic_control_access_rule_response(
+    state: &AuthorityState,
+    AccessRuleChangeQuery { action, network }: AccessRuleChangeQuery,
+) -> (StatusCode, String) {
+    change_response(
+        state
+            .remove_traffic_control_access_rule(action, &network)
+            .and_then(|removed| Ok((removed, state.traffic_control_access_rule_name(&network)?)))
+            .inspect(|(removed, network)| {
+                if *removed {
+                    info!(
+                        action =% action,
+                        network =% network,
+                        "Traffic control access rule removed"
+                    );
+                }
+            })
+            .map(|(removed, network)| match removed {
+                true => format!("Removed {action} {network}."),
+                false => format!("The rules do not hold {action} {network}."),
+            }),
+    )
+}
+
+/// The query of `GET /traffic-control/blocklist`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlocklistQuery {
+    limit: Option<usize>,
+}
+
+async fn traffic_control_blocklist(
+    State(state): State<Arc<AuthorityState>>,
+    Query(query): Query<BlocklistQuery>,
+) -> Response {
+    traffic_control_blocklist_response(&state, query)
+}
+
+fn traffic_control_blocklist_response(
+    state: &AuthorityState,
+    BlocklistQuery { limit }: BlocklistQuery,
+) -> Response {
+    const DEFAULT_BLOCKLIST_LIMIT: usize = 200;
+    json_response(state.traffic_control_blocklist(limit.unwrap_or(DEFAULT_BLOCKLIST_LIMIT)))
+}
+
+/// The query of `DELETE /traffic-control/blocklist`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnblockQuery {
+    client: String,
+}
+
+async fn unblock_traffic_control_client(
+    State(state): State<Arc<AuthorityState>>,
+    Query(query): Query<UnblockQuery>,
+) -> (StatusCode, String) {
+    unblock_traffic_control_client_response(&state, query)
+}
+
+fn unblock_traffic_control_client_response(
+    state: &AuthorityState,
+    UnblockQuery { client }: UnblockQuery,
+) -> (StatusCode, String) {
+    change_response(
+        state
+            .unblock_traffic_control_client(&client)
+            .and_then(|unblocked| {
+                let client = state.traffic_control_blocklist_name_of_client(&client)?;
+                info!(client =% client, "Traffic control client unblocked");
+                Ok(match unblocked {
+                    true => format!("Unblocked {client}."),
+                    false => format!(
+                        "{client} had no block in force; what the spam and error policies \
+                         counted for it and its simulation gas balance were reset."
+                    ),
+                })
+            }),
+    )
+}
+
+/// The query of `GET /traffic-control/simulation-gas-balances`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimulationGasBalancesQuery {
+    top: Option<usize>,
+}
+
+async fn traffic_control_simulation_gas_balances(
+    State(state): State<Arc<AuthorityState>>,
+    Query(query): Query<SimulationGasBalancesQuery>,
+) -> Response {
+    traffic_control_simulation_gas_balances_response(&state, query)
+}
+
+fn traffic_control_simulation_gas_balances_response(
+    state: &AuthorityState,
+    SimulationGasBalancesQuery { top }: SimulationGasBalancesQuery,
+) -> Response {
+    const DEFAULT_TOP: usize = 200;
+    json_response(state.traffic_control_simulation_gas_balances(top.unwrap_or(DEFAULT_TOP)))
 }
 
 async fn get_metrics_filter(State(state): State<Arc<AppState>>) -> (StatusCode, String) {
@@ -669,4 +1008,1206 @@ async fn reset_metrics_filter(State(state): State<Arc<AppState>>) -> (StatusCode
         StatusCode::OK,
         "metrics filter reset to startup configuration\n".into(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::{body::to_bytes, extract::Query, http::Uri};
+    use iota_core::authority::test_authority_builder::TestAuthorityBuilder;
+    use iota_types::traffic_control::{
+        AccessRule, AccessRules, BlockReason, BlockedClients, PolicyConfig, PolicyType,
+        SimulationGasBalances, SimulationGasLimitConfig, SimulationGasLimitStatus,
+        TrafficControlStatus, Weight,
+    };
+    use serde::de::DeserializeOwned;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    fn query<T: DeserializeOwned>(uri: &str) -> T {
+        Query::<T>::try_from_uri(&uri.parse::<Uri>().unwrap())
+            .unwrap()
+            .0
+    }
+
+    async fn body(response: Response) -> (StatusCode, String) {
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    async fn json<T: DeserializeOwned>(response: Response) -> T {
+        let (status, body) = body(response).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        serde_json::from_str(&body).unwrap()
+    }
+
+    async fn authority(policy_config: Option<PolicyConfig>) -> Arc<AuthorityState> {
+        let builder = TestAuthorityBuilder::new();
+        match policy_config {
+            Some(policy_config) => builder.with_policy_config(policy_config),
+            None => builder,
+        }
+        .build()
+        .await
+    }
+
+    /// A config whose spam policy blocks a client at its first tally.
+    fn blocking_policy_config() -> PolicyConfig {
+        PolicyConfig {
+            spam_policy_type: PolicyType::TestNConnIP(1),
+            spam_sample_rate: Weight::one(),
+            dry_run: false,
+            ..Default::default()
+        }
+    }
+
+    /// Blocks `client` by a breach of the spam policy of `state`, as a request
+    /// of the client that the node tallies does. The config of `state` must
+    /// block at the first tally, as `blocking_policy_config` does.
+    fn block_by_breach(state: &AuthorityState, client: &str) {
+        state
+            .traffic_controller
+            .clone()
+            .unwrap()
+            .check(&Some(client.parse().unwrap()), &None)
+            .expect("the node serves the client")
+            .tally(Weight::one(), None);
+    }
+
+    /// The rules in the order given, which must be a valid order.
+    fn access_rules(rules: &[(AccessRuleAction, &str)]) -> AccessRules {
+        AccessRules {
+            rules: rules
+                .iter()
+                .map(|(action, network)| AccessRule {
+                    action: *action,
+                    network: network.to_string(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_traffic_control_routes_read_their_queries() {
+        let change: AccessRuleChangeQuery =
+            query("/traffic-control/access-rules?action=deny&network=192.0.2.0/24");
+        assert_eq!(change.action, AccessRuleAction::Deny);
+        assert_eq!(change.network, "192.0.2.0/24");
+        let unblock: UnblockQuery = query("/traffic-control/blocklist?client=203.0.113.9");
+        assert_eq!(unblock.client, "203.0.113.9");
+        assert_eq!(
+            query::<BlocklistQuery>("/traffic-control/blocklist").limit,
+            None
+        );
+        assert_eq!(
+            query::<SimulationGasBalancesQuery>("/traffic-control/simulation-gas-balances?top=5")
+                .top,
+            Some(5)
+        );
+        let params: TrafficControlReconfigParams =
+            query("/traffic-control?default_action=deny&simulation_burst_gas=20");
+        assert_eq!(params.default_action, Some(DefaultAction::Deny));
+        assert_eq!(params.simulation_burst_gas, Some(20));
+    }
+
+    /// Sends a `method` request for `uri` through the traffic control routes
+    /// of `state`, and returns the status and the body of the answer.
+    async fn send_to_traffic_control_router(
+        state: &Arc<AuthorityState>,
+        method: &str,
+        uri: &str,
+    ) -> (StatusCode, String) {
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = traffic_control_router(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        body(response).await
+    }
+
+    #[tokio::test]
+    async fn the_admin_router_serves_the_traffic_control_routes() {
+        let state = authority(Some(PolicyConfig {
+            simulation_gas_limit: Some(SimulationGasLimitConfig {
+                gas_per_sec: 1,
+                burst_gas: 100,
+            }),
+            ..blocking_policy_config()
+        }))
+        .await;
+        let send = |method, uri| send_to_traffic_control_router(&state, method, uri);
+        let ok = |(status, body): (StatusCode, String)| {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        };
+
+        let body = ok(send("POST", "/traffic-control?default_action=deny").await);
+        assert!(body.contains("Default action: Some(Deny)"), "{body}");
+        let status: TrafficControlStatus =
+            serde_json::from_str(&ok(send("GET", "/traffic-control").await)).unwrap();
+        assert_eq!(status.default_action, DefaultAction::Deny);
+        ok(send("POST", "/traffic-control?default_action=limit").await);
+        let config: PolicyConfig =
+            serde_json::from_str(&ok(send("GET", "/traffic-control/config").await)).unwrap();
+        assert_eq!(config.access_rules.default, DefaultAction::Limit);
+
+        let rule = "/traffic-control/access-rules?action=deny&network=192.0.2.0/24";
+        let body = ok(send("POST", rule).await);
+        assert!(
+            body.starts_with("Added deny 192.0.2.0/24 at the end of the rules."),
+            "{body}"
+        );
+        let rules: AccessRules =
+            serde_json::from_str(&ok(send("GET", "/traffic-control/access-rules").await)).unwrap();
+        assert_eq!(
+            rules,
+            access_rules(&[(AccessRuleAction::Deny, "192.0.2.0/24")])
+        );
+        let body = ok(send("DELETE", rule).await);
+        assert!(body.starts_with("Removed deny 192.0.2.0/24."), "{body}");
+        let rules: AccessRules =
+            serde_json::from_str(&ok(send("GET", "/traffic-control/access-rules").await)).unwrap();
+        assert_eq!(rules, AccessRules::default());
+        let body = ok(send("DELETE", rule).await);
+        assert!(
+            body.starts_with("The rules do not hold deny 192.0.2.0/24."),
+            "{body}"
+        );
+
+        block_by_breach(&state, "203.0.113.9");
+        let blocklist: BlockedClients =
+            serde_json::from_str(&ok(send("GET", "/traffic-control/blocklist?limit=10").await))
+                .unwrap();
+        assert_eq!(blocklist.clients.len(), 1, "{blocklist:?}");
+        let body = ok(send("DELETE", "/traffic-control/blocklist?client=203.0.113.9").await);
+        assert!(body.starts_with("Unblocked 203.0.113.9."), "{body}");
+
+        let controller = state.traffic_controller.clone().unwrap();
+        for (client, charged) in [("198.51.100.1", 30), ("198.51.100.2", 60)] {
+            let client = Some(client.parse().unwrap());
+            controller
+                .check(&client, &None)
+                .expect("the node serves the client")
+                .reserve_simulation_gas()
+                .unwrap()
+                .expect("the gas limit is on")
+                .settle(charged, 1);
+        }
+        let balances: SimulationGasBalances = serde_json::from_str(&ok(send(
+            "GET",
+            "/traffic-control/simulation-gas-balances?top=1",
+        )
+        .await))
+        .unwrap();
+        assert_eq!(balances.balances.len(), 1, "{balances:?}");
+        assert_eq!(balances.balances[0].client, "198.51.100.2");
+        assert_eq!(balances.omitted, 1);
+        let blocklist: BlockedClients =
+            serde_json::from_str(&ok(send("GET", "/traffic-control/blocklist").await)).unwrap();
+        assert_eq!(blocklist, BlockedClients::default());
+        let body = ok(send("DELETE", "/traffic-control/blocklist?client=203.0.113.9").await);
+        assert!(
+            body.starts_with("203.0.113.9 had no block in force"),
+            "{body}"
+        );
+    }
+
+    /// An access rule with host bits set answers 400 with both readings, to
+    /// add and to remove, and changes no rule.
+    #[tokio::test]
+    async fn the_admin_router_rejects_an_access_rule_with_host_bits() {
+        let state = authority(Some(PolicyConfig {
+            access_rules: access_rules(&[(AccessRuleAction::Allow, "198.51.100.0/24")]),
+            ..Default::default()
+        }))
+        .await;
+        for method in ["POST", "DELETE"] {
+            let (status, body) = send_to_traffic_control_router(
+                &state,
+                method,
+                "/traffic-control/access-rules?action=allow&network=198.51.100.7/24",
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method}: {body}");
+            assert_eq!(
+                body,
+                "Invalid admin request: \"198.51.100.7/24\": 198.51.100.7/24 has host bits set: \
+                 write 198.51.100.0/24 for the network, or 198.51.100.7 for the address\n",
+                "{method}"
+            );
+        }
+        let (status, body) =
+            send_to_traffic_control_router(&state, "GET", "/traffic-control/access-rules").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rules: AccessRules = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            rules,
+            access_rules(&[(AccessRuleAction::Allow, "198.51.100.0/24")])
+        );
+    }
+
+    /// An access rule for the same network as a rule with the other action
+    /// answers 400, however the request writes the network, and changes no
+    /// rule.
+    #[tokio::test]
+    async fn the_admin_router_rejects_the_same_network_with_the_other_action() {
+        let state = authority(Some(PolicyConfig {
+            access_rules: access_rules(&[
+                (AccessRuleAction::Deny, "192.0.2.7"),
+                (AccessRuleAction::Allow, "198.51.100.0/24"),
+            ]),
+            ..Default::default()
+        }))
+        .await;
+        for (uri, answer) in [
+            (
+                "/traffic-control/access-rules?action=deny&network=::ffff:198.51.100.0/120",
+                "Invalid admin request: Cannot add deny 198.51.100.0/24: the rules hold allow \
+                 198.51.100.0/24. Remove it first.\n",
+            ),
+            (
+                "/traffic-control/access-rules?action=allow&network=::ffff:192.0.2.7",
+                "Invalid admin request: Cannot add allow 192.0.2.7/32: the rules hold deny \
+                 192.0.2.7/32. Remove it first.\n",
+            ),
+        ] {
+            let (status, body) = send_to_traffic_control_router(&state, "POST", uri).await;
+            assert_eq!(
+                (status, body.as_str()),
+                (StatusCode::BAD_REQUEST, answer),
+                "{uri}"
+            );
+        }
+        let (status, body) =
+            send_to_traffic_control_router(&state, "GET", "/traffic-control/access-rules").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rules: AccessRules = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            rules,
+            access_rules(&[
+                (AccessRuleAction::Deny, "192.0.2.7/32"),
+                (AccessRuleAction::Allow, "198.51.100.0/24"),
+            ])
+        );
+
+        // A network inside a network with the other action is another network.
+        let (status, body) = send_to_traffic_control_router(
+            &state,
+            "POST",
+            "/traffic-control/access-rules?action=deny&network=198.51.100.7",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    /// The answers to an unblock name the client as the blocklist names it: the
+    /// IPv6 prefix of an address, and the IPv4 address of an IPv4-mapped
+    /// address. An unblock of another address of a blocked prefix lifts the
+    /// block of the prefix.
+    #[tokio::test]
+    async fn the_admin_router_names_the_client_as_the_blocklist_does_in_unblock_answers() {
+        let state = authority(Some(blocking_policy_config())).await;
+        block_by_breach(&state, "2001:db8:1:2::5");
+        block_by_breach(&state, "203.0.113.9");
+        for (method, uri, answer) in [
+            (
+                "DELETE",
+                "/traffic-control/blocklist?client=2001:db8:1:2::9",
+                "Unblocked 2001:db8:1:2::/64.",
+            ),
+            (
+                "DELETE",
+                "/traffic-control/blocklist?client=2001:db8:1:2::5",
+                "2001:db8:1:2::/64 had no block in force; what the spam and error policies \
+                 counted for it and its simulation gas balance were reset.",
+            ),
+            (
+                "DELETE",
+                "/traffic-control/blocklist?client=::ffff:203.0.113.9",
+                "Unblocked 203.0.113.9.",
+            ),
+            (
+                "DELETE",
+                "/traffic-control/blocklist?client=::ffff:203.0.113.9",
+                "203.0.113.9 had no block in force; what the spam and error policies counted \
+                 for it and its simulation gas balance were reset.",
+            ),
+        ] {
+            let (status, body) = send_to_traffic_control_router(&state, method, uri).await;
+            assert_eq!(
+                (status, body.as_str()),
+                (
+                    StatusCode::OK,
+                    format!("{answer}\nThe change lasts until the node restarts.\n").as_str()
+                ),
+                "{method} {uri}"
+            );
+        }
+        let (status, body) =
+            send_to_traffic_control_router(&state, "GET", "/traffic-control/blocklist").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let blocklist: BlockedClients = serde_json::from_str(&body).unwrap();
+        assert_eq!(blocklist, BlockedClients::default());
+    }
+
+    /// A new access rule goes directly before the first rule that holds its
+    /// network, or at the end. Each answer names the place. The list, the
+    /// config and the log show the same order. The same rule again, and a
+    /// rule that the other action holds, change nothing and log nothing.
+    #[tokio::test]
+    async fn the_admin_router_puts_a_new_access_rule_before_the_first_rule_that_holds_it() {
+        use AccessRuleAction::{Allow, Deny};
+        let state = authority(Some(PolicyConfig {
+            access_rules: access_rules(&[(Allow, "10.0.0.0/8"), (Deny, "0.0.0.0/0")]),
+            dry_run: false,
+            ..Default::default()
+        }))
+        .await;
+        let log = CapturedLog::default();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .without_time()
+                .with_writer(log.clone())
+                .finish(),
+        );
+        let until_restart = format!("\n{UNTIL_RESTART_NOTE}");
+        let held = |rules: &[(AccessRuleAction, &str)]| access_rules(rules);
+        let mut expected = vec![(Allow, "10.0.0.0/8"), (Deny, "0.0.0.0/0")];
+        for (action, network, status, answer, line, rules) in [
+            (
+                "deny",
+                "10.1.2.0/24",
+                StatusCode::OK,
+                "Added deny 10.1.2.0/24 before allow 10.0.0.0/8, which holds it.",
+                Some("action=deny network=10.1.2.0/24"),
+                vec![
+                    (Deny, "10.1.2.0/24"),
+                    (Allow, "10.0.0.0/8"),
+                    (Deny, "0.0.0.0/0"),
+                ],
+            ),
+            (
+                "allow",
+                "::ffff:10.1.0.0/112",
+                StatusCode::OK,
+                "Added allow 10.1.0.0/16 before allow 10.0.0.0/8, which holds it.",
+                Some("action=allow network=10.1.0.0/16"),
+                vec![
+                    (Deny, "10.1.2.0/24"),
+                    (Allow, "10.1.0.0/16"),
+                    (Allow, "10.0.0.0/8"),
+                    (Deny, "0.0.0.0/0"),
+                ],
+            ),
+            (
+                "deny",
+                "2001:db8::/32",
+                StatusCode::OK,
+                "Added deny 2001:db8::/32 at the end of the rules.",
+                Some("action=deny network=2001:db8::/32"),
+                vec![
+                    (Deny, "10.1.2.0/24"),
+                    (Allow, "10.1.0.0/16"),
+                    (Allow, "10.0.0.0/8"),
+                    (Deny, "0.0.0.0/0"),
+                    (Deny, "2001:db8::/32"),
+                ],
+            ),
+            (
+                "deny",
+                "10.1.2.0/24",
+                StatusCode::OK,
+                "The rules already hold deny 10.1.2.0/24.",
+                None,
+                vec![
+                    (Deny, "10.1.2.0/24"),
+                    (Allow, "10.1.0.0/16"),
+                    (Allow, "10.0.0.0/8"),
+                    (Deny, "0.0.0.0/0"),
+                    (Deny, "2001:db8::/32"),
+                ],
+            ),
+        ] {
+            let uri = format!("/traffic-control/access-rules?action={action}&network={network}");
+            let logged = log.admin_lines().len();
+            let (answer_status, body) = send_to_traffic_control_router(&state, "POST", &uri).await;
+            assert_eq!(
+                (answer_status, body.as_str()),
+                (status, format!("{answer}{until_restart}").as_str()),
+                "{uri}"
+            );
+            expected = rules;
+            assert_eq!(
+                log.admin_lines()[logged..],
+                Vec::from_iter(line.map(|line| format!(
+                    "INFO iota_node::admin: Traffic control access rule added {line}"
+                ))),
+                "{uri}"
+            );
+            let (_, listed) =
+                send_to_traffic_control_router(&state, "GET", "/traffic-control/access-rules")
+                    .await;
+            assert_eq!(
+                serde_json::from_str::<AccessRules>(&listed).unwrap(),
+                held(&expected),
+                "{uri}"
+            );
+            let (_, config) =
+                send_to_traffic_control_router(&state, "GET", "/traffic-control/config").await;
+            assert_eq!(
+                serde_json::from_str::<PolicyConfig>(&config)
+                    .unwrap()
+                    .access_rules,
+                held(&expected),
+                "{uri}"
+            );
+        }
+        // The same network with the other action: nothing changes.
+        let logged = log.admin_lines().len();
+        let (status, body) = send_to_traffic_control_router(
+            &state,
+            "POST",
+            "/traffic-control/access-rules?action=allow&network=10.1.2.0/24",
+        )
+        .await;
+        assert_eq!(
+            (status, body.as_str()),
+            (
+                StatusCode::BAD_REQUEST,
+                "Invalid admin request: Cannot add allow 10.1.2.0/24: the rules hold deny \
+                 10.1.2.0/24. Remove it first.\n"
+            )
+        );
+        assert_eq!(log.admin_lines().len(), logged);
+        let (_, listed) =
+            send_to_traffic_control_router(&state, "GET", "/traffic-control/access-rules").await;
+        assert_eq!(
+            serde_json::from_str::<AccessRules>(&listed).unwrap(),
+            held(&expected)
+        );
+    }
+
+    /// An unblock of a network answers 400, with what an unblock takes and how
+    /// to refuse a network. Other text that is no client answers as before. No
+    /// request changes the blocklist.
+    #[tokio::test]
+    async fn an_unblock_of_a_network_says_how_to_refuse_a_network() {
+        let state = authority(Some(blocking_policy_config())).await;
+        block_by_breach(&state, "203.0.113.9");
+        let network = |client: &str| {
+            format!(
+                "Invalid admin request: {client:?} is a network. An unblock takes one IP \
+                 address, or one IPv6 prefix of 64 bits as the blocklist names it. To refuse a \
+                 network, add a deny rule, or block the network in the host firewall\n"
+            )
+        };
+        let no_client = |client: &str| {
+            format!(
+                "Invalid admin request: {client:?} is not an IP address, nor an IPv6 prefix as the \
+                 blocklist names it\n"
+            )
+        };
+        for (uri, answer) in [
+            (
+                "/traffic-control/blocklist?client=203.0.113.0/24",
+                network("203.0.113.0/24"),
+            ),
+            (
+                "/traffic-control/blocklist?client=2001:db8:abcd::/48",
+                network("2001:db8:abcd::/48"),
+            ),
+            (
+                "/traffic-control/blocklist?client=not-an-address",
+                no_client("not-an-address"),
+            ),
+            (
+                "/traffic-control/blocklist?client=203.0.113.0/to",
+                no_client("203.0.113.0/to"),
+            ),
+        ] {
+            let (status, body) = send_to_traffic_control_router(&state, "DELETE", uri).await;
+            assert_eq!(
+                (status, body.as_str()),
+                (StatusCode::BAD_REQUEST, answer.as_str()),
+                "{uri}"
+            );
+        }
+        let blocklist = state.traffic_control_blocklist(10).unwrap();
+        assert_eq!(blocklist.clients.len(), 1, "{blocklist:?}");
+    }
+
+    /// A validator serves no simulations, so it refuses each simulation gas
+    /// setting with 400 and changes nothing.
+    #[tokio::test]
+    async fn the_admin_router_refuses_the_simulation_gas_settings_on_a_validator() {
+        let state = authority(Some(PolicyConfig::default())).await;
+        assert!(state.config.is_validator());
+        let computation_limit = state
+            .load_epoch_store_one_call_per_task()
+            .protocol_config()
+            .max_gas_computation_bucket();
+        for uri in [
+            "/traffic-control?simulation_gas_per_sec=1".to_string(),
+            format!("/traffic-control?simulation_burst_gas={computation_limit}"),
+            format!(
+                "/traffic-control?simulation_gas_per_sec=1&simulation_burst_gas={computation_limit}"
+            ),
+        ] {
+            let (status, body) = send_to_traffic_control_router(&state, "POST", &uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert!(
+                body.contains("validators serve no simulations"),
+                "{uri}: {body}"
+            );
+        }
+        let (status, body) =
+            send_to_traffic_control_router(&state, "GET", "/traffic-control").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let status: TrafficControlStatus = serde_json::from_str(&body).unwrap();
+        assert_eq!(status.simulation_gas_limit, None);
+    }
+
+    /// The node raises a configured `burst-gas` below the computation limit of
+    /// one transaction to that limit. The status shows the raised value, and
+    /// the config shows the configured one, so that saving the config keeps
+    /// what the operator chose.
+    #[tokio::test]
+    async fn the_status_shows_the_burst_gas_in_force_and_the_config_the_configured_one() {
+        let configured = SimulationGasLimitConfig {
+            gas_per_sec: 1,
+            burst_gas: 100,
+        };
+        let state = authority(Some(PolicyConfig {
+            simulation_gas_limit: Some(configured.clone()),
+            ..Default::default()
+        }))
+        .await;
+        let computation_limit = state
+            .load_epoch_store_one_call_per_task()
+            .protocol_config()
+            .max_gas_computation_bucket();
+        assert!(
+            computation_limit > configured.burst_gas,
+            "the node raises burst-gas only below the limit, {computation_limit}"
+        );
+
+        let (status, body) =
+            send_to_traffic_control_router(&state, "GET", "/traffic-control").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let status: TrafficControlStatus = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            status.simulation_gas_limit,
+            Some(SimulationGasLimitStatus {
+                gas_per_sec: 1,
+                burst_gas: computation_limit,
+            })
+        );
+        let (status, body) =
+            send_to_traffic_control_router(&state, "GET", "/traffic-control/config").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let config: PolicyConfig = serde_json::from_str(&body).unwrap();
+        assert_eq!(config.simulation_gas_limit, Some(configured));
+    }
+
+    /// The keys of every object in `value`, at every level.
+    fn json_keys(value: &serde_json::Value) -> Vec<String> {
+        match value {
+            serde_json::Value::Object(map) => map
+                .iter()
+                .flat_map(|(key, value)| std::iter::once(key.clone()).chain(json_keys(value)))
+                .collect(),
+            serde_json::Value::Array(items) => items.iter().flat_map(json_keys).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The status names every key in snake_case, also inside
+    /// `simulation_gas_limit`, unlike the kebab-case keys of `policy-config`.
+    #[tokio::test]
+    async fn the_status_names_every_key_in_snake_case() {
+        let state = authority(Some(PolicyConfig {
+            simulation_gas_limit: Some(SimulationGasLimitConfig {
+                gas_per_sec: 1,
+                burst_gas: 100,
+            }),
+            ..Default::default()
+        }))
+        .await;
+        let computation_limit = state
+            .load_epoch_store_one_call_per_task()
+            .protocol_config()
+            .max_gas_computation_bucket();
+
+        let (status, body) =
+            send_to_traffic_control_router(&state, "GET", "/traffic-control").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let other_keys = json_keys(&answer)
+            .into_iter()
+            .filter(|key| {
+                !key.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(other_keys, Vec::<String>::new(), "{body}");
+        assert_eq!(
+            answer["simulation_gas_limit"],
+            serde_json::json!({
+                "gas_per_sec": 1,
+                "burst_gas": computation_limit,
+            }),
+            "{body}"
+        );
+    }
+
+    /// What a subscriber wrote, as the node writes its log in plain text
+    /// without `RUST_LOG_JSON`, but without the time.
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CapturedLog {
+        /// The lines of this module, each with its level first.
+        fn admin_lines(&self) -> Vec<String> {
+            String::from_utf8(self.0.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains(" iota_node::admin: "))
+                .map(|line| line.trim().to_owned())
+                .collect()
+        }
+    }
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// The answers to a change of the access rules name the rule as the node
+    /// holds it, as the list of the rules does.
+    #[tokio::test]
+    async fn the_admin_router_names_an_access_rule_as_the_node_holds_it() {
+        let state = authority(Some(PolicyConfig::default())).await;
+        let change = "/?action=allow&network=::ffff:198.51.100.0/120";
+        for (response, expected) in [
+            (
+                add_traffic_control_access_rule_response(&state, query(change)),
+                "Added allow 198.51.100.0/24 at the end of the rules.",
+            ),
+            (
+                add_traffic_control_access_rule_response(&state, query(change)),
+                "The rules already hold allow 198.51.100.0/24.",
+            ),
+            (
+                remove_traffic_control_access_rule_response(&state, query(change)),
+                "Removed allow 198.51.100.0/24.",
+            ),
+            (
+                remove_traffic_control_access_rule_response(&state, query(change)),
+                "The rules do not hold allow 198.51.100.0/24.",
+            ),
+        ] {
+            let (status, body) = response;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body, format!("{expected}\n{UNTIL_RESTART_NOTE}"));
+        }
+    }
+
+    /// Each change of traffic control through the admin API logs one info
+    /// line with what it changed. A refused request logs no line, and neither
+    /// does a request that changes nothing.
+    #[tokio::test]
+    async fn the_admin_router_logs_each_change_of_traffic_control() {
+        let state = authority(Some(PolicyConfig {
+            access_rules: access_rules(&[(AccessRuleAction::Deny, "192.0.2.0/24")]),
+            dry_run: false,
+            ..Default::default()
+        }))
+        .await;
+        assert!(state.config.is_validator());
+        let log = CapturedLog::default();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .without_time()
+                .with_writer(log.clone())
+                .finish(),
+        );
+        for (method, uri, status, line) in [
+            (
+                "POST",
+                "/traffic-control?connection_blocklist_ttl_sec=300&dry_run=false",
+                StatusCode::OK,
+                Some(
+                    "INFO iota_node::admin: Traffic control settings updated \
+                     settings=TrafficControlReconfigParams { error_threshold: None, \
+                     spam_threshold: None, dry_run: Some(false), connection_blocklist_ttl_sec: \
+                     Some(300), proxy_blocklist_ttl_sec: None, simulation_gas_per_sec: None, \
+                     simulation_burst_gas: None, default_action: None }",
+                ),
+            ),
+            // The values in force change nothing.
+            (
+                "POST",
+                "/traffic-control?connection_blocklist_ttl_sec=300&dry_run=false",
+                StatusCode::OK,
+                None,
+            ),
+            ("POST", "/traffic-control", StatusCode::OK, None),
+            // A validator refuses the simulation gas settings.
+            (
+                "POST",
+                "/traffic-control?simulation_gas_per_sec=1",
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
+            (
+                "POST",
+                "/traffic-control/access-rules?action=allow&network=10.0.0.1",
+                StatusCode::OK,
+                Some(
+                    "INFO iota_node::admin: Traffic control access rule added action=allow \
+                     network=10.0.0.1/32",
+                ),
+            ),
+            // The allow rules hold it already.
+            (
+                "POST",
+                "/traffic-control/access-rules?action=allow&network=10.0.0.1",
+                StatusCode::OK,
+                None,
+            ),
+            // The deny rules hold it.
+            (
+                "POST",
+                "/traffic-control/access-rules?action=allow&network=192.0.2.0/24",
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
+            (
+                "DELETE",
+                "/traffic-control/access-rules?action=allow&network=10.0.0.1",
+                StatusCode::OK,
+                Some(
+                    "INFO iota_node::admin: Traffic control access rule removed action=allow \
+                     network=10.0.0.1/32",
+                ),
+            ),
+            // The allow rules no longer hold it.
+            (
+                "DELETE",
+                "/traffic-control/access-rules?action=allow&network=10.0.0.1",
+                StatusCode::OK,
+                None,
+            ),
+            // The node holds the rule as the IPv4 network.
+            (
+                "POST",
+                "/traffic-control/access-rules?action=allow&network=::ffff:198.51.100.0/120",
+                StatusCode::OK,
+                Some(
+                    "INFO iota_node::admin: Traffic control access rule added action=allow \
+                     network=198.51.100.0/24",
+                ),
+            ),
+            (
+                "DELETE",
+                "/traffic-control/access-rules?action=allow&network=::ffff:198.51.100.0/120",
+                StatusCode::OK,
+                Some(
+                    "INFO iota_node::admin: Traffic control access rule removed action=allow \
+                     network=198.51.100.0/24",
+                ),
+            ),
+            (
+                "DELETE",
+                "/traffic-control/blocklist?client=2001:db8:1:2::9",
+                StatusCode::OK,
+                Some(
+                    "INFO iota_node::admin: Traffic control client unblocked \
+                     client=2001:db8:1:2::/64",
+                ),
+            ),
+            // An unblock also resets the counts of a client with no block.
+            (
+                "DELETE",
+                "/traffic-control/blocklist?client=203.0.113.9",
+                StatusCode::OK,
+                Some("INFO iota_node::admin: Traffic control client unblocked client=203.0.113.9"),
+            ),
+            (
+                "DELETE",
+                "/traffic-control/blocklist?client=no-address",
+                StatusCode::BAD_REQUEST,
+                None,
+            ),
+        ] {
+            let logged = log.admin_lines().len();
+            let (answer_status, body) = send_to_traffic_control_router(&state, method, uri).await;
+            assert_eq!(answer_status, status, "{method} {uri}: {body}");
+            assert_eq!(
+                log.admin_lines()[logged..],
+                Vec::from_iter(line.map(str::to_owned)),
+                "{method} {uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_admin_router_refuses_the_old_paths_and_the_other_methods_of_traffic_control() {
+        let state = authority(Some(PolicyConfig {
+            dry_run: false,
+            ..Default::default()
+        }))
+        .await;
+        for (method, uri, expected) in [
+            ("GET", "/traffic-control/rules", StatusCode::NOT_FOUND),
+            (
+                "POST",
+                "/traffic-control/rules/add?action=deny&network=192.0.2.0/24",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "POST",
+                "/traffic-control/rules/remove?action=deny&network=192.0.2.0/24",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "POST",
+                "/traffic-control/block?client=203.0.113.9&ttl_sec=60",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "POST",
+                "/traffic-control/unblock?client=203.0.113.9",
+                StatusCode::NOT_FOUND,
+            ),
+            ("DELETE", "/traffic-control", StatusCode::METHOD_NOT_ALLOWED),
+            (
+                "DELETE",
+                "/traffic-control/config",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (
+                "PUT",
+                "/traffic-control/access-rules?action=deny&network=192.0.2.0/24",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (
+                "PUT",
+                "/traffic-control/blocklist?client=203.0.113.9&ttl_sec=60",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (
+                "POST",
+                "/traffic-control/blocklist?client=203.0.113.9&ttl_sec=60",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (
+                "GET",
+                "/traffic-control/clients?top=10",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "DELETE",
+                "/traffic-control/simulation-gas-balances",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+        ] {
+            let (status, body) = send_to_traffic_control_router(&state, method, uri).await;
+            assert_eq!(status, expected, "{method} {uri}: {body}");
+        }
+        // None of the refused requests reached a handler.
+        assert_eq!(
+            state.traffic_control_access_rules().unwrap(),
+            AccessRules::default()
+        );
+        assert_eq!(
+            state.traffic_control_blocklist(10).unwrap(),
+            BlockedClients::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_admin_router_rejects_an_unknown_query_parameter_of_a_traffic_control_route() {
+        let state = authority(Some(PolicyConfig::default())).await;
+        for (method, uri, parameter) in [
+            (
+                "POST",
+                "/traffic-control?dry_run=false&default-action=deny",
+                "default-action",
+            ),
+            ("GET", "/traffic-control?dry_run=true", "dry_run"),
+            ("GET", "/traffic-control/config?limit=5", "limit"),
+            ("GET", "/traffic-control/access-rules?list=allow", "list"),
+            (
+                "GET",
+                "/traffic-control/access-rules?action=allow",
+                "action",
+            ),
+            (
+                "POST",
+                "/traffic-control/access-rules?action=allow&network=192.0.2.1&ttl_sec=60",
+                "ttl_sec",
+            ),
+            (
+                "DELETE",
+                "/traffic-control/access-rules?action=allow&network=192.0.2.1&ttl_sec=60",
+                "ttl_sec",
+            ),
+            ("GET", "/traffic-control/blocklist?top=5", "top"),
+            (
+                "DELETE",
+                "/traffic-control/blocklist?client=192.0.2.1&ttl_sec=60",
+                "ttl_sec",
+            ),
+            (
+                "GET",
+                "/traffic-control/simulation-gas-balances?limit=5",
+                "limit",
+            ),
+        ] {
+            let (status, body) = send_to_traffic_control_router(&state, method, uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}: {body}");
+            assert!(
+                body.contains(&format!("unknown field `{parameter}`")),
+                "{method} {uri}: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn every_traffic_control_route_rejects_a_request_while_traffic_control_is_off() {
+        let state = authority(None).await;
+        let mut responses = vec![
+            traffic_control_response(&state, TrafficControlReconfigParams::default()).await,
+            add_traffic_control_access_rule_response(
+                &state,
+                query("/?action=allow&network=192.0.2.1"),
+            ),
+            remove_traffic_control_access_rule_response(
+                &state,
+                query("/?action=allow&network=192.0.2.1"),
+            ),
+            unblock_traffic_control_client_response(&state, query("/?client=192.0.2.1")),
+        ];
+        for response in [
+            traffic_control_status_response(&state, Ok(())),
+            traffic_control_config_response(&state),
+            traffic_control_access_rules_response(&state),
+            traffic_control_blocklist_response(&state, query("/")),
+            traffic_control_simulation_gas_balances_response(&state, query("/")),
+        ] {
+            responses.push(body(response).await);
+        }
+        for (status, body) in responses {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.contains("not configured"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_routes_change_and_report_traffic_control() {
+        let state = authority(Some(blocking_policy_config())).await;
+
+        let status: TrafficControlStatus =
+            json(traffic_control_status_response(&state, Ok(()))).await;
+        assert_eq!(status.default_action, DefaultAction::Limit);
+        let (status, body) = body(traffic_control_status_response(
+            &state,
+            Query::<NoQueryParameters>::try_from_uri(&"/?dry_run=true".parse().unwrap())
+                .map(|_| ()),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("unknown field `dry_run`"), "{body}");
+        assert!(
+            body.ends_with("; use POST to change the settings\n"),
+            "{body}"
+        );
+        let config: PolicyConfig = json(traffic_control_config_response(&state)).await;
+        assert!(!config.dry_run);
+
+        let (status, body) = traffic_control_response(&state, query("/?default_action=deny")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(DEFAULT_DENY_WARNING), "{body}");
+        for advice in [
+            "On a validator this also refuses the other nodes that send it requests.",
+            "With `x-forwarded-for`, allow rules cannot admit them",
+        ] {
+            assert!(body.contains(advice), "{body}");
+        }
+        assert!(body.ends_with(UNTIL_RESTART_NOTE), "{body}");
+        let status: TrafficControlStatus =
+            json(traffic_control_status_response(&state, Ok(()))).await;
+        assert_eq!(status.default_action, DefaultAction::Deny);
+        let (_, body) = traffic_control_response(&state, query("/?default_action=limit")).await;
+        assert!(!body.contains(DEFAULT_DENY_WARNING), "{body}");
+
+        let (status, body) = add_traffic_control_access_rule_response(
+            &state,
+            query("/?action=allow&network=198.51.100.7"),
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.starts_with("Added allow 198.51.100.7/32 at the end of the rules."),
+            "{body}"
+        );
+        assert!(body.ends_with(UNTIL_RESTART_NOTE), "{body}");
+        let rules: AccessRules = json(traffic_control_access_rules_response(&state)).await;
+        assert_eq!(
+            rules,
+            access_rules(&[(AccessRuleAction::Allow, "198.51.100.7/32")])
+        );
+        let (_, body) = remove_traffic_control_access_rule_response(
+            &state,
+            query("/?action=allow&network=198.51.100.7"),
+        );
+        assert!(body.starts_with("Removed allow 198.51.100.7/32."), "{body}");
+
+        block_by_breach(&state, "203.0.113.9");
+        let blocklist: BlockedClients =
+            json(traffic_control_blocklist_response(&state, query("/"))).await;
+        assert_eq!(blocklist.clients.len(), 1);
+        assert_eq!(blocklist.clients[0].reason, BlockReason::Spam);
+
+        let (status, body) =
+            unblock_traffic_control_client_response(&state, query("/?client=203.0.113.9"));
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.starts_with("Unblocked 203.0.113.9."), "{body}");
+        let blocklist: BlockedClients = json(traffic_control_blocklist_response(
+            &state,
+            query("/?limit=10"),
+        ))
+        .await;
+        assert_eq!(blocklist, BlockedClients::default());
+    }
+
+    #[tokio::test]
+    async fn the_traffic_control_routes_change_what_the_node_serves() {
+        let state = authority(Some(blocking_policy_config())).await;
+        let controller = state.traffic_controller.clone().unwrap();
+        let client = "192.0.2.1".parse().unwrap();
+        let served = || controller.check(&Some(client), &None).is_ok();
+        assert!(served());
+
+        add_traffic_control_access_rule_response(
+            &state,
+            query("/?action=deny&network=192.0.2.0/24"),
+        );
+        assert!(!served());
+        remove_traffic_control_access_rule_response(
+            &state,
+            query("/?action=deny&network=192.0.2.0/24"),
+        );
+        assert!(served());
+
+        block_by_breach(&state, "192.0.2.1");
+        assert!(!served());
+        // An allow rule lifts the block, so the client stays served without it.
+        add_traffic_control_access_rule_response(&state, query("/?action=allow&network=192.0.2.1"));
+        assert!(served());
+        remove_traffic_control_access_rule_response(
+            &state,
+            query("/?action=allow&network=192.0.2.1"),
+        );
+        assert!(served());
+        block_by_breach(&state, "192.0.2.1");
+        assert!(!served());
+        unblock_traffic_control_client_response(&state, query("/?client=192.0.2.1"));
+        assert!(served());
+
+        traffic_control_response(&state, query("/?default_action=deny")).await;
+        assert!(!served());
+        traffic_control_response(&state, query("/?default_action=limit")).await;
+        assert!(served());
+    }
+
+    /// A threshold for a policy that is off answers 400. The answer names the
+    /// policy and the config that gives it the threshold of the request, and
+    /// that config loads. The request changes nothing, also not the dry run
+    /// that it sets as well.
+    #[tokio::test]
+    async fn a_threshold_for_a_policy_that_is_off_names_the_policy_and_its_config() {
+        let state = authority(Some(PolicyConfig {
+            spam_policy_type: PolicyType::NoOp,
+            error_policy_type: PolicyType::NoOp,
+            dry_run: false,
+            ..Default::default()
+        }))
+        .await;
+        for (parameter, policy) in [("spam_threshold", "spam"), ("error_threshold", "error")] {
+            let (status, body) = send_to_traffic_control_router(
+                &state,
+                "POST",
+                &format!("/traffic-control?dry_run=true&{parameter}=10"),
+            )
+            .await;
+            assert_eq!(
+                (status, body.as_str()),
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Invalid admin request: The {policy} policy is off (NoOp), so it has no \
+                         threshold. To use a threshold, set `{policy}-policy-type: \
+                         {{freq-threshold: {{client-threshold: 10}}}}` in the node config and \
+                         restart the node\n"
+                    )
+                    .as_str()
+                ),
+                "{parameter}"
+            );
+            let config: PolicyConfig = serde_yaml::from_str(body.split('`').nth(1).unwrap())
+                .unwrap_or_else(|err| panic!("{parameter}: the config in the answer: {err}"));
+            let policy_type = match policy {
+                "spam" => config.spam_policy_type,
+                _ => config.error_policy_type,
+            };
+            let PolicyType::FreqThreshold(freq_threshold) = policy_type else {
+                panic!("{parameter}: {policy_type:?}");
+            };
+            assert_eq!(freq_threshold.client_threshold, 10, "{parameter}");
+        }
+        let status = state.traffic_control_status().unwrap();
+        assert_eq!(
+            (
+                status.spam_threshold,
+                status.error_threshold,
+                status.dry_run
+            ),
+            (None, None, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_change_answers_bad_request() {
+        let state = authority(Some(PolicyConfig::default())).await;
+        let (status, body) =
+            add_traffic_control_access_rule_response(&state, query("/?action=deny&network=no-ip"));
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, _) = error_response(IotaError::Unknown("failed".to_string()));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
 }

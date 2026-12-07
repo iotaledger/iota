@@ -15,7 +15,7 @@ mod simulation_gas;
 
 use std::{
     fmt::Debug,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     str,
     sync::Arc,
     time::Instant,
@@ -24,20 +24,31 @@ use std::{
 use iota_types::{
     error::IotaError,
     traffic_control::{
-        AccessRuleAction, ClientIdSource, PolicyConfig, PolicyType, TrafficControlReconfigParams,
-        Weight,
+        AccessRuleAction, AccessRuleAdded, AccessRules, BlockReason, BlockedClients,
+        ClientGasBalance, ClientIdSource, DEFAULT_DENY_WARNING, DefaultAction, PolicyConfig,
+        PolicyType, SimulationGasBalances, SimulationGasLimitStatus, TrafficControlReconfigParams,
+        TrafficControlStatus, Weight,
     },
 };
-use tracing::error;
+use ipnet::IpNet;
+use tracing::{error, warn};
 
 use self::{
-    block_log::BlockReason,
-    client_access::{ClientAccessManager, client_prefix, parse_access_rule},
+    block_log::client_name,
+    client_access::{ClientAccessManager, client_prefix, ipv6_prefix_len_of, parse_access_rule},
     metrics::TrafficControllerMetrics,
     simulation_gas::SimulationGasLimiter,
 };
 use crate::policies::{MAX_CLIENT_THRESHOLD, TrafficControlPolicy, TrafficTally};
 pub use crate::simulation_gas::{SimulationGasRefusal, SimulationGasReservation};
+
+fn count_rules(rules: &AccessRules, action: AccessRuleAction) -> usize {
+    rules
+        .rules
+        .iter()
+        .filter(|rule| rule.action == action)
+        .count()
+}
 
 fn invalid_access_rule(network: &str, error: String) -> IotaError {
     IotaError::InvalidAdminRequest(format!("{network:?}: {error}"))
@@ -232,7 +243,183 @@ impl TrafficController {
             proxy_blocklist_ttl_sec: Some(proxy_blocklist_ttl_sec),
             simulation_gas_per_sec: simulation_gas.as_ref().map(|limit| limit.gas_per_sec),
             simulation_burst_gas: simulation_gas.map(|limit| limit.burst_gas),
+            default_action: Some(self.client_access.access_rules().default),
         }
+    }
+
+    /// The settings in force, with the number of rules and of blocked
+    /// clients. The simulation `burst-gas` is the one in force: the
+    /// computation limit of one transaction when the configured value is
+    /// lower.
+    pub fn status(&self) -> TrafficControlStatus {
+        let (connection_blocklist_ttl_sec, proxy_blocklist_ttl_sec) =
+            self.client_access.blocklist_ttls_sec();
+        let rules = self.client_access.access_rules();
+        TrafficControlStatus {
+            error_threshold: self.policies.error.client_threshold(),
+            spam_threshold: self.policies.spam.client_threshold(),
+            dry_run: self.client_access.dry_run(),
+            connection_blocklist_ttl_sec,
+            proxy_blocklist_ttl_sec,
+            default_action: rules.default,
+            allow_rules: count_rules(&rules, AccessRuleAction::Allow),
+            deny_rules: count_rules(&rules, AccessRuleAction::Deny),
+            blocked_clients: self.client_access.blocked_len(),
+            simulation_gas_limit: self.simulation_gas.settings_in_force().map(|limit| {
+                SimulationGasLimitStatus {
+                    gas_per_sec: limit.gas_per_sec,
+                    burst_gas: limit.burst_gas,
+                }
+            }),
+        }
+    }
+
+    /// The settings in force in the shape of `policy-config`: the config the
+    /// node started with, with every change the admin API made since. The
+    /// simulation `burst-gas` is the configured one, also when the node raises
+    /// it to the computation limit of one transaction.
+    pub fn runtime_policy_config(&self) -> PolicyConfig {
+        let mut config = PolicyConfig::clone(&self.policy_config);
+        let (connection_blocklist_ttl_sec, proxy_blocklist_ttl_sec) =
+            self.client_access.blocklist_ttls_sec();
+        config.dry_run = self.client_access.dry_run();
+        config.connection_blocklist_ttl_sec = connection_blocklist_ttl_sec;
+        config.proxy_blocklist_ttl_sec = proxy_blocklist_ttl_sec;
+        for (policy_type, policy) in [
+            (&mut config.spam_policy_type, &self.policies.spam),
+            (&mut config.error_policy_type, &self.policies.error),
+        ] {
+            match (policy_type, policy.client_threshold()) {
+                (PolicyType::FreqThreshold(freq), Some(threshold)) => {
+                    freq.client_threshold = threshold
+                }
+                (PolicyType::TestNConnIP(count), Some(threshold)) => *count = threshold,
+                _ => {}
+            }
+        }
+        config.access_rules = self.client_access.access_rules();
+        config.simulation_gas_limit = self.simulation_gas.settings();
+        config
+    }
+
+    /// The access rules in force, each in its canonical form.
+    pub fn access_rules(&self) -> AccessRules {
+        self.client_access.access_rules()
+    }
+
+    /// The clients the node refuses until their blocks expire, at most `limit`
+    /// of them.
+    pub fn blocklist(&self, limit: usize) -> BlockedClients {
+        self.client_access.blocklist(limit)
+    }
+
+    /// Whether dry run is on, in which case the node serves every client.
+    pub fn dry_run(&self) -> bool {
+        self.client_access.dry_run()
+    }
+
+    /// Drops the blocks of `client`, as a direct client and as one that
+    /// reached this node through a fullnode, and returns whether it had one in
+    /// force. `client` is an IP address, or an IPv6 prefix as the blocklist
+    /// names it. Also drops what the spam and error policies counted for
+    /// the client, and its simulation gas balance, also when it had no block,
+    /// so that its next request does not block it again at once. Logs the
+    /// unblock line, also when the node holds no block for the client.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidAdminRequest` when `client` is neither an IP address nor an
+    /// IPv6 prefix as the blocklist names it.
+    pub fn unblock_client(&self, client: &str) -> Result<bool, IotaError> {
+        let client = self.parse_client(client)?;
+        self.policies.spam.forget(client);
+        self.policies.error.forget(client);
+        self.simulation_gas.forget(client);
+        Ok(self.client_access.unblock(client))
+    }
+
+    /// The name of the access rule `rule` as the node holds it: its canonical
+    /// form, such as `198.51.100.0/24` for `::ffff:198.51.100.0/120`.
+    ///
+    /// # Errors
+    ///
+    /// [`IotaError::InvalidAdminRequest`] if `rule` is neither an IP address
+    /// nor a CIDR network, or if it has host bits set.
+    pub fn access_rule_name(&self, rule: &str) -> Result<String, IotaError> {
+        parse_access_rule(rule)
+            .map(|network| network.to_string())
+            .map_err(|err| IotaError::InvalidAdminRequest(format!("{rule:?}: {err}")))
+    }
+
+    /// The name that the blocklist gives `client`, an IP address or an IPv6
+    /// prefix as the blocklist names it. An IPv6 address is named by its
+    /// `ipv6-prefix-len` prefix, such as `2001:db8:1:2::/64`, and an
+    /// IPv4-mapped address by its IPv4 address.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidAdminRequest` when `client` is neither an IP address nor an
+    /// IPv6 prefix as the blocklist names it.
+    pub fn blocklist_name_of_client(&self, client: &str) -> Result<String, IotaError> {
+        let client = self.parse_client(client)?;
+        Ok(client_name(client, self.policy_config.ipv6_prefix_len))
+    }
+
+    /// The `top` clients with the lowest simulation gas balances, lowest
+    /// first. A client with a full balance is not listed.
+    pub fn simulation_gas_balances(&self, top: usize) -> SimulationGasBalances {
+        let (balances, omitted) = self.simulation_gas.lowest_balances(top, Instant::now());
+        let ipv6_prefix_len = self.policy_config.ipv6_prefix_len;
+        SimulationGasBalances {
+            balances: balances
+                .into_iter()
+                .map(|(client, gas)| ClientGasBalance {
+                    client: client_name(client, ipv6_prefix_len),
+                    gas,
+                })
+                .collect(),
+            omitted,
+        }
+    }
+
+    /// The blocklist key of `client`: an IP address, or an IPv6 prefix with
+    /// its length as the blocklist names it, such as `2001:db8:1:2::/64`. An
+    /// IPv4-mapped address is its IPv4 address.
+    fn parse_client(&self, client: &str) -> Result<IpAddr, IotaError> {
+        let ipv6_prefix_len = self.policy_config.ipv6_prefix_len;
+        let invalid = || {
+            if client.parse::<IpNet>().is_ok() {
+                return IotaError::InvalidAdminRequest(format!(
+                    "{client:?} is a network. An unblock takes one IP address, or one IPv6 \
+                     prefix of {ipv6_prefix_len} bits as the blocklist names it. To refuse a \
+                     network, add a deny rule, or block the network in the host firewall"
+                ));
+            }
+            IotaError::InvalidAdminRequest(format!(
+                "{client:?} is not an IP address, nor an IPv6 prefix as the blocklist names it"
+            ))
+        };
+        let (address, prefix_len) = match client.split_once('/') {
+            None => (client.parse::<IpAddr>().map_err(|_| invalid())?, None),
+            Some((address, prefix_len)) => {
+                let address = address.parse::<Ipv6Addr>().map_err(|_| invalid())?;
+                let prefix_len = prefix_len.parse::<u8>().map_err(|_| invalid())?;
+                if prefix_len != ipv6_prefix_len_of(address, ipv6_prefix_len) {
+                    return Err(invalid());
+                }
+                (
+                    IpAddr::V6(address),
+                    Some(prefix_len).filter(|len| *len < 128),
+                )
+            }
+        };
+        let network = match prefix_len {
+            Some(prefix_len) => IpNet::new(address, prefix_len)
+                .expect("the prefix length is below 128")
+                .trunc(),
+            None => IpNet::from(address.to_canonical()),
+        };
+        Ok(client_prefix(network.addr(), ipv6_prefix_len))
     }
 
     /// Sets the computation limit of one transaction,
@@ -272,10 +459,11 @@ impl TrafficController {
     }
 
     /// Adds the access rule `action` `network`, where `network` is an IP
-    /// address or a CIDR network, and returns whether the rules did not hold
-    /// it already. The next check applies it. The node puts the rule before the
-    /// first rule that holds `network`, or at the end. The rule lasts until
-    /// the node restarts.
+    /// address or a CIDR network, and returns where the node put it. The next
+    /// check applies it. The node puts the rule before the first rule that
+    /// holds `network`, or at the end. The rule lasts until
+    /// the node restarts. Drops the block of each client that an allow rule
+    /// then decides for as a whole, and logs its unblock line.
     ///
     /// # Errors
     ///
@@ -287,7 +475,7 @@ impl TrafficController {
         &self,
         action: AccessRuleAction,
         network: &str,
-    ) -> Result<bool, IotaError> {
+    ) -> Result<AccessRuleAdded, IotaError> {
         let parsed = parse_access_rule(network).map_err(|err| invalid_access_rule(network, err))?;
         self.client_access
             .add_rule(action, parsed)
@@ -296,7 +484,9 @@ impl TrafficController {
 
     /// Removes the access rule `action` `network`, and returns whether the
     /// rules held it. The network is compared in its canonical form, so
-    /// `::ffff:198.51.100.0/120` removes `198.51.100.0/24`.
+    /// `::ffff:198.51.100.0/120` removes `198.51.100.0/24`. Drops the block of
+    /// each client that an allow rule then decides for as a whole, and logs
+    /// its unblock line.
     ///
     /// # Errors
     ///
@@ -325,23 +515,26 @@ impl TrafficController {
             proxy_blocklist_ttl_sec,
             simulation_gas_per_sec,
             simulation_burst_gas,
+            default_action,
         } = params;
         let updates = [
             (
                 error_threshold,
                 &self.policies.error,
                 &self.metrics.error_client_threshold,
+                "error",
             ),
             (
                 spam_threshold,
                 &self.policies.spam,
                 &self.metrics.spam_client_threshold,
+                "spam",
             ),
         ];
         // Validate the whole request first, so a rejected one applies nothing.
-        for (threshold, policy, _) in updates {
+        for (threshold, policy, _, name) in updates {
             if let Some(threshold) = threshold {
-                validate_threshold(policy, threshold)?;
+                validate_threshold(name, policy, threshold)?;
             }
         }
         self.client_access
@@ -350,19 +543,31 @@ impl TrafficController {
         self.simulation_gas
             .validate_reconfigure(simulation_gas_per_sec, simulation_burst_gas)
             .map_err(IotaError::InvalidAdminRequest)?;
-        for (threshold, policy, gauge) in updates {
+        // Dry run goes on before the other changes and off after them, so that a
+        // request checked meanwhile never meets a mix of the old and the new
+        // settings that refuses more than both.
+        let turns_dry_run_on = dry_run.filter(|dry_run| *dry_run);
+        let turns_dry_run_off = dry_run.filter(|dry_run| !*dry_run);
+        self.client_access.reconfigure(turns_dry_run_on, None, None);
+        for (threshold, policy, gauge, _) in updates {
             if let Some(threshold) = threshold {
                 policy.set_client_threshold(threshold);
                 gauge.set(threshold as i64);
             }
         }
+        self.simulation_gas
+            .reconfigure(simulation_gas_per_sec, simulation_burst_gas);
+        if let Some(default_action) = default_action {
+            let changed = self.client_access.set_default_action(default_action);
+            if changed && default_action == DefaultAction::Deny {
+                warn!("The admin API set the default action deny. {DEFAULT_DENY_WARNING}");
+            }
+        }
         self.client_access.reconfigure(
-            dry_run,
+            turns_dry_run_off,
             connection_blocklist_ttl_sec,
             proxy_blocklist_ttl_sec,
         );
-        self.simulation_gas
-            .reconfigure(simulation_gas_per_sec, simulation_burst_gas);
 
         Ok(self.get_current_state())
     }
@@ -370,12 +575,14 @@ impl TrafficController {
     /// Charges the tally against the spam and error policies, and has the
     /// client access manager refuse each client that breaches one, before
     /// returning. An IPv6 client is charged for the first `ipv6-prefix-len`
-    /// bits of its address. It charges a client that an allow rule serves
-    /// too, so tally through [`CheckedClient::tally`], which skips such a
-    /// client.
+    /// bits of its address. It counts a client that an allow rule serves too, but
+    /// no client is refused whose own address, or whose whole key, an allow rule
+    /// decides for. Tally through [`CheckedClient::tally`], which skips a client
+    /// that an allow rule served.
     pub(crate) fn tally(&self, mut tally: TrafficTally) {
         let policies = &self.policies;
         let ipv6_prefix_len = self.policy_config.ipv6_prefix_len;
+        let direct_client_address = tally.direct;
         tally.direct = tally
             .direct
             .map(|client| client_prefix(client, ipv6_prefix_len));
@@ -386,7 +593,8 @@ impl TrafficController {
         if tally.spam_weight.is_sampled() && self.policy_config.spam_sample_rate.is_sampled() {
             let response = policies.spam.charge(&tally);
             self.metrics.tally_handled.inc();
-            self.client_access.block(response, BlockReason::Spam);
+            self.client_access
+                .block(response, BlockReason::Spam, direct_client_address);
         }
         if let Some((error_weight, error_type)) = &tally.error_info {
             if error_weight.is_sampled() {
@@ -396,7 +604,8 @@ impl TrafficController {
                     .inc();
                 let response = policies.error.charge(&tally);
                 self.metrics.error_tally_handled.inc();
-                self.client_access.block(response, BlockReason::Error);
+                self.client_access
+                    .block(response, BlockReason::Error, direct_client_address);
             }
         }
     }
@@ -424,16 +633,24 @@ impl TrafficController {
     }
 }
 
-fn validate_threshold(policy: &TrafficControlPolicy, threshold: u64) -> Result<(), IotaError> {
+/// Rejects a change of the threshold of the `name` policy, `spam` or `error`,
+/// to `threshold`.
+fn validate_threshold(
+    name: &str,
+    policy: &TrafficControlPolicy,
+    threshold: u64,
+) -> Result<(), IotaError> {
     if threshold > MAX_CLIENT_THRESHOLD {
         return Err(IotaError::InvalidAdminRequest(format!(
             "Threshold {threshold} exceeds the maximum of {MAX_CLIENT_THRESHOLD}"
         )));
     }
     if policy.client_threshold().is_none() {
-        return Err(IotaError::InvalidAdminRequest(
-            "Unsupported prior policy type during traffic control reconfiguration".to_string(),
-        ));
+        return Err(IotaError::InvalidAdminRequest(format!(
+            "The {name} policy is off (NoOp), so it has no threshold. To use a threshold, set \
+             `{name}-policy-type: {{freq-threshold: {{client-threshold: {threshold}}}}}` in the \
+             node config and restart the node"
+        )));
     }
     Ok(())
 }
@@ -623,17 +840,18 @@ pub fn get_client_ip(
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::{collections::BTreeSet, net::Ipv4Addr};
 
     use iota_macros::sim_test;
     use iota_types::traffic_control::{
-        AccessRule, AccessRuleAction, AccessRules, DefaultAction, FreqThresholdConfig,
-        SimulationGasLimitConfig, Weight, default_blocklist_ttl_sec,
+        AccessRule, AccessRuleAction, AccessRuleAdded, AccessRules, DefaultAction,
+        FreqThresholdConfig, SimulationGasLimitConfig, Weight, default_blocklist_ttl_sec,
     };
+    use tracing_subscriber::layer::SubscriberExt;
 
     use super::*;
     use crate::{
-        block_log::tests::{CapturedLog, capture_plain},
+        block_log::tests::{CapturedLog, capture_plain, capture_plain_into},
         client_access::MAX_BLOCKLIST_TTL_SEC,
     };
 
@@ -667,6 +885,12 @@ mod tests {
             dry_run,
             ..Default::default()
         }
+    }
+
+    /// Blocks `client` as a breach of the policy of `policy_config` does, with
+    /// no check before it.
+    fn block_by_breach(controller: &TrafficController, client: IpAddr) {
+        controller.tally(TrafficTally::new(Some(client), None, None, Weight::one()));
     }
 
     fn breach(kind: PolicyKind) -> TrafficTally {
@@ -1154,6 +1378,20 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
+    /// The rules in the order given, which must be a valid order.
+    fn access_rules(rules: &[(AccessRuleAction, &str)]) -> AccessRules {
+        AccessRules {
+            rules: rules
+                .iter()
+                .map(|(action, network)| AccessRule {
+                    action: *action,
+                    network: network.to_string(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
     fn gas_limited(dry_run: bool, allow: Vec<String>) -> TrafficController {
         let controller = TrafficController::init_for_test(PolicyConfig {
             access_rules: AccessRules {
@@ -1510,6 +1748,766 @@ mod tests {
         assert_eq!(controller.metrics.simulation_burst_gas.get(), 150);
     }
 
+    /// Sets dry run through the admin API.
+    fn set_dry_run(controller: &TrafficController, dry_run: bool) {
+        controller
+            .admin_reconfigure(TrafficControlReconfigParams {
+                dry_run: Some(dry_run),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    /// A firewall ban from a block line outlives a restart of the node, while
+    /// the blocklist does not. So an unblock logs its line also when the node
+    /// holds no block for the client: a firewall lifts its ban, and ignores
+    /// the unban of an address that it does not ban.
+    #[tokio::test]
+    async fn an_unblock_logs_its_line_also_when_the_node_holds_no_block() {
+        for dry_run in [false, true] {
+            let controller =
+                TrafficController::init_for_test(policy_config(dry_run, PolicyKind::Spam));
+            let log = capture_plain(|| {
+                assert!(!controller.unblock_client("203.0.113.9").unwrap());
+                assert!(!controller.unblock_client("2001:db8:1:2::5").unwrap());
+                assert!(!controller.unblock_client("::ffff:198.51.100.7").unwrap());
+            });
+            let lines = log.lines();
+            assert_eq!(lines.len(), 3, "dry run {dry_run}: {lines:#?}");
+            for (line, client) in
+                lines
+                    .iter()
+                    .zip(["203.0.113.9", "2001:db8:1:2::/64", "198.51.100.7"])
+            {
+                assert!(
+                    line.ends_with(&format!(
+                        "iota_node::client_blocked: client_unblocked client={client}"
+                    )),
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    /// Only a change of the allow or the deny rules can make an allow rule
+    /// decide for more clients, so only such a change lifts blocks. Here the
+    /// breach of an address inside a denied IPv6 prefix logs its line for the
+    /// whole prefix, and an allow rule holds that prefix.
+    #[tokio::test]
+    async fn only_a_change_of_the_allow_or_deny_rules_lifts_a_block() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            access_rules: access_rules(&[
+                (AccessRuleAction::Deny, "2001:db8:1:2::/64"),
+                (AccessRuleAction::Allow, "2001:db8::/32"),
+            ]),
+            ..policy_config(false, PolicyKind::Spam)
+        });
+        let blocked_keys = || {
+            controller
+                .blocklist(10)
+                .clients
+                .into_iter()
+                .map(|block| block.client)
+                .collect::<Vec<_>>()
+        };
+        let log = capture_plain(|| {
+            block_by_breach(&controller, address("2001:db8:1:2::5"));
+            assert_eq!(blocked_keys(), ["2001:db8:1:2::/64"]);
+            let reconfigure = |params| controller.admin_reconfigure(params);
+            reconfigure(TrafficControlReconfigParams {
+                dry_run: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+            reconfigure(TrafficControlReconfigParams {
+                default_action: Some(DefaultAction::Deny),
+                ..Default::default()
+            })
+            .unwrap();
+            reconfigure(TrafficControlReconfigParams {
+                default_action: Some(DefaultAction::Limit),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(
+                controller
+                    .add_access_rule(AccessRuleAction::Deny, "2001:db8:1:2::/64")
+                    .unwrap(),
+                AccessRuleAdded::AlreadyHeld
+            );
+            assert!(
+                controller
+                    .add_access_rule(AccessRuleAction::Deny, "2001:db8::/32")
+                    .is_err()
+            );
+            assert!(
+                !controller
+                    .remove_access_rule(AccessRuleAction::Allow, "2001:db8:1::/48")
+                    .unwrap()
+            );
+        });
+        assert_eq!(blocked_keys(), ["2001:db8:1:2::/64"]);
+        let lines = log
+            .lines()
+            .into_iter()
+            .filter(|line| line.contains("client_blocked ") || line.contains("client_unblocked "))
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(
+            lines[0].contains("client_blocked client=2001:db8:1:2::/64 reason=spam ttl_secs="),
+            "{lines:#?}"
+        );
+
+        let log = capture_plain(|| {
+            assert!(
+                controller
+                    .remove_access_rule(AccessRuleAction::Deny, "2001:db8:1:2::/64")
+                    .unwrap()
+            );
+        });
+        assert_eq!(blocked_keys(), Vec::<String>::new());
+        let [line] = log.lines().try_into().unwrap();
+        assert!(
+            line.ends_with("client_unblocked client=2001:db8:1:2::/64"),
+            "{line}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_client_is_blocked_and_unblocked_by_the_name_the_blocklist_gives() {
+        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
+        block_by_breach(&controller, address("2001:db8:1:2::5"));
+        let [block] = controller.blocklist(10).clients.try_into().unwrap();
+        assert_eq!(block.client, "2001:db8:1:2::/64");
+        let other = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0, 0, 0, 9));
+        assert!(controller.check(&Some(other), &None).is_err());
+
+        assert!(controller.unblock_client(&block.client).unwrap());
+        assert!(controller.check(&Some(other), &None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_unblocked_client_starts_again_with_its_whole_burst() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            spam_policy_type: PolicyType::TestNConnIP(3),
+            ..policy_config(false, PolicyKind::Spam)
+        });
+        let tally = || TrafficTally::new(Some(CLIENT), None, None, Weight::one());
+        for _ in 0..3 {
+            controller.tally(tally());
+        }
+        assert!(!controller.check(&Some(CLIENT), &None).is_ok());
+
+        let log = capture_plain(|| assert!(controller.unblock_client("10.0.0.1").unwrap()));
+        assert!(
+            log.lines()
+                .iter()
+                .any(|line| line.ends_with("client_unblocked client=10.0.0.1")),
+            "{:?}",
+            log.lines()
+        );
+        assert!(controller.check(&Some(CLIENT), &None).is_ok());
+        // The policy forgot the tallies before the unblock.
+        controller.tally(tally());
+        controller.tally(tally());
+        assert!(controller.check(&Some(CLIENT), &None).is_ok());
+        assert!(!controller.unblock_client("10.0.0.1").unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_unblock_forgets_the_errors_of_the_client() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            error_policy_type: PolicyType::TestNConnIP(2),
+            ..policy_config(false, PolicyKind::Error)
+        });
+        for _ in 0..2 {
+            controller.tally(breach(PolicyKind::Error));
+        }
+        assert!(!controller.check(&Some(CLIENT), &None).is_ok());
+
+        assert!(controller.unblock_client("10.0.0.1").unwrap());
+        controller.tally(breach(PolicyKind::Error));
+        assert!(controller.check(&Some(CLIENT), &None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_unblock_gives_the_client_a_full_gas_balance() {
+        let controller = gas_limited(false, vec![]);
+        controller
+            .reserve_simulation_gas(Some(CLIENT), ClientAccess::Limited)
+            .unwrap()
+            .unwrap()
+            .settle(60, 1);
+        assert_eq!(controller.simulation_gas_balances(10).balances.len(), 1);
+
+        assert!(!controller.unblock_client("10.0.0.1").unwrap());
+        assert_eq!(controller.simulation_gas_balances(10).balances, vec![]);
+    }
+
+    #[tokio::test]
+    async fn an_unblock_drops_the_block_of_a_client_behind_a_fullnode() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            spam_policy_type: freq_threshold(1),
+            ..policy_config(false, PolicyKind::Spam)
+        });
+        let tally = || TrafficTally::new(None, Some(CLIENT), None, Weight::one());
+        let mut burst = 0;
+        while controller.check(&None, &Some(CLIENT)).is_ok() {
+            assert!(burst < 100, "the policy never blocked the client");
+            controller.tally(tally());
+            burst += 1;
+        }
+        assert_eq!(controller.status().blocked_clients, 1);
+
+        let log = capture_plain(|| assert!(controller.unblock_client("10.0.0.1").unwrap()));
+        assert!(controller.check(&None, &Some(CLIENT)).is_ok());
+        assert_eq!(controller.status().blocked_clients, 0);
+        // The node never logged a block line for it, and an unblock logs its
+        // line anyway.
+        let [line] = log.lines().try_into().unwrap();
+        assert!(line.ends_with("client_unblocked client=10.0.0.1"), "{line}");
+        // The policy forgot the tallies before the unblock.
+        for _ in 1..burst {
+            controller.tally(tally());
+        }
+        assert!(controller.check(&None, &Some(CLIENT)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_client_blocked_directly_and_behind_a_fullnode_counts_as_one_blocked_client() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            spam_policy_type: freq_threshold(0),
+            ..policy_config(false, PolicyKind::Spam)
+        });
+        controller.tally(TrafficTally::new(None, Some(CLIENT), None, Weight::one()));
+        block_by_breach(&controller, CLIENT);
+        assert_eq!(controller.blocklist(10).clients.len(), 2);
+        assert_eq!(controller.status().blocked_clients, 1);
+    }
+
+    #[tokio::test]
+    async fn the_admin_api_warns_when_it_sets_the_default_deny() {
+        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
+        let deny = || {
+            controller
+                .admin_reconfigure(TrafficControlReconfigParams {
+                    default_action: Some(DefaultAction::Deny),
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        let warned = |log: &block_log::tests::CapturedLog| {
+            log.lines().iter().any(|line| {
+                line.contains("WARN")
+                    && line.contains("The admin API set the default action deny.")
+                    && line.contains(DEFAULT_DENY_WARNING)
+            })
+        };
+        assert!(warned(&capture_plain(|| {
+            deny();
+        })));
+        assert!(!warned(&capture_plain(|| {
+            deny();
+        })));
+    }
+
+    #[tokio::test]
+    async fn a_listing_says_how_many_entries_it_left_out() {
+        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
+        for last in 1..=5 {
+            block_by_breach(&controller, IpAddr::V4(Ipv4Addr::new(10, 0, 0, last)));
+        }
+        let blocklist = controller.blocklist(2);
+        let clients = blocklist
+            .clients
+            .iter()
+            .map(|block| block.client.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(clients, ["10.0.0.1", "10.0.0.2"]);
+        assert_eq!(blocklist.omitted, 3);
+        assert_eq!(controller.status().blocked_clients, 5);
+    }
+
+    #[tokio::test]
+    async fn the_runtime_config_holds_the_changes_of_the_admin_api() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            spam_policy_type: freq_threshold(100),
+            dry_run: true,
+            ..Default::default()
+        });
+        controller
+            .admin_reconfigure(TrafficControlReconfigParams {
+                spam_threshold: Some(200),
+                dry_run: Some(false),
+                connection_blocklist_ttl_sec: Some(90),
+                default_action: Some(DefaultAction::Deny),
+                simulation_gas_per_sec: Some(10),
+                simulation_burst_gas: Some(20),
+                ..Default::default()
+            })
+            .unwrap();
+        controller
+            .add_access_rule(AccessRuleAction::Allow, "::ffff:198.51.100.0/120")
+            .unwrap();
+
+        let config = controller.runtime_policy_config();
+        let PolicyType::FreqThreshold(spam) = &config.spam_policy_type else {
+            panic!("the spam policy rate limits");
+        };
+        assert_eq!(spam.client_threshold, 200);
+        assert!(!config.dry_run);
+        assert_eq!(config.connection_blocklist_ttl_sec, 90);
+        assert_eq!(
+            config.access_rules,
+            AccessRules {
+                default: DefaultAction::Deny,
+                ..access_rules(&[(AccessRuleAction::Allow, "198.51.100.0/24")])
+            }
+        );
+        assert_eq!(
+            config.simulation_gas_limit,
+            Some(SimulationGasLimitConfig {
+                gas_per_sec: 10,
+                burst_gas: 20
+            })
+        );
+        let status = controller.status();
+        assert_eq!(status.default_action, DefaultAction::Deny);
+        assert_eq!(status.allow_rules, 1);
+    }
+
+    #[tokio::test]
+    async fn the_admin_api_sets_the_default_action() {
+        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
+        assert!(controller.check(&Some(CLIENT), &None).is_ok());
+        controller
+            .admin_reconfigure(TrafficControlReconfigParams {
+                default_action: Some(DefaultAction::Deny),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(controller.check(&Some(CLIENT), &None).is_err());
+    }
+
+    /// Reads `observe` of `controller` at each event of `target` at `level`,
+    /// and keeps what it read.
+    struct ObserveOnEvent<T> {
+        controller: TrafficController,
+        target: &'static str,
+        level: tracing::Level,
+        observe: fn(&TrafficController) -> T,
+        observations: Arc<std::sync::Mutex<Vec<T>>>,
+    }
+
+    impl<S: tracing::Subscriber, T: 'static> tracing_subscriber::Layer<S> for ObserveOnEvent<T> {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let metadata = event.metadata();
+            if metadata.target() == self.target && *metadata.level() == self.level {
+                let observation = (self.observe)(&self.controller);
+                self.observations.lock().unwrap().push(observation);
+            }
+        }
+    }
+
+    /// What `observe` reads of `controller` at each event of `target` at
+    /// `level` that `change` logs.
+    fn collect_at_events<T: Send + 'static>(
+        controller: &TrafficController,
+        target: &'static str,
+        level: tracing::Level,
+        observe: fn(&TrafficController) -> T,
+        change: impl FnOnce(),
+    ) -> Vec<T> {
+        let observations = Arc::default();
+        let subscriber = tracing_subscriber::registry().with(ObserveOnEvent {
+            controller: controller.clone(),
+            target,
+            level,
+            observe,
+            observations: Arc::clone(&observations),
+        });
+        tracing::subscriber::with_default(subscriber, change);
+        let mut observations = observations.lock().unwrap();
+        std::mem::take(&mut *observations)
+    }
+
+    /// What `controller` decides for a client that no rule names at each event
+    /// of `target` at `level` that `change` logs.
+    fn collect_decisions_at_events(
+        controller: &TrafficController,
+        target: &'static str,
+        level: tracing::Level,
+        change: impl FnOnce(),
+    ) -> Vec<ClientAccess> {
+        let check_stranger = |controller: &TrafficController| {
+            let stranger = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+            controller.client_access.check(&Some(stranger), &None)
+        };
+        collect_at_events(controller, target, level, check_stranger, change)
+    }
+
+    /// Tallies a breach of `client` at the first block log line that the
+    /// subscriber sees.
+    struct BreachAtFirstBlockLine {
+        controller: TrafficController,
+        client: IpAddr,
+        breached: std::sync::atomic::AtomicBool,
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for BreachAtFirstBlockLine {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() == block_log::BLOCK_LOG_TARGET
+                && !self
+                    .breached
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                let tally = TrafficTally::new(Some(self.client), None, None, Weight::one());
+                self.controller.tally(tally);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_blocked_as_dry_run_goes_off_gets_the_new_ttl() {
+        let controller = TrafficController::init_for_test(policy_config(true, PolicyKind::Spam));
+        // A block that dry run kept from the log, so that turning dry run off
+        // logs its line.
+        controller.tally(breach(PolicyKind::Spam));
+        let subscriber = tracing_subscriber::registry().with(BreachAtFirstBlockLine {
+            controller: controller.clone(),
+            client: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            breached: Default::default(),
+        });
+        tracing::subscriber::with_default(subscriber, || {
+            controller
+                .admin_reconfigure(TrafficControlReconfigParams {
+                    dry_run: Some(false),
+                    connection_blocklist_ttl_sec: Some(30),
+                    ..Default::default()
+                })
+                .unwrap();
+        });
+        let blocklist = controller.blocklist(10);
+        let block = blocklist
+            .clients
+            .iter()
+            .find(|block| block.client == "10.0.0.2")
+            .expect("the breach blocked the client");
+        assert!(block.seconds_left <= 30, "{block:?}");
+    }
+
+    #[tokio::test]
+    async fn turning_dry_run_off_and_the_default_deny_off_at_once_refuses_no_client() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            access_rules: AccessRules {
+                default: DefaultAction::Deny,
+                ..Default::default()
+            },
+            ..policy_config(true, PolicyKind::Spam)
+        });
+        // A block that dry run kept from the log, so that turning dry run off
+        // logs its line.
+        controller.tally(breach(PolicyKind::Spam));
+        let decisions = collect_decisions_at_events(
+            &controller,
+            block_log::BLOCK_LOG_TARGET,
+            tracing::Level::INFO,
+            || {
+                controller
+                    .admin_reconfigure(TrafficControlReconfigParams {
+                        dry_run: Some(false),
+                        default_action: Some(DefaultAction::Limit),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            },
+        );
+        assert_eq!(decisions, [ClientAccess::Limited]);
+    }
+
+    #[tokio::test]
+    async fn turning_dry_run_on_and_the_default_deny_on_at_once_refuses_no_client() {
+        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
+        // The node warns once the default action deny is in force.
+        let decisions = collect_decisions_at_events(
+            &controller,
+            "iota_traffic_controller",
+            tracing::Level::WARN,
+            || {
+                controller
+                    .admin_reconfigure(TrafficControlReconfigParams {
+                        dry_run: Some(true),
+                        default_action: Some(DefaultAction::Deny),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            },
+        );
+        assert_eq!(decisions, [ClientAccess::Limited]);
+    }
+
+    /// Dry run goes off after the other changes of the same request, so that a
+    /// simulation checked meanwhile meets the new gas limit, not the old one.
+    #[tokio::test]
+    async fn turning_dry_run_off_and_changing_the_gas_limit_at_once_applies_the_gas_limit_first() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            simulation_gas_limit: Some(SimulationGasLimitConfig {
+                gas_per_sec: 1,
+                burst_gas: 100,
+            }),
+            ..policy_config(true, PolicyKind::Spam)
+        });
+        controller.set_max_simulation_computation(100);
+        // A block that dry run kept from the log, so that turning dry run off
+        // logs its line.
+        controller.tally(breach(PolicyKind::Spam));
+        let limits = collect_at_events(
+            &controller,
+            block_log::BLOCK_LOG_TARGET,
+            tracing::Level::INFO,
+            |controller| controller.status().simulation_gas_limit,
+            || {
+                controller
+                    .admin_reconfigure(TrafficControlReconfigParams {
+                        dry_run: Some(false),
+                        simulation_gas_per_sec: Some(1_000),
+                        simulation_burst_gas: Some(200),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            },
+        );
+        assert_eq!(
+            limits,
+            [Some(SimulationGasLimitStatus {
+                gas_per_sec: 1_000,
+                burst_gas: 200,
+            })]
+        );
+    }
+
+    /// How long [`ActAtFirstLogLine`] waits for its action.
+    const ACTION_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// At the first log line that starts with `prefix`, of any target, runs
+    /// the action on another thread, and waits up to [`ACTION_WAIT`] for it
+    /// before the line is written. Unless the node holds the action back, the
+    /// action thus comes at the point of that line. The action writes its log
+    /// lines to `log`.
+    struct ActAtFirstLogLine {
+        prefix: &'static str,
+        action: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        thread: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
+        log: CapturedLog,
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ActAtFirstLogLine {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut message = MessageField::default();
+            event.record(&mut message);
+            if !message.0.starts_with(self.prefix) {
+                return;
+            }
+            let action = self.action.lock().unwrap().take();
+            let Some(action) = action else {
+                return;
+            };
+            let log = self.log.clone();
+            let (done, wait_for_done) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let subscriber = tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_writer(log)
+                    .finish();
+                tracing::subscriber::with_default(subscriber, action);
+                let _ = done.send(());
+            });
+            let _ = wait_for_done.recv_timeout(ACTION_WAIT);
+            *self.thread.lock().unwrap() = Some(thread);
+        }
+    }
+
+    /// The `message` field of an event.
+    #[derive(Default)]
+    struct MessageField(String);
+
+    impl tracing::field::Visit for MessageField {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    /// The block log lines that `change` writes in plain text, with `action`
+    /// run as [`ActAtFirstLogLine`] runs it at the first log line that starts
+    /// with `prefix`.
+    fn block_log_lines_with_action_at_first_line(
+        prefix: &'static str,
+        action: impl FnOnce() + Send + 'static,
+        change: impl FnOnce(),
+    ) -> Vec<String> {
+        let log = CapturedLog::default();
+        let thread = Arc::default();
+        // The layer comes before the one that writes, so that it runs before
+        // the line is written.
+        let subscriber = tracing_subscriber::registry()
+            .with(ActAtFirstLogLine {
+                prefix,
+                action: std::sync::Mutex::new(Some(Box::new(action))),
+                thread: Arc::clone(&thread),
+                log: log.clone(),
+            })
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(log.clone()),
+            );
+        tracing::subscriber::with_default(subscriber, change);
+        let thread = thread.lock().unwrap().take();
+        thread.expect("a line started the action").join().unwrap();
+        log.lines()
+            .into_iter()
+            .filter(|line| line.contains("client_blocked ") || line.contains("client_unblocked "))
+            .collect()
+    }
+
+    /// Checks that the last block log line of [`CLIENT`] agrees with whether
+    /// the node blocks it, so that a firewall that acts on the lines bans the
+    /// client exactly while the node blocks it.
+    fn assert_the_last_line_agrees_with_the_blocklist(
+        controller: &TrafficController,
+        lines: &[String],
+    ) {
+        let blocked = controller
+            .blocklist(10)
+            .clients
+            .iter()
+            .any(|block| block.client == CLIENT.to_string());
+        let last_line = lines
+            .iter()
+            .rev()
+            .find(|line| {
+                line.contains(&format!("client={CLIENT} "))
+                    || line.ends_with(&format!("client={CLIENT}"))
+            })
+            .expect("a line names the client");
+        let expected = if blocked {
+            "client_blocked "
+        } else {
+            "client_unblocked "
+        };
+        assert!(
+            last_line.contains(expected),
+            "the node blocks the client: {blocked}, lines: {lines:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unblock_right_after_a_breach_logs_its_line_after_the_block_line() {
+        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
+        let unblocker = controller.clone();
+        let lines = block_log_lines_with_action_at_first_line(
+            "client_blocked ",
+            move || {
+                unblocker.unblock_client(&CLIENT.to_string()).unwrap();
+            },
+            || controller.tally(breach(PolicyKind::Spam)),
+        );
+        assert_the_last_line_agrees_with_the_blocklist(&controller, &lines);
+    }
+
+    #[tokio::test]
+    async fn an_unblock_as_dry_run_goes_off_logs_its_line_after_the_block_line() {
+        let controller = TrafficController::init_for_test(policy_config(true, PolicyKind::Spam));
+        // A block that dry run kept from the log, so that turning dry run off
+        // logs its line.
+        controller.tally(breach(PolicyKind::Spam));
+        let unblocker = controller.clone();
+        let lines = block_log_lines_with_action_at_first_line(
+            "client_blocked ",
+            move || {
+                unblocker.unblock_client(&CLIENT.to_string()).unwrap();
+            },
+            || {
+                controller
+                    .admin_reconfigure(TrafficControlReconfigParams {
+                        dry_run: Some(false),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            },
+        );
+        assert_the_last_line_agrees_with_the_blocklist(&controller, &lines);
+    }
+
+    #[tokio::test]
+    async fn an_unblock_while_a_breach_adds_its_block_drops_the_block_line() {
+        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
+        let unblocker = controller.clone();
+        // The blocklist logs this debug line while the breach adds the block,
+        // before the node logs the block line.
+        let lines = block_log_lines_with_action_at_first_line(
+            "Adding client",
+            move || {
+                unblocker.unblock_client(&CLIENT.to_string()).unwrap();
+            },
+            || controller.tally(breach(PolicyKind::Spam)),
+        );
+        assert_the_last_line_agrees_with_the_blocklist(&controller, &lines);
+    }
+
+    #[tokio::test]
+    async fn a_breach_right_after_an_unblock_logs_its_line_after_the_unblock_line() {
+        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
+        controller.tally(breach(PolicyKind::Spam));
+        let breacher = controller.clone();
+        let lines = block_log_lines_with_action_at_first_line(
+            "client_unblocked ",
+            move || breacher.tally(breach(PolicyKind::Spam)),
+            || {
+                controller.unblock_client(&CLIENT.to_string()).unwrap();
+            },
+        );
+        assert_the_last_line_agrees_with_the_blocklist(&controller, &lines);
+    }
+
+    #[tokio::test]
+    async fn the_simulation_gas_balances_list_the_lowest_first() {
+        let controller = gas_limited(false, vec![]);
+        let low = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        controller
+            .reserve_simulation_gas(Some(CLIENT), ClientAccess::Limited)
+            .unwrap()
+            .unwrap()
+            .settle(30, 1);
+        controller
+            .reserve_simulation_gas(Some(low), ClientAccess::Limited)
+            .unwrap()
+            .unwrap()
+            .settle(60, 1);
+        let balances = controller.simulation_gas_balances(1);
+        assert_eq!(balances.balances.len(), 1);
+        assert_eq!(balances.balances[0].client, "10.0.0.2");
+        assert!(
+            (40..=41).contains(&balances.balances[0].gas),
+            "{balances:?}"
+        );
+        assert_eq!(balances.omitted, 1);
+    }
+
     fn denying_by_default() -> TrafficController {
         TrafficController::init_for_test(PolicyConfig {
             access_rules: AccessRules {
@@ -1564,10 +2562,11 @@ mod tests {
     async fn an_access_rule_added_at_runtime_applies_to_the_next_check() {
         let controller = denying_by_default();
         let stranger = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
-        assert!(
+        assert_eq!(
             controller
                 .add_access_rule(AccessRuleAction::Allow, "10.0.0.0/24")
-                .unwrap()
+                .unwrap(),
+            AccessRuleAdded::AtEnd
         );
         assert!(
             controller
@@ -1686,6 +2685,13 @@ mod tests {
                 "{action} {network}"
             );
         }
+        assert_eq!(
+            controller.access_rules(),
+            access_rules(&[
+                (AccessRuleAction::Allow, "10.0.0.0/24"),
+                (AccessRuleAction::Deny, "192.0.2.7/32"),
+            ])
+        );
         assert!(controller.check(&Some(CLIENT), &None).unwrap().is_allowed());
         assert_eq!(
             controller
@@ -1698,10 +2704,14 @@ mod tests {
 
         // A network inside a network with the other action is not the same
         // network.
-        assert!(
+        assert_eq!(
             controller
                 .add_access_rule(AccessRuleAction::Deny, "10.0.0.7")
-                .unwrap()
+                .unwrap(),
+            AccessRuleAdded::Before(AccessRule {
+                action: AccessRuleAction::Allow,
+                network: "10.0.0.0/24".to_string(),
+            })
         );
     }
 
@@ -1801,12 +2811,501 @@ mod tests {
             .unwrap();
         tally_breaching(&checked_client, PolicyKind::Spam);
         assert_eq!(controller.metrics.tallies.get(), 1);
+    }
+
+    /// How many unblock lines of [`CLIENT`] `log` holds.
+    fn unblock_lines_of_the_client(log: &CapturedLog) -> usize {
+        let line = format!("client_unblocked client={CLIENT}");
+        log.lines()
+            .iter()
+            .filter(|logged| logged.ends_with(&line))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn an_allow_rule_added_for_a_blocked_client_lifts_the_block() {
+        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
+        controller.tally(breach(PolicyKind::Spam));
+        assert_eq!(controller.blocklist(10).clients.len(), 1);
+
+        let log = capture_plain(|| {
+            controller
+                .add_access_rule(AccessRuleAction::Allow, &CLIENT.to_string())
+                .unwrap();
+        });
+        assert_eq!(controller.blocklist(10), BlockedClients::default());
+        assert_eq!(unblock_lines_of_the_client(&log), 1, "{:#?}", log.lines());
+    }
+
+    #[tokio::test]
+    async fn removing_a_longer_deny_rule_inside_an_allowed_network_lifts_the_block_inside() {
+        let controller = TrafficController::init_for_test(PolicyConfig {
+            access_rules: access_rules(&[
+                (AccessRuleAction::Deny, &CLIENT.to_string()),
+                (AccessRuleAction::Allow, "10.0.0.0/24"),
+            ]),
+            ..policy_config(false, PolicyKind::Spam)
+        });
+        block_by_breach(&controller, CLIENT);
+
+        let log = capture_plain(|| {
+            controller
+                .remove_access_rule(AccessRuleAction::Deny, &CLIENT.to_string())
+                .unwrap();
+        });
+        assert_eq!(controller.blocklist(10), BlockedClients::default());
+        assert_eq!(unblock_lines_of_the_client(&log), 1, "{:#?}", log.lines());
+    }
+
+    #[tokio::test]
+    async fn an_allow_rule_added_under_dry_run_keeps_the_block_line_of_its_client_out_of_the_log() {
+        let controller = TrafficController::init_for_test(policy_config(true, PolicyKind::Spam));
+        controller.tally(breach(PolicyKind::Spam));
         controller
-            .remove_access_rule(AccessRuleAction::Allow, &CLIENT.to_string())
+            .add_access_rule(AccessRuleAction::Allow, &CLIENT.to_string())
             .unwrap();
+
+        let log = capture_plain(|| {
+            controller
+                .admin_reconfigure(TrafficControlReconfigParams {
+                    dry_run: Some(false),
+                    ..Default::default()
+                })
+                .unwrap();
+        });
+        assert_eq!(log.block_lines(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_breach_of_a_client_that_an_allow_rule_decides_for_makes_no_block() {
+        let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
+        // Checked before the rule is added, and tallied after.
+        let checked_client = controller.check(&Some(CLIENT), &None).unwrap();
+        controller
+            .add_access_rule(AccessRuleAction::Allow, &CLIENT.to_string())
+            .unwrap();
+
+        let log = capture_plain(|| tally_breaching(&checked_client, PolicyKind::Spam));
+        assert_eq!(controller.blocklist(10), BlockedClients::default());
+        assert_eq!(log.block_lines(), Vec::<String>::new());
+    }
+
+    /// A blocklist key for the tests of the block line goals, with an allow
+    /// rule that holds all of it or one part of it, and an address of each
+    /// role.
+    struct KeyRow {
+        ipv6_prefix_len: u8,
+        /// The key, as the blocklist and the block lines name it.
+        key: &'static str,
+        allow_rule: &'static str,
+        /// An address of the key that `allow_rule` does not serve, or another
+        /// address of the key when it holds the whole key.
+        neighbour: IpAddr,
+        /// An address of the key that `allow_rule` serves.
+        allowed: IpAddr,
+    }
+
+    fn address(address: &str) -> IpAddr {
+        address.parse().unwrap()
+    }
+
+    /// An IPv4 key, with its allow rule written as an IPv4-mapped address.
+    fn ipv4_key() -> KeyRow {
+        KeyRow {
+            ipv6_prefix_len: 64,
+            key: "10.0.0.1",
+            allow_rule: "::ffff:10.0.0.1",
+            neighbour: CLIENT,
+            allowed: CLIENT,
+        }
+    }
+
+    fn ipv6_key_that_an_allow_rule_serves_whole() -> KeyRow {
+        KeyRow {
+            ipv6_prefix_len: 64,
+            key: "2001:db8:1:2::/64",
+            allow_rule: "2001:db8:1::/48",
+            neighbour: address("2001:db8:1:2::5"),
+            allowed: address("2001:db8:1:2::7"),
+        }
+    }
+
+    fn ipv6_key_with_an_allowed_address_inside() -> KeyRow {
+        KeyRow {
+            ipv6_prefix_len: 64,
+            key: "2001:db8:1:2::/64",
+            allow_rule: "2001:db8:1:2::7",
+            neighbour: address("2001:db8:1:2::5"),
+            allowed: address("2001:db8:1:2::7"),
+        }
+    }
+
+    fn ipv6_56_key_with_an_allowed_60_inside() -> KeyRow {
+        KeyRow {
+            ipv6_prefix_len: 56,
+            key: "2001:db8:1::/56",
+            allow_rule: "2001:db8:1:20::/60",
+            neighbour: address("2001:db8:1:5::1"),
+            allowed: address("2001:db8:1:27::1"),
+        }
+    }
+
+    /// A controller for `row` whose spam policy blocks on every tally, with
+    /// the allow rule of the row when `with_allow_rule`.
+    fn controller_for(row: &KeyRow, dry_run: bool, with_allow_rule: bool) -> TrafficController {
+        TrafficController::init_for_test(PolicyConfig {
+            ipv6_prefix_len: row.ipv6_prefix_len,
+            access_rules: access_rules(
+                &with_allow_rule
+                    .then_some((AccessRuleAction::Allow, row.allow_rule))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            ),
+            ..policy_config(dry_run, PolicyKind::Spam)
+        })
+    }
+
+    /// A request of `client` that the node checks, and whose tally breaches
+    /// the spam policy. The node tallies no request that it refuses, nor one
+    /// that an allow rule serves.
+    fn breach_of(controller: &TrafficController, client: IpAddr) {
+        if let Ok(checked_client) = controller.check(&Some(client), &None) {
+            tally_breaching(&checked_client, PolicyKind::Spam);
+        }
+    }
+
+    /// What the goals expect for the key of a row after an event.
+    #[derive(Clone, Copy, Debug)]
+    struct Expected {
+        /// The blocklist lists the key.
+        blocked: bool,
+        /// The node refuses the neighbour, with dry run considered.
+        neighbour_refused: bool,
+        /// A firewall that acts on the block lines bans the key.
+        banned: bool,
+    }
+
+    const NOT_BLOCKED: Expected = Expected {
+        blocked: false,
+        neighbour_refused: false,
+        banned: false,
+    };
+
+    const BLOCKED_AND_BANNED: Expected = Expected {
+        blocked: true,
+        neighbour_refused: true,
+        banned: true,
+    };
+
+    /// The clients that a firewall which acts on `lines` bans: each client
+    /// whose last line is `client_blocked`.
+    fn banned_by_the_block_lines(lines: &[String]) -> BTreeSet<String> {
+        let mut banned = BTreeSet::new();
+        for line in lines {
+            if let Some((_, block)) = line.split_once("client_blocked client=") {
+                let client = block.split(' ').next().expect("the line names the client");
+                banned.insert(client.to_string());
+            } else if let Some((_, client)) = line.split_once("client_unblocked client=") {
+                banned.remove(client);
+            }
+        }
+        banned
+    }
+
+    /// Asserts the goals of the block lines for the key of `row`, after the
+    /// node wrote `lines`:
+    /// - the blocklist lists the key, and the node refuses the neighbour, as `expected` says;
+    /// - while the allow rule of the row is in force, the node serves the allowed address by it,
+    ///   also while it blocks the key;
+    /// - a firewall that acts on `lines` bans the key as `expected` says, so a ban that an earlier
+    ///   line set ends with a `client_unblocked` line;
+    /// - in every case, the firewall bans no key that the blocklist does not list, nor a key that
+    ///   the allow rule of the row holds whole while it is in force;
+    /// - the node logged no warning.
+    ///
+    /// The events of these tests change no gas balance or answer of a request
+    /// that the node serves, so this does not read them.
+    fn assert_the_block_line_goals(
+        controller: &TrafficController,
+        row: &KeyRow,
+        lines: &[String],
+        expected: Expected,
+    ) {
+        let context = format!("{}, {expected:?}, lines: {lines:#?}", row.key);
+        let blocked = controller
+            .blocklist(100)
+            .clients
+            .into_iter()
+            .map(|block| block.client)
+            .collect::<BTreeSet<_>>();
+        let banned = banned_by_the_block_lines(lines);
+        let allow_rule = parse_access_rule(row.allow_rule).unwrap();
+        let allow_rule_in_force = controller.access_rules().rules.contains(&AccessRule {
+            action: AccessRuleAction::Allow,
+            network: allow_rule.to_string(),
+        });
+        let key = row
+            .key
+            .parse::<IpNet>()
+            .unwrap_or_else(|_| IpNet::from(address(row.key)));
+
+        assert_eq!(blocked.contains(row.key), expected.blocked, "{context}");
         assert_eq!(
-            controller.check(&Some(CLIENT), &None).unwrap_err(),
-            ClientRefused
+            controller.check(&Some(row.neighbour), &None).is_err(),
+            expected.neighbour_refused,
+            "{context}"
         );
+        if allow_rule_in_force {
+            assert!(
+                controller
+                    .check(&Some(row.allowed), &None)
+                    .is_ok_and(|client| client.is_allowed()),
+                "{context}"
+            );
+            assert!(
+                !(allow_rule.contains(&key) && banned.contains(row.key)),
+                "a firewall bans a key that an allow rule serves whole: {context}"
+            );
+        }
+        assert_eq!(banned.contains(row.key), expected.banned, "{context}");
+        assert!(
+            banned.is_subset(&blocked),
+            "a firewall bans a client that the node does not block: {context}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains(" WARN ")),
+            "{context}"
+        );
+    }
+
+    /// How many `client_unblocked` lines of `key` `lines` holds.
+    fn unblock_lines_of(key: &str, lines: &[String]) -> usize {
+        let line = format!("client_unblocked client={key}");
+        lines
+            .iter()
+            .filter(|logged| logged.ends_with(&line))
+            .count()
+    }
+
+    /// The address that breaches a policy decides: a breach blocks the whole
+    /// key, with its block line, unless an allow rule decides for that
+    /// address. An allow rule for another address of the key does not count.
+    /// The address is checked before the allow rule goes in and tallied
+    /// after, so the decision is the one at the tally. Under dry run, the
+    /// block gets its line when dry run goes off.
+    #[tokio::test]
+    async fn a_breach_blocks_the_key_unless_an_allow_rule_decides_for_the_breaching_address() {
+        let rows = [
+            (ipv4_key(), CLIENT, NOT_BLOCKED),
+            (
+                ipv6_key_that_an_allow_rule_serves_whole(),
+                address("2001:db8:1:2::5"),
+                NOT_BLOCKED,
+            ),
+            (
+                ipv6_key_with_an_allowed_address_inside(),
+                address("2001:db8:1:2::5"),
+                BLOCKED_AND_BANNED,
+            ),
+            (
+                ipv6_key_with_an_allowed_address_inside(),
+                address("2001:db8:1:2::7"),
+                NOT_BLOCKED,
+            ),
+            (
+                ipv6_56_key_with_an_allowed_60_inside(),
+                address("2001:db8:1:5::1"),
+                BLOCKED_AND_BANNED,
+            ),
+            (
+                ipv6_56_key_with_an_allowed_60_inside(),
+                address("2001:db8:1:27::1"),
+                NOT_BLOCKED,
+            ),
+        ];
+        for (row, breaching, expected) in rows {
+            for dry_run in [false, true] {
+                let context = format!("{breaching}, dry run {dry_run}");
+                let controller = controller_for(&row, dry_run, false);
+                let checked_client = controller.check(&Some(breaching), &None).unwrap();
+                let log = CapturedLog::default();
+                capture_plain_into(&log, || {
+                    controller
+                        .add_access_rule(AccessRuleAction::Allow, row.allow_rule)
+                        .unwrap();
+                    tally_breaching(&checked_client, PolicyKind::Spam);
+                });
+                assert_eq!(controller.metrics.tallies.get(), 1, "{context}");
+                if dry_run {
+                    let under_dry_run = Expected {
+                        neighbour_refused: false,
+                        banned: false,
+                        ..expected
+                    };
+                    assert_the_block_line_goals(&controller, &row, &log.lines(), under_dry_run);
+                    capture_plain_into(&log, || set_dry_run(&controller, false));
+                }
+                assert_the_block_line_goals(&controller, &row, &log.lines(), expected);
+            }
+        }
+    }
+
+    /// A rule change lifts the block of a key that an allow rule decides for
+    /// as a whole, so a breach makes no such block either: also one of an
+    /// address that a deny rule before it decides for, checked before the rules
+    /// go in and tallied after.
+    #[tokio::test]
+    async fn a_breach_makes_no_block_of_a_key_that_an_allow_rule_decides_for_as_a_whole() {
+        let row = KeyRow {
+            ipv6_prefix_len: 64,
+            key: "2001:db8:1:2::/64",
+            allow_rule: "2001:db8:1:2::/64",
+            neighbour: address("2001:db8:1:2::9"),
+            allowed: address("2001:db8:1:2::9"),
+        };
+        let breaching = address("2001:db8:1:2::5");
+        for dry_run in [false, true] {
+            let context = format!("dry run {dry_run}");
+            let controller = controller_for(&row, dry_run, false);
+            let checked_client = controller.check(&Some(breaching), &None).unwrap();
+            let log = CapturedLog::default();
+            capture_plain_into(&log, || {
+                controller
+                    .add_access_rule(AccessRuleAction::Allow, row.allow_rule)
+                    .unwrap();
+                controller
+                    .add_access_rule(AccessRuleAction::Deny, "2001:db8:1:2::5")
+                    .unwrap();
+                tally_breaching(&checked_client, PolicyKind::Spam);
+            });
+            assert_eq!(controller.metrics.tallies.get(), 1, "{context}");
+            // Also under dry run: dry run going off would drop such a block.
+            assert_the_block_line_goals(&controller, &row, &log.lines(), NOT_BLOCKED);
+            if dry_run {
+                capture_plain_into(&log, || set_dry_run(&controller, false));
+            }
+            assert_the_block_line_goals(&controller, &row, &log.lines(), NOT_BLOCKED);
+            assert!(
+                controller.check(&Some(breaching), &None).is_err(),
+                "the deny rule refuses the address, {context}"
+            );
+        }
+    }
+
+    /// A rule change lifts a block only where an allow rule then decides for
+    /// the whole key: an allow rule that holds the key lifts the block and
+    /// its ban with one `client_unblocked` line, while an allow rule for part
+    /// of the key leaves both. A block under dry run that the rule leaves gets
+    /// its line when dry run goes off. A later rule change changes neither.
+    #[tokio::test]
+    async fn an_allow_rule_lifts_a_block_only_when_it_decides_for_the_whole_key() {
+        for (row, lifted) in [
+            (ipv4_key(), true),
+            (ipv6_key_that_an_allow_rule_serves_whole(), true),
+            (ipv6_key_with_an_allowed_address_inside(), false),
+            (ipv6_56_key_with_an_allowed_60_inside(), false),
+        ] {
+            for dry_run in [false, true] {
+                let context = format!("{}, dry run {dry_run}", row.key);
+                let controller = controller_for(&row, dry_run, false);
+                let log = CapturedLog::default();
+                capture_plain_into(&log, || breach_of(&controller, row.neighbour));
+                let blocked = Expected {
+                    neighbour_refused: !dry_run,
+                    banned: !dry_run,
+                    ..BLOCKED_AND_BANNED
+                };
+                assert_the_block_line_goals(&controller, &row, &log.lines(), blocked);
+
+                capture_plain_into(&log, || {
+                    controller
+                        .add_access_rule(AccessRuleAction::Allow, row.allow_rule)
+                        .unwrap();
+                });
+                let after_the_rule = if lifted { NOT_BLOCKED } else { blocked };
+                assert_the_block_line_goals(&controller, &row, &log.lines(), after_the_rule);
+
+                if dry_run {
+                    capture_plain_into(&log, || set_dry_run(&controller, false));
+                }
+                capture_plain_into(&log, || {
+                    controller
+                        .add_access_rule(AccessRuleAction::Deny, "192.0.2.1")
+                        .unwrap();
+                });
+                let expected = if lifted {
+                    NOT_BLOCKED
+                } else {
+                    BLOCKED_AND_BANNED
+                };
+                assert_the_block_line_goals(&controller, &row, &log.lines(), expected);
+                assert_eq!(
+                    unblock_lines_of(row.key, &log.lines()),
+                    usize::from(lifted && !dry_run),
+                    "{context}: {:#?}",
+                    log.lines()
+                );
+            }
+        }
+    }
+
+    /// The first rule that holds the whole key decides for it, whatever rules
+    /// sit inside the key or hold the allow rule. A deny rule inside the key
+    /// that comes before the allow rule, and a wider deny rule that the allow
+    /// rule is put before, both leave the allow rule as the rule that decides
+    /// for the key, so the block is lifted.
+    #[tokio::test]
+    async fn an_allow_rule_lifts_a_block_whatever_deny_rules_are_inside_the_key_or_hold_the_rule() {
+        for (denied_before, dry_run) in [
+            ("2001:db8:1:2::9", false),
+            ("2001:db8:1:2::9", true),
+            ("2001:db8::/32", false),
+            ("2001:db8::/32", true),
+        ] {
+            let row = ipv6_key_that_an_allow_rule_serves_whole();
+            let context = format!("deny {denied_before}, dry run {dry_run}");
+            let controller = controller_for(&row, dry_run, false);
+            let log = CapturedLog::default();
+            capture_plain_into(&log, || breach_of(&controller, row.neighbour));
+            let blocked = Expected {
+                neighbour_refused: !dry_run,
+                banned: !dry_run,
+                ..BLOCKED_AND_BANNED
+            };
+            assert_the_block_line_goals(&controller, &row, &log.lines(), blocked);
+
+            capture_plain_into(&log, || {
+                controller
+                    .add_access_rule(AccessRuleAction::Deny, denied_before)
+                    .unwrap();
+            });
+            assert_the_block_line_goals(&controller, &row, &log.lines(), blocked);
+
+            capture_plain_into(&log, || {
+                controller
+                    .add_access_rule(AccessRuleAction::Allow, row.allow_rule)
+                    .unwrap();
+            });
+            assert_the_block_line_goals(&controller, &row, &log.lines(), NOT_BLOCKED);
+            assert_eq!(
+                unblock_lines_of(row.key, &log.lines()),
+                usize::from(!dry_run),
+                "{context}: {:#?}",
+                log.lines()
+            );
+            assert_eq!(
+                controller
+                    .access_rules()
+                    .rules
+                    .last()
+                    .map(|rule| rule.action),
+                Some(if denied_before.contains('/') {
+                    AccessRuleAction::Deny
+                } else {
+                    AccessRuleAction::Allow
+                }),
+                "{context}"
+            );
+        }
     }
 }

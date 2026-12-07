@@ -61,7 +61,8 @@ pub enum ClientIdSource {
     XForwardedFor(usize),
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrafficControlReconfigParams {
     pub error_threshold: Option<u64>,
     pub spam_threshold: Option<u64>,
@@ -77,7 +78,19 @@ pub struct TrafficControlReconfigParams {
     /// In an answer, the `burst-gas` in force: the computation limit of one
     /// transaction when the configured value is lower.
     pub simulation_burst_gas: Option<u64>,
+    /// Sets the default action of the access rules. Outside dry run, `deny`
+    /// refuses every client that no allow rule names. On a validator this also
+    /// refuses the other nodes that send it requests.
+    pub default_action: Option<DefaultAction>,
 }
+
+/// What the default action `deny`, set at runtime, refuses. The admin API
+/// answer and the node log give it.
+pub const DEFAULT_DENY_WARNING: &str = "Outside dry run, the default action deny refuses every \
+    client that no allow rule names. On a validator this also refuses the other nodes that send \
+    it requests. With `client-id-source: socket-addr`, add allow rules for them first. With \
+    `x-forwarded-for`, allow rules cannot admit them: their requests carry no x-forwarded-for \
+    header, so the node resolves no client to match.";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Weight(f32);
@@ -202,6 +215,93 @@ pub enum PolicyType {
     TestPanicOnInvocation,
 }
 
+/// Why the node refuses a client on its blocklist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlockReason {
+    /// The client exceeded the limit of the spam policy.
+    Spam,
+    /// The client exceeded the limit of the error policy.
+    Error,
+    /// A reason that a later version of the node gives, which this version
+    /// does not know. The node never gives it.
+    #[serde(other)]
+    Unknown,
+}
+
+impl std::fmt::Display for BlockReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Spam => "spam",
+            Self::Error => "error",
+            Self::Unknown => "unknown",
+        })
+    }
+}
+
+/// The traffic control settings in force, as the admin API reports them.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TrafficControlStatus {
+    pub error_threshold: Option<u64>,
+    pub spam_threshold: Option<u64>,
+    pub dry_run: bool,
+    pub connection_blocklist_ttl_sec: u64,
+    pub proxy_blocklist_ttl_sec: u64,
+    pub default_action: DefaultAction,
+    pub allow_rules: usize,
+    pub deny_rules: usize,
+    /// The clients with a block in force, as direct clients, as clients that
+    /// reached the node through a fullnode, or as both.
+    pub blocked_clients: usize,
+    pub simulation_gas_limit: Option<SimulationGasLimitStatus>,
+}
+
+/// The simulation gas limit in force, as the admin API reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SimulationGasLimitStatus {
+    /// How much gas a client's balance refills by each second.
+    pub gas_per_sec: u64,
+    /// The largest balance a client can save up: the computation limit of one
+    /// transaction when the configured `burst-gas` is lower.
+    pub burst_gas: u64,
+}
+
+/// A client on the blocklist. `client` is an IP address, or an IPv6 prefix
+/// such as `2001:db8:1:2::/64`, as the block log line names it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct BlockedClient {
+    pub client: String,
+    /// Whether the client reached the node through a fullnode.
+    pub proxied: bool,
+    pub reason: BlockReason,
+    pub seconds_left: u64,
+}
+
+/// Part of the blocklist: `omitted` clients were left out to keep the list
+/// within its limit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct BlockedClients {
+    pub clients: Vec<BlockedClient>,
+    pub omitted: usize,
+}
+
+/// The simulation gas balance of a client that has not got all of its
+/// `burst-gas`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ClientGasBalance {
+    pub client: String,
+    pub gas: u64,
+}
+
+/// The clients with the lowest simulation gas balances, lowest first.
+/// `omitted` clients were left out to keep the list within its limit. A
+/// client with a full balance is not listed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SimulationGasBalances {
+    pub balances: Vec<ClientGasBalance>,
+    pub omitted: usize,
+}
+
 /// The gas each client may spend on simulations, which run transactions for
 /// free: gRPC `SimulateTransactions` and `ViewFunctionCalls`, and JSON-RPC
 /// `iota_dryRunTransactionBlock`, `iota_devInspectTransactionBlock` and
@@ -249,6 +349,18 @@ pub struct AccessRule {
     pub action: AccessRuleAction,
     /// An IP address, or a network in CIDR notation such as `198.51.100.0/24`.
     pub network: String,
+}
+
+/// Where the node put an access rule that an operator added.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccessRuleAdded {
+    /// The rules held the rule already, and nothing changed.
+    AlreadyHeld,
+    /// The node put the rule directly before the first rule that holds its
+    /// network, which is this rule, in its canonical form.
+    Before(AccessRule),
+    /// No rule holds the network of the rule, so the node put it at the end.
+    AtEnd,
 }
 
 /// What the node does with a client that no access rule names and the
@@ -688,5 +800,70 @@ mod tests {
         let config: super::FreqThresholdConfig =
             serde_json::from_str(r#"{"window-size-secs": 7}"#).unwrap();
         assert_eq!(config.burst_secs, 7);
+    }
+
+    /// A blocklist answer of a later node can hold a reason that this version
+    /// does not know. It still reads, and the reason shows as `unknown`.
+    #[test]
+    fn a_blocklist_with_a_reason_of_a_later_version_reads() {
+        let blocklist: super::BlockedClients = serde_json::from_str(
+            r#"{"clients": [
+                {"client": "203.0.113.9", "proxied": false, "reason": "spam", "seconds_left": 60},
+                {"client": "203.0.113.10", "proxied": false, "reason": "a-later-reason", "seconds_left": 30}
+            ], "omitted": 0}"#,
+        )
+        .unwrap();
+        let reasons = blocklist
+            .clients
+            .iter()
+            .map(|block| block.reason)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reasons,
+            [super::BlockReason::Spam, super::BlockReason::Unknown]
+        );
+        assert_eq!(super::BlockReason::Unknown.to_string(), "unknown");
+    }
+
+    #[test]
+    fn a_config_with_every_key_loads() {
+        let config: super::PolicyConfig = serde_json::from_str(
+            r#"{
+                "client-id-source": "socket-addr",
+                "connection-blocklist-ttl-sec": 60,
+                "proxy-blocklist-ttl-sec": 60,
+                "spam-policy-type": {"freq-threshold": {
+                    "client-threshold": 100,
+                    "proxied-client-threshold": 10,
+                    "burst-secs": 30
+                }},
+                "error-policy-type": "NoOp",
+                "spam-sample-rate": 0.2,
+                "dry-run": false,
+                "allow-list": null,
+                "access-rules": {
+                    "rules": [{"action": "allow", "network": "10.0.0.1"}],
+                    "default": "limit"
+                },
+                "ipv6-prefix-len": 64,
+                "simulation-gas-limit": {"gas-per-sec": 1000000, "burst-gas": 20000000}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.access_rules.rules,
+            [super::AccessRule {
+                action: super::AccessRuleAction::Allow,
+                network: "10.0.0.1".to_string(),
+            }]
+        );
+        assert_eq!(config.ipv6_prefix_len, 64);
+        assert_eq!(
+            config.simulation_gas_limit,
+            Some(super::SimulationGasLimitConfig {
+                gas_per_sec: 1_000_000,
+                burst_gas: 20_000_000,
+            })
+        );
     }
 }

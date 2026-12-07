@@ -7369,6 +7369,7 @@ dependencies = [
  "rustc_version_runtime",
  "rustls",
  "serde",
+ "serde_json",
  "serde_yaml",
  "tap",
  "telemetry-subscribers",
@@ -7378,6 +7379,7 @@ dependencies = [
  "tonic-health",
  "tower 0.4.13",
  "tracing",
+ "tracing-subscriber",
  "typed-store",
  "url",
 ]
