@@ -349,6 +349,21 @@ impl HeaderSynchronizerHandle {
             .take(self.context.parameters.max_headers_per_header_sync_fetch)
             .collect();
 
+        // We don't block if the corresponding peer task is saturated - but we
+        // rather drop the request. That's ok as the periodic synchronization task
+        // will handle any still missing blocks in next run. The slot is reserved
+        // before locking, so refs are never locked for a full queue while another
+        // peer could fetch them.
+        let permit = self
+            .fetch_block_senders
+            .get(&peer_index)
+            .expect("Fatal error, sender should be present")
+            .try_reserve()
+            .map_err(|err| match err {
+                TrySendError::Full(()) => ConsensusError::SynchronizerSaturated(peer_index),
+                TrySendError::Closed(()) => ConsensusError::Shutdown,
+            })?;
+
         let Some(blocks_guard) = self.inflight_block_headers_map.lock_headers(
             missing_block_refs,
             peer_index,
@@ -356,18 +371,8 @@ impl HeaderSynchronizerHandle {
         ) else {
             return Ok(());
         };
-
-        // We don't block if the corresponding peer task is saturated - but we
-        // rather drop the request. That's ok as the periodic synchronization task
-        // will handle any still missing blocks in next run.
-        self.fetch_block_senders
-            .get(&peer_index)
-            .expect("Fatal error, sender should be present")
-            .try_send((blocks_guard, Instant::now()))
-            .map_err(|err| match err {
-                TrySendError::Full(_) => ConsensusError::SynchronizerSaturated(peer_index),
-                TrySendError::Closed(_) => ConsensusError::Shutdown,
-            })
+        permit.send((blocks_guard, Instant::now()));
+        Ok(())
     }
 
     pub(crate) fn clear_verified_headers_cache(&self) {
