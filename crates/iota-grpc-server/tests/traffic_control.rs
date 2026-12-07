@@ -53,7 +53,8 @@ use iota_grpc_types::{
 use iota_traffic_controller::TrafficController;
 use iota_types::{
     traffic_control::{
-        AccessRules, ClientIdSource, DefaultAction, PolicyConfig, PolicyType, Weight,
+        AccessRule, AccessRuleAction, AccessRules, ClientIdSource, DefaultAction, PolicyConfig,
+        PolicyType, Weight,
     },
     transaction_executor::TransactionExecutor,
 };
@@ -969,7 +970,10 @@ async fn the_default_deny_refuses_an_unidentified_request_over_grpc() {
         PolicyConfig {
             client_id_source: ClientIdSource::XForwardedFor(1),
             access_rules: AccessRules {
-                allow: vec![LISTED.to_string()],
+                rules: vec![AccessRule {
+                    action: AccessRuleAction::Allow,
+                    network: LISTED.to_string(),
+                }],
                 default: DefaultAction::Deny,
                 ..Default::default()
             },

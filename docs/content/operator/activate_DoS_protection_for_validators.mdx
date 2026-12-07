@@ -47,8 +47,11 @@ policy-config:
   # every other client. See "Access Rules" below. Omit the field to rate limit
   # every client.
   access-rules:
-    allow: ["203.0.113.7", "198.51.100.0/24"]  # Never counted or blocked
-    deny: ["192.0.2.0/24"]  # Refused unless a longer allow rule matches
+    rules:  # The first rule that matches the client decides
+      - action: allow  # Never counted or blocked
+        network: "203.0.113.7"
+      - action: deny  # Refused
+        network: "192.0.2.0/24"
     default: limit  # or deny: refuse every client that no allow rule names
   
   # How long to block direct client IPs (in seconds)
@@ -80,9 +83,9 @@ The `burst-secs` key had the name `window-size-secs` before. The node continues 
 
 The node decides each request in this order:
 
-1. **The access rules**: of the `allow` and `deny` rules that match the client, the rule with the longest prefix decides.
-   - With an `allow` rule the node serves the request. No policy counts the client, and no policy blocks it. Use this for trusted clients, such as your own services or a partner's.
-   - With a `deny` rule the node refuses the request.
+1. **The access rules**: the first rule in `rules` that matches the client decides.
+   - With the action `allow` the node serves the request. No policy counts the client, and no policy blocks it. Use this for trusted clients, such as your own services or a partner's.
+   - With the action `deny` the node refuses the request.
 2. **The blocklist**: when no rule matches, the node refuses a client that the spam or error policy blocked, until its block expires.
 3. **`default`**: with `limit` the node serves the request and the policies count it; with `deny` the node refuses it.
 
@@ -91,15 +94,32 @@ A rule is an IP address or a network in CIDR notation, and matches the full addr
 | Setup | Rules |
 | --- | --- |
 | Rate limit every client | no rules, `default: limit` (the default) |
-| Serve only some clients | `allow` rules, `default: deny` |
-| Rate limit every client except trusted ones | `allow` rules, `default: limit` |
+| Serve only some clients | rules with the action `allow`, `default: deny` |
+| Rate limit every client except trusted ones | rules with the action `allow`, `default: limit` |
 
-The more specific rule wins, whichever list holds it:
+A narrower network comes before a wider network that holds it:
 
-- With `allow: ["198.51.100.0/24"]` and `deny: ["198.51.100.7"]`, the node refuses `198.51.100.7` and serves the rest of the network.
-- With `deny: ["192.0.2.0/24"]` and `allow: ["192.0.2.7"]`, the node serves `192.0.2.7` and refuses the rest of the network.
+- With `deny: 198.51.100.7` before `allow: 198.51.100.0/24`, the node refuses `198.51.100.7` and serves the rest of the network.
+- With `allow: 192.0.2.7` before `deny: 192.0.2.0/24`, the node serves `192.0.2.7` and refuses the rest of the network.
 
-A network cannot be both an `allow` rule and a `deny` rule. The node compares rules in their canonical form, so `10.0.0.1`, `10.0.0.1/32` and `::ffff:10.0.0.1` are the same rule. A configuration with the same network in both lists makes the node refuse to start, with the error `Invalid traffic control config: <network> is both an allow rule and a deny rule`.
+```yaml
+policy-config:
+  access-rules:
+    rules:
+      - action: deny
+        network: "198.51.100.7"
+      - action: allow
+        network: "198.51.100.0/24"
+```
+
+The node compares rules in their canonical form, so `10.0.0.1`, `10.0.0.1/32` and `::ffff:10.0.0.1` are the same network. The node refuses to start when `rules` holds a rule that can never match:
+
+- The same network twice, with the same or the other action. The error is `Invalid traffic control config: access-rules.rules holds <network> twice: <rule> and <rule>. Remove one of them`.
+- A rule after a rule that holds all of its addresses. The first rule always decides for them, so the second rule decides for none. The error is `Invalid traffic control config: the rule <rule> in access-rules.rules can never match: the rule <rule> before it holds all of its addresses. Move it before <rule> so that it decides for its addresses, or remove it`.
+
+A rule that several earlier rules hold only together, such as a `/24` after its two `/25` halves, is not an error.
+
+An unknown key inside `access-rules` makes the node refuse to start, because a misspelled `rules` would drop every rule. A key that `policy-config` does not know elsewhere has no effect.
 
 A deny rule refuses the request in the node only. The spam and error policies then no longer count the client, so the node logs no `client_blocked` line for it, and a host firewall that acts on these lines no longer bans it. To keep an attacking network out at the host, add the network to the host firewall.
 
@@ -109,12 +129,16 @@ The policies count an IPv6 client by the first `ipv6-prefix-len` bits of its add
 
 With `client-id-source: x-forwarded-for` the rules match the client that the header names. An allow rule then holds only if clients can reach the node through your proxy alone. A client that reaches the node port directly writes the whole header, and can name an allowed address. The node logs a warning at startup for allow rules with `x-forwarded-for`. It also logs a warning for `default: deny` with `x-forwarded-for`. Under that setting the node refuses every request without the header, because no allow rule can match it. On a validator these are all the requests of the other nodes.
 
-The `allow-list` field is no longer accepted. A node whose configuration sets it to a list refuses to start. Use `allow` rules with `default: deny` instead:
+The `allow-list` field is no longer accepted. A node whose configuration sets it to a list refuses to start. Use rules with the action `allow` and `default: deny` instead:
 
 ```yaml
 policy-config:
   access-rules:
-    allow: ["10.0.0.1", "10.0.0.2"]
+    rules:
+      - action: allow
+        network: "10.0.0.1"
+      - action: allow
+        network: "10.0.0.2"
     default: deny
 ```
 

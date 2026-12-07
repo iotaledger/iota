@@ -302,7 +302,9 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     use futures::FutureExt;
-    use iota_types::traffic_control::{AccessRuleList, AccessRules, PolicyConfig, PolicyType};
+    use iota_types::traffic_control::{
+        AccessRule, AccessRuleAction, AccessRules, PolicyConfig, PolicyType,
+    };
     use tower::ServiceExt;
 
     use super::*;
@@ -349,9 +351,9 @@ mod tests {
             drop(service.oneshot(request).now_or_never());
             // An allow rule serves a blocked client too, so drop the rules to
             // see whether the client was blocked.
-            for rule in &access_rules.allow {
+            for rule in &access_rules.rules {
                 traffic_controller
-                    .remove_access_rule(AccessRuleList::Allow, rule)
+                    .remove_access_rule(rule.action, &rule.network)
                     .unwrap();
             }
             // Charged at least `threshold` times.
@@ -379,7 +381,10 @@ mod tests {
     #[tokio::test]
     async fn a_request_from_an_allowed_client_is_not_charged() {
         let access_rules = AccessRules {
-            allow: vec![CLIENT.ip().to_string()],
+            rules: vec![AccessRule {
+                action: AccessRuleAction::Allow,
+                network: CLIENT.ip().to_string(),
+            }],
             ..Default::default()
         };
         for handler in [Handler::Answers, Handler::NeverAnswers, Handler::Fails] {

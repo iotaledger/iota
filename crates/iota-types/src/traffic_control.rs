@@ -193,12 +193,32 @@ pub enum PolicyType {
     TestPanicOnInvocation,
 }
 
-/// One of the two lists of access rules.
+/// What an access rule does with the clients it matches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum AccessRuleList {
+pub enum AccessRuleAction {
+    /// Serve the client, and let no policy count or block it.
     Allow,
+    /// Refuse the client.
     Deny,
+}
+
+impl std::fmt::Display for AccessRuleAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+        })
+    }
+}
+
+/// One access rule: what to do with the clients of a network.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct AccessRule {
+    pub action: AccessRuleAction,
+    /// An IP address, or a network in CIDR notation such as `198.51.100.0/24`.
+    pub network: String,
 }
 
 /// What the node does with a client that no access rule names and the
@@ -215,9 +235,9 @@ pub enum DefaultAction {
 
 /// The access rules of a node. The node decides for a client in this order:
 ///
-/// 1. The rules: of the `allow` and `deny` rules that match the client, the rule with the longest
-///    prefix decides. With an `allow` rule the node serves the client, and no policy counts or
-///    blocks it. With a `deny` rule the node refuses the client.
+/// 1. The rules: the first rule in `rules` that matches the client decides. With the action `allow`
+///    the node serves the client, and no policy counts or blocks it. With the action `deny` the
+///    node refuses the client.
 /// 2. The blocklist: when no rule matches, the node refuses a client that a policy blocked, until
 ///    the block expires.
 /// 3. `default`: what the node does with every other client.
@@ -228,30 +248,31 @@ pub enum DefaultAction {
 /// matches an IPv4 client by its IPv4 address, also when the client connects
 /// as an IPv4-mapped IPv6 address. IPv4 rules match such a client, and IPv6
 /// rules do not. The one exception is an IPv4-mapped rule of `/96` or longer,
-/// which the node reads as the IPv4 rule. A network cannot be in both lists:
-/// the node does not start with such a config. Under dry run the node serves
-/// the clients that a deny rule, the blocklist or the default `deny` refuse,
-/// and counts them.
+/// which the node reads as the IPv4 rule. Under dry run the node serves the
+/// clients that a deny rule, the blocklist or the default `deny` refuse, and
+/// counts them.
 ///
-/// A network with host bits set, such as `198.51.100.7/24`, stops the node,
-/// because it can mean the network or the address.
+/// The node does not start with a list that holds the same network twice, or
+/// that holds a rule after a rule that matches all of its addresses, because
+/// such a rule can never decide. So a narrower network comes before a wider
+/// network that holds it. A network with host bits set, such as
+/// `198.51.100.7/24`, stops the node too, because it can mean the network or
+/// the address.
 ///
 /// ```yaml
 /// access-rules:
-///   allow:
-///     - 203.0.113.7
-///     - 198.51.100.0/24
-///   deny:
-///     - 192.0.2.0/24
+///   rules:
+///     - action: allow
+///       network: "203.0.113.7"
+///     - action: deny
+///       network: "192.0.2.0/24"
 ///   default: limit
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct AccessRules {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allow: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub deny: Vec<String>,
+    pub rules: Vec<AccessRule>,
     #[serde(default)]
     pub default: DefaultAction,
 }
@@ -265,8 +286,8 @@ impl AccessRules {
 
 /// The error a config that sets `allow-list` fails to load with.
 const ALLOW_LIST_REMOVED: &str = "`allow-list` is no longer supported. To serve only the \
-    listed clients, use `access-rules` instead:\n\n  access-rules:\n    allow:\n      \
-    - <IP address or CIDR network>\n    default: deny";
+    listed clients, use `access-rules` instead:\n\n  access-rules:\n    rules:\n      \
+    - action: allow\n        network: <IP address or CIDR network>\n    default: deny";
 
 /// Accepts `allow-list` only when it is `null`, which older versions wrote
 /// for a config without an allowlist.
@@ -420,6 +441,13 @@ mod tests {
         );
         assert!(error.contains("access-rules"), "{error}");
         assert!(error.contains("default: deny"), "{error}");
+        assert!(
+            error.contains(
+                "  access-rules:\n    rules:\n      - action: allow\n        network: <IP \
+                 address or CIDR network>\n    default: deny"
+            ),
+            "{error}"
+        );
     }
 
     /// Older versions wrote `allow-list: null` for every config without an
@@ -431,6 +459,8 @@ mod tests {
         assert!(config.access_rules.is_default());
     }
 
+    /// Unlike any other key of `policy-config`, an unknown key of
+    /// `access-rules` stops the node: a misspelled `rules` would drop every rule.
     #[test]
     fn an_unknown_access_rules_key_fails_to_load() {
         let error = serde_json::from_str::<super::PolicyConfig>(
@@ -441,23 +471,87 @@ mod tests {
         assert!(error.contains("unknown field `default-action`"), "{error}");
     }
 
+    fn rule(action: super::AccessRuleAction, network: &str) -> super::AccessRule {
+        super::AccessRule {
+            action,
+            network: network.to_string(),
+        }
+    }
+
     #[test]
-    fn access_rules_parse_with_a_default_of_limit() {
-        let config: super::PolicyConfig =
-            serde_json::from_str(r#"{"access-rules": {"allow": ["198.51.100.0/24"]}}"#).unwrap();
-        assert_eq!(config.access_rules.allow, ["198.51.100.0/24"]);
+    fn access_rules_parse_in_order_with_a_default_of_limit() {
+        use super::AccessRuleAction::{Allow, Deny};
+        let config: super::PolicyConfig = serde_json::from_str(
+            r#"{"access-rules": {"rules": [
+                {"action": "deny", "network": "198.51.100.7"},
+                {"action": "allow", "network": "198.51.100.0/24"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.access_rules.rules,
+            [rule(Deny, "198.51.100.7"), rule(Allow, "198.51.100.0/24")]
+        );
         assert_eq!(config.access_rules.default, super::DefaultAction::Limit);
 
         let config: super::PolicyConfig =
             serde_json::from_str(r#"{"access-rules": {"default": "deny"}}"#).unwrap();
         assert_eq!(config.access_rules.default, super::DefaultAction::Deny);
+        assert!(config.access_rules.rules.is_empty());
     }
 
     #[test]
-    fn deny_rules_load_by_their_config_name() {
-        let config: super::PolicyConfig =
-            serde_json::from_str(r#"{"access-rules": {"deny": ["192.0.2.0/24"]}}"#).unwrap();
-        assert_eq!(config.access_rules.deny, ["192.0.2.0/24"]);
+    fn access_rules_are_saved_in_the_order_they_are_held() {
+        use super::AccessRuleAction::{Allow, Deny};
+        let access_rules = super::AccessRules {
+            rules: vec![
+                rule(Allow, "192.0.2.7"),
+                rule(Deny, "192.0.2.0/24"),
+                rule(Allow, "10.0.0.0/8"),
+            ],
+            default: super::DefaultAction::Deny,
+        };
+        let saved = serde_json::to_string(&access_rules).unwrap();
+        assert_eq!(
+            saved,
+            r#"{"rules":[{"action":"allow","network":"192.0.2.7"},{"action":"deny","network":"192.0.2.0/24"},{"action":"allow","network":"10.0.0.0/8"}],"default":"deny"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<super::AccessRules>(&saved).unwrap(),
+            access_rules
+        );
+    }
+
+    /// A rule needs both keys, and the action must be one the node knows.
+    #[test]
+    fn a_rule_without_an_action_or_a_network_or_with_another_action_fails_to_load() {
+        for (rule, error) in [
+            (r#"{"network": "10.0.0.1"}"#, "missing field `action`"),
+            (r#"{"action": "allow"}"#, "missing field `network`"),
+            (
+                r#"{"action": "alow", "network": "10.0.0.1"}"#,
+                "unknown variant `alow`, expected `allow` or `deny`",
+            ),
+        ] {
+            let error_text = serde_json::from_str::<super::PolicyConfig>(&format!(
+                r#"{{"access-rules": {{"rules": [{rule}]}}}}"#
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(error_text.contains(error), "{rule}: {error_text}");
+        }
+    }
+
+    /// The two lists of an earlier form are a key that the node does not know.
+    #[test]
+    fn the_two_lists_of_an_earlier_form_fail_to_load() {
+        for key in ["allow", "deny"] {
+            let error = serde_json::from_str::<super::PolicyConfig>(&format!(
+                r#"{{"access-rules": {{"{key}": ["198.51.100.0/24"]}}}}"#
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(&format!("unknown field `{key}`")), "{error}");
+        }
     }
 
     /// A key that `policy-config` does not know loads and changes nothing,

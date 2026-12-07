@@ -275,7 +275,7 @@ mod tests {
     };
     use iota_traffic_controller::TrafficController;
     use iota_types::traffic_control::{
-        AccessRuleList, AccessRules, ClientIdSource, PolicyConfig, PolicyType, Weight,
+        AccessRule, AccessRuleAction, AccessRules, ClientIdSource, PolicyConfig, PolicyType, Weight,
     };
     use jsonrpsee::{Extensions, core::server::Methods, types::ErrorCode};
     use tower::ServiceExt;
@@ -372,7 +372,10 @@ mod tests {
             PolicyType::TestNConnIP(1),
             PolicyType::TestNConnIP(1),
             AccessRules {
-                allow: vec![CLIENT.ip().to_string()],
+                rules: vec![AccessRule {
+                    action: AccessRuleAction::Allow,
+                    network: CLIENT.ip().to_string(),
+                }],
                 ..Default::default()
             },
         );
@@ -386,7 +389,7 @@ mod tests {
         // Without the rule the blocklist applies, so the client is served only
         // if no policy blocked it.
         traffic_controller
-            .remove_access_rule(AccessRuleList::Allow, &CLIENT.ip().to_string())
+            .remove_access_rule(AccessRuleAction::Allow, &CLIENT.ip().to_string())
             .unwrap();
         assert!(
             traffic_controller
