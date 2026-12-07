@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use iota_config::transaction_deny_config::TransactionDenyConfig;
-use iota_protocol_config::{Chain, ProtocolVersion};
+use iota_protocol_config::ProtocolVersion;
 use iota_sdk_types::{
     BalanceChange, DeriveChangesError, Event, GasCostSummary, ObjectChange, ObjectId, Transaction,
     TransactionEffects, TransactionEvents,
@@ -46,25 +46,21 @@ pub struct ChainContext {
     pub epoch_id: u64,
     /// Epoch start timestamp in milliseconds (the VM clock).
     pub epoch_timestamp_ms: u64,
-    /// Which chain this is (`Mainnet` / `Testnet` / `Unknown`), used for
-    /// chain-specific protocol behaviour.
-    pub chain: Chain,
     /// Digest of the chain's genesis checkpoint, which Move reads from the
-    /// `TxContext`. All zeros when not set.
+    /// `TxContext`. Also selects the chain-specific protocol behaviour.
     pub chain_identifier: ChainIdentifier,
 }
 
 impl ChainContext {
-    /// Start from the protocol version and chain. The epoch fields default to
-    /// `0`; set them with the `with_*` methods.
-    pub fn new(protocol_version: ProtocolVersion, chain: Chain) -> Self {
+    /// Start from the protocol version and chain identifier. The epoch fields
+    /// default to `0`; set them with the `with_*` methods.
+    pub fn new(protocol_version: ProtocolVersion, chain_identifier: ChainIdentifier) -> Self {
         Self {
             protocol_version,
             reference_gas_price: 0,
             epoch_id: 0,
             epoch_timestamp_ms: 0,
-            chain,
-            chain_identifier: ChainIdentifier::default(),
+            chain_identifier,
         }
     }
 

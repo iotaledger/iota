@@ -83,13 +83,14 @@ impl LocalVm {
     /// not know the requested protocol version (e.g. the chain context was
     /// fetched from a node running a newer protocol).
     pub fn new(ctx: ChainContext, store: impl Store + 'static) -> Result<Self, VmSdkError> {
-        let protocol_config =
-            ProtocolConfig::get_for_version_if_supported(ctx.protocol_version, ctx.chain).ok_or(
-                VmSdkError::UnsupportedProtocolVersion {
-                    version: ctx.protocol_version,
-                    feature: None,
-                },
-            )?;
+        let protocol_config = ProtocolConfig::get_for_version_if_supported(
+            ctx.protocol_version,
+            ctx.chain_identifier.chain(),
+        )
+        .ok_or(VmSdkError::UnsupportedProtocolVersion {
+            version: ctx.protocol_version,
+            feature: None,
+        })?;
         Ok(Self {
             protocol_config,
             reference_gas_price: ctx.reference_gas_price,
@@ -556,7 +557,9 @@ mod tests {
     };
 
     use super::{LocalVm, ensure_move_authentication_supported};
-    use crate::{ChainContext, ExecuteOptions, InMemoryStore, Store, error::VmSdkError};
+    use crate::{
+        ChainContext, ChainIdentifier, ExecuteOptions, InMemoryStore, Store, error::VmSdkError,
+    };
 
     #[test]
     fn move_authentication_support_ignored_without_authenticators() {
@@ -607,7 +610,7 @@ mod tests {
         );
         let mut store = InMemoryStore::with_framework();
         store.insert(gas.clone());
-        let ctx = ChainContext::new(ProtocolVersion::MAX, Chain::Unknown)
+        let ctx = ChainContext::new(ProtocolVersion::MAX, ChainIdentifier::default())
             .with_reference_gas_price(GAS_PRICE);
         let mut vm = LocalVm::new(ctx, store).unwrap();
         vm.protocol_config

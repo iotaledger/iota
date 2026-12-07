@@ -57,9 +57,8 @@ impl GraphQLStore {
 
     /// Fetch the chain parameters a [`LocalVm`](crate::LocalVm) needs.
     ///
-    /// The [`Chain`](crate::Chain) is resolved from the node's chain identifier
-    /// so chain-gated protocol features match the real chain; an unrecognised
-    /// identifier maps to [`Chain::Unknown`](crate::Chain).
+    /// The chain identifier comes from the node, so chain-gated protocol
+    /// features match the real chain.
     ///
     /// # Errors
     ///
@@ -109,9 +108,6 @@ impl GraphQLStore {
             .and_then(|v| v.as_u64())
             .ok_or_else(|| StoreError::new("GraphQL epoch", "missing protocolVersion"))?;
         let chain_id = chain_id.map_err(|e| StoreError::new("fetch chain identifier", e))?;
-        let chain = ChainIdentifier::from_chain_short_id(&chain_id)
-            .map(|id| id.chain())
-            .unwrap_or(iota_protocol_config::Chain::Unknown);
         let chain_identifier =
             resolve_chain_identifier(&chain_id, || fetcher.genesis_checkpoint_digest(&chain_id))
                 .await?;
@@ -120,7 +116,6 @@ impl GraphQLStore {
             reference_gas_price,
             epoch_id,
             epoch_timestamp_ms,
-            chain,
             chain_identifier,
         })
     }

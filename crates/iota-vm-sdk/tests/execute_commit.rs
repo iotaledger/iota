@@ -18,8 +18,8 @@ use iota_types::{
     transaction::{CallArg, TEST_ONLY_GAS_UNIT_FOR_HEAVY_COMPUTATION_STORAGE, TransactionAPI},
 };
 use iota_vm_sdk::{
-    Address, Chain, ChainContext, ExecuteOptions, InMemoryStore, LocalVm, ProtocolVersion, Store,
-    TransactionDenyConfigBuilder, VmSdkError,
+    Address, Chain, ChainContext, ChainIdentifier, ExecuteOptions, InMemoryStore, LocalVm,
+    ProtocolVersion, Store, TransactionDenyConfigBuilder, VmSdkError,
 };
 #[cfg(feature = "tracing")]
 use iota_vm_sdk::{DebugConfig, ExecutionMode, TraceEvent};
@@ -32,7 +32,8 @@ const GAS_COIN_VALUE: u64 = 1_000_000_000_000;
 const TRANSFER_AMOUNT: u64 = 1000;
 
 fn chain_context() -> ChainContext {
-    ChainContext::new(ProtocolVersion::MAX, Chain::Unknown).with_reference_gas_price(GAS_PRICE)
+    ChainContext::new(ProtocolVersion::MAX, ChainIdentifier::default())
+        .with_reference_gas_price(GAS_PRICE)
 }
 
 /// A fresh, well-funded gas coin owned by `owner`.

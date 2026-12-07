@@ -15,8 +15,8 @@ use iota_types::{
     utils::{assert_size_limit_err, ptb_above_max_tx_size, to_sender_signed_transaction},
 };
 use iota_vm_sdk::{
-    Address, Chain, ChainContext, ExecuteOptions, InMemoryStore, LocalVm, ProtocolVersion, Store,
-    VmSdkError,
+    Address, ChainContext, ChainIdentifier, ExecuteOptions, InMemoryStore, LocalVm,
+    ProtocolVersion, Store, VmSdkError,
 };
 
 const GAS_PRICE: u64 = 1000;
@@ -43,7 +43,8 @@ fn oversized_transaction(sender: Address) -> (InMemoryStore, Transaction) {
 
 fn build_vm(store: InMemoryStore) -> LocalVm {
     LocalVm::new(
-        ChainContext::new(ProtocolVersion::MAX, Chain::Unknown).with_reference_gas_price(GAS_PRICE),
+        ChainContext::new(ProtocolVersion::MAX, ChainIdentifier::default())
+            .with_reference_gas_price(GAS_PRICE),
         store,
     )
     .expect("build LocalVm")

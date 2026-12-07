@@ -22,15 +22,16 @@ use iota_types::{
     transaction::{CallArg, TEST_ONLY_GAS_UNIT_FOR_HEAVY_COMPUTATION_STORAGE, TransactionAPI},
 };
 use iota_vm_sdk::{
-    Address, Chain, ChainContext, ExecuteOptions, ExecutionResult, InMemoryStore, LocalVm,
-    ProtocolVersion, Store, VmSdkError,
+    Address, ChainContext, ChainIdentifier, ExecuteOptions, ExecutionResult, InMemoryStore,
+    LocalVm, ProtocolVersion, Store, VmSdkError,
 };
 
 const GAS_PRICE: u64 = 1000;
 const GAS_COIN_VALUE: u64 = 1_000_000_000_000;
 
 fn chain_context() -> ChainContext {
-    ChainContext::new(ProtocolVersion::MAX, Chain::Unknown).with_reference_gas_price(GAS_PRICE)
+    ChainContext::new(ProtocolVersion::MAX, ChainIdentifier::default())
+        .with_reference_gas_price(GAS_PRICE)
 }
 
 /// A VM whose store holds a funded gas coin for `sender` and a coin at

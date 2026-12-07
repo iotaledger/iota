@@ -22,8 +22,8 @@ use iota_types::{
     transaction::TransactionAPI,
 };
 use iota_vm_sdk::{
-    Chain, ChainContext, ExecuteOptions, ExecutionResult, InMemoryStore, LocalVm, ProtocolVersion,
-    SignatureStatus, Store, VmSdkError,
+    ChainContext, ChainIdentifier, ExecuteOptions, ExecutionResult, InMemoryStore, LocalVm,
+    ProtocolVersion, SignatureStatus, Store, VmSdkError,
 };
 #[cfg(feature = "tracing")]
 use iota_vm_sdk::{DebugConfig, ProfileOutput, ProfileSink};
@@ -83,10 +83,13 @@ impl Fixture {
 
 /// The [`ChainContext`] described by a fixture.
 fn chain_context(f: &Fixture) -> ChainContext {
-    ChainContext::new(ProtocolVersion::new(f.protocol_version), Chain::Unknown)
-        .with_reference_gas_price(f.reference_gas_price)
-        .with_epoch_id(f.epoch_id)
-        .with_epoch_timestamp_ms(f.epoch_timestamp_ms)
+    ChainContext::new(
+        ProtocolVersion::new(f.protocol_version),
+        ChainIdentifier::default(),
+    )
+    .with_reference_gas_price(f.reference_gas_price)
+    .with_epoch_id(f.epoch_id)
+    .with_epoch_timestamp_ms(f.epoch_timestamp_ms)
 }
 
 /// The fixture's `MoveAuthenticator` signature.
