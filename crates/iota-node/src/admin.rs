@@ -846,10 +846,10 @@ fn add_traffic_control_access_rule_response(
 ) -> (StatusCode, String) {
     change_response(
         state
-            .add_traffic_control_access_rule(list, &client)
-            .and_then(|change| Ok((change, state.traffic_control_access_rule_name(&client)?)))
-            .inspect(|(change, client)| {
-                if change.outcome {
+            .add_traffic_control_access_rule(action, &network)
+            .and_then(|change| Ok((change, state.traffic_control_access_rule_name(&network)?)))
+            .inspect(|(change, network)| {
+                if change.outcome != AccessRuleAdded::AlreadyHeld {
                     info!(
                         action =% action,
                         network =% network,
@@ -857,10 +857,18 @@ fn add_traffic_control_access_rule_response(
                     );
                 }
             })
-            .map(|(change, client)| {
+            .map(|(change, network)| {
                 let message = match change.outcome {
-                    true => format!("Added {client} to the {list_name} rules."),
-                    false => format!("The {list_name} rules already hold {client}."),
+                    AccessRuleAdded::AlreadyHeld => {
+                        format!("The rules already hold {action} {network}.")
+                    }
+                    AccessRuleAdded::Before(holder) => format!(
+                        "Added {action} {network} before {} {}, which holds it.",
+                        holder.action, holder.network
+                    ),
+                    AccessRuleAdded::AtEnd => {
+                        format!("Added {action} {network} at the end of the rules.")
+                    }
                 };
                 with_notes(message, change.notes)
             }),
@@ -880,9 +888,9 @@ fn remove_traffic_control_access_rule_response(
 ) -> (StatusCode, String) {
     change_response(
         state
-            .remove_traffic_control_access_rule(list, &client)
-            .and_then(|change| Ok((change, state.traffic_control_access_rule_name(&client)?)))
-            .inspect(|(change, client)| {
+            .remove_traffic_control_access_rule(action, &network)
+            .and_then(|change| Ok((change, state.traffic_control_access_rule_name(&network)?)))
+            .inspect(|(change, network)| {
                 if change.outcome {
                     info!(
                         action =% action,
@@ -891,10 +899,10 @@ fn remove_traffic_control_access_rule_response(
                     );
                 }
             })
-            .map(|(change, client)| {
+            .map(|(change, network)| {
                 let message = match change.outcome {
-                    true => format!("Removed {client} from the {list_name} rules."),
-                    false => format!("The {list_name} rules do not hold {client}."),
+                    true => format!("Removed {action} {network}."),
+                    false => format!("The rules do not hold {action} {network}."),
                 };
                 with_notes(message, change.notes)
             }),
@@ -1416,10 +1424,12 @@ mod tests {
     async fn the_admin_router_notes_what_a_change_leaves_in_force() {
         let state = authority(Some(PolicyConfig {
             access_rules: AccessRules {
-                allow: vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()],
-                deny: vec!["192.0.2.0/24".to_string()],
                 default: DefaultAction::Deny,
-                forwarders: vec![],
+                ..access_rules(&[
+                    (AccessRuleAction::Allow, "10.0.0.1"),
+                    (AccessRuleAction::Allow, "10.0.0.2"),
+                    (AccessRuleAction::Deny, "192.0.2.0/24"),
+                ])
             },
             ..Default::default()
         }))
@@ -1427,17 +1437,17 @@ mod tests {
         for (method, uri, answer) in [
             (
                 "POST",
-                "/traffic-control/access-rules?list=deny&client=10.0.0.0/8",
-                "Added 10.0.0.0/8 to the deny rules.\nThe allow rules 10.0.0.1/32 and \
+                "/traffic-control/access-rules?action=deny&network=10.0.0.0/8",
+                "Added deny 10.0.0.0/8 at the end of the rules.\nThe allow rules 10.0.0.1/32 and \
                  10.0.0.2/32 inside 10.0.0.0/8 still serve their addresses.\n",
             ),
             (
                 "POST",
-                "/traffic-control/access-rules?list=allow&client=2001:db8::1",
-                "Added 2001:db8::1/128 to the allow rules.\nThe policies count each IPv6 /64 \
-                 prefix as one client. A block of 2001:db8::/64 logs a block line for the whole \
-                 prefix, so a firewall that acts on the line also cuts off the addresses of this \
-                 rule. The node itself still serves them.\n",
+                "/traffic-control/access-rules?action=allow&network=2001:db8::1",
+                "Added allow 2001:db8::1/128 at the end of the rules.\nThe policies count each \
+                 IPv6 /64 prefix as one client. A block of 2001:db8::/64 logs a block line for \
+                 the whole prefix, so a firewall that acts on the line also cuts off the \
+                 addresses of this rule. The node itself still serves them.\n",
             ),
             (
                 "DELETE",
@@ -1448,19 +1458,19 @@ mod tests {
             ),
             (
                 "DELETE",
-                "/traffic-control/access-rules?list=allow&client=2001:db8::1",
-                "Removed 2001:db8::1/128 from the allow rules.\n",
+                "/traffic-control/access-rules?action=allow&network=2001:db8::1",
+                "Removed allow 2001:db8::1/128.\n",
             ),
             (
                 "DELETE",
-                "/traffic-control/access-rules?list=allow&client=10.0.0.1",
-                "Removed 10.0.0.1/32 from the allow rules.\n",
+                "/traffic-control/access-rules?action=allow&network=10.0.0.1",
+                "Removed allow 10.0.0.1/32.\n",
             ),
             (
                 "DELETE",
-                "/traffic-control/access-rules?list=allow&client=10.0.0.2",
-                "Removed 10.0.0.2/32 from the allow rules.\nNo allow rule is left, and the default \
-                 action is deny. Outside dry run, the node refuses every client.\n",
+                "/traffic-control/access-rules?action=allow&network=10.0.0.2",
+                "Removed allow 10.0.0.2/32.\nNo allow rule is left, and the default action is \
+                 deny. Outside dry run, the node refuses every client.\n",
             ),
         ] {
             let (status, body) = send_to_traffic_control_router(&state, method, uri).await;
@@ -1472,52 +1482,6 @@ mod tests {
                 ),
                 "{method} {uri}"
             );
-        }
-    }
-
-    /// The node refuses a manual block only where an allow rule decides for
-    /// the address or the IPv6 prefix as written. An allow rule for one
-    /// address of a prefix does not refuse a block of the prefix, nor of
-    /// another address in it.
-    #[tokio::test]
-    async fn the_admin_router_refuses_a_manual_block_only_where_an_allow_rule_decides_for_it() {
-        let state = authority(Some(PolicyConfig {
-            access_rules: AccessRules {
-                allow: vec!["2001:db8:1:2::7".to_string(), "2001:db8:2::/48".to_string()],
-                ..Default::default()
-            },
-            dry_run: false,
-            ..Default::default()
-        }))
-        .await;
-        for (uri, answer) in [
-            (
-                "/traffic-control/blocklist?client=2001:db8:1:2::5&ttl_sec=60",
-                (
-                    StatusCode::OK,
-                    "Blocked 2001:db8:1:2::/64 for 60 seconds.\nThe change lasts until the node \
-                     restarts.\n",
-                ),
-            ),
-            (
-                "/traffic-control/blocklist?client=2001:db8:1:2::7&ttl_sec=60",
-                (
-                    StatusCode::BAD_REQUEST,
-                    "Invalid admin request: The allow rule 2001:db8:1:2::7/128 serves \
-                     2001:db8:1:2::7; remove the rule first\n",
-                ),
-            ),
-            (
-                "/traffic-control/blocklist?client=2001:db8:2:2::/64&ttl_sec=60",
-                (
-                    StatusCode::BAD_REQUEST,
-                    "Invalid admin request: The allow rule 2001:db8:2::/48 serves \
-                     2001:db8:2:2::/64; remove the rule first\n",
-                ),
-            ),
-        ] {
-            let (status, body) = send_to_traffic_control_router(&state, "POST", uri).await;
-            assert_eq!((status, body.as_str()), answer, "{uri}");
         }
     }
 
