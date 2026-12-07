@@ -54,6 +54,10 @@ pub struct ChainContext {
 impl ChainContext {
     /// Start from the protocol version and chain identifier. The epoch fields
     /// default to `0`; set them with the `with_*` methods.
+    ///
+    /// For a run that targets no real network, pass `ChainIdentifier::default()`:
+    /// Move then reads an all-zero chain identifier and the protocol config is the
+    /// one for [`Chain::Unknown`](crate::Chain::Unknown).
     pub fn new(protocol_version: ProtocolVersion, chain_identifier: ChainIdentifier) -> Self {
         Self {
             protocol_version,
