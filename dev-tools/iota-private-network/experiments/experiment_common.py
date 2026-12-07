@@ -861,6 +861,9 @@ def apply_latency(
     per-edge matrix override (`-L`); the injector applies and re-applies it,
     so file-level overrides survive its once-per-second reapply loop where
     post-hoc tc changes would not. Returns the running process."""
+    # The script falls back to the built-in matrix when the file is missing.
+    if latency_file is not None and not latency_file.is_file():
+        raise FileNotFoundError(f"latency file not found: {latency_file}")
     out = log_file.open("a")
     cmd = [
         "sudo", "./network-benchmark.sh",
