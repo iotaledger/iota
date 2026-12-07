@@ -25,8 +25,9 @@ use common::{
     GatedExecutor, MockGrpcStateReader, PendingExecutor, SIMULATE_TRANSACTIONS_PATH,
     TestCertificate, UnreachableExecutor, UserInputErrorExecutor, VIEW_FUNCTION_CALLS_PATH,
     call_execute_transactions_with_grpc_timeout, call_with_grpc_timeout, create_large_object,
-    execute_transactions_request, reader_with_view_function, simulate_request, start_test_server,
-    start_test_server_with, start_test_server_with_traffic_controller,
+    execute_transactions_request, make_coin_mock, object_id_proto, owner_proto,
+    reader_with_view_function, simulate_request, start_test_server, start_test_server_with,
+    start_test_server_with_traffic_controller,
 };
 use futures::StreamExt;
 use iota_grpc_server::{
@@ -34,13 +35,16 @@ use iota_grpc_server::{
     constants::{IOTA_SDK_GRPC_CLIENT_VERSION_MIN, X_IOTA_SDK_GRPC_CLIENT_VERSION_MIN},
 };
 use iota_grpc_types::{
-    field::FieldMaskUtil,
+    field::{FieldMask, FieldMaskUtil},
     v1::{
         ledger_service::{
-            GetObjectsRequest, ObjectRequest, ObjectRequests,
-            ledger_service_client::LedgerServiceClient,
+            GetObjectsRequest, GetTransactionsRequest, ObjectRequest, ObjectRequests,
+            TransactionRequest, TransactionRequests, ledger_service_client::LedgerServiceClient,
         },
-        state_service::{ListOwnedObjectsRequest, state_service_client::StateServiceClient},
+        state_service::{
+            ListDynamicFieldsRequest, ListOwnedObjectsRequest,
+            state_service_client::StateServiceClient,
+        },
         transaction_execution_service::{
             ExecuteTransactionItem, ExecuteTransactionsRequest, ViewFunctionCallItem,
             ViewFunctionCallsRequest, simulate_transaction_result,
@@ -50,11 +54,13 @@ use iota_grpc_types::{
         types::{Address as ProtoAddress, ObjectId as ProtoObjectId, ObjectReference},
     },
 };
+use iota_sdk_types::{Address, ObjectId};
 use iota_traffic_controller::TrafficController;
 use iota_types::{
+    storage::DynamicFieldKey,
     traffic_control::{
-        AccessRule, AccessRuleAction, AccessRules, ClientIdSource, DefaultAction,
-        FORWARDED_CLIENT_IP_HEADER, PolicyConfig, PolicyType, Weight,
+        AccessRule, AccessRuleAction, AccessRules, BlockReason, ClientIdSource, DefaultAction,
+        FORWARDED_CLIENT_IP_HEADER, FreqThresholdConfig, PolicyConfig, PolicyType, Weight,
     },
     transaction_executor::TransactionExecutor,
 };
@@ -64,6 +70,16 @@ use tonic::{Code, transport::Channel};
 /// many client errors have been tallied, so the block is expected within this
 /// many requests.
 const ERROR_BLOCK_ATTEMPTS: u64 = 5;
+
+/// A batch of items read under a heavy mask (`json`, one rendered field each),
+/// large enough that its rendered-field count exceeds
+/// [`RENDERED_FIELDS_THRESHOLD`] while its request count stays far under the
+/// spam `client_threshold`.
+const HEAVY_MASK_BATCH_SIZE: usize = 8;
+
+/// Rendered-field dimension threshold for the heavy-mask test, set below
+/// [`HEAVY_MASK_BATCH_SIZE`] so one such batch trips it.
+const RENDERED_FIELDS_THRESHOLD: u64 = 3;
 
 /// Spam policy threshold for the batch tests.
 const SPAM_THRESHOLD: u64 = 15;
@@ -778,6 +794,59 @@ async fn batched_reads_accrue_spam_per_item() {
     .await;
 }
 
+/// A read whose mask names a layout-resolved field (`json`) charges the
+/// rendered-field dimension one field per item, so a batch of
+/// [`HEAVY_MASK_BATCH_SIZE`] such items trips a rendered-field threshold set
+/// below it. The request count stays far under the spam `client_threshold`, so
+/// the block is attributable to the rendered-field dimension alone, not the
+/// request rate.
+#[tokio::test]
+async fn heavy_read_mask_accrues_rendered_fields() {
+    let handle = server_with_policy(
+        PolicyConfig {
+            connection_blocklist_ttl_sec: 120,
+            spam_policy_type: PolicyType::FreqThreshold(FreqThresholdConfig {
+                // Far above the batch's request count, so the spam policy cannot
+                // be the cause of a block.
+                client_threshold: 10_000,
+                rendered_fields_threshold: Some(RENDERED_FIELDS_THRESHOLD),
+                burst_secs: 1,
+                ..FreqThresholdConfig::default()
+            }),
+            // Error policy off, so any block is attributable to the spam policy.
+            error_policy_type: PolicyType::NoOp,
+            // Count every tally deterministically.
+            spam_sample_rate: Weight::one(),
+            dry_run: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    let mut client = LedgerServiceClient::new(connect(&handle).await);
+
+    let request =
+        get_objects_batch(HEAVY_MASK_BATCH_SIZE).with_read_mask(FieldMask::from_paths(["json"]));
+    let mut stream = client
+        .get_objects(request)
+        .await
+        .expect("batch request itself should succeed")
+        .into_inner();
+    while let Some(item) = stream.next().await {
+        item.expect("stream item should be Ok");
+    }
+
+    assert_client_blocked(SPAM_PROBE_ATTEMPTS, || {
+        let mut client = client.clone();
+        async move {
+            client
+                .get_objects(get_objects_batch(1).with_read_mask(FieldMask::from_paths(["json"])))
+                .await
+        }
+    })
+    .await;
+}
+
 /// A stream-level error must be tallied like a unary handler error and feed
 /// the error policy. Here a single item exceeds the request's message size
 /// limit, so the stream's only element is an `InvalidArgument` — without the
@@ -1163,4 +1232,545 @@ async fn a_denied_forwarder_is_refused_for_the_users_it_names() {
         }
     })
     .await;
+}
+
+// ---------------------------------------------------------------------------
+// Charges of the reads that return items
+// ---------------------------------------------------------------------------
+
+/// A limit of the spam policy that a read charges.
+#[derive(Clone, Copy, Debug)]
+enum Limit {
+    Spam,
+    ResponseItems,
+    RenderedFields,
+}
+
+impl Limit {
+    const ALL: [Self; 3] = [Self::Spam, Self::ResponseItems, Self::RenderedFields];
+
+    fn block_reason(self) -> BlockReason {
+        match self {
+            Self::Spam => BlockReason::Spam,
+            Self::ResponseItems => BlockReason::ResponseItems,
+            Self::RenderedFields => BlockReason::RenderedFields,
+        }
+    }
+}
+
+/// The cells that a read charges to each limit.
+#[derive(Clone, Copy, Debug)]
+struct Cells {
+    requests: u64,
+    response_items: u64,
+    rendered_fields: u64,
+}
+
+impl Cells {
+    fn of(self, limit: Limit) -> u64 {
+        match limit {
+            Limit::Spam => self.requests,
+            Limit::ResponseItems => self.response_items,
+            Limit::RenderedFields => self.rendered_fields,
+        }
+    }
+}
+
+/// A policy in which `limit` holds `capacity` cells and gives back one cell per
+/// second. The other limits stay far from a breach. A test that finishes in
+/// less than a second sees no refill, so the cells that its reads charge are
+/// exact.
+fn policy_with_capacity(limit: Limit, capacity: u64, dry_run: bool) -> PolicyConfig {
+    let mut spam = FreqThresholdConfig {
+        client_threshold: 1_000_000,
+        burst_secs: capacity,
+        response_items_threshold: Some(1_000_000),
+        rendered_fields_threshold: Some(1_000_000),
+        ..FreqThresholdConfig::default()
+    };
+    match limit {
+        Limit::Spam => spam.client_threshold = 1,
+        Limit::ResponseItems => spam.response_items_threshold = Some(1),
+        Limit::RenderedFields => spam.rendered_fields_threshold = Some(1),
+    }
+    PolicyConfig {
+        connection_blocklist_ttl_sec: 120,
+        spam_policy_type: PolicyType::FreqThreshold(spam),
+        // Error policy off, so any block is attributable to the spam policy.
+        error_policy_type: PolicyType::NoOp,
+        // Count every tally deterministically.
+        spam_sample_rate: Weight::one(),
+        dry_run,
+        ..Default::default()
+    }
+}
+
+/// A server on `reader` with a traffic controller that the test keeps.
+async fn server_with_controller(
+    policy_config: PolicyConfig,
+    reader: MockGrpcStateReader,
+) -> (GrpcServerHandle, Arc<TrafficController>) {
+    let client_id_source = policy_config.client_id_source.clone();
+    let traffic_controller = Arc::new(TrafficController::init_for_test(policy_config));
+    let (handle, _reader) = start_test_server_with_traffic_controller(
+        Arc::new(reader),
+        traffic_controller.clone(),
+        None,
+        client_id_source,
+    )
+    .await;
+    (handle, traffic_controller)
+}
+
+/// `get_objects` for `n` objects that the store does not hold, under `mask`.
+/// The server charges each answered item, found or not.
+fn get_objects_under(mask: &str, n: usize) -> GetObjectsRequest {
+    get_objects_batch(n).with_read_mask(FieldMask::from_str(mask))
+}
+
+fn get_transactions_under(mask: &str, n: usize) -> GetTransactionsRequest {
+    let requests = (0..n)
+        .map(|i| {
+            TransactionRequest::default().with_digest(
+                iota_grpc_types::v1::types::Digest::default().with_digest(vec![i as u8; 32]),
+            )
+        })
+        .collect();
+    GetTransactionsRequest::default()
+        .with_requests(TransactionRequests::default().with_requests(requests))
+        .with_read_mask(FieldMask::from_str(mask))
+}
+
+const OWNER: Address = Address::new([7; 32]);
+const PARENT: ObjectId = ObjectId::new([8; 32]);
+
+/// Reads the whole stream, as a client does.
+async fn drain<T>(
+    stream: impl futures::Stream<Item = Result<T, tonic::Status>>,
+) -> Result<(), tonic::Status> {
+    futures::pin_mut!(stream);
+    while let Some(item) = stream.next().await {
+        item?;
+    }
+    Ok(())
+}
+
+/// The one-item read that charges one cell to each limit: the probe of
+/// [`assert_a_read_charges`].
+async fn probe(mut client: LedgerServiceClient<Channel>) -> Result<(), tonic::Status> {
+    drain(
+        client
+            .get_objects(get_objects_under("json", 1))
+            .await?
+            .into_inner(),
+    )
+    .await
+}
+
+/// One of the four reads that return items.
+#[derive(Clone, Copy)]
+enum Read {
+    Objects(&'static str, usize),
+    Transactions(&'static str, usize),
+    OwnedObjects(&'static str, usize),
+    DynamicFields(&'static str, usize),
+}
+
+impl Read {
+    /// A store that holds the items of the read. The ledger reads ask for items
+    /// that the store does not hold, which the server answers as items too.
+    fn reader(self) -> MockGrpcStateReader {
+        match self {
+            Self::Objects(..) | Self::Transactions(..) => MockGrpcStateReader::default(),
+            Self::OwnedObjects(_, n) => make_coin_mock(OWNER, n).0,
+            Self::DynamicFields(_, n) => MockGrpcStateReader {
+                dynamic_fields: (1..=n as u8)
+                    .map(|i| DynamicFieldKey::new(PARENT, ObjectId::new([i; 32])))
+                    .collect(),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Sends the read, reads all of its answer, and returns the items that it
+    /// holds.
+    async fn send(self, channel: &Channel) -> Result<usize, tonic::Status> {
+        match self {
+            Self::Objects(mask, n) => {
+                let mut stream = LedgerServiceClient::new(channel.clone())
+                    .get_objects(get_objects_under(mask, n))
+                    .await?
+                    .into_inner();
+                let mut items = 0;
+                while let Some(message) = stream.next().await {
+                    items += message?.objects.len();
+                }
+                Ok(items)
+            }
+            Self::Transactions(mask, n) => {
+                let mut stream = LedgerServiceClient::new(channel.clone())
+                    .get_transactions(get_transactions_under(mask, n))
+                    .await?
+                    .into_inner();
+                let mut items = 0;
+                while let Some(message) = stream.next().await {
+                    items += message?.transaction_results.len();
+                }
+                Ok(items)
+            }
+            Self::OwnedObjects(mask, _) => Ok(StateServiceClient::new(channel.clone())
+                .list_owned_objects(
+                    ListOwnedObjectsRequest::default()
+                        .with_owner(owner_proto(OWNER))
+                        .with_read_mask(FieldMask::from_str(mask)),
+                )
+                .await?
+                .into_inner()
+                .objects
+                .len()),
+            Self::DynamicFields(mask, _) => Ok(StateServiceClient::new(channel.clone())
+                .list_dynamic_fields(
+                    ListDynamicFieldsRequest::default()
+                        .with_parent(object_id_proto(PARENT))
+                        .with_read_mask(FieldMask::from_str(mask)),
+                )
+                .await?
+                .into_inner()
+                .dynamic_fields
+                .len()),
+        }
+    }
+}
+
+/// A read, and the cells that it must charge.
+struct ReadCase {
+    name: &'static str,
+    read: Read,
+    cells: Cells,
+}
+
+/// A read of `n` items that charges `rendered_fields` rendered fields, and one
+/// request for each item.
+fn case(name: &'static str, read: Read, n: u64, rendered_fields: u64) -> ReadCase {
+    ReadCase {
+        name,
+        read,
+        cells: Cells {
+            requests: n,
+            response_items: n,
+            rendered_fields,
+        },
+    }
+}
+
+/// A list read of `n` items that charges `rendered_fields` rendered fields, and
+/// one request for the whole call.
+fn list_case(name: &'static str, read: Read, n: u64, rendered_fields: u64) -> ReadCase {
+    ReadCase {
+        cells: Cells {
+            requests: 1,
+            ..case(name, read, n, rendered_fields).cells
+        },
+        ..case(name, read, n, rendered_fields)
+    }
+}
+
+fn read_cases() -> Vec<ReadCase> {
+    vec![
+        case("get_objects", Read::Objects("reference,bcs", 4), 4, 0),
+        case("get_objects, json", Read::Objects("json", 4), 4, 4),
+        case(
+            "get_objects, json and display",
+            Read::Objects("json,display", 4),
+            4,
+            12,
+        ),
+        case("get_objects, a wildcard", Read::Objects("*", 4), 4, 0),
+        case(
+            "get_transactions, json_contents of the events",
+            Read::Transactions("events.events.json_contents", 3),
+            3,
+            3,
+        ),
+        case(
+            "get_transactions",
+            Read::Transactions("transaction", 3),
+            3,
+            0,
+        ),
+        list_case(
+            "list_owned_objects, json",
+            Read::OwnedObjects("json", 3),
+            3,
+            3,
+        ),
+        list_case(
+            "list_owned_objects",
+            Read::OwnedObjects("reference", 3),
+            3,
+            0,
+        ),
+        list_case(
+            "list_dynamic_fields, json_name, field_object json and child_object display",
+            Read::DynamicFields("json_name,field_object.json,child_object.display", 2),
+            2,
+            2 * (1 + 1 + 2),
+        ),
+        list_case(
+            "list_dynamic_fields",
+            Read::DynamicFields("field_id", 2),
+            2,
+            0,
+        ),
+    ]
+}
+
+/// The block reasons of the clients that the node blocks now.
+fn blocked_reasons(traffic_controller: &TrafficController) -> Vec<(String, BlockReason)> {
+    traffic_controller
+        .blocklist(10)
+        .clients
+        .into_iter()
+        .map(|block| (block.client, block.reason))
+        .collect()
+}
+
+/// Asserts that `case` charges `case.cells` to `limit`, no more and no less.
+///
+/// `limit` holds one cell more than the read charges. So the read and the
+/// first probe fit, and the second probe breaches. A read that charges one
+/// cell too many breaches before the first probe. One that charges one cell
+/// too few lets the second probe through. Each probe is one cell of each
+/// limit, so the other limits do not decide.
+async fn assert_a_read_charges(case: &ReadCase, limit: Limit) {
+    let context = format!("{} against {limit:?}", case.name);
+    let expected_cells = case.cells.of(limit);
+    let (handle, traffic_controller) = server_with_controller(
+        policy_with_capacity(limit, expected_cells + 1, false),
+        case.read.reader(),
+    )
+    .await;
+    let channel = connect(&handle).await;
+    let client = LedgerServiceClient::new(channel.clone());
+
+    let items = case
+        .read
+        .send(&channel)
+        .await
+        .unwrap_or_else(|status| panic!("{context}: the read failed: {status}"));
+    assert_eq!(items as u64, case.cells.response_items, "{context}");
+    assert_eq!(
+        blocked_reasons(&traffic_controller),
+        [],
+        "{context}: the read charged more than {expected_cells} cells"
+    );
+    probe(client.clone())
+        .await
+        .unwrap_or_else(|status| panic!("{context}: the first probe failed: {status}"));
+    assert_eq!(
+        blocked_reasons(&traffic_controller),
+        [],
+        "{context}: the read and the first probe charged more than {} cells",
+        expected_cells + 1
+    );
+    probe(client.clone())
+        .await
+        .unwrap_or_else(|status| panic!("{context}: the breaching probe is served: {status}"));
+    assert_eq!(
+        blocked_reasons(&traffic_controller),
+        [("127.0.0.1".to_string(), limit.block_reason())],
+        "{context}: the read charged fewer than {expected_cells} cells"
+    );
+    assert_client_blocked(1, || {
+        let mut client = client.clone();
+        async move { client.get_objects(get_objects_batch(1)).await }
+    })
+    .await;
+}
+
+/// Each read that returns items charges its requests, its items and its
+/// rendered fields, as the mask of the read names them. A read that names no
+/// rendered field charges none.
+#[tokio::test]
+async fn a_read_charges_the_cells_of_its_items_to_each_limit() {
+    for case in read_cases() {
+        for limit in Limit::ALL {
+            assert_a_read_charges(&case, limit).await;
+        }
+    }
+}
+
+/// A list read charges one request for the call, however many items its page
+/// holds. With the spam limit at two cells, one item per request would breach
+/// it.
+#[tokio::test]
+async fn a_page_of_many_items_costs_one_spam_request() {
+    for case in [
+        list_case(
+            "list_owned_objects, 20 items",
+            Read::OwnedObjects("json", 20),
+            20,
+            20,
+        ),
+        list_case(
+            "list_dynamic_fields, 20 items",
+            Read::DynamicFields("field_id", 20),
+            20,
+            0,
+        ),
+    ] {
+        assert_eq!(case.cells.requests, 1);
+        assert_a_read_charges(&case, Limit::Spam).await;
+    }
+}
+
+/// Under dry run the reads breach and are recorded as blocks, and the server
+/// serves every request.
+#[tokio::test]
+async fn a_read_over_a_limit_is_served_under_dry_run() {
+    for limit in Limit::ALL {
+        let context = format!("{limit:?}");
+        let (handle, traffic_controller) = server_with_controller(
+            policy_with_capacity(limit, 1, true),
+            MockGrpcStateReader::default(),
+        )
+        .await;
+        let client = LedgerServiceClient::new(connect(&handle).await);
+
+        probe(client.clone()).await.expect(&context);
+        assert_eq!(blocked_reasons(&traffic_controller), [], "{context}");
+        for _ in 0..3 {
+            probe(client.clone()).await.expect(&context);
+        }
+        assert_eq!(
+            blocked_reasons(&traffic_controller),
+            [("127.0.0.1".to_string(), limit.block_reason())],
+            "{context}"
+        );
+    }
+}
+
+/// A read that a listed forwarder sends for a user charges the user, and the
+/// breach blocks the user. The other users of the forwarder, and the
+/// forwarder itself, keep their own cells.
+#[tokio::test]
+async fn the_charges_of_a_read_that_a_forwarder_names_a_user_for_land_on_the_user() {
+    for limit in Limit::ALL {
+        let context = format!("{limit:?}");
+        let (handle, traffic_controller) = server_with_controller(
+            PolicyConfig {
+                access_rules: with_the_test_client_as_forwarder(&[]).access_rules,
+                ..policy_with_capacity(limit, 1, false)
+            },
+            MockGrpcStateReader::default(),
+        )
+        .await;
+        let mut client = LedgerServiceClient::new(connect(&handle).await);
+        let read_for = |user: Option<&str>| {
+            let request = get_objects_under("json", 1);
+            match user {
+                Some(user) => with_header(FORWARDED_CLIENT_IP_HEADER, user, request),
+                None => tonic::Request::new(request),
+            }
+        };
+
+        for _ in 0..2 {
+            drain(
+                client
+                    .get_objects(read_for(Some("198.51.100.7")))
+                    .await
+                    .expect(&context)
+                    .into_inner(),
+            )
+            .await
+            .expect(&context);
+        }
+        assert_eq!(
+            blocked_reasons(&traffic_controller),
+            [("198.51.100.7".to_string(), limit.block_reason())],
+            "{context}"
+        );
+        assert_client_blocked(1, || {
+            let mut client = client.clone();
+            async move { client.get_objects(read_for(Some("198.51.100.7"))).await }
+        })
+        .await;
+        for user in [Some("198.51.100.8"), None] {
+            drain(
+                client
+                    .get_objects(read_for(user))
+                    .await
+                    .unwrap_or_else(|status| panic!("{context}: {user:?} is served: {status}"))
+                    .into_inner(),
+            )
+            .await
+            .expect(&context);
+        }
+        assert_eq!(
+            blocked_reasons(&traffic_controller).len(),
+            1,
+            "{context}: the other users and the forwarder have their own cells"
+        );
+    }
+}
+
+/// The read that breaches a limit is served in full, and the breach refuses
+/// the next request. Here one read over the whole capacity breaches while the
+/// server streams it.
+#[tokio::test]
+async fn the_read_that_breaches_a_limit_is_served_in_full() {
+    for limit in Limit::ALL {
+        let context = format!("{limit:?}");
+        let (handle, traffic_controller) = server_with_controller(
+            policy_with_capacity(limit, 2, false),
+            MockGrpcStateReader::default(),
+        )
+        .await;
+        let channel = connect(&handle).await;
+
+        assert_eq!(
+            Read::Objects("json", 6)
+                .send(&channel)
+                .await
+                .expect(&context),
+            6,
+            "{context}"
+        );
+        assert_eq!(
+            blocked_reasons(&traffic_controller),
+            [("127.0.0.1".to_string(), limit.block_reason())],
+            "{context}"
+        );
+        assert_client_blocked(1, || {
+            let mut client = LedgerServiceClient::new(channel.clone());
+            async move { client.get_objects(get_objects_batch(1)).await }
+        })
+        .await;
+    }
+}
+
+/// A read of one item that charges more rendered fields than the whole
+/// capacity blocks a client that sent nothing before. A dynamic field that a
+/// mask asks to render in full charges 1 + 3 + 3 = 7 fields.
+#[tokio::test]
+async fn one_item_that_charges_more_than_the_whole_capacity_blocks_an_idle_client() {
+    let (handle, traffic_controller) = server_with_controller(
+        policy_with_capacity(Limit::RenderedFields, 6, false),
+        Read::DynamicFields("", 1).reader(),
+    )
+    .await;
+    let channel = connect(&handle).await;
+
+    let items = Read::DynamicFields(
+        "json_name,field_object.json,field_object.display,child_object.json,child_object.display",
+        1,
+    )
+    .send(&channel)
+    .await
+    .expect("the read that breaches is served");
+    assert_eq!(items, 1);
+    assert_eq!(
+        blocked_reasons(&traffic_controller),
+        [("127.0.0.1".to_string(), BlockReason::RenderedFields)]
+    );
 }
