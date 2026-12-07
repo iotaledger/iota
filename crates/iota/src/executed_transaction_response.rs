@@ -32,7 +32,7 @@ use iota_types::event::EventID;
 /// fields. `events` are taken from the proto event fields (including the
 /// server-rendered `json_contents`), so no Move type resolver is needed; they
 /// stay unset only when the read mask omits them.
-pub(crate) fn executed_transaction_to_response(
+pub fn executed_transaction_to_response(
     executed: &ExecutedTransaction,
 ) -> Result<IotaTransactionBlockResponse> {
     let digest = executed
@@ -75,10 +75,23 @@ pub(crate) fn executed_transaction_to_response(
         })
         .transpose()?;
 
+    // The BCS of the transaction, so `--json` consumers keep a machine-readable
+    // input. The parsed `transaction` (`IotaTransactionBlockData`) is left unset:
+    // reconstructing it needs a Move module resolver to decode the inputs, which
+    // this offline conversion does not have.
+    let raw_transaction = executed
+        .transaction()
+        .ok()
+        .and_then(|tx| tx.transaction().ok())
+        .map(|tx| bcs::to_bytes(&tx))
+        .transpose()
+        .context("serializing transaction")?
+        .unwrap_or_default();
+
     Ok(IotaTransactionBlockResponse {
         digest,
         transaction: None,
-        raw_transaction: vec![],
+        raw_transaction,
         effects,
         events: executed_events_to_json_rpc(executed, digest),
         object_changes,

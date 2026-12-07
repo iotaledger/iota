@@ -1735,20 +1735,7 @@ async fn get_iota_names_config(client: &GrpcClient) -> anyhow::Result<IotaNamesC
     Ok(if let Ok(config) = IotaNamesConfig::from_env() {
         config
     } else {
-        let chain_id = client
-            .service_info()
-            .read_mask(ServiceInfoField::CHAIN_ID)
-            .await?
-            .into_inner()
-            .chain_id
-            .ok_or_else(|| anyhow::anyhow!("node did not return a chain identifier"))?
-            .digest()?;
-        // The chain identifier is the first four bytes of the genesis
-        // checkpoint digest, hex-encoded.
-        let chain_short_id = chain_id.bytes()[..4]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
+        let chain_short_id = crate::client_commands::fetch_chain_id(client).await?;
         let chain = ChainIdentifier::from_chain_short_id(&chain_short_id)
             .map(|c| c.chain())
             .unwrap_or(Chain::Unknown);

@@ -1341,8 +1341,15 @@ impl IotaClientCommands {
                     .transactions([digest])
                     .read_mask([
                         TransactionField::TRANSACTION_DIGEST,
+                        TransactionField::TRANSACTION_BCS,
                         TransactionField::EFFECTS_BCS,
                         TransactionField::EVENTS_EVENTS_BCS,
+                        TransactionField::EVENTS_EVENTS_PACKAGE_ID,
+                        TransactionField::EVENTS_EVENTS_MODULE,
+                        TransactionField::EVENTS_EVENTS_SENDER,
+                        TransactionField::EVENTS_EVENTS_EVENT_TYPE,
+                        TransactionField::EVENTS_EVENTS_BCS_CONTENTS,
+                        TransactionField::EVENTS_EVENTS_JSON_CONTENTS,
                         TransactionField::OBJECT_CHANGES,
                         TransactionField::BALANCE_CHANGES,
                     ])
@@ -1682,20 +1689,7 @@ impl IotaClientCommands {
             }
             IotaClientCommands::ChainIdentifier => {
                 let client = context.get_grpc_client().await?;
-                let chain_id = client
-                    .service_info()
-                    .read_mask(ServiceInfoField::CHAIN_ID)
-                    .await?
-                    .into_inner()
-                    .chain_id
-                    .ok_or_else(|| anyhow!("node did not return a chain identifier"))?
-                    .digest()?;
-                // The chain identifier is the first four bytes of the genesis
-                // checkpoint digest, hex-encoded.
-                let ci = chain_id.bytes()[..4]
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>();
+                let ci = fetch_chain_id(&client).await?;
                 IotaClientCommandResult::ChainIdentifier(ci)
             }
             IotaClientCommands::SplitCoin {
@@ -3562,7 +3556,11 @@ pub fn budget_took_the_gas_coins(
     if gas_budget.is_some() || !takes_from_given_gas_coins {
         return false;
     }
-    let is_insufficient_balance = |error: &str| error.contains("Insufficient coin balance");
+    // "Insufficient coin balance" is the Move abort message the coin framework
+    // raises; both backends surface it only as text, so match it
+    // case-insensitively rather than depending on the node's exact casing.
+    let is_insufficient_balance =
+        |error: &str| error.to_lowercase().contains("insufficient coin balance");
     match result {
         IotaClientCommandResult::DryRunLocal(DryRunOutput { response, .. }) => matches!(
             response.effects.status(),
