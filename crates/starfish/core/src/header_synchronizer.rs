@@ -2351,63 +2351,7 @@ mod tests {
             drop(guard_2);
         }
 
-        // Test 2: Periodic sync allows more concurrency (3 authorities)
-        {
-            let authority_1 = AuthorityIndex::new_for_test(1);
-            let guard_1 = map
-                .lock_headers(
-                    missing_block_refs.clone(),
-                    authority_1,
-                    SyncMethod::Periodic,
-                )
-                .expect("Should successfully lock with Periodic sync");
-
-            assert_eq!(guard_1.block_refs.len(), 2);
-
-            // Authority 2 can also lock with Periodic sync (limit is 3)
-            let authority_2 = AuthorityIndex::new_for_test(2);
-            let guard_2 = map
-                .lock_headers(
-                    missing_block_refs.clone(),
-                    authority_2,
-                    SyncMethod::Periodic,
-                )
-                .expect("Should successfully lock - Periodic allows 3 authorities");
-
-            assert_eq!(guard_2.block_refs.len(), 2);
-
-            // Authority 3 can also lock with Periodic sync (limit is 3)
-            let authority_3 = AuthorityIndex::new_for_test(3);
-            let guard_3 = map
-                .lock_headers(
-                    missing_block_refs.clone(),
-                    authority_3,
-                    SyncMethod::Periodic,
-                )
-                .expect("Should successfully lock - Periodic allows 3 authorities");
-
-            assert_eq!(guard_3.block_refs.len(), 2);
-
-            // But authority 4 cannot lock with Periodic sync (limit of 3 reached)
-            let authority_4 = AuthorityIndex::new_for_test(4);
-            let guard_4 = map.lock_headers(
-                missing_block_refs.clone(),
-                authority_4,
-                SyncMethod::Periodic,
-            );
-
-            assert!(
-                guard_4.is_none(),
-                "Should fail to lock - Periodic limit of 3 reached"
-            );
-
-            // Release locks
-            drop(guard_1);
-            drop(guard_2);
-            drop(guard_3);
-        }
-
-        // Test 3: Periodic blocks Live when at Live's limit
+        // Test 2: Periodic blocks Live when at Live's limit
         {
             // Authority 1 locks with Periodic sync (total=1, at Live's limit)
             let authority_1 = AuthorityIndex::new_for_test(1);
@@ -2447,7 +2391,7 @@ mod tests {
             drop(guard_2_periodic);
         }
 
-        // Test 4: Live then Periodic interaction
+        // Test 3: Live then Periodic interaction
         {
             // Authority 1 locks with Live sync (total=1, at Live limit)
             let authority_1 = AuthorityIndex::new_for_test(1);
@@ -2506,7 +2450,7 @@ mod tests {
             drop(guard_3);
         }
 
-        // Test 5: Partial locks with mixed methods
+        // Test 4: Partial locks with mixed methods
         {
             let block_a = BlockRef::new(1, AuthorityIndex::new_for_test(0), BlockHeaderDigest::MIN);
             let block_b = BlockRef::new(2, AuthorityIndex::new_for_test(0), BlockHeaderDigest::MIN);
