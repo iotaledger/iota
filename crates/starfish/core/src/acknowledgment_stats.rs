@@ -309,7 +309,7 @@ mod test {
         assert_eq!(stats.depth_counts[1][2][1], 1);
         assert_eq!(stats.depth_counts[1][3][0], 1);
         assert_eq!(stats.depth_counts[1][0][ACK_DEPTH_BUCKETS - 1], 1);
-        assert_eq!(stats.depth_counts[1][1], [0; ACK_DEPTH_BUCKETS]);
+        assert_eq!(stats.samples(1.into(), 1.into()), 0);
 
         // A header at the 2n cap and a header after a skipped round add
         // nothing.
@@ -319,7 +319,7 @@ mod test {
             &header_with_acknowledgments(20, 2, &[], capped),
             false,
         );
-        assert_eq!(stats.depth_counts[2][3], [0; ACK_DEPTH_BUCKETS]);
+        assert_eq!(stats.samples(2.into(), 3.into()), 0);
         let after_skipped_round = VerifiedBlockHeader::new_for_test(
             TestBlockHeader::new(20, 3)
                 .set_ancestors(vec![block_ref(18, 3)])
@@ -327,7 +327,7 @@ mod test {
                 .build(),
         );
         stats.record_header(&context, &after_skipped_round, false);
-        assert_eq!(stats.depth_counts[3][1], [0; ACK_DEPTH_BUCKETS]);
+        assert_eq!(stats.samples(3.into(), 1.into()), 0);
 
         // Our own block references voters 1 and 2 of the previous round, not
         // 3, and its acknowledgments are not counted.
@@ -335,15 +335,15 @@ mod test {
         stats.record_header(&context, &own_header, false);
         assert_eq!(stats.referenced, vec![1, 1, 1, 0]);
         assert_eq!(stats.own_blocks, 1);
-        assert_eq!(stats.depth_counts[0][3], [0; ACK_DEPTH_BUCKETS]);
+        assert_eq!(stats.samples(0.into(), 3.into()), 0);
 
         // A leader block chooses its acknowledgments, so it adds no samples.
         stats.record_header(
             &context,
-            &header_with_acknowledgments(21, 2, &[0], vec![block_ref(20, 3)]),
+            &header_with_acknowledgments(21, 2, &[], vec![block_ref(20, 3)]),
             true,
         );
-        assert_eq!(stats.depth_counts[2][3], [0; ACK_DEPTH_BUCKETS]);
+        assert_eq!(stats.samples(2.into(), 3.into()), 0);
     }
 
     #[tokio::test]
@@ -441,8 +441,6 @@ mod test {
         // [8, 5, 5, 5]: 23 against a quorum of 3 * 8.
         stats.own_blocks = 8;
         stats.referenced = vec![8, 5, 5, 5];
-        stats.set_acknowledgment_depth(1.into(), 2.into(), 4);
-        stats.set_acknowledgment_depth(3.into(), 2.into(), 4);
         assert!(deferred_at_round_10(&stats, &context, vec![block_ref(9, 2)]).is_empty());
     }
 
