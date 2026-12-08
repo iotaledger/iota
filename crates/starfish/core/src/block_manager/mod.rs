@@ -1052,7 +1052,8 @@ mod tests {
     }
 
     /// An incoming header whose only missing ancestor is below a non-zero GC
-    /// floor is accepted directly and is not registered for fetching.
+    /// floor is accepted directly and is not registered for fetching, and the
+    /// floor is recorded as applied.
     #[tokio::test]
     async fn gc_eviction_accepts_header_with_only_old_missing_ancestors() {
         use gc_eviction_helpers::*;
@@ -1088,6 +1089,7 @@ mod tests {
             block_manager.blocks_to_fetch().is_empty(),
             "old ancestor below gc_floor should not be queued for fetching"
         );
+        assert_eq!(block_manager.last_gc_floor_applied, gc_floor);
     }
 
     /// Hostname of an arbitrary committee member, for the metric's peer label.
@@ -1350,40 +1352,6 @@ mod tests {
         block_manager.try_accept_block_headers(vec![], DataSource::Test);
 
         assert_eq!(block_manager.suspended_transactions.len(), 0);
-    }
-
-    /// Accepting a header advances the applied gc floor to the commit's gc
-    /// floor: the sweep runs on every accept, so a header whose only missing
-    /// ancestor is below that floor is accepted (not suspended) and the floor
-    /// is recorded as applied.
-    #[tokio::test]
-    async fn gc_eviction_advances_applied_floor_on_accept() {
-        use gc_eviction_helpers::*;
-
-        let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let gc_depth = context.protocol_config.gc_depth();
-
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let commit_leader_round = gc_depth * 2 + 200;
-        plant_last_commit(&dag_state, commit_leader_round);
-
-        let mut block_manager = BlockManager::new(context, dag_state.clone());
-
-        let gc_floor = dag_state.read().gc_round_for_last_commit();
-        assert!(gc_floor > 0);
-        let old_ancestor = block_ref(gc_floor.saturating_sub(10), 0);
-        let h = header(gc_floor + 50, 1, vec![old_ancestor]);
-
-        let (accepted, missing) =
-            block_manager.try_accept_block_headers(vec![h.clone()], DataSource::Test);
-        assert_eq!(accepted, vec![h]);
-        assert!(
-            missing.is_empty(),
-            "old ancestor below gc_floor should not be reported as missing"
-        );
-        assert_eq!(block_manager.last_gc_floor_applied, gc_floor);
     }
 
     /// A header suspended at an earlier (lower) gc_floor must not be promoted
