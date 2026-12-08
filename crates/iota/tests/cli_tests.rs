@@ -24,7 +24,6 @@ use iota::{
         SwitchResponse, TxProcessingArgs, budget_took_the_gas_coins, estimate_gas_budget,
     },
     client_ptb::ptb::{PTB, PTBCommandResult},
-    displays::{DevInspectOutput, DryRunOutput},
     iota_commands::{IotaCommand, IotaEnvConfig},
     key_identity::{KeyIdentity, get_identity_address},
 };
@@ -4723,12 +4722,10 @@ async fn dry_run_on_both_backends(
     let IotaClientCommandResult::DryRun(node, _) = node else {
         panic!("expected a node DryRun result");
     };
-    let IotaClientCommandResult::DryRunLocal(DryRunOutput {
-        response: local, ..
-    }) = local
-    else {
+    let IotaClientCommandResult::DryRunLocal(output) = local else {
         panic!("expected a local DryRun result");
     };
+    let local = output.response;
     // The node runs the dry run over gRPC and the local backend over the Move
     // VM, so their representations differ. Check that both reach the same
     // execution status, then return the local response for the detailed checks.
@@ -5119,13 +5116,12 @@ async fn test_local_dry_run_renders_move_abort_without_json_rpc() -> Result<(), 
         .unwrap(),
         display: HashSet::new(),
     };
-    let IotaClientCommandResult::DryRunLocal(DryRunOutput {
-        response,
-        local: true,
-    }) = IotaClientCommands::PTB(ptb).execute(&mut context).await?
+    let IotaClientCommandResult::DryRunLocal(output) =
+        IotaClientCommands::PTB(ptb).execute(&mut context).await?
     else {
         panic!("expected a local DryRun result");
     };
+    let response = output.response;
     let IotaExecutionStatus::Failure { error } = response.effects.status() else {
         panic!("clever_aborter must abort");
     };
@@ -5186,12 +5182,10 @@ async fn dev_inspect_on_both_backends(
     let IotaClientCommandResult::DevInspect(node) = node else {
         panic!("expected a node DevInspect result");
     };
-    let IotaClientCommandResult::DevInspectLocal(DevInspectOutput {
-        response: local, ..
-    }) = local
-    else {
+    let IotaClientCommandResult::DevInspectLocal(output) = local else {
         panic!("expected a local DevInspect result");
     };
+    let local = output.response;
     // The node runs dev inspect over gRPC and the local backend over the Move
     // VM, so their representations differ. Check that both reach the same
     // execution status, then return the local results for the detailed checks.
@@ -5393,13 +5387,12 @@ async fn test_ptb_local_dry_run() -> Result<(), anyhow::Error> {
     };
     let (
         IotaClientCommandResult::DryRun(node, _),
-        IotaClientCommandResult::DryRunLocal(DryRunOutput {
-            response: local, ..
-        }),
+        IotaClientCommandResult::DryRunLocal(local_output),
     ) = (*node_result, *local_result)
     else {
         panic!("expected DryRun results");
     };
+    let local = local_output.response;
     let node_success = node
         .executed_transaction()
         .and_then(|executed| executed.effects())

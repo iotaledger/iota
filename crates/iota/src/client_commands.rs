@@ -2614,10 +2614,7 @@ impl Display for IotaClientCommandResult {
                 write!(
                     writer,
                     "{}",
-                    crate::displays::ExecutedTransactionDisplay {
-                        executed: &**executed,
-                        sections,
-                    }
+                    crate::displays::ExecutedTransactionDisplay { executed, sections }
                 )?;
             }
             IotaClientCommandResult::RawObject(object) => {
@@ -2818,10 +2815,10 @@ impl Display for IotaClientCommandResult {
                 writeln!(f, "{}", Pretty(&**simulated))?;
             }
             IotaClientCommandResult::DryRunLocal(output) => {
-                writeln!(f, "{}", Pretty(output))?;
+                writeln!(f, "{}", Pretty(output.as_ref()))?;
             }
             IotaClientCommandResult::DevInspectLocal(output) => {
-                writeln!(f, "{}", Pretty(output))?;
+                writeln!(f, "{}", Pretty(output.as_ref()))?;
             }
         }
         write!(f, "{}", writer.trim_end_matches('\n'))
@@ -3272,8 +3269,8 @@ pub enum IotaClientCommandResult {
     DevInspect(
         #[serde(serialize_with = "serialize_simulated_transaction")] Box<SimulatedTransaction>,
     ),
-    DryRunLocal(DryRunOutput),
-    DevInspectLocal(DevInspectOutput),
+    DryRunLocal(Box<DryRunOutput>),
+    DevInspectLocal(Box<DevInspectOutput>),
     Envs(Vec<IotaEnv>, Option<String>),
     ExecutedTransaction(
         #[serde(
@@ -3642,8 +3639,8 @@ pub fn budget_took_the_gas_coins(
     let is_insufficient_balance =
         |error: &str| error.to_lowercase().contains("insufficient coin balance");
     match result {
-        IotaClientCommandResult::DryRunLocal(DryRunOutput { response, .. }) => matches!(
-            response.effects.status(),
+        IotaClientCommandResult::DryRunLocal(output) => matches!(
+            output.response.effects.status(),
             IotaExecutionStatus::Failure { error } if is_insufficient_balance(error)
         ),
         IotaClientCommandResult::DryRun(simulated, _) => simulated
