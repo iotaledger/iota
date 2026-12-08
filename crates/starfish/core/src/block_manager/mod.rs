@@ -1094,9 +1094,7 @@ mod tests {
     }
 
     /// A source subject to the far-future bound keeps a header at the ceiling
-    /// and drops every header above it, counting each one, so a Byzantine peer
-    /// streaming far-future rounds cannot grow the suspender without bound.
-    /// The commit syncer, which catches a node up past the bound, keeps all.
+    /// and drops and counts each header above it; the commit syncer keeps all.
     #[rstest]
     #[case::block_bundle_stream(DataSource::BlockBundleStream, 1)]
     #[case::block_streaming(DataSource::BlockStreaming, 1)]
@@ -1141,7 +1139,7 @@ mod tests {
                 .with_label_values(&[source.as_str(), peer_hostname])
                 .get(),
             (headers.len() - kept_count) as u64,
-            "every dropped header is counted, not one per call"
+            "each dropped header is counted"
         );
     }
 
