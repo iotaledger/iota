@@ -412,7 +412,7 @@ class RustTestOrchestrator:
         filter_set = ""
         
         # we always exclude the following tests, because they need shared state and are incompatible with nextest.
-        # they are run separately after the nextest tests via "cargo test"
+        # they are run separately via "cargo test"
         exclude_set = self.build_filterset_excluded(self.FILTERSET_TESTS_POSTGRES_SHARED_TEST_RUNTIME)
         
         tests_added = False
