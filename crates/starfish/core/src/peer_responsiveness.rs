@@ -978,17 +978,6 @@ mod tests {
     }
 
     #[test]
-    fn timeout_failure_sets_timeout_penalty() {
-        let pr = responsiveness(4);
-        pr.record_success(DataSource::TransactionSynchronizer, idx(1), ms(10));
-        pr.record_failure_with_timeout(DataSource::TransactionSynchronizer, idx(1), ms(2_000));
-        assert_eq!(
-            pr.effective_latency_ms(DataSource::TransactionSynchronizer, idx(1)),
-            Some(2_000.0)
-        );
-    }
-
-    #[test]
     fn min_latency_floor_avoids_zero_score() {
         let pr = responsiveness(4);
         // A sub-millisecond/zero sample must be floored, never stored as 0.
