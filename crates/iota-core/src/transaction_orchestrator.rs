@@ -81,6 +81,10 @@ use crate::{
 
 const WAIT_FOR_FINALITY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The longest wait between two attempts of a background retry, also when
+/// validators ask for a longer one.
+const MAX_BACKGROUND_RETRY_DELAY: Duration = Duration::from_secs(300);
+
 /// The submission flow for a transaction, selected per request by the
 /// epoch's P-COOL flag.
 enum Driver<A: Clone> {
@@ -886,6 +890,7 @@ where
                         metrics,
                         request,
                         client_addr,
+                        None,
                     );
                 }
                 (None, seq)
@@ -989,6 +994,7 @@ where
                         metrics,
                         request,
                         client_addr,
+                        requested_retry_after(&error),
                     );
                 }
                 return Err(error);
@@ -1044,9 +1050,11 @@ where
     /// task detached from the caller, so the transaction still reaches
     /// finality once the transient condition clears.
     ///
-    /// Attempts share the in-flight dedup with client submissions, so a
-    /// client resubmission of the same digest never runs alongside an
-    /// attempt.
+    /// The first attempt waits for `retry_after` when it is set. Each later
+    /// attempt waits for the backoff delay, or for the delay the validators
+    /// asked for if that is longer. Attempts share the in-flight dedup with
+    /// client submissions, so a client resubmission of the same digest never
+    /// runs alongside an attempt.
     ///
     /// The loop stops on success, on a non-retriable error, or after
     /// `MAX_BACKGROUND_RETRIES` attempts. A node restart drops the loop.
@@ -1057,6 +1065,7 @@ where
         metrics: Arc<TransactionOrchestratorMetrics>,
         request: ExecuteTransactionRequestV1,
         client_addr: Option<SocketAddr>,
+        retry_after: Option<Duration>,
     ) {
         const MAX_BACKGROUND_RETRIES: usize = 10;
 
@@ -1069,8 +1078,13 @@ where
         );
         spawn_monitored_task!(async move {
             let _in_progress = in_progress;
-            let backoff =
-                backoff::ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(300));
+            if let Some(retry_after) = retry_after {
+                sleep(retry_after).await;
+            }
+            let backoff = backoff::ExponentialBackoff::new(
+                Duration::from_secs(1),
+                MAX_BACKGROUND_RETRY_DELAY,
+            );
             for (attempt, delay) in backoff.take(MAX_BACKGROUND_RETRIES).enumerate() {
                 let result = Self::submit_with_transaction_driver(
                     td.clone(),
@@ -1124,15 +1138,17 @@ where
                             .background_retry_attempts
                             .with_label_values(&["retriable"])
                             .inc();
+                        let wait = requested_retry_after(&e)
+                            .map_or(delay, |retry_after| retry_after.max(delay));
                         debug!(
                             ?tx_digest,
                             "background retry {attempt} failed with a retriable error: {e:?}; \
                              waiting {:.3}s before the next attempt",
-                            delay.as_secs_f32()
+                            wait.as_secs_f32()
                         );
+                        sleep(wait).await;
                     }
                 }
-                sleep(delay).await;
             }
         });
     }
@@ -1674,6 +1690,17 @@ fn is_retriable_submission_error(e: &QuorumDriverError) -> bool {
             | QuorumDriverError::SystemOverload { .. }
             | QuorumDriverError::SystemOverloadRetryAfter { .. }
     )
+}
+
+/// The delay the validators asked for before the next submission, if any,
+/// at most `MAX_BACKGROUND_RETRY_DELAY`.
+fn requested_retry_after(e: &QuorumDriverError) -> Option<Duration> {
+    match e {
+        QuorumDriverError::SystemOverloadRetryAfter {
+            retry_after_secs, ..
+        } => Some(Duration::from_secs(*retry_after_secs).min(MAX_BACKGROUND_RETRY_DELAY)),
+        _ => None,
+    }
 }
 
 /// Map a `TransactionDriverError` to a `QuorumDriverError` for client
