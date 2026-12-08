@@ -4,10 +4,10 @@
 
 use std::fmt::{Display, Formatter};
 
+use fastcrypto::encoding::{Base64, Encoding};
 use iota_grpc_types::v1::transaction::{
     ExecutedTransaction, object_change::Kind as ObjectChangeKind,
 };
-use fastcrypto::encoding::{Base64, Encoding};
 use iota_sdk_types::{Input, ObjectReference, Transaction, TransactionKind};
 use iota_types::effects::TransactionEffectsAPI;
 use tabled::{
