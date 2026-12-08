@@ -1196,7 +1196,7 @@ mod tests {
             commit_syncer::{
                 CommitSyncType, Inner,
                 fast::{FastCommitSyncer, FastSyncOutput},
-                tests::FakeNetworkClient,
+                tests::{FakeNetworkClient, assert_unprovable_faults},
             },
             commit_vote_monitor::CommitVoteMonitor,
             context::Context,
@@ -1666,19 +1666,6 @@ mod tests {
             .await
             .unwrap_err();
             (err, inner)
-        }
-
-        /// Asserts the peers' unprovable fault counts and that no provable
-        /// fault was recorded.
-        fn assert_unprovable_faults(inner: &Inner<FakeNetworkClient>, expected: Vec<u64>) {
-            assert_eq!(
-                inner.misbehavior_store.in_memory_faulty_blocks_unprovable(),
-                expected
-            );
-            assert_eq!(
-                inner.misbehavior_store.in_memory_faulty_blocks_provable(),
-                vec![0; 4]
-            );
         }
 
         /// An entry referencing a transaction no commit in the range commits
