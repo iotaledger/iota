@@ -820,33 +820,23 @@ mod tests {
 
     #[test]
     fn request_paths_map_to_their_group() {
-        let group =
-            |method: &str| RpcGroup::from_path(&format!("{CONSENSUS_SERVICE_PATH_PREFIX}{method}"));
-
-        assert!(matches!(
-            group("SubscribeBlockBundles"),
-            Some(RpcGroup::Subscribe)
-        ));
-        assert!(matches!(
-            group("FetchBlockHeaders"),
-            Some(RpcGroup::HeaderFetch)
-        ));
-        assert!(matches!(
-            group("FetchLatestBlockHeaders"),
-            Some(RpcGroup::HeaderFetch)
-        ));
-        assert!(matches!(
-            group("FetchTransactions"),
-            Some(RpcGroup::TransactionFetch)
-        ));
-        assert!(matches!(group("FetchCommits"), Some(RpcGroup::CommitFetch)));
-        assert!(matches!(
-            group("FetchCommitsAndTransactions"),
-            Some(RpcGroup::CommitFetch)
-        ));
-
-        assert!(group("GetLatestRounds").is_none());
-        assert!(group("Unknown").is_none());
+        for (method, group) in [
+            ("SubscribeBlockBundles", Some("subscribe")),
+            ("FetchBlockHeaders", Some("header_fetch")),
+            ("FetchLatestBlockHeaders", Some("header_fetch")),
+            ("FetchTransactions", Some("transaction_fetch")),
+            ("FetchCommits", Some("commit_fetch")),
+            ("FetchCommitsAndTransactions", Some("commit_fetch")),
+            ("GetLatestRounds", None),
+            ("Unknown", None),
+        ] {
+            let path = format!("{CONSENSUS_SERVICE_PATH_PREFIX}{method}");
+            assert_eq!(
+                RpcGroup::from_path(&path).map(RpcGroup::as_str),
+                group,
+                "{method}"
+            );
+        }
         assert!(RpcGroup::from_path("/other.Service/FetchCommits").is_none());
         assert!(RpcGroup::from_path("FetchCommits").is_none());
     }
