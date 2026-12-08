@@ -99,8 +99,8 @@ A rule is an IP address or a network in CIDR notation, and matches the full addr
 
 A narrower network comes before a wider network that holds it:
 
-- With `deny: 198.51.100.7` before `allow: 198.51.100.0/24`, the node refuses `198.51.100.7` and serves the rest of the network.
-- With `allow: 192.0.2.7` before `deny: 192.0.2.0/24`, the node serves `192.0.2.7` and refuses the rest of the network.
+- With the rules `deny 198.51.100.7` and then `allow 198.51.100.0/24`, the node refuses `198.51.100.7` and serves the rest of the network.
+- With the rules `allow 192.0.2.7` and then `deny 192.0.2.0/24`, the node serves `192.0.2.7` and refuses the rest of the network.
 
 ```yaml
 policy-config:
