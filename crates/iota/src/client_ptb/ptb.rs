@@ -338,7 +338,7 @@ impl PTB {
                 return Ok(PTBCommandResult::DevInspect(response));
             }
             IotaClientCommandResult::DevInspectLocal(output) => {
-                return Ok(PTBCommandResult::DevInspectLocal(Box::new(output)));
+                return Ok(PTBCommandResult::DevInspectLocal(output));
             }
             _ => anyhow::bail!("Internal error, unexpected response from PTB execution."),
         };
