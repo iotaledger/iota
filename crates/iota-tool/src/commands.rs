@@ -281,7 +281,7 @@ pub enum ToolCommand {
         /// its attempts and the pauses between them. A failed download is
         /// tried at least twice, unless the file is missing or access is
         /// denied. A file that still fails after that ends the restore, and so
-        /// does a failed retry when no download succeeded for that long; run
+        /// does a failed retry when no download made progress for that long; run
         /// the command again to continue it.
         #[arg(long, default_value_t = iota_snapshot::progress::DEFAULT_DOWNLOAD_RETRY_TIMEOUT.as_secs())]
         download_retry_timeout_secs: u64,

@@ -6,8 +6,12 @@
 //! responds, and retries failed attempts.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -24,11 +28,14 @@ use crate::progress::println_or_log;
 /// parallel downloads is halved.
 const FAILED_FILES_PER_DECREASE: usize = 3;
 
-/// How long after a decrease of the limit of parallel downloads failures do
-/// not count. The first retries of the files that failed start within a
-/// second, and their failures would otherwise halve the limit again before it
-/// had a chance to help.
-const FAILURES_IGNORED_AFTER_A_DECREASE: Duration = Duration::from_secs(10);
+/// The shortest time between two decreases of the limit of parallel downloads.
+/// Downloads that started before a decrease often fail after it for the same
+/// reason, and should not lower the limit again.
+const MIN_TIME_BETWEEN_DECREASES: Duration = Duration::from_secs(60);
+
+/// How long a failed download counts toward a decrease of the limit of
+/// parallel downloads, so that failures spread over a long run do not add up.
+const FAILED_FILE_COUNTS_FOR: Duration = Duration::from_secs(60);
 
 /// After this many successful downloads since the last change of the limit of
 /// parallel downloads, each started after the latest decrease, the limit is
@@ -82,18 +89,19 @@ pub(crate) fn classify_download_failure(err: &anyhow::Error) -> DownloadFailure 
 
 /// The limit of download attempts that may run at once.
 ///
-/// The limit starts at the maximum. It is halved, down to one, when the
-/// downloads of several files fail in a row, and it grows back by one after a
-/// run of successful downloads.
+/// The limit starts at the maximum. It is halved, down to one, when the server
+/// throttles a download or when the downloads of several files fail in a row,
+/// at most once a minute, and it grows back by one after a run of successful
+/// downloads.
 pub(crate) struct ParallelDownloads {
     limit: usize,
     max: usize,
     num_decreases: u64,
     latest_decrease: Option<Instant>,
     successes_since_change: usize,
-    // The files whose downloads failed since the last success, counting only
-    // failures that may lower the limit.
-    failed_files: HashSet<Path>,
+    // The files whose downloads failed since the last success, with the time
+    // of their latest failure.
+    failed_files: HashMap<Path, Instant>,
 }
 
 impl ParallelDownloads {
@@ -105,7 +113,7 @@ impl ParallelDownloads {
             num_decreases: 0,
             latest_decrease: None,
             successes_since_change: 0,
-            failed_files: HashSet::new(),
+            failed_files: HashMap::new(),
         }
     }
 
@@ -159,30 +167,37 @@ impl ParallelDownloads {
         num_decreases_at_start: u64,
         now: Instant,
     ) -> Option<String> {
-        let reason = match failure {
-            DownloadFailure::Permanent => return None,
-            DownloadFailure::Throttled => "the download server asks for fewer requests",
-            DownloadFailure::Transient => "downloads keep failing",
-        };
         // A failure of an attempt that started before the latest decrease
         // happened under the old limit, which is already reduced. At a limit
         // of one there is nothing to lower, and counting would only hold back
-        // the next increase.
-        let ignored_until = self
+        // the next increase. Right after a decrease, the retries of the files
+        // that failed would fail again before the lower limit can help.
+        let decreased_recently = self
             .latest_decrease
-            .map(|latest| latest + FAILURES_IGNORED_AFTER_A_DECREASE);
-        if num_decreases_at_start != self.num_decreases
+            .is_some_and(|latest| now < latest + MIN_TIME_BETWEEN_DECREASES);
+        if failure == DownloadFailure::Permanent
+            || num_decreases_at_start != self.num_decreases
             || self.limit == 1
-            || ignored_until.is_some_and(|until| now < until)
+            || decreased_recently
         {
             return None;
         }
-        // One file that keeps failing says little about the server. At a low
-        // limit few files run at once, so fewer have to fail.
-        self.failed_files.insert(path.clone());
-        if self.failed_files.len() < FAILED_FILES_PER_DECREASE.min(self.limit) {
-            return None;
-        }
+        let reason = match failure {
+            DownloadFailure::Permanent => return None,
+            DownloadFailure::Throttled => "the download server asks for fewer requests",
+            DownloadFailure::Transient => {
+                // One file that keeps failing says little about the server.
+                // Failures far apart say little about the limit. At a low
+                // limit few files run at once, so fewer have to fail.
+                self.failed_files.insert(path.clone(), now);
+                self.failed_files
+                    .retain(|_, failed_at| now < *failed_at + FAILED_FILE_COUNTS_FOR);
+                if self.failed_files.len() < FAILED_FILES_PER_DECREASE.min(self.limit) {
+                    return None;
+                }
+                "downloads keep failing"
+            }
+        };
         self.num_decreases += 1;
         self.latest_decrease = Some(now);
         self.failed_files.clear();
@@ -203,7 +218,8 @@ pub(crate) struct DownloadRetries {
     /// The longest time the attempts of one file and the pauses between them
     /// may take. Time spent waiting until fewer downloads run than the limit
     /// does not count. A file always gets a second attempt, even when its
-    /// first attempt alone took longer.
+    /// first attempt alone took longer. A failed retry also ends the run when
+    /// no download made progress for this long.
     pub(crate) timeout: Duration,
     /// The pauses between the attempts of one file. Each file starts with a
     /// copy of it.
@@ -304,8 +320,12 @@ pub(crate) struct DownloadQueue<'a, File, Output, StartAttempt> {
     parallel_downloads: &'a mut ParallelDownloads,
     retries: DownloadRetries,
     multi_progress: MultiProgress,
-    // When a download last succeeded, or when the queue was created.
-    latest_success: Instant,
+    // Counts every byte any attempt received, if the caller passed one.
+    bytes_received: Option<Arc<AtomicU64>>,
+    // When a download last succeeded or any attempt last received bytes, or
+    // when the queue was created, and the count of bytes at that time.
+    latest_progress: Instant,
+    bytes_at_latest_progress: u64,
 }
 
 impl<'a, File, Output, StartAttempt> DownloadQueue<'a, File, Output, StartAttempt>
@@ -333,8 +353,33 @@ where
             parallel_downloads,
             retries,
             multi_progress,
-            latest_success: Instant::now(),
+            bytes_received: None,
+            latest_progress: Instant::now(),
+            bytes_at_latest_progress: 0,
         }
+    }
+
+    /// Takes `bytes_received`, which counts every byte the attempts receive,
+    /// as a sign of progress: the run does not end for lack of a successful
+    /// download while bytes arrive.
+    pub(crate) fn with_bytes_received(mut self, bytes_received: Arc<AtomicU64>) -> Self {
+        self.bytes_at_latest_progress = bytes_received.load(Ordering::Relaxed);
+        self.bytes_received = Some(bytes_received);
+        self
+    }
+
+    /// The time since a download last succeeded or an attempt last received
+    /// bytes.
+    fn time_without_progress(&mut self) -> Duration {
+        let now = Instant::now();
+        if let Some(bytes_received) = &self.bytes_received {
+            let bytes = bytes_received.load(Ordering::Relaxed);
+            if bytes != self.bytes_at_latest_progress {
+                self.bytes_at_latest_progress = bytes;
+                self.latest_progress = now;
+            }
+        }
+        now - self.latest_progress
     }
 
     /// The next downloaded file, in the order the downloads end. When it
@@ -348,7 +393,8 @@ where
     /// Returns an error when an attempt fails with [`FailedAttempt::Other`],
     /// when a download fails with a missing file or denied access, when a
     /// file still fails after its retries used up the timeout, when a file
-    /// fails again after a retry while no download succeeded for the timeout,
+    /// fails again after a retry while no download made progress for the
+    /// timeout,
     /// or when its bytes did not match the manifest checksum in a few
     /// attempts. Attempts that
     /// still run go on until the queue is dropped.
@@ -438,7 +484,7 @@ where
         let path = started.path.clone();
         let (error, took, wrong_checksum) = match result {
             Ok(output) => {
-                self.latest_success = Instant::now();
+                self.latest_progress = Instant::now();
                 if let Some(line) = self
                     .parallel_downloads
                     .record_success(num_decreases_at_start)
@@ -486,15 +532,15 @@ where
         // Each file's retry time counts only its own attempts and pauses. When
         // the limit is low and every attempt fails slowly, the files take
         // turns and the run would last many times the timeout.
-        let without_success = Instant::now() - self.latest_success;
-        if !is_first_attempt && without_success > timeout {
+        let without_progress = self.time_without_progress();
+        if !is_first_attempt && !wrong_checksum && without_progress > timeout {
             self.println(format!(
-                "Download of {path} failed, and no download succeeded for {}: {error:#}",
-                format_duration(without_success),
+                "Download of {path} failed, and no download made progress for {}: {error:#}",
+                format_duration(without_progress),
             ));
             return Some(Err(error.context(format!(
-                "failed to download {path}; no download succeeded for {}",
-                format_duration(without_success)
+                "failed to download {path}; no download made progress for {}",
+                format_duration(without_progress)
             ))));
         }
         let pause = started
@@ -555,7 +601,10 @@ mod tests {
     use std::{
         collections::{BTreeSet, HashMap},
         num::NonZeroUsize,
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
         time::Duration,
     };
 
@@ -882,8 +931,8 @@ mod tests {
         );
     }
 
-    /// Eight attempts start, and the first one is throttled, which halves the
-    /// limit to four. The other seven still run, ending one every 100 ms, so
+    /// Eight attempts start, and three of them are throttled, which halves the
+    /// limit to four. The other five still run, ending one every 100 ms, so
     /// the next attempt starts only once three of them run.
     #[tokio::test(start_paused = true)]
     async fn after_a_decrease_nothing_starts_until_fewer_downloads_run_than_the_limit() {
@@ -1132,7 +1181,7 @@ mod tests {
     /// At a limit of one, the started files take turns, and each one's retry
     /// time only counts its own attempts, 100 s each: a fails at 100 s, b at
     /// 200 s, a again at 300 s. b's second attempt fails at 400 s, when no
-    /// download succeeded for longer than the 300 s timeout, and ends the run,
+    /// download made progress for longer than the 300 s timeout, and ends the run,
     /// although b's own retry time is only 200 s.
     #[tokio::test(start_paused = true)]
     async fn the_run_ends_when_no_download_succeeded_for_the_retry_timeout() {
@@ -1142,7 +1191,7 @@ mod tests {
         let now = Instant::now();
         for (name, at) in [("x", now), ("y", now), ("z", now)].into_iter().chain(
             [("v", now), ("w", now)]
-                .map(|(name, at)| (name, at + super::FAILURES_IGNORED_AFTER_A_DECREASE)),
+                .map(|(name, at)| (name, at + super::MIN_TIME_BETWEEN_DECREASES)),
         ) {
             let num_decreases = parallel_downloads.num_decreases();
             parallel_downloads.record_failure(
@@ -1164,7 +1213,7 @@ mod tests {
 
         let error = download_all(&mut queue).await.unwrap_err();
         assert!(
-            format!("{error:#}").contains("no download succeeded"),
+            format!("{error:#}").contains("no download made progress"),
             "{error:#}"
         );
         assert!(
@@ -1173,6 +1222,41 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+    }
+
+    /// Bytes that arrive keep the run going although no download succeeds,
+    /// until a file's own retry time is used up.
+    #[tokio::test(start_paused = true)]
+    async fn received_bytes_count_as_progress() {
+        const TIMEOUT: Duration = Duration::from_secs(300);
+        let script = Script::all_names(&[after(100_000, Outcome::FailsTransiently)]);
+        let mut parallel_downloads = parallel_downloads(1);
+        let bytes_received = Arc::new(AtomicU64::new(0));
+        let receiving = tokio::spawn({
+            let bytes_received = bytes_received.clone();
+            async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    bytes_received.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        let mut queue = DownloadQueue::new(
+            script.files(),
+            script.start_attempt(),
+            &mut parallel_downloads,
+            retries(TIMEOUT, ms(1)),
+            hidden_multi_progress(),
+        )
+        .with_bytes_received(bytes_received);
+
+        let error = download_all(&mut queue).await.unwrap_err();
+        receiving.abort();
+        assert!(
+            !format!("{error:#}").contains("no download made progress"),
+            "{error:#}"
+        );
+        assert_eq!(script.started_files(), ["a", "a", "a"]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1269,10 +1353,13 @@ mod tests {
             self.start + self.elapsed
         }
 
-        /// Moves past the time in which failures after a decrease do not
-        /// count.
+        fn advance(&mut self, by: Duration) {
+            self.elapsed += by;
+        }
+
+        /// Moves past the time in which no further decrease happens.
         fn wait_out_a_decrease(&mut self) {
-            self.elapsed += super::FAILURES_IGNORED_AFTER_A_DECREASE;
+            self.advance(super::MIN_TIME_BETWEEN_DECREASES);
         }
     }
 
@@ -1293,20 +1380,15 @@ mod tests {
         parallel_downloads.record_success(num_decreases);
     }
 
-    /// Lets 3 different files fail, which halves the limit unless failures do
-    /// not count now.
-    fn fail_three_files(
-        parallel_downloads: &mut ParallelDownloads,
-        clock: &Clock,
-        failure: DownloadFailure,
-    ) {
+    /// Lets 3 different files fail transiently.
+    fn fail_three_files(parallel_downloads: &mut ParallelDownloads, clock: &Clock) {
         for name in ["x", "y", "z"] {
-            fail(parallel_downloads, clock, name, failure);
+            fail(parallel_downloads, clock, name, DownloadFailure::Transient);
         }
     }
 
     #[test]
-    fn throttled_downloads_of_three_files_halve_the_limit() {
+    fn a_throttled_download_halves_the_limit() {
         let clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(8);
         fail(
@@ -1315,50 +1397,164 @@ mod tests {
             "a",
             DownloadFailure::Throttled,
         );
+        assert_eq!(parallel_downloads.limit(), 4);
+    }
+
+    #[test]
+    fn the_limit_is_halved_at_most_once_a_minute() {
+        let mut clock = Clock::new();
+        let mut parallel_downloads = parallel_downloads(8);
+        fail(
+            &mut parallel_downloads,
+            &clock,
+            "a",
+            DownloadFailure::Throttled,
+        );
+        assert_eq!(parallel_downloads.limit(), 4);
+        clock.advance(Duration::from_secs(59));
+        fail(
+            &mut parallel_downloads,
+            &clock,
+            "a",
+            DownloadFailure::Throttled,
+        );
+        fail_three_files(&mut parallel_downloads, &clock);
+        assert_eq!(parallel_downloads.limit(), 4);
+        clock.advance(Duration::from_secs(1));
+        fail(
+            &mut parallel_downloads,
+            &clock,
+            "a",
+            DownloadFailure::Throttled,
+        );
+        assert_eq!(parallel_downloads.limit(), 2);
+    }
+
+    #[test]
+    fn transient_failures_of_three_files_halve_the_limit() {
+        let clock = Clock::new();
+        let mut parallel_downloads = parallel_downloads(8);
+        fail(
+            &mut parallel_downloads,
+            &clock,
+            "a",
+            DownloadFailure::Transient,
+        );
         fail(
             &mut parallel_downloads,
             &clock,
             "b",
-            DownloadFailure::Throttled,
+            DownloadFailure::Transient,
         );
         assert_eq!(parallel_downloads.limit(), 8);
         fail(
             &mut parallel_downloads,
             &clock,
             "c",
-            DownloadFailure::Throttled,
+            DownloadFailure::Transient,
         );
         assert_eq!(parallel_downloads.limit(), 4);
     }
 
     #[test]
-    fn one_file_that_stays_throttled_keeps_the_limit() {
-        let mut clock = Clock::new();
+    fn transient_failures_of_one_file_keep_the_limit() {
+        let clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(8);
         for _ in 0..5 {
             fail(
                 &mut parallel_downloads,
                 &clock,
                 "a",
-                DownloadFailure::Throttled,
+                DownloadFailure::Transient,
             );
-            succeed(&mut parallel_downloads);
-            clock.wait_out_a_decrease();
         }
+        fail(
+            &mut parallel_downloads,
+            &clock,
+            "b",
+            DownloadFailure::Transient,
+        );
         assert_eq!(parallel_downloads.limit(), 8);
+        fail(
+            &mut parallel_downloads,
+            &clock,
+            "c",
+            DownloadFailure::Transient,
+        );
+        assert_eq!(parallel_downloads.limit(), 4);
     }
 
     #[test]
-    fn failures_right_after_a_decrease_do_not_count() {
+    fn failures_more_than_a_minute_apart_do_not_add_up() {
         let mut clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(8);
-        fail_three_files(&mut parallel_downloads, &clock, DownloadFailure::Throttled);
+        fail(
+            &mut parallel_downloads,
+            &clock,
+            "a",
+            DownloadFailure::Transient,
+        );
+        clock.advance(Duration::from_secs(30));
+        fail(
+            &mut parallel_downloads,
+            &clock,
+            "b",
+            DownloadFailure::Transient,
+        );
+        clock.advance(Duration::from_secs(30));
+        fail(
+            &mut parallel_downloads,
+            &clock,
+            "c",
+            DownloadFailure::Transient,
+        );
+        assert_eq!(parallel_downloads.limit(), 8);
+        fail(
+            &mut parallel_downloads,
+            &clock,
+            "d",
+            DownloadFailure::Transient,
+        );
         assert_eq!(parallel_downloads.limit(), 4);
-        fail_three_files(&mut parallel_downloads, &clock, DownloadFailure::Throttled);
+    }
+
+    #[test]
+    fn a_success_resets_the_count_of_failed_files() {
+        let clock = Clock::new();
+        let mut parallel_downloads = parallel_downloads(8);
+        fail(
+            &mut parallel_downloads,
+            &clock,
+            "a",
+            DownloadFailure::Transient,
+        );
+        fail(
+            &mut parallel_downloads,
+            &clock,
+            "b",
+            DownloadFailure::Transient,
+        );
+        succeed(&mut parallel_downloads);
+        fail(
+            &mut parallel_downloads,
+            &clock,
+            "c",
+            DownloadFailure::Transient,
+        );
+        fail(
+            &mut parallel_downloads,
+            &clock,
+            "d",
+            DownloadFailure::Transient,
+        );
+        assert_eq!(parallel_downloads.limit(), 8);
+        fail(
+            &mut parallel_downloads,
+            &clock,
+            "e",
+            DownloadFailure::Transient,
+        );
         assert_eq!(parallel_downloads.limit(), 4);
-        clock.wait_out_a_decrease();
-        fail_three_files(&mut parallel_downloads, &clock, DownloadFailure::Throttled);
-        assert_eq!(parallel_downloads.limit(), 2);
     }
 
     #[test]
@@ -1406,7 +1602,12 @@ mod tests {
     fn a_failure_at_a_limit_of_one_does_not_hold_back_the_increase() {
         let mut clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(2);
-        fail_three_files(&mut parallel_downloads, &clock, DownloadFailure::Transient);
+        fail(
+            &mut parallel_downloads,
+            &clock,
+            "a",
+            DownloadFailure::Throttled,
+        );
         assert_eq!(parallel_downloads.limit(), 1);
         clock.wait_out_a_decrease();
         for _ in 0..9 {
@@ -1416,7 +1617,7 @@ mod tests {
             &mut parallel_downloads,
             &clock,
             "a",
-            DownloadFailure::Transient,
+            DownloadFailure::Throttled,
         );
         succeed(&mut parallel_downloads);
         assert_eq!(parallel_downloads.limit(), 2);
@@ -1427,13 +1628,18 @@ mod tests {
         let mut clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(8);
         let started_before = parallel_downloads.num_decreases();
-        fail_three_files(&mut parallel_downloads, &clock, DownloadFailure::Transient);
+        fail(
+            &mut parallel_downloads,
+            &clock,
+            "a",
+            DownloadFailure::Throttled,
+        );
         assert_eq!(parallel_downloads.limit(), 4);
         clock.wait_out_a_decrease();
         for name in ["a", "b", "c"] {
             parallel_downloads.record_failure(
                 &Path::from(name),
-                DownloadFailure::Transient,
+                DownloadFailure::Throttled,
                 started_before,
                 clock.now(),
             );
@@ -1443,18 +1649,19 @@ mod tests {
 
     #[test]
     fn a_success_of_a_download_that_started_before_a_decrease_does_not_raise_the_limit() {
-        let mut clock = Clock::new();
+        let clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(8);
         let started_before = parallel_downloads.num_decreases();
-        fail_three_files(&mut parallel_downloads, &clock, DownloadFailure::Throttled);
-        assert_eq!(parallel_downloads.limit(), 4);
+        fail(
+            &mut parallel_downloads,
+            &clock,
+            "a",
+            DownloadFailure::Throttled,
+        );
         for _ in 0..20 {
             parallel_downloads.record_success(started_before);
         }
         assert_eq!(parallel_downloads.limit(), 4);
-        clock.wait_out_a_decrease();
-        fail_three_files(&mut parallel_downloads, &clock, DownloadFailure::Throttled);
-        assert_eq!(parallel_downloads.limit(), 2);
     }
 
     #[test]
@@ -1470,73 +1677,6 @@ mod tests {
                 clock.now(),
             );
         }
-        assert_eq!(parallel_downloads.limit(), 4);
-    }
-
-    #[test]
-    fn a_success_resets_the_count_of_failed_files() {
-        let clock = Clock::new();
-        let mut parallel_downloads = parallel_downloads(8);
-        fail(
-            &mut parallel_downloads,
-            &clock,
-            "a",
-            DownloadFailure::Transient,
-        );
-        fail(
-            &mut parallel_downloads,
-            &clock,
-            "b",
-            DownloadFailure::Transient,
-        );
-        succeed(&mut parallel_downloads);
-        fail(
-            &mut parallel_downloads,
-            &clock,
-            "c",
-            DownloadFailure::Transient,
-        );
-        fail(
-            &mut parallel_downloads,
-            &clock,
-            "d",
-            DownloadFailure::Transient,
-        );
-        assert_eq!(parallel_downloads.limit(), 8);
-        fail(
-            &mut parallel_downloads,
-            &clock,
-            "e",
-            DownloadFailure::Transient,
-        );
-        assert_eq!(parallel_downloads.limit(), 4);
-    }
-
-    #[test]
-    fn transient_failures_of_one_file_keep_the_limit() {
-        let clock = Clock::new();
-        let mut parallel_downloads = parallel_downloads(8);
-        for _ in 0..5 {
-            fail(
-                &mut parallel_downloads,
-                &clock,
-                "a",
-                DownloadFailure::Transient,
-            );
-        }
-        fail(
-            &mut parallel_downloads,
-            &clock,
-            "b",
-            DownloadFailure::Transient,
-        );
-        assert_eq!(parallel_downloads.limit(), 8);
-        fail(
-            &mut parallel_downloads,
-            &clock,
-            "c",
-            DownloadFailure::Transient,
-        );
         assert_eq!(parallel_downloads.limit(), 4);
     }
 
@@ -1559,9 +1699,19 @@ mod tests {
     fn ten_successes_raise_the_limit_by_one_up_to_the_maximum() {
         let mut clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(4);
-        fail_three_files(&mut parallel_downloads, &clock, DownloadFailure::Throttled);
+        fail(
+            &mut parallel_downloads,
+            &clock,
+            "a",
+            DownloadFailure::Throttled,
+        );
         clock.wait_out_a_decrease();
-        fail_three_files(&mut parallel_downloads, &clock, DownloadFailure::Throttled);
+        fail(
+            &mut parallel_downloads,
+            &clock,
+            "a",
+            DownloadFailure::Throttled,
+        );
         assert_eq!(parallel_downloads.limit(), 1);
         for _ in 0..9 {
             succeed(&mut parallel_downloads);

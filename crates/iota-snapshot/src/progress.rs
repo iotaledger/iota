@@ -335,6 +335,8 @@ pub struct DownloadProgressBar {
     files_done: AtomicU64,
     byte_denominated: bool,
     ticker: ProgressTicker,
+    // Every byte received, failed attempts included.
+    bytes_received: Arc<AtomicU64>,
 }
 
 impl DownloadProgressBar {
@@ -377,14 +379,22 @@ impl DownloadProgressBar {
             files_done: AtomicU64::new(0),
             byte_denominated: total_bytes.is_some(),
             ticker: ProgressTicker::spawn(bar, phase, unit, None),
+            bytes_received: Arc::new(AtomicU64::new(0)),
         }
     }
 
     /// Record `n` freshly received bytes of an in-flight download.
     pub fn add_bytes(&self, n: u64) {
+        self.bytes_received.fetch_add(n, Ordering::Relaxed);
         if self.byte_denominated {
             self.bar.inc(n);
         }
+    }
+
+    /// Counts every byte [`Self::add_bytes`] recorded, including those that
+    /// [`Self::remove_bytes`] rolled back.
+    pub(crate) fn bytes_received(&self) -> Arc<AtomicU64> {
+        self.bytes_received.clone()
     }
 
     /// Roll back bytes recorded by a failed download attempt, so the retry
@@ -477,7 +487,8 @@ pub(crate) async fn get_with_progress<S: ObjectStoreGetExt>(
         &mut parallel_downloads,
         retries.clone(),
         progress.multi_progress().clone(),
-    );
+    )
+    .with_bytes_received(progress.bytes_received());
     let ((), bytes) = queue
         .next()
         .await
@@ -521,8 +532,9 @@ pub(crate) async fn get_single_file_with_progress<S: ObjectStoreGetExt>(
 ///
 /// Fails on the first write that fails, on the first download that fails with
 /// a missing file or denied access, on the first file that still fails after
-/// its retries used up the retry timeout, and on the first file whose bytes
-/// did not match the manifest checksum in a few attempts.
+/// its retries used up the retry timeout, on the first failed retry when no
+/// download made progress for the retry timeout, and on the first file whose
+/// bytes did not match the manifest checksum in a few attempts.
 pub(crate) async fn copy_files_with_progress<S: ObjectStoreGetExt, D: ObjectStorePutExt>(
     files: &[(Path, [u8; 32])],
     src_store: &S,
@@ -541,7 +553,8 @@ pub(crate) async fn copy_files_with_progress<S: ObjectStoreGetExt, D: ObjectStor
         parallel_downloads,
         retries.clone(),
         progress.multi_progress().clone(),
-    );
+    )
+    .with_bytes_received(progress.bytes_received());
     while let Some(copied) = queue.next().await {
         copied?;
         progress.file_done();
@@ -1122,10 +1135,10 @@ mod tests {
         Ok(())
     }
 
-    /// A download the server throttles is retried. One throttled file alone
-    /// does not lower the number of parallel downloads.
+    /// A download the server throttles is retried, and the number of parallel
+    /// downloads goes down.
     #[tokio::test(start_paused = true)]
-    async fn a_throttled_attempt_of_one_file_is_retried_and_keeps_the_limit() {
+    async fn a_throttled_attempt_is_retried_and_reduces_the_limit() {
         let src_store = FlakyStore::new(
             FailedAttempt::FailWithStatus(http::StatusCode::TOO_MANY_REQUESTS),
             1,
@@ -1148,7 +1161,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(src_store.num_attempts(), 2);
-        assert_eq!(parallel_downloads.limit(), 8);
+        assert_eq!(parallel_downloads.limit(), 4);
     }
 
     /// A missing file is not retried.

@@ -385,7 +385,7 @@ impl StateSnapshotReaderV1 {
     /// attempts and the pauses between them. A file still gets a second
     /// attempt when its first attempt alone took longer. A file that still
     /// fails after that ends the read, and so does a failed retry when no
-    /// download succeeded for that long, see [`Self::read_to_db`].
+    /// download made progress for that long, see [`Self::read_to_db`].
     pub fn with_download_retry_timeout(mut self, timeout: Duration) -> Self {
         self.download_retries.timeout = timeout;
         self
@@ -682,10 +682,10 @@ impl StateSnapshotReaderV1 {
     /// When an insert of an object file fails, a download fails with a missing file or denied
     /// access, a file still fails to download after its retries used up the retry timeout (a
     /// failed download is tried at least twice), a file fails again after a retry while no
-    /// download succeeded for the retry timeout, or a reference file does not match its manifest
-    /// checksum in three attempts, the read returns the first such error, after the inserts that
-    /// still run have ended. A failed download is retried after a pause, while other files
-    /// download. A dropped or aborted read does not wait for the running inserts.
+    /// download made progress for the retry timeout, or a reference file does not match its
+    /// manifest checksum in three attempts, the read returns the first such error, after the
+    /// inserts that still run have ended. A failed download is retried after a pause, while
+    /// other files download. A dropped or aborted read does not wait for the running inserts.
     pub async fn read_to_db(
         &mut self,
         database: &impl Restore,
@@ -961,7 +961,8 @@ impl StateSnapshotReaderV1 {
                     parallel_downloads,
                     self.download_retries.clone(),
                     self.multi_progress_bar.clone(),
-                );
+                )
+                .with_bytes_received(obj_progress_download.bytes_received());
                 // A finished download stays in the queue until an insert slot is free,
                 // so it still counts as a running download.
                 let max_inserts = database.max_concurrent_inserts().get();

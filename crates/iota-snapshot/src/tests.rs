@@ -1795,8 +1795,8 @@ struct ObservedStore {
     throttle_above: Option<usize>,
     num_throttled: AtomicUsize,
     // The most object file downloads in flight at the start of one that started
-    // after the gate opened, with throttling on.
-    max_num_downloads_in_flight_after_throttling: AtomicUsize,
+    // after the gate opened, when throttling is on.
+    max_num_downloads_in_flight_after_gate_opened: AtomicUsize,
     // Every download attempt of every file, in the order they started.
     download_log: Mutex<Vec<String>>,
     download_failed: AtomicBool,
@@ -1826,7 +1826,7 @@ impl ObservedStore {
             transiently_failing_paths: Mutex::new(HashMap::new()),
             throttle_above: None,
             num_throttled: AtomicUsize::new(0),
-            max_num_downloads_in_flight_after_throttling: AtomicUsize::new(0),
+            max_num_downloads_in_flight_after_gate_opened: AtomicUsize::new(0),
             download_log: Mutex::new(Vec::new()),
             download_failed: AtomicBool::new(false),
             panic_on_download: false,
@@ -1900,8 +1900,8 @@ impl ObservedStore {
     /// The most object file downloads in flight at the start of a download
     /// that started after the gate opened, itself included, when
     /// [`Self::with_throttling_above`] is set.
-    fn max_num_downloads_in_flight_after_throttling(&self) -> usize {
-        self.max_num_downloads_in_flight_after_throttling
+    fn max_num_downloads_in_flight_after_gate_opened(&self) -> usize {
+        self.max_num_downloads_in_flight_after_gate_opened
             .load(Ordering::SeqCst)
     }
 
@@ -2035,7 +2035,7 @@ impl ObjectStoreGetExt for ObservedStore {
         if let Some(max_in_flight) = self.throttle_above {
             let num_in_flight = self.num_downloads_in_flight();
             if *self.gate.borrow() {
-                self.max_num_downloads_in_flight_after_throttling
+                self.max_num_downloads_in_flight_after_gate_opened
                     .fetch_max(num_in_flight, Ordering::SeqCst);
             }
             if num_in_flight > max_in_flight {
@@ -3687,14 +3687,14 @@ async fn after_throttled_downloads_no_more_downloads_run_at_once_than_the_reduce
         store.open_gate();
     });
 
-    let max_in_flight = store.max_num_downloads_in_flight_after_throttling();
+    let max_in_flight = store.max_num_downloads_in_flight_after_gate_opened();
     assert!(
         max_in_flight <= REDUCED_LIMIT,
         "{max_in_flight} downloads ran at once after the limit went down to {REDUCED_LIMIT}"
     );
     assert!(
         max_in_flight > 0,
-        "no download started after the throttled one"
+        "no download started after the limit went down"
     );
     // A throttled file may be retried, and throttled again, before the last
     // of the other files is throttled.
