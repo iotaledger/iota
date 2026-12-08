@@ -1539,7 +1539,11 @@ async fn sponsored_claim_account_succeeds() {
 /// validator's soft lock sees both: both reach consensus, and post-consensus
 /// validation keeps one. Every node executes the same one; every validator
 /// drops the other with `AccountAlreadyExplicit` and tells its submitter, and
-/// its gas coin keeps its version.
+/// its gas coin keeps its version. Where a failed claim frees its address, as
+/// under the execution worker limit, the other claim is dropped as not final
+/// while the kept one has no outcome at the horizon, which no validator
+/// records; sent again once the account exists, every validator refuses it
+/// with `AccountAlreadyExplicit`.
 #[cfg(msim)]
 #[sim_test]
 async fn claims_sent_to_two_validators_keep_one() {
@@ -1611,12 +1615,28 @@ async fn claims_sent_to_two_validators_keep_one() {
     );
     let already_explicit: IotaError =
         UserInputError::AccountAlreadyExplicit { address: owner }.into();
-    assert!(
-        drops_on_every_validator(&test_cluster, *claims[loser].digest())
-            .await
-            .iter()
-            .all(|drop| drop.as_ref() == Some(&already_explicit))
-    );
+    let failed_claim_frees_its_address = test_cluster.all_validator_handles()[0].with(|node| {
+        node.state()
+            .epoch_store_for_testing()
+            .protocol_config()
+            .allow_claim_account_after_failed_claim()
+    });
+    if failed_claim_frees_its_address {
+        for validator in &validators {
+            let answer = submit_to(&test_cluster, validator, claims[loser].clone()).await;
+            assert!(
+                matches!(&answer, TxStatusUpdate::Rejected { error } if *error == already_explicit),
+                "{answer:?}"
+            );
+        }
+    } else {
+        assert!(
+            drops_on_every_validator(&test_cluster, *claims[loser].digest())
+                .await
+                .iter()
+                .all(|drop| drop.as_ref() == Some(&already_explicit))
+        );
+    }
     let loser_gas = [coins[0], coins[1]][loser];
     assert_eq!(
         test_cluster
