@@ -1082,9 +1082,9 @@ pub struct AuthorityEpochTables {
 
     /// The commit whose roots include the transaction, for every root of the
     /// epoch with a digest, system transactions included, when the epoch
-    /// enables transaction dependencies or sets
-    /// `allow_claim_account_after_failed_claim`. Written when the
-    /// commit's output flushes and never deleted within the epoch, so
+    /// enables transaction dependencies or accepts claims under the execution
+    /// worker limit. Written when the commit's output flushes and never
+    /// deleted within the epoch, so
     /// post-consensus validation of a later commit places a transaction
     /// dependency, or the claim holding the lock on an address, at its commit
     /// however far the flush or local execution has got. Held in the

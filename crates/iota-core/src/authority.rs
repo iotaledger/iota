@@ -8183,9 +8183,9 @@ fn move_authentication_failure(error: ExecutionError) -> IotaError {
 /// claim of an address is never kept in the epoch of the first, and every
 /// node executes an epoch's transactions before the next epoch's.
 ///
-/// With `claimable_after_failed_claims`
-/// (`allow_claim_account_after_failed_claim` is set), a claim is kept after
-/// the claims kept before it in the epoch failed. So a claim cancelled
+/// With `claimable_after_failed_claims` (the protocol config's
+/// `allow_claim_account_after_failed_claim`), a claim is kept after the
+/// claims kept before it in the epoch failed. So a claim cancelled
 /// at sequencing is no fault, and neither is a failed claim that finds its
 /// address claimed: this node may execute the later claim first. Two claims
 /// of one address that both succeed stay a fault.

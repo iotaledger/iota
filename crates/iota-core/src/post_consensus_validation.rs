@@ -1664,7 +1664,7 @@ enum ClaimLockLookup {
     /// is a root of a commit later than the horizon.
     Pending { holder: TransactionDigest },
     /// The claim `holder` holds the lock until the epoch ends: it succeeded,
-    /// or `allow_claim_account_after_failed_claim` is not set.
+    /// or the address of a failed claim cannot be claimed again.
     Held { holder: TransactionDigest },
 }
 
@@ -1672,13 +1672,13 @@ enum ClaimLockLookup {
 /// `commit_index`, from consensus state only, as `dependency_verdict` decides
 /// a transaction dependency.
 ///
-/// The lookup starts at [`claim_lock_reference`]. With
-/// `allow_claim_account_after_failed_claim` set, it moves on from a reference
-/// whose holder failed as a root of the horizon or of an earlier commit, a
-/// cancellation at sequencing included, to [`claim_lock_reference_after`]
-/// that holder, once for each failed claim of the address in the epoch.
-/// Without the flag the first holder keeps the lock until the epoch ends,
-/// whatever its outcome.
+/// The lookup starts at [`claim_lock_reference`]. Where the protocol config's
+/// `allow_claim_account_after_failed_claim` holds, it moves on from a
+/// reference whose holder failed as a root of the horizon or of an earlier
+/// commit, a cancellation at sequencing included, to
+/// [`claim_lock_reference_after`] that holder, once for each failed claim of
+/// the address in the epoch. Elsewhere the first holder keeps the lock until
+/// the epoch ends, whatever its outcome.
 ///
 /// A lock held by `validated`, the transaction being validated, counts as
 /// free: it is the lock that transaction took at the commit that kept it.
