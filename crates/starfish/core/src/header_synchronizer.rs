@@ -2797,34 +2797,10 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn live_fetch_wait_counts_time_in_queue() {
         let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let block_verifier = Arc::new(NoopBlockVerifier {});
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let network_client = Arc::new(MockNetworkClient::default());
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
-        let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
-        let wait = context.parameters.min_block_delay * 2;
-        let handle = HeaderSynchronizer::start(
-            network_client.clone(),
-            context,
-            core_dispatcher.clone(),
-            commit_vote_monitor,
-            transactions_synchronizer,
-            block_verifier,
-            dag_state,
-            false,
-            None,
-            misbehavior_store,
-        );
+        let fixture = SynchronizerFixture::new(context);
+        let network_client = &fixture.network_client;
+        let wait = fixture.context.parameters.min_block_delay * 2;
+        let handle = fixture.start(false);
 
         // Slow fetches, still within the request timeout, fill all of the
         // peer's slots, and one more request waits in its queue.
@@ -2855,11 +2831,7 @@ mod tests {
             headers.len()
         );
 
-        if let Err(err) = handle.stop().await {
-            if err.is_panic() {
-                std::panic::resume_unwind(err.into_panic());
-            }
-        }
+        stop_synchronizer(&handle).await;
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
