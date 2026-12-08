@@ -472,6 +472,7 @@ fn move_string(bytes: &[u8]) -> String {
 /// including `effective_commission_rate` (the IIP8 protocol-adjusted rate),
 /// which is not present in the raw system state and is computed here.
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ValidatorDisplay {
     iota_address: Address,
     authority_pubkey_bytes: String,

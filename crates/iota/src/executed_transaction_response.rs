@@ -117,15 +117,17 @@ pub fn executed_transaction_to_response(
             })
     });
 
+    let timestamp_ms = executed.timestamp_ms().ok();
+
     Ok(IotaTransactionBlockResponse {
         digest,
         transaction,
         raw_transaction,
         effects,
-        events: executed_events_to_json_rpc(executed, digest),
+        events: executed_events_to_json_rpc(executed, digest, timestamp_ms),
         object_changes,
         balance_changes,
-        timestamp_ms: executed.timestamp_ms().ok(),
+        timestamp_ms,
         confirmed_local_execution: None,
         checkpoint: executed.checkpoint,
         errors: vec![],
@@ -135,12 +137,16 @@ pub fn executed_transaction_to_response(
 
 /// Builds the JSON-RPC events from the proto event fields.
 ///
-/// Returns `None` when the read mask omitted events entirely. Individual events
-/// whose required fields are missing are skipped. The `parsed_json` value is the
-/// server-rendered `json_contents`, so no Move type resolver is needed.
+/// Returns `None` when the read mask omitted events entirely. An event is kept
+/// even when the server could not render its `json_contents` (that field then
+/// becomes JSON `null`), so the event list stays complete and `event_seq` has no
+/// gaps. `timestamp_ms` is the transaction's timestamp, matching the JSON-RPC
+/// output. The `parsed_json` value is the server-rendered `json_contents`, so no
+/// Move type resolver is needed.
 fn executed_events_to_json_rpc(
     executed: &ExecutedTransaction,
     tx_digest: TransactionDigest,
+    timestamp_ms: Option<u64>,
 ) -> Option<IotaTransactionBlockEvents> {
     let events = executed.events.as_ref()?.events.as_ref()?;
     let data = events
@@ -157,9 +163,12 @@ fn executed_events_to_json_rpc(
                 transaction_module: event.module_name().ok()?,
                 sender: event.sender().ok()?,
                 struct_tag: event.type_name().ok()?,
-                parsed_json: event.json_contents().ok()?,
+                parsed_json: event
+                    .json_contents()
+                    .ok()
+                    .unwrap_or(serde_json::Value::Null),
                 bcs: BcsEvent::new(event.bcs_contents().ok()?.to_vec()),
-                timestamp_ms: None,
+                timestamp_ms,
             })
         })
         .collect();

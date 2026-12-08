@@ -250,7 +250,17 @@ impl IotaEnv {
                 self.rpc
             )
         })?;
-        Ok(iota_grpc_client::GrpcClient::new(grpc_url)?)
+        let mut client = iota_grpc_client::GrpcClient::new(grpc_url)?;
+        if let Some(basic_auth) = &self.basic_auth {
+            let fields: Vec<_> = basic_auth.split(':').collect();
+            if fields.len() != 2 {
+                bail!("Basic auth should be in the format `username:password`");
+            }
+            let mut headers = iota_grpc_client::HeadersInterceptor::new();
+            headers.basic_auth(fields[0], Some(fields[1]));
+            client = client.with_headers(headers);
+        }
+        Ok(client)
     }
 
     /// Create the env with the default mainnet configuration.
