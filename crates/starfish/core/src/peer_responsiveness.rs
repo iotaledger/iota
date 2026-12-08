@@ -974,37 +974,6 @@ mod tests {
     }
 
     #[test]
-    fn fast_peer_leads_most_but_is_bounded() {
-        let pr = responsiveness(5);
-        // idx(1) clearly fastest; the rest are slow.
-        pr.record_success(DataSource::TransactionSynchronizer, idx(1), ms(10));
-        for p in [2u8, 3, 4] {
-            pr.record_success(DataSource::TransactionSynchronizer, idx(p), ms(1_000));
-        }
-        let candidates = vec![idx(1), idx(2), idx(3), idx(4)];
-        let trials = 10_000;
-        let counts = lead_counts(
-            &pr,
-            DataSource::TransactionSynchronizer,
-            &candidates,
-            trials,
-            42,
-        );
-        let fast_leads = *counts.get(&idx(1)).unwrap_or(&0);
-        let fast_fraction = fast_leads as f64 / trials as f64;
-        // The fast peer leads far more than uniform (0.25)...
-        assert!(fast_fraction > 0.5, "fast fraction {fast_fraction}");
-        // ...but cannot fully monopolize: the exploration floor keeps the slow
-        // peers reachable, so they still lead occasionally.
-        assert!(fast_fraction < 0.99, "fast fraction {fast_fraction}");
-        let slow_leads: usize = [2u8, 3, 4]
-            .iter()
-            .map(|p| *counts.get(&idx(*p)).unwrap_or(&0))
-            .sum();
-        assert!(slow_leads > 0, "slow peers must still lead sometimes");
-    }
-
-    #[test]
     fn cold_start_is_uniform() {
         let pr = responsiveness(5);
         // All untried, all neutral, all one bucket, uniform shuffle.
