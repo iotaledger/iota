@@ -265,12 +265,16 @@ mod tests {
     use crate::local_committee_and_keys;
 
     #[test]
-    fn committee_basic() {
-        // A total of 45 is a multiple of 3, so a validity threshold of
-        // `t / 3 + 1` or a quorum of `ceil(2t / 3)` would fail.
-        let (committee, _) = local_committee_and_keys(100, (1..=9).collect());
-        assert_eq!(committee.total_stake(), 45);
-        assert_eq!(committee.quorum_threshold(), 31);
-        assert_eq!(committee.validity_threshold(), 15);
+    fn committee_thresholds() {
+        for (stakes, total, quorum, validity) in [
+            (vec![1, 1, 1], 3, 3, 1),
+            (vec![1, 1, 2], 4, 3, 2),
+            (vec![1, 2, 2], 5, 4, 2),
+        ] {
+            let (committee, _) = local_committee_and_keys(0, stakes);
+            assert_eq!(committee.total_stake(), total);
+            assert_eq!(committee.quorum_threshold(), quorum, "total {total}");
+            assert_eq!(committee.validity_threshold(), validity, "total {total}");
+        }
     }
 }
