@@ -2613,7 +2613,10 @@ mod tests {
     /// not forwarded to the core, and not sent to the shard reconstructor, so
     /// it cannot grow shard/transaction state. Its commit votes are still
     /// observed, which is what lets commit sync start while we are this far
-    /// behind.
+    /// behind. The block is dropped for its round alone, so its transactions
+    /// are never verified: a payload that does not match the commitment in
+    /// the header is dropped without complaint above the ceiling and rejected
+    /// below it.
     #[tokio::test(flavor = "current_thread")]
     async fn test_handle_subscribed_block_bundle_drops_far_future() {
         let (context, _keys) = Context::new_for_test(4);
@@ -2621,21 +2624,25 @@ mod tests {
         let mut fixture = stream_fixture(context.clone());
         let mut encoder = create_encoder(&context);
 
+        // `TestBlockHeader::new` leaves the default commitment in the header, so
+        // recomputing it over these transactions fails.
+        let mismatched_block = |round| {
+            VerifiedBlock::new_with_transaction_for_test(
+                TestBlockHeader::new(round, 0)
+                    .set_commit_votes(vec![CommitRef::new(7, CommitDigest::MIN)])
+                    .build(),
+                1,
+            )
+        };
         // One round past the acceptance ceiling (frontier is genesis round 0).
         let far_round = context.parameters.far_future_round_ceiling(0) + 1;
         let peer = context.committee.to_authority_index(0).unwrap();
-        let input_block = VerifiedBlock::new_for_test(
-            TestBlockHeader::new_with_commitment(far_round, 0, &context, &mut encoder)
-                .set_commit_votes(vec![CommitRef::new(7, CommitDigest::MIN)])
-                .build(),
-        );
-        let bundle = SerializedBlockBundle::try_from(input_block).unwrap();
 
         let outcome = fixture
             .authority_service
             .handle_subscribed_block_bundle(
                 peer,
-                bundle,
+                SerializedBlockBundle::try_from(mismatched_block(far_round)).unwrap(),
                 &mut encoder,
                 &mut StreamPosition::default(),
             )
@@ -2672,45 +2679,6 @@ mod tests {
                 .commit_vote_monitor
                 .has_voted_for_commit(peer, 7),
             "commit votes of a dropped far-future block are still observed"
-        );
-    }
-
-    /// The transactions of a far-future primary block are never verified: the
-    /// block is dropped for its round alone, so a bundle whose transactions do
-    /// not match the commitment in its header is accepted without complaint
-    /// above the ceiling and rejected below it.
-    #[tokio::test(flavor = "current_thread")]
-    async fn test_handle_subscribed_block_bundle_skips_far_future_payload() {
-        let (context, _keys) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let mut fixture = stream_fixture(context.clone());
-        let mut encoder = create_encoder(&context);
-        let peer = context.committee.to_authority_index(0).unwrap();
-
-        // `TestBlockHeader::new` leaves the default commitment in the header, so
-        // recomputing it over these transactions fails.
-        let mismatched_block = |round| {
-            VerifiedBlock::new_with_transaction_for_test(TestBlockHeader::new(round, 0).build(), 1)
-        };
-        let far_round = context.parameters.far_future_round_ceiling(0) + 1;
-
-        fixture
-            .authority_service
-            .handle_subscribed_block_bundle(
-                peer,
-                SerializedBlockBundle::try_from(mismatched_block(far_round)).unwrap(),
-                &mut encoder,
-                &mut StreamPosition::default(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            fixture.core_dispatcher.get_blocks().is_empty(),
-            "a far-future block must not be forwarded to the core"
-        );
-        assert!(
-            fixture.tx_message_receiver.try_recv().is_err(),
-            "a far-future bundle must not feed the shard reconstructor"
         );
 
         let error = fixture
