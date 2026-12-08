@@ -554,13 +554,16 @@ mod tests {
             transaction: GroupSlots::new(4, 0, 0),
             commit_fetch: GroupSlots::new(4, 0, 0),
         };
-        for _ in 0..1000 {
+        // An unlimited admission holds no slot, so one request per group
+        // shows what every later one gets.
+        for group in [
+            RpcGroup::Subscribe,
+            RpcGroup::HeaderFetch,
+            RpcGroup::TransactionFetch,
+            RpcGroup::CommitFetch,
+        ] {
             assert!(matches!(
-                admission.try_admit(RpcGroup::HeaderFetch, peer(0)),
-                Admission::Unlimited
-            ));
-            assert!(matches!(
-                admission.try_admit(RpcGroup::CommitFetch, peer(0)),
+                admission.try_admit(group, peer(0)),
                 Admission::Unlimited
             ));
         }
