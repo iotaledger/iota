@@ -1351,37 +1351,18 @@ mod tests {
         expected = "The new LeaderSwapTable has an invalid CommitRange. Old LeaderSwapTable CommitRange(11..=20) vs new LeaderSwapTable CommitRange(21..=25)"
     )]
     async fn test_update_bad_leader_swap_table() {
-        telemetry_subscribers::init_for_testing();
         let context = Arc::new(Context::new_for_test(4).0);
-
-        let reputation_scores = ReputationScores::new(
-            (1..=10).into(),
-            (0..4).map(|i| i as u64).collect::<Vec<_>>(),
-        );
-        let leader_swap_table = LeaderSwapTable::new(context.clone(), 0, reputation_scores);
-
         let leader_schedule = LeaderSchedule::new(context.clone(), LeaderSwapTable::default());
+        let table = |range: CommitRange| {
+            LeaderSwapTable::new(
+                context.clone(),
+                0,
+                ReputationScores::new(range, vec![0, 1, 2, 3]),
+            )
+        };
 
-        // Update leader from brand new schedule to first real schedule
-        leader_schedule.update_leader_swap_table_strict_for_test(leader_swap_table);
-
-        let reputation_scores = ReputationScores::new(
-            (11..=20).into(),
-            (0..4).map(|i| i as u64).collect::<Vec<_>>(),
-        );
-        let leader_swap_table = LeaderSwapTable::new(context.clone(), 0, reputation_scores);
-
-        // Update leader from old swap table to new valid swap table
-        leader_schedule.update_leader_swap_table_strict_for_test(leader_swap_table);
-
-        let reputation_scores = ReputationScores::new(
-            (21..=25).into(),
-            (0..4).map(|i| i as u64).collect::<Vec<_>>(),
-        );
-        let leader_swap_table = LeaderSwapTable::new(context, 0, reputation_scores);
-
-        // Update leader from old swap table to new invalid swap table
-        leader_schedule.update_leader_swap_table_strict_for_test(leader_swap_table);
+        // The new range is shorter than the old one.
+        leader_schedule.range_validation(&table((21..=25).into()), &table((11..=20).into()));
     }
 
     #[test]
