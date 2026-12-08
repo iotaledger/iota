@@ -54,11 +54,11 @@ use crate::{
     EPOCH_INFO_FILE_MAGIC, EpochInfo, FileMetadata, FileType, MAGIC_BYTES, MANIFEST_FILE_MAGIC,
     Manifest, OBJECT_FILE_MAGIC, OBJECT_ID_BYTES, OBJECT_REF_BYTES, REFERENCE_FILE_MAGIC,
     SEQUENCE_NUM_BYTES, SHA3_BYTES,
-    download_queue::{DownloadQueue, DownloadRetries, FailedAttempt, ParallelDownloadTarget},
+    download_queue::{DownloadQueue, DownloadRetries, FailedAttempt, ParallelDownloads},
     progress::{
         DEFAULT_DOWNLOAD_RETRY_TIMEOUT, DownloadProgressBar, ProgressTicker, ProgressUnit,
-        copy_files_with_target, download_attempt, fetch_total_bytes, get_single_file_with_progress,
-        println_or_log,
+        copy_files_with_progress, download_attempt, fetch_total_bytes,
+        get_single_file_with_progress, println_or_log,
     },
     restore::Restore,
 };
@@ -505,13 +505,13 @@ impl StateSnapshotReaderV1 {
     /// staging directory, where [`Self::ref_iter`] reads them from, and
     /// returns the bar it advanced — whose totals also cover the object files
     /// not in `inserted_partitions`, which [`Self::sync_live_objects`]
-    /// downloads onto the same bar. The number of parallel downloads comes
-    /// from `target`, which keeps its changes.
+    /// downloads onto the same bar. The limit of `parallel_downloads` bounds
+    /// the downloads, and keeps its changes.
     async fn download_reference_files(
         &self,
         local_ref_files: &BTreeSet<(u32, u32)>,
         inserted_partitions: &BTreeSet<(u32, u32)>,
-        target: &mut ParallelDownloadTarget,
+        parallel_downloads: &mut ParallelDownloads,
     ) -> Result<Arc<DownloadProgressBar>> {
         let epoch_dir_path = self.epoch_dir();
         // Each reference file is paired with its manifest digest, which the
@@ -562,11 +562,11 @@ impl StateSnapshotReaderV1 {
 
         // Downloads all reference files from remote store to local store in parallel
         // and updates the progress bar accordingly
-        copy_files_with_target(
+        copy_files_with_progress(
             &files_to_download,
             &self.remote_object_store,
             &self.local_object_store,
-            target,
+            parallel_downloads,
             &download_progress,
             &self.download_retries,
         )
@@ -625,7 +625,7 @@ impl StateSnapshotReaderV1 {
             &epoch_info_path,
             "Downloading EPOCH_INFO",
             &self.multi_progress_bar,
-            self.download_retries.timeout,
+            &self.download_retries,
         )
         .await?;
         println_or_log(&self.multi_progress_bar, "Checking and decoding EPOCH_INFO")?;
@@ -710,14 +710,18 @@ impl StateSnapshotReaderV1 {
             )?;
         }
 
-        // A number of parallel downloads that a throttling server reduced
-        // stays reduced from the reference files to the object files.
-        let mut target = ParallelDownloadTarget::new(self.concurrency);
+        // A limit of parallel downloads that a throttling server lowered stays
+        // lowered from the reference files to the object files.
+        let mut parallel_downloads = ParallelDownloads::new(self.concurrency);
         // The reference files have to be local before their checksums can be
         // computed. Their download shares a bar with the object files, which
         // `sync_live_objects` downloads onto it below.
         let download_progress = self
-            .download_reference_files(&local_ref_files, &inserted_partitions, &mut target)
+            .download_reference_files(
+                &local_ref_files,
+                &inserted_partitions,
+                &mut parallel_downloads,
+            )
             .await?;
 
         // This computes and stores the sha3 digest of object references in REFERENCE
@@ -823,7 +827,7 @@ impl StateSnapshotReaderV1 {
                 sha3_digests,
                 download_progress,
                 &inserted_partitions,
-                &mut target,
+                &mut parallel_downloads,
             )
             .await;
 
@@ -897,8 +901,8 @@ impl StateSnapshotReaderV1 {
     }
 
     /// Downloads all object files not in `inserted_partitions` from remote in
-    /// parallel and inserts the objects into the given database. The number
-    /// of parallel downloads comes from `target`.
+    /// parallel and inserts the objects into the given database. The limit of
+    /// `parallel_downloads` bounds the downloads.
     async fn sync_live_objects(
         &self,
         database: &impl Restore,
@@ -906,7 +910,7 @@ impl StateSnapshotReaderV1 {
         sha3_digests: Arc<Mutex<DigestByBucketAndPartition>>,
         download_progress: Arc<DownloadProgressBar>,
         inserted_partitions: &BTreeSet<(u32, u32)>,
-        target: &mut ParallelDownloadTarget,
+        parallel_downloads: &mut ParallelDownloads,
     ) -> Result<(), anyhow::Error> {
         let epoch_dir = self.epoch_dir();
         let remote_object_store = self.remote_object_store.clone();
@@ -950,12 +954,12 @@ impl StateSnapshotReaderV1 {
                 let mut queue = DownloadQueue::new(
                     files_to_download,
                     start_attempt,
-                    target,
+                    parallel_downloads,
                     self.download_retries.clone(),
                     self.multi_progress_bar.clone(),
                 );
                 // A finished download stays in the queue until an insert slot is free,
-                // so it still counts against the parallel downloads.
+                // so it still counts as a running download.
                 let max_inserts = database.max_concurrent_inserts().get();
                 let stop_inserts = AtomicBool::new(false);
                 let mut inserts = FuturesUnordered::new();
@@ -1006,7 +1010,9 @@ impl StateSnapshotReaderV1 {
             abort_registration,
         )
         .await?;
-        obj_progress.finish_with_message("Download complete");
+        if ret.is_ok() {
+            obj_progress.finish_with_message("Download complete");
+        }
         ret
     }
 

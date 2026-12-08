@@ -3572,7 +3572,7 @@ async fn a_download_that_keeps_failing_ends_the_restore_when_its_retry_time_is_u
     fixture.reader = fixture
         .reader
         .clone()
-        .with_download_retry_timeout(Duration::from_millis(50))
+        .with_download_retry_timeout(Duration::from_millis(500))
         .with_download_retry_pauses(TEST_RETRY_PAUSE);
     let restore_target = fixture.restore_target(InsertHook::None);
     let error = tokio::time::timeout(WAIT_LIMIT, fixture.read(&restore_target))
@@ -3612,7 +3612,7 @@ async fn downloads_that_keep_failing_end_the_restore() {
     fixture.reader = fixture
         .reader
         .clone()
-        .with_download_retry_timeout(Duration::from_millis(50))
+        .with_download_retry_timeout(Duration::from_millis(500))
         .with_download_retry_pauses(TEST_RETRY_PAUSE);
     let restore_target = fixture.restore_target(InsertHook::None);
     let error = tokio::time::timeout(WAIT_LIMIT, fixture.read(&restore_target))

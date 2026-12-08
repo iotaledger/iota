@@ -39,7 +39,7 @@ use tokio::{task::JoinHandle, time::Instant};
 use tracing::{info, warn};
 
 use crate::download_queue::{
-    DownloadFailure, DownloadQueue, DownloadRetries, FailedAttempt, ParallelDownloadTarget,
+    DownloadFailure, DownloadQueue, DownloadRetries, FailedAttempt, ParallelDownloads,
     classify_download_failure,
 };
 
@@ -460,20 +460,20 @@ pub(crate) async fn download_attempt<S: ObjectStoreGetExt>(
 /// retry doesn't count them twice. An empty response counts as a failed
 /// attempt.
 ///
-/// The attempts and the pauses between them may take up to `retry_timeout`.
-/// A missing file or denied access is not retried.
-pub async fn get_with_progress<S: ObjectStoreGetExt>(
+/// The attempts follow `retries`. A missing file or denied access is not
+/// retried.
+pub(crate) async fn get_with_progress<S: ObjectStoreGetExt>(
     store: &S,
     src: &Path,
     progress: &DownloadProgressBar,
-    retry_timeout: Duration,
+    retries: &DownloadRetries,
 ) -> Result<Bytes> {
-    let mut target = ParallelDownloadTarget::new(NonZeroUsize::MIN);
+    let mut parallel_downloads = ParallelDownloads::new(NonZeroUsize::MIN);
     let mut queue = DownloadQueue::new(
         [(src.clone(), ())],
         |_path: &Path, _file: &()| download_attempt(store, src, progress).boxed(),
-        &mut target,
-        DownloadRetries::new(retry_timeout),
+        &mut parallel_downloads,
+        retries.clone(),
         progress.multi_progress().clone(),
     );
     let ((), bytes) = queue
@@ -487,68 +487,45 @@ pub async fn get_with_progress<S: ObjectStoreGetExt>(
 /// bytes as they arrive on a bar of its own under `phase` — for a file big
 /// enough that a restore shouldn't sit silent while it downloads. The retries
 /// follow [`get_with_progress`].
-pub async fn get_single_file_with_progress<S: ObjectStoreGetExt>(
+pub(crate) async fn get_single_file_with_progress<S: ObjectStoreGetExt>(
     store: &S,
     src: &Path,
     phase: &'static str,
     m: &MultiProgress,
-    retry_timeout: Duration,
+    retries: &DownloadRetries,
 ) -> Result<Bytes> {
     // The size only feeds the bar's totals, so a failed lookup costs the size
     // and ETA rather than the download.
     let total_bytes = store.object_size(src).await.ok();
     let progress = DownloadProgressBar::new(m, phase, 1, total_bytes);
-    let bytes = get_with_progress(store, src, &progress, retry_timeout).await?;
+    let bytes = get_with_progress(store, src, &progress, retries).await?;
     progress.finish_with_message("Download complete");
     Ok(bytes)
 }
 
 /// Copy every `(path, sha3_digest)` in `files` from `src_store` to
-/// `dest_store`, with up to `concurrency` downloads at once, recording
-/// downloaded chunks and each completed file on `progress`. A download whose
-/// bytes don't hash to its manifest digest — a truncated file, say — is
-/// retried instead of being written to `dest_store`.
+/// `dest_store`, recording downloaded chunks and each completed file on
+/// `progress`. A download whose bytes don't hash to its manifest digest — a
+/// truncated file, say — is tried a few times and never written to
+/// `dest_store`.
 ///
-/// The number of parallel downloads goes down when the server throttles them
-/// or they keep failing, and up again after a run of successful downloads. A
-/// failed download is retried after a pause, while other files download. The
-/// attempts of a file and the pauses between them may take up to
-/// `retry_timeout`.
+/// No more downloads run at once than the limit of `parallel_downloads`,
+/// which goes down when the server throttles them or they keep failing, and
+/// up again after a run of successful downloads; it keeps its changes for
+/// later downloads. A failed download is retried after a pause, while other
+/// files download, as `retries` says.
 ///
 /// # Errors
 ///
 /// Fails on the first write that fails, on the first download that fails with
-/// a missing file or denied access, and on the first file that still fails
-/// after its retries used up `retry_timeout`.
-pub async fn copy_files_with_progress<S: ObjectStoreGetExt, D: ObjectStorePutExt>(
+/// a missing file or denied access, on the first file that still fails after
+/// its retries used up the retry timeout, and on the first file whose bytes
+/// did not match the manifest checksum in a few attempts.
+pub(crate) async fn copy_files_with_progress<S: ObjectStoreGetExt, D: ObjectStorePutExt>(
     files: &[(Path, [u8; 32])],
     src_store: &S,
     dest_store: &D,
-    concurrency: usize,
-    progress: &DownloadProgressBar,
-    retry_timeout: Duration,
-) -> Result<()> {
-    let mut target =
-        ParallelDownloadTarget::new(NonZeroUsize::new(concurrency).unwrap_or(NonZeroUsize::MIN));
-    copy_files_with_target(
-        files,
-        src_store,
-        dest_store,
-        &mut target,
-        progress,
-        &DownloadRetries::new(retry_timeout),
-    )
-    .await
-}
-
-/// [`copy_files_with_progress`] with the number of parallel downloads taken
-/// from `target`, which keeps its changes for later downloads, and the
-/// retries from `retries`.
-pub(crate) async fn copy_files_with_target<S: ObjectStoreGetExt, D: ObjectStorePutExt>(
-    files: &[(Path, [u8; 32])],
-    src_store: &S,
-    dest_store: &D,
-    target: &mut ParallelDownloadTarget,
+    parallel_downloads: &mut ParallelDownloads,
     progress: &DownloadProgressBar,
     retries: &DownloadRetries,
 ) -> Result<()> {
@@ -559,7 +536,7 @@ pub(crate) async fn copy_files_with_target<S: ObjectStoreGetExt, D: ObjectStoreP
         |path: &Path, sha3_digest: &[u8; 32]| {
             copy_attempt(path.clone(), *sha3_digest, src_store, dest_store, progress).boxed()
         },
-        target,
+        parallel_downloads,
         retries.clone(),
         progress.multi_progress().clone(),
     );
@@ -570,7 +547,7 @@ pub(crate) async fn copy_files_with_target<S: ObjectStoreGetExt, D: ObjectStoreP
     Ok(())
 }
 
-/// Makes one attempt to copy `path` for [`copy_files_with_target`].
+/// Makes one attempt to copy `path` for [`copy_files_with_progress`].
 async fn copy_attempt<S: ObjectStoreGetExt, D: ObjectStorePutExt>(
     path: Path,
     sha3_digest: [u8; 32],
@@ -585,7 +562,7 @@ async fn copy_attempt<S: ObjectStoreGetExt, D: ObjectStorePutExt>(
     if computed != sha3_digest {
         // A retry counts the bytes again.
         progress.remove_bytes(num_bytes);
-        return Err(FailedAttempt::Download {
+        return Err(FailedAttempt::WrongChecksum {
             error: anyhow::anyhow!(
                 "Downloaded {path} does not match the manifest checksum: computed {computed:?}, \
                  expected {sha3_digest:?}"
@@ -623,17 +600,38 @@ mod tests {
 
     use super::{
         DEFAULT_DOWNLOAD_RETRY_TIMEOUT, DownloadProgressBar, ProgressTicker, ProgressUnit,
-        copy_files_with_progress, copy_files_with_target, fetch_total_bytes, get_with_progress,
-        println_or_log, status_line,
+        copy_files_with_progress, fetch_total_bytes, get_with_progress, println_or_log,
+        status_line,
     };
-    use crate::download_queue::{DownloadFailure, DownloadRetries, ParallelDownloadTarget};
+    use crate::download_queue::{DownloadFailure, DownloadRetries, ParallelDownloads};
 
     fn hidden_multi_progress() -> MultiProgress {
         MultiProgress::with_draw_target(ProgressDrawTarget::hidden())
     }
 
-    fn target(max: usize) -> ParallelDownloadTarget {
-        ParallelDownloadTarget::new(NonZeroUsize::new(max).unwrap())
+    fn parallel_downloads(max: usize) -> ParallelDownloads {
+        ParallelDownloads::new(NonZeroUsize::new(max).unwrap())
+    }
+
+    /// Copies `files` with at most `max_parallel_downloads` at once and the
+    /// default pauses between the attempts of a file.
+    async fn copy_files<S: ObjectStoreGetExt, D: ObjectStorePutExt>(
+        files: &[(Path, [u8; 32])],
+        src_store: &S,
+        dest_store: &D,
+        max_parallel_downloads: usize,
+        progress: &DownloadProgressBar,
+        retry_timeout: Duration,
+    ) -> Result<()> {
+        copy_files_with_progress(
+            files,
+            src_store,
+            dest_store,
+            &mut parallel_downloads(max_parallel_downloads),
+            progress,
+            &DownloadRetries::new(retry_timeout),
+        )
+        .await
     }
 
     /// The manifest digest of a file with contents `bytes`.
@@ -831,7 +829,7 @@ mod tests {
 
         let progress =
             DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 2, Some(8));
-        copy_files_with_progress(
+        copy_files(
             &files,
             &src_store,
             &dest_store,
@@ -910,7 +908,7 @@ mod tests {
 
         let progress =
             DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 1, Some(5));
-        copy_files_with_progress(
+        copy_files(
             &files,
             &src_store,
             &dest_store,
@@ -928,27 +926,27 @@ mod tests {
     }
 
     /// A download whose bytes don't hash to the manifest digest — a truncated
-    /// file, say — is retried until its retry time is used up, and never
-    /// written to the destination. The clock is paused, so the pauses take no
-    /// real time.
+    /// file, say — is tried three times and never written to the destination,
+    /// and its bytes no longer count as downloaded.
     #[tokio::test(start_paused = true)]
-    async fn test_copy_files_with_progress_rejects_checksum_mismatch() -> anyhow::Result<()> {
-        let src_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    async fn a_download_whose_checksum_does_not_match_is_tried_three_times_and_not_written() {
+        let src_store = FlakyStore::new(
+            FailedAttempt::Respond(Bytes::from_static(b"123")),
+            usize::MAX,
+            b"12345",
+        );
         let dest_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        src_store
-            .put_bytes(&Path::from("a.ref"), Bytes::from_static(b"123"))
-            .await?;
         let files = [(Path::from("a.ref"), sha3(b"12345"))];
 
         let progress =
             DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 1, Some(5));
-        let error = copy_files_with_progress(
+        let error = copy_files(
             &files,
             &src_store,
             &dest_store,
             1,
             &progress,
-            Duration::from_secs(10),
+            DEFAULT_DOWNLOAD_RETRY_TIMEOUT,
         )
         .await
         .unwrap_err();
@@ -956,9 +954,9 @@ mod tests {
             format!("{error:#}").contains("does not match the manifest checksum"),
             "{error:#}"
         );
+        assert_eq!(src_store.num_attempts(), 3);
         assert!(dest_store.get_bytes(&Path::from("a.ref")).await.is_err());
         assert_eq!(progress.bar().position(), 0);
-        Ok(())
     }
 
     #[tokio::test]
@@ -978,7 +976,7 @@ mod tests {
 
         // An unknown total byte size means the bar counts files instead.
         let progress = DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 2, None);
-        copy_files_with_progress(
+        copy_files(
             &files,
             &src_store,
             &dest_store,
@@ -1114,7 +1112,7 @@ mod tests {
             &store,
             &Path::from("a"),
             &progress,
-            DEFAULT_DOWNLOAD_RETRY_TIMEOUT,
+            &DownloadRetries::new(DEFAULT_DOWNLOAD_RETRY_TIMEOUT),
         )
         .await?;
         assert_eq!(bytes.to_vec(), b"12345");
@@ -1135,20 +1133,20 @@ mod tests {
         let files = [(Path::from("a.ref"), sha3(b"12345"))];
         let progress =
             DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 1, Some(5));
-        let mut target = target(8);
+        let mut parallel_downloads = parallel_downloads(8);
 
-        copy_files_with_target(
+        copy_files_with_progress(
             &files,
             &src_store,
             &dest_store,
-            &mut target,
+            &mut parallel_downloads,
             &progress,
             &DownloadRetries::new(DEFAULT_DOWNLOAD_RETRY_TIMEOUT),
         )
         .await
         .unwrap();
         assert_eq!(src_store.num_attempts(), 2);
-        assert_eq!(target.get(), 4);
+        assert_eq!(parallel_downloads.limit(), 4);
     }
 
     /// A missing file is not retried.
@@ -1166,16 +1164,16 @@ mod tests {
             &store,
             &Path::from("a"),
             &progress,
-            DEFAULT_DOWNLOAD_RETRY_TIMEOUT,
+            &DownloadRetries::new(DEFAULT_DOWNLOAD_RETRY_TIMEOUT),
         )
         .await
         .unwrap_err();
         assert_eq!(store.num_attempts(), 1);
     }
 
-    /// The pause between two attempts of a file holds no place of the parallel
-    /// downloads: with one place, another file downloads while the first one
-    /// pauses.
+    /// A file that pauses between two attempts does not count as a running
+    /// download: with a limit of one, another file downloads while the first
+    /// one pauses.
     #[tokio::test(start_paused = true)]
     async fn another_file_downloads_during_the_pause_between_two_attempts_of_a_file() {
         let src_store = FlakyStore::new(FailedAttempt::FailAfterPartialChunk, 1, b"12345");
@@ -1183,15 +1181,15 @@ mod tests {
         let files = ["a.ref", "b.ref"].map(|name| (Path::from(name), sha3(b"12345")));
         let progress =
             DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 2, Some(10));
-        let mut target = target(2);
-        target.record_failure(DownloadFailure::Throttled, 0);
-        assert_eq!(target.get(), 1);
+        let mut parallel_downloads = parallel_downloads(2);
+        parallel_downloads.record_failure(&Path::from("other"), DownloadFailure::Throttled, 0);
+        assert_eq!(parallel_downloads.limit(), 1);
 
-        copy_files_with_target(
+        copy_files_with_progress(
             &files,
             &src_store,
             &dest_store,
-            &mut target,
+            &mut parallel_downloads,
             &progress,
             &DownloadRetries::new(DEFAULT_DOWNLOAD_RETRY_TIMEOUT),
         )
@@ -1216,7 +1214,12 @@ mod tests {
         // retries that do not end from hanging the test.
         let error = tokio::time::timeout(
             RETRY_TIMEOUT * 2,
-            get_with_progress(&store, &Path::from("a.ref"), &progress, RETRY_TIMEOUT),
+            get_with_progress(
+                &store,
+                &Path::from("a.ref"),
+                &progress,
+                &DownloadRetries::new(RETRY_TIMEOUT),
+            ),
         )
         .await
         .expect("the retries must end")
@@ -1251,10 +1254,9 @@ mod tests {
         let progress =
             DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 1, Some(5));
 
-        let error =
-            copy_files_with_progress(&files, &src_store, &dest_store, 1, &progress, RETRY_TIMEOUT)
-                .await
-                .unwrap_err();
+        let error = copy_files(&files, &src_store, &dest_store, 1, &progress, RETRY_TIMEOUT)
+            .await
+            .unwrap_err();
         assert!(
             format!("{error:#}").contains("transient failure after a partial chunk"),
             "{error:#}"
@@ -1322,7 +1324,7 @@ mod tests {
         // hanging the test.
         let error = tokio::time::timeout(
             RETRY_TIMEOUT * 2,
-            copy_files_with_progress(&files, &src_store, &dest_store, 2, &progress, RETRY_TIMEOUT),
+            copy_files(&files, &src_store, &dest_store, 2, &progress, RETRY_TIMEOUT),
         )
         .await
         .expect("the copy must end")
@@ -1350,7 +1352,7 @@ mod tests {
         let progress =
             DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 3, Some(15));
 
-        copy_files_with_progress(
+        copy_files(
             &files,
             &src_store,
             &dest_store,
@@ -1394,7 +1396,7 @@ mod tests {
         let progress =
             DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 1, Some(5));
 
-        let error = copy_files_with_progress(
+        let error = copy_files(
             &files,
             &src_store,
             &FailingWriteStore,
