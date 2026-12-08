@@ -3413,19 +3413,15 @@ mod test {
                 break;
             }
         }
-        // Now the node that tries to catch up gets the headers and transactions of the
-        // committed sub-dags, the same way commit sync passes them to Core.
+        // Now the node that tries to catch up gets only the headers of the committed
+        // sub-dags.
         let block_headers = sub_dags_and_commits
             .iter()
             .flat_map(|(sub_dag, _)| sub_dag.headers.clone())
             .collect();
-        let transactions = sub_dags_and_commits
-            .iter()
-            .flat_map(|(sub_dag, _)| sub_dag.transactions.clone())
-            .collect();
         let mut core_catch_up = core_fixture_catch_up.core;
         let (missing_references, missing_transactions) = core_catch_up
-            .add_commit_sync_headers_and_transactions(block_headers, transactions)
+            .add_commit_sync_headers_and_transactions(block_headers, Vec::new())
             .expect("adding commit sync headers and transactions should succeed");
         assert!(missing_references.is_empty());
         let first_missing_transaction_from_skipped = *missing_transactions
@@ -3573,19 +3569,11 @@ mod test {
 
         // The commits of leader rounds 5-8 should be committed via the certified
         // commits.
-        let certified_sub_dags = sub_dags_and_commits
+        let certified_block_headers = sub_dags_and_commits
             .iter()
             .skip(3)
             .take(5)
-            .map(|(sub_dag, _)| sub_dag)
-            .collect::<Vec<_>>();
-        let certified_block_headers = certified_sub_dags
-            .iter()
-            .flat_map(|sub_dag| sub_dag.headers.clone())
-            .collect();
-        let certified_transactions = certified_sub_dags
-            .iter()
-            .flat_map(|sub_dag| sub_dag.transactions.clone())
+            .flat_map(|(sub_dag, _)| sub_dag.headers.clone())
             .collect();
 
         // Now only add the blocks of rounds 8..=12. The blocks up to round 7 should be
@@ -3599,11 +3587,8 @@ mod test {
 
         // The corresponding blocks of the certified commits should be accepted and
         // stored before linearizing and committing the DAG.
-        core.add_commit_sync_headers_and_transactions(
-            certified_block_headers,
-            certified_transactions,
-        )
-        .expect("Should not fail");
+        core.add_commit_sync_headers_and_transactions(certified_block_headers, Vec::new())
+            .expect("Should not fail");
 
         let commits = store.scan_commits((6..=10).into()).unwrap();
 
