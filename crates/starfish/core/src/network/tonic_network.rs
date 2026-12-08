@@ -3732,6 +3732,7 @@ mod tests {
 
     /// Opens a server-streaming call and returns its response stream without
     /// reading from it.
+    #[cfg(not(msim))]
     async fn unread_call<Req, Res>(
         client: &TonicClient,
         peer: AuthorityIndex,
@@ -3763,6 +3764,7 @@ mod tests {
 
     /// Opens a call whose request message never arrives, so it stays open until
     /// the server answers or the caller drops it.
+    #[cfg(not(msim))]
     async fn stalled_call<Req, Res>(
         client: &TonicClient,
         peer: AuthorityIndex,
