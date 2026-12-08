@@ -2208,7 +2208,7 @@ mod tests {
     }
 
     /// At most MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER useful peers are asked
-    /// for one author.
+    /// for one author, and peers that are not useful are never selected.
     #[tokio::test]
     async fn test_at_most_three_peers_are_asked_for_one_author() {
         let (mut cordial_knowledge, _connection_knowledges) =
@@ -2218,27 +2218,24 @@ mod tests {
         cordial_knowledge.latest_own_block_round = 10;
         let author = AuthorityIndex::new_for_test(9);
 
-        for peer in 1..9 {
+        let useful_peers = [2, 4, 6, 8];
+        for peer in useful_peers {
             report_missing(&mut cordial_knowledge, peer, 9);
         }
         let batch = refresh_requests(&mut cordial_knowledge);
 
-        let missing_author = cordial_knowledge.missing_authors[author].as_ref().unwrap();
-        assert_eq!(
-            missing_author.selected_peers.len(),
-            MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER
-        );
+        let selected = selected_peers(&cordial_knowledge, author);
+        assert_eq!(selected.len(), MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER);
         assert!(
-            missing_author
-                .selected_peers
+            selected
                 .iter()
-                .all(|peer| missing_author.useful_peers.contains_key(peer))
+                .all(|peer| useful_peers.contains(&(peer.value() as u8)))
         );
         assert_eq!(
             selected_peers_gauge(&cordial_knowledge, author),
             MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER as i64
         );
-        assert_eq!(unselected_useful_peers_gauge(&cordial_knowledge, author), 5);
+        assert_eq!(unselected_useful_peers_gauge(&cordial_knowledge, author), 1);
         let asked = batch
             .iter()
             .filter(|msgs| asked_authors(msgs).is_some_and(|set| set.contains(&author)))
