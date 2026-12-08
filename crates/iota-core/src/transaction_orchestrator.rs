@@ -972,13 +972,12 @@ where
             Ok(response) => response,
             Err(e) => {
                 warn!(?tx_digest, "TransactionDriver submission failed: {e}");
-                let submission_retriable = e.is_submission_retriable();
                 let error = map_td_error_to_qd(e);
                 guard.publish(Err(error.clone()));
                 // Release the in-flight entry so the background retry (or a
                 // client resubmission) can drive the digest again.
                 drop(guard);
-                if retry_in_background && submission_retriable {
+                if retry_in_background && is_retriable_submission_error(&error) {
                     Self::spawn_background_retry(
                         td,
                         in_flight_transactions,
