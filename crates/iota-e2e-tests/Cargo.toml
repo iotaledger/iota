@@ -2,12 +2,40 @@
 name = "iota-e2e-tests"
 version.workspace = true
 authors = ["IOTA Foundation <info@iota.org>"]
+# The tests in tests/ are modules of the test binaries below.
+autotests = false
 edition = "2021"
 license = "Apache-2.0"
 publish = false
 
 [lints]
 workspace = true
+
+# A few test binaries instead of one per file: each links almost the whole
+# node, and a single binary would compile in one rustc process.
+[[test]]
+name = "grpc"
+path = "tests/grpc/main.rs"
+
+[[test]]
+name = "accounts_tests"
+path = "tests/accounts_tests.rs"
+
+[[test]]
+name = "account_kinds_tests"
+path = "tests/account_kinds_tests.rs"
+
+[[test]]
+name = "pcool_and_orchestrator_tests"
+path = "tests/pcool_and_orchestrator_tests.rs"
+
+[[test]]
+name = "epoch_and_protocol_tests"
+path = "tests/epoch_and_protocol_tests.rs"
+
+[[test]]
+name = "node_tests"
+path = "tests/node_tests.rs"
 
 [dependencies]
 
