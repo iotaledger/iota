@@ -3253,9 +3253,13 @@ impl AuthorityState {
             (inner_temp_store, effects, execution_error_opt, outcome)
         };
 
-        if let Some(fault) = claimed_before_execution
-            .and_then(|claimed_before| claim_execution_fault(claimed_before, effects.status()))
-        {
+        if let Some(fault) = claimed_before_execution.and_then(|claimed_before| {
+            claim_execution_fault(
+                claimed_before,
+                effects.status(),
+                protocol_config.allow_claim_account_after_failed_claim(),
+            )
+        }) {
             debug_fatal!(
                 "ClaimAccount {tx_digest} of {} {fault} (status: {:?})",
                 tx.sender(),
@@ -8172,18 +8176,38 @@ fn move_authentication_failure(error: ExecutionError) -> IotaError {
 /// latest state recorded its address as claimed before it ran; `None` when
 /// nothing did.
 ///
-/// Post-consensus validation keeps one claim per address, and a kept claim
-/// locks its address until the epoch ends, so a claim must find its address
-/// unclaimed and must create the account. Both hold whatever order this node
-/// executes claims in: a second claim of an address is never kept in the
-/// epoch of the first, and every node executes an epoch's transactions before
-/// the next epoch's. A denial by this node's own certificate deny list is not
-/// counted.
+/// Without `claimable_after_failed_claims`, post-consensus validation keeps
+/// one claim per address, and a kept claim locks its address until the epoch
+/// ends, so a claim must find its address unclaimed and must create the
+/// account. Both hold whatever order this node executes claims in: a second
+/// claim of an address is never kept in the epoch of the first, and every
+/// node executes an epoch's transactions before the next epoch's.
+///
+/// With `claimable_after_failed_claims`
+/// (`allow_claim_account_after_failed_claim` is set), a claim is kept after
+/// the claims kept before it in the epoch failed. So a claim cancelled
+/// at sequencing is no fault, and neither is a failed claim that finds its
+/// address claimed: this node may execute the later claim first. Two claims
+/// of one address that both succeed stay a fault.
+///
+/// A denial by this node's own certificate deny list is never counted.
 pub(crate) fn claim_execution_fault(
     claimed_before: bool,
     status: &ExecutionStatus,
+    claimable_after_failed_claims: bool,
 ) -> Option<&'static str> {
+    let cancelled = matches!(
+        status,
+        ExecutionStatus::Failure {
+            error:
+                iota_sdk_types::ExecutionError::ExecutionCanceledDueToExecutionWorkerCongestion { .. },
+            ..
+        }
+    );
     if claimed_before {
+        if claimable_after_failed_claims && !status.is_success() {
+            return None;
+        }
         return Some(
             "executed although its address was already claimed: post-consensus validation keeps \
              one claim per address",
@@ -8195,6 +8219,11 @@ pub(crate) fn claim_execution_fault(
             error: iota_sdk_types::ExecutionError::CertificateDenied,
             ..
         } => None,
+        _ if claimable_after_failed_claims && cancelled => None,
+        _ if claimable_after_failed_claims => Some(
+            "did not create its account although it was not cancelled at sequencing: \
+             post-consensus validation keeps only a claim that can execute",
+        ),
         _ => Some(
             "did not create its account, so its address can neither be claimed again nor sign \
              with a plain signature until the epoch ends",

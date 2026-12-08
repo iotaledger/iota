@@ -938,6 +938,13 @@ struct FeatureFlags {
     #[serde(skip_serializing_if = "is_false")]
     reject_plain_signatures_for_explicit_accounts: bool,
 
+    // If true, an address whose kept `ClaimAccount` failed, a cancellation at
+    // sequencing included, can be claimed again in the same epoch, and its
+    // plain signatures are accepted again. Otherwise a kept claim holds the
+    // lock on its address until the epoch ends, whatever its outcome.
+    #[serde(skip_serializing_if = "is_false")]
+    allow_claim_account_after_failed_claim: bool,
+
     // If true, the gas owner of an attested transaction pays for a failed Move
     // authentication only when the judge finds the account at fault, also when
     // the gas owner authorized the transaction. Otherwise such a gas owner
@@ -2735,6 +2742,10 @@ impl ProtocolConfig {
     pub fn reject_plain_signatures_for_explicit_accounts(&self) -> bool {
         self.feature_flags
             .reject_plain_signatures_for_explicit_accounts
+    }
+
+    pub fn allow_claim_account_after_failed_claim(&self) -> bool {
+        self.feature_flags.allow_claim_account_after_failed_claim
     }
 
     pub fn refuted_attestation_charges_nobody(&self) -> bool {
@@ -5027,6 +5038,10 @@ impl ProtocolConfig {
         }
     }
 
+    pub fn set_allow_claim_account_after_failed_claim_for_testing(&mut self, val: bool) {
+        self.feature_flags.allow_claim_account_after_failed_claim = val;
+    }
+
     pub fn set_validate_identifier_inputs_for_testing(&mut self, val: bool) {
         self.feature_flags.validate_identifier_inputs = val;
     }
@@ -5760,12 +5775,13 @@ mod test {
         }
     }
 
-    /// No version and chain accepts `ClaimAccount` together with the execution
-    /// worker limit, and every one that accepts it sets the costs of the
-    /// natives the claim calls. A claim has no shared input, so only that limit
-    /// can defer or cancel it, and a kept claim that does not create its
-    /// account would leave the address unable to claim again or to sign with a
-    /// plain signature until the epoch ends. Overrides in tests are not
+    /// Every version and chain that accepts `ClaimAccount` together with the
+    /// execution worker limit sets `allow_claim_account_after_failed_claim`,
+    /// and every one that accepts it sets the costs of the natives the claim
+    /// calls. A claim has no shared input, so only that limit can defer or
+    /// cancel it, and without that flag a kept claim that does not create its
+    /// account would leave the address unable to claim again or to sign with
+    /// a plain signature until the epoch ends. Overrides in tests are not
     /// covered.
     #[test]
     fn every_kept_claim_account_can_execute() {
@@ -5776,9 +5792,11 @@ mod test {
                     continue;
                 }
                 assert!(
-                    config.concurrent_execution_workers().is_none(),
+                    config.concurrent_execution_workers().is_none()
+                        || config.allow_claim_account_after_failed_claim(),
                     "version {version} on {chain:?} accepts ClaimAccount with an execution \
-                     worker limit, which can cancel a kept claim"
+                     worker limit, which can cancel a kept claim, without \
+                     allow_claim_account_after_failed_claim"
                 );
                 for (name, cost) in [
                     (
