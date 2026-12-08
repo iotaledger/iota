@@ -142,7 +142,9 @@ jobs:
   # the rust-tests job and run next to it.
   rust-tests-external:
     name: Run external crates tests
-    if: (!cancelled() && inputs.isRust)
+    # Skipped when only changed crates are tested and no external crate changed,
+    # so the job doesn't take a runner just to test nothing.
+    if: (!cancelled() && inputs.isRust && (!inputs.testOnlyChangedCrates || inputs.changedExternalCrates != ''))
     timeout-minutes: 90
     runs-on: [self-hosted-x64]
     env:
