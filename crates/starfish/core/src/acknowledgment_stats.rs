@@ -250,31 +250,8 @@ impl AcknowledgmentStats {
 
 #[cfg(test)]
 mod test {
-    use std::sync::Arc;
-
-    use starfish_config::Stake;
-
     use super::*;
     use crate::block_header::TestBlockHeader;
-
-    /// 4-authority context with StarfishSpeed on and gc depth 20; adaptive
-    /// acknowledgments are on by default.
-    fn adaptive_ack_context() -> Arc<Context> {
-        let (mut context, _) = Context::new_for_test(4);
-        context.protocol_config.set_gc_depth_for_testing(20);
-        Arc::new(context)
-    }
-
-    /// Context like `adaptive_ack_context` on a 1000-stake committee where
-    /// voter 1 holds `voter_stake`, voter 2 holds 3 and author 3 holds 300.
-    fn weighted_context(voter_stake: Stake) -> Arc<Context> {
-        let stakes = vec![1000 - 300 - 3 - voter_stake, voter_stake, 3, 300];
-        let (context, _) = Context::new_for_test(4);
-        let mut context =
-            context.with_committee(starfish_config::local_committee_and_keys(0, stakes).0);
-        context.protocol_config.set_gc_depth_for_testing(20);
-        Arc::new(context)
-    }
 
     fn block_ref(round: Round, author: u8) -> BlockRef {
         BlockRef::new(round, author.into(), BlockHeaderDigest::MIN)
@@ -312,7 +289,7 @@ mod test {
 
     #[tokio::test]
     async fn acknowledgment_stats_record_depths_and_references() {
-        let context = adaptive_ack_context();
+        let (context, _) = Context::new_for_test(4);
         let mut stats = AcknowledgmentStats::new(4);
 
         // Voter 1 acknowledges author 2 at depth 2, author 3 at depth 1,
@@ -418,7 +395,7 @@ mod test {
 
     #[tokio::test]
     async fn leader_defers_refs_most_voters_would_lack() {
-        let context = adaptive_ack_context();
+        let (context, _) = Context::new_for_test(4);
         let mut stats = AcknowledgmentStats::new(4);
         let pending = vec![
             block_ref(7, 3),
@@ -443,7 +420,7 @@ mod test {
 
     #[tokio::test]
     async fn leader_keeps_one_of_two_refs_lacked_by_different_voters() {
-        let context = adaptive_ack_context();
+        let (context, _) = Context::new_for_test(4);
         let mut stats = AcknowledgmentStats::new(4);
         let late_digest = BlockRef::new(9, 2.into(), BlockHeaderDigest::MAX);
         stats.set_acknowledgment_depth(1.into(), 2.into(), 4);
@@ -458,7 +435,7 @@ mod test {
 
     #[tokio::test]
     async fn leader_keeps_everything_when_halved_counts_fall_below_a_quorum() {
-        let context = adaptive_ack_context();
+        let (context, _) = Context::new_for_test(4);
         let mut stats = AcknowledgmentStats::new(4);
         // 16 own blocks referencing [16, 11, 11, 11] halve to 8 and
         // [8, 5, 5, 5]: 23 against a quorum of 3 * 8.
@@ -471,7 +448,7 @@ mod test {
 
     #[tokio::test]
     async fn leader_counts_a_voter_lacking_several_refs_once() {
-        let context = adaptive_ack_context();
+        let (context, _) = Context::new_for_test(4);
         let mut stats = AcknowledgmentStats::new(4);
         stats.set_acknowledgment_depth(1.into(), 2.into(), 4);
         stats.set_acknowledgment_depth(1.into(), 3.into(), 4);
@@ -483,7 +460,7 @@ mod test {
 
     #[tokio::test]
     async fn leader_weighs_voters_by_how_often_our_blocks_reference_them() {
-        let context = adaptive_ack_context();
+        let (context, _) = Context::new_for_test(4);
         let mut stats = AcknowledgmentStats::new(4);
         // Our blocks reference voter 3 half the time: the voters weigh
         // 8 + 8 + 8 + 4 against a quorum of 3 * 8.
@@ -506,7 +483,10 @@ mod test {
         // Total stake 1000, quorum threshold 667: voter 1 lacking author 3's
         // block leaves 1000 minus its stake.
         for (voter_stake, deferred) in [(333, false), (334, true)] {
-            let context = weighted_context(voter_stake);
+            let stakes = vec![1000 - 300 - 3 - voter_stake, voter_stake, 3, 300];
+            let context = Context::new_for_test(4)
+                .0
+                .with_committee(starfish_config::local_committee_and_keys(0, stakes).0);
             let mut stats = AcknowledgmentStats::new(4);
             stats.set_acknowledgment_depth(1.into(), 3.into(), 4);
             assert_eq!(
