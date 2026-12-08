@@ -274,6 +274,9 @@ cargo test --features pg_integration
 cargo test --profile simulator --features shared_test_runtime
 ```
 
+> [!NOTE]
+> CI runs the rpc tests with cargo's test profile instead of the `simulator` profile, so it can reuse the build of the other workspace tests. The test profile is not optimized, so waits in CI take longer than in a local run with the command above. If an rpc test times out only in CI, the wait may need a longer timeout.
+
 For a better testing experience is possible to use [nextest](https://nexte.st/)
 
 > [!NOTE]

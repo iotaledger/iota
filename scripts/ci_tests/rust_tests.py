@@ -724,7 +724,7 @@ class RustTestOrchestrator:
                 #
                 # Normally the following line can't be run with "all-features", because it would execute the "pg_integration" tests as well,
                 # which rather should be run by "cargo nextest" and also not in parallel. "shared_test_runtime" feature flag should actually be used here,
-                # but since we filter by "rpc-tests", there are no "shared_test_runtime" tests in the scope and it is fine to run with "all-features" here,
+                # but since we filter by "rpc-tests", there are no "pg_integration" tests in the scope and it is fine to run with "all-features" here,
                 # which reduces compilation time because we already run the nextest tests with "all-features" beforehand.
                 # It runs over the whole workspace with all features under cargo's test profile, like the nextest run above, so in CI cargo
                 # reuses that build. This depends on the build-override debug setting in the rust-tests job of _rust_tests.yml: without it,
