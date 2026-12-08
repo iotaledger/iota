@@ -414,7 +414,7 @@ impl<C: NetworkClient> RegularCommitSyncer<C> {
                 }
             };
 
-            // Once commits and blocks are sent to Core, ratchet up synced_commit_index
+            // Once the headers and transactions are sent to Core, ratchet up synced_commit_index
             self.synced_commit_index = self.synced_commit_index.max(fetched_commit_range.end());
         }
 
