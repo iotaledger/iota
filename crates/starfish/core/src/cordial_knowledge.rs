@@ -2706,8 +2706,7 @@ mod tests {
         let validators = 4;
         let our_index = AuthorityIndex::new_for_test(0);
         let to_whom_index = AuthorityIndex::new_for_test(1);
-        let (context, key_pairs) = Context::new_for_test(validators);
-        let protocol_keypairs = key_pairs.iter().map(|kp| kp.1.clone()).collect();
+        let (context, _key_pairs) = Context::new_for_test(validators);
         let context = Arc::new(context);
         let final_round: Round = MAX_ROUND_GAP_FOR_USEFUL_PARTS / 2;
         let store = Arc::new(MemStore::new());
@@ -2744,8 +2743,7 @@ mod tests {
         }
         // Build DAG with blocks from all validators up to final_round and add to
         // dag_state
-        let mut dag_builder =
-            DagBuilder::new(context.clone()).set_protocol_keypair(protocol_keypairs);
+        let mut dag_builder = DagBuilder::new(context.clone());
         dag_builder
             .layers(1..=final_round)
             .build()
@@ -2755,24 +2753,19 @@ mod tests {
         let verified_block = VerifiedBlock::new_for_test(
             TestBlockHeader::new(final_round + 1, our_index.value() as u8).build(),
         );
-        let bundle = {
-            connection_knowledge
-                .write()
-                .create_bundle(verified_block.clone())
-        };
+        let bundle = connection_knowledge.write().create_bundle(verified_block);
         let BlockBundle {
             verified_headers: headers,
-            useful_shards_authors: useful_headers_authors_from_peer,
-            useful_headers_authors: useful_shards_authors_from_peer,
+            useful_headers_authors: useful_headers_authors_from_peer,
+            useful_shards_authors: useful_shards_authors_from_peer,
             ..
         } = bundle;
         // Only headers and shards from authorities 2 and 3 should be included
-        assert_eq!(headers.len(), 2);
-        assert!(
-            headers
-                .iter()
-                .all(|h| h.author() != our_index || h.author() == to_whom_index)
+        assert_eq!(
+            headers.iter().map(|h| h.author()).collect::<BTreeSet<_>>(),
+            BTreeSet::from([2, 3].map(AuthorityIndex::new_for_test))
         );
+        assert_eq!(headers.len(), 2);
         assert_eq!(
             useful_headers_authors_from_peer,
             BTreeSet::from([1, 3].map(AuthorityIndex::new_for_test))
@@ -2786,11 +2779,7 @@ mod tests {
         let verified_block = VerifiedBlock::new_for_test(
             TestBlockHeader::new(final_round + 1, our_index.value() as u8).build(),
         );
-        let bundle = {
-            connection_knowledge
-                .write()
-                .create_bundle(verified_block.clone())
-        };
+        let bundle = connection_knowledge.write().create_bundle(verified_block);
         let BlockBundle {
             verified_headers: headers,
             ..
@@ -2812,12 +2801,12 @@ mod tests {
         let verified_block = VerifiedBlock::new_for_test(
             TestBlockHeader::new(last_round + 1, our_index.value() as u8).build(),
         );
-        let bundle = { connection_knowledge.write().create_bundle(verified_block) };
+        let bundle = connection_knowledge.write().create_bundle(verified_block);
         let BlockBundle {
             verified_headers: headers,
             serialized_shards: shards,
-            useful_shards_authors: useful_headers_authors_from_peer,
-            useful_headers_authors: useful_shards_authors_from_peer,
+            useful_headers_authors: useful_headers_authors_from_peer,
+            useful_shards_authors: useful_shards_authors_from_peer,
             ..
         } = bundle;
         assert!(headers.is_empty());
