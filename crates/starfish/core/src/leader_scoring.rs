@@ -259,35 +259,12 @@ mod tests {
         let context = Arc::new(Context::new_for_test(4).0);
         let scores = ReputationScores::new((1..=300).into(), vec![1, 2, 4, 3]);
         scores.update_metrics(context.clone());
-        let metrics = context.metrics.node_metrics.reputation_scores.clone();
-        assert_eq!(
-            metrics
-                .get_metric_with_label_values(&["test_host_0"])
-                .unwrap()
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .get_metric_with_label_values(&["test_host_1"])
-                .unwrap()
-                .get(),
-            2
-        );
-        assert_eq!(
-            metrics
-                .get_metric_with_label_values(&["test_host_2"])
-                .unwrap()
-                .get(),
-            4
-        );
-        assert_eq!(
-            metrics
-                .get_metric_with_label_values(&["test_host_3"])
-                .unwrap()
-                .get(),
-            3
-        );
+        let metrics = &context.metrics.node_metrics.reputation_scores;
+        for (i, expected) in [1, 2, 4, 3].into_iter().enumerate() {
+            let host = format!("test_host_{i}");
+            let gauge = metrics.get_metric_with_label_values(&[&host]).unwrap();
+            assert_eq!(gauge.get(), expected, "{host}");
+        }
     }
 
     /// Helper: build 4 fully-connected commits using `DagBuilder` and return
