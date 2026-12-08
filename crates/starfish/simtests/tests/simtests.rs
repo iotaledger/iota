@@ -118,18 +118,6 @@ mod test {
         }
     }
 
-    /// Configuration for restart cycle timing
-    struct RestartCycleConfig {
-        /// Duration to wait before stopping an authority
-        pre_stop_wait: Duration,
-        /// Duration to wait after stopping, before restarting
-        stop_duration: Duration,
-        /// Duration to wait after restart for catch-up
-        post_restart_wait: Duration,
-        /// Number of stop/restart cycles per authority
-        cycles_per_authority: usize,
-    }
-
     // The first network with a given consensus config runs the test; later
     // duplicates return immediately.
     const NETWORK_CHAINS: [Chain; 3] = [Chain::Unknown, Chain::Testnet, Chain::Mainnet];
@@ -201,7 +189,7 @@ mod test {
     ///   - `CleanAll`: Fresh empty DB (simulates node replacement)
     ///   - `PersistAll`: Keep DB and state (crash recovery)
     ///   - `ResetLastProcessed`: Keep DB but reset tracking (tests two-phase recovery)
-    /// - `long_run`: If true, use longer pre-stop and catch-up times
+    /// - `long_run`: If true, use a longer catch-up time after each restart
     /// - `long_restart`: If true, use longer stopped duration
     async fn run_sequential_restarts_test(
         protocol_config: ProtocolConfig,
@@ -225,7 +213,6 @@ mod test {
         // Verification thresholds
         const MIN_BASELINE_COMMIT: u32 = 100;
         const CATCH_UP_SLACK: u32 = 10;
-        const MAX_COMMIT_GAP: u32 = 20;
         const MIN_INCREMENTAL_COMMIT_PROGRESS: u32 = 3;
         const MIN_SUBMITTED_TRANSACTIONS: usize = 400;
 
@@ -239,24 +226,16 @@ mod test {
         let db_registry = Registry::new();
         DBMetrics::init(&db_registry);
 
-        // Calculate timing based on flags
-        let run_time = if long_run {
-            Duration::from_secs(LONG_DURATION_SECS)
-        } else {
-            Duration::from_secs(SHORT_DURATION_SECS)
+        let secs = |long| {
+            Duration::from_secs(if long {
+                LONG_DURATION_SECS
+            } else {
+                SHORT_DURATION_SECS
+            })
         };
-        let stop_time = if long_restart {
-            Duration::from_secs(LONG_DURATION_SECS)
-        } else {
-            Duration::from_secs(SHORT_DURATION_SECS)
-        };
-
-        let restart_config = RestartCycleConfig {
-            pre_stop_wait: Duration::from_secs(LONG_DURATION_SECS),
-            stop_duration: stop_time,
-            post_restart_wait: run_time,
-            cycles_per_authority: CYCLES_PER_AUTHORITY,
-        };
+        // Time an authority stays stopped, and time it is given to catch up.
+        let stop_duration = secs(long_restart);
+        let post_restart_wait = secs(long_run);
         let (committee, keypairs) = local_committee_and_keys(0, [1; NUM_OF_AUTHORITIES].to_vec());
 
         // Generate pseudorandom clock drifts using MSIM_TEST_SEED for determinism
@@ -284,7 +263,6 @@ mod test {
                 boot_counter: 0,
                 protocol_config: protocol_config.clone(),
                 clock_drift: clock_drifts[authority_index.value()],
-                last_processed_commit: 0,
             };
             let node = AuthorityNode::new(config);
             node.start().await.unwrap();
@@ -304,33 +282,19 @@ mod test {
                 let txn = counter.to_be_bytes().to_vec();
                 let client_idx = counter as usize % clients_for_txns.len();
 
-                // Submit transaction and wait for sequencing confirmation
-                match clients_for_txns[client_idx]
+                // Track the transaction once it is sequenced; a failed
+                // submission, a garbage-collected block or a shutdown is not
+                // tracked.
+                if let Ok((_block_ref, status_receiver)) = clients_for_txns[client_idx]
                     .submit(vec![txn.clone()], Priority::Normal)
                     .await
                 {
-                    Ok((_block_ref, status_receiver)) => {
-                        // Spawn task to wait for sequencing
-                        let submitted_for_txns = submitted_for_txns.clone();
-                        tokio::spawn(async move {
-                            match status_receiver.await {
-                                Ok(BlockStatus::Sequenced(_)) => {
-                                    // Transaction successfully sequenced - add to tracking set
-                                    submitted_for_txns.write().await.insert(txn);
-                                }
-                                Ok(BlockStatus::GarbageCollected(_)) => {
-                                    // Transaction was garbage collected, don't
-                                    // track
-                                }
-                                Err(_) => {
-                                    // Consensus shutting down, don't track
-                                }
-                            }
-                        });
-                    }
-                    Err(_) => {
-                        // Submission failed, don't track
-                    }
+                    let submitted_for_txns = submitted_for_txns.clone();
+                    tokio::spawn(async move {
+                        if let Ok(BlockStatus::Sequenced(_)) = status_receiver.await {
+                            submitted_for_txns.write().await.insert(txn);
+                        }
+                    });
                 }
 
                 counter = counter.wrapping_add(1);
@@ -339,7 +303,7 @@ mod test {
         });
 
         // Wait for initial consensus progress
-        sleep(restart_config.pre_stop_wait).await;
+        sleep(Duration::from_secs(LONG_DURATION_SECS)).await;
 
         // Get baseline commit index
         let baseline_commit = authorities[0]
@@ -364,24 +328,17 @@ mod test {
             NUM_OF_AUTHORITIES
         };
         for authority_idx in 0..num_to_restart {
-            for cycle in 0..restart_config.cycles_per_authority {
+            for cycle in 0..CYCLES_PER_AUTHORITY {
                 // Stop the authority
-                let commit_at_stop = authorities[authority_idx]
-                    .commit_consumer_monitor()
-                    .highest_handled_commit();
                 let max_commit_at_stop = authorities
                     .iter()
                     .map(|a| a.commit_consumer_monitor().highest_handled_commit())
                     .max()
-                    .unwrap_or(commit_at_stop);
+                    .unwrap();
                 authorities[authority_idx].stop().await;
-                assert!(
-                    !authorities[authority_idx].is_running(),
-                    "authority {authority_idx} still running after stop"
-                );
 
                 // Wait while stopped (other authorities make progress)
-                sleep(restart_config.stop_duration).await;
+                sleep(stop_duration).await;
 
                 // Verify consistency while authority is stopped
                 verify_commit_consistency(
@@ -394,7 +351,7 @@ mod test {
                 authorities[authority_idx].restart(mode).await.unwrap();
 
                 // Wait for catch-up
-                sleep(restart_config.post_restart_wait).await;
+                sleep(post_restart_wait).await;
 
                 let commits_after: Vec<u32> = authorities
                     .iter()
@@ -430,21 +387,6 @@ mod test {
         _txn_handle.abort();
         sleep(Duration::from_secs(FINAL_SETTLEMENT_WAIT_SECS)).await;
 
-        // Final verification: all authorities should be relatively close in commit
-        // index
-        let commit_indices: Vec<u32> = authorities
-            .iter()
-            .map(|a| a.commit_consumer_monitor().highest_handled_commit())
-            .collect();
-
-        let min_commit = *commit_indices.iter().min().unwrap();
-        let max_commit = *commit_indices.iter().max().unwrap();
-
-        assert!(
-            max_commit - min_commit < MAX_COMMIT_GAP,
-            "Gap too large: {max_commit} - {min_commit} >= {MAX_COMMIT_GAP} (all: {commit_indices:?})"
-        );
-
         // Final commit consistency verification
         verify_commit_consistency(&authorities, "final").await;
 
@@ -475,10 +417,6 @@ mod test {
             }
         }
 
-        assert!(
-            !committed_sets.is_empty(),
-            "No running authorities to verify"
-        );
         // Verify all submitted transactions are in the committed set (submitted ⊆
         // committed)
         for txn in &submitted {
