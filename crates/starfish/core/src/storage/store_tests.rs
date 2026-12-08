@@ -418,75 +418,38 @@ async fn test_voting_block_headers_storage(
 ) {
     let store = test_store.store();
 
-    // Create blocks with commit votes
-    let voting_blocks: Vec<VerifiedBlock> = vec![
-        VerifiedBlock::new_for_test(
-            TestBlockHeader::new(10, 0)
-                .set_commit_votes(vec![CommitRef::new(5, CommitDigest::MIN)])
-                .build(),
-        ),
-        VerifiedBlock::new_for_test(
-            TestBlockHeader::new(10, 1)
-                .set_commit_votes(vec![CommitRef::new(5, CommitDigest::MIN)])
-                .build(),
-        ),
-        VerifiedBlock::new_for_test(
-            TestBlockHeader::new(11, 0)
-                .set_commit_votes(vec![CommitRef::new(6, CommitDigest::MIN)])
-                .build(),
-        ),
-    ];
-
-    let voting_headers: Vec<_> = voting_blocks
-        .iter()
-        .map(|b| b.verified_block_header.clone())
-        .collect();
-
-    // Write to voting storage using WriteBatch
-    let write_batch = WriteBatch::default().voting_block_headers(voting_headers.clone());
+    let headers = [(10, 0), (10, 1), (11, 0)]
+        .map(|(round, author)| {
+            VerifiedBlockHeader::new_for_test(TestBlockHeader::new(round, author).build())
+        })
+        .to_vec();
     store
-        .write(write_batch)
+        .write(WriteBatch::default().voting_block_headers(headers.clone()))
         .expect("Write voting block headers should not fail");
 
-    // Read back
-    let refs: Vec<_> = voting_blocks.iter().map(|b| b.reference()).collect();
-    let read_headers = store
-        .read_voting_block_headers(&refs)
-        .expect("Read voting block headers should not fail");
+    // Not in the regular header storage.
+    let refs: Vec<_> = headers.iter().map(|header| header.reference()).collect();
+    assert_eq!(
+        store.read_verified_block_headers(&refs).unwrap(),
+        [None, None, None]
+    );
 
-    assert_eq!(read_headers.len(), 3);
-    assert_eq!(read_headers[0].as_ref().unwrap(), &voting_headers[0]);
-    assert_eq!(read_headers[1].as_ref().unwrap(), &voting_headers[1]);
-    assert_eq!(read_headers[2].as_ref().unwrap(), &voting_headers[2]);
-
-    // Verify NOT in regular storage (isolation)
-    let regular_headers = store
-        .read_verified_block_headers(&refs)
-        .expect("Read verified block headers should not fail");
-    assert!(regular_headers[0].is_none());
-    assert!(regular_headers[1].is_none());
-    assert!(regular_headers[2].is_none());
-
-    // Test missing ref returns None
-    let missing_ref = BlockRef::new(
+    let missing = BlockRef::new(
         99,
         AuthorityIndex::new_for_test(0),
         BlockHeaderDigest::default(),
     );
-    let missing = store
-        .read_voting_block_headers(&[missing_ref])
-        .expect("Read missing should not fail");
-    assert!(missing[0].is_none());
-
-    // Test reading subset with some missing
-    let mixed_refs = vec![refs[0], missing_ref, refs[2]];
-    let mixed_results = store
-        .read_voting_block_headers(&mixed_refs)
-        .expect("Read mixed should not fail");
-    assert_eq!(mixed_results.len(), 3);
-    assert!(mixed_results[0].is_some());
-    assert!(mixed_results[1].is_none());
-    assert!(mixed_results[2].is_some());
+    assert_eq!(
+        store
+            .read_voting_block_headers(&[refs[0], missing, refs[1], refs[2]])
+            .unwrap(),
+        [
+            Some(headers[0].clone()),
+            None,
+            Some(headers[1].clone()),
+            Some(headers[2].clone()),
+        ]
+    );
 }
 
 #[rstest]
