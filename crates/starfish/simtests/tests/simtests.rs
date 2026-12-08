@@ -176,7 +176,6 @@ mod test {
     /// 1. Starting all authorities
     /// 2. Sequentially stopping and restarting authorities:
     ///    - CleanAll: restarts <1/3 of authorities, keeping a supermajority alive as sync source.
-    ///      Verifies network progress during stop.
     ///    - Non-clean modes: restarts all authorities (DB state is preserved)
     /// 3. Verifying that restarted authorities catch up via fast sync
     /// 4. Verifying commit digest consistency across all authorities
@@ -190,7 +189,7 @@ mod test {
     ///   - `PersistAll`: Keep DB and state (crash recovery)
     ///   - `ResetLastProcessed`: Keep DB but reset tracking (tests two-phase recovery)
     /// - `long_run`: If true, use a longer catch-up time after each restart, and check that the
-    ///   other authorities make progress across each stop and catch-up
+    ///   network makes progress across each stop and catch-up
     /// - `long_restart`: If true, use longer stopped duration
     async fn run_sequential_restarts_test(
         protocol_config: ProtocolConfig,
