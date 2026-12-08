@@ -523,11 +523,10 @@ mod tests {
 
     use futures::{StreamExt, stream::FuturesUnordered};
     use iota_protocol_config::ProtocolConfig;
-    use starfish_config::AuthorityIndex;
     use tokio::time::timeout;
 
     use crate::{
-        block_header::{Transaction, TransactionsCommitment},
+        block_header::Transaction,
         block_verifier::SignedBlockVerifier,
         context::Context,
         transaction::{
@@ -647,6 +646,10 @@ mod tests {
         let (client, tx_receiver, priority_tx_receiver) = TransactionClient::new(context.clone());
         let mut consumer =
             TransactionConsumer::new(tx_receiver, priority_tx_receiver, context.clone());
+        let own_ref = |round| TransactionRef {
+            round,
+            ..TransactionRef::default()
+        };
 
         // submit the transactions and include 2 of each on a new block
         let mut included_in_block_waiters = FuturesUnordered::new();
@@ -664,11 +667,7 @@ mod tests {
             if i % 2 == 0 {
                 let (transactions, ack_transactions, _limit_reached) = consumer.next();
                 assert_eq!(transactions.len(), 2);
-                ack_transactions(TransactionRef {
-                    round: i,
-                    author: AuthorityIndex::new_for_test(0),
-                    transactions_commitment: TransactionsCommitment::MIN,
-                });
+                ack_transactions(own_ref(i));
             }
         }
 
@@ -683,26 +682,8 @@ mod tests {
         // Now acknowledge the commit of the blocks 6, 8, 10 and set gc_round = 5, which
         // should trigger the garbage collection of blocks 1..=5
         let gc_round = 5;
-        consumer.notify_own_transactions_status(
-            vec![
-                TransactionRef {
-                    round: 6,
-                    author: AuthorityIndex::new_for_test(0),
-                    transactions_commitment: TransactionsCommitment::MIN,
-                },
-                TransactionRef {
-                    round: 8,
-                    author: AuthorityIndex::new_for_test(0),
-                    transactions_commitment: TransactionsCommitment::MIN,
-                },
-                TransactionRef {
-                    round: 10,
-                    author: AuthorityIndex::new_for_test(0),
-                    transactions_commitment: TransactionsCommitment::MIN,
-                },
-            ],
-            gc_round,
-        );
+        consumer
+            .notify_own_transactions_status(vec![own_ref(6), own_ref(8), own_ref(10)], gc_round);
 
         // Now iterate over all the block status waiters. Everyone should have been
         // notified.
