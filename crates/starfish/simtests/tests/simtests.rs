@@ -189,7 +189,8 @@ mod test {
     ///   - `CleanAll`: Fresh empty DB (simulates node replacement)
     ///   - `PersistAll`: Keep DB and state (crash recovery)
     ///   - `ResetLastProcessed`: Keep DB but reset tracking (tests two-phase recovery)
-    /// - `long_run`: If true, use a longer catch-up time after each restart
+    /// - `long_run`: If true, use a longer catch-up time after each restart, and check that the
+    ///   other authorities make progress across each stop and catch-up
     /// - `long_restart`: If true, use longer stopped duration
     async fn run_sequential_restarts_test(
         protocol_config: ProtocolConfig,
