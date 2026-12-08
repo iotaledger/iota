@@ -13,7 +13,7 @@ use chrono::{Utc, prelude::DateTime};
 use clap::Parser;
 use iota_grpc_client::{
     GrpcClient,
-    read_mask_fields::{DynamicFieldField, ObjectField, OwnedObjectField, ServiceInfoField},
+    read_mask_fields::{DynamicFieldField, ObjectField, OwnedObjectField},
 };
 use iota_grpc_types::v1::transaction::ExecutedTransaction;
 use iota_json::IotaJsonValue;
@@ -48,7 +48,8 @@ use tabled::{
 use crate::{
     PrintableResult,
     client_commands::{
-        GasDataArgs, IotaClientCommandResult, IotaClientCommands, PaymentArgs, TxProcessingArgs,
+        DisplayOption, GasDataArgs, IotaClientCommandResult, IotaClientCommands, PaymentArgs,
+        TxProcessingArgs,
     },
     client_ptb::ptb::PTB,
     key_identity::{KeyIdentity, get_identity_address},
@@ -610,7 +611,10 @@ impl NameCommand {
                     let Some(entry) = get_reverse_registry_entry(sender, &grpc_client).await?
                     else {
                         return Ok(NameCommandResult::CommandResult(Box::new(
-                            IotaClientCommandResult::ExecutedTransaction(Box::new(res)),
+                            IotaClientCommandResult::ExecutedTransaction(
+                                Box::new(res),
+                                DisplayOption::all(),
+                            ),
                         )));
                     };
                     Ok(NameCommandResult::SetReverseLookup { entry, digest })
@@ -1810,7 +1814,7 @@ where
         println!("{res}\n");
     }
     Ok(
-        if let IotaClientCommandResult::ExecutedTransaction(executed) = res {
+        if let IotaClientCommandResult::ExecutedTransaction(executed, _) = res {
             fun(*executed).await?
         } else {
             NameCommandResult::CommandResult(Box::new(res))

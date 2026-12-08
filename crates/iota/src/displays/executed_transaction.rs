@@ -7,7 +7,7 @@ use std::fmt::{Display, Formatter};
 use iota_grpc_types::v1::transaction::{
     ExecutedTransaction, object_change::Kind as ObjectChangeKind,
 };
-use iota_sdk_types::ObjectReference;
+use iota_sdk_types::{ObjectReference, Transaction, TransactionKind};
 use iota_types::effects::TransactionEffectsAPI;
 use tabled::{
     builder::Builder as TableBuilder,
@@ -41,6 +41,37 @@ impl Display for ExecutedTransactionDisplay<'_> {
 
         if let Ok(digest) = executed.transaction().and_then(|t| t.digest()) {
             writeln!(f, "Transaction Digest: {digest}")?;
+        }
+
+        if sections.contains(&DisplayOption::Input) {
+            if let Ok(Transaction::V1(tx)) = executed.transaction().and_then(|t| t.transaction()) {
+                let mut builder = TableBuilder::default();
+                builder.push_record(vec![format!("Sender: {}", tx.sender)]);
+                let gas = &tx.gas_payment;
+                builder.push_record(vec![format!("Gas Owner: {}", gas.owner)]);
+                builder.push_record(vec![format!("Gas Budget: {}", gas.budget)]);
+                builder.push_record(vec![format!("Gas Price: {}", gas.price)]);
+                if !gas.objects.is_empty() {
+                    builder.push_record(vec!["\nGas Payment:".to_string()]);
+                    for oref in &gas.objects {
+                        builder.push_record(vec![objref_string(oref)]);
+                    }
+                }
+                if let TransactionKind::Programmable(ptb) = &tx.kind {
+                    builder.push_record(vec![format!("\nCommands ({}):", ptb.commands.len())]);
+                    for (i, command) in ptb.commands.iter().enumerate() {
+                        builder.push_record(vec![format!("  {i}: {command:?}")]);
+                    }
+                }
+
+                let mut table = builder.build();
+                table.with(TablePanel::header("Transaction Data"));
+                table.with(TableStyle::rounded().horizontals([HorizontalLine::new(
+                    1,
+                    TableStyle::modern().get_horizontal(),
+                )]));
+                writeln!(f, "{table}")?;
+            }
         }
 
         if sections.contains(&DisplayOption::Effects) {
