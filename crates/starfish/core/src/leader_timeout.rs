@@ -391,7 +391,7 @@ mod tests {
             assert!(*timeout < *timestamp - now);
         }
 
-        // Each timer fires once per restart.
+        // Each timer fires once until a new round or a new own block resets it.
         sleep(2 * leader_timeout).await;
         assert!(dispatcher.get_new_block_calls().await.is_empty());
     }
