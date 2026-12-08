@@ -1072,51 +1072,32 @@ impl DagState {
             .expect("Exactly one element should be returned")
     }
 
-    /// Checks if verified block headers exist for the given transaction refs,
-    /// reading the store only for headers the DAG state lacks at or below the
-    /// evicted header round of their author.
+    /// Checks whether an accepted block header carries each of the transaction
+    /// refs, reading the store for those at or below the evicted transaction
+    /// round of their author.
     pub(crate) fn contains_verified_block_headers_for_transaction_refs(
         &self,
         tx_refs: &[TransactionRef],
     ) -> Vec<bool> {
         let mut results = vec![false; tx_refs.len()];
-
+        let mut indices = Vec::new();
+        let mut refs = Vec::new();
         for (index, tx_ref) in tx_refs.iter().enumerate() {
-            let round = tx_ref.round;
-
-            // Check genesis blocks
-            if round == GENESIS_ROUND {
+            if tx_ref.round == GENESIS_ROUND {
                 results[index] = self.get_genesis_block(tx_ref).is_some();
-                continue;
+            } else {
+                indices.push(index);
+                refs.push(*tx_ref);
             }
-
-            // Check recent block headers. We are guaranteed to have the block
-            // digest in tx_ref_to_block_digests_by_authority if the header is
-            // still in recent_block_headers, because both are inserted together
-            // and headers are evicted first.
-            results[index] = self
-                .resolve_block_refs(tx_ref)
-                .iter()
-                .any(|block_ref| self.recent_block_headers.contains_key(block_ref));
         }
 
-        let missing: Vec<(usize, TransactionRef)> = tx_refs
-            .iter()
-            .enumerate()
-            .filter(|(i, tx_ref)| {
-                !results[*i] && tx_ref.round <= self.evicted_header_rounds[tx_ref.author]
-            })
-            .map(|(i, tx)| (i, *tx))
-            .collect();
-
-        if !missing.is_empty() {
-            // Every resolved ref belongs to a stored header: an accepted header
-            // leaves memory only after `flush` has written it.
-            let missing_tx_refs: Vec<_> = missing.iter().map(|(_, tx_ref)| *tx_ref).collect();
-            let resolved = self.resolve_block_refs_with_store(&missing_tx_refs);
-            for ((idx, _), block_refs) in missing.iter().zip(resolved) {
-                results[*idx] = !block_refs.is_empty();
-            }
+        // A resolved ref is enough: an accepted header stays in memory until
+        // `flush` has written it to the store.
+        for (index, block_refs) in indices
+            .into_iter()
+            .zip(self.resolve_block_refs_with_store(&refs))
+        {
+            results[index] = !block_refs.is_empty();
         }
 
         results
@@ -1247,7 +1228,9 @@ impl DagState {
     }
 
     /// Resolves a `TransactionRef` to the `BlockRef` of every accepted header
-    /// carrying it; more than one header can share a `TransactionRef`.
+    /// carrying it; more than one header can share a `TransactionRef`. Misses
+    /// headers at or below the evicted transaction round of the author, use
+    /// `resolve_block_refs_with_store` for those.
     pub(crate) fn resolve_block_refs(&self, tx_ref: &TransactionRef) -> Vec<BlockRef> {
         let Some(digests) = self.tx_ref_to_block_digests_by_authority[tx_ref.author]
             .get(&(tx_ref.round, tx_ref.transactions_commitment))
@@ -3136,7 +3119,7 @@ mod test {
 
     /// A restart during fast sync recovers the committed rounds from the
     /// commits stored after the last `CommitInfo`, which fast sync stores
-    /// without their headers, and evicts at those rounds.
+    /// without their headers, and derives the eviction rounds from them.
     #[tokio::test]
     async fn test_recovery_during_fast_sync_updates_committed_rounds_from_stored_commits() {
         telemetry_subscribers::init_for_testing();
@@ -4270,7 +4253,7 @@ mod test {
     /// Recovery, at startup and after fast sync, cuts the cache where live
     /// eviction does, also for an authority whose blocks are never committed.
     #[tokio::test]
-    async fn test_recovery_keeps_live_window_of_uncommitted_authority() {
+    async fn test_recovery_matches_live_eviction_of_uncommitted_authority() {
         telemetry_subscribers::init_for_testing();
         const CACHED_ROUNDS: Round = 10;
         const GC_DEPTH: Round = 2;
