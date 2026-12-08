@@ -1238,48 +1238,6 @@ mod tests {
         )
     }
 
-    /// A fetch response the collector rejected is the serving peer's
-    /// unprovable fault; a transport failure is nobody's.
-    #[tokio::test]
-    async fn fetch_faults_are_charged_to_the_serving_peer() {
-        let context = Arc::new(Context::new_for_test(4).0);
-        let store = MisbehaviorStore::new(&context);
-        let peer = AuthorityIndex::new_for_test(1);
-
-        for error in [
-            ConsensusError::TooManyFetchedTransactionsReturned(peer),
-            ConsensusError::SerializedTransactionsTooLarge { size: 2, limit: 1 },
-            ConsensusError::TooManyFetchedHeadersReturned {
-                peer,
-                requested: 1,
-                received: 2,
-            },
-            ConsensusError::TooManyCommitsFromPeer {
-                peer,
-                count: 3,
-                limit: 2,
-            },
-            ConsensusError::TooManyCommitVoteHeaders {
-                peer,
-                count: 9,
-                limit: 8,
-            },
-            ConsensusError::SerializedBlockHeaderTooLarge {
-                peer,
-                size: 2,
-                limit: 1,
-            },
-            ConsensusError::NetworkRequest("cut".to_string()),
-        ] {
-            store.record_fault(&error, None, [peer]);
-        }
-
-        let counts = store.in_memory.snapshot(peer.value());
-        assert_eq!(counts.faulty_blocks_unprovable, 6);
-        assert_eq!(counts.faulty_blocks_provable, 0);
-        assert_eq!(counts.invalid_bundle_parts, 0);
-    }
-
     #[tokio::test]
     async fn test_provable_errors() {
         let cases: &[ConsensusError] = &[
@@ -1425,6 +1383,25 @@ mod tests {
             ConsensusError::TooManyEntriesInRequest {
                 peer: AuthorityIndex::new_for_test(0),
             },
+            // More entries than were requested or allowed, and data over its
+            // size limit.
+            ConsensusError::TooManyFetchedTransactionsReturned(AuthorityIndex::new_for_test(0)),
+            ConsensusError::SerializedTransactionsTooLarge { size: 2, limit: 1 },
+            ConsensusError::TooManyCommitsFromPeer {
+                peer: AuthorityIndex::new_for_test(0),
+                count: 3,
+                limit: 2,
+            },
+            ConsensusError::TooManyCommitVoteHeaders {
+                peer: AuthorityIndex::new_for_test(0),
+                count: 9,
+                limit: 8,
+            },
+            ConsensusError::SerializedBlockHeaderTooLarge {
+                peer: AuthorityIndex::new_for_test(0),
+                size: 2,
+                limit: 1,
+            },
         ];
         for e in cases {
             let (prov, unprov, bundle) = classify_via_record(e);
@@ -1506,6 +1483,8 @@ mod tests {
             ConsensusError::WrongShardVersion { actual: "V1" },
             // Raised only when this node encodes its own data.
             ConsensusError::SerializationFailure(bcs::Error::Custom("bad".to_string())),
+            // A transport failure is nobody's fault.
+            ConsensusError::NetworkRequest("cut".to_string()),
         ];
         for e in cases {
             let (prov, unprov, bundle) = classify_via_record(e);

@@ -1701,24 +1701,27 @@ mod tests {
     /// A reconstructed payload whose commitment doesn't match the ref's is not
     /// provably the author's — the shards, and thus the mismatch, come from
     /// peers — so only the relaying peers are charged, even when a verified
-    /// header for the ref exists.
+    /// header for the ref exists. The failed reconstruction must not leak its
+    /// queue entry: the ref is dropped from `reconstruction_queue` and marked
+    /// processed, so shards for it are dropped without re-accumulating (a
+    /// retry would fail identically — the shards proved membership against
+    /// the same commitment).
     #[tokio::test]
-    async fn test_reconstruction_charges_relayers_on_commitment_mismatch() {
+    async fn test_commitment_mismatch_charges_relayers_and_is_not_retried() {
         telemetry_subscribers::init_for_testing();
 
-        let (context, _) = Context::new_for_test(10);
-        let context = Arc::new(context);
-        let h = TestHarness::new_with_block_verifier(context.clone(), Arc::new(NoopBlockVerifier));
+        let h = TestHarness::new(10);
+        let context = &h.context;
         let transaction_message_sender = h.tx.clone();
 
         // Shards encode `txs`, but the ref commits to a different payload's
         // commitment, so the reconstructed bytes won't match it.
         let txs = vec![Transaction::new(vec![7u8; 8])];
         let serialized = Transaction::serialize(&txs).unwrap();
-        let mut encoder = create_encoder(&context);
+        let mut encoder = create_encoder(context);
         let other = Transaction::serialize(&[Transaction::new(vec![9u8; 8])]).unwrap();
         let wrong_commitment =
-            TransactionsCommitment::compute_transactions_commitment(&other, &context, &mut encoder)
+            TransactionsCommitment::compute_transactions_commitment(&other, context, &mut encoder)
                 .unwrap();
 
         // Accept a verified header committing to that (wrong) commitment, to
@@ -1752,10 +1755,38 @@ mod tests {
             .collect();
 
         // WHEN enough shards arrive to reconstruct the payload.
+        transaction_message_sender
+            .send(batch.clone())
+            .await
+            .unwrap();
+        // Wait past EVICTION_TIMEOUT so the gauges are refreshed.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        // THEN the queue entry is gone and the ref is marked processed.
+        let metrics = &context.metrics.node_metrics;
+        assert_eq!(
+            metrics.reconstruction_queue.get(),
+            0,
+            "A failed reconstruction must not leave its ref in the queue"
+        );
+        assert_eq!(
+            metrics.shard_reconstructor_processed_transactions.get(),
+            1,
+            "A failed reconstruction must mark its ref processed"
+        );
+        assert_eq!(metrics.reconstruction_jobs_started.get(), 1);
+        let counts = h.dag_state.read().misbehavior_store().snapshot_totals();
+
+        // AND resending the same shards does not start another job.
         transaction_message_sender.send(batch).await.unwrap();
         tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(
+            metrics.reconstruction_jobs_started.get(),
+            1,
+            "Shards for a failed ref must be dropped without re-accumulating"
+        );
 
-        // THEN the payload is dropped instead of being handed to Core.
+        // AND the payload is dropped instead of being handed to Core.
         assert!(
             h.core_dispatcher
                 .get_and_drain_transactions()
@@ -1764,7 +1795,6 @@ mod tests {
             "A reconstructed payload failing commitment verification must never reach Core"
         );
 
-        let counts = h.dag_state.read().misbehavior_store().snapshot_totals();
         h.handle
             .stop()
             .await
@@ -2125,93 +2155,6 @@ mod tests {
         );
 
         h.handle.stop().await.unwrap();
-    }
-
-    /// A failed reconstruction must not leak its queue entry: the ref is
-    /// dropped from `reconstruction_queue` and marked processed, so shards
-    /// for it are dropped without re-accumulating (a retry would fail
-    /// identically — the shards proved membership against the same
-    /// commitment).
-    #[tokio::test]
-    async fn test_failed_reconstruction_clears_queue_and_is_not_retried() {
-        telemetry_subscribers::init_for_testing();
-
-        let h = TestHarness::new(10);
-        let context = &h.context;
-        let transaction_message_sender = h.tx.clone();
-
-        // Shards encode `txs`, but the ref commits to a different payload's
-        // commitment, so the decode fails the commitment recheck.
-        let txs = vec![Transaction::new(vec![7u8; 8])];
-        let serialized = Transaction::serialize(&txs).unwrap();
-        let mut encoder = create_encoder(context);
-        let other = Transaction::serialize(&[Transaction::new(vec![9u8; 8])]).unwrap();
-        let wrong_commitment =
-            TransactionsCommitment::compute_transactions_commitment(&other, context, &mut encoder)
-                .unwrap();
-
-        let header = VerifiedBlockHeader::new_for_test(TestBlockHeader::new(5, 1).build());
-        let block_ref = header.reference();
-
-        let info_length = context.committee.info_length();
-        let parity_length = context.committee.parity_length();
-        let all_shards = encoder
-            .encode_serialized_data(&serialized, info_length, parity_length)
-            .unwrap();
-
-        let batch: Vec<_> = (0..info_length)
-            .map(|i| {
-                TransactionMessage::Shard(ShardMessage {
-                    transaction_ref: TransactionRef::new(block_ref, wrong_commitment),
-                    block_digest: Some(block_ref.digest),
-                    shard: all_shards[i].clone(),
-                    shard_index: i,
-                })
-            })
-            .collect();
-
-        // WHEN enough shards arrive and the decode fails.
-        transaction_message_sender
-            .send(batch.clone())
-            .await
-            .unwrap();
-        // Wait past EVICTION_TIMEOUT so the gauges are refreshed.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-
-        // THEN the queue entry is gone and the ref is marked processed.
-        let metrics = &context.metrics.node_metrics;
-        assert_eq!(
-            metrics.reconstruction_queue.get(),
-            0,
-            "A failed reconstruction must not leave its ref in the queue"
-        );
-        assert_eq!(
-            metrics.shard_reconstructor_processed_transactions.get(),
-            1,
-            "A failed reconstruction must mark its ref processed"
-        );
-        assert_eq!(metrics.reconstruction_jobs_started.get(), 1);
-
-        // AND resending the same shards does not start another job.
-        transaction_message_sender.send(batch).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        assert_eq!(
-            metrics.reconstruction_jobs_started.get(),
-            1,
-            "Shards for a failed ref must be dropped without re-accumulating"
-        );
-        assert!(
-            h.core_dispatcher
-                .get_and_drain_transactions()
-                .await
-                .is_empty(),
-            "A failed reconstruction must never reach Core"
-        );
-
-        h.handle
-            .stop()
-            .await
-            .expect("We should expect graceful shutdown");
     }
 
     /// Builds a reconstructor without starting its run loop, for tests that

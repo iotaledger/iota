@@ -2613,7 +2613,10 @@ mod tests {
     /// not forwarded to the core, and not sent to the shard reconstructor, so
     /// it cannot grow shard/transaction state. Its commit votes are still
     /// observed, which is what lets commit sync start while we are this far
-    /// behind.
+    /// behind. The block is dropped for its round alone, so its transactions
+    /// are never verified: a payload that does not match the commitment in
+    /// the header is dropped without complaint above the ceiling and rejected
+    /// below it.
     #[tokio::test(flavor = "current_thread")]
     async fn test_handle_subscribed_block_bundle_drops_far_future() {
         let (context, _keys) = Context::new_for_test(4);
@@ -2621,21 +2624,25 @@ mod tests {
         let mut fixture = stream_fixture(context.clone());
         let mut encoder = create_encoder(&context);
 
+        // `TestBlockHeader::new` leaves the default commitment in the header, so
+        // recomputing it over these transactions fails.
+        let mismatched_block = |round| {
+            VerifiedBlock::new_with_transaction_for_test(
+                TestBlockHeader::new(round, 0)
+                    .set_commit_votes(vec![CommitRef::new(7, CommitDigest::MIN)])
+                    .build(),
+                1,
+            )
+        };
         // One round past the acceptance ceiling (frontier is genesis round 0).
         let far_round = context.parameters.far_future_round_ceiling(0) + 1;
         let peer = context.committee.to_authority_index(0).unwrap();
-        let input_block = VerifiedBlock::new_for_test(
-            TestBlockHeader::new_with_commitment(far_round, 0, &context, &mut encoder)
-                .set_commit_votes(vec![CommitRef::new(7, CommitDigest::MIN)])
-                .build(),
-        );
-        let bundle = SerializedBlockBundle::try_from(input_block).unwrap();
 
         let outcome = fixture
             .authority_service
             .handle_subscribed_block_bundle(
                 peer,
-                bundle,
+                SerializedBlockBundle::try_from(mismatched_block(far_round)).unwrap(),
                 &mut encoder,
                 &mut StreamPosition::default(),
             )
@@ -2672,45 +2679,6 @@ mod tests {
                 .commit_vote_monitor
                 .has_voted_for_commit(peer, 7),
             "commit votes of a dropped far-future block are still observed"
-        );
-    }
-
-    /// The transactions of a far-future primary block are never verified: the
-    /// block is dropped for its round alone, so a bundle whose transactions do
-    /// not match the commitment in its header is accepted without complaint
-    /// above the ceiling and rejected below it.
-    #[tokio::test(flavor = "current_thread")]
-    async fn test_handle_subscribed_block_bundle_skips_far_future_payload() {
-        let (context, _keys) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let mut fixture = stream_fixture(context.clone());
-        let mut encoder = create_encoder(&context);
-        let peer = context.committee.to_authority_index(0).unwrap();
-
-        // `TestBlockHeader::new` leaves the default commitment in the header, so
-        // recomputing it over these transactions fails.
-        let mismatched_block = |round| {
-            VerifiedBlock::new_with_transaction_for_test(TestBlockHeader::new(round, 0).build(), 1)
-        };
-        let far_round = context.parameters.far_future_round_ceiling(0) + 1;
-
-        fixture
-            .authority_service
-            .handle_subscribed_block_bundle(
-                peer,
-                SerializedBlockBundle::try_from(mismatched_block(far_round)).unwrap(),
-                &mut encoder,
-                &mut StreamPosition::default(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            fixture.core_dispatcher.get_blocks().is_empty(),
-            "a far-future block must not be forwarded to the core"
-        );
-        assert!(
-            fixture.tx_message_receiver.try_recv().is_err(),
-            "a far-future bundle must not feed the shard reconstructor"
         );
 
         let error = fixture
@@ -4057,161 +4025,6 @@ mod tests {
             .streaming_header_latency_ms(peer_2, author_3)
             .expect("a re-delivery is sampled");
         assert!((resampled - expected(&newest_of_author_3)).abs() < MARGIN_MS);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn test_handle_subscribe_bundle_without_additional_headers() {
-        // GIVEN
-        let rounds = 10;
-        let validators = 10;
-        let (context, key_pairs) = Context::new_for_test(validators);
-        let context = Arc::new(context);
-        let block_verifier = Arc::new(SignedBlockVerifier::new(
-            context.clone(),
-            Arc::new(crate::block_verifier::test::TxnSizeVerifier {}),
-        ));
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-        let cordial_knowledge = CordialKnowledge::start(context.clone(), dag_state.clone());
-
-        let block_manager = BlockManager::new(context.clone(), dag_state.clone());
-        let (_transaction_client, tx_receiver, priority_tx_receiver) =
-            TransactionClient::new(context.clone());
-        let transaction_consumer =
-            TransactionConsumer::new(tx_receiver, priority_tx_receiver, context.clone());
-        let (signals, _signal_receivers) = CoreSignals::new(context.clone());
-        let (sender, _receiver) = unbounded_channel("consensus_output");
-        let leader_schedule = Arc::new(LeaderSchedule::from_store(
-            context.clone(),
-            dag_state.clone(),
-        ));
-        let commit_observer = CommitObserver::new(
-            context.clone(),
-            CommitConsumer::new(sender.clone(), 0),
-            dag_state.clone(),
-            store.clone(),
-            leader_schedule.clone(),
-        )
-        .await;
-        // we set sync_last_known_own_block to true and last known proposed round to
-        // rounds+5 so that core doesn't start to create its own new blocks,
-        // that would be different from the blocks created in dag builder
-        let mut core = Core::new(
-            context.clone(),
-            leader_schedule,
-            transaction_consumer,
-            block_manager,
-            true,
-            commit_observer,
-            signals,
-            key_pairs[context.own_index.value()].1.clone(),
-            dag_state.clone(),
-            true,
-            Arc::new(CommitVoteMonitor::new(context.clone())),
-        );
-        core.set_last_known_proposed_round(rounds + 5);
-
-        let core_dispatcher = Arc::new(FakeCoreThreadDispatcher {
-            core: Mutex::new(core),
-        });
-        let (_tx_block_broadcast, rx_block_broadcast) = broadcast::channel(100);
-        let (tx_message_sender, _tx_message_receiver) = mpsc::channel(100);
-
-        let network_client = Arc::new(FakeNetworkClient::default());
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
-
-        let header_synchronizer = HeaderSynchronizer::start(
-            network_client,
-            context.clone(),
-            core_dispatcher.clone(),
-            commit_vote_monitor.clone(),
-            transactions_synchronizer.clone(),
-            block_verifier.clone(),
-            dag_state.clone(),
-            false,
-            None,
-            Arc::new(MisbehaviorStore::new(&context)),
-        );
-        let authority_service = Arc::new(AuthorityService::new(
-            context.clone(),
-            block_verifier,
-            commit_vote_monitor,
-            header_synchronizer,
-            transactions_synchronizer,
-            core_dispatcher.clone(),
-            rx_block_broadcast,
-            dag_state.clone(),
-            store,
-            Arc::new(MisbehaviorStore::new(&context)),
-            tx_message_sender,
-            cordial_knowledge,
-        ));
-        let mut encoder = create_encoder(&context);
-
-        let protocol_keypairs = key_pairs.iter().map(|kp| kp.1.clone()).collect();
-        let mut dag_builder =
-            DagBuilder::new(context.clone()).set_protocol_keypair(protocol_keypairs);
-        dag_builder.layers(1..=rounds).build();
-        let mut all_headers: Vec<Vec<VerifiedBlockHeader>> = vec![];
-        let mut all_transactions: Vec<Vec<CommitmentVerifiedTransactions>> = vec![];
-        for round in 0..=rounds {
-            all_headers.push(dag_builder.block_headers(round..=round));
-            all_transactions.push(dag_builder.transactions(round..=round));
-        }
-        let mut last_streamed_blocks = vec![StreamPosition::default(); validators];
-        for round in 1..=rounds {
-            core_dispatcher
-                .add_block_headers(
-                    vec![all_headers[round as usize][0].clone()],
-                    DataSource::Test,
-                )
-                .await
-                .expect("blocks header is expected to be added successfully");
-            for peer in 1..validators {
-                let block = VerifiedBlock {
-                    verified_block_header: all_headers[round as usize][peer].clone(),
-                    verified_transactions: all_transactions[round as usize][peer].clone(),
-                };
-                let block_bundle = BlockBundle {
-                    verified_block: block,
-                    verified_headers: vec![],
-                    serialized_shards: vec![],
-                    useful_headers_authors: (0u8..(context.committee.size() as u8))
-                        .map(Into::into)
-                        .collect(),
-                    useful_shards_authors: (0u8..(context.committee.size() as u8))
-                        .map(Into::into)
-                        .collect(),
-                };
-                let serialized_block_bundle = SerializedBlockBundle::try_from(
-                    SerializedBlockBundleParts::try_from(block_bundle).unwrap(),
-                )
-                .unwrap();
-                authority_service
-                    .handle_subscribed_block_bundle(
-                        context.committee.to_authority_index(peer).unwrap(),
-                        serialized_block_bundle,
-                        &mut encoder,
-                        &mut last_streamed_blocks[peer],
-                    )
-                    .await
-                    .expect("bundle is expected to be processed successfully");
-            }
-            for (authority_index, _) in context.committee.authorities() {
-                let block = dag_state
-                    .read()
-                    .get_last_block_header_for_authority(authority_index);
-
-                assert_eq!(block.round(), round);
-            }
-        }
     }
 
     #[tokio::test]

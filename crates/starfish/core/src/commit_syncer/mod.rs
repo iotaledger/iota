@@ -1124,6 +1124,19 @@ pub(crate) mod tests {
         }
     }
 
+    /// Asserts the peers' unprovable fault counts and that no provable
+    /// fault was recorded.
+    pub(crate) fn assert_unprovable_faults(inner: &Inner<FakeNetworkClient>, expected: Vec<u64>) {
+        assert_eq!(
+            inner.misbehavior_store.in_memory_faulty_blocks_unprovable(),
+            expected
+        );
+        assert_eq!(
+            inner.misbehavior_store.in_memory_faulty_blocks_provable(),
+            vec![0; 4]
+        );
+    }
+
     /// Builds a single-commit byte stream from `commit` and runs it through
     /// `verify_commits`. The version check fires before the index check, so
     /// the default commit index of 0 is fine here. Also returns the unprovable

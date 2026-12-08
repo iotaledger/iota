@@ -1063,7 +1063,11 @@ mod tests {
             block_header::{TestBlockHeader, TransactionsCommitment, VerifiedBlockHeader},
             block_verifier::NoopBlockVerifier,
             commit::{CertifiedCommits, CommitDigest, TrustedCommit},
-            commit_syncer::{Inner, regular::RegularCommitSyncer, tests::FakeNetworkClient},
+            commit_syncer::{
+                Inner,
+                regular::RegularCommitSyncer,
+                tests::{FakeNetworkClient, assert_unprovable_faults},
+            },
             commit_vote_monitor::CommitVoteMonitor,
             context::Context,
             core_thread::tests::MockCoreThreadDispatcher,
@@ -1235,19 +1239,6 @@ mod tests {
             )
             .await;
             (result, inner)
-        }
-
-        /// Asserts the peers' unprovable fault counts and that no provable
-        /// fault was recorded.
-        fn assert_unprovable_faults(inner: &Inner<FakeNetworkClient>, expected: Vec<u64>) {
-            assert_eq!(
-                inner.misbehavior_store.in_memory_faulty_blocks_unprovable(),
-                expected
-            );
-            assert_eq!(
-                inner.misbehavior_store.in_memory_faulty_blocks_provable(),
-                vec![0; 4]
-            );
         }
 
         /// Missing transactions are tolerated (the transaction synchronizer
