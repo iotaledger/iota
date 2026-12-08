@@ -290,8 +290,11 @@ mod test {
                 {
                     let submitted_for_txns = submitted_for_txns.clone();
                     tokio::spawn(async move {
-                        if let Ok(BlockStatus::Sequenced(_)) = status_receiver.await {
-                            submitted_for_txns.write().await.insert(txn);
+                        match status_receiver.await {
+                            Ok(BlockStatus::Sequenced(_)) => {
+                                submitted_for_txns.write().await.insert(txn);
+                            }
+                            Ok(BlockStatus::GarbageCollected(_)) | Err(_) => {}
                         }
                     });
                 }
