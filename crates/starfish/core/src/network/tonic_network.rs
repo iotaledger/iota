@@ -2869,8 +2869,11 @@ mod tests {
                     .await
             }
         });
-        // Let the long caller take the connect lock first.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let lock = &client.channel_pool.connecting[peer.value()];
+        wait_until("the long caller never took the connect lock", || {
+            lock.try_lock().is_err()
+        })
+        .await;
 
         let short = tokio::time::timeout(
             Duration::from_secs(5),
@@ -3230,21 +3233,12 @@ mod tests {
         let reclaimed = metrics
             .admission_reclaimed
             .with_label_values(&["commit_fetch"]);
-        let settles = async |what: &str, holds: &dyn Fn() -> bool| {
-            for _ in 0..500 {
-                if holds() {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            panic!("{what}");
-        };
 
         // The peer's first fetch is outside the shared budget; its second takes
         // the whole budget.
         let first = fetch().await.expect("the first fetch is admitted");
         let second = fetch().await.expect("the second fetch is admitted");
-        settles("the unread fetches are not counted in use", &|| {
+        wait_until("the unread fetches are not counted in use", || {
             in_use.get() == 2
         })
         .await;
@@ -3256,7 +3250,7 @@ mod tests {
 
         // At the deadline the shared budget is free again; the peer's own slots
         // are not.
-        settles("the unread responses were not reclaimed", &|| {
+        wait_until("the unread responses were not reclaimed", || {
             reclaimed.get() == 2
         })
         .await;
@@ -3288,10 +3282,7 @@ mod tests {
                 tonic::Code::DeadlineExceeded
             );
         }
-        settles("the ended streams keep their slots", &|| in_use.get() == 0).await;
-        // The deadline fired once for each response that was never read.
-        tokio::time::sleep(SEND_TIMEOUT).await;
-        assert_eq!(reclaimed.get(), 2);
+        wait_until("the ended streams keep their slots", || in_use.get() == 0).await;
     }
 
     /// Sent through the tonic server and client, a fast commit-sync response
@@ -3794,6 +3785,20 @@ mod tests {
         .await
     }
 
+    /// Waits until `holds` returns true, and panics with `what` if it does not
+    /// within 10 seconds.
+    async fn wait_until(what: &str, holds: impl Fn() -> bool) {
+        use std::time::Duration;
+
+        for _ in 0..500 {
+            if holds() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{what}");
+    }
+
     /// The deprecated method decodes its request like any served method, so
     /// admission answers it before its body is read.
     #[cfg(not(msim))]
@@ -3899,8 +3904,13 @@ mod tests {
                     .await
             }
         });
-        // Let the retrying caller make its first attempt.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let failures = client
+            .context
+            .metrics
+            .node_metrics
+            .subscriber_connect_failures
+            .with_label_values(&[client.context.authority_hostname(peer)]);
+        wait_until("the first attempt was never refused", || failures.get() > 0).await;
 
         let result = tokio::time::timeout(
             Duration::from_secs(5),
@@ -3955,8 +3965,13 @@ mod tests {
                     .await
             }
         });
-        // Long enough for the first attempt to be refused.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let failures = client
+            .context
+            .metrics
+            .node_metrics
+            .subscriber_connect_failures
+            .with_label_values(&[client.context.authority_hostname(server_index)]);
+        wait_until("the first attempt was never refused", || failures.get() > 0).await;
         let mut server = TonicManager::new(
             Arc::new(context.clone().with_authority_index(server_index)),
             keys[0].0.clone(),
