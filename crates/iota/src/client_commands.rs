@@ -943,7 +943,9 @@ impl IotaClientCommands {
                 let client = context.get_grpc_client().await?;
                 let mut query = client
                     .dynamic_fields(id)
-                    .read_mask(DynamicFieldField::ALL)
+                    // `json_name` is a derived field the server fills only when the
+                    // mask names it explicitly, so request it alongside `*`.
+                    .read_mask([DynamicFieldField::ALL, DynamicFieldField::JSON_NAME])
                     .page_size(limit as u32);
                 if let Some(cursor) = cursor {
                     // The server's page token is the BCS encoding of the
@@ -1355,6 +1357,7 @@ impl IotaClientCommands {
                     .read_mask([
                         TransactionField::TRANSACTION_DIGEST,
                         TransactionField::TRANSACTION_BCS,
+                        TransactionField::SIGNATURES,
                         TransactionField::EFFECTS_BCS,
                         TransactionField::EVENTS_EVENTS_BCS,
                         TransactionField::EVENTS_EVENTS_PACKAGE_ID,
@@ -1365,6 +1368,8 @@ impl IotaClientCommands {
                         TransactionField::EVENTS_EVENTS_JSON_CONTENTS,
                         TransactionField::OBJECT_CHANGES,
                         TransactionField::BALANCE_CHANGES,
+                        TransactionField::CHECKPOINT,
+                        TransactionField::TIMESTAMP,
                     ])
                     .await?
                     .into_inner()
@@ -3680,9 +3685,19 @@ pub fn budget_took_the_gas_coins(
         ),
         IotaClientCommandResult::DryRun(result) => result
             .simulated
-            .execution_error()
-            .and_then(|error| error.source.as_deref())
-            .is_some_and(is_insufficient_balance),
+            .executed_transaction()
+            .ok()
+            .and_then(|executed| executed.effects().ok())
+            .and_then(|effects| effects.effects().ok())
+            .is_some_and(|effects| {
+                matches!(
+                    effects.status(),
+                    iota_sdk_types::ExecutionStatus::Failure {
+                        error: iota_sdk_types::ExecutionError::InsufficientCoinBalance,
+                        ..
+                    }
+                )
+            }),
         _ => false,
     }
 }
