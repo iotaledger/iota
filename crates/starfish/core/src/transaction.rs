@@ -828,51 +828,14 @@ mod tests {
             );
         }
 
-        // now pull the transactions from the consumer.
-        // we expect all transactions are fetched in order, not missing any, and not
-        // exceeding the size limit.
-        let mut all_acks: Vec<Box<dyn FnOnce(TransactionRef)>> = Vec::new();
-        let mut batch_index = 0;
-        while !consumer.is_empty() {
-            let (transactions, ack_transactions, _limit_reached) = consumer.next();
-
-            assert!(
-                transactions.len() as u64
-                    <= context.protocol_config.max_num_transactions_in_block(),
-                "Should have fetched transactions up to {}",
-                context.protocol_config.max_num_transactions_in_block()
-            );
-
-            let total_size: u64 = transactions.iter().map(|t| t.data().len() as u64).sum();
-            assert!(
-                total_size <= context.protocol_config.max_transactions_in_block_bytes(),
-                "Should have fetched transactions up to {}",
-                context.protocol_config.max_transactions_in_block_bytes()
-            );
-
-            // first batch should contain all transactions from 0..10. The softbundle it is
-            // to big to fit as well, so it's parked.
-            if batch_index == 0 {
-                assert_eq!(transactions.len(), 10);
-                for (i, transaction) in transactions.iter().enumerate() {
-                    let t: String = bcs::from_bytes(transaction.data()).unwrap();
-                    assert_eq!(format!("transaction {i}"), t);
-                }
-            // second batch will contain the soft bundle and the additional last
-            // transaction.
-            } else if batch_index == 1 {
-                assert_eq!(transactions.len(), 6);
-                for (i, transaction) in transactions.iter().enumerate() {
-                    let t: String = bcs::from_bytes(transaction.data()).unwrap();
-                    assert_eq!(format!("transaction {}", i + 10), t);
-                }
-            } else {
-                panic!("Unexpected batch index");
-            }
-
-            batch_index += 1;
-
-            all_acks.push(ack_transactions);
+        // The first block takes transactions 0..10; the bundle does not fit next
+        // to them, so the second block takes it with transaction 15.
+        let (first, ack_first, _) = consumer.next();
+        let (second, ack_second, _) = consumer.next();
+        assert!(consumer.is_empty());
+        for (transactions, expected) in [(first, 0..10), (second, 10..16)] {
+            let expected: Vec<String> = expected.map(|i| format!("transaction {i}")).collect();
+            assert_eq!(decode(&transactions), expected);
         }
 
         assert!(
@@ -883,9 +846,8 @@ mod tests {
         );
 
         // now acknowledge the inclusion of all transactions.
-        for ack in all_acks {
-            ack(TransactionRef::default());
-        }
+        ack_first(TransactionRef::default());
+        ack_second(TransactionRef::default());
 
         // expect all receivers to be resolved.
         while let Some(r) = all_receivers.next().await {
