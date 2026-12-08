@@ -1854,6 +1854,7 @@ mod tests {
     mod peer_selection_by_commit_votes {
         use std::{sync::Arc, time::Duration};
 
+        use rstest::rstest;
         use starfish_config::AuthorityIndex;
 
         use super::fetch_once::make_inner;
@@ -1866,8 +1867,18 @@ mod tests {
         };
 
         /// Drives one pass of `fetch_loop` over a committee where no peer can
-        /// serve, and reports the order peers were asked in.
-        async fn asked_peers(enabled: bool, voters: &[u8]) -> Vec<AuthorityIndex> {
+        /// serve and peer 3 voted for the end of the range. With the flag on,
+        /// the voter leads and the peers without a vote still follow rather
+        /// than being dropped; with it off, the votes are ignored and the
+        /// plain order is kept.
+        #[rstest]
+        #[case::enabled(true, [3, 1, 2])]
+        #[case::disabled(false, [1, 2, 3])]
+        #[tokio::test(start_paused = true)]
+        async fn voters_are_asked_first_when_enabled(
+            #[case] enabled: bool,
+            #[case] expected: [u8; 3],
+        ) {
             let (mut context, _) = Context::new_for_test(4);
             context
                 .parameters
@@ -1878,15 +1889,13 @@ mod tests {
             // trying peers, exposing the full selection order.
             let network_client = Arc::new(FakeNetworkClient::default());
             let inner = make_inner(context, network_client.clone());
-            for voter in voters {
-                inner
-                    .commit_vote_monitor
-                    .observe_block(&VerifiedBlockHeader::new_for_test(
-                        TestBlockHeader::new(3, *voter)
-                            .set_commit_votes(vec![CommitRef::new(2, CommitDigest::MIN)])
-                            .build(),
-                    ));
-            }
+            inner
+                .commit_vote_monitor
+                .observe_block(&VerifiedBlockHeader::new_for_test(
+                    TestBlockHeader::new(3, 3)
+                        .set_commit_votes(vec![CommitRef::new(2, CommitDigest::MIN)])
+                        .build(),
+                ));
 
             let _ = tokio::time::timeout(
                 Duration::from_secs(1),
@@ -1895,36 +1904,7 @@ mod tests {
             .await;
 
             let asked = network_client.requested_peers.lock().clone();
-            asked.into_iter().take(3).collect()
-        }
-
-        /// A peer that voted for the end of the range leads, and the peers
-        /// without a vote still follow rather than being dropped.
-        #[tokio::test(start_paused = true)]
-        async fn voters_are_asked_first() {
-            let asked = asked_peers(true, &[3]).await;
-            assert_eq!(
-                asked,
-                vec![
-                    AuthorityIndex::new_for_test(3),
-                    AuthorityIndex::new_for_test(1),
-                    AuthorityIndex::new_for_test(2),
-                ]
-            );
-        }
-
-        /// With the flag off the votes are ignored, restoring the plain order.
-        #[tokio::test(start_paused = true)]
-        async fn disabled_ignores_commit_votes() {
-            let asked = asked_peers(false, &[3]).await;
-            assert_eq!(
-                asked,
-                vec![
-                    AuthorityIndex::new_for_test(1),
-                    AuthorityIndex::new_for_test(2),
-                    AuthorityIndex::new_for_test(3),
-                ]
-            );
+            assert_eq!(asked[..3], expected.map(AuthorityIndex::new_for_test));
         }
 
         /// The reinitialization header fetch asks a peer that voted for the
