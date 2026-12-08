@@ -437,6 +437,7 @@ impl WalletContext {
             .checkpoint_inclusion_timeout_ms(CHECKPOINT_INCLUSION_TIMEOUT_MS)
             .read_mask([
                 TransactionField::TRANSACTION_DIGEST,
+                TransactionField::TRANSACTION_BCS,
                 TransactionField::EFFECTS_BCS,
                 TransactionField::EVENTS_EVENTS_BCS,
                 TransactionField::EVENTS_EVENTS_PACKAGE_ID,

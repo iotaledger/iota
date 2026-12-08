@@ -183,8 +183,9 @@ impl TreeShakingTest {
         let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp else {
             unreachable!("Invalid response");
         };
-        let publish_response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
+        let publish_response =
+            iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                .expect("converting executed transaction");
 
         let IotaTransactionBlockEffects::V1(effects) = publish_response.effects.unwrap();
         assert!(effects.status.is_ok());
@@ -241,8 +242,9 @@ async fn publish_package(
     let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp else {
         unreachable!("Invalid response");
     };
-    let publish_response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-        .expect("converting executed transaction");
+    let publish_response =
+        iota::executed_transaction_response::executed_transaction_to_response(&executed)
+            .expect("converting executed transaction");
 
     let IotaTransactionBlockEffects::V1(effects) = publish_response.effects.unwrap();
 
@@ -523,8 +525,9 @@ async fn test_ptb_publish_and_complex_arg_resolution() -> Result<(), anyhow::Err
 
     let shared_id_str =
         if let IotaClientCommandResult::ExecutedTransaction(executed, _) = start_call_result {
-            let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-                .expect("converting executed transaction");
+            let response =
+                iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                    .expect("converting executed transaction");
             response.effects.unwrap().created().to_vec()[0]
                 .reference
                 .object_id
@@ -651,8 +654,9 @@ async fn test_ptb_publish_upgrade() -> Result<(), anyhow::Error> {
     let IotaClientCommandResult::ExecutedTransaction(executed, _) = *res else {
         panic!("unexpected PTB result");
     };
-    let transaction_response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-        .expect("converting executed transaction");
+    let transaction_response =
+        iota::executed_transaction_response::executed_transaction_to_response(&executed)
+            .expect("converting executed transaction");
 
     let object_changes = transaction_response.object_changes.unwrap();
 
@@ -794,8 +798,9 @@ async fn publish_package_for_upgrade(
     let IotaClientCommandResult::ExecutedTransaction(executed, _) = *res else {
         panic!("unexpected PTB result");
     };
-    let transaction_response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-        .expect("converting executed transaction");
+    let transaction_response =
+        iota::executed_transaction_response::executed_transaction_to_response(&executed)
+            .expect("converting executed transaction");
 
     let object_changes = transaction_response.object_changes.unwrap();
     let upgrade_cap_id = object_changes
@@ -1208,8 +1213,9 @@ async fn test_move_call_args_linter_command() -> Result<(), anyhow::Error> {
     .await?;
 
     let package = if let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp {
-        let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
+        let response =
+            iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                .expect("converting executed transaction");
         assert!(
             response.status_ok().unwrap(),
             "Command failed: {response:?}"
@@ -1297,7 +1303,9 @@ async fn test_move_call_args_linter_command() -> Result<(), anyhow::Error> {
     resp.print(true);
 
     // Get the created object
-    let created_obj: ObjectId = if let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp {
+    let created_obj: ObjectId = if let IotaClientCommandResult::ExecutedTransaction(executed, _) =
+        resp
+    {
         let resp = iota::executed_transaction_response::executed_transaction_to_response(&executed)
             .expect("converting executed transaction");
         resp.effects
@@ -1450,8 +1458,9 @@ async fn test_move_call_args_linter_command() -> Result<(), anyhow::Error> {
     .await?;
 
     if let IotaClientCommandResult::ExecutedTransaction(executed, _) = result {
-        let txn_response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
+        let txn_response =
+            iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                .expect("converting executed transaction");
         assert_eq!(
             txn_response.transaction.unwrap().data.gas_data().price,
             12345
@@ -1519,8 +1528,9 @@ async fn test_package_publish_command() -> Result<(), anyhow::Error> {
     resp.print(true);
 
     let obj_ids = if let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp {
-        let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
+        let response =
+            iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                .expect("converting executed transaction");
         assert_eq!(
             response.effects.as_ref().unwrap().gas_object().object_id(),
             gas_obj_id
@@ -1604,8 +1614,9 @@ async fn test_package_management_on_publish_command() -> Result<(), anyhow::Erro
         version: expect_version,
         ..
     } = if let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp {
-        let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
+        let response =
+            iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                .expect("converting executed transaction");
         assert_eq!(
             response.effects.as_ref().unwrap().gas_object().object_id(),
             gas_obj_id
@@ -1682,8 +1693,9 @@ async fn test_delete_shared_object() -> Result<(), anyhow::Error> {
     .await?;
 
     let owned_obj_ids = if let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp {
-        let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
+        let response =
+            iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                .expect("converting executed transaction");
         assert_eq!(
             response.effects.as_ref().unwrap().gas_object().object_id(),
             gas_obj_id
@@ -1722,15 +1734,17 @@ async fn test_delete_shared_object() -> Result<(), anyhow::Error> {
     .execute(context)
     .await?;
 
-    let shared_id = if let IotaClientCommandResult::ExecutedTransaction(executed, _) = start_call_result {
-        let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
-        response.effects.unwrap().created().to_vec()[0]
-            .reference
-            .object_id
-    } else {
-        unreachable!("Invalid response");
-    };
+    let shared_id =
+        if let IotaClientCommandResult::ExecutedTransaction(executed, _) = start_call_result {
+            let response =
+                iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                    .expect("converting executed transaction");
+            response.effects.unwrap().created().to_vec()[0]
+                .reference
+                .object_id
+        } else {
+            unreachable!("Invalid response");
+        };
 
     let delete_result = IotaClientCommands::Call {
         package: package_id.object_id,
@@ -1749,8 +1763,9 @@ async fn test_delete_shared_object() -> Result<(), anyhow::Error> {
     .await?;
 
     if let IotaClientCommandResult::ExecutedTransaction(executed, _) = delete_result {
-        let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
+        let response =
+            iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                .expect("converting executed transaction");
         assert!(response.effects.unwrap().into_status().is_ok());
     } else {
         unreachable!("Invalid response");
@@ -1811,8 +1826,9 @@ async fn test_receive_argument() -> Result<(), anyhow::Error> {
     .await?;
 
     let owned_obj_ids = if let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp {
-        let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
+        let response =
+            iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                .expect("converting executed transaction");
         assert_eq!(
             response.effects.as_ref().unwrap().gas_object().object_id(),
             gas_obj_id
@@ -1853,8 +1869,9 @@ async fn test_receive_argument() -> Result<(), anyhow::Error> {
 
     let (parent, child) =
         if let IotaClientCommandResult::ExecutedTransaction(executed, _) = start_call_result {
-            let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-                .expect("converting executed transaction");
+            let response =
+                iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                    .expect("converting executed transaction");
             let created = response.effects.unwrap().created().to_vec();
             let owners: BTreeSet<ObjectId> = created
                 .iter()
@@ -1893,8 +1910,9 @@ async fn test_receive_argument() -> Result<(), anyhow::Error> {
     .await?;
 
     if let IotaClientCommandResult::ExecutedTransaction(executed, _) = receive_result {
-        let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
+        let response =
+            iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                .expect("converting executed transaction");
         assert!(response.effects.unwrap().into_status().is_ok());
     } else {
         unreachable!("Invalid response");
@@ -1955,8 +1973,9 @@ async fn test_receive_argument_by_immut_ref() -> Result<(), anyhow::Error> {
     .await?;
 
     let owned_obj_ids = if let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp {
-        let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
+        let response =
+            iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                .expect("converting executed transaction");
         assert_eq!(
             response.effects.as_ref().unwrap().gas_object().object_id(),
             gas_obj_id
@@ -1997,8 +2016,9 @@ async fn test_receive_argument_by_immut_ref() -> Result<(), anyhow::Error> {
 
     let (parent, child) =
         if let IotaClientCommandResult::ExecutedTransaction(executed, _) = start_call_result {
-            let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-                .expect("converting executed transaction");
+            let response =
+                iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                    .expect("converting executed transaction");
             let created = response.effects.unwrap().created().to_vec();
             let owners: BTreeSet<ObjectId> = created
                 .iter()
@@ -2037,8 +2057,9 @@ async fn test_receive_argument_by_immut_ref() -> Result<(), anyhow::Error> {
     .await?;
 
     if let IotaClientCommandResult::ExecutedTransaction(executed, _) = receive_result {
-        let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
+        let response =
+            iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                .expect("converting executed transaction");
         assert!(response.effects.unwrap().into_status().is_ok());
     } else {
         unreachable!("Invalid response");
@@ -2099,8 +2120,9 @@ async fn test_receive_argument_by_mut_ref() -> Result<(), anyhow::Error> {
     .await?;
 
     let owned_obj_ids = if let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp {
-        let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
+        let response =
+            iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                .expect("converting executed transaction");
         assert_eq!(
             response.effects.as_ref().unwrap().gas_object().object_id(),
             gas_obj_id
@@ -2141,8 +2163,9 @@ async fn test_receive_argument_by_mut_ref() -> Result<(), anyhow::Error> {
 
     let (parent, child) =
         if let IotaClientCommandResult::ExecutedTransaction(executed, _) = start_call_result {
-            let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-                .expect("converting executed transaction");
+            let response =
+                iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                    .expect("converting executed transaction");
             let created = response.effects.unwrap().created().to_vec();
             let owners: BTreeSet<ObjectId> = created
                 .iter()
@@ -2181,8 +2204,9 @@ async fn test_receive_argument_by_mut_ref() -> Result<(), anyhow::Error> {
     .await?;
 
     if let IotaClientCommandResult::ExecutedTransaction(executed, _) = receive_result {
-        let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
+        let response =
+            iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                .expect("converting executed transaction");
         assert!(response.effects.unwrap().into_status().is_ok());
     } else {
         unreachable!("Invalid response");
@@ -2242,8 +2266,9 @@ async fn test_package_publish_command_with_unpublished_dependency_succeeds()
     resp.print(true);
 
     let obj_ids = if let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp {
-        let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
+        let response =
+            iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                .expect("converting executed transaction");
         assert_eq!(
             response.effects.as_ref().unwrap().gas_object().object_id(),
             gas_obj_id
@@ -2831,8 +2856,9 @@ async fn test_package_management_on_upgrade_command() -> Result<(), anyhow::Erro
     let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp else {
         unreachable!("Invalid response");
     };
-    let publish_response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-        .expect("converting executed transaction");
+    let publish_response =
+        iota::executed_transaction_response::executed_transaction_to_response(&executed)
+            .expect("converting executed transaction");
 
     let IotaTransactionBlockEffects::V1(effects) = publish_response.clone().effects.unwrap();
 
@@ -2904,8 +2930,9 @@ async fn test_package_management_on_upgrade_command() -> Result<(), anyhow::Erro
         version: expect_upgrade_version,
         ..
     } = if let IotaClientCommandResult::ExecutedTransaction(executed, _) = upgrade_response {
-        let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
+        let response =
+            iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                .expect("converting executed transaction");
         assert_eq!(
             response.effects.as_ref().unwrap().gas_object().object_id(),
             gas_obj_id
@@ -2993,8 +3020,9 @@ async fn test_package_management_on_upgrade_command_conflict() -> Result<(), any
     let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp else {
         unreachable!("Invalid response");
     };
-    let publish_response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-        .expect("converting executed transaction");
+    let publish_response =
+        iota::executed_transaction_response::executed_transaction_to_response(&executed)
+            .expect("converting executed transaction");
 
     let IotaTransactionBlockEffects::V1(effects) = publish_response.clone().effects.unwrap();
 
@@ -3135,40 +3163,42 @@ async fn test_native_transfer() -> Result<(), anyhow::Error> {
     resp.print(true);
 
     // Get the mutated objects
-    let (mut_obj1, mut_obj2) = if let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp {
-        let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
-        assert!(
-            response.status_ok().unwrap(),
-            "Command failed: {response:?}"
-        );
-        assert_eq!(
-            response.effects.as_ref().unwrap().gas_object().object_id(),
-            gas_obj_id
-        );
-        (
-            response
-                .effects
-                .as_ref()
-                .unwrap()
-                .mutated()
-                .first()
-                .unwrap()
-                .reference
-                .object_id,
-            response
-                .effects
-                .as_ref()
-                .unwrap()
-                .mutated()
-                .get(1)
-                .unwrap()
-                .reference
-                .object_id,
-        )
-    } else {
-        panic!()
-    };
+    let (mut_obj1, mut_obj2) =
+        if let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp {
+            let response =
+                iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                    .expect("converting executed transaction");
+            assert!(
+                response.status_ok().unwrap(),
+                "Command failed: {response:?}"
+            );
+            assert_eq!(
+                response.effects.as_ref().unwrap().gas_object().object_id(),
+                gas_obj_id
+            );
+            (
+                response
+                    .effects
+                    .as_ref()
+                    .unwrap()
+                    .mutated()
+                    .first()
+                    .unwrap()
+                    .reference
+                    .object_id,
+                response
+                    .effects
+                    .as_ref()
+                    .unwrap()
+                    .mutated()
+                    .get(1)
+                    .unwrap()
+                    .reference
+                    .object_id,
+            )
+        } else {
+            panic!()
+        };
 
     // Check the objects
     let resp = IotaClientCommands::Object {
@@ -3239,32 +3269,34 @@ async fn test_native_transfer() -> Result<(), anyhow::Error> {
     resp.print(true);
 
     // Get the mutated objects
-    let (_mut_obj1, _mut_obj2) = if let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp {
-        let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
-        (
-            response
-                .effects
-                .as_ref()
-                .unwrap()
-                .mutated()
-                .first()
-                .unwrap()
-                .reference
-                .object_id,
-            response
-                .effects
-                .as_ref()
-                .unwrap()
-                .mutated()
-                .get(1)
-                .unwrap()
-                .reference
-                .object_id,
-        )
-    } else {
-        panic!()
-    };
+    let (_mut_obj1, _mut_obj2) =
+        if let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp {
+            let response =
+                iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                    .expect("converting executed transaction");
+            (
+                response
+                    .effects
+                    .as_ref()
+                    .unwrap()
+                    .mutated()
+                    .first()
+                    .unwrap()
+                    .reference
+                    .object_id,
+                response
+                    .effects
+                    .as_ref()
+                    .unwrap()
+                    .mutated()
+                    .get(1)
+                    .unwrap()
+                    .reference
+                    .object_id,
+            )
+        } else {
+            panic!()
+        };
 
     Ok(())
 }
@@ -3748,33 +3780,35 @@ async fn test_split_coin() -> Result<(), anyhow::Error> {
     .execute(context)
     .await?;
 
-    let (updated_coin, new_coins) = if let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp {
-        let r = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
-        assert!(r.status_ok().unwrap(), "Command failed: {r:?}");
-        assert_eq!(r.effects.as_ref().unwrap().gas_object().object_id(), gas);
-        let updated_object_id = r
-            .effects
-            .as_ref()
-            .unwrap()
-            .mutated_excluding_gas()
-            .into_iter()
-            .next()
-            .unwrap()
-            .reference
-            .object_id;
-        let updated_obj = get_parsed_object_assert_existence(updated_object_id, context).await;
-        let new_object_refs = r.effects.unwrap().created().to_vec();
-        let mut new_objects = Vec::with_capacity(new_object_refs.len());
-        for obj_ref in new_object_refs {
-            new_objects.push(
-                get_parsed_object_assert_existence(obj_ref.reference.object_id, context).await,
-            );
-        }
-        (updated_obj, new_objects)
-    } else {
-        panic!("Command failed")
-    };
+    let (updated_coin, new_coins) =
+        if let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp {
+            let r =
+                iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                    .expect("converting executed transaction");
+            assert!(r.status_ok().unwrap(), "Command failed: {r:?}");
+            assert_eq!(r.effects.as_ref().unwrap().gas_object().object_id(), gas);
+            let updated_object_id = r
+                .effects
+                .as_ref()
+                .unwrap()
+                .mutated_excluding_gas()
+                .into_iter()
+                .next()
+                .unwrap()
+                .reference
+                .object_id;
+            let updated_obj = get_parsed_object_assert_existence(updated_object_id, context).await;
+            let new_object_refs = r.effects.unwrap().created().to_vec();
+            let mut new_objects = Vec::with_capacity(new_object_refs.len());
+            for obj_ref in new_object_refs {
+                new_objects.push(
+                    get_parsed_object_assert_existence(obj_ref.reference.object_id, context).await,
+                );
+            }
+            (updated_obj, new_objects)
+        } else {
+            panic!("Command failed")
+        };
 
     // Check values expected
     assert_eq!(get_gas_value(&updated_coin) + 1000 + 10, orig_value);
@@ -3821,32 +3855,34 @@ async fn test_split_coin() -> Result<(), anyhow::Error> {
     .execute(context)
     .await?;
 
-    let (updated_coin, new_coins) = if let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp {
-        let r = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
-        assert!(r.status_ok().unwrap(), "Command failed: {r:?}");
-        let updated_object_id = r
-            .effects
-            .as_ref()
-            .unwrap()
-            .mutated_excluding_gas()
-            .into_iter()
-            .next()
-            .unwrap()
-            .reference
-            .object_id;
-        let updated_obj = get_parsed_object_assert_existence(updated_object_id, context).await;
-        let new_object_refs = r.effects.unwrap().created().to_vec();
-        let mut new_objects = Vec::with_capacity(new_object_refs.len());
-        for obj_ref in new_object_refs {
-            new_objects.push(
-                get_parsed_object_assert_existence(obj_ref.reference.object_id, context).await,
-            );
-        }
-        (updated_obj, new_objects)
-    } else {
-        panic!("Command failed")
-    };
+    let (updated_coin, new_coins) =
+        if let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp {
+            let r =
+                iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                    .expect("converting executed transaction");
+            assert!(r.status_ok().unwrap(), "Command failed: {r:?}");
+            let updated_object_id = r
+                .effects
+                .as_ref()
+                .unwrap()
+                .mutated_excluding_gas()
+                .into_iter()
+                .next()
+                .unwrap()
+                .reference
+                .object_id;
+            let updated_obj = get_parsed_object_assert_existence(updated_object_id, context).await;
+            let new_object_refs = r.effects.unwrap().created().to_vec();
+            let mut new_objects = Vec::with_capacity(new_object_refs.len());
+            for obj_ref in new_object_refs {
+                new_objects.push(
+                    get_parsed_object_assert_existence(obj_ref.reference.object_id, context).await,
+                );
+            }
+            (updated_obj, new_objects)
+        } else {
+            panic!("Command failed")
+        };
 
     // Check values expected
     assert_eq!(
@@ -3896,32 +3932,34 @@ async fn test_split_coin() -> Result<(), anyhow::Error> {
     .execute(context)
     .await?;
 
-    let (updated_coin, new_coins) = if let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp {
-        let r = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
-        assert!(r.status_ok().unwrap(), "Command failed: {r:?}");
-        let updated_object_id = r
-            .effects
-            .as_ref()
-            .unwrap()
-            .mutated_excluding_gas()
-            .into_iter()
-            .next()
-            .unwrap()
-            .reference
-            .object_id;
-        let updated_obj = get_parsed_object_assert_existence(updated_object_id, context).await;
-        let new_object_refs = r.effects.unwrap().created().to_vec();
-        let mut new_objects = Vec::with_capacity(new_object_refs.len());
-        for obj_ref in new_object_refs {
-            new_objects.push(
-                get_parsed_object_assert_existence(obj_ref.reference.object_id, context).await,
-            );
-        }
-        (updated_obj, new_objects)
-    } else {
-        panic!("Command failed")
-    };
+    let (updated_coin, new_coins) =
+        if let IotaClientCommandResult::ExecutedTransaction(executed, _) = resp {
+            let r =
+                iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                    .expect("converting executed transaction");
+            assert!(r.status_ok().unwrap(), "Command failed: {r:?}");
+            let updated_object_id = r
+                .effects
+                .as_ref()
+                .unwrap()
+                .mutated_excluding_gas()
+                .into_iter()
+                .next()
+                .unwrap()
+                .reference
+                .object_id;
+            let updated_obj = get_parsed_object_assert_existence(updated_object_id, context).await;
+            let new_object_refs = r.effects.unwrap().created().to_vec();
+            let mut new_objects = Vec::with_capacity(new_object_refs.len());
+            for obj_ref in new_object_refs {
+                new_objects.push(
+                    get_parsed_object_assert_existence(obj_ref.reference.object_id, context).await,
+                );
+            }
+            (updated_obj, new_objects)
+        } else {
+            panic!("Command failed")
+        };
 
     // Check values expected
     assert_eq!(get_gas_value(&updated_coin) + 1000 + 10, orig_value);
@@ -4650,7 +4688,8 @@ async fn created_by(
     command: IotaClientCommands,
     context: &mut WalletContext,
 ) -> Result<Vec<OwnedObjectRef>, anyhow::Error> {
-    let IotaClientCommandResult::ExecutedTransaction(executed, _) = command.execute(context).await?
+    let IotaClientCommandResult::ExecutedTransaction(executed, _) =
+        command.execute(context).await?
     else {
         panic!("expected a TransactionBlock result");
     };
@@ -5534,8 +5573,9 @@ async fn test_pay() -> Result<(), anyhow::Error> {
     // setup it's the 3rd coin of sender) we also check if the balances are
     // right!
     if let IotaClientCommandResult::ExecutedTransaction(executed, _) = pay {
-        let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
+        let response =
+            iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                .expect("converting executed transaction");
         // check tx status
         assert!(response.status_ok().unwrap());
         // check gas coin used
@@ -5621,8 +5661,9 @@ async fn test_pay_iota() -> Result<(), anyhow::Error> {
     // and if the gas object used was the first object in the input coins
     // we also check if the balances of each recipient are right!
     if let IotaClientCommandResult::ExecutedTransaction(executed, _) = pay_iota {
-        let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
+        let response =
+            iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                .expect("converting executed transaction");
         assert!(response.status_ok().unwrap());
         // check gas coin used
         assert_eq!(
@@ -5703,8 +5744,9 @@ async fn test_pay_all_iota() -> Result<(), anyhow::Error> {
     // one object, if the tx status is success, and if the gas object used was
     // the first object in the input coins
     if let IotaClientCommandResult::ExecutedTransaction(executed, _) = pay_all_iota {
-        let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
+        let response =
+            iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                .expect("converting executed transaction");
         let objs_refs = client
             .read_api()
             .get_owned_objects(
@@ -5772,8 +5814,9 @@ async fn test_transfer() -> Result<(), anyhow::Error> {
     // as gas we check if object1 is owned by address 2 and if the gas object
     // used is object_id2
     if let IotaClientCommandResult::ExecutedTransaction(executed, _) = transfer {
-        let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
+        let response =
+            iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                .expect("converting executed transaction");
         assert!(response.status_ok().unwrap());
         assert_eq!(
             response.effects.as_ref().unwrap().gas_object().object_id(),
@@ -6093,8 +6136,9 @@ async fn test_gas_estimation() -> Result<(), anyhow::Error> {
     .await
     .unwrap();
     if let IotaClientCommandResult::ExecutedTransaction(executed, _) = pay_iota_cmd {
-        let response = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-            .expect("converting executed transaction");
+        let response =
+            iota::executed_transaction_response::executed_transaction_to_response(&executed)
+                .expect("converting executed transaction");
         assert!(response.status_ok().unwrap());
         let gas_used = response.effects.as_ref().unwrap().gas_object().object_id();
         assert_eq!(gas_used, object_id1);
@@ -6732,6 +6776,19 @@ async fn test_move_new() -> Result<(), anyhow::Error> {
     Ok(())
 }
 
+/// Render the human-readable display of an `ExecutedTransaction` result,
+/// honoring the `--display` sections it carries.
+fn render_display_sections(result: &IotaClientCommandResult) -> String {
+    let IotaClientCommandResult::ExecutedTransaction(executed, sections) = result else {
+        panic!("Expected ExecutedTransaction response");
+    };
+    iota::displays::ExecutedTransactionDisplay {
+        executed: executed.as_ref(),
+        sections,
+    }
+    .to_string()
+}
+
 #[sim_test]
 async fn test_call_command_display_args() -> Result<(), anyhow::Error> {
     // Publish the package
@@ -6816,18 +6873,12 @@ async fn test_call_command_display_args() -> Result<(), anyhow::Error> {
     .execute(context)
     .await?;
 
-    if let Some(tx_block_response) = start_call_result.tx_block_response() {
-        // Assert Balance Changes are present in the response
-        assert!(tx_block_response.balance_changes.is_some());
-
-        // Assert every other field is not present in the response
-        assert!(tx_block_response.effects.is_none());
-        assert!(tx_block_response.object_changes.is_none());
-        assert!(tx_block_response.events.is_none());
-        assert!(tx_block_response.transaction.is_none());
-    } else {
-        panic!("Transaction block response is None");
-    }
+    // `--display balance_changes` renders only the Balance Changes section.
+    let rendered = render_display_sections(&start_call_result);
+    assert!(rendered.contains("Balance Changes"));
+    assert!(!rendered.contains("Transaction Data"));
+    assert!(!rendered.contains("Transaction Effects"));
+    assert!(!rendered.contains("Object Changes"));
 
     // Make another call, this time with multiple display args
     let start_call_result = IotaClientCommands::Call {
@@ -6857,17 +6908,13 @@ async fn test_call_command_display_args() -> Result<(), anyhow::Error> {
 
     start_call_result.print(true);
 
-    // Assert Balance Changes, effects and object changes are present in the
-    // response
-    if let Some(tx_block_response) = start_call_result.tx_block_response() {
-        assert!(tx_block_response.balance_changes.is_some());
-        assert!(tx_block_response.effects.is_some());
-        assert!(tx_block_response.object_changes.is_some());
-        assert!(tx_block_response.events.is_none());
-        assert!(tx_block_response.transaction.is_none());
-    } else {
-        panic!("Transaction block response is None");
-    }
+    // The three selected sections render; the unselected Transaction Data
+    // (input) section does not.
+    let rendered = render_display_sections(&start_call_result);
+    assert!(rendered.contains("Balance Changes"));
+    assert!(rendered.contains("Transaction Effects"));
+    assert!(rendered.contains("Object Changes"));
+    assert!(!rendered.contains("Transaction Data"));
 
     // Make another call, this time without display args. This should return the
     // full response
@@ -6889,16 +6936,12 @@ async fn test_call_command_display_args() -> Result<(), anyhow::Error> {
     .execute(context)
     .await?;
 
-    // Assert all fields are present in the response
-    if let Some(tx_block_response) = start_call_result.tx_block_response() {
-        assert!(tx_block_response.balance_changes.is_some());
-        assert!(tx_block_response.effects.is_some());
-        assert!(tx_block_response.object_changes.is_some());
-        assert!(tx_block_response.events.is_some());
-        assert!(tx_block_response.transaction.is_some());
-    } else {
-        panic!("Transaction block response is None");
-    }
+    // The default `--display` renders every section, including Transaction Data.
+    let rendered = render_display_sections(&start_call_result);
+    assert!(rendered.contains("Transaction Data"));
+    assert!(rendered.contains("Transaction Effects"));
+    assert!(rendered.contains("Object Changes"));
+    assert!(rendered.contains("Balance Changes"));
 
     Ok(())
 }

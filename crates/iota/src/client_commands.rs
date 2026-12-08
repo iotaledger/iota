@@ -30,9 +30,7 @@ use iota_grpc_types::{
     read_mask_fields::SimulateField, v1::transaction_execution_service::SimulatedTransaction,
 };
 use iota_json::IotaJsonValue;
-use iota_json_rpc_types::{
-    IotaExecutionStatus, IotaTransactionBlockEffectsAPI, IotaTransactionBlockResponse,
-};
+use iota_json_rpc_types::{IotaExecutionStatus, IotaTransactionBlockEffectsAPI};
 use iota_keys::keystore::{AccountKeystore, StoredKey};
 use iota_move::manage_package::resolve_lock_file_path;
 use iota_move_build::{
@@ -2612,9 +2610,6 @@ impl Display for IotaClientCommandResult {
                     writeln!(f, "{table}")?
                 }
             }
-            IotaClientCommandResult::TransactionBlock(response) => {
-                write!(writer, "{response}")?;
-            }
             IotaClientCommandResult::ExecutedTransaction(executed, sections) => {
                 write!(
                     writer,
@@ -2879,20 +2874,13 @@ impl IotaClientCommandResult {
             _ => None,
         }
     }
-
-    pub fn tx_block_response(&self) -> Option<&IotaTransactionBlockResponse> {
-        use IotaClientCommandResult::*;
-        match self {
-            TransactionBlock(b) => Some(b),
-            _ => None,
-        }
-    }
 }
 
 impl PrintableResult for IotaClientCommandResult {}
 
 /// Serialize the parts of a gRPC simulation result that the CLI surfaces as
-/// JSON: the simulated transaction's digest, effects, and events. Fields the
+/// JSON: the simulated transaction's digest, effects, events, object changes
+/// and balance changes (dry-run) and command results (dev-inspect). Fields the
 /// read mask omitted are serialized as `null`.
 fn serialize_simulated_transaction<S>(
     simulated: &SimulatedTransaction,
@@ -2907,11 +2895,72 @@ where
     let digest = executed.and_then(|e| e.transaction().and_then(|t| t.digest()).ok());
     let effects = executed.and_then(|e| e.effects().and_then(|e| e.effects()).ok());
     let events = executed.and_then(|e| e.events().and_then(|e| e.events()).ok());
+    let object_changes = executed
+        .and_then(|e| e.object_changes().ok())
+        .map(|changes| {
+            changes
+                .object_changes
+                .iter()
+                .filter_map(|c| {
+                    crate::executed_transaction_response::proto_object_change_to_json_rpc(c).ok()
+                })
+                .collect::<Vec<_>>()
+        });
+    let balance_changes = executed
+        .and_then(|e| e.balance_changes().ok())
+        .map(|changes| {
+            changes
+                .balance_changes
+                .iter()
+                .filter_map(|c| {
+                    crate::executed_transaction_response::proto_balance_change_to_json_rpc(c).ok()
+                })
+                .collect::<Vec<_>>()
+        });
+    let command_output_json = |output: &iota_grpc_types::v1::command::CommandOutput| {
+        serde_json::json!({
+            "type": output.type_tag().ok().map(|t| t.to_string()),
+            "bcs": output.output_bcs().ok().map(Base64::encode),
+        })
+    };
+    let command_results = simulated.command_results().map(|results| {
+        results
+            .results
+            .iter()
+            .map(|result| {
+                let mutable_reference_outputs = result
+                    .mutated_by_ref()
+                    .map(|m| {
+                        m.outputs
+                            .iter()
+                            .map(command_output_json)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let return_values = result
+                    .return_values()
+                    .map(|r| {
+                        r.outputs
+                            .iter()
+                            .map(command_output_json)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                serde_json::json!({
+                    "mutableReferenceOutputs": mutable_reference_outputs,
+                    "returnValues": return_values,
+                })
+            })
+            .collect::<Vec<_>>()
+    });
 
-    let mut state = serializer.serialize_struct("SimulatedTransaction", 3)?;
+    let mut state = serializer.serialize_struct("SimulatedTransaction", 6)?;
     state.serialize_field("digest", &digest)?;
     state.serialize_field("effects", &effects)?;
     state.serialize_field("events", &events)?;
+    state.serialize_field("objectChanges", &object_changes)?;
+    state.serialize_field("balanceChanges", &balance_changes)?;
+    state.serialize_field("commandResults", &command_results)?;
     state.end()
 }
 
@@ -3246,7 +3295,6 @@ pub enum IotaClientCommandResult {
     Sign(SignData),
     Switch(SwitchResponse),
     SyncClientState,
-    TransactionBlock(IotaTransactionBlockResponse),
     VerifyBytecodeMeter {
         success: bool,
         max_package_ticks: Option<u128>,

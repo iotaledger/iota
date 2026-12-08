@@ -19,11 +19,30 @@ use iota_grpc_types::v1::transaction::{
     object_change::Kind as ProtoObjectChangeKind,
 };
 use iota_json_rpc_types::{
-    BalanceChange, BcsEvent, IotaEvent, IotaTransactionBlockEffects, IotaTransactionBlockEvents,
-    IotaTransactionBlockResponse, ObjectChange,
+    BalanceChange, BcsEvent, IotaEvent, IotaTransactionBlock, IotaTransactionBlockData,
+    IotaTransactionBlockEffects, IotaTransactionBlockEvents, IotaTransactionBlockResponse,
+    ObjectChange,
 };
 use iota_sdk_types::{StructTag, TransactionDigest, TypeTag, Version};
 use iota_types::event::EventID;
+use move_binary_format::CompiledModule;
+use move_bytecode_utils::module_cache::GetModule;
+use move_core_types::language_storage::ModuleId;
+
+/// A [`GetModule`] that resolves no modules. The offline conversion of a
+/// transaction to [`IotaTransactionBlockData`] has no access to chain state, so
+/// Move inputs render without their type layout; the sender, gas data and
+/// command structure are still populated.
+struct NoModuleResolver;
+
+impl GetModule for NoModuleResolver {
+    type Error = anyhow::Error;
+    type Item = CompiledModule;
+
+    fn get_module_by_id(&self, _id: &ModuleId) -> Result<Option<Self::Item>> {
+        Ok(None)
+    }
+}
 
 /// Converts a gRPC `ExecutedTransaction` into the JSON-RPC
 /// `IotaTransactionBlockResponse` the CLI serializes for `--json`.
@@ -75,22 +94,32 @@ pub fn executed_transaction_to_response(
         })
         .transpose()?;
 
-    // The BCS of the transaction, so `--json` consumers keep a machine-readable
-    // input. The parsed `transaction` (`IotaTransactionBlockData`) is left unset:
-    // reconstructing it needs a Move module resolver to decode the inputs, which
-    // this offline conversion does not have.
-    let raw_transaction = executed
+    // The parsed and raw transaction. Both come from the proto transaction when
+    // the read mask selected it. The parsed form is built without a chain module
+    // resolver, so Move inputs render without their type layout, but the sender,
+    // gas data and command structure are present.
+    let sdk_transaction = executed
         .transaction()
         .ok()
-        .and_then(|tx| tx.transaction().ok())
-        .map(|tx| bcs::to_bytes(&tx))
+        .and_then(|tx| tx.transaction().ok());
+    let raw_transaction = sdk_transaction
+        .as_ref()
+        .map(bcs::to_bytes)
         .transpose()
         .context("serializing transaction")?
         .unwrap_or_default();
+    let transaction = sdk_transaction.and_then(|tx| {
+        IotaTransactionBlockData::try_from_with_module_cache(tx, &NoModuleResolver, digest)
+            .ok()
+            .map(|data| IotaTransactionBlock {
+                data,
+                tx_signatures: vec![],
+            })
+    });
 
     Ok(IotaTransactionBlockResponse {
         digest,
-        transaction: None,
+        transaction,
         raw_transaction,
         effects,
         events: executed_events_to_json_rpc(executed, digest),
@@ -158,7 +187,9 @@ where
     }
 }
 
-fn proto_balance_change_to_json_rpc(value: &ProtoBalanceChange) -> Result<BalanceChange> {
+pub(crate) fn proto_balance_change_to_json_rpc(
+    value: &ProtoBalanceChange,
+) -> Result<BalanceChange> {
     Ok(BalanceChange {
         owner: value.owner()?,
         coin_type: value.coin_type()?,
@@ -176,7 +207,7 @@ fn missing_version() -> anyhow::Error {
     anyhow::anyhow!("missing version")
 }
 
-fn proto_object_change_to_json_rpc(value: &ProtoObjectChange) -> Result<ObjectChange> {
+pub(crate) fn proto_object_change_to_json_rpc(value: &ProtoObjectChange) -> Result<ObjectChange> {
     match value
         .kind
         .as_ref()
