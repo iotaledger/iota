@@ -1235,6 +1235,84 @@ mod tests {
         assert_eq!(store.num_attempts(), 1);
     }
 
+    /// The pause between two attempts of a file holds no slot of the limiter:
+    /// with one slot, another file downloads while the first one pauses.
+    #[tokio::test(start_paused = true)]
+    async fn another_file_downloads_during_the_pause_between_two_attempts_of_a_file() {
+        use futures::FutureExt;
+        let store = FlakyStore::new(FailedAttempt::FailAfterPartialChunk, 1, b"12345");
+        let progress =
+            DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 2, Some(10));
+        let limiter = download_limiter(1);
+        let [first_path, second_path] = ["a.ref", "b.ref"].map(Path::from);
+        let download = |path| {
+            get_with_progress(
+                &store,
+                path,
+                &progress,
+                DEFAULT_DOWNLOAD_RETRY_TIMEOUT,
+                &limiter,
+            )
+        };
+
+        let mut first = std::pin::pin!(download(&first_path));
+        assert!(
+            futures::poll!(first.as_mut()).is_pending(),
+            "the first attempt of a.ref fails, then a.ref pauses"
+        );
+        let second = download(&second_path)
+            .now_or_never()
+            .expect("b.ref must download while a.ref pauses");
+        assert_eq!(second.unwrap().to_vec(), b"12345");
+        assert_eq!(first.await.unwrap().to_vec(), b"12345");
+        assert_eq!(store.attempted_paths(), ["a.ref", "b.ref", "a.ref"]);
+    }
+
+    /// The attempts of a file and the pauses between them end once they have
+    /// used up the retry timeout. Every attempt fails at once, and the clock
+    /// is paused, so the pauses take no real time.
+    #[tokio::test(start_paused = true)]
+    async fn the_retries_of_a_file_end_when_they_used_up_the_retry_timeout() {
+        const RETRY_TIMEOUT: Duration = Duration::from_secs(10);
+        let store = FlakyStore::new(FailedAttempt::FailAfterPartialChunk, usize::MAX, b"12345");
+        let progress =
+            DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 1, Some(5));
+        let start = tokio::time::Instant::now();
+
+        // The pauses take at most the retry timeout. Twice that only keeps
+        // retries that do not end from hanging the test.
+        let error = tokio::time::timeout(
+            RETRY_TIMEOUT * 2,
+            get_with_progress(
+                &store,
+                &Path::from("a.ref"),
+                &progress,
+                RETRY_TIMEOUT,
+                &download_limiter(1),
+            ),
+        )
+        .await
+        .expect("the retries must end")
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("transient failure after a partial chunk"),
+            "{error:#}"
+        );
+        assert!(start.elapsed() <= RETRY_TIMEOUT, "{:?}", start.elapsed());
+        // Pause k (from 0) is drawn from 0.5 s * 1.5^k, plus or minus 50 %:
+        // between 0.25 s * 1.5^k and 0.75 s * 1.5^k. The 60 s cap is not
+        // reached here. Eight pauses take at least 0.5 s * (1.5^8 - 1) =
+        // 12.3 s, more than the timeout, so there are at most seven pauses and
+        // eight attempts. Four pauses take at most 1.5 s * (1.5^4 - 1) =
+        // 6.1 s, so they always fit, with 3.9 s left for the attempts: at least
+        // five attempts.
+        let num_attempts = store.num_attempts();
+        assert!(
+            (5..=8).contains(&num_attempts),
+            "{num_attempts} attempts in {RETRY_TIMEOUT:?}"
+        );
+    }
+
     /// A file whose retries ran out is copied again after the other files.
     #[tokio::test]
     async fn a_file_whose_retries_ran_out_is_copied_in_a_second_pass() {
