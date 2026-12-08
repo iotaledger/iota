@@ -35,7 +35,7 @@ use indicatif::{
 use iota_storage::object_store::{ObjectStoreGetExt, ObjectStorePutExt};
 use object_store::path::Path;
 use tokio::task::JoinHandle;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use crate::download_limiter::{DownloadFailure, DownloadLimiter, classify_download_failure};
 
@@ -458,19 +458,47 @@ pub async fn get_with_progress<S: ObjectStoreGetExt>(
             Err(error) => error,
         };
         progress.remove_bytes(attempt_bytes.load(Ordering::Relaxed));
-        error!("Failed to read file {src} from object store with error: {error:?}");
         let failure = classify_download_failure(&error);
         permit.failed(failure);
+        // Printed through the bars, which would otherwise draw over the cause
+        // at the end of the line.
         if failure == DownloadFailure::Permanent {
+            limiter.println_or_log(format!(
+                "Download of {src} failed and is not retried: {error:#}"
+            ));
             return Err(error);
         }
         match pauses.next_backoff() {
             Some(pause) if time_spent + pause <= retry_timeout => {
+                limiter.println_or_log(format!(
+                    "Download of {src} failed, next attempt in {} (retried for {} of {}): \
+                     {error:#}",
+                    format_duration(pause),
+                    format_duration(time_spent),
+                    format_duration(retry_timeout),
+                ));
                 tokio::time::sleep(pause).await;
                 time_spent += pause;
             }
-            _ => return Err(error),
+            _ => {
+                limiter.println_or_log(format!(
+                    "Download of {src} failed, its retries ran out after {}: {error:#}",
+                    format_duration(time_spent),
+                ));
+                return Err(error);
+            }
         }
+    }
+}
+
+/// Formats `duration` in whole seconds, minutes and hours, e.g. `1m 40s`.
+fn format_duration(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    let (hours, minutes, seconds) = (secs / 3600, secs / 60 % 60, secs % 60);
+    match (hours, minutes) {
+        (0, 0) => format!("{seconds}s"),
+        (0, _) => format!("{minutes}m {seconds}s"),
+        _ => format!("{hours}h {minutes}m {seconds}s"),
     }
 }
 
@@ -1480,6 +1508,16 @@ mod tests {
 
     /// The run ends once as many files as the parallel downloads failed in a
     /// row, but not before two did; a success starts the count again.
+    #[test]
+    fn durations_are_formatted_in_whole_seconds_minutes_and_hours() {
+        assert_eq!(super::format_duration(Duration::from_millis(4_600)), "4s");
+        assert_eq!(super::format_duration(Duration::from_secs(100)), "1m 40s");
+        assert_eq!(
+            super::format_duration(Duration::from_secs(3600)),
+            "1h 0m 0s"
+        );
+    }
+
     #[test]
     fn as_many_failed_files_in_a_row_as_parallel_downloads_end_the_run() {
         let mut failed_in_a_row = super::FailedDownloadsInARow::new(3);

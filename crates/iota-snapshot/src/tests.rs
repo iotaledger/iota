@@ -3740,6 +3740,12 @@ async fn downloads_that_fail_with_successes_between_them_do_not_end_the_restore(
         let line_start =
             format!("Download of {failed_file} failed, it is tried again after the other files");
         assert_eq!(logs.matches(&line_start).count(), 1, "{line_start}: {logs}");
+        let retries_ran_out = format!("Download of {failed_file} failed, its retries ran out");
+        assert_eq!(
+            logs.matches(&retries_ran_out).count(),
+            1,
+            "{retries_ran_out}: {logs}"
+        );
     }
 }
 
