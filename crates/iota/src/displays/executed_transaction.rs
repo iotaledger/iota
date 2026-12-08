@@ -7,7 +7,8 @@ use std::fmt::{Display, Formatter};
 use iota_grpc_types::v1::transaction::{
     ExecutedTransaction, object_change::Kind as ObjectChangeKind,
 };
-use iota_sdk_types::{ObjectReference, Transaction, TransactionKind};
+use fastcrypto::encoding::{Base64, Encoding};
+use iota_sdk_types::{Input, ObjectReference, Transaction, TransactionKind};
 use iota_types::effects::TransactionEffectsAPI;
 use tabled::{
     builder::Builder as TableBuilder,
@@ -58,6 +59,12 @@ impl Display for ExecutedTransactionDisplay<'_> {
                     }
                 }
                 if let TransactionKind::Programmable(ptb) = &tx.kind {
+                    if !ptb.inputs.is_empty() {
+                        builder.push_record(vec![format!("\nInputs ({}):", ptb.inputs.len())]);
+                        for (i, input) in ptb.inputs.iter().enumerate() {
+                            builder.push_record(vec![format!("  {i}: {}", input_string(input))]);
+                        }
+                    }
                     builder.push_record(vec![format!("\nCommands ({}):", ptb.commands.len())]);
                     for (i, command) in ptb.commands.iter().enumerate() {
                         builder.push_record(vec![format!("  {i}: {command:?}")]);
@@ -269,6 +276,19 @@ fn objref_string(oref: &ObjectReference) -> String {
         oref.version(),
         oref.digest()
     )
+}
+
+/// Renders a single programmable-transaction input. Pure arguments show their
+/// raw bytes (Base64); the Move type is not shown because the offline CLI has no
+/// type layout to resolve it against. Object inputs show their object ID.
+fn input_string(input: &Input) -> String {
+    match input {
+        Input::Pure(bytes) => format!("Pure Arg: {}", Base64::encode(bytes)),
+        Input::ImmutableOrOwned(oref) => format!("Imm/Owned Object ID: {}", oref.object_id()),
+        Input::Shared(sref) => format!("Shared Object ID: {}", sref.object_id),
+        Input::Receiving(oref) => format!("Receiving Object ID: {}", oref.object_id()),
+        other => format!("{other:?}"),
+    }
 }
 
 /// Render a value parsed from the gRPC result, falling back to `N/A` when the

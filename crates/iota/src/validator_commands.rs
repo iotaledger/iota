@@ -839,8 +839,8 @@ async fn construct_unsigned_0x5_txn(
     let (_balance, gas_object) = context
         .gas_for_owner_budget(sender, gas_budget, BTreeSet::new())
         .await
-        .map_err(|_| {
-            anyhow!("Validator doesn't have enough IOTA coins to cover transaction fees.")
+        .map_err(|e| {
+            anyhow!("Validator doesn't have enough IOTA coins to cover transaction fees: {e}")
         })?;
     Transaction::new_move_call(
         sender,
