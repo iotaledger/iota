@@ -16,14 +16,6 @@ use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 #[rpc(server, client, namespace = "iotax")]
 pub trait CoinReadApi {
     /// Return all Coin<`coin_type`> objects owned by an address.
-    ///
-    /// A full node reads the pages that follow a cursor it returned from the
-    /// state of the first page, for a few minutes at most, so they show the
-    /// coins as they were then; query again without a cursor to see the
-    /// latest state. A full node also reads a limited number of objects per
-    /// page, so a page can hold fewer coins than `limit`, even none, while
-    /// `hasNextPage` is true: keep fetching pages until `hasNextPage` is
-    /// false.
     #[rustfmt::skip]
     #[method(name = "getCoins")]
     #[schemars(with = "Page<Coin, OwnedObjectCursor>")]
@@ -41,14 +33,6 @@ pub trait CoinReadApi {
     ) -> RpcResult<CoinPage>;
 
     /// Return all Coin objects owned by an address.
-    ///
-    /// A full node reads the pages that follow a cursor it returned from the
-    /// state of the first page, for a few minutes at most, so they show the
-    /// coins as they were then; query again without a cursor to see the
-    /// latest state. A full node also reads a limited number of objects per
-    /// page, so a page can hold fewer coins than `limit`, even none, while
-    /// `hasNextPage` is true: keep fetching pages until `hasNextPage` is
-    /// false.
     #[rustfmt::skip]
     #[method(name = "getAllCoins")]
     #[schemars(with = "Page<Coin, OwnedObjectCursor>")]
