@@ -10,6 +10,7 @@ mod rpc_indexes_tests;
 mod sdk_stream_tests;
 mod shared_objects_tests;
 mod shared_objects_version_tests;
+mod test_targets_tests;
 mod traffic_control_tests;
 mod transaction_dependency_tests;
 mod transfer_to_object_tests;
