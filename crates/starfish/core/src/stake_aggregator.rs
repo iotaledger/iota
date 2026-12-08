@@ -76,12 +76,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_aggregator_quorum_threshold_and_clear() {
+    fn test_aggregator_thresholds_and_clear() {
         let committee = local_committee_and_keys(0, vec![1, 1, 1, 1]).0;
         let mut aggregator = StakeAggregator::<QuorumThreshold>::new();
 
         assert!(!aggregator.add(AuthorityIndex::new_for_test(0), &committee));
+        assert!(!committee.reached_validity(aggregator.stake()));
         assert!(!aggregator.add(AuthorityIndex::new_for_test(1), &committee));
+        assert!(committee.reached_validity(aggregator.stake()));
         assert!(aggregator.add(AuthorityIndex::new_for_test(2), &committee));
         assert!(aggregator.add(AuthorityIndex::new_for_test(3), &committee));
 
