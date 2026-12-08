@@ -2636,25 +2636,20 @@ mod tests {
     async fn test_referenced_ancestor_wins_the_slot() {
         telemetry_subscribers::init_for_testing();
 
-        let validators = 4;
         let our_index = AuthorityIndex::new_for_test(0);
-        let to_whom_index = AuthorityIndex::new_for_test(1);
         let equivocating_index = AuthorityIndex::new_for_test(2);
-        let (context, _key_pairs) = Context::new_for_test(validators);
+        let (context, _key_pairs) = Context::new_for_test(4);
         let context = Arc::new(context);
         let store = Arc::new(MemStore::new());
         let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let cordial_knowledge = CordialKnowledge::start(context, dag_state.clone());
-        let connection_knowledge = cordial_knowledge.connection_knowledges[to_whom_index].clone();
+        let mut connection_knowledge = ConnectionKnowledge::new(context, dag_state.clone());
 
         // Only the equivocating author's headers are useful to this peer, so the
         // bundle content is unambiguous.
-        connection_knowledge.write().process_one_message(
-            ConnectionKnowledgeMessage::UsefulAuthors {
-                useful_headers_to_peer: BTreeMap::from([(equivocating_index, GENESIS_ROUND)]),
-                useful_shards_to_peer: BTreeMap::new(),
-            },
-        );
+        connection_knowledge.process_one_message(ConnectionKnowledgeMessage::UsefulAuthors {
+            useful_headers_to_peer: BTreeMap::from([(equivocating_index, GENESIS_ROUND)]),
+            useful_shards_to_peer: BTreeMap::new(),
+        });
 
         // Two headers for slot (equivocating author, round 1), distinguished by
         // timestamp so their digests differ. Both are accepted, as they would be
@@ -2677,11 +2672,9 @@ mod tests {
         }
 
         // The slot is filled by arrival order first.
-        connection_knowledge
-            .write()
-            .process_one_message(ConnectionKnowledgeMessage::NewHeader {
-                block_ref: first_arrival.reference(),
-            });
+        connection_knowledge.process_one_message(ConnectionKnowledgeMessage::NewHeader {
+            block_ref: first_arrival.reference(),
+        });
 
         // Our own block references the other header of that slot, so the peer
         // needs that one to accept the block.
@@ -2692,7 +2685,7 @@ mod tests {
         );
         let BlockBundle {
             verified_headers, ..
-        } = connection_knowledge.write().create_bundle(own_block);
+        } = connection_knowledge.create_bundle(own_block);
 
         assert_eq!(
             verified_headers
@@ -2839,7 +2832,6 @@ mod tests {
     async fn test_voted_leader_header_sent_within_long_window() {
         telemetry_subscribers::init_for_testing();
         let our_index = AuthorityIndex::new_for_test(0);
-        let peer_index = AuthorityIndex::new_for_test(1);
         let leader_index = AuthorityIndex::new_for_test(2);
         let (context, _) = Context::new_for_test(4);
         let context = Arc::new(context);
@@ -2847,21 +2839,18 @@ mod tests {
             context.clone(),
             Arc::new(MemStore::new()),
         )));
-        let cordial_knowledge = CordialKnowledge::start(context, dag_state.clone());
-        let connection_knowledge = cordial_knowledge.connection_knowledges[peer_index].clone();
+        let mut connection_knowledge = ConnectionKnowledge::new(context, dag_state.clone());
 
         // The peer reported the leader's headers useful at round 1.
-        connection_knowledge.write().process_one_message(
-            ConnectionKnowledgeMessage::UsefulAuthors {
-                useful_headers_to_peer: BTreeMap::from([(leader_index, 1)]),
-                useful_shards_to_peer: BTreeMap::new(),
-            },
-        );
+        connection_knowledge.process_one_message(ConnectionKnowledgeMessage::UsefulAuthors {
+            useful_headers_to_peer: BTreeMap::from([(leader_index, 1)]),
+            useful_shards_to_peer: BTreeMap::new(),
+        });
 
         // Headers in the bundle for our block of the round after
         // `leader_round`, which references the leader block of that round and
         // votes for it or not.
-        let headers_sent = |leader_round: Round, votes: bool| {
+        let mut headers_sent = |leader_round: Round, votes: bool| {
             let leader = VerifiedBlockHeader::new_for_test(
                 TestBlockHeader::new(leader_round, leader_index.value() as u8).build(),
             );
@@ -2879,7 +2868,7 @@ mod tests {
                     .set_strong_vote(strong_vote)
                     .build(),
             );
-            let bundle = connection_knowledge.write().create_bundle(own_block);
+            let bundle = connection_knowledge.create_bundle(own_block);
             bundle
                 .verified_headers
                 .iter()
