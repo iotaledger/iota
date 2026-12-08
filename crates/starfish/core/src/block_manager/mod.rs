@@ -1505,7 +1505,7 @@ mod tests {
         );
     }
 
-    /// A header the cap dropped is still accepted when it arrives from an
+    /// A second header for a slot is still suspended when it arrives from an
     /// exempt source: as a requested ref via the header synchronizer, or from
     /// certified catch-up. Fetch-response gap-fill headers run under their own
     /// source and are subject to the cap.
