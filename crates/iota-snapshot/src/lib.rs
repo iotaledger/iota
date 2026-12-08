@@ -11,7 +11,7 @@
 #[cfg(test)]
 mod tests;
 
-pub mod download_limiter;
+mod download_queue;
 pub mod progress;
 pub mod reader;
 pub mod restore;

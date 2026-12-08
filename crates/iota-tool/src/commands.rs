@@ -277,10 +277,9 @@ pub enum ToolCommand {
         #[arg(long)]
         skip_rpc_indexes: bool,
 
-        /// How long a file's download is retried before it counts as failed.
-        /// A failed file is tried once more after the other files, unless as
-        /// many files as the parallel downloads (at least two) failed in a
-        /// row, which ends the restore.
+        /// How long the download of one file is retried, in seconds, counting
+        /// its attempts and the pauses between them. A file that still fails
+        /// after that ends the restore; run the command again to continue it.
         #[arg(long, default_value_t = iota_snapshot::progress::DEFAULT_DOWNLOAD_RETRY_TIMEOUT.as_secs())]
         download_retry_timeout_secs: u64,
 

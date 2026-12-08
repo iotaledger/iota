@@ -2789,14 +2789,14 @@ async fn a_failed_download_waits_for_the_running_inserts() -> Result<(), anyhow:
         .expect_err("a failed download ends the restore with an error");
     let message = format!("{error:#}");
     assert!(
-        message.contains("Failed to download object file") && message.contains("404"),
+        message.contains("Failed to download") && message.contains("404"),
         "unexpected error: {message}"
     );
     assert_eq!(restore_target.num_inserts.load(Ordering::SeqCst), 1);
     // One insert runs when the download fails, so the reader shows the error before the wait.
     let logs = fs::read_to_string(&log_path)?;
     assert!(
-        logs.contains("waiting for the running inserts: Failed to download object file"),
+        logs.contains("waiting for the running inserts: Failed to download"),
         "{logs}"
     );
     assert_eq!(
@@ -2876,7 +2876,7 @@ async fn a_failed_download_ends_the_restore_and_stops_the_other_downloads()
         .expect_err("a failed download ends the restore with an error");
     let message = format!("{error:#}");
     assert!(
-        message.contains("Failed to download object file") && message.contains("404"),
+        message.contains("Failed to download") && message.contains("404"),
         "unexpected error: {message}"
     );
     wait_until("the downloads to stop after the failed download", || {
@@ -3530,71 +3530,76 @@ async fn the_restore_target_returns_the_number_of_concurrent_inserts_it_was_give
     );
 }
 
-/// A download that fails with a transient error until its retries run out is
-/// put aside, tried again after the other files, and the restore completes.
+/// The pauses between two attempts of a file in the restore tests below, which
+/// run in real time.
+const TEST_RETRY_PAUSE: Duration = Duration::from_millis(1);
+
+/// A download that fails with a transient error is retried after a pause, and
+/// the restore completes. With one download at a time, no other file starts
+/// while the failed one waits for its next attempt.
 #[tokio::test]
-async fn a_download_whose_retries_ran_out_is_tried_again_after_the_other_files() {
-    // One download at a time, so the downloads start in queue order.
+async fn a_failed_download_is_retried_and_the_restore_completes() {
     let mut fixture = RestoreFixture::new(|store| store.with_transient_failures(0, 1), 1)
         .await
         .unwrap();
     fixture.reader = fixture
         .reader
         .clone()
-        .with_download_retry_timeout(Duration::ZERO);
+        .with_download_retry_pauses(TEST_RETRY_PAUSE);
     let restore_target = fixture.restore_target(InsertHook::None);
     fixture.read(&restore_target).await.unwrap();
     fixture.assert_restored().unwrap();
 
-    let object_file_downloads: Vec<String> = fixture
-        .store
-        .download_log()
-        .into_iter()
-        .filter(|path| path.ends_with(".obj"))
-        .collect();
+    let object_file_downloads = fixture.store.object_file_download_log();
     assert_eq!(
         object_file_downloads.len(),
         fixture.snapshot.num_partitions + 1
     );
     assert_eq!(
-        object_file_downloads.first(),
-        object_file_downloads.last(),
-        "the failed file must be downloaded again after all the others"
+        object_file_downloads[0], object_file_downloads[1],
+        "the failed file must be downloaded again before any other file"
     );
 }
 
-/// A download that also fails the second time ends the restore.
+/// A download that keeps failing ends the restore once its attempts and the
+/// pauses between them used up the retry timeout. With one download at a
+/// time, no other object file is tried meanwhile.
 #[tokio::test]
-async fn a_download_that_fails_twice_ends_the_restore() {
-    let mut fixture = RestoreFixture::new(|store| store.with_transient_failures(0, 2), 1)
+async fn a_download_that_keeps_failing_ends_the_restore_when_its_retry_time_is_used_up() {
+    let mut fixture = RestoreFixture::new(|store| store.with_transient_failures(0, usize::MAX), 1)
         .await
         .unwrap();
     fixture.reader = fixture
         .reader
         .clone()
-        .with_download_retry_timeout(Duration::ZERO);
+        .with_download_retry_timeout(Duration::from_millis(50))
+        .with_download_retry_pauses(TEST_RETRY_PAUSE);
     let restore_target = fixture.restore_target(InsertHook::None);
     let error = tokio::time::timeout(WAIT_LIMIT, fixture.read(&restore_target))
         .await
-        .expect("the restore must end after a download failed twice")
-        .expect_err("a download that fails twice ends the restore with an error");
+        .expect("the restore must end after the retries of a download ran out")
+        .expect_err("a download that keeps failing ends the restore with an error");
     let message = format!("{error:#}");
     assert!(
-        message.contains("Failed to download object file")
-            && message.contains("connection reset by the test"),
+        message.contains("Failed to download") && message.contains("connection reset by the test"),
         "unexpected error: {message}"
     );
-    let first_path = fixture
-        .store
-        .download_log()
-        .into_iter()
-        .find(|path| path.ends_with(".obj"))
-        .unwrap();
-    assert_eq!(fixture.store.num_downloads_of(&first_path), 2);
+    let object_file_downloads = fixture.store.object_file_download_log();
+    assert!(
+        object_file_downloads.len() >= 2,
+        "{object_file_downloads:?}"
+    );
+    assert!(
+        object_file_downloads
+            .iter()
+            .all(|path| *path == object_file_downloads[0]),
+        "no other object file may be tried: {object_file_downloads:?}"
+    );
 }
 
-/// When as many object files as the parallel downloads fail in a row, the
-/// restore ends instead of trying every remaining file.
+/// When every object file download fails, the restore ends once the first
+/// file used up its retry time, and no more object files are tried than
+/// downloads run at once.
 #[tokio::test]
 async fn downloads_that_keep_failing_end_the_restore() {
     const NUM_PARALLEL_DOWNLOADS: usize = 3;
@@ -3607,7 +3612,8 @@ async fn downloads_that_keep_failing_end_the_restore() {
     fixture.reader = fixture
         .reader
         .clone()
-        .with_download_retry_timeout(Duration::ZERO);
+        .with_download_retry_timeout(Duration::from_millis(50))
+        .with_download_retry_pauses(TEST_RETRY_PAUSE);
     let restore_target = fixture.restore_target(InsertHook::None);
     let error = tokio::time::timeout(WAIT_LIMIT, fixture.read(&restore_target))
         .await
@@ -3615,30 +3621,33 @@ async fn downloads_that_keep_failing_end_the_restore() {
         .expect_err("downloads that keep failing end the restore with an error");
     let message = format!("{error:#}");
     assert!(
-        message.contains("the downloads of 3 files in a row failed"),
+        message.contains("connection reset by the test"),
         "unexpected error: {message}"
     );
+    let attempted_files: BTreeSet<String> = fixture
+        .store
+        .object_file_download_log()
+        .into_iter()
+        .collect();
     assert!(
-        fixture.store.num_object_file_downloads() < fixture.snapshot.num_partitions,
-        "{} downloads for {} partitions",
-        fixture.store.num_object_file_downloads(),
-        fixture.snapshot.num_partitions
+        attempted_files.len() <= NUM_PARALLEL_DOWNLOADS,
+        "{attempted_files:?}"
     );
 }
 
-/// When the server throttles, the limit of parallel downloads that all
-/// downloads share bounds the downloads that run at the server. The store
-/// throttles an object file download that would make more than two run at
-/// once. Of the first four downloads, two wait at the gate, the third is
-/// throttled and halves the limit, and the fourth must wait for a slot. From
-/// the throttled answer on, no download starts while two others run. The test
-/// runs on one thread, so the limit goes down in the same poll as that answer,
-/// before another download can start.
+/// When the server throttles, the number of parallel downloads bounds the
+/// downloads that run at the server. The store throttles an object file
+/// download that would make more than two run at once. Of the first three
+/// downloads, two wait at the gate, and the third is throttled and lowers the
+/// number of parallel downloads from three to one. The throttled file waits
+/// for its next attempt, and the running and waiting files together reach the
+/// maximum of three, so no file starts until the gate opens. From the
+/// throttled answer on, no download starts while another runs.
 #[tokio::test]
 async fn after_a_throttled_download_no_more_downloads_run_at_once_than_the_reduced_limit() {
-    const NUM_PARALLEL_DOWNLOADS: usize = 4;
+    const NUM_PARALLEL_DOWNLOADS: usize = 3;
     const MAX_DOWNLOADS_AT_THE_SERVER: usize = 2;
-    const REDUCED_LIMIT: usize = NUM_PARALLEL_DOWNLOADS / 2;
+    const REDUCED_LIMIT: usize = 1;
     let log_dir = iota_common::tempdir();
     let log_path = log_dir.path().join("log");
     let _log_guard = capture_default_tool_logs(&log_path).unwrap();
@@ -3662,7 +3671,7 @@ async fn after_a_throttled_download_no_more_downloads_run_at_once_than_the_reduc
     fixture.reader = fixture
         .reader
         .clone()
-        .with_download_retry_timeout(Duration::ZERO);
+        .with_download_retry_pauses(TEST_RETRY_PAUSE);
     let store = fixture.store.clone();
     let restore_target = fixture.restore_target(InsertHook::None);
     let (result, ()) = tokio::join!(fixture.read(&restore_target), async {
@@ -3684,17 +3693,16 @@ async fn after_a_throttled_download_no_more_downloads_run_at_once_than_the_reduc
     fixture.assert_restored().unwrap();
     let logs = fs::read_to_string(&log_path).unwrap();
     assert!(
-        logs.contains("Parallel downloads reduced from 4 to 2"),
+        logs.contains("Parallel downloads reduced from 3 to 1"),
         "{logs}"
     );
 }
 
-/// A successful download starts the count of files that failed in a row
-/// again. With one download at a time, two failed files in a row end the
-/// restore. Here the first and the third file fail once, and the second file
-/// succeeds between them, so the restore goes on. One download at a time also
-/// makes the downloads end in the order they start. `iota-tool` shows the
-/// operator, without `--verbose`, that each failed file is tried again.
+/// Failed downloads of different files, with successful ones between them,
+/// do not end the restore: each failed file is retried after a pause. With one
+/// download at a time, the first file fails once and is retried, and so is
+/// the second. `iota-tool` shows the operator, without `--verbose`, each
+/// failed attempt and that the file is tried again.
 #[tokio::test]
 async fn downloads_that_fail_with_successes_between_them_do_not_end_the_restore() {
     let log_dir = iota_common::tempdir();
@@ -3713,40 +3721,30 @@ async fn downloads_that_fail_with_successes_between_them_do_not_end_the_restore(
     fixture.reader = fixture
         .reader
         .clone()
-        .with_download_retry_timeout(Duration::ZERO);
+        .with_download_retry_pauses(TEST_RETRY_PAUSE);
     let restore_target = fixture.restore_target(InsertHook::None);
     fixture.read(&restore_target).await.unwrap();
     fixture.assert_restored().unwrap();
 
     let failed_files = fixture.store.transiently_failing_paths();
     let downloads = fixture.store.object_file_download_log();
-    let num_partitions = fixture.snapshot.num_partitions;
-    assert_eq!(downloads.len(), num_partitions + 2, "{downloads:?}");
+    assert_eq!(failed_files.len(), 2, "{failed_files:?}");
     assert_eq!(
-        BTreeSet::from([downloads[0].clone(), downloads[2].clone()]),
-        failed_files,
-        "the first and the third download must fail: {downloads:?}"
-    );
-    assert_eq!(
-        downloads[num_partitions..]
-            .iter()
-            .cloned()
-            .collect::<BTreeSet<_>>(),
-        failed_files,
-        "the failed files must be downloaded again after all the others: {downloads:?}"
+        downloads.len(),
+        fixture.snapshot.num_partitions + 2,
+        "{downloads:?}"
     );
     let logs = fs::read_to_string(&log_path).unwrap();
     for failed_file in &failed_files {
-        let line_start =
-            format!("Download of {failed_file} failed, it is tried again after the other files");
-        assert_eq!(logs.matches(&line_start).count(), 1, "{line_start}: {logs}");
-        let retries_ran_out = format!("Download of {failed_file} failed, its retries ran out");
         assert_eq!(
-            logs.matches(&retries_ran_out).count(),
-            1,
-            "{retries_ran_out}: {logs}"
+            fixture.store.num_downloads_of(failed_file),
+            2,
+            "{failed_file}: {downloads:?}"
         );
+        let line_start = format!("Download of {failed_file} failed, next attempt in");
+        assert_eq!(logs.matches(&line_start).count(), 1, "{line_start}: {logs}");
     }
+    assert!(!logs.contains("its retries ran out"), "{logs}");
 }
 
 /// The `.ref` files that a read left in `restore_dir`.
