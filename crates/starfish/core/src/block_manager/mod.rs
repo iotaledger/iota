@@ -587,6 +587,7 @@ mod tests {
 
     use parking_lot::RwLock;
     use rand::{SeedableRng, prelude::StdRng, seq::SliceRandom};
+    use rstest::rstest;
     use starfish_config::AuthorityIndex;
 
     use crate::{
@@ -1092,154 +1093,56 @@ mod tests {
         assert_eq!(block_manager.last_gc_floor_applied, gc_floor);
     }
 
-    /// Hostname of an arbitrary committee member, for the metric's peer label.
-    fn test_peer_hostname(context: &Context) -> String {
-        context
-            .committee
-            .authority(AuthorityIndex::new_for_test(1))
-            .hostname
-            .clone()
-    }
-
-    /// Headers from a far-future-bounded source whose rounds are far above the
-    /// accepted frontier are all dropped, and each one is counted, so a
-    /// Byzantine peer streaming far-future rounds cannot grow the suspender
-    /// without bound.
+    /// A source subject to the far-future bound keeps a header at the ceiling
+    /// and drops every header above it, counting each one, so a Byzantine peer
+    /// streaming far-future rounds cannot grow the suspender without bound.
+    /// The commit syncer, which catches a node up past the bound, keeps all.
+    #[rstest]
+    #[case::block_bundle_stream(DataSource::BlockBundleStream, 1)]
+    #[case::block_streaming(DataSource::BlockStreaming, 1)]
+    #[case::header_synchronizer_requested(DataSource::HeaderSynchronizerRequested, 1)]
+    #[case::header_synchronizer_additional(DataSource::HeaderSynchronizerAdditional, 1)]
+    #[case::commit_syncer(DataSource::CommitSyncer, 4)]
     #[tokio::test]
-    async fn drops_far_future_headers() {
+    async fn drop_far_future_keeps_headers_up_to_the_ceiling(
+        #[case] source: DataSource,
+        #[case] kept_count: usize,
+    ) {
         use gc_eviction_helpers::*;
 
         let (context, _) = Context::new_for_test(4);
         let context = Arc::new(context);
         let store = Arc::new(MemStore::new());
         let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let peer_hostname = test_peer_hostname(&context);
-
-        // Frontier starts at genesis round 0, so the acceptance ceiling is
-        // `dag_state_cached_rounds + peer_round_ahead_margin`; rounds past it
-        // are dropped. Feed several at once so the metric counts each dropped
-        // header, not one per call (e.g. one per bundle).
-        let far_round = context.parameters.far_future_round_ceiling(0) + 1;
-        let far_headers = vec![
-            header(far_round, 1, vec![block_ref(far_round - 1, 0)]),
-            header(far_round + 1, 2, vec![block_ref(far_round, 0)]),
-            header(far_round + 2, 3, vec![block_ref(far_round + 1, 0)]),
-        ];
+        let peer_hostname = context.authority_hostname(AuthorityIndex::new_for_test(1));
+        // The frontier is at genesis, so the ceiling is
+        // `dag_state_cached_rounds + peer_round_ahead_margin`. One header is
+        // at the ceiling and three are above it.
+        let ceiling = context.parameters.far_future_round_ceiling(0);
+        let headers: Vec<_> = (ceiling..=ceiling + 3)
+            .map(|round| header(round, 1, vec![]))
+            .collect();
 
         let kept = drop_far_future(
             &context,
             &dag_state,
-            far_headers,
-            DataSource::BlockBundleStream,
-            &peer_hostname,
+            headers.clone(),
+            source,
+            peer_hostname,
             |h| h.round(),
         );
 
-        assert!(kept.is_empty(), "far-future headers must all be dropped");
+        assert_eq!(kept, headers[..kept_count]);
         assert_eq!(
             context
                 .metrics
                 .node_metrics
                 .dropped_far_future_headers_total
-                .with_label_values(&[DataSource::BlockBundleStream.as_str(), &peer_hostname])
+                .with_label_values(&[source.as_str(), peer_hostname])
                 .get(),
-            3,
+            (headers.len() - kept_count) as u64,
             "every dropped header is counted, not one per call"
         );
-    }
-
-    /// The future-round bound exempts certified/local sources: a far-ahead
-    /// header from the commit syncer (which catches a node up past the bound)
-    /// passes through untouched.
-    #[tokio::test]
-    async fn far_future_bound_exempts_commit_sync() {
-        use gc_eviction_helpers::*;
-
-        let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let peer_hostname = test_peer_hostname(&context);
-
-        let far_round = context.parameters.far_future_round_ceiling(0) + 1;
-        let far_header = header(far_round, 1, vec![block_ref(far_round - 1, 0)]);
-        let far_ref = far_header.reference();
-
-        let kept = drop_far_future(
-            &context,
-            &dag_state,
-            vec![far_header],
-            DataSource::CommitSyncer,
-            &peer_hostname,
-            |h| h.round(),
-        );
-
-        assert_eq!(
-            kept.iter().map(|h| h.reference()).collect::<Vec<_>>(),
-            vec![far_ref],
-            "commit-sync headers must not be subject to the future-round bound"
-        );
-        assert_eq!(
-            context
-                .metrics
-                .node_metrics
-                .dropped_far_future_headers_total
-                .with_label_values(&[DataSource::CommitSyncer.as_str(), &peer_hostname])
-                .get(),
-            0
-        );
-    }
-
-    /// A header exactly at the ceiling is retained, one round past it is
-    /// dropped, and the bound applies to every far-future-bounded source.
-    #[tokio::test]
-    async fn far_future_bound_ceiling_and_sources() {
-        use gc_eviction_helpers::*;
-
-        let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let peer_hostname = test_peer_hostname(&context);
-        let ceiling = context.parameters.far_future_round_ceiling(0);
-
-        let at_ceiling = header(ceiling, 1, vec![block_ref(ceiling - 1, 0)]);
-        let at_ceiling_ref = at_ceiling.reference();
-        let kept = drop_far_future(
-            &context,
-            &dag_state,
-            vec![at_ceiling],
-            DataSource::BlockBundleStream,
-            &peer_hostname,
-            |h| h.round(),
-        );
-        assert_eq!(
-            kept.iter().map(|h| h.reference()).collect::<Vec<_>>(),
-            vec![at_ceiling_ref],
-            "a header exactly at the ceiling must be retained, not dropped"
-        );
-
-        for source in [
-            DataSource::BlockBundleStream,
-            DataSource::BlockStreaming,
-            DataSource::HeaderSynchronizerRequested,
-            DataSource::HeaderSynchronizerAdditional,
-        ] {
-            let far = header(ceiling + 1, 1, vec![block_ref(ceiling, 0)]);
-            let kept = drop_far_future(
-                &context,
-                &dag_state,
-                vec![far],
-                source,
-                &peer_hostname,
-                |h| h.round(),
-            );
-            assert!(
-                kept.is_empty(),
-                "{} far-future header must be dropped",
-                source.as_str()
-            );
-        }
     }
 
     /// A full block whose own round is at or below the GC floor must not be
@@ -1374,7 +1277,7 @@ mod tests {
     /// Round 3 children arrive as headers or full blocks in the batch where GC releases their
     /// suspended round 2 parents. The batch should store both rounds of headers and all
     /// received transactions, leaving nothing suspended or missing.
-    #[rstest::rstest]
+    #[rstest]
     #[case::child_headers(false)]
     #[case::full_child_blocks(true)]
     #[tokio::test]
