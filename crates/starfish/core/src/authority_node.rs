@@ -1310,11 +1310,21 @@ pub(crate) mod tests {
         (authority, receiver, consensus_consumer_monitor)
     }
 
-    const FAST_SYNC_AUTHORITIES: usize = 7;
-    const COMMIT_GAP_THRESHOLD: u32 = 50;
-    const CATCH_UP_THRESHOLD: u32 = 50;
-    const SECOND_RECOVERY_THRESHOLD: u32 = 200;
-    const STABLE_WORK_DURATION: Duration = Duration::from_secs(30);
+    /// Parameters of every authority in the fast-sync tests.
+    fn fast_sync_parameters(db_dir: &TempDir) -> Parameters {
+        Parameters {
+            db_path: db_dir.path().to_path_buf(),
+            dag_state_cached_rounds: 5,
+            commit_sync_parallel_fetches: 2,
+            commit_sync_batch_size: 10,
+            commit_sync_gap_threshold: 50,
+            fast_commit_sync_batch_size: 20,
+            enable_fast_commit_syncer: true,
+            sync_last_known_own_block_timeout: Duration::from_millis(2_000),
+            enable_peer_responsiveness_ranking: false,
+            ..Default::default()
+        }
+    }
 
     /// Authorities running with the fast commit syncer, and the commits they
     /// output while one of them catches up.
@@ -1325,35 +1335,39 @@ pub(crate) mod tests {
         temp_dirs: Vec<TempDir>,
         /// `None` while the authority is stopped.
         authorities: Vec<Option<ConsensusAuthority>>,
-        boot_counters: [u64; FAST_SYNC_AUTHORITIES],
+        boot_counters: Vec<u64>,
         consumer_monitors: Vec<Arc<CommitConsumerMonitor>>,
         output_receivers: Vec<UnboundedReceiver<CommittedSubDag>>,
         authority_commits: Vec<HashMap<CommitIndex, (CommitDigest, BlockRef)>>,
-        last_committed_index: [CommitIndex; FAST_SYNC_AUTHORITIES],
-        last_round_committed_blocks: [Round; FAST_SYNC_AUTHORITIES],
+        last_committed_index: Vec<CommitIndex>,
+        last_round_committed_blocks: Vec<Round>,
     }
 
     impl FastSyncFixture {
-        async fn start() -> Self {
+        const CATCH_UP_THRESHOLD: u32 = 50;
+        const SECOND_RECOVERY_THRESHOLD: u32 = 200;
+        const STABLE_WORK_DURATION: Duration = Duration::from_secs(30);
+
+        async fn start(num_authorities: usize) -> Self {
             let db_registry = Registry::new();
             DBMetrics::init(&db_registry);
-            let (committee, keypairs) = local_committee_and_keys(0, vec![1; FAST_SYNC_AUTHORITIES]);
+            let (committee, keypairs) = local_committee_and_keys(0, vec![1; num_authorities]);
             let mut fixture = Self {
                 committee,
                 keypairs,
                 protocol_config: ProtocolConfig::get_for_max_version_UNSAFE(),
-                temp_dirs: (0..FAST_SYNC_AUTHORITIES)
+                temp_dirs: (0..num_authorities)
                     .map(|_| TempDir::new().unwrap())
                     .collect(),
-                authorities: Vec::with_capacity(FAST_SYNC_AUTHORITIES),
-                boot_counters: [0; FAST_SYNC_AUTHORITIES],
-                consumer_monitors: Vec::with_capacity(FAST_SYNC_AUTHORITIES),
-                output_receivers: Vec::with_capacity(FAST_SYNC_AUTHORITIES),
-                authority_commits: vec![HashMap::new(); FAST_SYNC_AUTHORITIES],
-                last_committed_index: [0; FAST_SYNC_AUTHORITIES],
-                last_round_committed_blocks: [0; FAST_SYNC_AUTHORITIES],
+                authorities: Vec::with_capacity(num_authorities),
+                boot_counters: vec![0; num_authorities],
+                consumer_monitors: Vec::with_capacity(num_authorities),
+                output_receivers: Vec::with_capacity(num_authorities),
+                authority_commits: vec![HashMap::new(); num_authorities],
+                last_committed_index: vec![0; num_authorities],
+                last_round_committed_blocks: vec![0; num_authorities],
             };
-            for index in 0..FAST_SYNC_AUTHORITIES {
+            for index in 0..num_authorities {
                 let (authority, receiver, monitor) = fixture.start_authority(index, 0).await;
                 fixture.authorities.push(Some(authority));
                 fixture.output_receivers.push(receiver);
@@ -1371,18 +1385,6 @@ pub(crate) mod tests {
             UnboundedReceiver<CommittedSubDag>,
             Arc<CommitConsumerMonitor>,
         ) {
-            let parameters = Parameters {
-                db_path: self.temp_dirs[index].path().to_path_buf(),
-                dag_state_cached_rounds: 5,
-                commit_sync_parallel_fetches: 2,
-                commit_sync_batch_size: 10,
-                commit_sync_gap_threshold: COMMIT_GAP_THRESHOLD,
-                fast_commit_sync_batch_size: 20,
-                enable_fast_commit_syncer: true,
-                sync_last_known_own_block_timeout: Duration::from_millis(2_000),
-                enable_peer_responsiveness_ranking: false,
-                ..Default::default()
-            };
             let started = make_authority_with_params(
                 self.committee.to_authority_index(index).unwrap(),
                 &self.temp_dirs[index],
@@ -1390,7 +1392,7 @@ pub(crate) mod tests {
                 self.keypairs.clone(),
                 self.boot_counters[index],
                 self.protocol_config.clone(),
-                parameters,
+                fast_sync_parameters(&self.temp_dirs[index]),
                 last_processed_commit_index,
             )
             .await;
@@ -1401,7 +1403,7 @@ pub(crate) mod tests {
         /// Consumes the output of every running authority for `duration`.
         async fn drain_for(&mut self, duration: Duration) {
             let start_time = Instant::now();
-            let mut committed_index = [0; FAST_SYNC_AUTHORITIES];
+            let mut committed_index = vec![0; self.authorities.len()];
             while start_time.elapsed() < duration {
                 for (index, receiver) in self.output_receivers.iter_mut().enumerate() {
                     if self.authorities[index].is_none() {
@@ -1436,9 +1438,9 @@ pub(crate) mod tests {
 
         /// Records the commits every authority outputs until a committed
         /// block of the authority at `index` is above the round recorded for
-        /// it on entry and within `CATCH_UP_THRESHOLD` rounds of the highest
-        /// recorded round, or until `max_wait` passes. Rounds are recorded
-        /// only here, not by `drain_for`.
+        /// it on entry and within `Self::CATCH_UP_THRESHOLD` rounds of the
+        /// highest recorded round, or until `max_wait` passes. Rounds are
+        /// recorded only here, not by `drain_for`.
         async fn wait_until_caught_up(&mut self, index: usize, max_wait: Duration) {
             let round_before = self.last_round_committed_blocks[index];
             let start_time = Instant::now();
@@ -1480,7 +1482,7 @@ pub(crate) mod tests {
 
                 let round = self.last_round_committed_blocks[index];
                 if round > round_before
-                    && round + CATCH_UP_THRESHOLD >= self.highest_committed_round()
+                    && round + Self::CATCH_UP_THRESHOLD >= self.highest_committed_round()
                 {
                     break;
                 }
@@ -1634,12 +1636,12 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn test_fast_commit_syncer_on_restart() {
         telemetry_subscribers::init_for_testing();
-        let mut nodes = FastSyncFixture::start().await;
-        nodes.drain_for(STABLE_WORK_DURATION).await;
+        let mut nodes = FastSyncFixture::start(7).await;
+        nodes.drain_for(FastSyncFixture::STABLE_WORK_DURATION).await;
 
         // First stop and restart of authority 0
         nodes.stop(0).await;
-        nodes.drain_for(STABLE_WORK_DURATION).await;
+        nodes.drain_for(FastSyncFixture::STABLE_WORK_DURATION).await;
         nodes.restart(0).await;
         nodes
             .wait_until_caught_up(0, Duration::from_secs(120))
@@ -1649,15 +1651,15 @@ pub(crate) mod tests {
             "Authority should have created blocks after first fast sync"
         );
         assert!(
-            nodes.highest_committed_round_of(0) + CATCH_UP_THRESHOLD
+            nodes.highest_committed_round_of(0) + FastSyncFixture::CATCH_UP_THRESHOLD
                 >= nodes.highest_committed_round(),
             "Authority should be caught up after first fast sync"
         );
-        nodes.drain_for(STABLE_WORK_DURATION).await;
+        nodes.drain_for(FastSyncFixture::STABLE_WORK_DURATION).await;
 
         // Second stop and restart of authority 0
         nodes.stop(0).await;
-        nodes.drain_for(STABLE_WORK_DURATION).await;
+        nodes.drain_for(FastSyncFixture::STABLE_WORK_DURATION).await;
         nodes.restart(0).await;
         let round_before_second_sync = nodes.highest_committed_round_of(0);
         nodes
@@ -1670,7 +1672,7 @@ pub(crate) mod tests {
             "Authority should have created new blocks after second fast sync"
         );
         assert!(
-            nodes.highest_committed_round_of(0) + SECOND_RECOVERY_THRESHOLD
+            nodes.highest_committed_round_of(0) + FastSyncFixture::SECOND_RECOVERY_THRESHOLD
                 >= nodes.highest_committed_round(),
             "Authority should be caught up after second fast sync"
         );
@@ -1681,12 +1683,12 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn test_fast_commit_syncer_fail_on_unfinished_fast_sync_restart() {
         telemetry_subscribers::init_for_testing();
-        let mut nodes = FastSyncFixture::start().await;
-        nodes.drain_for(STABLE_WORK_DURATION).await;
+        let mut nodes = FastSyncFixture::start(7).await;
+        nodes.drain_for(FastSyncFixture::STABLE_WORK_DURATION).await;
 
         // First stop and restart of authority 0
         nodes.stop(0).await;
-        nodes.drain_for(STABLE_WORK_DURATION).await;
+        nodes.drain_for(FastSyncFixture::STABLE_WORK_DURATION).await;
         nodes.restart(0).await;
         // Wait only 500ms for the fast sync to start up and not let it finish
         nodes
@@ -1695,7 +1697,7 @@ pub(crate) mod tests {
 
         // Second stop and restart of authority 0
         nodes.stop(0).await;
-        nodes.drain_for(STABLE_WORK_DURATION).await;
+        nodes.drain_for(FastSyncFixture::STABLE_WORK_DURATION).await;
         nodes.restart(0).await;
         let round_before_second_sync = nodes.highest_committed_round_of(0);
         nodes
@@ -1708,7 +1710,7 @@ pub(crate) mod tests {
             "Authority should have created new blocks after second fast sync"
         );
         assert!(
-            nodes.highest_committed_round_of(0) + SECOND_RECOVERY_THRESHOLD
+            nodes.highest_committed_round_of(0) + FastSyncFixture::SECOND_RECOVERY_THRESHOLD
                 >= nodes.highest_committed_round(),
             "Authority should be caught up after second fast sync"
         );
