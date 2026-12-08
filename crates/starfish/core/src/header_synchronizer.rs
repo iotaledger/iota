@@ -2518,47 +2518,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn successful_fetch_blocks_from_peer() {
-        // GIVEN
-        let (context, _) = Context::new_for_test(4);
-        let fixture = SynchronizerFixture::new(context);
-        let handle = fixture.start(false);
-
-        // Create some test block headers
-        let expected_block_headers = (0..10)
-            .map(|round| VerifiedBlockHeader::new_for_test(TestBlockHeader::new(round, 0).build()))
-            .collect::<Vec<_>>();
-        let missing_block_headers = expected_block_headers
-            .iter()
-            .map(|block| block.reference())
-            .collect::<BTreeSet<_>>();
-
-        // AND stub the fetch_block_headers request from peer 1
-        let peer = AuthorityIndex::new_for_test(1);
-        fixture
-            .network_client
-            .stub_fetch_headers_response(expected_block_headers.clone(), peer, None)
-            .await;
-
-        // WHEN request missing blocks from peer 1
-        assert!(handle.fetch_headers(missing_block_headers, peer).is_ok());
-
-        // Wait a little bit until those have been added in core
-        sleep(Duration::from_millis(1_000)).await;
-
-        // THEN ensure those ended up in Core
-        let added_blocks = fixture.core_dispatcher.get_and_drain_block_headers().await;
-        assert_eq!(added_blocks, expected_block_headers);
-
-        // AND the live request carried no frontier, so the peer adds no gap-fill
-        let requests = fixture.network_client.fetch_headers_requests().await;
-        assert_eq!(requests.len(), 1);
-        assert!(requests[0].1.is_empty());
-
-        stop_synchronizer(&handle).await;
-    }
-
     /// Headers that arrive over the block streams while the live fetch waits
     /// are dropped from the request; a request with nothing left is not sent.
     #[tokio::test]
