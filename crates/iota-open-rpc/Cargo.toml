@@ -18,7 +18,7 @@ versions = "4.1.0"
 [dev-dependencies]
 # external dependencies
 bcs.workspace = true
-pretty_assertions.workspace = true
+pretty_assertions = "1.4.0"
 rand.workspace = true
 
 # internal dependencies

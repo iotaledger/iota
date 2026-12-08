@@ -393,7 +393,6 @@ passkey-authenticator = "0.4.0"
 passkey-client = "0.4.0"
 passkey-types = "0.4.0"
 pin-project-lite = "0.2.15"
-pretty_assertions = { version = "1.4.0" }
 proc-macro2 = "1.0.95"
 proptest = "1.6.0"
 prost = "0.14"
