@@ -1509,42 +1509,14 @@ mod tests {
 
     /// A header the cap dropped is still accepted when it arrives from an
     /// exempt source: as a requested ref via the header synchronizer, or from
-    /// certified catch-up.
+    /// certified catch-up. Fetch-response gap-fill headers run under their own
+    /// source and are subject to the cap.
+    #[rstest]
+    #[case::header_synchronizer_requested(DataSource::HeaderSynchronizerRequested, true)]
+    #[case::commit_syncer(DataSource::CommitSyncer, true)]
+    #[case::header_synchronizer_additional(DataSource::HeaderSynchronizerAdditional, false)]
     #[tokio::test]
-    async fn slot_cap_exempts_requested_and_certified_sources() {
-        use gc_eviction_helpers::*;
-
-        for exempt_source in [
-            DataSource::HeaderSynchronizerRequested,
-            DataSource::CommitSyncer,
-        ] {
-            let (context, _) = Context::new_for_test(4);
-            let context = Arc::new(context);
-            let store = Arc::new(MemStore::new());
-            let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-            let mut block_manager = BlockManager::new(context, dag_state);
-
-            let missing_ancestor = block_ref(30, 0);
-            let first = header(50, 1, vec![missing_ancestor]);
-            let equivocation = header(50, 1, vec![missing_ancestor, block_ref(30, 2)]);
-
-            block_manager.try_accept_block_headers(vec![first], DataSource::BlockBundleStream);
-            let (_, _) =
-                block_manager.try_accept_block_headers(vec![equivocation.clone()], exempt_source);
-            assert!(
-                block_manager
-                    .suspended_blocks_refs()
-                    .contains(&equivocation.reference()),
-                "{} must bypass the slot cap",
-                exempt_source.as_str()
-            );
-        }
-    }
-
-    /// Fetch-response gap-fill headers run under their own source and are
-    /// subject to the cap, unlike the requested refs.
-    #[tokio::test]
-    async fn slot_cap_applies_to_header_synchronizer_additional() {
+    async fn slot_cap_applies_by_source(#[case] source: DataSource, #[case] admitted: bool) {
         use gc_eviction_helpers::*;
 
         let (context, _) = Context::new_for_test(4);
@@ -1558,15 +1530,12 @@ mod tests {
         let equivocation = header(50, 1, vec![missing_ancestor, block_ref(30, 2)]);
 
         block_manager.try_accept_block_headers(vec![first], DataSource::BlockBundleStream);
-        block_manager.try_accept_block_headers(
-            vec![equivocation.clone()],
-            DataSource::HeaderSynchronizerAdditional,
-        );
-        assert!(
-            !block_manager
+        block_manager.try_accept_block_headers(vec![equivocation.clone()], source);
+        assert_eq!(
+            block_manager
                 .suspended_blocks_refs()
                 .contains(&equivocation.reference()),
-            "gap-fill extras must be subject to the slot cap"
+            admitted
         );
     }
 }
