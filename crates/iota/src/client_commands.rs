@@ -1334,7 +1334,7 @@ impl IotaClientCommands {
                 let client = context.get_grpc_client().await?;
                 let proto_object = client
                     .objects([id])
-                    .read_mask([ObjectField::BCS, ObjectField::JSON])
+                    .read_mask([ObjectField::BCS, ObjectField::JSON, ObjectField::DISPLAY])
                     .await?
                     .into_inner()
                     .into_iter()
@@ -1342,10 +1342,14 @@ impl IotaClientCommands {
                     .ok_or_else(|| anyhow!("object {id} not found"))??;
                 let object = proto_object.object()?;
                 if !bcs {
-                    // The node renders the Move contents from its index, so the
-                    // parsed content is shown without decoding the type layout
-                    // client-side.
-                    IotaClientCommandResult::Object(object, proto_object.json().ok())
+                    // The node renders the Move contents and Display from its
+                    // index, so the parsed content and display are shown without
+                    // decoding the type layout client-side.
+                    let display = proto_object
+                        .display()
+                        .ok()
+                        .map(crate::object_response::display_response_from_proto);
+                    IotaClientCommandResult::Object(object, proto_object.json().ok(), display)
                 } else {
                     IotaClientCommandResult::RawObject(object)
                 }
@@ -2596,7 +2600,7 @@ impl Display for IotaClientCommandResult {
 
                 write!(f, "{table}")?
             }
-            IotaClientCommandResult::Object(object, content) => {
+            IotaClientCommandResult::Object(object, content, _display) => {
                 let mut object = ObjectOutput::from(object);
                 object.content = content.clone();
                 let json_obj = json!(&object);
@@ -2856,10 +2860,18 @@ impl Debug for IotaClientCommandResult {
                     .collect::<Vec<_>>();
                 Ok(serde_json::to_string_pretty(&gas_coins)?)
             }
-            IotaClientCommandResult::Object(object, content) => {
-                let mut output = ObjectOutput::from(object);
-                output.content = content.clone();
-                Ok(serde_json::to_string_pretty(&output)?)
+            IotaClientCommandResult::Object(object, content, display) => {
+                let data = crate::object_response::object_data_for_json(object, content, display);
+                Ok(serde_json::to_string_pretty(&data)?)
+            }
+            IotaClientCommandResult::Objects(objects) => {
+                let responses = objects
+                    .iter()
+                    .map(|object| {
+                        crate::object_response::object_response_for_json(object, &None, &None)
+                    })
+                    .collect::<Vec<_>>();
+                Ok(serde_json::to_string_pretty(&responses)?)
             }
             IotaClientCommandResult::RawObject(object) => {
                 Ok(serde_json::to_string_pretty(&object)?)
@@ -2874,7 +2886,7 @@ impl IotaClientCommandResult {
     pub fn objects_response(&self) -> Option<Vec<iota_sdk_types::Object>> {
         use IotaClientCommandResult::*;
         match self {
-            Object(o, _) | RawObject(o) => Some(vec![o.clone()]),
+            Object(o, _, _) | RawObject(o) => Some(vec![o.clone()]),
             Objects(o) => Some(o.clone()),
             _ => None,
         }
@@ -3322,7 +3334,11 @@ pub enum IotaClientCommandResult {
     NewAddress(NewAddressOutput),
     NewEnv(IotaEnv),
     NoOutput,
-    Object(iota_sdk_types::Object, Option<serde_json::Value>),
+    Object(
+        iota_sdk_types::Object,
+        Option<serde_json::Value>,
+        Option<iota_json_rpc_types::DisplayFieldsResponse>,
+    ),
     Objects(Vec<iota_sdk_types::Object>),
     RawObject(iota_sdk_types::Object),
     RemoveAddress(Address),
