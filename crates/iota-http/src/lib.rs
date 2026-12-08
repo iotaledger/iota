@@ -2213,6 +2213,7 @@ mod tests {
         let handle = Builder::new().serve(("localhost", 0), app).unwrap();
         let url = format!("http://{}", handle.local_addr());
 
+        let _ = rustls::crypto::ring::default_provider().install_default();
         // Plain HTTP is served as HTTP/1, where the handler runs in the connection
         // task itself, so its panic is the one the accept loop observes.
         assert!(
