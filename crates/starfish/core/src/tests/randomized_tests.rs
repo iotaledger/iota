@@ -44,11 +44,11 @@ const EQUIVOCATION_SETTINGS: [(u64, u64); 6] = [
 /// Should result in a direct commit for every round.
 #[tokio::test]
 async fn test_randomized_dag_all_direct_commit() {
-    let mut random_test_setup = random_test_setup();
+    let mut rng = seeded_rng();
 
     for _ in 0..NUM_RUNS {
-        let seed = random_test_setup.seeded_rng.random_range(0..10000);
-        let num_authorities = random_test_setup.seeded_rng.random_range(4..10);
+        let seed = rng.random_range(0..10000);
+        let num_authorities = rng.random_range(4..10);
         let mut authority = authority_setup(num_authorities, 0);
 
         let include_leader_percentage = 100;
@@ -111,11 +111,11 @@ async fn test_randomized_dag_all_direct_commit() {
 /// somewhere early in the sequence.
 #[tokio::test]
 async fn test_randomized_dag_and_decision_sequence() {
-    let mut random_test_setup = random_test_setup();
+    let mut rng = seeded_rng();
 
     for _ in 0..NUM_RUNS {
-        let seed = random_test_setup.seeded_rng.random_range(0..10000);
-        let num_authorities = random_test_setup.seeded_rng.random_range(4..10);
+        let seed = rng.random_range(0..10000);
+        let num_authorities = rng.random_range(4..10);
 
         let include_leader_percentage = 50;
         let dag_builder = create_random_dag(
@@ -137,13 +137,13 @@ async fn test_randomized_dag_and_decision_sequence() {
             num_authorities,
             AuthorityIndex::new_for_test(1),
             &dag_builder,
-            &mut random_test_setup.seeded_rng,
+            &mut rng,
         );
         let sequenced_leaders_2 = deliver_in_random_order(
             num_authorities,
             AuthorityIndex::new_for_test(2),
             &dag_builder,
-            &mut random_test_setup.seeded_rng,
+            &mut rng,
         );
 
         // Ensure despite the difference in when blocks were received eventually after
@@ -162,8 +162,7 @@ async fn test_randomized_dag_and_decision_sequence() {
 /// committed.
 #[tokio::test]
 async fn test_randomized_dag_with_equivocations() {
-    let mut random_test_setup = random_test_setup();
-    let rng = &mut random_test_setup.seeded_rng;
+    let rng = &mut seeded_rng();
 
     for run in 0..NUM_EQUIVOCATION_RUNS {
         let seed = rng.random_range(0..10000);
@@ -548,26 +547,14 @@ fn authority_setup(num_authorities: usize, authority_index: u8) -> AuthorityTest
     }
 }
 
-struct RandomTestFixture {
-    seeded_rng: StdRng,
-}
-
-fn random_test_setup() -> RandomTestFixture {
+/// An RNG seeded from `DAG_TEST_SEED`, or from a random seed if it is unset
+/// or not a number. The seed is logged so a failing run can be repeated.
+fn seeded_rng() -> StdRng {
     telemetry_subscribers::init_for_testing();
-    let mut rng = rand::make_rng::<StdRng>();
-    let seed = match env::var("DAG_TEST_SEED") {
-        Ok(seed_str) => {
-            if let Ok(seed) = seed_str.parse::<u64>() {
-                seed
-            } else {
-                tracing::warn!("Invalid DAG_TEST_SEED format. Using random seed.");
-                rng.random_range(0..10000)
-            }
-        }
-        Err(_) => rng.random_range(0..10000),
-    };
+    let seed = env::var("DAG_TEST_SEED")
+        .ok()
+        .and_then(|seed| seed.parse::<u64>().ok())
+        .unwrap_or_else(|| rand::make_rng::<StdRng>().random_range(0..10000));
     tracing::warn!("Using Random Seed: {seed}");
-
-    let seeded_rng = StdRng::seed_from_u64(seed);
-    RandomTestFixture { seeded_rng }
+    StdRng::seed_from_u64(seed)
 }
