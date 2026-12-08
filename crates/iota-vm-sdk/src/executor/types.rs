@@ -12,7 +12,7 @@ use iota_sdk_types::{
     TransactionEffects, TransactionEvents,
 };
 use iota_types::{
-    digests::ChainIdentifier,
+    digests::{ChainIdentifier, get_mainnet_chain_identifier, get_testnet_chain_identifier},
     error::{ExecutionError, IotaError, IotaResult},
     layout_resolver::LayoutResolver,
     object::Object,
@@ -46,26 +46,39 @@ pub struct ChainContext {
     pub epoch_id: u64,
     /// Epoch start timestamp in milliseconds (the VM clock).
     pub epoch_timestamp_ms: u64,
-    /// Which chain this is (`Mainnet` / `Testnet` / `Unknown`), used for
-    /// chain-specific protocol behaviour.
-    pub chain: Chain,
     /// Digest of the chain's genesis checkpoint, which Move reads from the
-    /// `TxContext`. All zeros when not set.
+    /// `TxContext`. Also selects the chain-specific protocol behaviour.
     pub chain_identifier: ChainIdentifier,
 }
 
 impl ChainContext {
     /// Start from the protocol version and chain. The epoch fields default to
     /// `0`; set them with the `with_*` methods.
+    ///
+    /// For [`Chain::Unknown`] the chain identifier is all zeros; set the real
+    /// one with [`with_chain_identifier`](Self::with_chain_identifier).
     pub fn new(protocol_version: ProtocolVersion, chain: Chain) -> Self {
+        let chain_identifier = match chain {
+            Chain::Mainnet => get_mainnet_chain_identifier(),
+            Chain::Testnet => get_testnet_chain_identifier(),
+            Chain::Unknown => ChainIdentifier::default(),
+        };
         Self {
             protocol_version,
             reference_gas_price: 0,
             epoch_id: 0,
             epoch_timestamp_ms: 0,
-            chain,
-            chain_identifier: ChainIdentifier::default(),
+            chain_identifier,
         }
+    }
+
+    /// Set the chain identifier of a chain other than mainnet or testnet. It
+    /// also selects the protocol config, replacing the chain given to
+    /// [`new`](Self::new).
+    #[must_use]
+    pub fn with_chain_identifier(mut self, chain_identifier: ChainIdentifier) -> Self {
+        self.chain_identifier = chain_identifier;
+        self
     }
 
     /// Set the reference gas price for the epoch, in NANOS.
@@ -383,4 +396,19 @@ pub struct DecodedEvent {
     pub event: Event,
     /// The event contents decoded against their Move type.
     pub value: MoveValue,
+}
+
+#[cfg(test)]
+mod tests {
+    use iota_protocol_config::{Chain, ProtocolVersion};
+
+    use super::ChainContext;
+
+    #[test]
+    fn new_sets_the_identifier_of_the_chain() {
+        for chain in [Chain::Mainnet, Chain::Testnet, Chain::Unknown] {
+            let ctx = ChainContext::new(ProtocolVersion::MAX, chain);
+            assert_eq!(ctx.chain_identifier.chain(), chain);
+        }
+    }
 }

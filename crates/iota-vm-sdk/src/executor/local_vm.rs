@@ -82,14 +82,20 @@ impl LocalVm {
     /// Returns [`VmSdkError::UnsupportedProtocolVersion`] when this build does
     /// not know the requested protocol version (e.g. the chain context was
     /// fetched from a node running a newer protocol).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `IOTA_PROTOCOL_CONFIG_CHAIN_OVERRIDE` is set and
+    /// `ctx.chain_identifier` is the mainnet or testnet identifier.
     pub fn new(ctx: ChainContext, store: impl Store + 'static) -> Result<Self, VmSdkError> {
-        let protocol_config =
-            ProtocolConfig::get_for_version_if_supported(ctx.protocol_version, ctx.chain).ok_or(
-                VmSdkError::UnsupportedProtocolVersion {
-                    version: ctx.protocol_version,
-                    feature: None,
-                },
-            )?;
+        let protocol_config = ProtocolConfig::get_for_version_if_supported(
+            ctx.protocol_version,
+            ctx.chain_identifier.chain(),
+        )
+        .ok_or(VmSdkError::UnsupportedProtocolVersion {
+            version: ctx.protocol_version,
+            feature: None,
+        })?;
         Ok(Self {
             protocol_config,
             reference_gas_price: ctx.reference_gas_price,
