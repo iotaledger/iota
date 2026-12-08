@@ -306,18 +306,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_compute_per_commit_contribution_dedups_equivocating_certifier() {
-        // An equivocating certifier — two round-(r+2) blocks from one author,
-        // both linking the same voting block — contributes its stake once, not
-        // once per block.
-        let context = Arc::new(Context::new_for_test(4).0);
-        let committee = &context.committee;
-        let r: Round = 10;
-
-        // Minimal subdag: the scorer reads only the leader round and the
-        // headers' ancestor links.
-        let subdag = |leader_round: Round, headers: Vec<VerifiedBlockHeader>| SubDagBase {
+    /// A subdag whose leader is authority 0's block at `leader_round`. The
+    /// scorer reads only the leader and the headers' ancestor links.
+    fn subdag(leader_round: Round, headers: Vec<VerifiedBlockHeader>) -> SubDagBase {
+        SubDagBase {
             leader: BlockRef::new(
                 leader_round,
                 AuthorityIndex::new_for_test(0),
@@ -328,7 +320,17 @@ mod tests {
             timestamp_ms: 0,
             commit_ref: CommitRef::new(0, CommitDigest::MIN),
             reputation_scores_desc: vec![],
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn test_compute_per_commit_contribution_dedups_equivocating_certifier() {
+        // An equivocating certifier — two round-(r+2) blocks from one author,
+        // both linking the same voting block — contributes its stake once, not
+        // once per block.
+        let context = Arc::new(Context::new_for_test(4).0);
+        let committee = &context.committee;
+        let r: Round = 10;
 
         let c_minus_3 = subdag(r, vec![]);
 
@@ -378,19 +380,6 @@ mod tests {
         let context = Arc::new(Context::new_for_test(4).0);
         let committee = &context.committee;
         let r: Round = 10;
-
-        let subdag = |leader_round: Round, headers: Vec<VerifiedBlockHeader>| SubDagBase {
-            leader: BlockRef::new(
-                leader_round,
-                AuthorityIndex::new_for_test(0),
-                BlockHeaderDigest::MIN,
-            ),
-            headers,
-            committed_header_refs: vec![],
-            timestamp_ms: 0,
-            commit_ref: CommitRef::new(0, CommitDigest::MIN),
-            reputation_scores_desc: vec![],
-        };
 
         let c_minus_3 = subdag(r, vec![]);
 
@@ -453,21 +442,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_compute_per_commit_contribution_doubles_strong_vote() {
-        telemetry_subscribers::init_for_testing();
         // Strong votes score double.
         let context = Arc::new(Context::new_for_test(4).0);
         let committee = &context.committee;
         let r: Round = 10;
         let leader_authority = AuthorityIndex::new_for_test(0);
-
-        let subdag = |leader_round: Round, headers: Vec<VerifiedBlockHeader>| SubDagBase {
-            leader: BlockRef::new(leader_round, leader_authority, BlockHeaderDigest::MIN),
-            headers,
-            committed_header_refs: vec![],
-            timestamp_ms: 0,
-            commit_ref: CommitRef::new(0, CommitDigest::MIN),
-            reputation_scores_desc: vec![],
-        };
 
         let c_minus_3 = subdag(r, vec![]);
 
