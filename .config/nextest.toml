@@ -106,6 +106,7 @@ or (package(iota-framework-tests) and binary(move_tests))
 or (package(starfish-core) and (test(/^authority_node::tests::/) or test(/^commit_syncer::fast::tests::/)))
 or package(iota-graphql-e2e-tests)
 or package(starfish-simtests)
+or (package(iota-e2e-tests) and (binary(accounts_tests) or binary(pcool_and_orchestrator_tests) or binary(epoch_and_protocol_tests)))
 '''
 
 # Custom profiles are layered on top of the default profile.
