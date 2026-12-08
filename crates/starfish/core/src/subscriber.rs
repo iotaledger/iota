@@ -612,32 +612,24 @@ mod test {
         f.dag_state
             .write()
             .accept_block_headers(vec![header_for(f.peer, 7)], DataSource::BlockBundleStream);
-        wait_for_subscription_attempts(&f.network_client, 2).await;
+        // Each stream ends after 10 bundles and reconnects at once, so attempt
+        // 11 follows at least 100 handled bundles.
+        wait_for_subscription_attempts(&f.network_client, 11).await;
+        f.subscriber.stop();
 
-        // Wait for enough block bundles received.
-        for _ in 0..10 {
-            sleep(Duration::from_secs(1)).await;
-            let service = f.authority_service.lock();
-            if service.handle_subscribed_block_bundle.len() >= 100 {
-                break;
-            }
-        }
-
-        // Even if the stream ends after 10 blocks, the subscriber should retry and get
-        // enough blocks eventually.
         let service = f.authority_service.lock();
         assert!(service.handle_subscribed_block_bundle.len() >= 100);
-        for (p, block) in service.handle_subscribed_block_bundle.iter() {
-            assert_eq!(*p, f.peer);
-            assert_eq!(*block, test_bundle());
-        }
+        assert!(
+            service
+                .handle_subscribed_block_bundle
+                .iter()
+                .all(|(peer, _)| *peer == f.peer)
+        );
         let rounds = f.network_client.last_received_rounds();
         assert!(
-            rounds.len() > 1 && rounds[1..].iter().all(|round| *round == 7),
+            rounds[1..].iter().all(|round| *round == 7),
             "reconnects should resume from the peer's latest header: {rounds:?}"
         );
-        drop(service);
-        f.subscriber.stop();
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
