@@ -1853,11 +1853,11 @@ mod tests {
             dag_state::DataSource,
         };
 
-        /// Drives one pass of `fetch_loop` over a committee where no peer can
-        /// serve and peer 3 voted for the end of the range. With the flag on,
-        /// the voter leads and the peers without a vote still follow rather
-        /// than being dropped; with it off, the votes are ignored and the
-        /// plain order is kept.
+        /// Runs `fetch_loop` for one second over a committee where no peer can
+        /// serve and peer 3 voted for the end of the range, and checks the
+        /// first three peers asked. With the flag on, the voter leads and the
+        /// peers without a vote still follow rather than being dropped; with it
+        /// off, the votes are ignored and the plain order is kept.
         #[rstest]
         #[case::enabled(true, [3, 1, 2])]
         #[case::disabled(false, [1, 2, 3])]

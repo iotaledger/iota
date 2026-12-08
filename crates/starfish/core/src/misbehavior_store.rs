@@ -1383,7 +1383,8 @@ mod tests {
             ConsensusError::TooManyEntriesInRequest {
                 peer: AuthorityIndex::new_for_test(0),
             },
-            // Fetch responses larger than the request or the limits allow.
+            // More entries than were requested or allowed, and data over its
+            // size limit.
             ConsensusError::TooManyFetchedTransactionsReturned(AuthorityIndex::new_for_test(0)),
             ConsensusError::SerializedTransactionsTooLarge { size: 2, limit: 1 },
             ConsensusError::TooManyCommitsFromPeer {
