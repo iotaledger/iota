@@ -1596,13 +1596,8 @@ mod tests {
     /// per-author header rounds.
     #[tokio::test]
     async fn test_evict_below_prunes_shard_knowledge_at_shard_round() {
-        let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let dag_state = Arc::new(RwLock::new(DagState::new(
-            context.clone(),
-            Arc::new(MemStore::new()),
-        )));
-        let mut connection_knowledge = ConnectionKnowledge::new(context.clone(), dag_state);
+        let (_, connections) = cordial_knowledge_for_test(4, |_| {});
+        let mut connection_knowledge = connections[1].write();
         let author = AuthorityIndex::new_for_test(1);
         for round in [3, 14, 15, 20] {
             connection_knowledge.process_one_message(ConnectionKnowledgeMessage::NewShard {
@@ -1616,7 +1611,7 @@ mod tests {
 
         connection_knowledge.process_one_message(ConnectionKnowledgeMessage::EvictBelow(
             EvictionRounds {
-                headers: vec![GENESIS_ROUND; context.committee.size()],
+                headers: vec![GENESIS_ROUND; 4],
                 shards: 14,
             },
         ));
@@ -1639,6 +1634,23 @@ mod tests {
         let store = Arc::new(MemStore::new());
         let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
         CordialKnowledge::new_for_test(context, dag_state)
+    }
+
+    /// A worker of 4 validators and a handle to it. The worker does not run,
+    /// so the messages the handle sends wait in its receiver.
+    fn cordial_knowledge_with_handle() -> (CordialKnowledge, CordialKnowledgeHandle) {
+        let (context, _key_pairs) = Context::new_for_test(4);
+        let context = Arc::new(context);
+        let store = Arc::new(MemStore::new());
+        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
+        let (cordial_knowledge, connection_knowledges, cordial_knowledge_sender, _) =
+            CordialKnowledge::new(context, dag_state);
+        let handle = CordialKnowledgeHandle {
+            cordial_knowledge_sender,
+            connection_knowledges,
+            cordial_knowledge_handle: Mutex::new(None),
+        };
+        (cordial_knowledge, handle)
     }
 
     /// Connections bundle the first own shard for a slot only once.
@@ -1991,21 +2003,7 @@ mod tests {
     async fn test_accepted_header_keeps_peer_asked() {
         let peer = AuthorityIndex::new_for_test(1);
         let author = AuthorityIndex::new_for_test(3);
-        let (context, _key_pairs) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let (
-            mut cordial_knowledge,
-            connection_knowledges,
-            cordial_knowledge_sender,
-            _eviction_rounds_sender,
-        ) = CordialKnowledge::new(context, dag_state);
-        let handle = CordialKnowledgeHandle {
-            cordial_knowledge_sender,
-            connection_knowledges,
-            cordial_knowledge_handle: Mutex::new(None),
-        };
+        let (mut cordial_knowledge, handle) = cordial_knowledge_with_handle();
 
         cordial_knowledge.latest_own_block_round = 10;
         report_missing(
@@ -2051,21 +2049,7 @@ mod tests {
     async fn test_missing_ancestor_author_shards_are_requested() {
         let peer = AuthorityIndex::new_for_test(1);
         let author = AuthorityIndex::new_for_test(3);
-        let (context, _key_pairs) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let (
-            mut cordial_knowledge,
-            connection_knowledges,
-            cordial_knowledge_sender,
-            _eviction_rounds_sender,
-        ) = CordialKnowledge::new(context, dag_state);
-        let handle = CordialKnowledgeHandle {
-            cordial_knowledge_sender,
-            connection_knowledges,
-            cordial_knowledge_handle: Mutex::new(None),
-        };
+        let (mut cordial_knowledge, handle) = cordial_knowledge_with_handle();
         cordial_knowledge.latest_own_block_round = 10;
 
         let missing = VerifiedBlockHeader::new_for_test(
