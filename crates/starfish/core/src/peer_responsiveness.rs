@@ -998,11 +998,8 @@ mod tests {
     /// A track with no samples yet still orders peers, using what a fallback
     /// source has measured about the same peers.
     #[rstest]
-    #[case::commit_sync_from_transactions(
-        DataSource::CommitSyncer,
-        DataSource::TransactionSynchronizer
-    )]
-    #[case::transactions_from_header_sync(
+    #[case(DataSource::CommitSyncer, DataSource::TransactionSynchronizer)]
+    #[case(
         DataSource::TransactionSynchronizer,
         DataSource::HeaderSynchronizerRequested
     )]
@@ -1040,22 +1037,10 @@ mod tests {
     /// measurement even when the transactions synchronizer has a much quicker
     /// one for it.
     #[rstest]
-    #[case::commit_sync_reads_fast_commit_sync(
-        DataSource::CommitSyncer,
-        DataSource::FastCommitSyncer
-    )]
-    #[case::fast_commit_sync_reads_commit_sync(
-        DataSource::FastCommitSyncer,
-        DataSource::CommitSyncer
-    )]
-    #[case::commit_sync_reads_header_sync(
-        DataSource::CommitSyncer,
-        DataSource::HeaderSynchronizerRequested
-    )]
-    #[case::fast_commit_sync_reads_header_sync(
-        DataSource::FastCommitSyncer,
-        DataSource::HeaderSynchronizerRequested
-    )]
+    #[case(DataSource::CommitSyncer, DataSource::FastCommitSyncer)]
+    #[case(DataSource::FastCommitSyncer, DataSource::CommitSyncer)]
+    #[case(DataSource::CommitSyncer, DataSource::HeaderSynchronizerRequested)]
+    #[case(DataSource::FastCommitSyncer, DataSource::HeaderSynchronizerRequested)]
     fn commit_sync_reads_an_earlier_fallback_before_transactions(
         #[case] source: DataSource,
         #[case] earlier: DataSource,
