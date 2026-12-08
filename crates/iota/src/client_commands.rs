@@ -3731,7 +3731,6 @@ pub fn estimate_gas_budget_from_gas_cost(
     computation_cost_with_overhead.max(if gas_usage < 0 { 0 } else { gas_usage as u64 })
 }
 
-
 /// The gas coins paying for a transaction, either as object IDs to be resolved
 /// to their current references, or as references that must be used as-is (e.g.
 /// the ones pinned by an already serialized transaction).

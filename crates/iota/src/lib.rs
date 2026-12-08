@@ -15,9 +15,9 @@ pub mod iota_commands;
 pub mod key_identity;
 pub mod keytool;
 pub(crate) mod local_simulation;
-pub mod object_response;
 #[cfg(feature = "iota-names")]
 pub mod name_commands;
+pub mod object_response;
 mod signing;
 pub mod upgrade_compatibility;
 pub mod validator_commands;
