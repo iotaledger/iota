@@ -1757,8 +1757,8 @@ mod tests {
 
     use crate::{
         block_header::{
-            BlockHeader, BlockHeaderDigest, BlockHeaderV2, BlockRef, SignedBlockHeader, StrongVote,
-            TestBlockHeader, max_signed_block_header_bytes,
+            BlockHeader, BlockHeaderDigest, BlockHeaderV1, BlockHeaderV2, BlockRef,
+            SignedBlockHeader, StrongVote, TestBlockHeader, max_signed_block_header_bytes,
         },
         commit::{CommitDigest, CommitRef},
         context::Context,
@@ -1862,13 +1862,8 @@ mod tests {
     #[rstest]
     #[test]
     fn test_verify_references_indices(#[values(false, true)] use_v2: bool) {
-        use crate::block_header::{BlockHeader, BlockHeaderV1, BlockHeaderV2, BlockRef};
-        let rng = &mut rand::rng();
-        let refs = vec![
-            BlockRef::new(1, 0.into(), BlockHeaderDigest::random(&mut *rng)),
-            BlockRef::new(1, 1.into(), BlockHeaderDigest::random(&mut *rng)),
-            BlockRef::new(1, 2.into(), BlockHeaderDigest::random(&mut *rng)),
-        ];
+        // Only the number of references is checked.
+        let refs = vec![BlockRef::MIN; 3];
         let build = |overlap_start: u8, overlap_end: u8| -> BlockHeader {
             if use_v2 {
                 BlockHeader::V2(BlockHeaderV2 {
