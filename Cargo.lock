@@ -7407,9 +7407,7 @@ dependencies = [
 name = "iota-open-rpc"
 version = "1.39.0-alpha"
 dependencies = [
- "anyhow",
  "bcs 0.2.1",
- "fastcrypto",
  "iota-json",
  "iota-json-rpc",
  "iota-json-rpc-api",

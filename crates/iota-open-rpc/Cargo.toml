@@ -17,9 +17,7 @@ versions = "4.1.0"
 
 [dev-dependencies]
 # external dependencies
-anyhow.workspace = true
 bcs.workspace = true
-fastcrypto.workspace = true
 pretty_assertions.workspace = true
 rand.workspace = true
 
