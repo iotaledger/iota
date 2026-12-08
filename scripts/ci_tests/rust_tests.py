@@ -728,10 +728,11 @@ class RustTestOrchestrator:
                 # which reduces compilation time because we already run the nextest tests with "all-features" beforehand.
                 # It runs over the whole workspace with the default profile, like the nextest run above, so cargo reuses that build.
                 rpc_test_cmd = "cargo test --workspace --all-features --test rpc-tests"
-                if self.config['no_capture']:
-                    rpc_test_cmd += " --nocapture"
                 if self.config.get('no_fail_fast'):
                     rpc_test_cmd += " --no-fail-fast"
+                # `--nocapture` is an option of the test binaries, not of cargo, so it goes after `--`.
+                if self.config['no_capture']:
+                    rpc_test_cmd += " -- --nocapture"
                 result = self.print_and_run_command(rpc_test_cmd)
                 if (propagate := handle_result(result)) is not None:
                     return propagate
