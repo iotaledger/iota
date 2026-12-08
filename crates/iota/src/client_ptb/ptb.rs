@@ -323,9 +323,9 @@ impl PTB {
             dry_run_or_execute_or_serialize(sender, tx_kind, context, gas, gas_data, processing)
                 .await?;
 
-        let executed = match transaction_response {
+        let (executed, sections) = match transaction_response {
             IotaClientCommandResult::ComputeTransactionDigest(_)
-            | IotaClientCommandResult::DryRun(_, _)
+            | IotaClientCommandResult::DryRun(_)
             | IotaClientCommandResult::DryRunLocal(_)
             | IotaClientCommandResult::SerializedUnsignedTransaction(_)
             | IotaClientCommandResult::SerializedSignedTransaction(_) => {
@@ -333,7 +333,7 @@ impl PTB {
                     transaction_response,
                 )));
             }
-            IotaClientCommandResult::ExecutedTransaction(executed, _) => executed,
+            IotaClientCommandResult::ExecutedTransaction(out) => (out.executed, out.sections),
             IotaClientCommandResult::DevInspect(response) => {
                 return Ok(PTBCommandResult::DevInspect(response));
             }
@@ -375,8 +375,7 @@ impl PTB {
             }
         } else {
             let result = IotaClientCommandResult::ExecutedTransaction(
-                executed,
-                crate::client_commands::DisplayOption::all(),
+                crate::client_commands::ExecutedTransactionOutput { executed, sections },
             );
             if program_metadata.json_set {
                 Ok(PTBCommandResult::Json(
