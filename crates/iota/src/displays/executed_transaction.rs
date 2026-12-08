@@ -38,7 +38,15 @@ impl Display for Pretty<'_, ExecutedTransaction> {
 impl Display for ExecutedTransactionDisplay<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let executed = self.executed;
-        let sections = self.sections;
+        // An empty selection means every section (the default when `--display` is
+        // not narrowed; a directly-built `TxProcessingArgs::default()` also lands
+        // here).
+        let all_sections = DisplayOption::all();
+        let sections = if self.sections.is_empty() {
+            &all_sections
+        } else {
+            self.sections
+        };
 
         if let Ok(digest) = executed.transaction().and_then(|t| t.digest()) {
             writeln!(f, "Transaction Digest: {digest}")?;

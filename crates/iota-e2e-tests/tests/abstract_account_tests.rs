@@ -473,10 +473,16 @@ async fn test_receive_object_in_main_tx_succeeds() -> Result<(), anyhow::Error> 
         !matches!(tx_result.status(), iota_sdk_types::ExecutionStatus::Success),
         "Expected TX2 certificate creation to fail due to conflict on receiving object"
     );
-    let error_string = format!("{:#?}", tx_result.status());
     assert!(
-        error_string.contains("abort"),
-        "Expected MoveAbort error, got: {error_string}"
+        matches!(
+            tx_result.status(),
+            iota_sdk_types::ExecutionStatus::Failure {
+                error: iota_sdk_types::ExecutionError::MoveAbort { .. },
+                ..
+            }
+        ),
+        "Expected MoveAbort error, got: {:#?}",
+        tx_result.status()
     );
 
     Ok(())

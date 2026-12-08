@@ -37,13 +37,12 @@ pub enum ObjectChange {
         digest: ObjectDigest,
         modules: Vec<String>,
     },
-    /// Deprecated, never produced. The node's object-change derivation
-    /// (`get_object_changes` in `iota-json-rpc`) has no code path that emits
-    /// this: there is no `WriteKind::Transfer`, so an object that merely
-    /// changes owner is reported as `Mutated`. This variant is a historical
-    /// leftover kept only so existing serialized data still deserializes; do
-    /// not add logic that depends on receiving it (the gRPC `ObjectChange`
-    /// omits it entirely for this reason).
+    // Deprecated, never produced: the node's object-change derivation
+    // (`get_object_changes` in `iota-json-rpc`) has no `WriteKind::Transfer`, so
+    // an object that merely changes owner is reported as `Mutated`. Kept only so
+    // existing serialized data still deserializes; the gRPC `ObjectChange` omits
+    // it. Do not add logic that depends on receiving it.
+    /// Transfer objects to new address / wrap in another object
     #[serde(rename_all = "camelCase")]
     Transferred {
         #[serde_as(as = "AddressSchema")]

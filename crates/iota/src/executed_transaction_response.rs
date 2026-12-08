@@ -137,12 +137,15 @@ pub fn executed_transaction_to_response(
 
 /// Builds the JSON-RPC events from the proto event fields.
 ///
-/// Returns `None` when the read mask omitted events entirely. An event is kept
-/// even when the server could not render its `json_contents` (that field then
-/// becomes JSON `null`), so the event list stays complete and `event_seq` has no
-/// gaps. `timestamp_ms` is the transaction's timestamp, matching the JSON-RPC
-/// output. The `parsed_json` value is the server-rendered `json_contents`, so no
-/// Move type resolver is needed.
+/// Returns `None` when the read mask omitted events entirely. An event whose
+/// server-rendered `json_contents` is absent is still kept (that field becomes
+/// JSON `null`); an event is only skipped if one of its required fields
+/// (package id, module, sender, type, BCS) is missing, which the standard masks
+/// request, so in practice the list is complete. `timestamp_ms` is the
+/// transaction's timestamp, matching the JSON-RPC output. `parsed_json` is the
+/// server-rendered `json_contents` with whole-valued floats normalized back to
+/// integers (the renderer widens `u8`/`u16`/`u32` to floats), so no Move type
+/// resolver is needed.
 fn executed_events_to_json_rpc(
     executed: &ExecutedTransaction,
     tx_digest: TransactionDigest,
@@ -166,6 +169,7 @@ fn executed_events_to_json_rpc(
                 parsed_json: event
                     .json_contents()
                     .ok()
+                    .map(crate::object_response::normalize_move_json_numbers)
                     .unwrap_or(serde_json::Value::Null),
                 bcs: BcsEvent::new(event.bcs_contents().ok()?.to_vec()),
                 timestamp_ms,
@@ -194,6 +198,61 @@ where
             state.end()
         }
     }
+}
+
+/// Serialize an executed transaction for `--json`, keeping only the response
+/// fields the `--display` selection asked for (the historical JSON-RPC behavior,
+/// where the show-* options narrowed the response). An empty selection means
+/// every section. On conversion failure the error message is serialized instead.
+pub(crate) fn serialize_executed_transaction_narrowed<S>(
+    executed: &ExecutedTransaction,
+    sections: &std::collections::HashSet<crate::client_commands::DisplayOption>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match executed_transaction_to_response(executed) {
+        Ok(response) => serde::Serialize::serialize(&narrow_response(response, sections), serializer),
+        Err(error) => {
+            use serde::ser::SerializeStruct;
+            let mut state = serializer.serialize_struct("ExecutedTransaction", 1)?;
+            state.serialize_field("error", &error.to_string())?;
+            state.end()
+        }
+    }
+}
+
+/// Null out the response fields that are not in the `--display` selection, so
+/// `--json` shows only the requested sections. An empty selection keeps every
+/// field. `digest`, `checkpoint` and `timestamp_ms` are always kept.
+pub fn narrow_response(
+    mut response: IotaTransactionBlockResponse,
+    sections: &std::collections::HashSet<crate::client_commands::DisplayOption>,
+) -> IotaTransactionBlockResponse {
+    use crate::client_commands::DisplayOption;
+
+    if sections.is_empty() {
+        return response;
+    }
+    if !sections.contains(&DisplayOption::Input) {
+        response.transaction = None;
+        response.raw_transaction = vec![];
+    }
+    if !sections.contains(&DisplayOption::Effects) {
+        response.effects = None;
+        response.raw_effects = vec![];
+    }
+    if !sections.contains(&DisplayOption::Events) {
+        response.events = None;
+    }
+    if !sections.contains(&DisplayOption::ObjectChanges) {
+        response.object_changes = None;
+    }
+    if !sections.contains(&DisplayOption::BalanceChanges) {
+        response.balance_changes = None;
+    }
+    response
 }
 
 pub(crate) fn proto_balance_change_to_json_rpc(

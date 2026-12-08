@@ -3480,7 +3480,7 @@ async fn test_switch_command() -> Result<(), anyhow::Error> {
         .data;
     let mut cmd_ids = cmd_objs
         .iter()
-        .map(|obj| obj.id().to_string())
+        .map(|obj| obj.object.id().to_string())
         .collect::<Vec<_>>();
     let mut actual_ids = actual_objs
         .iter()
@@ -7209,13 +7209,17 @@ async fn test_ptb_display_args() -> Result<(), anyhow::Error> {
         panic!("unexpected PTB result");
     };
     let IotaClientCommandResult::ExecutedTransaction(ExecutedTransactionOutput {
-        executed, ..
+        executed,
+        sections,
     }) = *res
     else {
         panic!("unexpected PTB result");
     };
-    let res = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-        .expect("converting executed transaction");
+    let res = iota::executed_transaction_response::narrow_response(
+        iota::executed_transaction_response::executed_transaction_to_response(&executed)
+            .expect("converting executed transaction"),
+        &sections,
+    );
 
     assert!(res.transaction.is_some());
     // `DisplayOption::Effects` wasn't provided, so there are no effects
@@ -7235,13 +7239,17 @@ async fn test_ptb_display_args() -> Result<(), anyhow::Error> {
         panic!("unexpected PTB result");
     };
     let IotaClientCommandResult::ExecutedTransaction(ExecutedTransactionOutput {
-        executed, ..
+        executed,
+        sections,
     }) = *res
     else {
         panic!("unexpected PTB result");
     };
-    let res = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-        .expect("converting executed transaction");
+    let res = iota::executed_transaction_response::narrow_response(
+        iota::executed_transaction_response::executed_transaction_to_response(&executed)
+            .expect("converting executed transaction"),
+        &sections,
+    );
     // `DisplayOption::Input` wasn't provided, so there is no `Transaction Data`
     assert!(res.transaction.is_none());
     assert!(res.effects.is_none());
@@ -7260,13 +7268,17 @@ async fn test_ptb_display_args() -> Result<(), anyhow::Error> {
         panic!("unexpected PTB result");
     };
     let IotaClientCommandResult::ExecutedTransaction(ExecutedTransactionOutput {
-        executed, ..
+        executed,
+        sections,
     }) = *res
     else {
         panic!("unexpected PTB result");
     };
-    let res = iota::executed_transaction_response::executed_transaction_to_response(&executed)
-        .expect("converting executed transaction");
+    let res = iota::executed_transaction_response::narrow_response(
+        iota::executed_transaction_response::executed_transaction_to_response(&executed)
+            .expect("converting executed transaction"),
+        &sections,
+    );
     // `DisplayOption::Effects` was provided, so the effects are present
     assert!(res.transaction.is_none());
     assert!(res.effects.is_some());

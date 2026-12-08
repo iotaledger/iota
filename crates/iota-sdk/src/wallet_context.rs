@@ -454,11 +454,13 @@ impl WalletContext {
             .await?
             .into_inner();
         // The server only sets `checkpoint` once the transaction has been
-        // included in a checkpoint within the timeout; treat its absence as a
-        // failure to finalize in time.
+        // included in a checkpoint within the timeout. If it is absent the
+        // transaction still executed (the effects are returned here), so return
+        // the result rather than discarding it and risking a non-idempotent
+        // re-run; just warn that checkpoint inclusion was not observed in time.
         if executed.checkpoint.is_none() {
-            bail!(
-                "transaction {tx_digest} was executed but not included in a checkpoint within {CHECKPOINT_INCLUSION_TIMEOUT_MS}ms"
+            tracing::warn!(
+                "transaction {tx_digest} was executed but its checkpoint inclusion was not observed within {CHECKPOINT_INCLUSION_TIMEOUT_MS}ms; returning the execution result anyway"
             );
         }
         Ok(executed)
