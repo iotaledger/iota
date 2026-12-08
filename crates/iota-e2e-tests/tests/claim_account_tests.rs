@@ -1999,10 +1999,9 @@ async fn claim_whose_key_does_not_derive_the_sender_from_a_faulty_validator_is_d
 }
 
 /// With an execution worker limit, congestion control cancels all but one of
-/// the claims that reach one commit. With
-/// `allow_claim_account_after_failed_claim` set, the address of a cancelled
-/// claim is claimed again in the same epoch, also on a validator restarted in
-/// between, and every node executes the second claim.
+/// the claims that reach one commit. The address of a cancelled claim is
+/// claimed again in the same epoch, also on a validator restarted in between,
+/// and every node executes the second claim.
 #[cfg(msim)]
 #[sim_test]
 async fn address_of_a_cancelled_claim_is_claimed_again_after_a_validator_restart() {
@@ -2026,7 +2025,6 @@ async fn address_of_a_cancelled_claim_is_claimed_again_after_a_validator_restart
         config.set_max_concurrent_execution_workers_for_testing(1);
         config.set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
         config.set_max_deferral_rounds_for_congestion_control_for_testing(0);
-        config.set_allow_claim_account_after_failed_claim_for_testing(true);
         config
     });
     let test_cluster = TestClusterBuilder::new().build().await;

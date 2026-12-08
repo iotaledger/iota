@@ -14502,9 +14502,8 @@ async fn claim_lock_counts_until_the_epoch_ends() {
 }
 
 /// Sets an execution worker limit and no deferral allowance, under which
-/// congestion control cancels one of two claims kept at one commit, and
-/// `allow_claim_account_after_failed_claim` to `allow_claim_after_failed_claim`.
-fn one_execution_worker_without_deferral(allow_claim_after_failed_claim: bool) -> OverrideGuard {
+/// congestion control cancels one of two claims kept at one commit.
+fn one_execution_worker_without_deferral() -> OverrideGuard {
     ProtocolConfig::apply_overrides_for_testing(move |_, mut config| {
         config.set_per_object_congestion_control_mode_for_testing(
             iota_protocol_config::PerObjectCongestionControlMode::TotalTxCount,
@@ -14514,8 +14513,6 @@ fn one_execution_worker_without_deferral(allow_claim_after_failed_claim: bool) -
         config.set_max_concurrent_execution_workers_for_testing(1);
         config.set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
         config.set_max_deferral_rounds_for_congestion_control_for_testing(0);
-        config
-            .set_allow_claim_account_after_failed_claim_for_testing(allow_claim_after_failed_claim);
         config
     })
 }
@@ -14542,74 +14539,6 @@ fn cancelled_claims(
         .collect()
 }
 
-/// Without `allow_claim_account_after_failed_claim`, congestion control
-/// cancels one of two claims kept at a commit and its lock still holds until
-/// the epoch ends, so its address cannot be claimed again in that epoch. This
-/// is why a version that accepts claims together with an execution worker
-/// limit has to set it (see `every_kept_claim_account_can_execute` in
-/// `iota-protocol-config`).
-#[tokio::test]
-async fn claim_cancelled_by_worker_congestion_keeps_its_lock() {
-    let guard = one_execution_worker_without_deferral(false);
-    let accounts: Vec<(Address, AccountPrivateKey, ObjectId, ObjectId)> = (0..2)
-        .map(|_| {
-            let (address, key): (Address, AccountPrivateKey) = get_key_pair();
-            (address, key, ObjectId::random(), ObjectId::random())
-        })
-        .collect();
-    let s = setup_handler_object_state_with_config_guard(
-        accounts
-            .iter()
-            .flat_map(|(address, _, gas, retry_gas)| {
-                [
-                    Object::with_id_owner_for_testing(*gas, *address),
-                    Object::with_id_owner_for_testing(*retry_gas, *address),
-                ]
-            })
-            .collect(),
-        Some(guard),
-    )
-    .await;
-    let claims: Vec<_> = accounts
-        .iter()
-        .map(|(address, key, gas, _)| s.build_claim(*address, key, gas))
-        .collect();
-
-    let (scheduled, assigned_versions) = s.process_at_with_versions(1, &claims).await;
-    assert_eq!(
-        scheduled.len(),
-        2,
-        "both claims are scheduled, one cancelled"
-    );
-    assert_eq!(
-        cancelled_claims(&claims, assigned_versions).len(),
-        1,
-        "one claim is cancelled"
-    );
-    for ((address, ..), claim) in accounts.iter().zip(&claims) {
-        assert_eq!(
-            s.epoch_store
-                .get_quarantined_owned_object_lock(&claim_lock(*address)),
-            Some(*claim.digest())
-        );
-    }
-
-    let retries: Vec<_> = accounts
-        .iter()
-        .map(|(address, key, _, retry_gas)| s.build_claim(*address, key, retry_gas))
-        .collect();
-    let result = s.validate_at(s.horizon_distance() + 10, &retries).await;
-    assert!(result.kept.is_empty(), "{:?}", result.kept);
-    assert_eq!(
-        result.dropped,
-        accounts
-            .iter()
-            .zip(&retries)
-            .map(|((address, ..), retried)| (*retried.digest(), already_explicit(*address)))
-            .collect::<Vec<_>>()
-    );
-}
-
 /// Two claims of two addresses kept at commit 1 with one execution worker
 /// and no deferral allowance, so that congestion control cancelled one of
 /// them. Both have executed and the commit is fully executed.
@@ -14631,10 +14560,10 @@ struct CancelledClaim {
     claimed_gas: ObjectId,
 }
 
-/// Builds a [`CancelledClaim`] with `allow_claim_account_after_failed_claim`
-/// set, where each address has `spare_gas_coins` unused gas coins.
+/// Builds a [`CancelledClaim`] where each address has `spare_gas_coins`
+/// unused gas coins.
 async fn cancel_one_of_two_claims(spare_gas_coins: usize) -> CancelledClaim {
-    let guard = one_execution_worker_without_deferral(true);
+    let guard = one_execution_worker_without_deferral();
     let mut accounts: Vec<(Address, AccountPrivateKey, Vec<ObjectId>)> = (0..2)
         .map(|_| {
             let (address, key): (Address, AccountPrivateKey) = get_key_pair();
@@ -14710,8 +14639,8 @@ fn claim_pending(address: Address, holder: &VerifiedTransaction) -> IotaError {
     .into()
 }
 
-/// With `allow_claim_account_after_failed_claim` set, the address of a claim
-/// that congestion control cancelled can be claimed again in the same epoch.
+/// Under the execution worker limit, the address of a claim that congestion
+/// control cancelled can be claimed again in the same epoch.
 ///
 /// While the horizon is below the commit of the first claims, a second claim
 /// and a plain signature of either address are dropped, none for good. Once
@@ -16915,13 +16844,12 @@ async fn claim_sequenced_after_the_final_round_takes_no_lock() {
     assert_eq!(s.claim_lock_holder(address), Some(*claim.digest()));
 }
 
-/// A claim cancelled by the execution worker limit without
-/// `allow_claim_account_after_failed_claim` creates no account when it
-/// executes, and the check after execution reports it.
+/// A claim cancelled by the execution worker limit creates no account when it
+/// executes, and the check after execution reports no fault: its address can
+/// be claimed again.
 #[tokio::test]
-#[should_panic(expected = "did not create its account")]
-async fn cancelled_claim_is_reported_when_it_executes() {
-    let guard = one_execution_worker_without_deferral(false);
+async fn cancelled_claim_is_no_fault_when_it_executes() {
+    let guard = one_execution_worker_without_deferral();
     let keys: Vec<_> = KeyHolder::every_scheme(57).into_iter().take(2).collect();
     let (gas, coins) = gas_coins_for(keys.iter().map(KeyHolder::address));
     let s = setup_handler_object_state_with_config_guard(coins, Some(guard)).await;
@@ -16940,10 +16868,22 @@ async fn cancelled_claim_is_reported_when_it_executes() {
         panic!("one claim is cancelled");
     };
 
-    s.execute_executable(
+    let effects = s.execute_executable(
         &s.executable(cancelled.clone()),
         ExecutionEnv::new().with_assigned_versions(versions.clone()),
     );
+    assert!(
+        matches!(
+            effects.status(),
+            ExecutionStatus::Failure {
+                error: iota_sdk_types::ExecutionError::ExecutionCanceledDueToExecutionWorkerCongestion { .. },
+                ..
+            }
+        ),
+        "{:?}",
+        effects.status()
+    );
+    assert!(effects.created().is_empty(), "{:?}", effects.created());
 }
 
 // ---------------------------------------------------------------------------

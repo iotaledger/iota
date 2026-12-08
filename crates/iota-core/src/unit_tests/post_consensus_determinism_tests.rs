@@ -21,9 +21,9 @@
 //!
 //! The oracle decides the result of a random consensus history (objects,
 //! commits, candidates, claims of addresses and plain signatures for them,
-//! claims that are deferred or fail as under the execution worker limit, with
-//! and without `allow_claim_account_after_failed_claim`) once. Then one
-//! validator runs that history under a random local schedule of:
+//! claims that are deferred or fail as under the execution worker limit, where
+//! an address can be claimed again after a failed claim and where it cannot)
+//! once. Then one validator runs that history under a random local schedule of:
 //! - the execution order among the commits its handler assigned;
 //! - commit completions by the execution watcher;
 //! - the wait for the highest fully executed commit to reach the horizon;
@@ -423,7 +423,7 @@ struct HistorySpec {
     /// Claimable addresses (by bit) claimed before the epoch: their account
     /// and its authenticator function field are in the epoch-start state.
     claimed_pre_epoch_mask: u8,
-    /// `allow_claim_account_after_failed_claim`.
+    /// The protocol config's `allow_claim_account_after_failed_claim`.
     claim_after_failed_claim: bool,
     commits: Vec<Vec<CandidateSpec>>,
 }
@@ -694,8 +694,8 @@ impl History {
         )
     }
 
-    /// [`Self::judge`] with `allow_claim_account_after_failed_claim` set to
-    /// `claim_after_failed_claim`.
+    /// [`Self::judge`] where the protocol config's
+    /// `allow_claim_account_after_failed_claim` is `claim_after_failed_claim`.
     fn judge_with_claim_after_failed_claim(
         k: CommitIndex,
         claim_after_failed_claim: bool,
@@ -4629,9 +4629,10 @@ async fn flushed_claim_lock_keeps_its_address_claimed() {
     .await;
 }
 
-/// Address `A` with K = 2 and `allow_claim_account_after_failed_claim`. Claim
-/// `X1` at commit 1 fails, as a claim cancelled under the execution worker
-/// limit does. At commit 2, whose horizon is below `X1`, a second claim and a
+/// Address `A` with K = 2, where an address can be claimed again after a
+/// failed claim. Claim `X1` at commit 1 fails, as a claim cancelled under the
+/// execution worker limit does. At commit 2, whose horizon is below `X1`, a
+/// second claim and a
 /// plain-signed transfer by `A` are dropped as pending. At commit 3, whose
 /// horizon holds `X1`, claim `X3` is kept on the lock after `X1`, and fails
 /// too. At commit 4 a plain-signed transfer is dropped as pending. At commit
