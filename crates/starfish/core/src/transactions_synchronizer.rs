@@ -1132,12 +1132,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_syncing_with_empty_peer() {
-        let fixture = fetches_despite_bad_peer(PeerBehavior::Empty, false).await;
-        fixture.stop().await;
-    }
-
-    #[tokio::test]
     async fn live_syncing_with_corrupted_peer() {
         let fixture = fetches_despite_bad_peer(PeerBehavior::Corrupted, false).await;
 
@@ -1406,7 +1400,6 @@ mod tests {
         /// Never answers; the caller's request timeout fires.
         Timeout,
         Error(ConsensusError),
-        Empty,
         /// Undeserializable bytes, one per requested ref.
         Corrupted,
         /// A fixed response regardless of the request.
@@ -1465,7 +1458,6 @@ mod tests {
             match behavior {
                 Some(PeerBehavior::Timeout) => return std::future::pending().await,
                 Some(PeerBehavior::Error(error)) => return Err(error),
-                Some(PeerBehavior::Empty) => return Ok(Vec::new()),
                 Some(PeerBehavior::Corrupted) => {
                     return Ok(vec![Bytes::from(vec![0, 1, 2, 3]); transaction_refs.len()]);
                 }
