@@ -1775,6 +1775,7 @@ mod tests {
             "A failed reconstruction must mark its ref processed"
         );
         assert_eq!(metrics.reconstruction_jobs_started.get(), 1);
+        let counts = h.dag_state.read().misbehavior_store().snapshot_totals();
 
         // AND resending the same shards does not start another job.
         transaction_message_sender.send(batch).await.unwrap();
@@ -1794,7 +1795,6 @@ mod tests {
             "A reconstructed payload failing commitment verification must never reach Core"
         );
 
-        let counts = h.dag_state.read().misbehavior_store().snapshot_totals();
         h.handle
             .stop()
             .await
