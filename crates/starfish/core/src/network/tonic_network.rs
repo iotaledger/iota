@@ -3283,6 +3283,8 @@ mod tests {
             );
         }
         wait_until("the ended streams keep their slots", || in_use.get() == 0).await;
+        // The dropped fetch gave its slot back before its own deadline.
+        assert_eq!(reclaimed.get(), 2);
     }
 
     /// Sent through the tonic server and client, a fast commit-sync response
