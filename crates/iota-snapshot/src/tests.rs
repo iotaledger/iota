@@ -3693,9 +3693,13 @@ async fn after_a_throttled_download_no_more_downloads_run_at_once_than_the_reduc
 /// again. With one download at a time, two failed files in a row end the
 /// restore. Here the first and the third file fail once, and the second file
 /// succeeds between them, so the restore goes on. One download at a time also
-/// makes the downloads end in the order they start.
+/// makes the downloads end in the order they start. `iota-tool` shows the
+/// operator, without `--verbose`, that each failed file is tried again.
 #[tokio::test]
 async fn downloads_that_fail_with_successes_between_them_do_not_end_the_restore() {
+    let log_dir = iota_common::tempdir();
+    let log_path = log_dir.path().join("log");
+    let _log_guard = capture_default_tool_logs(&log_path).unwrap();
     let mut fixture = RestoreFixture::new(
         |store| {
             store
@@ -3731,6 +3735,12 @@ async fn downloads_that_fail_with_successes_between_them_do_not_end_the_restore(
         failed_files,
         "the failed files must be downloaded again after all the others: {downloads:?}"
     );
+    let logs = fs::read_to_string(&log_path).unwrap();
+    for failed_file in &failed_files {
+        let line_start =
+            format!("Download of {failed_file} failed, it is tried again after the other files");
+        assert_eq!(logs.matches(&line_start).count(), 1, "{line_start}: {logs}");
+    }
 }
 
 /// The `.ref` files that a read left in `restore_dir`.
