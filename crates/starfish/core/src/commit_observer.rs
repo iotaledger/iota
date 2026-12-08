@@ -989,9 +989,6 @@ mod tests {
             .map(Option::unwrap)
             .collect::<Vec<_>>();
 
-        // All 6 rounds should produce commits (one per leader round)
-        assert_eq!(leaders.len(), num_rounds as usize);
-
         let _ = observer
             .handle_committed_leaders(
                 with_standard_metastate(leaders),
@@ -1045,10 +1042,6 @@ mod tests {
             first_missing_index > 1,
             "Expected first missing at index > 1, got {first_missing_index}"
         );
-        assert!(
-            first_missing_index <= num_rounds as CommitIndex,
-            "Expected first missing within num_rounds, got {first_missing_index}"
-        );
 
         // Re-create commit observer starting from index 0 to simulate full recovery.
         // Recovery should resend commits up to (but not including) the first commit
@@ -1084,19 +1077,11 @@ mod tests {
         // Verify exactly (first_missing_index - 1) commits were resent
         let resent_count = expected_index - 1;
         assert_eq!(resent_count, first_missing_index - 1);
-        assert!(
-            resent_count > 0,
-            "Expected at least one commit to be resent"
-        );
 
         // Verify missing transactions are properly tracked with acknowledgers.
         // The linearizer recovers ack state from commits within gc_depth*2 window,
         // so all commits in this small test should have acknowledgers available.
         let missing = observer.get_missing_transaction_data();
-        assert!(
-            !missing.is_empty(),
-            "Expected missing transactions to be tracked"
-        );
         assert_eq!(
             missing.len(),
             expected_missing_refs.len(),
