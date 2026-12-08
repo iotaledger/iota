@@ -122,12 +122,14 @@ pub(crate) async fn render_clever_error_opt(
         )
     };
 
-    // Convert the command index into an ordinal.
+    // Convert the command index into an ordinal. 11/12/13 take "th" despite
+    // ending in 1/2/3.
     let command = command.unwrap_or(0) + 1;
-    let suffix = match command % 10 {
-        1 => "st",
-        2 => "nd",
-        3 => "rd",
+    let suffix = match (command % 10, command % 100) {
+        (1, 11) | (2, 12) | (3, 13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
         _ => "th",
     };
 

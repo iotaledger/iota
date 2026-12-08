@@ -879,12 +879,12 @@ impl IotaClientCommands {
 
                 let mut balances = Vec::with_capacity(coins_by_type.len());
                 for (coin_type, coins) in coins_by_type {
+                    // A failed `coin_info` request is an error (the balance would
+                    // otherwise be mislabeled and scaled with the 9-decimals
+                    // fallback); a coin that simply has no registered metadata
+                    // comes back as `Ok` with `metadata: None`.
                     let metadata = match coins[0].coin_type().as_opt_struct_tag() {
-                        Some(tag) => client
-                            .coin_info(tag.clone())
-                            .await
-                            .ok()
-                            .and_then(|response| response.into_inner().metadata),
+                        Some(tag) => client.coin_info(tag.clone()).await?.into_inner().metadata,
                         None => None,
                     };
                     let (name, symbol, decimals, description, icon_url, id) = match &metadata {
@@ -960,11 +960,14 @@ impl IotaClientCommands {
                     .as_ref()
                     .and_then(|token| bcs::from_bytes::<(ObjectId, ObjectId)>(token).ok())
                     .map(|(_parent, cursor)| cursor);
+                // Skip an entry the node could only partly resolve (for example a
+                // dynamic object field whose child was just deleted) rather than
+                // failing the whole page, matching the JSON-RPC behavior.
                 let data = page
                     .items
                     .iter()
-                    .map(dynamic_field_entry)
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .filter_map(|item| dynamic_field_entry(item).ok())
+                    .collect::<Vec<_>>();
                 IotaClientCommandResult::DynamicFieldQuery(DynamicFieldOutput {
                     has_next_page,
                     next_cursor,
@@ -1612,18 +1615,34 @@ impl IotaClientCommands {
                 let client = context.get_grpc_client().await?;
                 let objects = client
                     .owned_objects(address)
-                    .read_mask(OwnedObjectField::BCS)
+                    .read_mask([
+                        OwnedObjectField::BCS,
+                        OwnedObjectField::JSON,
+                        OwnedObjectField::DISPLAY,
+                    ])
                     .collect(None)
                     .await?
                     .into_inner()
                     .into_iter()
-                    .map(|proto_object| proto_object.object())
+                    .map(|proto_object| {
+                        let object = proto_object.object()?;
+                        let content = proto_object.json().ok();
+                        let display = proto_object
+                            .display()
+                            .ok()
+                            .map(crate::object_response::display_response_from_proto);
+                        Ok::<_, anyhow::Error>(OwnedObject {
+                            object,
+                            content,
+                            display,
+                        })
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 // Coins are ordered by balance, so a coin whose balance changes
                 // while the pages are read can come back on a later page, with
                 // a higher version.
-                let objects = newest_versions(objects, |object| {
-                    let object_ref = object.object_ref();
+                let objects = newest_versions(objects, |entry| {
+                    let object_ref = entry.object.object_ref();
                     Some((*object_ref.object_id(), object_ref.version()))
                 });
                 IotaClientCommandResult::Objects(objects)
@@ -2612,7 +2631,10 @@ impl Display for IotaClientCommandResult {
                 if object_refs.is_empty() {
                     writeln!(f, "This address has no owned objects.")?
                 } else {
-                    let objects = ObjectsOutput::from_vec(object_refs);
+                    let objects = object_refs
+                        .iter()
+                        .map(|entry| ObjectsOutput::from(&entry.object))
+                        .collect::<Vec<_>>();
                     let json_obj = json!(objects);
                     let mut table = json_to_table(&json_obj);
                     table.with(TableStyle::rounded().horizontals([]));
@@ -2860,6 +2882,19 @@ impl Debug for IotaClientCommandResult {
                     .collect::<Vec<_>>();
                 Ok(serde_json::to_string_pretty(&gas_coins)?)
             }
+            IotaClientCommandResult::ExecutedTransaction(out) => {
+                // Convert here (not via the `Serialize` impl) so a conversion
+                // failure surfaces as an error rather than a success-looking
+                // `{"error": ...}` JSON object.
+                let response = crate::executed_transaction_response::executed_transaction_to_response(
+                    &out.executed,
+                )?;
+                let response = crate::executed_transaction_response::narrow_response(
+                    response,
+                    &out.sections,
+                );
+                Ok(serde_json::to_string_pretty(&response)?)
+            }
             IotaClientCommandResult::Object(object, content, display) => {
                 let data = crate::object_response::object_data_for_json(object, content, display);
                 Ok(serde_json::to_string_pretty(&data)?)
@@ -2867,14 +2902,19 @@ impl Debug for IotaClientCommandResult {
             IotaClientCommandResult::Objects(objects) => {
                 let responses = objects
                     .iter()
-                    .map(|object| {
-                        crate::object_response::object_response_for_json(object, &None, &None)
+                    .map(|entry| {
+                        crate::object_response::object_response_for_json(
+                            &entry.object,
+                            &entry.content,
+                            &entry.display,
+                        )
                     })
                     .collect::<Vec<_>>();
                 Ok(serde_json::to_string_pretty(&responses)?)
             }
             IotaClientCommandResult::RawObject(object) => {
-                Ok(serde_json::to_string_pretty(&object)?)
+                let data = crate::object_response::raw_object_data_for_json(object);
+                Ok(serde_json::to_string_pretty(&data)?)
             }
             _ => Ok(serde_json::to_string_pretty(self)?),
         });
@@ -2887,7 +2927,7 @@ impl IotaClientCommandResult {
         use IotaClientCommandResult::*;
         match self {
             Object(o, _, _) | RawObject(o) => Some(vec![o.clone()]),
-            Objects(o) => Some(o.clone()),
+            Objects(entries) => Some(entries.iter().map(|e| e.object.clone()).collect()),
             _ => None,
         }
     }
@@ -3238,9 +3278,6 @@ impl ObjectsOutput {
             object_type,
         }
     }
-    fn from_vec(objs: &[iota_sdk_types::Object]) -> Vec<Self> {
-        objs.iter().map(ObjectsOutput::from).collect()
-    }
 }
 
 #[derive(Serialize)]
@@ -3287,8 +3324,9 @@ impl Serialize for ExecutedTransactionOutput {
     where
         S: serde::Serializer,
     {
-        crate::executed_transaction_response::serialize_executed_transaction(
+        crate::executed_transaction_response::serialize_executed_transaction_narrowed(
             &self.executed,
+            &self.sections,
             serializer,
         )
     }
@@ -3309,6 +3347,19 @@ impl Serialize for DryRunResult {
     {
         serialize_simulated_transaction(&self.simulated, serializer)
     }
+}
+
+/// An owned object together with the server-rendered `content` and `display`
+/// that `objects --json` surfaces for it.
+///
+/// `Serialize` is only required to satisfy the untagged `IotaClientCommandResult`
+/// derive; the `objects --json` output is produced by the `Debug` impl, which
+/// builds `IotaObjectResponse`s from these fields.
+#[derive(Serialize)]
+pub struct OwnedObject {
+    pub object: iota_sdk_types::Object,
+    pub content: Option<serde_json::Value>,
+    pub display: Option<iota_json_rpc_types::DisplayFieldsResponse>,
 }
 
 #[derive(Serialize)]
@@ -3339,7 +3390,7 @@ pub enum IotaClientCommandResult {
         Option<serde_json::Value>,
         Option<iota_json_rpc_types::DisplayFieldsResponse>,
     ),
-    Objects(Vec<iota_sdk_types::Object>),
+    Objects(Vec<OwnedObject>),
     RawObject(iota_sdk_types::Object),
     RemoveAddress(Address),
     SerializedSignedTransaction(SenderSignedTransaction),
@@ -3528,6 +3579,13 @@ fn format_balance(
     };
 
     let mut coin_decimals = coin_decimals as u32;
+    // 10^(coin_decimals + 9) must fit in u128 (10^38 < u128::MAX < 10^39). A coin
+    // whose metadata declares an abnormally large `decimals` (attacker-settable)
+    // would otherwise overflow the `pow` below; skip the magnitude scaling and
+    // print the raw balance for such coins.
+    if coin_decimals + 9 > 38 {
+        return format!("{value}{suffix}");
+    }
     let billions = 10u128.pow(coin_decimals + 9);
     let millions = 10u128.pow(coin_decimals + 6);
     let thousands = 10u128.pow(coin_decimals + 3);

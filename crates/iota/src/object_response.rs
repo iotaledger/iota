@@ -15,8 +15,9 @@ use std::{collections::BTreeMap, str::FromStr};
 
 use iota_json_rpc_types::{
     DisplayFieldsResponse, IotaObjectData, IotaObjectResponse, IotaParsedData, IotaParsedMoveObject,
+    IotaRawData, IotaRawMoveObject,
 };
-use iota_sdk_types::{Object, ObjectType};
+use iota_sdk_types::{Object, ObjectData, ObjectType};
 use serde_json::Value;
 
 /// Converts a gRPC [`Display`](iota_grpc_types::v1::object::Display) render into
@@ -46,7 +47,7 @@ pub fn display_response_from_proto(
 /// contents. Returns `None` for packages and when the render is absent or does
 /// not deserialize into the JSON-RPC shape.
 fn parsed_content(object: &Object, content_json: &Option<Value>) -> Option<IotaParsedData> {
-    let json = content_json.clone()?;
+    let json = normalize_move_json_numbers(content_json.clone()?);
     let struct_tag = match object.object_type() {
         ObjectType::Struct(tag) => tag,
         _ => return None,
@@ -56,6 +57,41 @@ fn parsed_content(object: &Object, content_json: &Option<Value>) -> Option<IotaP
         struct_tag,
         fields,
     })))
+}
+
+/// Move has no floating-point type, but the gRPC JSON renderer encodes small
+/// integer fields (`u8`/`u16`/`u32`) as JSON numbers that arrive here as floats
+/// (for example `5.0`); `u64`/`u128`/`u256` already arrive as decimal strings.
+/// Rewrite every whole-valued float back to an integer so the value round-trips
+/// into the JSON-RPC `IotaMoveStruct` (whose `u8`/`u16`/`u32` are integers) and
+/// is read as an integer by scripts. Without this the untagged `IotaMoveValue`
+/// deserializer rejects the float and the whole `content` is dropped.
+pub fn normalize_move_json_numbers(value: Value) -> Value {
+    match value {
+        Value::Number(n) => match n.as_f64() {
+            // A float with no integer representation, but a whole value: a Move
+            // small integer the renderer widened to `f64`.
+            Some(f) if n.as_u64().is_none() && n.as_i64().is_none() && f.fract() == 0.0 => {
+                if f >= 0.0 && f <= u64::MAX as f64 {
+                    Value::Number((f as u64).into())
+                } else if f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+                    Value::Number((f as i64).into())
+                } else {
+                    Value::Number(n)
+                }
+            }
+            _ => Value::Number(n),
+        },
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(normalize_move_json_numbers).collect())
+        }
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, normalize_move_json_numbers(v)))
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 /// Builds the JSON-RPC [`IotaObjectData`] for `--json`, combining the object's
@@ -81,6 +117,25 @@ pub fn object_data_for_json(
         content: parsed_content(object, content_json),
         bcs: None,
     }
+}
+
+/// Builds the JSON-RPC [`IotaObjectData`] for `object --bcs --json`, with the
+/// raw Move contents in the `bcs` field instead of parsed `content`. Packages
+/// are not reproduced here (their raw form needs the module map / linkage).
+pub fn raw_object_data_for_json(object: &Object) -> IotaObjectData {
+    let mut data = object_data_for_json(object, &None, &None);
+    data.content = None;
+    data.bcs = match (object.data(), object.object_type()) {
+        (ObjectData::Struct(move_struct), ObjectType::Struct(struct_tag)) => {
+            Some(IotaRawData::MoveObject(IotaRawMoveObject {
+                struct_tag,
+                version: object.object_ref().version().into(),
+                bcs_bytes: move_struct.contents().to_vec(),
+            }))
+        }
+        _ => None,
+    };
+    data
 }
 
 /// Wraps [`object_data_for_json`] in an [`IotaObjectResponse`], the shape the
