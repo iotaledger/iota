@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    cmp::{Eq, min},
+    cmp::Eq,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::{Debug, Display, Formatter, Write},
     fs,
@@ -54,7 +54,7 @@ use iota_sdk_move_types::iota_framework::{
 };
 use iota_sdk_transaction_builder::{TransactionBuilderLedgerClient, unresolved};
 use iota_sdk_types::{
-    Address, Argument, Coin, Command, GasCostSummary, Identifier, MoveAuthenticatorV1, MovePackage,
+    Address, Argument, Command, GasCostSummary, Identifier, MoveAuthenticatorV1, MovePackage,
     MovePackageData, ObjectData, ObjectId, ObjectReference, ObjectType, Owner,
     SenderSignedTransaction, SharedObjectReference, SignatureScheme, StructTag, Transaction,
     TransactionDigest, TransactionKind, TypeTag, UserSignature, Version,
@@ -3140,8 +3140,10 @@ pub struct ObjectOutput {
     pub object_id: ObjectId,
     pub version: Version,
     pub digest: String,
+    #[serde(rename = "type")]
     pub obj_type: String,
     pub owner: Owner,
+    #[serde(rename = "previousTransaction")]
     pub prev_tx: TransactionDigest,
     pub storage_rebate: u64,
     /// The object's Move contents, rendered as JSON by the node. Populated for
@@ -3551,36 +3553,11 @@ async fn simulate_dry_run(
     sponsor: Option<Address>,
 ) -> Result<(Transaction, SimulatedTransaction), anyhow::Error> {
     let client = context.get_grpc_client().await?;
-    let gas_budget = match gas_budget {
-        Some(gas_budget) => gas_budget,
-        None => {
-            let max_gas_budget = max_gas_budget(&client).await?;
-            if gas_payment.is_empty() {
-                max_gas_budget
-            } else {
-                let mut gas_budget = 0;
-                for object_ref in &gas_payment {
-                    let object_id = *object_ref.object_id();
-                    let object = client
-                        .object(object_id, None)
-                        .await?
-                        .ok_or_else(|| anyhow!("Gas coin {object_id} does not exist"))?;
-                    gas_budget += Coin::try_from_object(&object)
-                        .map_err(|_| anyhow!("Object {object_id} is not a gas coin"))?
-                        .balance();
-                }
-                let final_gas_budget = min(gas_budget, max_gas_budget);
-                if final_gas_budget == gas_budget {
-                    let warn_msg = format!(
-                        "Gas budget is equal to the total gas balance of the provided gas coins: {gas_budget}. Manually provide a lower --gas-budget if you need to split a coin from the gas coin."
-                    );
-                    warn!(warn_msg);
-                    eprintln!("{}", warn_msg.yellow().bold());
-                }
-                final_gas_budget
-            }
-        }
-    };
+    // An unset gas budget is sent as zero; the node fills it in during
+    // simulation. Computing it client-side from the gas coins' balances would
+    // add a protocol-config call and one object fetch per gas coin, and reprint
+    // the gas-balance warning on ordinary execution.
+    let gas_budget = gas_budget.unwrap_or(0);
     debug!("Gas budget for dry run: {gas_budget}");
     let tx = Transaction::new_with_gas_coins_allow_sponsor(
         kind,
@@ -3738,18 +3715,6 @@ pub fn estimate_gas_budget_from_gas_cost(
     computation_cost_with_overhead.max(if gas_usage < 0 { 0 } else { gas_usage as u64 })
 }
 
-/// Queries the protocol config for the maximum gas allowed in a transaction.
-pub async fn max_gas_budget(client: &GrpcClient) -> Result<u64, anyhow::Error> {
-    let cfg = client.protocol_config().await?;
-    cfg.attribute("max_tx_gas")
-        .and_then(|value| value.parse::<u64>().ok())
-        .ok_or_else(|| {
-            anyhow!(
-                "Could not automatically find the maximum gas allowed in a transaction from the \
-                protocol config. Please provide a gas budget with the --gas-budget flag."
-            )
-        })
-}
 
 /// The gas coins paying for a transaction, either as object IDs to be resolved
 /// to their current references, or as references that must be used as-is (e.g.
@@ -4032,6 +3997,7 @@ pub(crate) async fn dry_run_or_execute_or_serialize(
                 .and_then(|e| e.effects())
                 .map_err(|e| anyhow!("missing effects in execution result: {e}"))?;
             if !matches!(effects.status(), iota_sdk_types::ExecutionStatus::Success) {
+                let digest = effects.transaction_digest();
                 // Resolve a Move abort into a readable Clever Error where possible.
                 let grpc_client = context.get_grpc_client().await?;
                 match crate::clever_error_rendering::render_clever_error_opt(
@@ -4040,8 +4006,13 @@ pub(crate) async fn dry_run_or_execute_or_serialize(
                 )
                 .await
                 {
-                    Some(rendered) => bail!("Error executing transaction: {rendered}"),
-                    None => bail!("Error executing transaction: {:?}", effects.status()),
+                    Some(rendered) => {
+                        bail!("Error executing transaction '{digest}': {rendered}")
+                    }
+                    None => bail!(
+                        "Error executing transaction '{digest}': {:?}",
+                        effects.status()
+                    ),
                 }
             }
             Ok(IotaClientCommandResult::ExecutedTransaction(
