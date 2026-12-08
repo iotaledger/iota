@@ -86,7 +86,18 @@ retries = 4
 priority = -100
 filter = '''
 (package(iota) and (test(test_faucet_batch) or test(test_faucet_batch_concurrent_requests)))
-or (package(iota-e2e-tests) and (test(test_reconfig_with_committee_change_stress_determinism) or test(test_full_node_sync_flood_determinism) or test(test_passive_reconfig_determinism) or test(test_hash_collections) or test(test_net_determinism) or test(test_apy)))
+or (package(iota-e2e-tests) and (test(test_full_node_sync_flood_determinism) or test(test_passive_reconfig_determinism) or test(test_hash_collections) or test(test_net_determinism) or test(test_apy)))
+'''
+
+[[profile.default.overrides]]
+# A slow, flaky #[sim_test] test that runs its simulation twice and compares
+# the results. It keeps 8 threads to itself, so a busy runner slows it down
+# less, and starts first, so it doesn't finish last.
+threads-required = 8
+retries = 4
+priority = 100
+filter = '''
+(package(iota-e2e-tests) and test(test_reconfig_with_committee_change_stress_determinism))
 '''
 
 [[profile.default.overrides]]
