@@ -2886,13 +2886,12 @@ impl Debug for IotaClientCommandResult {
                 // Convert here (not via the `Serialize` impl) so a conversion
                 // failure surfaces as an error rather than a success-looking
                 // `{"error": ...}` JSON object.
-                let response = crate::executed_transaction_response::executed_transaction_to_response(
-                    &out.executed,
-                )?;
-                let response = crate::executed_transaction_response::narrow_response(
-                    response,
-                    &out.sections,
-                );
+                let response =
+                    crate::executed_transaction_response::executed_transaction_to_response(
+                        &out.executed,
+                    )?;
+                let response =
+                    crate::executed_transaction_response::narrow_response(response, &out.sections);
                 Ok(serde_json::to_string_pretty(&response)?)
             }
             IotaClientCommandResult::Object(object, content, display) => {

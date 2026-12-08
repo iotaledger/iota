@@ -14,8 +14,8 @@
 use std::{collections::BTreeMap, str::FromStr};
 
 use iota_json_rpc_types::{
-    DisplayFieldsResponse, IotaObjectData, IotaObjectResponse, IotaParsedData, IotaParsedMoveObject,
-    IotaRawData, IotaRawMoveObject,
+    DisplayFieldsResponse, IotaObjectData, IotaObjectResponse, IotaParsedData,
+    IotaParsedMoveObject, IotaRawData, IotaRawMoveObject,
 };
 use iota_sdk_types::{Object, ObjectData, ObjectType};
 use serde_json::Value;
