@@ -36,7 +36,7 @@ use crate::{
     authority::{
         AuthorityMetrics, AuthorityState, ExecutionEnv,
         authority_per_epoch_store::{
-            CongestionControlParameters, PreviouslyDeferredTransactions,
+            AuthorityPerEpochStore, CongestionControlParameters, PreviouslyDeferredTransactions,
             consensus_quarantine::ConsensusCommitOutput,
         },
         authority_test_utils::{
@@ -2300,6 +2300,16 @@ struct SharedObjectSequencing {
 
 impl SharedObjectSequencing {
     async fn new(limit: u64, gas_objects: usize, workers: Option<u16>) -> Self {
+        Self::new_with_config(limit, gas_objects, workers, |_| {}).await
+    }
+
+    /// Like [`Self::new`], with `adjust` applied to the protocol config last.
+    async fn new_with_config(
+        limit: u64,
+        gas_objects: usize,
+        workers: Option<u16>,
+        adjust: impl FnOnce(&mut ProtocolConfig),
+    ) -> Self {
         let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
         let mut protocol_config =
             ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
@@ -2317,6 +2327,7 @@ impl SharedObjectSequencing {
             protocol_config
                 .set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
         }
+        adjust(&mut protocol_config);
         let authority = TestAuthorityBuilder::new()
             .with_reference_gas_price(TEST_ONLY_GAS_PRICE)
             .with_protocol_config(protocol_config)
@@ -3138,6 +3149,283 @@ async fn test_dependency_wait_records_no_suggested_gas_price() {
             .collect::<Vec<_>>(),
         vec![None]
     );
+}
+
+/// The suggested gas price stored for the only transaction deferred under
+/// `key`.
+fn deferred_suggested_gas_price(
+    epoch_store: &AuthorityPerEpochStore,
+    key: DeferralKey,
+) -> Option<u64> {
+    let deferred = epoch_store.get_all_deferred_transactions_for_test();
+    let (_, transactions) = deferred
+        .iter()
+        .find(|(deferral_key, _)| *deferral_key == key)
+        .unwrap_or_else(|| panic!("no transaction is deferred under {key:?}"));
+    let [transaction] = transactions.as_slice() else {
+        panic!("expected one transaction deferred under {key:?}");
+    };
+    transaction.suggested_gas_price()
+}
+
+/// Gives transactions that use randomness a deferral limit of their own, above
+/// `max_deferral_rounds_for_congestion_control`.
+fn with_randomness_deferral_limit(config: &mut ProtocolConfig) {
+    config.set_max_deferral_rounds_for_congestion_control_for_randomness_for_testing(50);
+}
+
+/// With the execution workers full, a transaction that uses randomness stays
+/// deferred past `max_deferral_rounds_for_congestion_control`, which cancels
+/// any other transaction, and is cancelled past its own limit.
+#[tokio::test]
+async fn test_randomness_transaction_is_cancelled_past_its_own_deferral_limit() {
+    telemetry_subscribers::init_for_testing();
+    // One worker and one transaction per commit: the highest gas price takes
+    // it.
+    let sequencing =
+        SharedObjectSequencing::new_with_config(1, 5, Some(1), with_randomness_deferral_limit)
+            .await;
+    let epoch_store = sequencing.authority.epoch_store_for_testing();
+    let protocol_config = epoch_store.protocol_config();
+    let max_deferral_rounds = protocol_config.max_deferral_rounds_for_congestion_control();
+    let max_deferral_rounds_for_randomness =
+        protocol_config.max_deferral_rounds_for_congestion_control_for_randomness();
+    assert!(max_deferral_rounds < max_deferral_rounds_for_randomness);
+    let rgp = TEST_ONLY_GAS_PRICE;
+    let regular = sequencing.transaction(0, &[], rgp, None, false);
+    let with_randomness = sequencing.transaction(1, &[], rgp, None, true);
+    let is_cancelled =
+        |assigned: &AssignedTxAndVersions, gas_index: usize, tx: &VerifiedTransaction| {
+            assigned_version(assigned, tx, sequencing.gas_ids[gas_index])
+                .is_some_and(|version| version.is_congested())
+        };
+
+    // Both were first deferred at round 1. Past the limit of other
+    // transactions, only the one that uses randomness stays deferred.
+    let round = max_deferral_rounds + 1;
+    let taking_the_worker = sequencing.transaction(2, &[], 2 * rgp, None, false);
+    let previously_deferred = [
+        (
+            *regular.digest(),
+            (DeferralKey::new_for_consensus_round(round, 1), None),
+        ),
+        (
+            *with_randomness.digest(),
+            (DeferralKey::new_for_randomness(1), None),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let (scheduled, assigned) = sequencing
+        .sequence(
+            vec![
+                sequenced(&taking_the_worker),
+                sequenced(&regular),
+                sequenced(&with_randomness),
+            ],
+            vec![],
+            previously_deferred,
+            round,
+            Some(RandomnessRound::new(0)),
+        )
+        .await;
+    assert_eq!(
+        scheduled.into_iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from([*taking_the_worker.digest(), *regular.digest()])
+    );
+    assert!(is_cancelled(&assigned, 0, &regular));
+    deferred_suggested_gas_price(
+        &epoch_store,
+        DeferralKey::new_for_consensus_round(round + 1, 1),
+    )
+    .expect("a deferral for execution-worker congestion records a suggested gas price");
+
+    // The last round within its own limit.
+    let round = max_deferral_rounds_for_randomness;
+    let taking_the_worker = sequencing.transaction(3, &[], 2 * rgp, None, false);
+    let previously_deferred: PreviouslyDeferredTransactions = [(
+        *with_randomness.digest(),
+        (DeferralKey::new_for_randomness(1), None),
+    )]
+    .into_iter()
+    .collect();
+    let (scheduled, _) = sequencing
+        .sequence(
+            vec![sequenced(&taking_the_worker), sequenced(&with_randomness)],
+            vec![],
+            previously_deferred.clone(),
+            round,
+            Some(RandomnessRound::new(1)),
+        )
+        .await;
+    assert_eq!(scheduled, vec![*taking_the_worker.digest()]);
+
+    // One round later it is cancelled.
+    let round = max_deferral_rounds_for_randomness + 1;
+    let taking_the_worker = sequencing.transaction(4, &[], 2 * rgp, None, false);
+    let (scheduled, assigned) = sequencing
+        .sequence(
+            vec![sequenced(&taking_the_worker), sequenced(&with_randomness)],
+            vec![],
+            previously_deferred,
+            round,
+            Some(RandomnessRound::new(2)),
+        )
+        .await;
+    assert_eq!(
+        scheduled.into_iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from([*taking_the_worker.digest(), *with_randomness.digest()])
+    );
+    assert!(is_cancelled(&assigned, 1, &with_randomness));
+}
+
+/// A transaction that uses randomness keeps the lowest suggested gas price of
+/// the commits it found no worker at: a wait for randomness in between records
+/// no price and keeps the earlier one.
+#[tokio::test]
+async fn test_randomness_wait_keeps_the_suggested_gas_price() {
+    telemetry_subscribers::init_for_testing();
+    let sequencing =
+        SharedObjectSequencing::new_with_config(1, 4, Some(1), with_randomness_deferral_limit)
+            .await;
+    let epoch_store = sequencing.authority.epoch_store_for_testing();
+    let rgp = TEST_ONLY_GAS_PRICE;
+    let with_randomness = sequencing.transaction(0, &[], rgp, None, true);
+    let deferred_as = |key: DeferralKey, suggested_gas_price| -> PreviouslyDeferredTransactions {
+        [(*with_randomness.digest(), (key, suggested_gas_price))]
+            .into_iter()
+            .collect()
+    };
+
+    // Round 1 generates randomness, and the worker goes to a higher gas price.
+    let taking_the_worker = sequencing.transaction(1, &[], 5 * rgp, None, false);
+    sequencing
+        .sequence(
+            vec![sequenced(&taking_the_worker), sequenced(&with_randomness)],
+            vec![],
+            PreviouslyDeferredTransactions::default(),
+            1,
+            Some(RandomnessRound::new(0)),
+        )
+        .await;
+    let key = DeferralKey::new_for_consensus_round(2, 1);
+    let first_price = deferred_suggested_gas_price(&epoch_store, key).unwrap();
+    assert!(first_price > 5 * rgp);
+
+    // Round 2 generates none.
+    sequencing
+        .sequence(
+            vec![sequenced(&with_randomness)],
+            vec![],
+            deferred_as(key, Some(first_price)),
+            2,
+            None,
+        )
+        .await;
+    let waiting_for_randomness = DeferralKey::new_for_randomness(1);
+    assert_eq!(
+        deferred_suggested_gas_price(&epoch_store, waiting_for_randomness),
+        Some(first_price)
+    );
+
+    // Round 3 generates randomness again, and the worker goes to a lower gas
+    // price than at round 1.
+    let taking_the_worker = sequencing.transaction(2, &[], 3 * rgp, None, false);
+    sequencing
+        .sequence(
+            vec![sequenced(&taking_the_worker), sequenced(&with_randomness)],
+            vec![],
+            deferred_as(waiting_for_randomness, Some(first_price)),
+            3,
+            Some(RandomnessRound::new(1)),
+        )
+        .await;
+    let key = DeferralKey::new_for_consensus_round(4, 1);
+    let lowest_price = deferred_suggested_gas_price(&epoch_store, key).unwrap();
+    assert!(3 * rgp < lowest_price && lowest_price < first_price);
+
+    // A higher gas price at a later commit does not raise it.
+    let taking_the_worker = sequencing.transaction(3, &[], 7 * rgp, None, false);
+    sequencing
+        .sequence(
+            vec![sequenced(&taking_the_worker), sequenced(&with_randomness)],
+            vec![],
+            deferred_as(waiting_for_randomness, Some(lowest_price)),
+            5,
+            Some(RandomnessRound::new(2)),
+        )
+        .await;
+    assert_eq!(
+        deferred_suggested_gas_price(&epoch_store, DeferralKey::new_for_consensus_round(6, 1)),
+        Some(lowest_price)
+    );
+}
+
+/// Without a deferral limit of their own, as on every chain without the
+/// execution worker limit, transactions that use randomness are cancelled past
+/// `max_deferral_rounds_for_congestion_control`, and a wait for randomness
+/// drops the suggested gas price an earlier deferral recorded.
+#[tokio::test]
+async fn test_randomness_transaction_without_its_own_deferral_limit() {
+    telemetry_subscribers::init_for_testing();
+    let sequencing = SharedObjectSequencing::new_with_config(1, 2, None, |config| {
+        config.disable_max_concurrent_execution_workers_for_testing();
+        config.disable_max_deferral_rounds_for_congestion_control_for_randomness_for_testing();
+    })
+    .await;
+    let epoch_store = sequencing.authority.epoch_store_for_testing();
+    let max_deferral_rounds = epoch_store
+        .protocol_config()
+        .max_deferral_rounds_for_congestion_control();
+    let rgp = TEST_ONLY_GAS_PRICE;
+    // Both use randomness and the same object, which takes one transaction
+    // per commit.
+    let object = sequencing.shared_object();
+    let taking_the_object = sequencing.transaction(0, &[&object], 2 * rgp, None, true);
+    let with_randomness = sequencing.transaction(1, &[&object], rgp, None, true);
+
+    // Deferred for congestion at round 1 with a suggested gas price, it waits
+    // for randomness at round 2.
+    sequencing
+        .sequence(
+            vec![],
+            vec![sequenced(&with_randomness)],
+            [(
+                *with_randomness.digest(),
+                (DeferralKey::new_for_consensus_round(2, 1), Some(2 * rgp)),
+            )]
+            .into_iter()
+            .collect(),
+            2,
+            None,
+        )
+        .await;
+    let waiting_for_randomness = DeferralKey::new_for_randomness(1);
+    assert_eq!(
+        deferred_suggested_gas_price(&epoch_store, waiting_for_randomness),
+        None
+    );
+
+    // First deferred at round 1, it is cancelled at the first commit past the
+    // limit that has no room for it.
+    let round = max_deferral_rounds + 1;
+    let (scheduled, assigned) = sequencing
+        .sequence(
+            vec![],
+            vec![sequenced(&taking_the_object), sequenced(&with_randomness)],
+            [(*with_randomness.digest(), (waiting_for_randomness, None))]
+                .into_iter()
+                .collect(),
+            round,
+            Some(RandomnessRound::new(0)),
+        )
+        .await;
+    assert_eq!(
+        scheduled.into_iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from([*taking_the_object.digest(), *with_randomness.digest()])
+    );
+    let version = assigned_version(&assigned, &with_randomness, object.id()).unwrap();
+    assert!(version.is_congested(), "{version:?}");
 }
 
 /// A validator that leaves `metrics.groups` at its default exposes the
