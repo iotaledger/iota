@@ -2398,13 +2398,13 @@ mod tests {
         assert!(explored);
     }
 
-    /// A new useful peer replaces the slowest selected peer only if it is
-    /// faster.
+    /// A new useful peer replaces the slowest selected peer only when it is the
+    /// fastest useful peer.
     #[rstest]
-    #[case::faster(10, [1, 2, 4])]
-    #[case::slower(1_000, [1, 2, 3])]
+    #[case::fastest(10, [1, 2, 4])]
+    #[case::faster_than_slowest_but_not_fastest(250, [1, 2, 3])]
     #[tokio::test]
-    async fn test_useful_peer_replaces_slowest_selected_peer_only_if_faster(
+    async fn test_useful_peer_replaces_slowest_selected_peer_only_if_fastest(
         #[case] new_peer_latency_ms: u64,
         #[case] selected: [u8; 3],
     ) {
