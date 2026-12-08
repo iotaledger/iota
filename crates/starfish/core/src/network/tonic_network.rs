@@ -2748,13 +2748,11 @@ mod tests {
         use std::time::Duration;
 
         use http::uri::PathAndQuery;
-        use parking_lot::Mutex;
         use prometheus_filtered::core::Collector;
         use tonic::{Request, client::Grpc};
         use tonic_prost::ProstCodec;
 
-        use super::{Channel, FetchCommitsRequest, FetchCommitsResponse, TonicManager};
-        use crate::network::test_network::TestService;
+        use super::{Channel, FetchCommitsRequest, FetchCommitsResponse};
 
         const UNKNOWN_METHODS: usize = 128;
 
@@ -2781,24 +2779,8 @@ mod tests {
             .map(|_| ())
         }
 
-        let (context, keys) = Context::new_for_test(4);
-        let server_index = context.committee.to_authority_index(0).unwrap();
-        let server_context = Arc::new(context.clone().with_authority_index(server_index));
-        let mut server = TonicManager::new(server_context.clone(), keys[0].0.clone());
-        server
-            .install_service(
-                Arc::new(Mutex::new(TestService::new())),
-                Arc::new(MisbehaviorStore::new(&context)),
-            )
-            .await;
-
-        let client_context = Arc::new(
-            context
-                .clone()
-                .with_authority_index(context.committee.to_authority_index(1).unwrap()),
-        );
-        let client =
-            TonicManager::<Mutex<TestService>>::new(client_context, keys[1].0.clone()).client();
+        let (server, client, server_index, _) =
+            serve(Arc::new(Mutex::new(TestService::new()))).await;
         let channel = client
             .channel_pool
             .get_channel(
@@ -2817,7 +2799,7 @@ mod tests {
             assert_eq!(status.code(), tonic::Code::Unimplemented);
         }
 
-        let inbound = &server_context.metrics.network_metrics.inbound;
+        let inbound = &server.context.metrics.network_metrics.inbound;
         assert_eq!(routes(&inbound.requests), ["unknown"]);
         assert_eq!(routes(&inbound.inflight_requests), ["unknown"]);
         assert_eq!(routes(&inbound.request_latency), ["unknown"]);
@@ -3321,14 +3303,8 @@ mod tests {
     async fn a_fast_sync_response_arrives_chunk_by_chunk() {
         use std::time::Duration;
 
-        use bytes::Bytes;
-        use parking_lot::Mutex;
+        use crate::network::NetworkClient as _;
 
-        use super::TonicManager;
-        use crate::network::{NetworkClient as _, test_network::TestService};
-
-        let (context, keys) = Context::new_for_test(4);
-        let server_index = context.committee.to_authority_index(0).unwrap();
         // Sized for four transaction references each, so the requester accepts
         // up to eight entries.
         let commits = vec![Bytes::from(vec![1u8; 4 * SERIALIZED_TRANSACTION_REF_BYTES]); 2];
@@ -3347,25 +3323,7 @@ mod tests {
             .map(Ok)
             .chain([Err(ConsensusError::Shutdown)])
             .collect();
-        let mut server = TonicManager::new(
-            Arc::new(context.clone().with_authority_index(server_index)),
-            keys[0].0.clone(),
-        );
-        server
-            .install_service(
-                Arc::new(Mutex::new(service)),
-                Arc::new(MisbehaviorStore::new(&context)),
-            )
-            .await;
-        let client = TonicManager::<Mutex<TestService>>::new(
-            Arc::new(
-                context
-                    .clone()
-                    .with_authority_index(context.committee.to_authority_index(1).unwrap()),
-            ),
-            keys[1].0.clone(),
-        )
-        .client();
+        let (_server, client, server_index, _) = serve(Arc::new(Mutex::new(service))).await;
 
         let response = client
             .fetch_commits_and_transactions(server_index, (1..=2).into(), Duration::from_secs(5))
@@ -3843,32 +3801,13 @@ mod tests {
     async fn the_deprecated_method_is_answered_without_reading_its_body() {
         use std::time::Duration;
 
-        use parking_lot::Mutex;
-
         use super::{
             DEPRECATED_METHOD, DEPRECATED_METHOD_MESSAGE, GetLatestRoundsRequest,
-            GetLatestRoundsResponse, TonicManager,
+            GetLatestRoundsResponse,
         };
-        use crate::network::test_network::TestService;
 
-        let (context, keys) = Context::new_for_test(4);
-        let server_index = context.committee.to_authority_index(0).unwrap();
-        let server_context = Arc::new(context.clone().with_authority_index(server_index));
-        let mut server = TonicManager::new(server_context, keys[0].0.clone());
-        server
-            .install_service(
-                Arc::new(Mutex::new(TestService::new())),
-                Arc::new(MisbehaviorStore::new(&context)),
-            )
-            .await;
-
-        let client_context = Arc::new(
-            context
-                .clone()
-                .with_authority_index(context.committee.to_authority_index(1).unwrap()),
-        );
-        let client =
-            TonicManager::<Mutex<TestService>>::new(client_context, keys[1].0.clone()).client();
+        let (_server, client, server_index, _) =
+            serve(Arc::new(Mutex::new(TestService::new()))).await;
 
         let path = format!("{CONSENSUS_SERVICE_PATH_PREFIX}{DEPRECATED_METHOD}");
         let Err(status) = tokio::time::timeout(
