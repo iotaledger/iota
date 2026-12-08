@@ -1505,10 +1505,10 @@ mod tests {
         );
     }
 
-    /// A second header for a slot is still suspended when it arrives from an
-    /// exempt source: as a requested ref via the header synchronizer, or from
-    /// certified catch-up. Fetch-response gap-fill headers run under their own
-    /// source and are subject to the cap.
+    /// The slot cap keeps a second header for a slot when it arrives from an
+    /// exempt source: a requested ref via the header synchronizer, or certified
+    /// catch-up. Fetch-response gap-fill headers run under their own source and
+    /// are subject to the cap.
     #[rstest]
     #[case::header_synchronizer_requested(DataSource::HeaderSynchronizerRequested, true)]
     #[case::commit_syncer(DataSource::CommitSyncer, true)]
