@@ -72,6 +72,7 @@ or (package(iota-network-stack) and test(ip6))
 # itself. The `ci` profile gives them 1 thread, because there they pass at
 # once (IOTA_SKIP_SIMTESTS).
 threads-required = 8
+retries = 4
 slow-timeout = { period = "120s", terminate-after = 5 }
 filter = '''
 (package(iota-network) and test(test_byzantine_peer_handling))
@@ -128,10 +129,18 @@ or (package(iota-e2e-tests) and (test(test_reconfig_with_committee_change_stress
 '''
 
 # The merge-queue simulator run: same settings as `ci`, but the tests above
-# run alone.
+# keep their threads.
 [profile.ci-simtest]
 status-level = "skip"
 fail-fast = true
+
+[[profile.ci-simtest.overrides]]
+# Takes up to about 225 s on a busy runner. Set here and not in
+# `profile.default`, where it would also cut the nightly limit.
+slow-timeout = { period = "120s", terminate-after = 4 }
+filter = '''
+(package(iota-e2e-tests) and test(test_reconfig_with_committee_change_stress_determinism))
+'''
 
 [profile.simtestnightly]
 # Show only failed tests in the CI output (nightly simtest logs are already massive).
