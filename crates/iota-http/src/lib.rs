@@ -240,8 +240,7 @@ impl<A> ServerHandle<A> {
     /// Checks if the Server is gone without having completed a shutdown, which
     /// means its task panicked or was dropped.
     ///
-    /// False also covers a server that is still serving, so it answers "was
-    /// the server lost", not "is the server up".
+    /// Returns false while the server is still running.
     pub fn stopped_unexpectedly(&self) -> bool {
         self.0.exit_state.load(std::sync::atomic::Ordering::Acquire) == SERVER_STOPPED
     }
@@ -2221,7 +2220,7 @@ mod tests {
             "the panicking request must not answer"
         );
 
-        // Wait for the accept loop to observe the failed connection.
+        // Wait for the panicking connection to be closed.
         tokio::time::timeout(Duration::from_secs(10), async {
             while !handle.connections().is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;

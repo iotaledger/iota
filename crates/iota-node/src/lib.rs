@@ -2651,7 +2651,7 @@ impl SpawnOnce {
                     // Losing the listener leaves the node running without its gRPC
                     // interface, so make it fail visibly.
                     if let Err(err) = server.serve().await {
-                        fatal!("Validator gRPC server stopped: {err}");
+                        fatal!("Validator gRPC server failed: {err}");
                     }
                     info!("Server stopped");
                 });
