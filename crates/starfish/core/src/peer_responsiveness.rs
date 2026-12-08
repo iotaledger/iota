@@ -1080,56 +1080,48 @@ mod tests {
         );
     }
 
-    /// The fallbacks are consulted in order, so a peer the other commit syncer
-    /// measured is placed by that measurement even when the transactions
-    /// synchronizer has a much quicker one for it.
-    #[test]
-    fn commit_sync_reads_the_other_commit_syncer_before_transactions() {
-        for (source, other) in [
-            (DataSource::CommitSyncer, DataSource::FastCommitSyncer),
-            (DataSource::FastCommitSyncer, DataSource::CommitSyncer),
-        ] {
-            let pr = responsiveness(4);
-            // Peer 1 is slow on the other commit syncer but quick on
-            // transaction fetches; peer 2 is only known to the latter.
-            pr.record_success(other, idx(1), ms(5_000));
-            pr.record_success(DataSource::TransactionSynchronizer, idx(1), ms(10));
-            pr.record_success(DataSource::TransactionSynchronizer, idx(2), ms(10));
+    /// The fallbacks are consulted in order: both commit syncers read the
+    /// other commit syncer and the header synchronizer before the transactions
+    /// synchronizer. A peer an earlier fallback measured is placed by that
+    /// measurement even when the transactions synchronizer has a much quicker
+    /// one for it.
+    #[rstest]
+    #[case::commit_sync_reads_fast_commit_sync(
+        DataSource::CommitSyncer,
+        DataSource::FastCommitSyncer
+    )]
+    #[case::fast_commit_sync_reads_commit_sync(
+        DataSource::FastCommitSyncer,
+        DataSource::CommitSyncer
+    )]
+    #[case::commit_sync_reads_header_sync(
+        DataSource::CommitSyncer,
+        DataSource::HeaderSynchronizerRequested
+    )]
+    #[case::fast_commit_sync_reads_header_sync(
+        DataSource::FastCommitSyncer,
+        DataSource::HeaderSynchronizerRequested
+    )]
+    fn commit_sync_reads_an_earlier_fallback_before_transactions(
+        #[case] source: DataSource,
+        #[case] earlier: DataSource,
+    ) {
+        let pr = responsiveness(4);
+        // Peer 1 is slow on the earlier fallback but quick on transaction
+        // fetches; peer 2 is only known to the latter.
+        pr.record_success(earlier, idx(1), ms(5_000));
+        pr.record_success(DataSource::TransactionSynchronizer, idx(1), ms(10));
+        pr.record_success(DataSource::TransactionSynchronizer, idx(2), ms(10));
 
-            let counts = lead_counts(&pr, source, &[idx(1), idx(2)], 10_000, 5);
+        let counts = lead_counts(&pr, source, &[idx(1), idx(2)], 10_000, 5);
 
-            // Reading the transactions synchronizer first would place both
-            // peers at 10ms and split the lead evenly between them.
-            let leads = *counts.get(&idx(2)).unwrap_or(&0) as f64 / 10_000.0;
-            assert!(
-                leads > 0.9,
-                "{source:?} should rank by what {other:?} measured, got {counts:?}"
-            );
-        }
-    }
-
-    /// Both commit syncers read the header synchronizer before the
-    /// transactions synchronizer.
-    #[test]
-    fn commit_sync_reads_the_header_synchronizer_before_transactions() {
-        for source in [DataSource::CommitSyncer, DataSource::FastCommitSyncer] {
-            let pr = responsiveness(4);
-            // Peer 1 is slow on header fetches but quick on transaction
-            // fetches; peer 2 is only known to the latter.
-            pr.record_success(DataSource::HeaderSynchronizerRequested, idx(1), ms(5_000));
-            pr.record_success(DataSource::TransactionSynchronizer, idx(1), ms(10));
-            pr.record_success(DataSource::TransactionSynchronizer, idx(2), ms(10));
-
-            let counts = lead_counts(&pr, source, &[idx(1), idx(2)], 10_000, 5);
-
-            // Reading the transactions synchronizer first would place both peers
-            // at 10ms and split the lead evenly between them.
-            let leads = *counts.get(&idx(2)).unwrap_or(&0) as f64 / 10_000.0;
-            assert!(
-                leads > 0.9,
-                "{source:?} should rank by what the header synchronizer measured, got {counts:?}"
-            );
-        }
+        // Reading the transactions synchronizer first would place both peers
+        // at 10ms and split the lead evenly between them.
+        let leads = *counts.get(&idx(2)).unwrap_or(&0) as f64 / 10_000.0;
+        assert!(
+            leads > 0.9,
+            "{source:?} should rank by what {earlier:?} measured, got {counts:?}"
+        );
     }
 
     /// Fallback latencies that are all the same say nothing about which peer is
