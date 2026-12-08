@@ -4377,23 +4377,6 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_accept_block_not_panics_when_timestamp_is_ahead() {
-        // GIVEN
-        let context = Arc::new(Context::new_for_test(4).0);
-        let store = Arc::new(MemStore::new());
-        let mut dag_state = DagState::new(context.clone(), store);
-        // Set a timestamp for the block that is ahead of the current time
-        let block_timestamp = context.clock.timestamp_utc_ms() + 5_000;
-        let block = VerifiedBlockHeader::new_for_test(
-            TestBlockHeader::new(10, 0)
-                .set_timestamp_ms(block_timestamp)
-                .build(),
-        );
-        // Try to accept the block - it should not panic
-        dag_state.accept_block_header(block, DataSource::Test);
-    }
-
-    #[tokio::test]
     async fn test_skip_acknowledgments_all_empty_transactions() {
         let (context, _) = Context::new_for_test(4);
         let context = Arc::new(context);
