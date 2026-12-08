@@ -1870,8 +1870,8 @@ mod tests {
         // Some overlap.
         check(&[0, 1, 2], &[2, 3], 4);
         // An acknowledged first ancestor is repeated at the end.
-        let references = check(&[0, 1, 2, 3], &[0, 2, 3, 4], 6);
-        assert_eq!(references.last(), Some(&refs[0]));
+        let compressed = check(&[0, 1, 2, 3], &[0, 2, 3, 4], 6);
+        assert_eq!(compressed.last(), Some(&refs[0]));
         // Full overlap.
         check(&[0, 1, 2], &[0, 1, 2], 4);
     }
