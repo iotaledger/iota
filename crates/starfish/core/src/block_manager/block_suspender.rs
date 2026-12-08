@@ -515,12 +515,12 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn evict_below_round_keeps_dep_above_floor() {
         let mut suspender = new_suspender();
-        let a_lower = block_ref(3, 2);
-        let a_low = block_ref(5, 0);
-        let c_high = block_ref(20, 0);
-        let b = header(25, 1, vec![a_lower, a_low, c_high]);
+        let below_floor = block_ref(3, 2);
+        let at_floor = block_ref(5, 0);
+        let above_floor = block_ref(20, 0);
+        let b = header(25, 1, vec![below_floor, at_floor, above_floor]);
         let mut input = BTreeMap::new();
-        input.insert(b, BTreeSet::from([a_lower, a_low, c_high]));
+        input.insert(b, BTreeSet::from([below_floor, at_floor, above_floor]));
 
         let (_accepted, _) = suspender.accept_or_suspend_received_headers(input);
 
@@ -530,8 +530,11 @@ pub(crate) mod tests {
         assert_eq!(outcome.ancestors_evicted, 2);
         assert_eq!(outcome.fetch_entries_evicted, 2);
         assert_eq!(suspender.suspended_blocks_refs().len(), 1);
-        assert!(suspender.missing_ancestors.keys().eq([&c_high]));
-        assert_eq!(suspender.blocks_to_fetch_refs(), BTreeSet::from([c_high]));
+        assert!(suspender.missing_ancestors.keys().eq([&above_floor]));
+        assert_eq!(
+            suspender.blocks_to_fetch_refs(),
+            BTreeSet::from([above_floor])
+        );
     }
 
     #[tokio::test]
