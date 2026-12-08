@@ -4024,10 +4024,24 @@ mod test {
         for commit in commits.clone() {
             dag_state.add_commit(commit);
         }
-        dag_state.update_last_solid_subdag_base(subdag_bases.last().unwrap().clone());
 
-        // Flush the dag state (eviction is happening inside the flush)
+        // A flush before the solid base advances evicts no transactions. The
+        // flush after it has nothing to write, but must still evict.
         dag_state.flush();
+        let cached_transactions = |dag_state: &DagState| -> usize {
+            dag_state
+                .recent_transactions_by_authority
+                .iter()
+                .map(BTreeMap::len)
+                .sum()
+        };
+        let transactions_before = cached_transactions(&dag_state);
+        dag_state.update_last_solid_subdag_base(subdag_bases.last().unwrap().clone());
+        dag_state.flush();
+        assert!(
+            cached_transactions(&dag_state) < transactions_before,
+            "a flush with nothing to write must evict once the solid base advances"
+        );
 
         let last_committed_round = dag_state.last_committed_rounds();
         let expected_committed_rounds = (0..num_authorities)
@@ -4300,67 +4314,6 @@ mod test {
         assert_eq!(
             cached_rounds,
             (gc_round + 1..=NUM_ROUNDS).collect::<Vec<_>>()
-        );
-    }
-
-    /// Ensures `flush()` performs eviction even when there is nothing to write,
-    /// so changes in `last_solid_subdag_base` take effect.
-    #[tokio::test]
-    async fn test_flush_evicts_transactions_without_pending_writes() {
-        telemetry_subscribers::init_for_testing();
-        let num_authorities: u32 = 4;
-        let (mut context, _) = Context::new_for_test(num_authorities as usize);
-        const CACHED_ROUNDS: Round = 5;
-        context.parameters.dag_state_cached_rounds = CACHED_ROUNDS;
-        let context = Arc::new(context);
-        let store = Arc::new(MemStore::new());
-        let mut dag_state = DagState::new(context.clone(), store);
-
-        let num_rounds: u32 = 200;
-        let mut dag_builder = DagBuilder::new(context);
-        dag_builder.layers(1..=num_rounds).build();
-        let mut subdag_bases = vec![];
-        let mut commits = vec![];
-        for (subdag, commit) in dag_builder.get_sub_dag_and_commits(1..=num_rounds) {
-            subdag_bases.push(subdag.base);
-            commits.push(commit);
-        }
-
-        dag_state.accept_block_headers(dag_builder.block_headers(1..=num_rounds), DataSource::Test);
-        for verified_transactions in dag_builder.transactions(1..=num_rounds) {
-            dag_state.add_transactions(verified_transactions, DataSource::Test);
-        }
-        for commit in &commits {
-            dag_state.add_commit(commit.clone());
-        }
-
-        // First flush before updating the solid base.
-        dag_state.flush();
-
-        let transactions_after_first_flush: usize = dag_state
-            .recent_transactions_by_authority
-            .iter()
-            .map(BTreeMap::len)
-            .sum();
-
-        // Advance the solid base.
-        dag_state.update_last_solid_subdag_base(subdag_bases.last().unwrap().clone());
-
-        // Second flush: no pending writes, but the solid base has advanced.
-        dag_state.flush();
-
-        let transactions_after_second_flush: usize = dag_state
-            .recent_transactions_by_authority
-            .iter()
-            .map(BTreeMap::len)
-            .sum();
-
-        // The second flush should evict additional transactions because the
-        // solid base advanced.
-        assert!(
-            transactions_after_second_flush < transactions_after_first_flush,
-            "Second flush should evict transactions when solid base advances. \
-             Before: {transactions_after_first_flush}, after: {transactions_after_second_flush}"
         );
     }
 
