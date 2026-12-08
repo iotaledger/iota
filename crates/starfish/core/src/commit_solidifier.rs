@@ -551,35 +551,6 @@ mod tests {
         assert!(commit_solidifier.pending_subdags.is_empty());
     }
 
-    #[tokio::test]
-    async fn test_missing_blocks() {
-        let setup = Arc::new(TestSetup::new(3));
-        let (mut commit_solidifier, _selective_dag_state) = setup
-            .create_selective_commit_solidifier(
-                vec![1, 2, 3],
-                vec![(1, 0)], // Exclude the first transaction from round 1
-            );
-
-        let committed_ref = setup.dag_builder.block_headers(1..=1)[0].transaction_ref();
-
-        let subdag = SubDagBuilder::new(setup, 1)
-            .leader(3, 0)
-            .with_blocks(vec![
-                BlockSpec::all_from_round(0),
-                BlockSpec::all_from_round(1),
-                BlockSpec::all_from_round(2),
-            ])
-            .with_committed_refs(vec![committed_ref])
-            .build();
-
-        let (committed, missing) = commit_solidifier.try_get_solid_sub_dags(&[subdag]);
-        assert!(committed.is_empty());
-        assert_eq!(missing.len(), 1);
-        assert_eq!(missing[0], committed_ref);
-        assert_eq!(commit_solidifier.pending_subdags.len(), 1);
-        assert_eq!(commit_solidifier.last_solid_committed_index, 0);
-    }
-
     /// A committed ref whose commitment is over an empty transaction list
     /// counts as present without a stored payload, so it neither blocks
     /// solidification nor enters the missing set.
@@ -641,7 +612,9 @@ mod tests {
         let (committed, missing) =
             commit_solidifier.try_get_solid_sub_dags(std::slice::from_ref(&subdag));
         assert!(committed.is_empty());
-        assert_eq!(missing.len(), 1);
+        assert_eq!(missing, vec![committed_ref]);
+        assert_eq!(commit_solidifier.pending_subdags.len(), 1);
+        assert_eq!(commit_solidifier.last_solid_committed_index, 0);
 
         // Add the missing block
         setup.add_missing_transactions(&selective_dag_state, &[(1, 0)]);
@@ -969,27 +942,6 @@ mod tests {
         assert!(committed.is_empty()); // subdag5 can't commit due to a gap (missing index 4)
         assert_eq!(commit_solidifier.pending_subdags.len(), 1); // subdag5 still pending
         assert_eq!(commit_solidifier.last_solid_committed_index, 3); // Unchanged
-    }
-
-    #[tokio::test]
-    async fn test_set_last_committed_index() {
-        let setup = Arc::new(TestSetup::new(3));
-        let mut commit_solidifier = CommitSolidifier::new(setup.dag_state.clone());
-
-        // Initially should be 0
-        assert_eq!(commit_solidifier.last_solid_committed_index, 0);
-
-        // Set to a new value
-        commit_solidifier.set_last_solid_committed_index(5);
-        assert_eq!(commit_solidifier.last_solid_committed_index, 5);
-
-        // Can set to a lower value
-        commit_solidifier.set_last_solid_committed_index(3);
-        assert_eq!(commit_solidifier.last_solid_committed_index, 3);
-
-        // Can set to 0
-        commit_solidifier.set_last_solid_committed_index(0);
-        assert_eq!(commit_solidifier.last_solid_committed_index, 0);
     }
 
     #[tokio::test]

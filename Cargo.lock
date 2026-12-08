@@ -13977,6 +13977,7 @@ dependencies = [
  "iota-sdk-types",
  "rand 0.8.6",
  "rs_merkle",
+ "rstest",
  "serde",
  "serde_yaml",
  "tracing",
