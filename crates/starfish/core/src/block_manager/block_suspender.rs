@@ -521,27 +521,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn evict_below_round_unsuspends_single_dep() {
-        let mut suspender = new_suspender();
-        let a = block_ref(5, 0); // missing ancestor at floor
-        let b = header(10, 1, vec![a]);
-        let mut input = BTreeMap::new();
-        input.insert(b.clone(), BTreeSet::from([a]));
-
-        let (accepted, _) = suspender.accept_or_suspend_received_headers(input);
-        assert!(accepted.is_empty());
-        assert_eq!(suspender.suspended_blocks_refs().len(), 1);
-        assert!(suspender.headers_to_fetch.contains_key(&a));
-
-        let outcome = suspender.evict_below_round(5);
-
-        assert_eq!(outcome.unsuspended_headers, vec![b]);
-        assert_eq!(outcome.ancestors_evicted, 1);
-        assert_eq!(outcome.fetch_entries_evicted, 1);
-        assert!(suspender.is_empty());
-    }
-
-    #[tokio::test]
     async fn evict_below_round_keeps_dep_above_floor() {
         let mut suspender = new_suspender();
         let a_low = block_ref(5, 0);
@@ -591,6 +570,10 @@ pub(crate) mod tests {
             .map(|h| h.reference())
             .collect();
         assert_eq!(unsuspended_refs, BTreeSet::from([b_ref, c_ref]));
+        // Only `a` is at or below the floor; `b` is suspended, so it was never
+        // queued for fetching.
+        assert_eq!(outcome.ancestors_evicted, 1);
+        assert_eq!(outcome.fetch_entries_evicted, 1);
         assert!(suspender.is_empty());
     }
 
