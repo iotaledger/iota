@@ -16,6 +16,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -540,7 +541,7 @@ class RustTestOrchestrator:
     
     # run_cargo_nextest runs cargo-nextest with the given filter set, config path and manifest path
     def run_cargo_nextest(self, filter_set: str = "", config_path: str = ".config/nextest.toml",
-                         manifest_path: str = "", feature_set: str = "") -> int:
+                         manifest_path: str = "", feature_set: str = "", no_run: bool = False) -> int:
         # Prepare command parts
         parts = ["cargo", self.TEST_TYPE_NEXTEST, "run"]
         
@@ -566,13 +567,16 @@ class RustTestOrchestrator:
         if finalized_filter:
             parts.append(finalized_filter)
         
-        parts.extend(["--no-tests=warn"])
-        
-        if self.config['no_capture']:
-            parts.append("--nocapture")
-        
-        if self.config.get('no_fail_fast'):
-            parts.append("--no-fail-fast")
+        if no_run:
+            parts.append("--no-run")
+        else:
+            parts.extend(["--no-tests=warn"])
+            
+            if self.config['no_capture']:
+                parts.append("--nocapture")
+            
+            if self.config.get('no_fail_fast'):
+                parts.append("--no-fail-fast")
         
         # Tests written with #[sim_test] are often flaky if run as #[tokio::test] - this var
         # causes #[sim_test] to only run under the deterministic `simtest` job, and not the
@@ -582,6 +586,41 @@ class RustTestOrchestrator:
         command = " ".join(parts)
         return self.print_and_run_command(command, test_env)
     
+    # start_rpc_tests builds the iota-indexer rpc-tests and starts them in the background with "cargo test".
+    # Returns the running process and its log file, or the exit code if the build failed.
+    def start_rpc_tests(self):
+        # Normally this command can't use "all-features", because it would run the "pg_integration" tests as well,
+        # but only the "rpc-tests" binary runs here. With the whole workspace and all features under cargo's test profile,
+        # it is the same build as nextest's, so in CI it only links the rpc-tests binary. This depends on the build-override
+        # debug setting in the rust-tests job of _rust_tests.yml: without it, for example when run locally, this step
+        # rebuilds most of the workspace.
+        rpc_test_cmd = "cargo test --workspace --all-features --test rpc-tests"
+        if self.config.get('no_fail_fast'):
+            rpc_test_cmd += " --no-fail-fast"
+        # The build runs first and in the foreground, so it doesn't compete with the nextest run. Cargo doesn't hold
+        # its build lock while the tests run, so the background "cargo test" doesn't block nextest.
+        result = self.print_and_run_command(rpc_test_cmd + " --no-run")
+        if result != 0 or self.config['dry_run']:
+            return result
+        # `--nocapture` is an option of the test binaries, not of cargo, so it goes after `--`.
+        if self.config['no_capture']:
+            rpc_test_cmd += " -- --nocapture"
+        log = tempfile.TemporaryFile(mode='w+')
+        self.logger.info(f"Running in the background: {rpc_test_cmd}")
+        process = subprocess.Popen(rpc_test_cmd, shell=True, cwd=self.root_dir, stdout=log, stderr=subprocess.STDOUT, text=True)
+        return process, log
+
+    # finish_rpc_tests waits for the rpc-tests started by start_rpc_tests, prints their output and returns their exit code.
+    def finish_rpc_tests(self, rpc_tests) -> int:
+        process, log = rpc_tests
+        result = process.wait()
+        log.seek(0)
+        print("==== iota-indexer rpc-tests output ====", flush=True)
+        sys.stdout.write(log.read())
+        sys.stdout.flush()
+        log.close()
+        return result
+
     # run_cargo_simtest runs cargo-simtest with the given filter set and exclude set
     def run_cargo_simtest(self, filter_set: str = "") -> int:
         parts = ["scripts/simtest/cargo-simtest", self.TEST_TYPE_SIMTEST, "--profile", "ci-simtest", "--color", "always"]
@@ -721,32 +760,28 @@ class RustTestOrchestrator:
         
         # Run tests based on type
         if test_type == self.TEST_TYPE_NEXTEST:
-            result = self.run_cargo_nextest(combined_set)
-            if (propagate := handle_result(result)) is not None:
-                return propagate
-                
-            # Run special postgres shared runtime tests with cargo test
+            # Iota-indexer's RPC tests, which depend on a shared runtime, are incompatible with nextest due to its process-per-test execution model.
+            # They share no database or port with the nextest tests, so they run in the background during the nextest run,
+            # which ends with tests that run alone and leave most of the runner idle. They start after the build,
+            # so they don't slow it down.
+            rpc_tests = None
             if tests_pg_integration:
-                # Iota-indexer's RPC tests, which depend on a shared runtime, are incompatible with nextest due to its process-per-test execution model.
-                # "cargo test", on the other hand, allows tests to share state and resources by default.
-                #
-                # Normally the following line can't be run with "all-features", because it would execute the "pg_integration" tests as well,
-                # which rather should be run by "cargo nextest" and also not in parallel. "shared_test_runtime" feature flag should actually be used here,
-                # but since we filter by "rpc-tests", there are no "pg_integration" tests in the scope and it is fine to run with "all-features" here,
-                # which reduces compilation time because we already run the nextest tests with "all-features" beforehand.
-                # It runs over the whole workspace with all features under cargo's test profile, like the nextest run above, so in CI cargo
-                # reuses that build. This depends on the build-override debug setting in the rust-tests job of _rust_tests.yml: without it,
-                # for example when run locally, this step rebuilds most of the workspace.
-                rpc_test_cmd = "cargo test --workspace --all-features --test rpc-tests"
-                if self.config.get('no_fail_fast'):
-                    rpc_test_cmd += " --no-fail-fast"
-                # `--nocapture` is an option of the test binaries, not of cargo, so it goes after `--`.
-                if self.config['no_capture']:
-                    rpc_test_cmd += " -- --nocapture"
-                result = self.print_and_run_command(rpc_test_cmd)
+                result = self.run_cargo_nextest(combined_set, no_run=True)
                 if (propagate := handle_result(result)) is not None:
                     return propagate
-                    
+                rpc_tests = self.start_rpc_tests()
+                if isinstance(rpc_tests, int):
+                    if (propagate := handle_result(rpc_tests)) is not None:
+                        return propagate
+                    rpc_tests = None
+
+            result = self.run_cargo_nextest(combined_set)
+            rpc_result = self.finish_rpc_tests(rpc_tests) if rpc_tests else 0
+            if (propagate := handle_result(result)) is not None:
+                return propagate
+            if (propagate := handle_result(rpc_result)) is not None:
+                return propagate
+
         elif test_type == self.TEST_TYPE_SIMTEST:
             if not filter_overwrite:
                 combined_set = self.build_filterset_combined(
