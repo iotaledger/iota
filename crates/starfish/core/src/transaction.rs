@@ -1085,15 +1085,13 @@ mod tests {
             .unwrap();
 
         // Block 1: only the first two priority transactions fit; the third is held.
-        let (transactions, ack, limit) = consumer.next();
+        let (transactions, _ack, limit) = consumer.next();
         assert_eq!(decode(&transactions), vec!["p0", "p1"]);
         assert_eq!(limit, LimitReached::MaxNumOfTransactions);
-        ack(TransactionRef::default());
 
         // Block 2: the held priority transaction is drained ahead of the normal one.
-        let (transactions, ack, _limit) = consumer.next();
+        let (transactions, _ack, _limit) = consumer.next();
         assert_eq!(decode(&transactions), vec!["p2", "n0"]);
-        ack(TransactionRef::default());
         assert!(consumer.is_empty());
     }
 
