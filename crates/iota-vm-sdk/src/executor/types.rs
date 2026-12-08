@@ -55,9 +55,11 @@ impl ChainContext {
     /// Start from the protocol version and chain identifier. The epoch fields
     /// default to `0`; set them with the `with_*` methods.
     ///
-    /// For a run that targets no real network, pass `ChainIdentifier::default()`:
-    /// Move then reads an all-zero chain identifier and the protocol config is the
-    /// one for [`Chain::Unknown`](crate::Chain::Unknown).
+    /// Except for mainnet or testnet, `ChainIdentifier::default()` selects the
+    /// same protocol config as the chain's real identifier: the one for
+    /// [`Chain::Unknown`](crate::Chain::Unknown), or for the chain named by
+    /// `IOTA_PROTOCOL_CONFIG_CHAIN_OVERRIDE` when that is set. Move then reads
+    /// an all-zero chain identifier.
     pub fn new(protocol_version: ProtocolVersion, chain_identifier: ChainIdentifier) -> Self {
         Self {
             protocol_version,
