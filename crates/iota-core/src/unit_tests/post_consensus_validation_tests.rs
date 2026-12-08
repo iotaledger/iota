@@ -14068,7 +14068,9 @@ fn claim_lock(address: Address) -> ObjectReference {
 
 /// After execution, a claim is reported when its address was claimed before
 /// it ran, whatever its status, and when it did not create its account,
-/// unless this node's own certificate deny list denied it.
+/// unless this node's own certificate deny list denied it. Where an address
+/// can be claimed again after a failed claim, a cancelled claim is not
+/// reported, and neither is a failed claim that found its address claimed.
 #[test]
 fn claim_execution_fault_reports_a_repeated_or_failed_claim() {
     let failed = ExecutionStatus::Failure {
@@ -14080,22 +14082,64 @@ fn claim_execution_fault_reports_a_repeated_or_failed_claim() {
         command: None,
     };
 
-    assert_eq!(
-        crate::authority::claim_execution_fault(false, &ExecutionStatus::Success),
-        None
-    );
-    assert_eq!(
-        crate::authority::claim_execution_fault(false, &denied),
-        None
-    );
+    let cancelled = ExecutionStatus::Failure {
+        error: iota_sdk_types::ExecutionError::ExecutionCanceledDueToExecutionWorkerCongestion {
+            suggested_gas_price: 1_000,
+        },
+        command: None,
+    };
+
+    for claimable_after_failed_claims in [false, true] {
+        assert_eq!(
+            crate::authority::claim_execution_fault(
+                false,
+                &ExecutionStatus::Success,
+                claimable_after_failed_claims
+            ),
+            None
+        );
+        assert_eq!(
+            crate::authority::claim_execution_fault(false, &denied, claimable_after_failed_claims),
+            None
+        );
+        assert!(
+            crate::authority::claim_execution_fault(false, &failed, claimable_after_failed_claims)
+                .is_some_and(|fault| fault.contains("did not create its account"))
+        );
+        assert!(
+            crate::authority::claim_execution_fault(
+                true,
+                &ExecutionStatus::Success,
+                claimable_after_failed_claims
+            )
+            .is_some_and(|fault| fault.contains("already claimed"))
+        );
+    }
+
+    // Without the setting, a cancelled claim leaves its address locked, and
+    // no claim finds its address claimed.
     assert!(
-        crate::authority::claim_execution_fault(false, &failed)
+        crate::authority::claim_execution_fault(false, &cancelled, false)
             .is_some_and(|fault| fault.contains("did not create its account"))
     );
-    for status in [ExecutionStatus::Success, failed, denied] {
+    for status in [&failed, &denied, &cancelled] {
         assert!(
-            crate::authority::claim_execution_fault(true, &status)
+            crate::authority::claim_execution_fault(true, status, false)
                 .is_some_and(|fault| fault.contains("already claimed")),
+            "{status:?}"
+        );
+    }
+
+    // With it, the address of a cancelled claim can be claimed again, and
+    // the later claim can execute before the failed one on this node.
+    assert_eq!(
+        crate::authority::claim_execution_fault(false, &cancelled, true),
+        None
+    );
+    for status in [&failed, &denied, &cancelled] {
+        assert_eq!(
+            crate::authority::claim_execution_fault(true, status, true),
+            None,
             "{status:?}"
         );
     }
@@ -14458,9 +14502,10 @@ async fn claim_lock_counts_until_the_epoch_ends() {
 }
 
 /// Sets an execution worker limit and no deferral allowance, under which
-/// congestion control cancels one of two claims kept at one commit.
-fn one_execution_worker_without_deferral() -> OverrideGuard {
-    ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+/// congestion control cancels one of two claims kept at one commit, and
+/// `allow_claim_account_after_failed_claim` to `allow_claim_after_failed_claim`.
+fn one_execution_worker_without_deferral(allow_claim_after_failed_claim: bool) -> OverrideGuard {
+    ProtocolConfig::apply_overrides_for_testing(move |_, mut config| {
         config.set_per_object_congestion_control_mode_for_testing(
             iota_protocol_config::PerObjectCongestionControlMode::TotalTxCount,
         );
@@ -14469,6 +14514,8 @@ fn one_execution_worker_without_deferral() -> OverrideGuard {
         config.set_max_concurrent_execution_workers_for_testing(1);
         config.set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
         config.set_max_deferral_rounds_for_congestion_control_for_testing(0);
+        config
+            .set_allow_claim_account_after_failed_claim_for_testing(allow_claim_after_failed_claim);
         config
     })
 }
@@ -14495,14 +14542,15 @@ fn cancelled_claims(
         .collect()
 }
 
-/// With an execution worker limit and no deferral allowance, congestion
-/// control cancels one of two claims kept at a commit. Its lock still holds
-/// until the epoch ends, so its address cannot be claimed again in that
-/// epoch, which is why no version accepts claims together with that limit
-/// (see `every_kept_claim_account_can_execute` in `iota-protocol-config`).
+/// Without `allow_claim_account_after_failed_claim`, congestion control
+/// cancels one of two claims kept at a commit and its lock still holds until
+/// the epoch ends, so its address cannot be claimed again in that epoch. This
+/// is why a version that accepts claims together with an execution worker
+/// limit has to set it (see `every_kept_claim_account_can_execute` in
+/// `iota-protocol-config`).
 #[tokio::test]
 async fn claim_cancelled_by_worker_congestion_keeps_its_lock() {
-    let guard = one_execution_worker_without_deferral();
+    let guard = one_execution_worker_without_deferral(false);
     let accounts: Vec<(Address, AccountPrivateKey, ObjectId, ObjectId)> = (0..2)
         .map(|_| {
             let (address, key): (Address, AccountPrivateKey) = get_key_pair();
@@ -14559,6 +14607,389 @@ async fn claim_cancelled_by_worker_congestion_keeps_its_lock() {
             .zip(&retries)
             .map(|((address, ..), retried)| (*retried.digest(), already_explicit(*address)))
             .collect::<Vec<_>>()
+    );
+}
+
+/// Two claims of two addresses kept at commit 1 with one execution worker
+/// and no deferral allowance, so that congestion control cancelled one of
+/// them. Both have executed and the commit is fully executed.
+struct CancelledClaim {
+    s: HandlerObjectStateSetup,
+    /// The address of the cancelled claim, with its key and the gas coins it
+    /// has not used.
+    address: Address,
+    key: AccountPrivateKey,
+    gas: Vec<ObjectId>,
+    cancelled: VerifiedTransaction,
+    /// Both claims in the order of commit 1, and their effects.
+    first_claims: Vec<VerifiedTransaction>,
+    first_effects: Vec<TransactionEffects>,
+    /// The address of the claim that succeeded, with its key and an unused
+    /// gas coin.
+    claimed_address: Address,
+    claimed_key: AccountPrivateKey,
+    claimed_gas: ObjectId,
+}
+
+/// Builds a [`CancelledClaim`] with `allow_claim_account_after_failed_claim`
+/// set, where each address has `spare_gas_coins` unused gas coins.
+async fn cancel_one_of_two_claims(spare_gas_coins: usize) -> CancelledClaim {
+    let guard = one_execution_worker_without_deferral(true);
+    let mut accounts: Vec<(Address, AccountPrivateKey, Vec<ObjectId>)> = (0..2)
+        .map(|_| {
+            let (address, key): (Address, AccountPrivateKey) = get_key_pair();
+            let gas = (0..=spare_gas_coins).map(|_| ObjectId::random()).collect();
+            (address, key, gas)
+        })
+        .collect();
+    let s = setup_handler_object_state_with_config_guard(
+        accounts
+            .iter()
+            .flat_map(|(address, _, gas)| {
+                gas.iter()
+                    .map(move |id| Object::with_id_owner_for_testing(*id, *address))
+            })
+            .collect(),
+        Some(guard),
+    )
+    .await;
+    let claims: Vec<_> = accounts
+        .iter()
+        .map(|(address, key, gas)| s.build_claim(*address, key, &gas[0]))
+        .collect();
+
+    let (scheduled, assigned_versions) = s.process_at_with_versions(1, &claims).await;
+    assert_eq!(
+        scheduled.len(),
+        2,
+        "both claims are scheduled, one cancelled"
+    );
+    let [(cancelled, versions)] = &cancelled_claims(&claims, assigned_versions)[..] else {
+        panic!("one claim is cancelled");
+    };
+    let cancelled_effects = s.execute_executable(
+        &s.executable(cancelled.clone()),
+        ExecutionEnv::new().with_assigned_versions(versions.clone()),
+    );
+    assert!(
+        cancelled_effects.status().is_failure(),
+        "{:?}",
+        cancelled_effects.status()
+    );
+    let cancelled_index = claims
+        .iter()
+        .position(|claim| claim.digest() == cancelled.digest())
+        .unwrap();
+    let succeeded_effects = s.execute(claims[1 - cancelled_index].clone());
+    s.complete_commit(1, &[&cancelled_effects, &succeeded_effects]);
+
+    let (address, key, mut gas) = accounts.swap_remove(cancelled_index);
+    let (claimed_address, claimed_key, claimed_gas) = accounts.pop().unwrap();
+    gas.remove(0);
+    CancelledClaim {
+        s,
+        address,
+        key,
+        gas,
+        cancelled: cancelled.clone(),
+        first_claims: claims,
+        first_effects: vec![cancelled_effects, succeeded_effects],
+        claimed_address,
+        claimed_key,
+        claimed_gas: claimed_gas[1],
+    }
+}
+
+/// The error a claim of `address` is dropped with while the claim `holder`
+/// holds its lock without a known outcome.
+fn claim_pending(address: Address, holder: &VerifiedTransaction) -> IotaError {
+    UserInputError::AccountClaimPending {
+        address,
+        pending_transaction: *holder.digest(),
+    }
+    .into()
+}
+
+/// With `allow_claim_account_after_failed_claim` set, the address of a claim
+/// that congestion control cancelled can be claimed again in the same epoch.
+///
+/// While the horizon is below the commit of the first claims, a second claim
+/// and a plain signature of either address are dropped, none for good. Once
+/// the horizon reaches that commit, a second claim of the cancelled claim's
+/// address is kept and locks a reference of its own. A third claim is
+/// dropped, not for good, while the second has no outcome at the horizon, and
+/// for good once the second succeeded there. A second claim of the address
+/// whose first claim succeeded is dropped for good.
+#[tokio::test]
+async fn address_of_a_cancelled_claim_can_be_claimed_again() {
+    let c = cancel_one_of_two_claims(4).await;
+    let s = &c.s;
+    let k = s.horizon_distance();
+    assert_eq!(s.claim_lock_holder(c.address), Some(*c.cancelled.digest()));
+    let claimed_holder = s
+        .claim_lock_holder(c.claimed_address)
+        .expect("the claim that succeeded holds its lock");
+
+    let second = s.build_claim(c.address, &c.key, &c.gas[0]);
+    let transfer = s.build_transfer(&c.gas[1], &c.gas[2], c.address, &c.key, Address::random());
+    let claim_of_claimed = s.build_claim(c.claimed_address, &c.claimed_key, &c.claimed_gas);
+
+    // The horizon of commit `k` is commit 0, below the first claims.
+    let result = s
+        .validate_at(
+            k,
+            &[second.clone(), transfer.clone(), claim_of_claimed.clone()],
+        )
+        .await;
+    assert!(result.kept.is_empty(), "{:?}", result.kept);
+    assert_eq!(
+        result.dropped,
+        vec![
+            (*second.digest(), claim_pending(c.address, &c.cancelled)),
+            (*transfer.digest(), plain_signature_for(c.address)),
+            (
+                *claim_of_claimed.digest(),
+                UserInputError::AccountClaimPending {
+                    address: c.claimed_address,
+                    pending_transaction: claimed_holder,
+                }
+                .into()
+            ),
+        ]
+    );
+    assert_eq!(
+        s.saved_decision(k, second.digest()),
+        Some(PostConsensusDecision::DroppedInputNotVisibleYet)
+    );
+    assert_eq!(
+        s.saved_decision(k, transfer.digest()),
+        Some(PostConsensusDecision::DroppedCopyInputNotVisibleYet)
+    );
+
+    // The horizon of commit `k + 1` is commit 1, where the first claim was
+    // cancelled.
+    let third = s.build_claim(c.address, &c.key, &c.gas[3]);
+    let scheduled = s
+        .process_at_promptly(k + 1, &[second.clone(), third.clone()])
+        .await;
+    assert_eq!(scheduled, vec![*second.digest()]);
+    assert_eq!(
+        s.saved_decision(k + 1, third.digest()),
+        Some(PostConsensusDecision::DroppedInputNotVisibleYet)
+    );
+    // Each claim holds the reference it locked.
+    assert_eq!(s.claim_lock_holder(c.address), Some(*c.cancelled.digest()));
+    assert_eq!(
+        s.epoch_store.get_quarantined_owned_object_lock(
+            &post_consensus_validation::claim_lock_reference_after(c.address, c.cancelled.digest())
+        ),
+        Some(*second.digest())
+    );
+
+    let effects = s.execute(second.clone());
+    s.complete_commit(k + 1, &[&effects]);
+
+    // The horizon of commit `2 * k` is below the second claim's commit.
+    let result = s
+        .validate_at(2 * k, &[third.clone(), transfer.clone()])
+        .await;
+    assert!(result.kept.is_empty(), "{:?}", result.kept);
+    assert_eq!(
+        result.dropped,
+        vec![
+            (*third.digest(), claim_pending(c.address, &second)),
+            (*transfer.digest(), plain_signature_for(c.address)),
+        ]
+    );
+    // The horizon of commit `2 * k + 1` is the second claim's commit.
+    let result = s
+        .validate_at(2 * k + 1, &[third.clone(), claim_of_claimed.clone()])
+        .await;
+    assert!(result.kept.is_empty(), "{:?}", result.kept);
+    assert_eq!(
+        result.dropped,
+        vec![
+            (*third.digest(), already_explicit(c.address)),
+            (
+                *claim_of_claimed.digest(),
+                already_explicit(c.claimed_address)
+            ),
+        ]
+    );
+    assert_eq!(
+        s.saved_decision(2 * k + 1, third.digest()),
+        Some(PostConsensusDecision::Dropped)
+    );
+}
+
+/// A second claim of an address is cancelled as the first was, and a third
+/// claim of it is kept: the lookup passes every failed claim of the address.
+/// A plain signature of the address is kept once its cancelled claim is at
+/// the horizon.
+#[tokio::test]
+async fn address_is_claimed_again_after_two_cancelled_claims() {
+    let c = cancel_one_of_two_claims(4).await;
+    let s = &c.s;
+    let k = s.horizon_distance();
+
+    // The horizon of commit `k + 1` is commit 1, where the first claim was
+    // cancelled. The transfer comes first and takes the one execution worker,
+    // so congestion control cancels the second claim.
+    let transfer = s.build_transfer(&c.gas[1], &c.gas[2], c.address, &c.key, Address::random());
+    let second = s.build_claim(c.address, &c.key, &c.gas[0]);
+    let at_commit = [transfer.clone(), second.clone()];
+    let (scheduled, assigned_versions) =
+        s.process_at_with_versions_promptly(k + 1, &at_commit).await;
+    assert_eq!(
+        scheduled.len(),
+        2,
+        "the transfer and the claim are scheduled, the claim cancelled"
+    );
+    let [(cancelled, versions)] = &cancelled_claims(&at_commit, assigned_versions)[..] else {
+        panic!("one transaction is cancelled");
+    };
+    assert_eq!(cancelled.digest(), second.digest());
+    let transfer_effects = s.execute(transfer);
+    let second_effects = s.execute_executable(
+        &s.executable(second.clone()),
+        ExecutionEnv::new().with_assigned_versions(versions.clone()),
+    );
+    assert!(
+        second_effects.status().is_failure(),
+        "{:?}",
+        second_effects.status()
+    );
+    s.complete_commit(k + 1, &[&transfer_effects, &second_effects]);
+
+    // The horizon of commit `2 * k + 1` is commit `k + 1`, where the second
+    // claim was cancelled.
+    let third = s.build_claim(c.address, &c.key, &c.gas[3]);
+    let scheduled = s
+        .process_at_promptly(2 * k + 1, std::slice::from_ref(&third))
+        .await;
+    assert_eq!(scheduled, vec![*third.digest()]);
+    assert_eq!(
+        s.epoch_store.get_quarantined_owned_object_lock(
+            &post_consensus_validation::claim_lock_reference_after(c.address, second.digest())
+        ),
+        Some(*third.digest())
+    );
+}
+
+/// The validator crashes before the commits of two claims of one address
+/// flush. The replay of both commits repeats their decisions, and the second
+/// claim, already executed, takes the lock it took before.
+#[tokio::test]
+async fn second_claim_of_an_address_is_replayed_after_a_restart_before_the_flush() {
+    let mut c = cancel_one_of_two_claims(2).await;
+    let k = c.s.horizon_distance();
+    let second = c.s.build_claim(c.address, &c.key, &c.gas[0]);
+    let third = c.s.build_claim(c.address, &c.key, &c.gas[1]);
+    let candidates = [second.clone(), third.clone()];
+    let second_lock =
+        post_consensus_validation::claim_lock_reference_after(c.address, c.cancelled.digest());
+
+    assert_eq!(
+        c.s.process_at_promptly(k + 1, &candidates).await,
+        vec![*second.digest()]
+    );
+    let effects = c.s.execute(second.clone());
+    c.s.complete_commit(k + 1, &[&effects]);
+    c.s.epoch_store
+        .persist_checkpoint_bookkeeping(c.first_effects.iter().chain([&effects]))
+        .unwrap();
+
+    c.s.restart_epoch_store().await;
+    assert_eq!(c.s.claim_lock_holder(c.address), None);
+
+    assert_eq!(c.s.process_at_promptly(1, &c.first_claims).await.len(), 2);
+    // Both claims have executed, so the execution watcher completes the
+    // replayed commit at once.
+    c.s.complete_commit(1, &c.first_effects.iter().collect::<Vec<_>>());
+    assert_eq!(
+        c.s.process_at_promptly(k + 1, &candidates).await,
+        vec![*second.digest()]
+    );
+    assert_eq!(
+        c.s.claim_lock_holder(c.address),
+        Some(*c.cancelled.digest())
+    );
+    assert_eq!(
+        c.s.epoch_store
+            .get_quarantined_owned_object_lock(&second_lock),
+        Some(*second.digest())
+    );
+    assert_eq!(
+        c.s.saved_decision(k + 1, third.digest()),
+        Some(PostConsensusDecision::DroppedInputNotVisibleYet)
+    );
+}
+
+/// After the commits of two claims of one address have flushed and the
+/// validator has restarted, a third claim finds both in the lock table with
+/// their commits: it is dropped, not for good, while the horizon is below the
+/// second claim's commit, and for good from then on.
+#[tokio::test]
+async fn second_claim_of_an_address_is_found_after_the_flush_and_a_restart() {
+    let mut c = cancel_one_of_two_claims(2).await;
+    let k = c.s.horizon_distance();
+    let flush = |s: &HandlerObjectStateSetup, sequence, effects: &[&TransactionEffects]| {
+        let height = s
+            .checkpoint_roots()
+            .into_iter()
+            .map(|(height, _)| height)
+            .max()
+            .expect("the commit has a pending checkpoint");
+        s.epoch_store
+            .flush_pushed_commits_for_testing(
+                height,
+                sequence,
+                effects
+                    .iter()
+                    .map(|effects| *effects.transaction_digest())
+                    .collect(),
+            )
+            .unwrap();
+    };
+    flush(&c.s, 1, &c.first_effects.iter().collect::<Vec<_>>());
+
+    let second = c.s.build_claim(c.address, &c.key, &c.gas[0]);
+    let second_lock =
+        post_consensus_validation::claim_lock_reference_after(c.address, c.cancelled.digest());
+    assert_eq!(
+        c.s.process_at_promptly(k + 1, std::slice::from_ref(&second))
+            .await,
+        vec![*second.digest()]
+    );
+    let effects = c.s.execute(second.clone());
+    flush(&c.s, 2, &[&effects]);
+    c.s.epoch_store
+        .persist_checkpoint_bookkeeping(c.first_effects.iter().chain([&effects]))
+        .unwrap();
+
+    c.s.restart_epoch_store().await;
+    let locked = |reference: &ObjectReference| {
+        c.s.epoch_store
+            .tables()
+            .unwrap()
+            .get_locked_transaction(reference)
+            .unwrap()
+    };
+    assert_eq!(locked(&claim_lock(c.address)), Some(*c.cancelled.digest()));
+    assert_eq!(locked(&second_lock), Some(*second.digest()));
+
+    let third = c.s.build_claim(c.address, &c.key, &c.gas[1]);
+    let result = c.s.validate_at(2 * k, std::slice::from_ref(&third)).await;
+    assert_eq!(
+        result.dropped,
+        vec![(*third.digest(), claim_pending(c.address, &second))]
+    );
+    let result =
+        c.s.validate_at(2 * k + 1, std::slice::from_ref(&third))
+            .await;
+    assert_eq!(
+        result.dropped,
+        vec![(*third.digest(), already_explicit(c.address))]
     );
 }
 
@@ -16484,13 +16915,13 @@ async fn claim_sequenced_after_the_final_round_takes_no_lock() {
     assert_eq!(s.claim_lock_holder(address), Some(*claim.digest()));
 }
 
-/// A claim cancelled by the execution worker limit, which no version sets
-/// where claims are accepted, creates no account when it executes, and the
-/// check after execution reports it.
+/// A claim cancelled by the execution worker limit without
+/// `allow_claim_account_after_failed_claim` creates no account when it
+/// executes, and the check after execution reports it.
 #[tokio::test]
 #[should_panic(expected = "did not create its account")]
 async fn cancelled_claim_is_reported_when_it_executes() {
-    let guard = one_execution_worker_without_deferral();
+    let guard = one_execution_worker_without_deferral(false);
     let keys: Vec<_> = KeyHolder::every_scheme(57).into_iter().take(2).collect();
     let (gas, coins) = gas_coins_for(keys.iter().map(KeyHolder::address));
     let s = setup_handler_object_state_with_config_guard(coins, Some(guard)).await;
