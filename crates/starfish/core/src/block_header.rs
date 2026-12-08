@@ -1848,8 +1848,8 @@ mod tests {
             sorted
         };
         // Compresses the refs at the given indices of `refs` into
-        // `expected_len` references, from which both lists decode back. Only
-        // the first ancestor keeps its place.
+        // `expected_len` references, from which both lists decode back, and
+        // returns them. The first ancestor stays first.
         let check = |ancestors: &[usize], acknowledgments: &[usize], expected_len: usize| {
             let ancestors: Vec<_> = ancestors.iter().map(|&i| refs[i]).collect();
             let acknowledgments: Vec<_> = acknowledgments.iter().map(|&i| refs[i]).collect();
@@ -1862,16 +1862,19 @@ mod tests {
                 sorted(&references[start as usize..]),
                 sorted(&acknowledgments)
             );
+            references
         };
 
         // No overlap.
         check(&[0, 1], &[2, 3], 4);
         // Some overlap.
         check(&[0, 1, 2], &[2, 3], 4);
-        // The first ancestor is also acknowledged, so it is repeated at the end.
-        check(&[0, 1, 2, 3], &[0, 2, 3, 4], 6);
-        // Full overlap.
-        check(&[0, 1, 2], &[0, 1, 2], 4);
+        // An acknowledged first ancestor is repeated at the end.
+        let references = check(&[0, 1, 2, 3], &[0, 2, 3, 4], 6);
+        assert_eq!(references.last(), Some(&refs[0]));
+        // Full overlap, so the first ancestor is acknowledged too.
+        let references = check(&[0, 1, 2], &[0, 1, 2], 4);
+        assert_eq!(references.last(), Some(&refs[0]));
     }
 
     #[rstest]
