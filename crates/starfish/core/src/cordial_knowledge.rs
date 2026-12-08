@@ -2489,49 +2489,28 @@ mod tests {
                 },
                 Round 7 : { * },
              }";
+        // Round 6's blocks get transactions only once round 7 acknowledges
+        // them, and `blocks` returns only blocks with transactions.
         let final_round = 6;
-        let result = parse_dag(dag_str);
-        assert!(result.is_ok());
+        let dag_builder = parse_dag(dag_str).unwrap();
+        let all_blocks: Vec<Vec<VerifiedBlock>> = (0..=final_round)
+            .map(|round| dag_builder.blocks(round..=round))
+            .collect();
 
-        let dag_builder = result.unwrap();
-
-        // Get all blocks by rounds
-        let mut all_blocks: Vec<Vec<VerifiedBlock>> = vec![];
-        for round in 0..=final_round {
-            all_blocks.push(dag_builder.blocks(round..=round));
-        }
-
-        // Report useful info to connection knowledge corresponding to to_whom_index
+        // B reported C's and D's headers and shards useful.
         let connection_knowledge = cordial_knowledge.connection_knowledges[to_whom_index].clone();
-        // Inject useful info for connection knowledge of peer 1 (B)
-        // A says that C and D are useful for headers and shards when receiving from B
-        // B says that A and C are useful for headers and shards when sending from A
-        let msg = ConnectionKnowledgeMessage::UsefulAuthors {
-            useful_headers_to_peer: BTreeMap::from([
-                (AuthorityIndex::new_for_test(2), GENESIS_ROUND),
-                (AuthorityIndex::new_for_test(3), GENESIS_ROUND),
-            ]),
-            useful_shards_to_peer: BTreeMap::from([
-                (AuthorityIndex::new_for_test(2), GENESIS_ROUND),
-                (AuthorityIndex::new_for_test(3), GENESIS_ROUND),
-            ]),
-        };
-        {
-            let mut connection_knowledge = connection_knowledge.write();
-            connection_knowledge.process_one_message(msg);
-            connection_knowledge.process_one_message(
-                ConnectionKnowledgeMessage::SetUsefulHeadersFromPeer(BTreeMap::from([
-                    (AuthorityIndex::new_for_test(1), GENESIS_ROUND),
+        connection_knowledge.write().process_one_message(
+            ConnectionKnowledgeMessage::UsefulAuthors {
+                useful_headers_to_peer: BTreeMap::from([
+                    (AuthorityIndex::new_for_test(2), GENESIS_ROUND),
                     (AuthorityIndex::new_for_test(3), GENESIS_ROUND),
-                ])),
-            );
-            connection_knowledge.process_one_message(
-                ConnectionKnowledgeMessage::SetUsefulShardsFromPeer(BTreeMap::from([
-                    (AuthorityIndex::new_for_test(1), GENESIS_ROUND),
+                ]),
+                useful_shards_to_peer: BTreeMap::from([
+                    (AuthorityIndex::new_for_test(2), GENESIS_ROUND),
                     (AuthorityIndex::new_for_test(3), GENESIS_ROUND),
-                ])),
-            );
-        }
+                ]),
+            },
+        );
 
         // get all blocks of D. They will be injected to dag state at final_round
         let d_blocks = all_blocks
@@ -2539,25 +2518,21 @@ mod tests {
             .flat_map(|blocks| blocks.iter().filter(|b| b.author() == byzantine_index))
             .cloned()
             .collect::<Vec<VerifiedBlock>>();
+        // Accepts the block's header and a dummy shard of its transactions.
+        let add_to_dag_state = |block: &VerifiedBlock| {
+            let mut dag_state = dag_state.write();
+            dag_state.accept_block_header(block.verified_block_header.clone(), DataSource::Test);
+            dag_state.add_shard(VerifiedOwnShard {
+                serialized_shard: Bytes::from([0u8; 32].to_vec()),
+                transaction_ref: block.verified_transactions.transaction_ref(),
+            });
+        };
         // Add block to DAG state and automatically update cordial knowledge
         for round in 1..=final_round - 1 {
             if round == final_round - 1 {
                 // Add D's blocks to DAG state only at final_round-1
                 for block in d_blocks.iter() {
-                    let VerifiedBlock {
-                        verified_block_header,
-                        verified_transactions,
-                    } = block.clone();
-                    dag_state
-                        .write()
-                        .accept_block_header(verified_block_header, DataSource::Test);
-                    let transaction_ref = verified_transactions.transaction_ref();
-                    let shard_for_core = VerifiedOwnShard {
-                        serialized_shard: Bytes::from([0u8; 32].to_vec()), /* put some dummy
-                                                                            * shard data */
-                        transaction_ref,
-                    };
-                    dag_state.write().add_shard(shard_for_core);
+                    add_to_dag_state(block);
                 }
             }
             // add all blocks of this round and our block of next round to dag state
@@ -2566,19 +2541,7 @@ mod tests {
                 .filter(|b| b.author() != our_index && b.author() != byzantine_index)
                 .chain(std::iter::once(&all_blocks[round as usize + 1][our_index]))
             {
-                let VerifiedBlock {
-                    verified_block_header,
-                    verified_transactions,
-                } = block.clone();
-                dag_state
-                    .write()
-                    .accept_block_header(verified_block_header, DataSource::Test);
-                let transaction_ref = verified_transactions.transaction_ref();
-                let shard_for_core = VerifiedOwnShard {
-                    serialized_shard: Bytes::from([0u8; 32].to_vec()), // put some dummy shard data
-                    transaction_ref,
-                };
-                dag_state.write().add_shard(shard_for_core);
+                add_to_dag_state(block);
             }
             sleep(std::time::Duration::from_millis(10)).await; // give some time for cordial knowledge to update
             // By default, for MAX_ROUND_GAP_FOR_USEFUL_PARTS rounds, all unknown
