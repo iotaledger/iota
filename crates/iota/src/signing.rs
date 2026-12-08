@@ -234,7 +234,7 @@ async fn load_clear_signing_objects(
         .into_iter()
         .filter_map(|input| match input {
             InputObjectKind::ImmOrOwnedMoveObject(reference) => {
-                Some((reference.object_id.into(), Some(reference.version.into())))
+                Some((reference.object_id, Some(reference.version)))
             }
             _ => None,
         })
