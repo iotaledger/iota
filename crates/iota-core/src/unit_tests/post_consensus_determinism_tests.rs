@@ -20,9 +20,10 @@
 //!   roots of every commit below it, all have effects.
 //!
 //! The oracle decides the result of a random consensus history (objects,
-//! commits, candidates, claims of addresses and plain signatures for them)
-//! once. Then one validator runs that history under a
-//! random local schedule of:
+//! commits, candidates, claims of addresses and plain signatures for them,
+//! claims that are deferred or fail as under the execution worker limit, with
+//! and without `allow_claim_account_after_failed_claim`) once. Then one
+//! validator runs that history under a random local schedule of:
 //! - the execution order among the commits its handler assigned;
 //! - commit completions by the execution watcher;
 //! - the wait for the highest fully executed commit to reach the horizon;
@@ -37,17 +38,18 @@
 //! - the horizon distance from the protocol config;
 //! - the saved validation decisions ([`SavedPostConsensusDecision`]) and their removal at the
 //!   flush;
-//! - the owned-object lock table, the processed-message table and the resume point.
+//! - the owned-object lock table, the processed-message table, the `root_commits` table and the
+//!   resume point.
 //!
 //! What is modeled:
 //! - the object store, standing in for the writeback cache: in memory, with dirty and durable
 //!   tiers, tombstones, deletion markers and pruning;
-//! - the consensus quarantine: the locks and processed keys of unflushed commits, and its lock
-//!   against the checkpoint's row writes and the execution watcher;
+//! - the consensus quarantine: the locks, processed keys and roots of unflushed commits, and its
+//!   lock against the checkpoint's row writes and the execution watcher;
 //! - the consensus handler's duplicate filter;
 //! - the transaction loop of `validate_and_resolve_conflicts`, whose per-candidate checks are
-//!   copied here over the real storage tiers, the account rules' claim lock included; whether an
-//!   address was claimed at the horizon is answered by the real reader;
+//!   copied here over the real storage tiers, the account rules' lookup of an address's claim locks
+//!   included; whether an address was claimed at the horizon is answered by the real reader;
 //! - execution itself, whose effects come from the oracle's transitions.
 //!
 //! What is compared with the oracle after every step: every result, every
@@ -87,7 +89,7 @@ use iota_sdk_types::{
 };
 use iota_types::{
     base_types::EpochId,
-    effects::TransactionEffectsExt,
+    effects::{TransactionEffectsAPI, TransactionEffectsExt},
     error::{IotaError, IotaResult, UserInputError},
     execution::SharedInput,
     iota_system_state::IotaSystemState,
@@ -122,7 +124,10 @@ use crate::{
     },
     consensus_handler::SequencedConsensusTransactionKey,
     execution_cache::ObjectCacheRead,
-    post_consensus_validation::{PostConsensusDecision, SavedPostConsensusDecision},
+    post_consensus_validation::{
+        PostConsensusDecision, SavedPostConsensusDecision, claim_lock_reference,
+        claim_lock_reference_after,
+    },
 };
 
 #[path = "post_consensus_determinism_oracle.rs"]
@@ -218,7 +223,8 @@ struct FreshSpec {
     defer: bool,
     fails: bool,
     /// A claim of one of the claimable addresses, by index. A claim names only
-    /// its gas coin, is never deferred and never fails.
+    /// its gas coin. Its `defer` and `fails` stand for the execution worker
+    /// limit deferring it and cancelling it.
     claim: Option<u8>,
     /// A claimable address, by index, that signs with a plain signature.
     plain_signer: Option<u8>,
@@ -233,10 +239,23 @@ enum CandidateSpec {
     /// A copy of an earlier candidate of the same commit.
     SameCommitDuplicate(u8),
     /// A claim of the claimable address picked by `address`, paid with gas
-    /// `gas`.
+    /// `gas`. The execution worker limit defers it to the next commit with
+    /// `defer`, and cancels it with `fails`.
     Claim {
         address: u8,
         gas: u8,
+        defer: bool,
+        fails: bool,
+    },
+    /// Two claims of the claimable address picked by `address`, where `C` is
+    /// the commit of the first. The first, paid with gas `gas`, fails, as a
+    /// claim the execution worker limit cancels. The second, paid with gas
+    /// `second_gas`, comes at `C + K`, the first commit whose horizon holds
+    /// the outcome of the first.
+    ClaimAfterFailedClaim {
+        address: u8,
+        gas: u8,
+        second_gas: u8,
     },
     /// Two candidates, where `C` is the commit of the first. At `C` the first
     /// makes `change` to an object picked by `object`. At `C + K - 1` the
@@ -327,6 +346,27 @@ impl DeferredUse {
     }
 }
 
+/// A candidate that a spec of an earlier commit put at a later one.
+#[derive(Clone, Copy, Debug)]
+enum Scheduled {
+    /// The deferred candidate of a [`CandidateSpec::ChangeUnderDeferral`].
+    DeferredUse(DeferredUse),
+    /// The second claim of a [`CandidateSpec::ClaimAfterFailedClaim`].
+    Claim { address: u8, gas: u8 },
+}
+
+impl Scheduled {
+    fn spec(&self, shared_ids: &[ObjectId], receivable_ids: &[ObjectId]) -> FreshSpec {
+        match self {
+            Scheduled::DeferredUse(deferred_use) => deferred_use.spec(shared_ids, receivable_ids),
+            Scheduled::Claim { address, gas } => FreshSpec {
+                claim: Some(*address),
+                ..gas_only_spec(*gas)
+            },
+        }
+    }
+}
+
 /// The index of `id` in `pool`, which holds it and fewer than 256 ids.
 fn position(pool: &[ObjectId], id: &ObjectId) -> u8 {
     let index = pool
@@ -383,6 +423,8 @@ struct HistorySpec {
     /// Claimable addresses (by bit) claimed before the epoch: their account
     /// and its authenticator function field are in the epoch-start state.
     claimed_pre_epoch_mask: u8,
+    /// `allow_claim_account_after_failed_claim`.
+    claim_after_failed_claim: bool,
     commits: Vec<Vec<CandidateSpec>>,
 }
 
@@ -483,8 +525,25 @@ fn candidate_spec() -> impl Strategy<Value = CandidateSpec> {
         8 => fresh_spec().prop_map(CandidateSpec::Fresh),
         1 => any::<u8>().prop_map(CandidateSpec::Retry),
         1 => any::<u8>().prop_map(CandidateSpec::SameCommitDuplicate),
-        2 => (any::<u8>(), any::<u8>())
-            .prop_map(|(address, gas)| CandidateSpec::Claim { address, gas }),
+        3 => (
+            any::<u8>(),
+            any::<u8>(),
+            proptest::bool::weighted(0.2),
+            proptest::bool::weighted(0.5),
+        )
+            .prop_map(|(address, gas, defer, fails)| CandidateSpec::Claim {
+                address,
+                gas,
+                defer,
+                fails,
+            }),
+        2 => (any::<u8>(), any::<u8>(), any::<u8>()).prop_map(|(address, gas, second_gas)| {
+            CandidateSpec::ClaimAfterFailedClaim {
+                address,
+                gas,
+                second_gas,
+            }
+        }),
         2 => (deferred_input_change(), any::<u8>(), any::<u8>(), any::<u8>()).prop_map(
             |(change, object, gas, deferred_gas)| CandidateSpec::ChangeUnderDeferral {
                 change,
@@ -501,12 +560,16 @@ fn history_spec() -> impl Strategy<Value = HistorySpec> {
         history_spec_without_claims(),
         prop_oneof![1 => Just(0u8), 3 => 1..=2u8],
         prop_oneof![3 => Just(0u8), 1 => 1..=3u8],
+        proptest::bool::weighted(0.75),
     )
-        .prop_map(|(history, claimable, claimed_pre_epoch_mask)| HistorySpec {
-            claimable,
-            claimed_pre_epoch_mask,
-            ..history
-        })
+        .prop_map(
+            |(history, claimable, claimed_pre_epoch_mask, claim_after_failed_claim)| HistorySpec {
+                claimable,
+                claimed_pre_epoch_mask,
+                claim_after_failed_claim,
+                ..history
+            },
+        )
 }
 
 fn history_spec_without_claims() -> impl Strategy<Value = HistorySpec> {
@@ -547,6 +610,7 @@ fn history_spec_without_claims() -> impl Strategy<Value = HistorySpec> {
                     receivable_deleted_mask,
                     claimable: 0,
                     claimed_pre_epoch_mask: 0,
+                    claim_after_failed_claim: false,
                     commits,
                 }
             },
@@ -621,7 +685,25 @@ impl History {
         retained_pre_epoch: Vec<Object>,
         commits: Vec<Vec<Candidate>>,
     ) -> Self {
-        let mut oracle = Oracle::new(epoch_start.clone(), k);
+        Self::judge_with_claim_after_failed_claim(
+            k,
+            false,
+            epoch_start,
+            retained_pre_epoch,
+            commits,
+        )
+    }
+
+    /// [`Self::judge`] with `allow_claim_account_after_failed_claim` set to
+    /// `claim_after_failed_claim`.
+    fn judge_with_claim_after_failed_claim(
+        k: CommitIndex,
+        claim_after_failed_claim: bool,
+        epoch_start: State,
+        retained_pre_epoch: Vec<Object>,
+        commits: Vec<Vec<Candidate>>,
+    ) -> Self {
+        let mut oracle = Oracle::new(epoch_start.clone(), k, claim_after_failed_claim);
         let mut judged = Vec::new();
         let mut pending_reloads: Vec<Candidate> = Vec::new();
         let mut commits = commits.into_iter();
@@ -672,7 +754,10 @@ impl History {
     }
 
     fn describe(&self) -> String {
-        let mut out = format!("K = {}\nepoch start:\n", self.oracle.k);
+        let mut out = format!(
+            "K = {}, claim after failed claim = {}\nepoch start:\n",
+            self.oracle.k, self.oracle.claim_after_failed_claim
+        );
         for (id, slot) in &self.epoch_start.slots {
             let _ = writeln!(out, "  {} = {}", short_id(id), describe_slot(slot));
         }
@@ -867,7 +952,11 @@ fn build_history(spec: &HistorySpec) -> History {
         }
     }
 
-    let mut oracle = Oracle::new(epoch_start.clone(), spec.k as CommitIndex);
+    let mut oracle = Oracle::new(
+        epoch_start.clone(),
+        spec.k as CommitIndex,
+        spec.claim_after_failed_claim,
+    );
     let mut commits: Vec<Vec<Candidate>> = Vec::new();
     let mut earlier: Vec<Candidate> = Vec::new();
     let mut pending_reloads: Vec<Candidate> = Vec::new();
@@ -875,7 +964,7 @@ fn build_history(spec: &HistorySpec) -> History {
     let mut next_created = 0u8;
     let mut next_unknown = 0u8;
     let mut commit_specs = spec.commits.iter();
-    let mut scheduled: BTreeMap<CommitIndex, Vec<DeferredUse>> = BTreeMap::new();
+    let mut scheduled: BTreeMap<CommitIndex, Vec<Scheduled>> = BTreeMap::new();
     loop {
         let commit = oracle.next_commit();
         let specs = commit_specs.next();
@@ -883,16 +972,15 @@ fn build_history(spec: &HistorySpec) -> History {
             break;
         }
         let mut candidates = std::mem::take(&mut pending_reloads);
-        let mut deferred_uses: VecDeque<DeferredUse> =
-            scheduled.remove(&commit).unwrap_or_default().into();
+        let mut due: VecDeque<Scheduled> = scheduled.remove(&commit).unwrap_or_default().into();
         let mut specs = specs.into_iter().flatten();
         let mut index = 0;
         loop {
             let gas_pool: Vec<ObjectId> = owned_ids.iter().chain(&created_owned).copied().collect();
             let object_pool: Vec<ObjectId> =
                 gas_pool.iter().chain(&receivable_ids).copied().collect();
-            let fresh = if let Some(deferred_use) = deferred_uses.pop_front() {
-                deferred_use.spec(&shared_ids, &receivable_ids)
+            let fresh = if let Some(due) = due.pop_front() {
+                due.spec(&shared_ids, &receivable_ids)
             } else {
                 let Some(candidate_spec) = specs.next() else {
                     break;
@@ -918,10 +1006,35 @@ fn build_history(spec: &HistorySpec) -> History {
                     CandidateSpec::Retry(_) | CandidateSpec::SameCommitDuplicate(_) => {
                         gas_only_spec(0)
                     }
-                    CandidateSpec::Claim { address, gas } => FreshSpec {
+                    CandidateSpec::Claim {
+                        address,
+                        gas,
+                        defer,
+                        fails,
+                    } => FreshSpec {
                         claim: Some(*address),
+                        defer: *defer,
+                        fails: *fails,
                         ..gas_only_spec(*gas)
                     },
+                    CandidateSpec::ClaimAfterFailedClaim {
+                        address,
+                        gas,
+                        second_gas,
+                    } => {
+                        scheduled
+                            .entry(commit + oracle.k)
+                            .or_default()
+                            .push(Scheduled::Claim {
+                                address: *address,
+                                gas: *second_gas,
+                            });
+                        FreshSpec {
+                            claim: Some(*address),
+                            fails: true,
+                            ..gas_only_spec(*gas)
+                        }
+                    }
                     CandidateSpec::ChangeUnderDeferral {
                         change,
                         object,
@@ -950,10 +1063,11 @@ fn build_history(spec: &HistorySpec) -> History {
                                     gas: *deferred_gas,
                                 };
                                 let use_at = commit + oracle.k - 1;
+                                let deferred = Scheduled::DeferredUse(deferred_use);
                                 if use_at == commit {
-                                    deferred_uses.push_back(deferred_use);
+                                    due.push_back(deferred);
                                 } else {
-                                    scheduled.entry(use_at).or_default().push(deferred_use);
+                                    scheduled.entry(use_at).or_default().push(deferred);
                                 }
                                 deferred_use.change_spec(*gas, &shared_ids, &receivable_ids)
                             }
@@ -1060,12 +1174,13 @@ fn build_history(spec: &HistorySpec) -> History {
                 claim: None,
                 plain_signers: pick(fresh.plain_signer).into_iter().collect(),
             };
-            // A claim names only its gas coin, and only the execution worker
-            // limit, which no version sets with claims, could defer it.
+            // A claim names only its gas coin.
             candidates.push(match claim {
                 Some(address) => Candidate {
                     owned_inputs: vec![gas],
                     claim: Some(address),
+                    fails: fresh.fails,
+                    defer: fresh.defer,
                     ..candidate(commit, index, Vec::new(), Vec::new())
                 },
                 None => built,
@@ -1899,6 +2014,7 @@ struct ExecutedTransaction {
 struct Quarantined {
     locks: BTreeMap<ObjectReference, TransactionDigest>,
     processed: Vec<TransactionDigest>,
+    roots: Vec<TransactionDigest>,
 }
 
 /// The harness abandons the step in progress when a crash lands inside it.
@@ -2010,7 +2126,9 @@ enum VerdictClass {
     LockConflict,
     InvisibleInput,
     AlreadyExplicit,
+    ClaimPending,
     PlainSignature,
+    PlainSignaturePending,
 }
 
 /// The oracle's result as a class; `None` for a duplicate, which never
@@ -2024,7 +2142,11 @@ fn oracle_class(verdict: Verdict) -> Option<VerdictClass> {
             Some(VerdictClass::InvisibleInput)
         }
         Verdict::Dropped(oracle::DropClass::AlreadyExplicit) => Some(VerdictClass::AlreadyExplicit),
+        Verdict::Dropped(oracle::DropClass::ClaimPending) => Some(VerdictClass::ClaimPending),
         Verdict::Dropped(oracle::DropClass::PlainSignature) => Some(VerdictClass::PlainSignature),
+        Verdict::Dropped(oracle::DropClass::PlainSignaturePending) => {
+            Some(VerdictClass::PlainSignaturePending)
+        }
     }
 }
 
@@ -2042,6 +2164,16 @@ fn real_class(verdict: &SavedPostConsensusDecision) -> VerdictClass {
             error: UserInputError::AccountAlreadyExplicit { .. },
         } => VerdictClass::AlreadyExplicit,
         IotaError::UserInput {
+            error: UserInputError::AccountClaimPending { .. },
+        } if verdict.decision == PostConsensusDecision::DroppedInputNotVisibleYet => {
+            VerdictClass::ClaimPending
+        }
+        IotaError::UserInput {
+            error: UserInputError::PlainSignatureForExplicitAccount { .. },
+        } if verdict.decision == PostConsensusDecision::DroppedCopyInputNotVisibleYet => {
+            VerdictClass::PlainSignaturePending
+        }
+        IotaError::UserInput {
             error: UserInputError::PlainSignatureForExplicitAccount { .. },
         } => VerdictClass::PlainSignature,
         _ => VerdictClass::InvisibleInput,
@@ -2056,12 +2188,43 @@ fn already_explicit(address: Address) -> SavedPostConsensusDecision {
     )
 }
 
-/// A copy dropped for a plain signature by the claimed `address`.
-fn plain_signature(address: Address) -> SavedPostConsensusDecision {
+/// A claim of `address` dropped while the claim `holder` of the address has
+/// no outcome at the horizon yet.
+fn claim_pending(address: Address, holder: TransactionDigest) -> SavedPostConsensusDecision {
     SavedPostConsensusDecision::dropped(
-        PostConsensusDecision::DroppedCopy,
+        PostConsensusDecision::DroppedInputNotVisibleYet,
+        &UserInputError::AccountClaimPending {
+            address,
+            pending_transaction: holder,
+        }
+        .into(),
+    )
+}
+
+/// A copy dropped for a plain signature by `address`: claimed, or with
+/// `pending` under a claim that has no outcome at the horizon yet.
+fn plain_signature(address: Address, pending: bool) -> SavedPostConsensusDecision {
+    let decision = if pending {
+        PostConsensusDecision::DroppedCopyInputNotVisibleYet
+    } else {
+        PostConsensusDecision::DroppedCopy
+    };
+    SavedPostConsensusDecision::dropped(
+        decision,
         &UserInputError::PlainSignatureForExplicitAccount { address }.into(),
     )
+}
+
+/// Where the validator's lookup of an address's claim locks ends, as
+/// `claim_lock_lookup` reports it.
+enum ClaimLocks {
+    /// No other digest holds `reference`, and the claims of the address kept
+    /// before all failed.
+    Free { reference: ObjectReference },
+    /// `holder` has no outcome at the horizon yet.
+    Pending { holder: TransactionDigest },
+    /// The holder keeps the address claimed until the epoch ends.
+    Held,
 }
 
 /// The reader's answer for one input, reduced to what the oracle models.
@@ -2548,7 +2711,7 @@ impl<'a> Validator<'a> {
     }
 
     /// The quarantine flush of the next commit: writes its rows, locks,
-    /// processed keys and resume point in one batch,
+    /// processed keys, roots and resume point in one batch,
     /// removes its saved decisions, then removes its rows from memory.
     fn flush(&mut self) -> Outcome<()> {
         if self.staged_flush.is_none() {
@@ -2598,6 +2761,9 @@ impl<'a> Validator<'a> {
             output.set_owned_object_locks(quarantined.locks.clone().into_iter().collect());
             for digest in &quarantined.processed {
                 output.record_consensus_message_processed(consensus_key(*digest));
+            }
+            if self.history.oracle.claim_after_failed_claim {
+                output.set_root_transactions(quarantined.roots.clone());
             }
             output.record_consensus_commit_stats(ExecutionIndicesWithStats {
                 index: ExecutionIndices {
@@ -2923,6 +3089,8 @@ impl<'a> Validator<'a> {
         let mut processed = Vec::new();
         let mut interleave = interleave.iter();
         for candidate in candidates {
+            // The lock a kept claim takes at this commit.
+            let mut claim_lock = None;
             let saved = self.storage(
                 self.epoch_store
                     .post_consensus_decision(commit, candidate.digest),
@@ -2954,16 +3122,24 @@ impl<'a> Validator<'a> {
                     if saved.decision == PostConsensusDecision::Kept
                         && self.executed.contains_key(&candidate.digest) =>
                 {
-                    for reference in candidate
-                        .owned_inputs
-                        .iter()
-                        .chain(candidate.claim.map(claim_lock).as_ref())
-                    {
+                    for reference in &candidate.owned_inputs {
                         if let Some(holder) = self.find_lock(reference, &commit_locks)? {
                             if holder != candidate.digest {
                                 return self.fail(format!(
                                     "executed {} has {reference:?} locked by {holder}",
                                     candidate.digest
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(address) = candidate.claim {
+                        match self.claim_locks(commit, address, candidate, &commit_locks)? {
+                            ClaimLocks::Free { reference } => claim_lock = Some(reference),
+                            ClaimLocks::Pending { .. } | ClaimLocks::Held => {
+                                return self.fail(format!(
+                                    "executed claim {} finds {} held by another claim",
+                                    candidate.digest,
+                                    short_address(&address)
                                 ));
                             }
                         }
@@ -2985,9 +3161,12 @@ impl<'a> Validator<'a> {
                     }
                     let account_rule = match conflict {
                         Some(_) => None,
-                        None => match self.claim_lock_drop(candidate, &commit_locks)? {
-                            Some(drop) => Some(drop),
-                            None => self.claimed_at_horizon_drop(commit, candidate)?,
+                        None => match self.claim_lock_drop(commit, candidate, &commit_locks)? {
+                            Err(drop) => Some(drop),
+                            Ok(lock) => {
+                                claim_lock = lock;
+                                self.claimed_at_horizon_drop(commit, candidate)?
+                            }
                         },
                     };
                     match (conflict, account_rule) {
@@ -3029,11 +3208,7 @@ impl<'a> Validator<'a> {
             }
             if verdict.decision == PostConsensusDecision::Kept {
                 if last_before_switch.is_none() && !candidate.deferral_reload {
-                    for reference in candidate
-                        .owned_inputs
-                        .iter()
-                        .chain(candidate.claim.map(claim_lock).as_ref())
-                    {
+                    for reference in candidate.owned_inputs.iter().chain(claim_lock.as_ref()) {
                         commit_locks.insert(*reference, candidate.digest);
                     }
                 }
@@ -3077,6 +3252,7 @@ impl<'a> Validator<'a> {
             Quarantined {
                 locks: commit_locks,
                 processed,
+                roots,
             },
         );
         self.validated_through = commit;
@@ -3084,31 +3260,83 @@ impl<'a> Validator<'a> {
         Ok(Ok(()))
     }
 
-    /// The account rules' lock checks, after the owned-input locks: a claim of
-    /// an address whose claim lock another digest holds, then a plain signer
-    /// whose claim lock another digest holds.
-    fn claim_lock_drop(
+    /// The commit `digest` is a root of, as `root_commit_of` finds it: the
+    /// quarantine under its read lock, then the table.
+    fn root_commit_of(&mut self, digest: &TransactionDigest) -> Outcome<Option<CommitIndex>> {
+        self.settle_staged_flush()?;
+        for (commit, quarantined) in &self.quarantine {
+            if quarantined.roots.contains(digest) {
+                return Ok(Some(*commit));
+            }
+        }
+        let tables = self.storage(self.epoch_store.tables())?;
+        self.storage(tables.root_commits.get(digest).map_err(IotaError::from))
+    }
+
+    /// The lookup of `address`'s claim locks for `candidate` at `commit`, as
+    /// `claim_lock_lookup` runs it: from the first claim lock, on past every
+    /// holder that failed as a root of the horizon or of an earlier commit.
+    fn claim_locks(
         &mut self,
+        commit: CommitIndex,
+        address: Address,
         candidate: &Candidate,
         commit_locks: &BTreeMap<ObjectReference, TransactionDigest>,
-    ) -> Outcome<Option<SavedPostConsensusDecision>> {
+    ) -> Outcome<ClaimLocks> {
+        let claimable_after_failed_claims = self.history.oracle.claim_after_failed_claim;
+        let mut reference = claim_lock_reference(address);
+        loop {
+            let holder = match self.find_lock(&reference, commit_locks)? {
+                Some(holder) if holder != candidate.digest => holder,
+                _ => return Ok(ClaimLocks::Free { reference }),
+            };
+            if !claimable_after_failed_claims {
+                return Ok(ClaimLocks::Held);
+            }
+            let root_commit = match self.root_commit_of(&holder)? {
+                Some(root_commit) if root_commit <= self.horizon(commit) => root_commit,
+                _ => return Ok(ClaimLocks::Pending { holder }),
+            };
+            let Some(executed) = self.executed.get(&holder) else {
+                return self.fail(format!(
+                    "claim {holder} is a root of commit {root_commit}, no later than the horizon \
+                     of commit {commit}, but has no effects"
+                ));
+            };
+            if executed.effects.status().is_success() {
+                return Ok(ClaimLocks::Held);
+            }
+            reference = claim_lock_reference_after(address, &holder);
+        }
+    }
+
+    /// The account rules' lock checks, after the owned-input locks: the lookup
+    /// of the claimed address's claim locks, then of each plain signer's. The
+    /// result is the drop, or else the lock a claim takes when it is kept.
+    fn claim_lock_drop(
+        &mut self,
+        commit: CommitIndex,
+        candidate: &Candidate,
+        commit_locks: &BTreeMap<ObjectReference, TransactionDigest>,
+    ) -> Outcome<Result<Option<ObjectReference>, SavedPostConsensusDecision>> {
+        let mut claim_lock = None;
         if let Some(address) = candidate.claim {
-            if self
-                .find_lock(&claim_lock(address), commit_locks)?
-                .is_some_and(|holder| holder != candidate.digest)
-            {
-                return Ok(Some(already_explicit(address)));
+            match self.claim_locks(commit, address, candidate, commit_locks)? {
+                ClaimLocks::Free { reference } => claim_lock = Some(reference),
+                ClaimLocks::Held => return Ok(Err(already_explicit(address))),
+                ClaimLocks::Pending { holder } => {
+                    return Ok(Err(claim_pending(address, holder)));
+                }
             }
         }
         for address in &candidate.plain_signers {
-            if self
-                .find_lock(&claim_lock(*address), commit_locks)?
-                .is_some_and(|holder| holder != candidate.digest)
-            {
-                return Ok(Some(plain_signature(*address)));
+            match self.claim_locks(commit, *address, candidate, commit_locks)? {
+                ClaimLocks::Free { .. } => {}
+                ClaimLocks::Held => return Ok(Err(plain_signature(*address, false))),
+                ClaimLocks::Pending { .. } => return Ok(Err(plain_signature(*address, true))),
             }
         }
-        Ok(None)
+        Ok(Ok(claim_lock))
     }
 
     /// The account rules' reads at the horizon, before the inputs: the claimed
@@ -3150,7 +3378,7 @@ impl<'a> Validator<'a> {
                 return Ok(Some(if is_claim {
                     already_explicit(address)
                 } else {
-                    plain_signature(address)
+                    plain_signature(address, false)
                 }));
             }
         }
@@ -3728,7 +3956,19 @@ fn account_rule_results(history: &History) -> Vec<String> {
         let outcome = history.oracle.outcome(i as CommitIndex + 1);
         for candidate in candidates {
             let kind = match (candidate.claim, candidate.plain_signers.is_empty()) {
-                (Some(_), _) => "claim",
+                (Some(address), _) => {
+                    let locked_after_a_failed_claim =
+                        outcome.locks.iter().any(|(reference, holder)| {
+                            *holder == candidate.digest
+                                && reference.object_id == ObjectId::from(address)
+                                && *reference != claim_lock(address)
+                        });
+                    if locked_after_a_failed_claim {
+                        "claim after a failed claim"
+                    } else {
+                        "claim"
+                    }
+                }
                 (None, false) => "plain signature",
                 (None, true) => continue,
             };
@@ -4013,7 +4253,7 @@ fn producer_consumer_history() -> History {
         vec![Write::CreateOwned(created)],
     );
     commits.push(vec![producer]);
-    let mut oracle = Oracle::new(epoch_start.clone(), 2);
+    let mut oracle = Oracle::new(epoch_start.clone(), 2, false);
     for commit in &commits {
         oracle.judge_commit(commit);
     }
@@ -4384,6 +4624,127 @@ async fn flushed_claim_lock_keeps_its_address_claimed() {
     run_scenario(
         "claim lock flushed to the lock table",
         &claim_history(),
+        steps,
+    )
+    .await;
+}
+
+/// Address `A` with K = 2 and `allow_claim_account_after_failed_claim`. Claim
+/// `X1` at commit 1 fails, as a claim cancelled under the execution worker
+/// limit does. At commit 2, whose horizon is below `X1`, a second claim and a
+/// plain-signed transfer by `A` are dropped as pending. At commit 3, whose
+/// horizon holds `X1`, claim `X3` is kept on the lock after `X1`, and fails
+/// too. At commit 4 a plain-signed transfer is dropped as pending. At commit
+/// 5, whose horizon holds `X3`, claim `X5` is kept on the lock after `X3` and
+/// succeeds, and a plain-signed transfer after it is dropped as pending. At
+/// commit 7, whose horizon holds `X5`, a claim and a plain-signed transfer
+/// find `A` claimed.
+fn claim_again_history() -> History {
+    let epoch_start = epoch_start_with_owned(9);
+    let address = claim_address(0);
+    let gas = |index| live_reference(&epoch_start, owned_object(index));
+    let claim = |commit, index, gas_index| Candidate {
+        claim: Some(address),
+        ..candidate(commit, index, vec![gas(gas_index)], Vec::new())
+    };
+    let cancelled = |commit, gas_index| Candidate {
+        fails: true,
+        ..claim(commit, 0, gas_index)
+    };
+    let plain = |commit, index, gas_index| Candidate {
+        plain_signers: vec![address],
+        ..candidate(commit, index, vec![gas(gas_index)], Vec::new())
+    };
+    let commits = vec![
+        vec![cancelled(1, 0)],
+        vec![claim(2, 0, 1), plain(2, 1, 2)],
+        vec![cancelled(3, 3)],
+        vec![plain(4, 0, 4)],
+        vec![claim(5, 0, 5), plain(5, 1, 6)],
+        Vec::new(),
+        vec![claim(7, 0, 7), plain(7, 1, 8)],
+    ];
+    let history =
+        History::judge_with_claim_after_failed_claim(2, true, epoch_start, Vec::new(), commits);
+    let verdicts: Vec<Vec<Verdict>> = history
+        .oracle
+        .outcomes
+        .iter()
+        .map(|outcome| {
+            outcome
+                .verdicts
+                .iter()
+                .map(|(_, verdict)| *verdict)
+                .collect()
+        })
+        .collect();
+    let dropped = Verdict::Dropped;
+    assert_eq!(
+        verdicts,
+        vec![
+            vec![Verdict::Kept],
+            vec![
+                dropped(oracle::DropClass::ClaimPending),
+                dropped(oracle::DropClass::PlainSignaturePending),
+            ],
+            vec![Verdict::Kept],
+            vec![dropped(oracle::DropClass::PlainSignaturePending)],
+            vec![
+                Verdict::Kept,
+                dropped(oracle::DropClass::PlainSignaturePending),
+            ],
+            vec![],
+            vec![
+                dropped(oracle::DropClass::AlreadyExplicit),
+                dropped(oracle::DropClass::PlainSignature),
+            ],
+        ]
+    );
+    for (commit, failed_claim) in [(3, transaction_digest(1, 0)), (5, transaction_digest(3, 0))] {
+        assert_eq!(
+            history
+                .oracle
+                .outcome(commit)
+                .locks
+                .get(&claim_lock_reference_after(address, &failed_claim)),
+            Some(&transaction_digest(commit, 0)),
+            "the claim kept at commit {commit} locks the reference after the failed one"
+        );
+    }
+    history
+}
+
+/// The first five commits execute and their checkpoints commit before any of
+/// them flushes. After a crash, the replay finds the three kept claims
+/// executed, takes each claim's lock again, the second and third after the
+/// failed ones, and repeats every later result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replayed_claims_keep_the_locks_after_failed_claims() {
+    let mut steps = validates(5);
+    steps.extend(checkpoints(5));
+    steps.push(Step::Crash);
+    steps.extend(validates(7));
+    run_scenario(
+        "claims checkpointed before their commits flush, then a crash",
+        &claim_again_history(),
+        steps,
+    )
+    .await;
+}
+
+/// The first five commits flush, moving the three claim locks to the lock
+/// table and their roots to `root_commits`, and the node restarts before the
+/// later commits are validated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flushed_claim_locks_are_found_after_failed_claims() {
+    let mut steps = validates(5);
+    steps.extend(checkpoints(5));
+    steps.extend(std::iter::repeat_n(writer(WriterStep::Flush), 5));
+    steps.push(Step::Crash);
+    steps.extend(validates(2));
+    run_scenario(
+        "claim locks and roots flushed to the tables, then a crash",
+        &claim_again_history(),
         steps,
     )
     .await;

@@ -28,9 +28,20 @@
 //!    saved decision;
 //! 4. an owned input locked by another digest, counting locks taken earlier in this commit, drops
 //!    the candidate (lock conflict);
-//! 5. a claim of an address whose claim lock another digest holds is dropped as already explicit,
-//!    and a candidate with a plain signer whose claim lock another digest holds is dropped for the
-//!    plain signature. A claim lock is taken by a kept claim and held until the epoch ends;
+//! 5. a claim of an address, and a candidate with a plain signer, are judged by the claim locks of
+//!    the address. A claim lock is taken by a kept claim and never released or replaced. The first
+//!    kept claim of an address locks the account's id at version 0 with the zero digest, and the
+//!    lookup starts there:
+//!    - no other digest holds the lock: the address is not claimed, and a claim kept at `C` takes
+//!      this lock;
+//!    - without `claim_after_failed_claim`, another holder keeps the address claimed until the
+//!      epoch ends: a claim is dropped as already explicit, a plain signer drops its candidate for
+//!      the plain signature;
+//!    - with `claim_after_failed_claim`, a holder that has not executed at a commit at or below the
+//!      horizon leaves the outcome open: a claim is dropped as pending, a plain signer drops its
+//!      candidate for a pending claim. A holder that executed there and succeeded keeps the address
+//!      claimed as above. A holder that executed there and failed, a cancelled claim included,
+//!      moves the lookup on to the account's id at version 0 with that holder's digest;
 //! 6. a claim of an address whose authenticator function field is live in `S_{C-K}` is dropped as
 //!    already explicit, and a candidate with a plain signer whose field is live there is dropped
 //!    for the plain signature;
@@ -44,9 +55,10 @@
 //!      deletion;
 //!    - a package is visible if present and missing otherwise;
 //!    - a receiving object is checked as an owned input is, after every input;
-//! 8. a candidate with every input visible is kept: its owned inputs are locked, and a claim's lock
-//!    too, its digest is processed, and unless deferred it executes at `C`. Receiving references
-//!    take no lock. A claim that executes creates the account and its authenticator function field.
+//! 8. a candidate with every input visible is kept: its owned inputs are locked, and for a claim
+//!    the lock its lookup ended at, its digest is processed, and unless deferred it executes at
+//!    `C`. Receiving references take no lock. A claim that executes without failing creates the
+//!    account and its authenticator function field.
 //!
 //! Content checks (gas balance, ownership, deny rules) are not modeled: the
 //! synthetic harness has no content, and the real-execution level exercises
@@ -206,8 +218,27 @@ pub enum DropClass {
     Missing,
     /// A claim of an address already claimed (items 5 and 6).
     AlreadyExplicit,
+    /// A claim of an address whose earlier claim has no outcome at the
+    /// horizon yet (item 5).
+    ClaimPending,
     /// A plain signature for a claimed address (items 5 and 6).
     PlainSignature,
+    /// A plain signature for an address whose claim has no outcome at the
+    /// horizon yet (item 5).
+    PlainSignaturePending,
+}
+
+/// Where the lookup of an address's claim locks ends at a commit (item 5 of
+/// the module doc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimLookup {
+    /// No other digest holds `reference`, and the claims of the address kept
+    /// before all failed.
+    Free { reference: ObjectReference },
+    /// The holder has not executed at a commit at or below the horizon.
+    Pending,
+    /// The holder keeps the address claimed until the epoch ends.
+    Held,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -302,21 +333,29 @@ impl CommitOutcome {
 pub struct Oracle {
     /// `K`, the horizon distance: validation at `C` reads `S_{C-K}`.
     pub k: CommitIndex,
+    /// The protocol config's `allow_claim_account_after_failed_claim`: an
+    /// address whose claim failed can be claimed again.
+    pub claim_after_failed_claim: bool,
     /// `states[c]` is `S_c`; `states[0]` is the epoch start.
     states: Vec<State>,
     locks: BTreeMap<ObjectReference, TransactionDigest>,
     processed: BTreeSet<TransactionDigest>,
+    /// For each executed digest, the commit it executed at and whether the
+    /// execution failed.
+    executed: BTreeMap<TransactionDigest, (CommitIndex, bool)>,
     pub outcomes: Vec<CommitOutcome>,
 }
 
 impl Oracle {
-    pub fn new(epoch_start: State, k: CommitIndex) -> Self {
+    pub fn new(epoch_start: State, k: CommitIndex, claim_after_failed_claim: bool) -> Self {
         assert!(k >= 1, "a verdict must never read the commit it validates");
         Self {
             k,
+            claim_after_failed_claim,
             states: vec![epoch_start],
             locks: BTreeMap::new(),
             processed: BTreeSet::new(),
+            executed: BTreeMap::new(),
             outcomes: Vec::new(),
         }
     }
@@ -342,6 +381,41 @@ impl Oracle {
         self.horizon_state(commit)
             .live(&authenticator_field_id(address))
             .is_some()
+    }
+
+    /// Where the lookup of `address`'s claim locks ends for the candidate
+    /// `validated` at `commit` (item 5 of the module doc). `commit_locks` are
+    /// the locks taken earlier in the commit.
+    fn claim_lookup(
+        &self,
+        commit: CommitIndex,
+        commit_locks: &BTreeMap<ObjectReference, TransactionDigest>,
+        address: Address,
+        validated: &TransactionDigest,
+    ) -> ClaimLookup {
+        let horizon = commit.saturating_sub(self.k);
+        let mut reference = claim_lock(address);
+        loop {
+            let holder = commit_locks
+                .get(&reference)
+                .or_else(|| self.locks.get(&reference))
+                .filter(|holder| *holder != validated);
+            let Some(holder) = holder else {
+                return ClaimLookup::Free { reference };
+            };
+            if !self.claim_after_failed_claim {
+                return ClaimLookup::Held;
+            }
+            match self.executed.get(holder) {
+                Some((executed_at, failed)) if *executed_at <= horizon => {
+                    if !failed {
+                        return ClaimLookup::Held;
+                    }
+                    reference = claim_lock_after(address, holder);
+                }
+                _ => return ClaimLookup::Pending,
+            }
+        }
     }
 
     pub fn outcome(&self, commit: CommitIndex) -> &CommitOutcome {
@@ -375,11 +449,13 @@ impl Oracle {
                 continue;
             }
             if !candidate.deferral_reload {
-                for reference in candidate
-                    .owned_inputs
-                    .iter()
-                    .chain(candidate.claim.map(claim_lock).as_ref())
-                {
+                let claim_lock = candidate.claim.map(|address| {
+                    match self.claim_lookup(commit, &outcome.locks, address, &candidate.digest) {
+                        ClaimLookup::Free { reference } => reference,
+                        ended => panic!("a kept claim's lookup ended at {ended:?}"),
+                    }
+                });
+                for reference in candidate.owned_inputs.iter().chain(claim_lock.as_ref()) {
                     outcome.locks.insert(*reference, candidate.digest);
                     self.locks.insert(*reference, candidate.digest);
                 }
@@ -387,6 +463,8 @@ impl Oracle {
             self.processed.insert(candidate.digest);
             if !candidate.defer {
                 let execution = execute(&mut state, candidate);
+                self.executed
+                    .insert(candidate.digest, (commit, execution.failed));
                 outcome.executions.push(execution);
             }
         }
@@ -412,18 +490,21 @@ impl Oracle {
                 return Verdict::Dropped(DropClass::Lock);
             }
         }
-        let held_by_another = |address: Address| {
-            let lock = claim_lock(address);
-            commit_locks
-                .get(&lock)
-                .or_else(|| self.locks.get(&lock))
-                .is_some_and(|holder| *holder != candidate.digest)
-        };
-        if candidate.claim.is_some_and(held_by_another) {
-            return Verdict::Dropped(DropClass::AlreadyExplicit);
+        let lookup =
+            |address: Address| self.claim_lookup(commit, commit_locks, address, &candidate.digest);
+        match candidate.claim.map(lookup) {
+            Some(ClaimLookup::Free { .. }) | None => {}
+            Some(ClaimLookup::Held) => return Verdict::Dropped(DropClass::AlreadyExplicit),
+            Some(ClaimLookup::Pending) => return Verdict::Dropped(DropClass::ClaimPending),
         }
-        if candidate.plain_signers.iter().copied().any(held_by_another) {
-            return Verdict::Dropped(DropClass::PlainSignature);
+        for address in candidate.plain_signers.iter().copied() {
+            match lookup(address) {
+                ClaimLookup::Free { .. } => {}
+                ClaimLookup::Held => return Verdict::Dropped(DropClass::PlainSignature),
+                ClaimLookup::Pending => {
+                    return Verdict::Dropped(DropClass::PlainSignaturePending);
+                }
+            }
         }
         let claimed = |address: Address| self.claimed_at_horizon(commit, address);
         if candidate.claim.is_some_and(claimed) {
@@ -443,13 +524,24 @@ impl Oracle {
     }
 }
 
-/// The lock a kept claim of `address` takes: the account's id at version 0
-/// with the zero digest, which no object has.
+/// The lock the first kept claim of `address` takes: the account's id at
+/// version 0 with the zero digest, which no object has.
 pub fn claim_lock(address: Address) -> ObjectReference {
     ObjectReference::new(
         ObjectId::from(address),
         Version::from_u64(0),
         ObjectDigest::MIN,
+    )
+}
+
+/// The lock a kept claim of `address` takes when the claim kept before it,
+/// `failed_claim`, failed: the account's id at version 0 with that claim's
+/// digest, which no object has.
+pub fn claim_lock_after(address: Address, failed_claim: &TransactionDigest) -> ObjectReference {
+    ObjectReference::new(
+        ObjectId::from(address),
+        Version::from_u64(0),
+        ObjectDigest::new(failed_claim.into_bytes()),
     )
 }
 
@@ -694,7 +786,8 @@ fn execute(state: &mut State, candidate: &Candidate) -> Execution {
             });
         }
         // The shared account, and its authenticator function field owned by
-        // it. A second claim of the address is never kept, so neither exists.
+        // it. A claim of an address whose claim succeeded is never kept, so
+        // neither exists.
         if let Some(address) = candidate.claim {
             let account = ObjectId::from(address);
             for (id, owner) in [
@@ -703,7 +796,7 @@ fn execute(state: &mut State, candidate: &Candidate) -> Execution {
             ] {
                 assert!(
                     !state.slots.contains_key(&id),
-                    "a second claim of {address} executes"
+                    "a claim of the claimed {address} executes"
                 );
                 changes.push(ObjectChange {
                     id,
