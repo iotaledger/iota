@@ -16,8 +16,8 @@ use iota_types::{
 #[cfg(feature = "tracing")]
 use iota_vm_sdk::DebugConfig;
 use iota_vm_sdk::{
-    Address, ChainContext, ChainIdentifier, ExecuteOptions, InMemoryStore, LocalVm,
-    ProtocolVersion, SignatureStatus, Store, VmSdkError,
+    Address, Chain, ChainContext, ExecuteOptions, InMemoryStore, LocalVm, ProtocolVersion,
+    SignatureStatus, Store, VmSdkError,
 };
 
 const GAS_PRICE: u64 = 1000;
@@ -25,8 +25,7 @@ const GAS_COIN_VALUE: u64 = 1_000_000_000_000;
 const TRANSFER_AMOUNT: u64 = 1000;
 
 fn chain_context() -> ChainContext {
-    ChainContext::new(ProtocolVersion::MAX, ChainIdentifier::default())
-        .with_reference_gas_price(GAS_PRICE)
+    ChainContext::new(ProtocolVersion::MAX, Chain::Unknown).with_reference_gas_price(GAS_PRICE)
 }
 
 fn gas_coin(owner: Address) -> Object {
@@ -210,7 +209,7 @@ fn missing_input_object_is_reported_with_its_id() {
 
 #[test]
 fn unsupported_protocol_version_is_an_error_not_a_panic() {
-    let ctx = ChainContext::new(ProtocolVersion::new(u64::MAX), ChainIdentifier::default())
+    let ctx = ChainContext::new(ProtocolVersion::new(u64::MAX), Chain::Unknown)
         .with_reference_gas_price(GAS_PRICE);
     let err = LocalVm::new(ctx, InMemoryStore::new())
         .map(|_| ())

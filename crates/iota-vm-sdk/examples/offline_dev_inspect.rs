@@ -14,16 +14,14 @@
 use anyhow::Result;
 use iota_sdk_types::Transaction;
 use iota_types::{effects::TransactionEffectsAPI, transaction::TransactionAPI};
-use iota_vm_sdk::{
-    ChainContext, ChainIdentifier, ExecuteOptions, InMemoryStore, LocalVm, ProtocolVersion,
-};
+use iota_vm_sdk::{Chain, ChainContext, ExecuteOptions, InMemoryStore, LocalVm, ProtocolVersion};
 
 fn main() -> Result<()> {
     // Framework packages (0x1, 0x2, …) are compiled into the binary.
     let store = InMemoryStore::with_framework();
 
-    let ctx = ChainContext::new(ProtocolVersion::MAX, ChainIdentifier::default())
-        .with_reference_gas_price(1000);
+    let ctx =
+        ChainContext::new(ProtocolVersion::MAX, Chain::Unknown).with_reference_gas_price(1000);
     let mut vm = LocalVm::new(ctx, store)?;
 
     // Base64-encoded BCS for: 0x2::hash::blake2b256([0, 1, 2]).

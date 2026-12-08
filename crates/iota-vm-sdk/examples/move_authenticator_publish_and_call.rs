@@ -46,8 +46,8 @@ use iota_types::{
     transaction::{CallArg, TransactionAPI},
 };
 use iota_vm_sdk::{
-    Address, Chain, ChainContext, ChainIdentifier, DebugConfig, ExecuteOptions, ExecutionResult,
-    InMemoryStore, LocalVm, ProtocolVersion, Store, UserSignature,
+    Address, Chain, ChainContext, DebugConfig, ExecuteOptions, ExecutionResult, InMemoryStore,
+    LocalVm, ProtocolVersion, Store, UserSignature,
 };
 use move_trace_format::format::{MoveTrace, MoveTraceReader, TraceEvent};
 
@@ -91,8 +91,8 @@ fn main() -> Result<()> {
     let mut store = InMemoryStore::with_framework();
     store.insert(owner_gas);
 
-    let ctx = ChainContext::new(protocol_version, ChainIdentifier::default())
-        .with_reference_gas_price(GAS_PRICE);
+    let ctx =
+        ChainContext::new(protocol_version, Chain::Unknown).with_reference_gas_price(GAS_PRICE);
     let mut vm = LocalVm::new(ctx, store)?;
 
     // --- Account setup: two unsigned runs paid for by `owner` --------------

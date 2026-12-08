@@ -28,8 +28,8 @@ use iota_types::{
     transaction::TransactionAPI,
 };
 use iota_vm_sdk::{
-    ChainContext, ChainIdentifier, DebugConfig, ExecuteOptions, InMemoryStore, LocalVm,
-    ProfileOutput, ProfileSink, ProtocolVersion, Store,
+    Chain, ChainContext, DebugConfig, ExecuteOptions, InMemoryStore, LocalVm, ProfileOutput,
+    ProfileSink, ProtocolVersion, Store,
 };
 use serde_json::Value;
 
@@ -53,7 +53,7 @@ fn main() -> Result<()> {
 
     let ctx = ChainContext::new(
         ProtocolVersion::new(f["protocol_version"].as_u64().context("protocol_version")?),
-        ChainIdentifier::default(),
+        Chain::Unknown,
     )
     .with_reference_gas_price(f["reference_gas_price"].as_u64().unwrap_or(0))
     .with_epoch_id(f["epoch_id"].as_u64().unwrap_or(0))

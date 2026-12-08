@@ -11,7 +11,7 @@
 use iota_sdk_types::Transaction;
 use iota_types::transaction::TransactionAPI;
 use iota_vm_sdk::{
-    ChainContext, ChainIdentifier, ExecuteOptions, ExecutionMode, InMemoryStore, LocalVm, ObjectId,
+    Chain, ChainContext, ExecuteOptions, ExecutionMode, InMemoryStore, LocalVm, ObjectId,
     ProtocolVersion, SignatureStatus, StructTag, TypeTag,
 };
 use move_core_types::annotated_value::MoveValue;
@@ -23,8 +23,7 @@ const BLAKE2B_TX_B64: &str = "AAABAAQDAAECAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 
 fn chain_context() -> ChainContext {
     // Dev-inspect does not need these to match any real network state.
-    ChainContext::new(ProtocolVersion::MAX, ChainIdentifier::default())
-        .with_reference_gas_price(1000)
+    ChainContext::new(ProtocolVersion::MAX, Chain::Unknown).with_reference_gas_price(1000)
 }
 
 #[test]

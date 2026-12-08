@@ -61,8 +61,8 @@ pub use iota_config::transaction_deny_config::{
 };
 pub use iota_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
 pub use iota_sdk_types::{
-    Address, MoveAuthenticator, ObjectId, SenderSignedTransaction, StructTag, Transaction,
-    TransactionEffects, TransactionEvents, TypeTag, UserSignature, Version,
+    Address, CheckpointDigest, MoveAuthenticator, ObjectId, SenderSignedTransaction, StructTag,
+    Transaction, TransactionEffects, TransactionEvents, TypeTag, UserSignature, Version,
 };
 pub use iota_types::{digests::ChainIdentifier, object::Object};
 pub use move_trace_format::format::{TraceEvent, TraceVersion};
