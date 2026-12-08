@@ -866,15 +866,19 @@ where
                 // channel; duplicate submissions fall back to waiting for
                 // checkpoint inclusion, which this race winning guarantees
                 // resolves immediately.
-                let seq = checkpoint_result.ok().and_then(seq_for_tx);
+                let seq = match checkpoint_result {
+                    Ok(inclusion_map) => seq_for_tx(inclusion_map),
+                    Err(e) => {
+                        warn!(?tx_digest, "waiting for checkpoint inclusion failed: {e}");
+                        None
+                    }
+                };
                 if seq.is_none() {
-                    // The checkpoint wait timed out while the driver future
-                    // was still pending, and selecting this arm drops that
-                    // future before it can trigger its own background retry.
-                    // A timeout with the submission still in flight is
-                    // transient by construction (an invalid transaction
-                    // would have failed the driver arm first), so retry in
-                    // the background.
+                    // The checkpoint wait timed out or failed while the
+                    // driver future was still pending, and selecting this
+                    // arm drops that future before it can start its own
+                    // background retry. The driver had not rejected the
+                    // transaction yet, so retry it in the background.
                     Self::spawn_background_retry(
                         td,
                         in_flight_transactions,
@@ -906,11 +910,9 @@ where
     /// `drive_transaction` call that may already be in consensus.
     ///
     /// With `retry_in_background = true`, a submission that fails with a
-    /// retriable error additionally spawns a background task that keeps
-    /// retrying it with exponential backoff (see `spawn_background_retry`);
-    /// the caller still gets the original error. Only the background retry
-    /// loop itself passes `false`, so a failed retry attempt cannot spawn a
-    /// second loop.
+    /// retriable error also starts a background task that keeps retrying it
+    /// (see `spawn_background_retry`); the caller still gets the original
+    /// error. The background retry loop passes `false`.
     #[instrument(name = "tx_orchestrator_submit_with_td", level = "trace", skip_all,
         fields(tx_digest = ?request.transaction.digest()))]
     async fn submit_with_transaction_driver(
@@ -977,6 +979,8 @@ where
                 // Release the in-flight entry so the background retry (or a
                 // client resubmission) can drive the digest again.
                 drop(guard);
+                // The loop's own attempts pass `false`, so a failed attempt
+                // does not start a second loop.
                 if retry_in_background && is_retriable_submission_error(&error) {
                     Self::spawn_background_retry(
                         td,
@@ -1037,19 +1041,15 @@ where
     }
 
     /// Keep retrying a submission that failed with a retriable error, in a
-    /// task detached from the (already failed) caller, so the transaction
-    /// still reaches finality once the transient condition clears.
+    /// task detached from the caller, so the transaction still reaches
+    /// finality once the transient condition clears.
     ///
-    /// Each attempt goes through `submit_with_transaction_driver` and thus
-    /// the in-flight dedup: if the client resubmits meanwhile, whichever
-    /// submission starts first drives and the other awaits its outcome, so
-    /// the committee never sees competing submissions of the same digest.
-    /// Attempts request full certification: the response is discarded, so
-    /// there is no caller to reconcile uncertified effects.
+    /// Attempts share the in-flight dedup with client submissions, so a
+    /// client resubmission of the same digest never runs alongside an
+    /// attempt.
     ///
     /// The loop stops on success, on a non-retriable error, or after
-    /// `MAX_BACKGROUND_RETRIES` attempts. A node restart drops the loop like
-    /// the rest of the in-memory driver-path state.
+    /// `MAX_BACKGROUND_RETRIES` attempts. A node restart drops the loop.
     fn spawn_background_retry(
         td: Arc<TransactionDriver<A>>,
         in_flight_transactions: InFlightTransactions,
@@ -1079,7 +1079,8 @@ where
                     metrics.clone(),
                     request.clone(),
                     client_addr,
-                    // skip_certification
+                    // skip_certification: nobody waits for the response, so
+                    // there is no caller to reconcile uncertified effects.
                     false,
                     // retry_in_background
                     false,
@@ -1659,12 +1660,12 @@ fn convert_td_to_qd_effects(td: TdFinalizedEffects) -> FinalizedEffects {
     }
 }
 
-/// Whether a mapped submission error is worth retrying with a new
-/// submission. Narrower than the client-facing retry contract of
-/// `map_td_error_to_qd`: `QuorumDriverInternal` is excluded because internal
-/// errors are not submission-retriable (see
-/// `ErrorCategory::is_submission_retriable`).
+/// Whether a submission error is worth retrying with a new submission.
+/// Unlike the client-facing contract of `map_td_error_to_qd`,
+/// `QuorumDriverInternal` is not retriable here.
 fn is_retriable_submission_error(e: &QuorumDriverError) -> bool {
+    // Internal errors are not submission-retriable, see
+    // `ErrorCategory::is_submission_retriable`.
     matches!(
         e,
         QuorumDriverError::TimeoutBeforeFinality
