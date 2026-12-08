@@ -2090,14 +2090,6 @@ impl ProtocolConfig {
         self.feature_flags.per_object_congestion_control_mode
     }
 
-    pub fn consensus_choice(&self) -> ConsensusChoice {
-        self.feature_flags.consensus_choice
-    }
-
-    pub fn consensus_network(&self) -> ConsensusNetwork {
-        self.feature_flags.consensus_network
-    }
-
     pub fn enable_vdf(&self) -> bool {
         self.feature_flags.enable_vdf
     }
@@ -2154,15 +2146,6 @@ impl ProtocolConfig {
         self.feature_flags.native_charging_v2
     }
 
-    pub fn consensus_round_prober(&self) -> bool {
-        self.feature_flags.consensus_round_prober
-    }
-
-    pub fn consensus_distributed_vote_scoring_strategy(&self) -> bool {
-        self.feature_flags
-            .consensus_distributed_vote_scoring_strategy
-    }
-
     pub fn gc_depth(&self) -> u32 {
         if cfg!(msim) {
             // exercise a very low gc_depth
@@ -2170,19 +2153,6 @@ impl ProtocolConfig {
         } else {
             self.consensus_gc_depth.unwrap_or(0)
         }
-    }
-
-    pub fn consensus_linearize_subdag_v2(&self) -> bool {
-        let res = self.feature_flags.consensus_linearize_subdag_v2;
-        assert!(
-            !res || self.gc_depth() > 0,
-            "The consensus linearize sub dag V2 requires GC to be enabled"
-        );
-        res
-    }
-
-    pub fn consensus_max_acknowledgments_per_block_or_default(&self) -> u32 {
-        self.consensus_max_acknowledgments_per_block.unwrap_or(400)
     }
 
     pub fn max_acknowledgments_per_block(&self, committee_size: usize) -> usize {
@@ -2197,19 +2167,6 @@ impl ProtocolConfig {
         self.feature_flags.variant_nodes
     }
 
-    pub fn consensus_smart_ancestor_selection(&self) -> bool {
-        self.feature_flags.consensus_smart_ancestor_selection
-    }
-
-    pub fn consensus_round_prober_probe_accepted_rounds(&self) -> bool {
-        self.feature_flags
-            .consensus_round_prober_probe_accepted_rounds
-    }
-
-    pub fn consensus_zstd_compression(&self) -> bool {
-        self.feature_flags.consensus_zstd_compression
-    }
-
     pub fn congestion_control_min_free_execution_slot(&self) -> bool {
         self.feature_flags
             .congestion_control_min_free_execution_slot
@@ -2217,10 +2174,6 @@ impl ProtocolConfig {
 
     pub fn accept_passkey_in_multisig(&self) -> bool {
         self.feature_flags.accept_passkey_in_multisig
-    }
-
-    pub fn consensus_batched_block_sync(&self) -> bool {
-        self.feature_flags.consensus_batched_block_sync
     }
 
     /// Check if the gas price feedback mechanism (which is used for
@@ -2282,22 +2235,6 @@ impl ProtocolConfig {
         res
     }
 
-    pub fn consensus_median_timestamp_with_checkpoint_enforcement(&self) -> bool {
-        let res = self
-            .feature_flags
-            .consensus_median_timestamp_with_checkpoint_enforcement;
-        assert!(
-            !res || self.gc_depth() > 0,
-            "The consensus median timestamp with checkpoint enforcement requires GC to be enabled"
-        );
-        res
-    }
-
-    pub fn consensus_commit_transactions_only_for_traversed_headers(&self) -> bool {
-        self.feature_flags
-            .consensus_commit_transactions_only_for_traversed_headers
-    }
-
     /// Whether a block whose transactions reached their acknowledgment quorum
     /// before its header was traversed is committed once its header is
     /// traversed.
@@ -2311,7 +2248,9 @@ impl ProtocolConfig {
             .feature_flags
             .consensus_commit_transactions_once_traversed;
         assert!(
-            !res || self.consensus_commit_transactions_only_for_traversed_headers(),
+            !res || self
+                .feature_flags
+                .consensus_commit_transactions_only_for_traversed_headers,
             "consensus_commit_transactions_once_traversed requires consensus_commit_transactions_only_for_traversed_headers to be enabled"
         );
         res
@@ -2391,18 +2330,6 @@ impl ProtocolConfig {
         );
         pass
     }
-    pub fn consensus_fast_commit_sync(&self) -> bool {
-        let res = self.feature_flags.consensus_fast_commit_sync;
-        assert!(
-            !res || self.consensus_commit_transactions_only_for_traversed_headers(),
-            "consensus_fast_commit_sync requires consensus_commit_transactions_only_for_traversed_headers to be enabled"
-        );
-        res
-    }
-
-    pub fn consensus_block_restrictions(&self) -> bool {
-        self.feature_flags.consensus_block_restrictions
-    }
 
     pub fn move_native_tx_context(&self) -> bool {
         self.feature_flags.move_native_tx_context
@@ -2423,15 +2350,6 @@ impl ProtocolConfig {
             );
         }
         pre_consensus_sponsor_only_move_authentication
-    }
-
-    pub fn consensus_starfish_speed(&self) -> bool {
-        let res = self.feature_flags.consensus_starfish_speed;
-        assert!(
-            !res || self.consensus_fast_commit_sync(),
-            "consensus_starfish_speed requires consensus_fast_commit_sync to be enabled"
-        );
-        res
     }
 
     pub fn always_advance_dkg_to_resolution(&self) -> bool {
@@ -2476,16 +2394,6 @@ impl ProtocolConfig {
             "consensus_leader_schedule_window_size must be at least consensus_commits_per_schedule"
         );
         window_size
-    }
-
-    pub fn consensus_enable_sliding_window_leader_schedule(&self) -> bool {
-        self.feature_flags
-            .consensus_enable_sliding_window_leader_schedule
-    }
-
-    pub fn consensus_enable_absolute_score_leader_schedule(&self) -> bool {
-        self.feature_flags
-            .consensus_enable_absolute_score_leader_schedule
     }
 
     pub fn max_ptb_value_size_v2(&self) -> bool {
@@ -4700,14 +4608,6 @@ impl ProtocolConfig {
         self.feature_flags.per_object_congestion_control_mode = val;
     }
 
-    pub fn set_consensus_choice_for_testing(&mut self, val: ConsensusChoice) {
-        self.feature_flags.consensus_choice = val;
-    }
-
-    pub fn set_consensus_network_for_testing(&mut self, val: ConsensusNetwork) {
-        self.feature_flags.consensus_network = val;
-    }
-
     pub fn set_passkey_auth_for_testing(&mut self, val: bool) {
         self.feature_flags.passkey_auth = val
     }
@@ -4729,38 +4629,12 @@ impl ProtocolConfig {
         self.feature_flags.meter_instantiation_loops = val;
     }
 
-    pub fn set_consensus_round_prober_for_testing(&mut self, val: bool) {
-        self.feature_flags.consensus_round_prober = val;
-    }
-
-    pub fn set_consensus_distributed_vote_scoring_strategy_for_testing(&mut self, val: bool) {
-        self.feature_flags
-            .consensus_distributed_vote_scoring_strategy = val;
-    }
-
     pub fn set_gc_depth_for_testing(&mut self, val: u32) {
         self.consensus_gc_depth = Some(val);
     }
 
-    pub fn set_consensus_linearize_subdag_v2_for_testing(&mut self, val: bool) {
-        self.feature_flags.consensus_linearize_subdag_v2 = val;
-    }
-
-    pub fn set_consensus_round_prober_probe_accepted_rounds(&mut self, val: bool) {
-        self.feature_flags
-            .consensus_round_prober_probe_accepted_rounds = val;
-    }
-
     pub fn set_accept_passkey_in_multisig_for_testing(&mut self, val: bool) {
         self.feature_flags.accept_passkey_in_multisig = val;
-    }
-
-    pub fn set_consensus_smart_ancestor_selection_for_testing(&mut self, val: bool) {
-        self.feature_flags.consensus_smart_ancestor_selection = val;
-    }
-
-    pub fn set_consensus_batched_block_sync_for_testing(&mut self, val: bool) {
-        self.feature_flags.consensus_batched_block_sync = val;
     }
 
     pub fn set_congestion_control_min_free_execution_slot_for_testing(&mut self, val: bool) {
@@ -4784,22 +4658,6 @@ impl ProtocolConfig {
     pub fn set_select_committee_supporting_next_epoch_version(&mut self, val: bool) {
         self.feature_flags
             .select_committee_supporting_next_epoch_version = val;
-    }
-
-    pub fn set_consensus_median_timestamp_with_checkpoint_enforcement_for_testing(
-        &mut self,
-        val: bool,
-    ) {
-        self.feature_flags
-            .consensus_median_timestamp_with_checkpoint_enforcement = val;
-    }
-
-    pub fn set_consensus_commit_transactions_only_for_traversed_headers_for_testing(
-        &mut self,
-        val: bool,
-    ) {
-        self.feature_flags
-            .consensus_commit_transactions_only_for_traversed_headers = val;
     }
 
     pub fn set_consensus_commit_transactions_once_traversed_for_testing(&mut self, val: bool) {
@@ -4848,21 +4706,9 @@ impl ProtocolConfig {
         self.feature_flags.enable_move_authentication_for_sponsor = val;
     }
 
-    pub fn set_consensus_fast_commit_sync_for_testing(&mut self, val: bool) {
-        self.feature_flags.consensus_fast_commit_sync = val;
-    }
-
-    pub fn set_consensus_block_restrictions_for_testing(&mut self, val: bool) {
-        self.feature_flags.consensus_block_restrictions = val;
-    }
-
     pub fn set_pre_consensus_sponsor_only_move_authentication_for_testing(&mut self, val: bool) {
         self.feature_flags
             .pre_consensus_sponsor_only_move_authentication = val;
-    }
-
-    pub fn set_consensus_starfish_speed_for_testing(&mut self, val: bool) {
-        self.feature_flags.consensus_starfish_speed = val;
     }
 
     pub fn set_always_advance_dkg_to_resolution_for_testing(&mut self, val: bool) {
@@ -4961,16 +4807,6 @@ impl ProtocolConfig {
 
     pub fn set_leader_schedule_window_size_for_testing(&mut self, val: u32) {
         self.consensus_leader_schedule_window_size = Some(val);
-    }
-
-    pub fn set_consensus_enable_sliding_window_leader_schedule_for_testing(&mut self, val: bool) {
-        self.feature_flags
-            .consensus_enable_sliding_window_leader_schedule = val;
-    }
-
-    pub fn set_consensus_enable_absolute_score_leader_schedule_for_testing(&mut self, val: bool) {
-        self.feature_flags
-            .consensus_enable_absolute_score_leader_schedule = val;
     }
 
     pub fn set_allow_dkg_completion_after_timeout_for_testing(&mut self, val: bool) {
