@@ -234,7 +234,6 @@ mod test {
                 SHORT_DURATION_SECS
             })
         };
-        // Time an authority stays stopped, and time it is given to catch up.
         let stop_duration = secs(long_restart);
         let post_restart_wait = secs(long_run);
         let (committee, keypairs) = local_committee_and_keys(0, [1; NUM_OF_AUTHORITIES].to_vec());
