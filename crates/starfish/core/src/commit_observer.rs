@@ -866,7 +866,6 @@ mod tests {
             context.clone(),
             mem_store.clone(),
         )));
-        let last_processed_commit_index = 0;
         let (sender, mut receiver) = unbounded_channel("consensus_output");
 
         let leader_schedule = Arc::new(LeaderSchedule::from_store(
@@ -876,7 +875,7 @@ mod tests {
 
         let mut observer = CommitObserver::new(
             context.clone(),
-            CommitConsumer::new(sender.clone(), last_processed_commit_index),
+            CommitConsumer::new(sender.clone(), 0),
             dag_state.clone(),
             mem_store.clone(),
             leader_schedule.clone(),
@@ -1433,7 +1432,7 @@ mod tests {
     /// commit and the commit that traverses the block, that commit still
     /// commits the block exactly once, and the stored commits equal those of
     /// an uninterrupted run.
-    #[rstest::rstest]
+    #[rstest]
     #[case::restart(false)]
     #[case::fast_sync_reinitialization(true)]
     #[tokio::test]
@@ -1595,7 +1594,7 @@ mod tests {
     /// solidifier, not just the last `2 * gc_depth` commits; otherwise a
     /// backlog larger than `2 * gc_depth` leaves its transactions with no
     /// acknowledgers and stalls commit output permanently.
-    #[rstest::rstest]
+    #[rstest]
     #[case::standard(false)]
     #[case::optimistic(true)]
     #[tokio::test]
