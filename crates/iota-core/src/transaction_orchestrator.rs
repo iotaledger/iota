@@ -22,6 +22,7 @@ use futures::{
 };
 use iota_common::{backoff, debug_fatal, sync::notify_read::NotifyRead};
 use iota_config::NodeConfig;
+use iota_macros::fail_point_async;
 use iota_metrics::{
     TX_TYPE_SHARED_OBJ_TX, TX_TYPE_SINGLE_WRITER_TX, add_server_timing,
     spawn_logged_monitored_task, spawn_monitored_task,
@@ -958,6 +959,8 @@ where
                     .await;
                 }
             };
+
+        fail_point_async!("transaction-driver-submission-delay");
 
         // This call runs inside a task detached from the caller, so the
         // outcome is logged here rather than left to the caller — a
