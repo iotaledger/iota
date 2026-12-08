@@ -796,7 +796,8 @@ mod tests {
         pr.record_failure_with_timeout(DataSource::TransactionSynchronizer, idx(3), ms(2_000));
         // idx(4), idx(5), idx(6) remain untried.
 
-        let candidates = vec![idx(1), idx(2), idx(3), idx(4), idx(5), idx(6)];
+        // Duplicates must not be dropped either.
+        let candidates = [1, 1, 2, 2, 3, 4, 5, 6].map(idx).to_vec();
         for seed in 0..200u64 {
             let mut c = candidates.clone();
             let mut rng = StdRng::seed_from_u64(seed);
@@ -810,22 +811,6 @@ mod tests {
                 "prioritize must be a permutation (seed {seed})"
             );
         }
-    }
-
-    #[test]
-    fn prioritize_preserves_membership_with_duplicates() {
-        let pr = responsiveness(4);
-        pr.record_success(DataSource::TransactionSynchronizer, idx(1), ms(5));
-        // A defensive check: duplicates must not be dropped.
-        let candidates = vec![idx(1), idx(1), idx(2), idx(2)];
-        let mut c = candidates.clone();
-        let mut rng = StdRng::seed_from_u64(7);
-        pr.prioritize(DataSource::TransactionSynchronizer, &mut c, &mut rng);
-        let mut sorted = c.clone();
-        sorted.sort();
-        let mut expected = candidates;
-        expected.sort();
-        assert_eq!(sorted, expected);
     }
 
     #[test]
