@@ -2154,9 +2154,10 @@ mod tests {
             )
         }
 
-        /// Processes `fetched` as the response to the live fetch that `guard`
-        /// locked. The request carried `frontier` for every authority, or no
-        /// frontier when it is `None`.
+        /// Processes `fetched` as the response to the fetch that `guard`
+        /// locked, requested with `frontier` as every authority's highest
+        /// accepted round, or with no frontier when it is `None`. Metrics are
+        /// labelled "live".
         async fn process(
             &self,
             fetched: FetchedHeaders,

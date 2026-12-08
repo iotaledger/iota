@@ -2729,8 +2729,8 @@ mod tests {
         );
     }
 
-    /// Service wired to a mock core, for tests that drive
-    /// `handle_subscribed_block_bundle` directly.
+    /// Service wired to a mock core and a no-op block verifier, for tests that
+    /// call its handlers directly.
     struct StreamFixture {
         authority_service: Arc<AuthorityService<MockCoreThreadDispatcher>>,
         misbehavior_store: Arc<MisbehaviorStore>,

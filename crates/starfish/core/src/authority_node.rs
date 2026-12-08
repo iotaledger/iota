@@ -1310,7 +1310,7 @@ pub(crate) mod tests {
         (authority, receiver, consensus_consumer_monitor)
     }
 
-    const NUM_AUTHORITIES: usize = 7;
+    const FAST_SYNC_AUTHORITIES: usize = 7;
     const COMMIT_GAP_THRESHOLD: u32 = 50;
     const CATCH_UP_THRESHOLD: u32 = 50;
     const SECOND_RECOVERY_THRESHOLD: u32 = 200;
@@ -1325,35 +1325,35 @@ pub(crate) mod tests {
         temp_dirs: Vec<TempDir>,
         /// `None` while the authority is stopped.
         authorities: Vec<Option<ConsensusAuthority>>,
-        boot_counters: [u64; NUM_AUTHORITIES],
+        boot_counters: [u64; FAST_SYNC_AUTHORITIES],
         consumer_monitors: Vec<Arc<CommitConsumerMonitor>>,
         output_receivers: Vec<UnboundedReceiver<CommittedSubDag>>,
         authority_commits: Vec<HashMap<CommitIndex, (CommitDigest, BlockRef)>>,
-        last_committed_index: [CommitIndex; NUM_AUTHORITIES],
-        last_round_committed_blocks: [Round; NUM_AUTHORITIES],
+        last_committed_index: [CommitIndex; FAST_SYNC_AUTHORITIES],
+        last_round_committed_blocks: [Round; FAST_SYNC_AUTHORITIES],
     }
 
     impl FastSyncFixture {
         async fn start() -> Self {
             let db_registry = Registry::new();
             DBMetrics::init(&db_registry);
-            let (committee, keypairs) = local_committee_and_keys(0, vec![1; NUM_AUTHORITIES]);
+            let (committee, keypairs) = local_committee_and_keys(0, vec![1; FAST_SYNC_AUTHORITIES]);
             let mut fixture = Self {
                 committee,
                 keypairs,
                 protocol_config: ProtocolConfig::get_for_max_version_UNSAFE(),
-                temp_dirs: (0..NUM_AUTHORITIES)
+                temp_dirs: (0..FAST_SYNC_AUTHORITIES)
                     .map(|_| TempDir::new().unwrap())
                     .collect(),
-                authorities: Vec::with_capacity(NUM_AUTHORITIES),
-                boot_counters: [0; NUM_AUTHORITIES],
-                consumer_monitors: Vec::with_capacity(NUM_AUTHORITIES),
-                output_receivers: Vec::with_capacity(NUM_AUTHORITIES),
-                authority_commits: vec![HashMap::new(); NUM_AUTHORITIES],
-                last_committed_index: [0; NUM_AUTHORITIES],
-                last_round_committed_blocks: [0; NUM_AUTHORITIES],
+                authorities: Vec::with_capacity(FAST_SYNC_AUTHORITIES),
+                boot_counters: [0; FAST_SYNC_AUTHORITIES],
+                consumer_monitors: Vec::with_capacity(FAST_SYNC_AUTHORITIES),
+                output_receivers: Vec::with_capacity(FAST_SYNC_AUTHORITIES),
+                authority_commits: vec![HashMap::new(); FAST_SYNC_AUTHORITIES],
+                last_committed_index: [0; FAST_SYNC_AUTHORITIES],
+                last_round_committed_blocks: [0; FAST_SYNC_AUTHORITIES],
             };
-            for index in 0..NUM_AUTHORITIES {
+            for index in 0..FAST_SYNC_AUTHORITIES {
                 let (authority, receiver, monitor) = fixture.start_authority(index, 0).await;
                 fixture.authorities.push(Some(authority));
                 fixture.output_receivers.push(receiver);
@@ -1401,7 +1401,7 @@ pub(crate) mod tests {
         /// Consumes the output of every running authority for `duration`.
         async fn drain_for(&mut self, duration: Duration) {
             let start_time = Instant::now();
-            let mut committed_index = [0; NUM_AUTHORITIES];
+            let mut committed_index = [0; FAST_SYNC_AUTHORITIES];
             while start_time.elapsed() < duration {
                 for (index, receiver) in self.output_receivers.iter_mut().enumerate() {
                     if self.authorities[index].is_none() {
@@ -1434,10 +1434,11 @@ pub(crate) mod tests {
             self.last_committed_index[index] = 0;
         }
 
-        /// Records the commits of every authority until the one at `index`
-        /// commits a block above the round it had reached on entry and is
-        /// within `CATCH_UP_THRESHOLD` rounds of the highest one, or until
-        /// `max_wait` passes.
+        /// Records the commits every authority outputs until a committed
+        /// block of the authority at `index` is above the round recorded for
+        /// it on entry and within `CATCH_UP_THRESHOLD` rounds of the highest
+        /// recorded round, or until `max_wait` passes. Rounds are recorded
+        /// only here, not by `drain_for`.
         async fn wait_until_caught_up(&mut self, index: usize, max_wait: Duration) {
             let round_before = self.last_round_committed_blocks[index];
             let start_time = Instant::now();
@@ -1469,7 +1470,6 @@ pub(crate) mod tests {
                         self.authority_commits[receiver_index]
                             .insert(commit_index, (commit_digest, leader));
 
-                        // A restarted authority replays commits it already handled.
                         if commit_index > self.last_committed_index[receiver_index] {
                             self.last_committed_index[receiver_index] = commit_index;
                             self.consumer_monitors[receiver_index]
@@ -1479,7 +1479,8 @@ pub(crate) mod tests {
                 }
 
                 let round = self.last_round_committed_blocks[index];
-                if round > round_before && round + CATCH_UP_THRESHOLD >= self.max_committed_round()
+                if round > round_before
+                    && round + CATCH_UP_THRESHOLD >= self.highest_committed_round()
                 {
                     break;
                 }
@@ -1492,13 +1493,15 @@ pub(crate) mod tests {
             }
         }
 
-        /// Highest round of a block committed by the authority at `index`.
-        fn last_committed_round(&self, index: usize) -> Round {
-            self.last_round_committed_blocks[index]
+        /// Highest round of a committed block authored by the authority at
+        /// `author`, as recorded by `wait_until_caught_up`.
+        fn highest_committed_round_of(&self, author: usize) -> Round {
+            self.last_round_committed_blocks[author]
         }
 
-        /// Highest round of a committed block of any authority.
-        fn max_committed_round(&self) -> Round {
+        /// Highest round of a committed block of any authority, as recorded
+        /// by `wait_until_caught_up`.
+        fn highest_committed_round(&self) -> Round {
             *self.last_round_committed_blocks.iter().max().unwrap()
         }
 
@@ -1634,7 +1637,7 @@ pub(crate) mod tests {
         let mut nodes = FastSyncFixture::start().await;
         nodes.drain_for(STABLE_WORK_DURATION).await;
 
-        // First crash and recovery of authority 0
+        // First stop and restart of authority 0
         nodes.stop(0).await;
         nodes.drain_for(STABLE_WORK_DURATION).await;
         nodes.restart(0).await;
@@ -1642,32 +1645,33 @@ pub(crate) mod tests {
             .wait_until_caught_up(0, Duration::from_secs(120))
             .await;
         assert!(
-            nodes.last_committed_round(0) > 0,
+            nodes.highest_committed_round_of(0) > 0,
             "Authority should have created blocks after first fast sync"
         );
         assert!(
-            nodes.last_committed_round(0) + CATCH_UP_THRESHOLD >= nodes.max_committed_round(),
+            nodes.highest_committed_round_of(0) + CATCH_UP_THRESHOLD
+                >= nodes.highest_committed_round(),
             "Authority should be caught up after first fast sync"
         );
         nodes.drain_for(STABLE_WORK_DURATION).await;
 
-        // Second crash and recovery of authority 0
+        // Second stop and restart of authority 0
         nodes.stop(0).await;
         nodes.drain_for(STABLE_WORK_DURATION).await;
         nodes.restart(0).await;
-        let round_before_second_sync = nodes.last_committed_round(0);
+        let round_before_second_sync = nodes.highest_committed_round_of(0);
         nodes
             .wait_until_caught_up(0, Duration::from_secs(120))
             .await;
         nodes.stop_all().await;
 
         assert!(
-            nodes.last_committed_round(0) > round_before_second_sync,
+            nodes.highest_committed_round_of(0) > round_before_second_sync,
             "Authority should have created new blocks after second fast sync"
         );
         assert!(
-            nodes.last_committed_round(0) + SECOND_RECOVERY_THRESHOLD
-                >= nodes.max_committed_round(),
+            nodes.highest_committed_round_of(0) + SECOND_RECOVERY_THRESHOLD
+                >= nodes.highest_committed_round(),
             "Authority should be caught up after second fast sync"
         );
         nodes.assert_commit_sequences_match();
@@ -1680,7 +1684,7 @@ pub(crate) mod tests {
         let mut nodes = FastSyncFixture::start().await;
         nodes.drain_for(STABLE_WORK_DURATION).await;
 
-        // First crash and recovery of authority 0
+        // First stop and restart of authority 0
         nodes.stop(0).await;
         nodes.drain_for(STABLE_WORK_DURATION).await;
         nodes.restart(0).await;
@@ -1689,23 +1693,23 @@ pub(crate) mod tests {
             .wait_until_caught_up(0, Duration::from_millis(500))
             .await;
 
-        // Second crash and recovery of authority 0
+        // Second stop and restart of authority 0
         nodes.stop(0).await;
         nodes.drain_for(STABLE_WORK_DURATION).await;
         nodes.restart(0).await;
-        let round_before_second_sync = nodes.last_committed_round(0);
+        let round_before_second_sync = nodes.highest_committed_round_of(0);
         nodes
             .wait_until_caught_up(0, Duration::from_secs(120))
             .await;
         nodes.stop_all().await;
 
         assert!(
-            nodes.last_committed_round(0) > round_before_second_sync,
+            nodes.highest_committed_round_of(0) > round_before_second_sync,
             "Authority should have created new blocks after second fast sync"
         );
         assert!(
-            nodes.last_committed_round(0) + SECOND_RECOVERY_THRESHOLD
-                >= nodes.max_committed_round(),
+            nodes.highest_committed_round_of(0) + SECOND_RECOVERY_THRESHOLD
+                >= nodes.highest_committed_round(),
             "Authority should be caught up after second fast sync"
         );
         nodes.assert_commit_sequences_match();
