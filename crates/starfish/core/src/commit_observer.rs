@@ -965,17 +965,13 @@ mod tests {
         let mut builder = DagBuilder::new(context.clone());
         builder.layers(1..=num_rounds).build();
 
-        {
-            let mut dag_state_guard = dag_state.write();
-            dag_state_guard.accept_block_headers(
-                builder.block_headers.values().cloned().collect(),
-                DataSource::Test,
-            );
-            for (block_ref, transactions) in builder.transactions.iter() {
-                if block_ref.round <= 3 {
-                    dag_state_guard.add_transactions(transactions.clone(), DataSource::Test);
-                }
-            }
+        dag_state
+            .write()
+            .accept_block_headers(builder.all_block_headers(), DataSource::Test);
+        for transactions in builder.transactions(1..=3) {
+            dag_state
+                .write()
+                .add_transactions(transactions, DataSource::Test);
         }
 
         let mut observer = CommitObserver::new(
@@ -1132,31 +1128,14 @@ mod tests {
     #[tokio::test]
     async fn test_recovery_resend_paced_by_consumer_progress() {
         telemetry_subscribers::init_for_testing();
-        let num_authorities = 4;
 
         // unhandled_commits_threshold = commit_sync_batch_size *
         // commit_sync_batches_ahead = 3, matching the recovery batch size in
         // tests, so recovery must wait for consumer progress between batches.
-        let (committee, _keypairs) =
-            starfish_config::local_committee_and_keys(0, vec![1; num_authorities]);
-        let metrics = crate::metrics::test_metrics();
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let clock = Arc::new(crate::context::Clock::default());
-        let context = Arc::new(Context::new(
-            0,
-            starfish_config::AuthorityIndex::new_for_test(0),
-            committee,
-            starfish_config::Parameters {
-                db_path: temp_dir.keep(),
-                commit_sync_batch_size: 3,
-                commit_sync_batches_ahead: 1,
-                commit_recovery_batch_size: 3,
-                ..Default::default()
-            },
-            iota_protocol_config::ProtocolConfig::get_for_max_version_UNSAFE(),
-            metrics,
-            clock,
-        ));
+        let (mut context, _) = Context::new_for_test(4);
+        context.parameters.commit_sync_batch_size = 3;
+        context.parameters.commit_sync_batches_ahead = 1;
+        let context = Arc::new(context);
 
         let mem_store = Arc::new(MemStore::new());
         let dag_state = Arc::new(RwLock::new(DagState::new(
@@ -1601,31 +1580,11 @@ mod tests {
     async fn test_recovery_seeds_backlog_acks(#[case] optimistic: bool) {
         telemetry_subscribers::init_for_testing();
         let num_authorities = 4;
-
-        let mut protocol_config =
-            iota_protocol_config::ProtocolConfig::get_for_max_version_UNSAFE();
+        let (mut context, _) = Context::new_for_test(num_authorities);
         // Small gc_depth so the backlog only needs to exceed 2 * gc_depth commits.
         let gc_depth = 5;
-        protocol_config.set_gc_depth_for_testing(gc_depth);
-
-        let (committee, _keypairs) =
-            starfish_config::local_committee_and_keys(0, vec![1; num_authorities]);
-        let metrics = crate::metrics::test_metrics();
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let clock = Arc::new(crate::context::Clock::default());
-        let context = Arc::new(Context::new(
-            0,
-            starfish_config::AuthorityIndex::new_for_test(0),
-            committee,
-            starfish_config::Parameters {
-                db_path: temp_dir.keep(),
-                commit_recovery_batch_size: 3,
-                ..Default::default()
-            },
-            protocol_config,
-            metrics,
-            clock,
-        ));
+        context.protocol_config.set_gc_depth_for_testing(gc_depth);
+        let context = Arc::new(context);
 
         let mem_store = Arc::new(MemStore::new());
         let dag_state = Arc::new(RwLock::new(DagState::new(
@@ -1646,10 +1605,9 @@ mod tests {
         let num_rounds: u32 = 20;
         let mut builder = DagBuilder::new(context.clone());
         builder.layers(1..=num_rounds).build();
-        dag_state.write().accept_block_headers(
-            builder.block_headers.values().cloned().collect(),
-            DataSource::Test,
-        );
+        dag_state
+            .write()
+            .accept_block_headers(builder.all_block_headers(), DataSource::Test);
 
         let leaders = builder
             .leader_blocks(1..=num_rounds)
