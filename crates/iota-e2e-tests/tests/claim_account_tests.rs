@@ -1997,3 +1997,169 @@ async fn claim_whose_key_does_not_derive_the_sender_from_a_faulty_validator_is_d
     let effects = response.effects.expect("response must include effects");
     assert!(effects.status().is_ok(), "{:?}", effects.status());
 }
+
+/// With an execution worker limit, congestion control cancels all but one of
+/// the claims that reach one commit. With
+/// `allow_claim_account_after_failed_claim` set, the address of a cancelled
+/// claim is claimed again in the same epoch, also on a validator restarted in
+/// between, and every node executes the second claim.
+#[cfg(msim)]
+#[sim_test]
+async fn address_of_a_cancelled_claim_is_claimed_again_after_a_validator_restart() {
+    use std::{net::SocketAddr, time::Duration};
+
+    use iota_core::authority_client::validator_v2::ValidatorV2API;
+    use iota_json_rpc_types::IotaTransactionBlockEffectsAPI;
+    use iota_protocol_config::{PerObjectCongestionControlMode, ProtocolConfig};
+    use iota_sdk_types::{ExecutionError, ExecutionStatus, ObjectId};
+    use iota_types::{effects::TransactionEffectsAPI, messages_grpc::TxStatusUpdate};
+
+    telemetry_subscribers::init_for_testing();
+    // One execution worker, one transaction per commit and no deferral
+    // allowance: of the claims of one commit, all but one are cancelled.
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_per_object_congestion_control_mode_for_testing(
+            PerObjectCongestionControlMode::TotalTxCount,
+        );
+        config.set_max_accumulated_txn_cost_per_object_in_mysticeti_commit_for_testing(1);
+        config.set_max_congestion_limit_overshoot_per_commit_for_testing(0);
+        config.set_max_concurrent_execution_workers_for_testing(1);
+        config.set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
+        config.set_max_deferral_rounds_for_congestion_control_for_testing(0);
+        config.set_allow_claim_account_after_failed_claim_for_testing(true);
+        config
+    });
+    let test_cluster = TestClusterBuilder::new().build().await;
+    let rgp = test_cluster.get_reference_gas_price().await;
+    let validators = test_cluster.get_validator_pubkeys();
+    let owners = test_cluster.get_addresses();
+    let mut first_gas = vec![];
+    let mut claims = vec![];
+    for owner in &owners {
+        let gas = first_gas_coin(&test_cluster.wallet, *owner).await;
+        let keypair = wallet_keypair(&test_cluster, *owner);
+        claims.push(
+            test_cluster
+                .wallet
+                .sign_transaction(&claim_transaction(&keypair, *owner, gas, rgp)),
+        );
+        first_gas.push(gas);
+    }
+
+    // One submission, so that the claims reach one commit.
+    let answers = test_cluster.authority_aggregator().authority_clients[&validators[0]]
+        .authority_client()
+        .clone()
+        .submit_tx(
+            claims.clone(),
+            Some(SocketAddr::new([127, 0, 0, 1].into(), 0)),
+        )
+        .await
+        .unwrap();
+    assert!(
+        answers
+            .iter()
+            .all(|(_, answer)| matches!(answer, TxStatusUpdate::Submitted)),
+        "{answers:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !claims.iter().all(|claim| {
+            executed_on_every_node(&test_cluster, *claim.digest())
+                .iter()
+                .all(|executed| *executed)
+        }) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("every node must execute every claim, as a success or as cancelled");
+    let cancelled = claims
+        .iter()
+        .position(|claim| {
+            let effects = test_cluster.fullnode_handle.iota_node.with(|node| {
+                node.state()
+                    .get_transaction_cache_reader()
+                    .try_get_executed_effects(claim.digest())
+                    .unwrap()
+                    .expect("the fullnode executed the claim")
+            });
+            matches!(
+                effects.status(),
+                ExecutionStatus::Failure {
+                    error: ExecutionError::ExecutionCanceledDueToExecutionWorkerCongestion { .. },
+                    ..
+                }
+            )
+        })
+        .expect("congestion control must cancel a claim");
+    let owner = owners[cancelled];
+    assert!(
+        test_cluster
+            .get_object_from_fullnode_store(&ObjectId::from(owner))
+            .await
+            .is_none(),
+        "a cancelled claim creates no account"
+    );
+
+    test_cluster.stop_node(&validators[1]);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    test_cluster.start_node(&validators[1]).await;
+
+    let second_gas = test_cluster
+        .wallet
+        .get_gas_objects_owned_by_address(owner, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|coin| coin.object_id != first_gas[cancelled].object_id)
+        .expect("the owner has a second gas coin");
+    let second = test_cluster.wallet.sign_transaction(&claim_transaction(
+        &wallet_keypair(&test_cluster, owner),
+        owner,
+        second_gas,
+        rgp,
+    ));
+    // Dropped, not for good, until the commit of the cancelled claim is at
+    // the horizon.
+    let mut last_error = None;
+    let mut response = None;
+    for _ in 0..30 {
+        match test_cluster
+            .wallet
+            .execute_transaction_may_fail(second.clone())
+            .await
+        {
+            Ok(executed) => {
+                response = Some(executed);
+                break;
+            }
+            Err(error) => {
+                last_error = Some(error);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+    let response =
+        response.unwrap_or_else(|| panic!("the address must be claimed again: {last_error:?}"));
+    let effects = response.effects.expect("response must include effects");
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    assert!(
+        test_cluster
+            .get_object_from_fullnode_store(&ObjectId::from(owner))
+            .await
+            .is_some(),
+        "the second claim creates the account"
+    );
+
+    // The restarted validator first catches up.
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while !executed_on_every_node(&test_cluster, *second.digest())
+            .iter()
+            .all(|executed| *executed)
+        {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("every node, the restarted validator included, must execute the second claim");
+}
