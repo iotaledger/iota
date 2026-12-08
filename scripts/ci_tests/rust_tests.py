@@ -56,6 +56,14 @@ class RustTestOrchestrator:
         "(package(iota-indexer) and (binary(rpc-tests)))"
     ]
     
+    # filter_set for tests that the simtest job leaves out. They run on Simulacrum
+    # and start no network, so the simulator adds nothing to the nextest job's run.
+    FILTERSET_TESTS_NOT_IN_SIMTEST = [
+        "package(iota-adapter-transactional-tests)",
+        "package(iota-verifier-transactional-tests)",
+        "(package(iota-framework-tests) and binary(move_tests))"
+    ]
+
     # filter_set for tests that depend on the Move examples
     # iota-test-transaction-builder + iota-core provide functions that publish packages from the Move examples for other crates to use.
     # iota-framework-tests, iota-json, iota-json-rpc-tests use the Move examples directly as part of their tests.
@@ -740,6 +748,10 @@ class RustTestOrchestrator:
                     return propagate
                     
         elif test_type == self.TEST_TYPE_SIMTEST:
+            if not filter_overwrite:
+                combined_set = self.build_filterset_combined(
+                    combined_set, self.build_filterset_excluded(self.FILTERSET_TESTS_NOT_IN_SIMTEST)
+                )
             result = self.run_cargo_simtest(combined_set)
             if (propagate := handle_result(result)) is not None:
                 return propagate
