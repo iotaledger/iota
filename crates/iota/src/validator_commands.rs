@@ -514,19 +514,19 @@ impl ValidatorDisplay {
             next_epoch_authority_pubkey_bytes: metadata
                 .next_epoch_authority_pubkey_bytes
                 .as_ref()
-                .map(|b| Base64::encode(b)),
+                .map(Base64::encode),
             next_epoch_proof_of_possession: metadata
                 .next_epoch_proof_of_possession
                 .as_ref()
-                .map(|b| Base64::encode(b)),
+                .map(Base64::encode),
             next_epoch_network_pubkey_bytes: metadata
                 .next_epoch_network_pubkey_bytes
                 .as_ref()
-                .map(|b| Base64::encode(b)),
+                .map(Base64::encode),
             next_epoch_protocol_pubkey_bytes: metadata
                 .next_epoch_protocol_pubkey_bytes
                 .as_ref()
-                .map(|b| Base64::encode(b)),
+                .map(Base64::encode),
             next_epoch_net_address: metadata
                 .next_epoch_net_address
                 .as_ref()
