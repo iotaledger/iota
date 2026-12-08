@@ -3207,7 +3207,7 @@ async fn test_native_transfer() -> Result<(), anyhow::Error> {
     }
     .execute(context)
     .await?;
-    let mut_obj1 = if let IotaClientCommandResult::Object(resp, _) = resp {
+    let mut_obj1 = if let IotaClientCommandResult::Object(resp, ..) = resp {
         resp
     } else {
         panic!();
@@ -3219,7 +3219,7 @@ async fn test_native_transfer() -> Result<(), anyhow::Error> {
     }
     .execute(context)
     .await?;
-    let mut_obj2 = if let IotaClientCommandResult::Object(resp2, _) = resp2 {
+    let mut_obj2 = if let IotaClientCommandResult::Object(resp2, ..) = resp2 {
         resp2
     } else {
         panic!();
@@ -3316,7 +3316,7 @@ fn test_bug_1078() {
         iota_sdk_types::TransactionDigest::new([0u8; 32]),
         0,
     );
-    let read = IotaClientCommandResult::Object(object, None);
+    let read = IotaClientCommandResult::Object(object, None, None);
     let mut writer = String::new();
     // fmt ObjectRead should not fail.
     write!(writer, "{read}").unwrap();
