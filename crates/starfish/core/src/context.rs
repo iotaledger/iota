@@ -153,6 +153,12 @@ impl Context {
     }
 
     #[cfg(test)]
+    pub(crate) fn with_epoch_start_timestamp_ms(mut self, epoch_start_timestamp_ms: u64) -> Self {
+        self.epoch_start_timestamp_ms = epoch_start_timestamp_ms;
+        self
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_authority_index(mut self, authority: AuthorityIndex) -> Self {
         self.own_index = authority;
         self
