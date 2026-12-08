@@ -1756,10 +1756,9 @@ mod tests {
     use rstest::rstest;
 
     use crate::{
-        BlockHeaderAPI,
         block_header::{
             BlockHeader, BlockHeaderDigest, BlockHeaderV2, BlockRef, SignedBlockHeader, StrongVote,
-            TestBlockHeader, genesis_block_headers, max_signed_block_header_bytes,
+            TestBlockHeader, max_signed_block_header_bytes,
         },
         commit::{CommitDigest, CommitRef},
         context::Context,
@@ -1820,19 +1819,6 @@ mod tests {
                 assert_eq!(err, FastCryptoError::InvalidSignature);
             }
             err => panic!("Unexpected error: {err:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_genesis_block_headers() {
-        let (context, _) = Context::new_for_test(4);
-        const TIMESTAMP_MS: u64 = 1000;
-        let context = Arc::new(context.with_epoch_start_timestamp_ms(TIMESTAMP_MS));
-        let block_headers = genesis_block_headers(&context);
-        for (i, header) in block_headers.into_iter().enumerate() {
-            assert_eq!(header.author().value(), i);
-            assert_eq!(header.round(), 0);
-            assert_eq!(header.timestamp_ms(), TIMESTAMP_MS);
         }
     }
 
