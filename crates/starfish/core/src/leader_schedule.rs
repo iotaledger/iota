@@ -771,18 +771,11 @@ mod tests {
         // Populate fully connected test blocks for round 0 ~ 11, authorities 0 ~ 3.
         let mut dag_builder = DagBuilder::new(context.clone());
         dag_builder.layers(1..=11).build();
-        let mut subdags = vec![];
         let mut expected_commits = vec![];
-
         let mut block_headers_to_write = vec![];
-
         for (sub_dag, commit) in dag_builder.get_sub_dag_and_commits(1..=11) {
-            for block_headers in sub_dag.headers.iter() {
-                block_headers_to_write.push(block_headers.clone());
-            }
-
+            block_headers_to_write.extend(sub_dag.headers.iter().cloned());
             expected_commits.push(commit);
-            subdags.push(sub_dag);
         }
 
         // The CommitInfo for the first 10 commits are written to store. This is the
