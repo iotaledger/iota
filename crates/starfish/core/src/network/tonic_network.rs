@@ -2613,8 +2613,8 @@ mod tests {
     /// A fetch response budget is the maximum number of entries the response
     /// may carry times the maximum entry size, whatever the local per-fetch
     /// caps are.
-    #[tokio::test]
-    async fn fetch_response_budgets_ignore_local_caps() {
+    #[test]
+    fn fetch_response_budgets_ignore_local_caps() {
         let (mut context, _keys) = Context::new_for_test(4);
         context.parameters.max_headers_per_commit_sync_fetch = 7;
         context.parameters.max_headers_per_header_sync_fetch = 11;
@@ -2622,11 +2622,10 @@ mod tests {
         context
             .parameters
             .max_transactions_per_transaction_sync_fetch = 9;
-        let committee_size = context.committee.size();
-        let context = Arc::new(context);
 
         // Every entry is budgeted with the descriptor it occupies once collected.
-        let header_entry = max_signed_block_header_bytes(committee_size) + size_of::<Bytes>();
+        let header_entry =
+            max_signed_block_header_bytes(context.committee.size()) + size_of::<Bytes>();
         // Commit sync and live header sync are budgeted at the headers they
         // requested, since the server returns only those.
         assert_eq!(
