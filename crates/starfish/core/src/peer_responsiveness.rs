@@ -1031,11 +1031,8 @@ mod tests {
         );
     }
 
-    /// The fallbacks are consulted in order: both commit syncers read the
-    /// other commit syncer and the header synchronizer before the transactions
-    /// synchronizer. A peer an earlier fallback measured is placed by that
-    /// measurement even when the transactions synchronizer has a much quicker
-    /// one for it.
+    /// Both commit syncers place a peer by the other commit syncer's or the
+    /// header synchronizer's measurement before the transactions synchronizer's.
     #[rstest]
     #[case(DataSource::CommitSyncer, DataSource::FastCommitSyncer)]
     #[case(DataSource::FastCommitSyncer, DataSource::CommitSyncer)]
