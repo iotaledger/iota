@@ -1063,13 +1063,16 @@ where
 
         let tx_digest = *request.transaction.digest();
         metrics.background_retry_started.inc();
+        metrics.background_retry_in_progress.inc();
+        let in_progress = scopeguard::guard(
+            metrics.background_retry_in_progress.clone(),
+            |in_progress| in_progress.dec(),
+        );
         spawn_monitored_task!(async move {
+            let _in_progress = in_progress;
             let backoff =
                 backoff::ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(300));
-            for (attempt, delay) in backoff.enumerate() {
-                if attempt == MAX_BACKGROUND_RETRIES {
-                    break;
-                }
+            for (attempt, delay) in backoff.take(MAX_BACKGROUND_RETRIES).enumerate() {
                 let result = Self::submit_with_transaction_driver(
                     td.clone(),
                     in_flight_transactions.clone(),
@@ -1101,6 +1104,18 @@ where
                             ?tx_digest,
                             "background retry {attempt} failed with a non-retriable error: \
                              {e:?}; terminating"
+                        );
+                        break;
+                    }
+                    Err(e) if attempt + 1 == MAX_BACKGROUND_RETRIES => {
+                        metrics
+                            .background_retry_attempts
+                            .with_label_values(&["exhausted"])
+                            .inc();
+                        debug!(
+                            ?tx_digest,
+                            "background retry {attempt} failed with a retriable error: {e:?}; \
+                             no attempts left"
                         );
                         break;
                     }
@@ -1857,6 +1872,7 @@ pub struct TransactionOrchestratorMetrics {
     // Background retries of driver-path submissions that failed with a
     // retriable error.
     background_retry_started: GenericCounter<AtomicU64>,
+    background_retry_in_progress: GenericGauge<AtomicI64>,
     background_retry_attempts: IntCounterVec,
 
     request_latency_single_writer: Histogram,
@@ -2025,9 +2041,16 @@ impl TransactionOrchestratorMetrics {
                 registry,
             )
             .unwrap(),
+            background_retry_in_progress: register_int_gauge_with_registry!(
+                "tx_orchestrator_background_retry_in_progress",
+                "Number of background retry tasks that are still running",
+                registry,
+            )
+            .unwrap(),
             background_retry_attempts: register_int_counter_vec_with_registry!(
                 "tx_orchestrator_background_retry_attempts",
-                "Total number of background retry attempts, by status",
+                "Total number of background retry attempts, by status. The last \
+                 attempt of a task that runs out of attempts counts as `exhausted`",
                 &["status"],
                 registry,
             )
