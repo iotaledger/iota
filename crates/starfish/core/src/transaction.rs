@@ -643,12 +643,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn block_status_update_sequenced_or_garbage_collected() {
-        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-            config.set_consensus_max_transaction_size_bytes_for_testing(2_000); // 2KB
-            config.set_consensus_max_transactions_in_block_bytes_for_testing(2_000);
-            config
-        });
-
         let context = Arc::new(Context::new_for_test(4).0);
         let (client, tx_receiver, priority_tx_receiver) = TransactionClient::new(context.clone());
         let mut consumer =
@@ -788,7 +782,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn submit_large_batch_and_ack() {
         let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-            config.set_consensus_max_transaction_size_bytes_for_testing(15);
             config.set_consensus_max_transactions_in_block_bytes_for_testing(200);
             config
         });
@@ -1073,12 +1066,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn high_priority_bypasses_full_normal_lane() {
-        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-            config.set_consensus_max_transaction_size_bytes_for_testing(2_000);
-            config.set_consensus_max_transactions_in_block_bytes_for_testing(2_000);
-            config
-        });
-
         // Each lane holds a single entry. The receivers are held but never drained,
         // so a lane stays full once an entry is buffered.
         let context = Arc::new(Context::new_for_test(4).0);
@@ -1131,8 +1118,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn priority_overflow_held_and_drained_before_normal() {
         let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-            config.set_consensus_max_transaction_size_bytes_for_testing(2_000);
-            config.set_consensus_max_transactions_in_block_bytes_for_testing(2_000);
             // Only two transactions fit per block.
             config.set_consensus_max_num_transactions_in_block_for_testing(2);
             config
@@ -1171,12 +1156,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn interleaved_submissions_ordered_priority_first_then_fifo() {
-        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-            config.set_consensus_max_transaction_size_bytes_for_testing(2_000);
-            config.set_consensus_max_transactions_in_block_bytes_for_testing(2_000);
-            config
-        });
-
         let context = Arc::new(Context::new_for_test(4).0);
         let (client, tx_receiver, priority_tx_receiver) = TransactionClient::new(context.clone());
         let mut consumer =
