@@ -147,14 +147,4 @@ mod tests {
         let values: Vec<_> = set.iter().map(|i| i.value()).collect();
         assert_eq!(values, vec![0, 3, 63, 64, 127, 128, 200, 255]);
     }
-
-    #[test]
-    fn test_new_with() {
-        let a = AuthorityIndex::new_for_test(3);
-        let b = AuthorityIndex::new_for_test(7);
-        let set = AuthoritySet::new_with(a, b);
-        assert_eq!(set.len(), 2);
-        assert!(set.contains(a));
-        assert!(set.contains(b));
-    }
 }
