@@ -1795,7 +1795,7 @@ struct ObservedStore {
     throttle_above: Option<usize>,
     num_throttled: AtomicUsize,
     // The most object file downloads in flight at the start of one that started
-    // after the first throttled one.
+    // after the gate opened, with throttling on.
     max_num_downloads_in_flight_after_throttling: AtomicUsize,
     // Every download attempt of every file, in the order they started.
     download_log: Mutex<Vec<String>>,
@@ -1898,7 +1898,8 @@ impl ObservedStore {
     }
 
     /// The most object file downloads in flight at the start of a download
-    /// that started after the first throttled one, itself included.
+    /// that started after the gate opened, itself included, when
+    /// [`Self::with_throttling_above`] is set.
     fn max_num_downloads_in_flight_after_throttling(&self) -> usize {
         self.max_num_downloads_in_flight_after_throttling
             .load(Ordering::SeqCst)
@@ -2033,7 +2034,7 @@ impl ObjectStoreGetExt for ObservedStore {
         }
         if let Some(max_in_flight) = self.throttle_above {
             let num_in_flight = self.num_downloads_in_flight();
-            if self.num_throttled() > 0 {
+            if *self.gate.borrow() {
                 self.max_num_downloads_in_flight_after_throttling
                     .fetch_max(num_in_flight, Ordering::SeqCst);
             }
@@ -2789,14 +2790,14 @@ async fn a_failed_download_waits_for_the_running_inserts() -> Result<(), anyhow:
         .expect_err("a failed download ends the restore with an error");
     let message = format!("{error:#}");
     assert!(
-        message.contains("Failed to download") && message.contains("404"),
+        message.contains("failed to download") && message.contains("404"),
         "unexpected error: {message}"
     );
     assert_eq!(restore_target.num_inserts.load(Ordering::SeqCst), 1);
     // One insert runs when the download fails, so the reader shows the error before the wait.
     let logs = fs::read_to_string(&log_path)?;
     assert!(
-        logs.contains("waiting for the running inserts: Failed to download"),
+        logs.contains("waiting for the running inserts: failed to download"),
         "{logs}"
     );
     assert_eq!(
@@ -2876,7 +2877,7 @@ async fn a_failed_download_ends_the_restore_and_stops_the_other_downloads()
         .expect_err("a failed download ends the restore with an error");
     let message = format!("{error:#}");
     assert!(
-        message.contains("Failed to download") && message.contains("404"),
+        message.contains("failed to download") && message.contains("404"),
         "unexpected error: {message}"
     );
     wait_until("the downloads to stop after the failed download", || {
@@ -3581,7 +3582,7 @@ async fn a_download_that_keeps_failing_ends_the_restore_when_its_retry_time_is_u
         .expect_err("a download that keeps failing ends the restore with an error");
     let message = format!("{error:#}");
     assert!(
-        message.contains("Failed to download") && message.contains("connection reset by the test"),
+        message.contains("failed to download") && message.contains("connection reset by the test"),
         "unexpected error: {message}"
     );
     let object_file_downloads = fixture.store.object_file_download_log();
@@ -3637,17 +3638,19 @@ async fn downloads_that_keep_failing_end_the_restore() {
 
 /// When the server throttles, the number of parallel downloads bounds the
 /// downloads that run at the server. The store throttles an object file
-/// download that would make more than two run at once. Of the first three
-/// downloads, two wait at the gate, and the third is throttled and lowers the
-/// number of parallel downloads from three to one. The throttled file waits
-/// for its next attempt, and the running and waiting files together reach the
-/// maximum of three, so no file starts until the gate opens. From the
-/// throttled answer on, no download starts while another runs.
+/// download that would make more than two run at once. Of the first five
+/// downloads, two wait at the gate, and the other three are throttled, which
+/// lowers the number of parallel downloads from five to two. The throttled
+/// files wait for their next attempts, and the running and waiting files
+/// together reach the maximum of five, so no file starts until the gate opens.
+/// From then on, no more than two downloads run at once.
 #[tokio::test]
-async fn after_a_throttled_download_no_more_downloads_run_at_once_than_the_reduced_limit() {
-    const NUM_PARALLEL_DOWNLOADS: usize = 3;
+async fn after_throttled_downloads_no_more_downloads_run_at_once_than_the_reduced_limit() {
+    const NUM_PARALLEL_DOWNLOADS: usize = 5;
     const MAX_DOWNLOADS_AT_THE_SERVER: usize = 2;
-    const REDUCED_LIMIT: usize = 1;
+    const REDUCED_LIMIT: usize = 2;
+    // The throttled files that lower the limit.
+    const NUM_THROTTLED_FILES: usize = NUM_PARALLEL_DOWNLOADS - MAX_DOWNLOADS_AT_THE_SERVER;
     let log_dir = iota_common::tempdir();
     let log_path = log_dir.path().join("log");
     let _log_guard = capture_default_tool_logs(&log_path).unwrap();
@@ -3675,7 +3678,12 @@ async fn after_a_throttled_download_no_more_downloads_run_at_once_than_the_reduc
     let store = fixture.store.clone();
     let restore_target = fixture.restore_target(InsertHook::None);
     let (result, ()) = tokio::join!(fixture.read(&restore_target), async {
-        wait_until("a throttled download", || store.num_throttled() > 0).await;
+        wait_until("the lower limit", || {
+            fs::read_to_string(&log_path)
+                .unwrap()
+                .contains("Parallel downloads reduced from 5 to 2")
+        })
+        .await;
         store.open_gate();
     });
 
@@ -3688,12 +3696,14 @@ async fn after_a_throttled_download_no_more_downloads_run_at_once_than_the_reduc
         max_in_flight > 0,
         "no download started after the throttled one"
     );
-    assert_eq!(store.num_throttled(), 1);
+    // A throttled file may be retried, and throttled again, before the last
+    // of the other files is throttled.
+    assert!(store.num_throttled() >= NUM_THROTTLED_FILES);
     result.unwrap();
     fixture.assert_restored().unwrap();
     let logs = fs::read_to_string(&log_path).unwrap();
     assert!(
-        logs.contains("Parallel downloads reduced from 3 to 1"),
+        logs.contains("Parallel downloads reduced from 5 to 2"),
         "{logs}"
     );
 }

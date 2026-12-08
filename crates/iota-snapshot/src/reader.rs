@@ -382,8 +382,10 @@ impl StateSnapshotReaderV1 {
     }
 
     /// Sets how long the download of one file is retried, counting its
-    /// attempts and the pauses between them. A file that still fails after
-    /// that ends the read, see [`Self::read_to_db`].
+    /// attempts and the pauses between them. A file still gets a second
+    /// attempt when its first attempt alone took longer. A file that still
+    /// fails after that ends the read, and so does a failed retry when no
+    /// download succeeded for that long, see [`Self::read_to_db`].
     pub fn with_download_retry_timeout(mut self, timeout: Duration) -> Self {
         self.download_retries.timeout = timeout;
         self
@@ -678,10 +680,12 @@ impl StateSnapshotReaderV1 {
     /// # Errors
     ///
     /// When an insert of an object file fails, a download fails with a missing file or denied
-    /// access, or a file still fails to download after its retries used up the retry timeout, the
-    /// read returns the first such error, after the inserts that still run have ended. A failed
-    /// download is retried after a pause, while other files download. A dropped or aborted read
-    /// does not wait for the running inserts.
+    /// access, a file still fails to download after its retries used up the retry timeout (a
+    /// failed download is tried at least twice), a file fails again after a retry while no
+    /// download succeeded for the retry timeout, or a reference file does not match its manifest
+    /// checksum in three attempts, the read returns the first such error, after the inserts that
+    /// still run have ended. A failed download is retried after a pause, while other files
+    /// download. A dropped or aborted read does not wait for the running inserts.
     pub async fn read_to_db(
         &mut self,
         database: &impl Restore,

@@ -44,7 +44,9 @@ use crate::download_queue::{
 };
 
 /// How long a file is retried, counting its attempts and the pauses between
-/// them, before it gives up, unless the caller sets another timeout.
+/// them, before it gives up, unless the caller sets another timeout. A failed
+/// download is tried at least twice, unless the file is missing or access is
+/// denied.
 pub const DEFAULT_DOWNLOAD_RETRY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// The `tracing` target every status line is logged under, so that a caller
@@ -443,7 +445,7 @@ pub(crate) async fn download_attempt<S: ObjectStoreGetExt>(
         })
         .await
         .and_then(|bytes| {
-            ensure!(!bytes.is_empty(), "Downloaded empty file {src}");
+            ensure!(!bytes.is_empty(), "downloaded empty file {src}");
             Ok(bytes)
         })
         .map_err(|error| {
@@ -564,7 +566,7 @@ async fn copy_attempt<S: ObjectStoreGetExt, D: ObjectStorePutExt>(
         progress.remove_bytes(num_bytes);
         return Err(FailedAttempt::WrongChecksum {
             error: anyhow::anyhow!(
-                "Downloaded {path} does not match the manifest checksum: computed {computed:?}, \
+                "downloaded {path} does not match the manifest checksum: computed {computed:?}, \
                  expected {sha3_digest:?}"
             ),
             took: start.elapsed(),
@@ -572,7 +574,7 @@ async fn copy_attempt<S: ObjectStoreGetExt, D: ObjectStorePutExt>(
     }
     dest_store.put_bytes(&path, bytes).await.map_err(|e| {
         progress.remove_bytes(num_bytes);
-        FailedAttempt::Other(e.context(format!("Failed to write {path}")))
+        FailedAttempt::Other(e.context(format!("failed to write {path}")))
     })
 }
 
@@ -1120,10 +1122,10 @@ mod tests {
         Ok(())
     }
 
-    /// A download the server throttles is retried, and the number of parallel
-    /// downloads goes down.
+    /// A download the server throttles is retried. One throttled file alone
+    /// does not lower the number of parallel downloads.
     #[tokio::test(start_paused = true)]
-    async fn a_throttled_attempt_is_retried_and_reduces_the_limit() {
+    async fn a_throttled_attempt_of_one_file_is_retried_and_keeps_the_limit() {
         let src_store = FlakyStore::new(
             FailedAttempt::FailWithStatus(http::StatusCode::TOO_MANY_REQUESTS),
             1,
@@ -1146,7 +1148,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(src_store.num_attempts(), 2);
-        assert_eq!(parallel_downloads.limit(), 4);
+        assert_eq!(parallel_downloads.limit(), 8);
     }
 
     /// A missing file is not retried.
@@ -1182,7 +1184,14 @@ mod tests {
         let progress =
             DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 2, Some(10));
         let mut parallel_downloads = parallel_downloads(2);
-        parallel_downloads.record_failure(&Path::from("other"), DownloadFailure::Throttled, 0);
+        for name in ["x", "y"] {
+            parallel_downloads.record_failure(
+                &Path::from(name),
+                DownloadFailure::Throttled,
+                0,
+                tokio::time::Instant::now(),
+            );
+        }
         assert_eq!(parallel_downloads.limit(), 1);
 
         copy_files_with_progress(
