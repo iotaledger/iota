@@ -1322,43 +1322,12 @@ mod tests {
         assert_eq!(dedup_len, 3);
     }
 
-    /// `suspended_transactions` entries with round below the floor are dropped
-    /// by the sweep when `gc_floor` advances.
-    #[tokio::test]
-    async fn gc_eviction_drops_suspended_transactions_below_floor() {
-        use gc_eviction_helpers::*;
-
-        let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let gc_depth = context.protocol_config.gc_depth();
-
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let mut block_manager = BlockManager::new(context, dag_state.clone());
-
-        // Manually put an entry into suspended_transactions at a low round.
-        let stale_header = header(50, 0, vec![]);
-        let stale_ref = stale_header.reference();
-        block_manager.suspended_transactions.insert(
-            stale_ref,
-            CommitmentVerifiedTransactions::new_for_test(&stale_header, vec![]),
-        );
-        assert_eq!(block_manager.suspended_transactions.len(), 1);
-
-        // Advance the floor well past round 50 and trigger a sweep via
-        // try_accept_block_headers with an empty input.
-        let commit_leader_round = gc_depth * 2 + 500;
-        plant_last_commit(&dag_state, commit_leader_round);
-        block_manager.try_accept_block_headers(vec![], DataSource::Test);
-
-        assert_eq!(block_manager.suspended_transactions.len(), 0);
-    }
-
     /// A header suspended at an earlier (lower) gc_floor must not be promoted
     /// once the floor advances past its own round. The cascade still cleans
     /// up the suspender, but a stale-round header is what the regular
     /// acceptance path drops in `filter_out_already_processed_and_sort` — the
-    /// GC-unsuspend path stays consistent with that.
+    /// GC-unsuspend path stays consistent with that. The sweep also drops the
+    /// block's suspended transactions.
     #[tokio::test]
     async fn gc_eviction_filters_stale_unsuspended_headers() {
         use gc_eviction_helpers::*;
@@ -1371,14 +1340,21 @@ mod tests {
         let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
         let mut block_manager = BlockManager::new(context, dag_state.clone());
 
-        // Floor is 0 — the header at round 50 with a missing ancestor at
-        // round 30 gets suspended via the normal path.
+        // Floor is 0 — the block at round 50 with a missing ancestor at
+        // round 30 gets suspended via the normal path, with its transactions.
         let stale_ancestor = block_ref(30, 0);
         let stale_header = header(50, 1, vec![stale_ancestor]);
-        let (accepted, missing) =
-            block_manager.try_accept_block_headers(vec![stale_header], DataSource::Test);
+        let transactions = CommitmentVerifiedTransactions::new_for_test(
+            &stale_header,
+            vec![Transaction::new(vec![1u8; 16])],
+        );
+        let (accepted, missing) = block_manager.try_accept_blocks(
+            vec![VerifiedBlock::new(stale_header, transactions)],
+            DataSource::Test,
+        );
         assert!(accepted.is_empty(), "header should be suspended initially");
         assert_eq!(missing, BTreeSet::from([stale_ancestor]));
+        assert_eq!(block_manager.suspended_full_blocks_count(), 1);
 
         // Advance the floor past the stale header's own round.
         plant_last_commit(&dag_state, gc_depth * 2 + 200);
@@ -1392,6 +1368,7 @@ mod tests {
         );
         // Suspender state is still cleaned up by the cascade.
         assert!(block_manager.block_suspender.is_empty());
+        assert_eq!(block_manager.suspended_full_blocks_count(), 0);
     }
 
     /// Round 3 children arrive as headers or full blocks in the batch where GC releases their
