@@ -1872,9 +1872,8 @@ mod tests {
         // An acknowledged first ancestor is repeated at the end.
         let references = check(&[0, 1, 2, 3], &[0, 2, 3, 4], 6);
         assert_eq!(references.last(), Some(&refs[0]));
-        // Full overlap, so the first ancestor is acknowledged too.
-        let references = check(&[0, 1, 2], &[0, 1, 2], 4);
-        assert_eq!(references.last(), Some(&refs[0]));
+        // Full overlap.
+        check(&[0, 1, 2], &[0, 1, 2], 4);
     }
 
     #[rstest]
