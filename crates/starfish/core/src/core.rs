@@ -43,7 +43,7 @@ use crate::{
     },
     block_manager::BlockManager,
     block_rate_limiter::BlockRateLimiter,
-    commit::{CertifiedCommits, CommitAPI, PendingSubDag},
+    commit::{CommitAPI, PendingSubDag},
     commit_observer::{CommitObserver, CommittedSubDagSource},
     commit_syncer::fast::FastSyncOutput,
     commit_vote_monitor::CommitVoteMonitor,
@@ -570,42 +570,27 @@ impl Core {
         Ok(())
     }
 
-    // Adds the certified commits that have been synced via the commit syncer. We
-    // are using the commit info to skip running the decision
-    // rule and immediately commit the corresponding leaders and sub dags.
+    /// Adds the block headers and transactions of commits fetched by the
+    /// regular commit syncer. Returns the same as `add_block_headers`.
+    /// Only for headers of commits with verified votes: they skip the
+    /// one-header-per-slot cap and the far-future round bound.
     #[tracing::instrument(skip_all)]
-    pub(crate) fn add_certified_commits(
+    pub(crate) fn add_commit_sync_headers_and_transactions(
         &mut self,
-        certified_commits: CertifiedCommits,
+        block_headers: Vec<VerifiedBlockHeader>,
+        transactions: Vec<CommitmentVerifiedTransactions>,
     ) -> ConsensusResult<(
         BTreeSet<BlockRef>,
         BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>>,
     )> {
-        let _scope = monitored_scope("Core::add_certified_commits");
+        let _scope = monitored_scope("Core::add_commit_sync_headers_and_transactions");
 
-        // First, collect and add all transactions from certified commits.
-        // Transactions must be added before processing commits to ensure they are
-        // available when creating new commits.
-        let all_transactions: Vec<CommitmentVerifiedTransactions> = certified_commits
-            .commits()
-            .iter()
-            .flat_map(|commit| commit.transactions())
-            .cloned()
-            .collect();
-
-        if !all_transactions.is_empty() {
-            self.add_transactions(all_transactions, DataSource::CommitSyncer)?;
+        // Add the transactions first: accepting the headers can create commits that need
+        // them.
+        if !transactions.is_empty() {
+            self.add_transactions(transactions, DataSource::CommitSyncer)?;
         }
 
-        // Then collect and add block headers.
-        let block_headers = certified_commits
-            .commits()
-            .iter()
-            .flat_map(|commit| commit.block_headers())
-            .cloned()
-            .collect::<Vec<_>>();
-
-        // Add block headers in certified commits to the block manager.
         self.add_block_headers(block_headers, DataSource::CommitSyncer)
     }
 
@@ -1285,9 +1270,7 @@ impl Core {
         verified_block
     }
 
-    /// Runs commit rule to attempt to commit additional blocks from the DAG. If
-    /// any `certified_commits` are provided, then it will attempt to commit
-    /// those first before trying to commit any further leaders.
+    /// Runs commit rule to attempt to commit additional blocks from the DAG.
     #[instrument(level = "trace", skip_all)]
     fn try_commit(
         &mut self,
@@ -1339,9 +1322,6 @@ impl Core {
                 fail_point!("consensus-after-leader-schedule-change");
             }
             assert!(commits_until_update > 0);
-
-            // Always try to process the synced commits first. If there are certified
-            // commits to process then the decided leaders and the commits will be returned.
 
             let mut decided_leaders = self.committer.try_decide(self.last_finalized_leader);
 
@@ -3393,7 +3373,7 @@ mod test {
             .authorities(active_authorities)
             .skip_ancestor_links(authorities_to_skip_ancestors)
             .build();
-        let sub_dags_and_commits = dag_builder.get_sub_dag_and_certified_commits(1..=total_rounds);
+        let sub_dags_and_commits = dag_builder.get_sub_dag_and_commits(1..=total_rounds);
 
         let (mut core_own, mut commit_receiver_own) =
             (core_fixture_own.core, core_fixture_own.commit_receiver);
@@ -3433,16 +3413,16 @@ mod test {
                 break;
             }
         }
-        // Now the node that tries to catch up will sync the certified commits
-        // The commits contain only the headers
-        let certified_commits = sub_dags_and_commits
+        // Now the node that tries to catch up gets only the headers of the committed
+        // sub-dags.
+        let block_headers = sub_dags_and_commits
             .iter()
-            .map(|(_, c)| c.clone())
-            .collect::<Vec<_>>();
+            .flat_map(|(sub_dag, _)| sub_dag.headers.clone())
+            .collect();
         let mut core_catch_up = core_fixture_catch_up.core;
         let (missing_references, missing_transactions) = core_catch_up
-            .add_certified_commits(CertifiedCommits::new(certified_commits))
-            .expect("We should not fail with certified commits");
+            .add_commit_sync_headers_and_transactions(block_headers, Vec::new())
+            .expect("adding commit sync headers and transactions should succeed");
         assert!(missing_references.is_empty());
         let first_missing_transaction_from_skipped = *missing_transactions
             .iter()
@@ -3515,7 +3495,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_add_certified_commits() {
+    async fn test_add_commit_sync_headers_and_transactions() {
         telemetry_subscribers::init_for_testing();
 
         let (context, _key_pairs) = Context::new_for_test(4);
@@ -3560,7 +3540,7 @@ mod test {
         }
 
         // Get all the committed sub dags up to round 10
-        let sub_dags_and_commits = dag_builder.get_sub_dag_and_certified_commits(1..=10);
+        let sub_dags_and_commits = dag_builder.get_sub_dag_and_commits(1..=10);
 
         // Now try to commit up to the latest leader (round = 4). Do not provide any
         // certified commits.
@@ -3589,12 +3569,12 @@ mod test {
 
         // The commits of leader rounds 5-8 should be committed via the certified
         // commits.
-        let certified_commits = sub_dags_and_commits
+        let certified_block_headers = sub_dags_and_commits
             .iter()
             .skip(3)
             .take(5)
-            .map(|(_, c)| c.clone())
-            .collect::<Vec<_>>();
+            .flat_map(|(sub_dag, _)| sub_dag.headers.clone())
+            .collect();
 
         // Now only add the blocks of rounds 8..=12. The blocks up to round 7 should be
         // accepted via the certified commits processing.
@@ -3607,7 +3587,7 @@ mod test {
 
         // The corresponding blocks of the certified commits should be accepted and
         // stored before linearizing and committing the DAG.
-        core.add_certified_commits(CertifiedCommits::new(certified_commits))
+        core.add_commit_sync_headers_and_transactions(certified_block_headers, Vec::new())
             .expect("Should not fail");
 
         let commits = store.scan_commits((6..=10).into()).unwrap();

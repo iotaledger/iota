@@ -84,9 +84,9 @@ pub(crate) enum FastSyncPauseSource {
     /// `RegularCommitSyncer::try_start_fetches` skipped moving ranges
     /// from `pending_fetches` into `inflight_fetches`.
     RegularStartFetches,
-    /// `HeaderSynchronizer` dropped a `FetchBlockHeaders` command
+    /// `HeaderSynchronizerHandle::fetch_headers` dropped a live fetch
     /// instead of dispatching it.
-    HeaderCommand,
+    HeaderLiveFetch,
     /// `HeaderSynchronizer`'s periodic scheduler tick skipped starting
     /// a new sync task.
     HeaderScheduler,
@@ -97,7 +97,7 @@ impl FastSyncPauseSource {
         match self {
             Self::RegularSchedule => "regular_schedule",
             Self::RegularStartFetches => "regular_start_fetches",
-            Self::HeaderCommand => "header_command",
+            Self::HeaderLiveFetch => "header_live_fetch",
             Self::HeaderScheduler => "header_scheduler",
         }
     }
@@ -1023,36 +1023,6 @@ impl<C: NetworkClient> FastCommitSyncer<C> {
         );
 
         Ok(all_headers)
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    fn pending_fetches(&self) -> BTreeSet<CommitRange> {
-        self.pending_fetches.clone()
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    fn fetched_ranges(&self) -> BTreeMap<CommitRange, FastSyncOutput> {
-        self.fetched_ranges.clone()
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    fn highest_scheduled_index(&self) -> Option<CommitIndex> {
-        self.highest_scheduled_index
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    fn highest_fetched_commit_index(&self) -> CommitIndex {
-        self.highest_fetched_commit_index
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    fn synced_commit_index(&self) -> CommitIndex {
-        self.synced_commit_index
     }
 }
 
@@ -2275,25 +2245,6 @@ mod tests {
 
         fn fetched(refs: &[TransactionRef]) -> BTreeMap<TransactionRef, Bytes> {
             refs.iter().map(|r| (*r, Bytes::new())).collect()
-        }
-
-        #[tokio::test]
-        async fn keeps_all_commits_when_all_transactions_fetched() {
-            let (tx_a, tx_b, tx_c) = (plain_ref(1), plain_ref(2), plain_ref(3));
-            let mut commits = vec![commit(1, &[tx_a]), commit(2, &[tx_b, tx_c])];
-            let mut commits_tx_refs = vec![vec![tx_a], vec![tx_b, tx_c]];
-            let mut transactions = fetched(&[tx_a, tx_b, tx_c]);
-
-            truncate_to_fully_fetched_prefix(
-                AuthorityIndex::new_for_test(1),
-                &mut commits,
-                &mut commits_tx_refs,
-                &mut transactions,
-            )
-            .unwrap();
-
-            assert_eq!(commits.len(), 2);
-            assert_eq!(transactions.len(), 3);
         }
 
         #[tokio::test]

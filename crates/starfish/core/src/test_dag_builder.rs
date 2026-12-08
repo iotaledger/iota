@@ -25,7 +25,7 @@ use crate::{
         TestBlockHeaderVersion, Transaction, TransactionsCommitment, VerifiedBlock,
         VerifiedBlockHeader, genesis_block_headers,
     },
-    commit::{CertifiedCommit, CommitAPI, CommitDigest, TrustedCommit},
+    commit::{CommitAPI, CommitDigest, TrustedCommit},
     context::Context,
     dag_state::{DagState, DataSource},
     encoder::{ShardEncoder, create_encoder},
@@ -358,26 +358,6 @@ impl DagBuilder {
         rounds
             .into_iter()
             .map(|round| self.leader_block(round))
-            .collect()
-    }
-
-    pub(crate) fn get_sub_dag_and_certified_commits(
-        &mut self,
-        leader_rounds: RangeInclusive<Round>,
-    ) -> Vec<(CommittedSubDag, CertifiedCommit)> {
-        let commits = self.get_sub_dag_and_commits(leader_rounds);
-        commits
-            .into_iter()
-            .map(|(sub_dag, commit)| {
-                // TODO: we need to request real blocks from sub_dag after we add the
-                // corresponding field and logic in sub_dag
-                let block_headers = sub_dag.headers.clone();
-                let transactions = sub_dag.transactions.clone();
-
-                let certified_commit =
-                    CertifiedCommit::new_certified(commit, block_headers, transactions);
-                (sub_dag, certified_commit)
-            })
             .collect()
     }
 
@@ -720,9 +700,6 @@ pub struct LayerBuilder<'a> {
     // timestamp and the round will be added to make sure that timestamps do offset.
     timestamps: Vec<BlockTimestampMs>,
 
-    // add timestamp delay
-    timestamp_delay_ms: Option<u64>,
-
     // Accumulated blocks to write to dag state
     block_headers: Vec<VerifiedBlockHeader>,
     pub(crate) transactions: Vec<CommitmentVerifiedTransactions>,
@@ -752,7 +729,6 @@ impl<'a> LayerBuilder<'a> {
             skip_acknowledgements: None,
             only_acknowledge: None,
             random_acknowledgment_percentage: None,
-            timestamp_delay_ms: None,
             ancestors,
             timestamps: vec![],
             block_headers: vec![],
@@ -934,11 +910,6 @@ impl<'a> LayerBuilder<'a> {
         for transactions in self.transactions.clone() {
             dag_state.add_transactions(transactions, DataSource::Test);
         }
-    }
-
-    pub fn configure_timestamp_delay_ms(mut self, timestamp_delay_ms: u64) -> Self {
-        self.timestamp_delay_ms = Some(timestamp_delay_ms);
-        self
     }
 
     // Layer round is minimally and randomly connected with ancestors: each block
@@ -1231,15 +1202,13 @@ impl<'a> LayerBuilder<'a> {
         if let Some(specified_authorities) = &self.specified_authorities {
             if !self.timestamps.is_empty() {
                 if let Some(position) = specified_authorities.iter().position(|&x| x == authority) {
-                    return self.timestamps[position]
-                        + (round + num_block) as u64
-                        + self.timestamp_delay_ms.unwrap_or_default();
+                    return self.timestamps[position] + (round + num_block) as u64;
                 }
             }
         }
         let author = authority.value() as u32;
         let base_ts = round as BlockTimestampMs * 1000;
-        base_ts + (author + round + num_block) as u64 + self.timestamp_delay_ms.unwrap_or_default()
+        base_ts + (author + round + num_block) as u64
     }
 
     fn should_skip_block(&self, authority: AuthorityIndex) -> bool {

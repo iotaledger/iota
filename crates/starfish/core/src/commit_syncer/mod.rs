@@ -59,10 +59,7 @@ use crate::{
         TransactionsCommitment,
     },
     block_verifier::{BlockVerifier, serialized_transactions_size_limit},
-    commit::{
-        CertifiedCommits, Commit, CommitAPI as _, CommitDigest, CommitRange, CommitRef,
-        TrustedCommit,
-    },
+    commit::{Commit, CommitAPI as _, CommitDigest, CommitRange, CommitRef, TrustedCommit},
     commit_vote_monitor::CommitVoteMonitor,
     context::Context,
     core_thread::CoreThreadDispatcher,
@@ -536,12 +533,6 @@ pub(crate) trait FetchedCommits {
     fn delivered_commits(&self) -> usize;
 }
 
-impl FetchedCommits for CertifiedCommits {
-    fn delivered_commits(&self) -> usize {
-        self.commits().len()
-    }
-}
-
 /// Factor by which a peer's measured latency is inflated when it delivered less
 /// than the full requested range. A peer that answers a large request with a
 /// short prefix is as costly as a slow one, because the remainder has to be
@@ -577,8 +568,7 @@ pub(crate) fn max_fetch_attempt_timeout() -> Duration {
 ///
 /// # Type Parameters
 /// - `C`: Network client type
-/// - `T`: Fetched data type (CertifiedCommits for regular, (Vec<TrustedCommit>,
-///   Vec<CommittedSubDag>) for fast)
+/// - `T`: Fetched data type (`RegularSyncOutput` for regular, `FastSyncOutput` for fast)
 /// - `F`: Fetch function type
 /// - `Fut`: Future returned by fetch function
 ///

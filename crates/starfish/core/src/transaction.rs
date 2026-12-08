@@ -642,59 +642,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn basic_submit_and_consume() {
-        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-            config.set_consensus_max_transaction_size_bytes_for_testing(2_000); // 2KB
-            config.set_consensus_max_transactions_in_block_bytes_for_testing(2_000);
-            config
-        });
-
-        let context = Arc::new(Context::new_for_test(4).0);
-        let (client, tx_receiver, priority_tx_receiver) = TransactionClient::new(context.clone());
-        let mut consumer =
-            TransactionConsumer::new(tx_receiver, priority_tx_receiver, context.clone());
-
-        // submit asynchronously the transactions and keep the waiters
-        let mut included_in_block_waiters = FuturesUnordered::new();
-        for i in 0..3 {
-            let transaction =
-                bcs::to_bytes(&format!("transaction {i}")).expect("Serialization should not fail.");
-            let w = client
-                .submit_no_wait(vec![transaction], Priority::Normal)
-                .await
-                .expect("Shouldn't submit successfully transaction");
-            included_in_block_waiters.push(w);
-        }
-
-        // now pull the transactions from the consumer
-        let (transactions, ack_transactions, _limit_reached) = consumer.next();
-        assert_eq!(transactions.len(), 3);
-
-        for (i, t) in transactions.iter().enumerate() {
-            let t: String = bcs::from_bytes(t.data()).unwrap();
-            assert_eq!(format!("transaction {i}"), t);
-        }
-
-        assert!(
-            timeout(Duration::from_secs(1), included_in_block_waiters.next())
-                .await
-                .is_err(),
-            "We should expect to timeout as none of the transactions have been acknowledged yet"
-        );
-
-        // Now acknowledge the inclusion of transactions
-        ack_transactions(TransactionRef::default());
-
-        // Now make sure that all the waiters have returned
-        while let Some(result) = included_in_block_waiters.next().await {
-            assert!(result.is_ok());
-        }
-
-        // try to pull again transactions, result should be empty
-        assert!(consumer.is_empty());
-    }
-
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn block_status_update_sequenced_or_garbage_collected() {
         let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
             config.set_consensus_max_transaction_size_bytes_for_testing(2_000); // 2KB
@@ -838,7 +785,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn submit_large_batch_and_ack() {
         let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
             config.set_consensus_max_transaction_size_bytes_for_testing(15);
@@ -850,7 +797,7 @@ mod tests {
         let (client, tx_receiver, priority_tx_receiver) = TransactionClient::new(context.clone());
         let mut consumer =
             TransactionConsumer::new(tx_receiver, priority_tx_receiver, context.clone());
-        let mut all_receivers = Vec::new();
+        let mut all_receivers = FuturesUnordered::new();
         // submit a few transactions individually.
         for i in 0..10 {
             let transaction =
@@ -954,14 +901,20 @@ mod tests {
             all_acks.push(ack_transactions);
         }
 
+        assert!(
+            timeout(Duration::from_secs(1), all_receivers.next())
+                .await
+                .is_err(),
+            "no receiver should resolve before its transactions are acknowledged"
+        );
+
         // now acknowledge the inclusion of all transactions.
         for ack in all_acks {
             ack(TransactionRef::default());
         }
 
         // expect all receivers to be resolved.
-        for w in all_receivers {
-            let r = w.await;
+        while let Some(r) = all_receivers.next().await {
             assert!(r.is_ok());
         }
     }

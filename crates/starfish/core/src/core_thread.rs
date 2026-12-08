@@ -23,7 +23,6 @@ use crate::{
     block_header::{
         BlockRef, CommitmentVerifiedTransactions, Round, VerifiedBlock, VerifiedOwnShard,
     },
-    commit::CertifiedCommits,
     commit_syncer::fast::FastSyncOutput,
     context::Context,
     core::{Core, ReasonToCreateBlock},
@@ -54,9 +53,11 @@ enum CoreThreadCommand {
             BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>>,
         )>,
     ),
-    /// Add committed sub dag blocks for processing and acceptance.
-    AddCertifiedCommits(
-        CertifiedCommits,
+    /// Add the block headers and transactions of commits fetched by the
+    /// regular commit syncer.
+    AddCommitSyncHeadersAndTransactions(
+        Vec<VerifiedBlockHeader>,
+        Vec<CommitmentVerifiedTransactions>,
         oneshot::Sender<(
             BTreeSet<BlockRef>,
             BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>>,
@@ -146,9 +147,10 @@ pub trait CoreThreadDispatcher: Sync + Send + 'static {
         &self,
     ) -> Result<BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>>, CoreError>;
 
-    async fn add_certified_commits(
+    async fn add_commit_sync_headers_and_transactions(
         &self,
-        commits: CertifiedCommits,
+        block_headers: Vec<VerifiedBlockHeader>,
+        transactions: Vec<CommitmentVerifiedTransactions>,
     ) -> Result<
         (
             BTreeSet<BlockRef>,
@@ -240,7 +242,7 @@ impl CoreThread {
                         match command {
                             CoreThreadCommand::AddBlocks(_, _, sender) |
                             CoreThreadCommand::AddBlockHeaders(_, _, sender) |
-                            CoreThreadCommand::AddCertifiedCommits(_, sender) => {
+                            CoreThreadCommand::AddCommitSyncHeadersAndTransactions(_, _, sender) => {
                                 sender.send((Default::default(), Default::default())).ok();
                             }
                             CoreThreadCommand::NewBlock(_, sender, _) => {
@@ -281,9 +283,9 @@ impl CoreThread {
                                 self.core.add_block_headers(block_headers, source)?;
                             sender.send((missing_block_refs, missing_committed_txns)).ok();
                         }
-                        CoreThreadCommand::AddCertifiedCommits(commits, sender) => {
-                            let _scope = monitored_scope("CoreThread::loop::add_certified_commits");
-                            let (missing_block_refs, missing_committed_txns) = self.core.add_certified_commits(commits)?;
+                        CoreThreadCommand::AddCommitSyncHeadersAndTransactions(block_headers, transactions, sender) => {
+                            let _scope = monitored_scope("CoreThread::loop::add_commit_sync_headers_and_transactions");
+                            let (missing_block_refs, missing_committed_txns) = self.core.add_commit_sync_headers_and_transactions(block_headers, transactions)?;
                             sender.send((missing_block_refs, missing_committed_txns)).ok();
                         }
                         CoreThreadCommand::NewBlock(round, sender, reason) => {
@@ -503,9 +505,10 @@ impl CoreThreadDispatcher for ChannelCoreThreadDispatcher {
         receiver.await.map_err(|e| Shutdown(e.to_string()))
     }
 
-    async fn add_certified_commits(
+    async fn add_commit_sync_headers_and_transactions(
         &self,
-        commits: CertifiedCommits,
+        block_headers: Vec<VerifiedBlockHeader>,
+        transactions: Vec<CommitmentVerifiedTransactions>,
     ) -> Result<
         (
             BTreeSet<BlockRef>,
@@ -514,8 +517,12 @@ impl CoreThreadDispatcher for ChannelCoreThreadDispatcher {
         CoreError,
     > {
         let (sender, receiver) = oneshot::channel();
-        self.send(CoreThreadCommand::AddCertifiedCommits(commits, sender))
-            .await;
+        self.send(CoreThreadCommand::AddCommitSyncHeadersAndTransactions(
+            block_headers,
+            transactions,
+            sender,
+        ))
+        .await;
         Ok(receiver.await.map_err(|e| Shutdown(e.to_string()))?)
     }
 
@@ -619,6 +626,10 @@ pub(crate) mod tests {
         block_missing_transactions_queries: AtomicBool,
         /// Notified on every `get_missing_transaction_data` call.
         missing_transactions_query_entered: Notify,
+        /// When set, `get_missing_block_headers` never answers.
+        block_missing_block_headers_queries: AtomicBool,
+        /// Notified on every `get_missing_block_headers` call.
+        missing_block_headers_query_entered: Notify,
     }
 
     impl MockCoreThreadDispatcher {
@@ -646,9 +657,17 @@ pub(crate) mod tests {
             self.missing_transactions_query_entered.notified().await;
         }
 
-        pub(crate) async fn get_and_drain_blocks(&self) -> Vec<VerifiedBlock> {
-            let mut blocks = self.blocks.lock();
-            blocks.drain(0..).collect()
+        /// Makes every `get_missing_block_headers` call block forever, as a
+        /// core thread with a long queue would.
+        pub(crate) fn block_missing_block_headers_queries(&self) {
+            self.block_missing_block_headers_queries
+                .store(true, Ordering::Relaxed);
+        }
+
+        /// Waits until `get_missing_block_headers` is called; a call made since
+        /// the last wait counts.
+        pub(crate) async fn missing_block_headers_query_entered(&self) {
+            self.missing_block_headers_query_entered.notified().await;
         }
 
         pub(crate) async fn get_and_drain_block_headers(&self) -> Vec<VerifiedBlockHeader> {
@@ -763,9 +782,10 @@ pub(crate) mod tests {
             Ok(self.missing_transactions.lock().clone())
         }
 
-        async fn add_certified_commits(
+        async fn add_commit_sync_headers_and_transactions(
             &self,
-            _commits: CertifiedCommits,
+            _block_headers: Vec<VerifiedBlockHeader>,
+            _transactions: Vec<CommitmentVerifiedTransactions>,
         ) -> Result<
             (
                 BTreeSet<BlockRef>,
@@ -809,6 +829,13 @@ pub(crate) mod tests {
         async fn get_missing_block_headers(
             &self,
         ) -> Result<BTreeMap<BlockRef, BTreeSet<AuthorityIndex>>, CoreError> {
+            self.missing_block_headers_query_entered.notify_one();
+            if self
+                .block_missing_block_headers_queries
+                .load(Ordering::Relaxed)
+            {
+                std::future::pending::<()>().await;
+            }
             let missing_blocks = self.missing_block_headers.lock();
             let result = missing_blocks.clone();
             Ok(result)

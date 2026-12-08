@@ -576,7 +576,7 @@ class RustTestOrchestrator:
     
     # run_cargo_simtest runs cargo-simtest with the given filter set and exclude set
     def run_cargo_simtest(self, filter_set: str = "") -> int:
-        parts = ["scripts/simtest/cargo-simtest", self.TEST_TYPE_SIMTEST, "--profile", "ci", "--color", "always"]
+        parts = ["scripts/simtest/cargo-simtest", self.TEST_TYPE_SIMTEST, "--profile", "ci-simtest", "--color", "always"]
         
         # Add filter if present
         finalized_filter = self.finalize_filter_set(filter_set)

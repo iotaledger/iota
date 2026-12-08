@@ -1678,11 +1678,7 @@ impl<C: CoreThreadDispatcher> NetworkService for AuthorityService<C> {
 
         // 14. schedule the fetching of missing ancestors (if any) from this peer
         if !missing_ancestors.is_empty() {
-            if let Err(err) = self
-                .synchronizer
-                .fetch_headers(missing_ancestors, peer)
-                .await
-            {
+            if let Err(err) = self.synchronizer.fetch_headers(missing_ancestors, peer) {
                 warn!("Errored while trying to fetch missing ancestors via synchronizer: {err}");
             }
         }
@@ -2455,9 +2451,7 @@ mod tests {
         },
         block_manager::BlockManager,
         block_verifier::SignedBlockVerifier,
-        commit::{
-            CertifiedCommits, CommitDigest, CommitRange, CommitRef, SubDagBase, TrustedCommit,
-        },
+        commit::{CommitDigest, CommitRange, CommitRef, SubDagBase, TrustedCommit},
         commit_observer::CommitObserver,
         commit_syncer::CommitSyncType,
         commit_vote_monitor::CommitVoteMonitor,
@@ -3973,9 +3967,10 @@ mod tests {
             unimplemented!("Unimplemented")
         }
 
-        async fn add_certified_commits(
+        async fn add_commit_sync_headers_and_transactions(
             &self,
-            _commits: CertifiedCommits,
+            _block_headers: Vec<VerifiedBlockHeader>,
+            _transactions: Vec<CommitmentVerifiedTransactions>,
         ) -> Result<
             (
                 BTreeSet<BlockRef>,

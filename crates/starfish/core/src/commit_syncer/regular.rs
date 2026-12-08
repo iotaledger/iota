@@ -22,11 +22,13 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    CommitConsumerMonitor, CommitIndex,
+    CommitConsumerMonitor, CommitIndex, VerifiedBlockHeader,
+    block_header::CommitmentVerifiedTransactions,
     block_verifier::BlockVerifier,
-    commit::{CertifiedCommit, CertifiedCommits, CommitAPI as _, CommitRange},
+    commit::{CommitAPI as _, CommitRange, TrustedCommit},
     commit_syncer::{
-        CommitSyncType, CommitSyncerHandle, Inner, REGULAR_FETCH_ATTEMPT_MULTIPLIER,
+        CommitSyncType, CommitSyncerHandle, FetchedCommits, Inner,
+        REGULAR_FETCH_ATTEMPT_MULTIPLIER,
         fast::{FastSyncPauseSource, paused_by_fast_sync},
         fetch_loop as shared_fetch_loop, handle_fetch_join_error, requeue_partial_range,
         schedule_commit_ranges, try_start_fetches as shared_try_start_fetches,
@@ -53,11 +55,11 @@ pub(crate) struct RegularCommitSyncer<C: NetworkClient> {
     // States only used by the scheduler.
 
     // Inflight requests to fetch commits from different authorities.
-    inflight_fetches: JoinSet<(u32, CertifiedCommits)>,
+    inflight_fetches: JoinSet<(u32, RegularSyncOutput)>,
     // Additional ranges of commits to fetch.
     pending_fetches: BTreeSet<CommitRange>,
     // Fetched commits and blocks by commit range.
-    fetched_ranges: BTreeMap<CommitRange, CertifiedCommits>,
+    fetched_ranges: BTreeMap<CommitRange, RegularSyncOutput>,
     // Highest commit index among inflight and pending fetches.
     // Used to determine the start of new ranges to be fetched.
     highest_scheduled_index: Option<CommitIndex>,
@@ -138,8 +140,8 @@ impl<C: NetworkClient> RegularCommitSyncer<C> {
                             return;
                         }
                     }
-                    let (target_end, commits) = result.unwrap();
-                    self.handle_fetch_result(target_end, commits).await;
+                    let (target_end, output) = result.unwrap();
+                    self.handle_fetch_result(target_end, output).await;
                 }
                 _ = &mut rx_shutdown => {
                     // Shutdown requested.
@@ -237,53 +239,40 @@ impl<C: NetworkClient> RegularCommitSyncer<C> {
         }
     }
 
-    async fn handle_fetch_result(
-        &mut self,
-        target_end: CommitIndex,
-        certified_commits: CertifiedCommits,
-    ) {
-        assert!(!certified_commits.commits().is_empty());
+    async fn handle_fetch_result(&mut self, target_end: CommitIndex, output: RegularSyncOutput) {
+        assert!(!output.commits.is_empty());
 
-        let (total_blocks_fetched, total_headers_size_bytes, total_transactions_size_bytes) =
-            certified_commits.commits().iter().fold(
-                (0, 0, 0),
-                |(blocks, header_bytes, transaction_bytes), c| {
-                    (
-                        blocks + c.block_headers().len(),
-                        header_bytes
-                            + c.block_headers()
-                                .iter()
-                                .map(|b| b.serialized().len())
-                                .sum::<usize>() as u64,
-                        transaction_bytes
-                            + c.transactions()
-                                .iter()
-                                .map(|b| b.serialized().len())
-                                .sum::<usize>() as u64,
-                    )
-                },
-            );
+        let total_headers_size_bytes: usize = output
+            .block_headers
+            .iter()
+            .map(|b| b.serialized().len())
+            .sum();
+        let total_transactions_size_bytes: usize = output
+            .transactions
+            .iter()
+            .map(|t| t.serialized().len())
+            .sum();
 
         let metrics = &self.inner.context.metrics.node_metrics;
         let sync_label = self.inner.sync_type.as_str();
         metrics
             .commit_sync_fetched_commits
             .with_label_values(&[sync_label])
-            .inc_by(certified_commits.commits().len() as u64);
+            .inc_by(output.commits.len() as u64);
         metrics
             .commit_sync_fetched_block_headers
-            .inc_by(total_blocks_fetched as u64);
+            .inc_by(output.block_headers.len() as u64);
         metrics
             .commit_sync_total_fetched_block_headers_size
-            .inc_by(total_headers_size_bytes);
+            .inc_by(total_headers_size_bytes as u64);
         metrics
             .commit_sync_total_fetched_transactions_size
             .with_label_values(&[sync_label])
-            .inc_by(total_transactions_size_bytes);
+            .inc_by(total_transactions_size_bytes as u64);
 
         let (commit_start, commit_end) = (
-            certified_commits.commits().first().unwrap().index(),
-            certified_commits.commits().last().unwrap().index(),
+            output.commits.first().unwrap().index(),
+            output.commits.last().unwrap().index(),
         );
         self.highest_fetched_commit_index = self.highest_fetched_commit_index.max(commit_end);
         metrics
@@ -300,24 +289,29 @@ impl<C: NetworkClient> RegularCommitSyncer<C> {
         // Only add new blocks if at least some of them are not already synced.
         if self.synced_commit_index < commit_end {
             self.fetched_ranges
-                .insert((commit_start..=commit_end).into(), certified_commits);
+                .insert((commit_start..=commit_end).into(), output);
         }
         // Try to process as many fetched blocks as possible.
-        while let Some((fetched_commit_range, _commits)) = self.fetched_ranges.first_key_value() {
+        while let Some(entry) = self.fetched_ranges.first_entry() {
             // Only pop fetched_ranges if there is no gap with blocks already synced.
             // Note: start, end and synced_commit_index are all inclusive.
-            let (fetched_commit_range, commits) =
-                if fetched_commit_range.start() <= self.synced_commit_index + 1 {
-                    self.fetched_ranges.pop_first().unwrap()
-                } else {
-                    // Found gap between earliest fetched block and latest synced block,
-                    // so not sending additional blocks to Core.
-                    metrics
-                        .commit_sync_gap_on_processing
-                        .with_label_values(&[sync_label])
-                        .inc();
-                    break;
-                };
+            if entry.key().start() > self.synced_commit_index + 1 {
+                // Found gap between earliest fetched block and latest synced block,
+                // so not sending additional blocks to Core.
+                metrics
+                    .commit_sync_gap_on_processing
+                    .with_label_values(&[sync_label])
+                    .inc();
+                break;
+            }
+            let (
+                fetched_commit_range,
+                RegularSyncOutput {
+                    commits,
+                    block_headers,
+                    transactions,
+                },
+            ) = entry.remove_entry();
             // Avoid sending to Core a whole batch of already synced blocks.
             if fetched_commit_range.end() <= self.synced_commit_index {
                 continue;
@@ -327,30 +321,19 @@ impl<C: NetworkClient> RegularCommitSyncer<C> {
                 "[{}] Fetched certified block headers for commit range {:?}: {}",
                 self.inner.sync_type.as_str(),
                 fetched_commit_range,
-                commits
-                    .commits()
+                block_headers
                     .iter()
-                    .flat_map(|c| c.block_headers())
                     .map(|b| b.reference().to_string())
                     .join(","),
             );
 
-            // Compare transactions available in CertifiedCommits with
-            // committed_transactions in TrustedCommits
-            let mut expected_transactions = BTreeSet::new();
-            let mut available_transactions = BTreeSet::new();
-
-            for certified_commit in commits.commits() {
-                // Collect committed_transactions from the TrustedCommit
-                for tx_ref in certified_commit.committed_transactions() {
-                    expected_transactions.insert(*tx_ref);
-                }
-
-                // Collect available transactions from CommitmentVerifiedTransactions
-                for verified_txns in certified_commit.transactions() {
-                    available_transactions.insert(verified_txns.transaction_ref());
-                }
-            }
+            let expected_transactions: BTreeSet<TransactionRef> = commits
+                .iter()
+                .flat_map(|c| c.committed_transactions())
+                .copied()
+                .collect();
+            let available_transactions: BTreeSet<TransactionRef> =
+                transactions.iter().map(|t| t.transaction_ref()).collect();
 
             // Find missing transactions
             let missing_transactions: Vec<_> = expected_transactions
@@ -376,7 +359,7 @@ impl<C: NetworkClient> RegularCommitSyncer<C> {
             match self
                 .inner
                 .core_thread_dispatcher
-                .add_certified_commits(commits)
+                .add_commit_sync_headers_and_transactions(block_headers, transactions)
                 .await
             {
                 Ok((missing_headers, missing_committed_txns)) => {
@@ -431,7 +414,7 @@ impl<C: NetworkClient> RegularCommitSyncer<C> {
                 }
             };
 
-            // Once commits and blocks are sent to Core, ratchet up synced_commit_index
+            // Once the headers and transactions are sent to Core, ratchet up synced_commit_index
             self.synced_commit_index = self.synced_commit_index.max(fetched_commit_range.end());
         }
 
@@ -484,7 +467,7 @@ impl<C: NetworkClient> RegularCommitSyncer<C> {
     async fn fetch_loop(
         inner: Arc<Inner<C>>,
         commit_range: CommitRange,
-    ) -> (CommitIndex, CertifiedCommits) {
+    ) -> (CommitIndex, RegularSyncOutput) {
         // Regular syncer uses 4x timeout multiplier to account for:
         // - Fetching commits and commit certifying block headers
         // - Fetching block headers referenced by the commits
@@ -507,7 +490,7 @@ impl<C: NetworkClient> RegularCommitSyncer<C> {
         target_authority: AuthorityIndex,
         commit_range: CommitRange,
         timeout: Duration,
-    ) -> ConsensusResult<CertifiedCommits> {
+    ) -> ConsensusResult<RegularSyncOutput> {
         // Maximum delay between consecutive pipelined requests, to avoid
         // overwhelming the peer while still maintaining reasonable throughput.
         const MAX_PIPELINE_DELAY: Duration = Duration::from_secs(1);
@@ -556,13 +539,12 @@ impl<C: NetworkClient> RegularCommitSyncer<C> {
             .cloned()
             .collect();
 
-        // 3a. Collect the committed transaction refs of each commit.
-        let commits_tx_refs: Vec<Vec<TransactionRef>> = commits
+        // 3a. Collect the committed transaction refs of the commits.
+        let committed_tx_refs: Vec<TransactionRef> = commits
             .iter()
-            .map(|c| c.committed_transactions().to_vec())
+            .flat_map(|c| c.committed_transactions())
+            .copied()
             .collect();
-        let committed_tx_refs: Vec<TransactionRef> =
-            commits_tx_refs.iter().flatten().copied().collect();
 
         let num_chunks = block_refs
             .len()
@@ -743,66 +725,43 @@ impl<C: NetworkClient> RegularCommitSyncer<C> {
             BTreeMap::new()
         };
 
-        // 14. Now create the Certified commits by assigning the block headers and transactions to
-        //     each commit and retaining the commit votes history.
-        let mut certified_commits = Vec::new();
-        for (commit, commit_tx_refs) in commits.iter().zip(&commits_tx_refs) {
-            let block_headers = commit
-                .block_headers()
-                .iter()
-                .map(|block_ref| {
-                    fetched_block_headers
-                        .remove(block_ref)
-                        // safe to call .expect here as we make sure beforehand that all headers
-                        // from the commit are fetched
-                        .expect("Block should exist")
-                })
-                .collect::<Vec<_>>();
+        // 14. Collect the block headers and transactions in commit order.
+        let block_headers = block_refs
+            .iter()
+            .map(|block_ref| {
+                fetched_block_headers
+                    .remove(block_ref)
+                    // safe to call .expect here as verify_fetched_headers makes sure every
+                    // header in block_refs was returned
+                    .expect("Block should exist")
+            })
+            .collect();
+        let transactions = committed_tx_refs
+            .iter()
+            .filter_map(|tx_ref| transactions_map.remove(tx_ref))
+            .collect();
 
-            // Collect transactions for this commit
-            let commit_transactions = commit_tx_refs
-                .iter()
-                .filter_map(|tx_ref| transactions_map.remove(tx_ref))
-                .collect::<Vec<_>>();
-
-            certified_commits.push(CertifiedCommit::new_certified(
-                commit.clone(),
-                block_headers,
-                commit_transactions,
-            ));
-        }
-
-        Ok(CertifiedCommits::new(certified_commits))
+        Ok(RegularSyncOutput {
+            commits,
+            block_headers,
+            transactions,
+        })
     }
+}
 
-    #[cfg(test)]
-    fn unhandled_commits_threshold(&self) -> CommitIndex {
-        self.inner.context.parameters.unhandled_commits_threshold()
-    }
+/// Commits fetched from one peer, with all their block headers and the
+/// transactions the peer returned, both in commit order. Transactions can be
+/// missing; the transactions synchronizer fetches them later.
+#[derive(Clone, Debug)]
+struct RegularSyncOutput {
+    commits: Vec<TrustedCommit>,
+    block_headers: Vec<VerifiedBlockHeader>,
+    transactions: Vec<CommitmentVerifiedTransactions>,
+}
 
-    #[cfg(test)]
-    fn pending_fetches(&self) -> BTreeSet<CommitRange> {
-        self.pending_fetches.clone()
-    }
-
-    #[cfg(test)]
-    fn fetched_ranges(&self) -> BTreeMap<CommitRange, CertifiedCommits> {
-        self.fetched_ranges.clone()
-    }
-
-    #[cfg(test)]
-    fn highest_scheduled_index(&self) -> Option<CommitIndex> {
-        self.highest_scheduled_index
-    }
-
-    #[cfg(test)]
-    fn highest_fetched_commit_index(&self) -> CommitIndex {
-        self.highest_fetched_commit_index
-    }
-
-    #[cfg(test)]
-    fn synced_commit_index(&self) -> CommitIndex {
-        self.synced_commit_index
+impl FetchedCommits for RegularSyncOutput {
+    fn delivered_commits(&self) -> usize {
+        self.commits.len()
     }
 }
 
@@ -888,11 +847,11 @@ mod tests {
         );
 
         // Check initial state.
-        assert!(commit_syncer.pending_fetches().is_empty());
-        assert!(commit_syncer.fetched_ranges().is_empty());
-        assert!(commit_syncer.highest_scheduled_index().is_none());
-        assert_eq!(commit_syncer.highest_fetched_commit_index(), 0);
-        assert_eq!(commit_syncer.synced_commit_index(), 0);
+        assert!(commit_syncer.pending_fetches.is_empty());
+        assert!(commit_syncer.fetched_ranges.is_empty());
+        assert!(commit_syncer.highest_scheduled_index.is_none());
+        assert_eq!(commit_syncer.highest_fetched_commit_index, 0);
+        assert_eq!(commit_syncer.synced_commit_index, 0);
 
         // Observe round 15 blocks voting for commit 10 from authorities 0 to 2 in
         // CommitVoteMonitor
@@ -908,11 +867,11 @@ mod tests {
         commit_syncer.try_schedule_once();
 
         // Verify state.
-        assert_eq!(commit_syncer.pending_fetches().len(), 2);
-        assert!(commit_syncer.fetched_ranges().is_empty());
-        assert_eq!(commit_syncer.highest_scheduled_index(), Some(10));
-        assert_eq!(commit_syncer.highest_fetched_commit_index(), 0);
-        assert_eq!(commit_syncer.synced_commit_index(), 0);
+        assert_eq!(commit_syncer.pending_fetches.len(), 2);
+        assert!(commit_syncer.fetched_ranges.is_empty());
+        assert_eq!(commit_syncer.highest_scheduled_index, Some(10));
+        assert_eq!(commit_syncer.highest_fetched_commit_index, 0);
+        assert_eq!(commit_syncer.synced_commit_index, 0);
 
         // Observe round 40 blocks voting for commit 35 from authorities 0 to 2 in
         // CommitVoteMonitor
@@ -928,18 +887,24 @@ mod tests {
         commit_syncer.try_schedule_once();
 
         // Verify commit syncer is paused after scheduling 15 commits to index 25.
-        assert_eq!(commit_syncer.unhandled_commits_threshold(), 25);
-        assert_eq!(commit_syncer.highest_scheduled_index(), Some(25));
-        let pending_fetches = commit_syncer.pending_fetches();
-        assert_eq!(pending_fetches.len(), 5);
+        assert_eq!(
+            commit_syncer
+                .inner
+                .context
+                .parameters
+                .unhandled_commits_threshold(),
+            25
+        );
+        assert_eq!(commit_syncer.highest_scheduled_index, Some(25));
+        assert_eq!(commit_syncer.pending_fetches.len(), 5);
 
         // Indicate commit index 25 is consumed, and try to schedule again.
         commit_consumer_monitor.set_highest_handled_commit(25);
         commit_syncer.try_schedule_once();
 
         // Verify commit syncer schedules fetches up to index 35.
-        assert_eq!(commit_syncer.highest_scheduled_index(), Some(35));
-        let pending_fetches = commit_syncer.pending_fetches();
+        assert_eq!(commit_syncer.highest_scheduled_index, Some(35));
+        let pending_fetches = &commit_syncer.pending_fetches;
         assert_eq!(pending_fetches.len(), 7);
 
         // Verify contiguous ranges are scheduled.
@@ -1031,7 +996,7 @@ mod tests {
                 .syncer_paused_by_fast_sync
                 .with_label_values(&["regular_schedule"])
                 .get();
-            (commit_syncer.pending_fetches().len(), paused)
+            (commit_syncer.pending_fetches.len(), paused)
         }
 
         // Flag off (mainnet-style): scheduling proceeds, gate never fires.
@@ -1062,8 +1027,12 @@ mod tests {
             CommitConsumerMonitor, Transaction,
             block_header::{TestBlockHeader, TransactionsCommitment, VerifiedBlockHeader},
             block_verifier::NoopBlockVerifier,
-            commit::{CertifiedCommits, CommitDigest, TrustedCommit},
-            commit_syncer::{Inner, regular::RegularCommitSyncer, tests::FakeNetworkClient},
+            commit::{CommitDigest, TrustedCommit},
+            commit_syncer::{
+                Inner,
+                regular::{RegularCommitSyncer, RegularSyncOutput},
+                tests::FakeNetworkClient,
+            },
             commit_vote_monitor::CommitVoteMonitor,
             context::Context,
             core_thread::tests::MockCoreThreadDispatcher,
@@ -1217,7 +1186,7 @@ mod tests {
             transactions: Vec<Bytes>,
             context: Arc<Context>,
         ) -> (
-            ConsensusResult<CertifiedCommits>,
+            ConsensusResult<RegularSyncOutput>,
             Arc<Inner<FakeNetworkClient>>,
         ) {
             let network_client = Arc::new(FakeNetworkClient {
@@ -1251,18 +1220,40 @@ mod tests {
         }
 
         /// Missing transactions are tolerated (the transaction synchronizer
-        /// fetches them later) and record no misbehavior.
+        /// fetches them later) and record no misbehavior. The result holds
+        /// every header in commit order and only the returned transaction.
         #[tokio::test]
         async fn tolerates_missing_transactions_without_misbehavior() {
             let context = Arc::new(Context::new_for_test(4).0);
             let (commits, block_headers, mut transactions) = two_commit_response(&context);
             transactions.truncate(1);
+            let expected_block_headers = block_headers.clone();
+            let returned_transaction_ref =
+                bcs::from_bytes::<SerializedTransactionsV2>(&transactions[0])
+                    .unwrap()
+                    .transaction_ref;
 
             let (result, inner) =
                 run_fetch_once(commits, block_headers, transactions, context).await;
 
-            let certified = result.unwrap();
-            assert_eq!(certified.commits().len(), 2);
+            let output = result.unwrap();
+            assert_eq!(output.commits.len(), 2);
+            assert_eq!(
+                output
+                    .block_headers
+                    .iter()
+                    .map(|header| header.serialized().clone())
+                    .collect::<Vec<_>>(),
+                expected_block_headers
+            );
+            assert_eq!(
+                output
+                    .transactions
+                    .iter()
+                    .map(|transaction| transaction.transaction_ref())
+                    .collect::<Vec<_>>(),
+                vec![returned_transaction_ref]
+            );
             assert_unprovable_faults(&inner, vec![0; 4]);
         }
 

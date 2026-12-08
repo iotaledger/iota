@@ -6013,6 +6013,7 @@ dependencies = [
  "iota-framework",
  "iota-genesis-builder",
  "iota-genesis-common",
+ "iota-http",
  "iota-json-rpc-types",
  "iota-macros",
  "iota-metrics",
@@ -6466,6 +6467,7 @@ dependencies = [
  "iota-transactional-test-runner",
  "msim",
  "tokio",
+ "typed-store",
 ]
 
 [[package]]
@@ -10252,7 +10254,7 @@ dependencies = [
 [[package]]
 name = "msim"
 version = "0.1.0"
-source = "git+https://github.com/iotaledger/iota-sim.git?rev=c1614cba95bde47819471ae90ed9207182548a40#c1614cba95bde47819471ae90ed9207182548a40"
+source = "git+https://github.com/iotaledger/iota-sim.git?rev=78dcb6e81b16a772fff2579db9ed0fbf83b20ef3#78dcb6e81b16a772fff2579db9ed0fbf83b20ef3"
 dependencies = [
  "ahash 0.8.11",
  "async-task",
@@ -10280,7 +10282,7 @@ dependencies = [
 [[package]]
 name = "msim-macros"
 version = "0.1.0"
-source = "git+https://github.com/iotaledger/iota-sim.git?rev=c1614cba95bde47819471ae90ed9207182548a40#c1614cba95bde47819471ae90ed9207182548a40"
+source = "git+https://github.com/iotaledger/iota-sim.git?rev=78dcb6e81b16a772fff2579db9ed0fbf83b20ef3#78dcb6e81b16a772fff2579db9ed0fbf83b20ef3"
 dependencies = [
  "darling 0.14.4",
  "proc-macro2",
@@ -13334,10 +13336,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap 2.11.0",
  "itoa",
  "memchr",
@@ -13974,6 +13977,7 @@ dependencies = [
  "iota-sdk-types",
  "rand 0.8.6",
  "rs_merkle",
+ "rstest",
  "serde",
  "serde_yaml",
  "tracing",

@@ -1574,6 +1574,7 @@ mod tests {
     use std::sync::Arc;
 
     use parking_lot::RwLock;
+    use rstest::rstest;
     use starfish_config::Parameters;
     use tokio::time::sleep;
 
@@ -1627,10 +1628,13 @@ mod tests {
         assert_eq!(remaining, vec![15, 20]);
     }
 
+    /// A worker with the test parameters, adjusted by `configure`.
     fn cordial_knowledge_for_test(
         validators: usize,
+        configure: impl FnOnce(&mut Parameters),
     ) -> (CordialKnowledge, Vec<Arc<RwLock<ConnectionKnowledge>>>) {
-        let (context, _key_pairs) = Context::new_for_test(validators);
+        let (mut context, _key_pairs) = Context::new_for_test(validators);
+        configure(&mut context.parameters);
         let context = Arc::new(context);
         let store = Arc::new(MemStore::new());
         let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
@@ -1640,7 +1644,7 @@ mod tests {
     /// Connections bundle the first own shard for a slot only once.
     #[tokio::test]
     async fn only_first_own_shard_for_slot_is_bundled() {
-        let (mut cordial_knowledge, connections) = cordial_knowledge_for_test(4);
+        let (mut cordial_knowledge, connections) = cordial_knowledge_for_test(4, |_| {});
         let author = AuthorityIndex::new_for_test(1);
         let [first, second] = [0, 1].map(|byte| TransactionRef {
             round: 10,
@@ -1687,7 +1691,7 @@ mod tests {
     /// Evicted slots stay closed to late own shard notifications.
     #[tokio::test]
     async fn own_shards_at_or_below_eviction_floor_are_not_disseminated() {
-        let (mut cordial_knowledge, _) = cordial_knowledge_for_test(4);
+        let (mut cordial_knowledge, _) = cordial_knowledge_for_test(4, |_| {});
         let shard_ref = TransactionRef {
             round: 10,
             author: AuthorityIndex::new_for_test(1),
@@ -1753,37 +1757,16 @@ mod tests {
         );
     }
 
-    /// A worker with shard peer selection.
-    fn shard_selection_cordial_knowledge_for_test(
-        validators: usize,
-    ) -> (CordialKnowledge, Vec<Arc<RwLock<ConnectionKnowledge>>>) {
-        let (mut context, _key_pairs) = Context::new_for_test(validators);
-        context.parameters.enable_shard_peer_selection = true;
-        let context = Arc::new(context);
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        CordialKnowledge::new_for_test(context, dag_state)
-    }
-
-    /// Runs one recompute and returns the per-connection messages it prepared.
-    fn recompute(cordial_knowledge: &mut CordialKnowledge) -> Vec<Vec<ConnectionKnowledgeMessage>> {
-        let mut batch: Vec<Vec<ConnectionKnowledgeMessage>> =
-            (0..cordial_knowledge.context.committee.size())
-                .map(|_| Vec::new())
-                .collect();
-        cordial_knowledge.append_useful_headers_from_peer_msgs(&mut batch);
-        batch
-    }
-
-    /// Refreshes the shard requests once and returns the per-connection
-    /// messages it prepared.
-    fn refresh_shard_requests(
+    /// Refreshes the header and shard requests once, as a newer own block does,
+    /// and returns the per-connection messages it prepared.
+    fn refresh_requests(
         cordial_knowledge: &mut CordialKnowledge,
     ) -> Vec<Vec<ConnectionKnowledgeMessage>> {
         let mut batch: Vec<Vec<ConnectionKnowledgeMessage>> =
             (0..cordial_knowledge.context.committee.size())
                 .map(|_| Vec::new())
                 .collect();
+        cordial_knowledge.append_useful_headers_from_peer_msgs(&mut batch);
         cordial_knowledge.append_useful_shards_from_peer_msgs(&mut batch);
         batch
     }
@@ -1815,36 +1798,6 @@ mod tests {
             AuthorityIndex::new_for_test(peer),
             BTreeSet::from([AuthorityIndex::new_for_test(missing_author)]),
         );
-    }
-
-    /// A worker with bounded peer selection.
-    fn bounded_cordial_knowledge_for_test(
-        validators: usize,
-    ) -> (CordialKnowledge, Vec<Arc<RwLock<ConnectionKnowledge>>>) {
-        let (context, _key_pairs) = Context::new_for_test(validators);
-        let parameters = Parameters {
-            enable_bounded_header_advertisement: true,
-            ..context.parameters.clone()
-        };
-        let context = Arc::new(context.with_parameters(parameters));
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        CordialKnowledge::new_for_test(context, dag_state)
-    }
-
-    fn ranked_cordial_knowledge_for_test(
-        validators: usize,
-    ) -> (CordialKnowledge, Vec<Arc<RwLock<ConnectionKnowledge>>>) {
-        let (context, _key_pairs) = Context::new_for_test(validators);
-        let parameters = Parameters {
-            enable_bounded_header_advertisement: true,
-            enable_peer_responsiveness_ranking: true,
-            ..context.parameters.clone()
-        };
-        let context = Arc::new(context.with_parameters(parameters));
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        CordialKnowledge::new_for_test(context, dag_state)
     }
 
     fn selected_peers_gauge(cordial_knowledge: &CordialKnowledge, author: AuthorityIndex) -> i64 {
@@ -1891,7 +1844,9 @@ mod tests {
     #[tokio::test]
     async fn test_shards_are_requested_from_fastest_sufficient_peers() {
         let (mut cordial_knowledge, _connection_knowledges) =
-            shard_selection_cordial_knowledge_for_test(7);
+            cordial_knowledge_for_test(7, |parameters| {
+                parameters.enable_shard_peer_selection = true
+            });
         let author = AuthorityIndex::new_for_test(6);
         cordial_knowledge.latest_own_block_round = 10;
         for peer in 1..=5u8 {
@@ -1906,7 +1861,7 @@ mod tests {
         }
         cordial_knowledge.handle_useful_shards_from(BTreeMap::from([(author, 10)]));
 
-        let batch = refresh_shard_requests(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         for msgs in &batch[1..=3] {
             assert_eq!(asked_shard_authors(msgs), Some(BTreeSet::from([author])));
@@ -1924,7 +1879,9 @@ mod tests {
     #[tokio::test]
     async fn test_shard_requests_wait_for_enough_latency_samples() {
         let (mut cordial_knowledge, _connection_knowledges) =
-            shard_selection_cordial_knowledge_for_test(7);
+            cordial_knowledge_for_test(7, |parameters| {
+                parameters.enable_shard_peer_selection = true
+            });
         let author = AuthorityIndex::new_for_test(6);
         cordial_knowledge.latest_own_block_round = 10;
         for peer in 1..=2u8 {
@@ -1939,7 +1896,7 @@ mod tests {
         }
         cordial_knowledge.handle_useful_shards_from(BTreeMap::from([(author, 10)]));
 
-        let batch = refresh_shard_requests(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         assert!(batch.iter().all(Vec::is_empty));
         let metrics = &cordial_knowledge.context.metrics.node_metrics;
@@ -1948,12 +1905,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_disabling_shard_peer_selection_asks_every_peer() {
-        let (mut cordial_knowledge, _connection_knowledges) = cordial_knowledge_for_test(7);
+        let (mut cordial_knowledge, _connection_knowledges) = cordial_knowledge_for_test(7, |_| {});
         let author = AuthorityIndex::new_for_test(6);
         cordial_knowledge.latest_own_block_round = 10;
         cordial_knowledge.handle_useful_shards_from(BTreeMap::from([(author, 10)]));
 
-        let batch = refresh_shard_requests(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         for msgs in &batch[1..=6] {
             assert_eq!(asked_shard_authors(msgs), Some(BTreeSet::from([author])));
@@ -1963,7 +1920,9 @@ mod tests {
     #[tokio::test]
     async fn test_expired_shard_requests_are_cleared() {
         let (mut cordial_knowledge, _connection_knowledges) =
-            shard_selection_cordial_knowledge_for_test(7);
+            cordial_knowledge_for_test(7, |parameters| {
+                parameters.enable_shard_peer_selection = true
+            });
         let author = AuthorityIndex::new_for_test(6);
         cordial_knowledge.latest_own_block_round = 10;
         for peer in 1..=5u8 {
@@ -1977,10 +1936,10 @@ mod tests {
                 );
         }
         cordial_knowledge.handle_useful_shards_from(BTreeMap::from([(author, 10)]));
-        refresh_shard_requests(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
 
         cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS + 1;
-        let batch = refresh_shard_requests(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         for msgs in &batch[1..=3] {
             assert_eq!(asked_shard_authors(msgs), Some(BTreeSet::new()));
@@ -2001,7 +1960,7 @@ mod tests {
     /// connection.
     #[tokio::test]
     async fn test_referencing_a_missing_block_asks_the_peer() {
-        let (mut cordial_knowledge, connection_knowledges) = cordial_knowledge_for_test(6);
+        let (mut cordial_knowledge, connection_knowledges) = cordial_knowledge_for_test(6, |_| {});
         cordial_knowledge.latest_own_block_round = 10;
         let author = AuthorityIndex::new_for_test(5);
 
@@ -2009,7 +1968,7 @@ mod tests {
         report_missing(&mut cordial_knowledge, 4, 5);
         assert!(connection_knowledges.iter().all(asks_nothing));
 
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         assert_eq!(asked_authors(&batch[1]), Some(BTreeSet::from([author])));
         assert_eq!(asked_authors(&batch[4]), Some(BTreeSet::from([author])));
@@ -2054,7 +2013,7 @@ mod tests {
             peer.value() as u8,
             author.value() as u8,
         );
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
 
         cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS;
         let accepted = VerifiedBlockHeader::new_for_test(
@@ -2082,7 +2041,7 @@ mod tests {
         }
 
         cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS + 1;
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
         assert_eq!(asked_authors(&batch[peer]), Some(BTreeSet::from([author])));
     }
 
@@ -2136,7 +2095,7 @@ mod tests {
             cordial_knowledge.last_useful_shards_from_peer_round[author],
             Some(10)
         );
-        let batch = refresh_shard_requests(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
         assert_eq!(
             asked_shard_authors(&batch[peer]),
             Some(BTreeSet::from([author]))
@@ -2147,7 +2106,7 @@ mod tests {
     /// peer, so neither is ever asked.
     #[tokio::test]
     async fn test_author_and_own_index_are_never_asked() {
-        let (mut cordial_knowledge, _connection_knowledges) = cordial_knowledge_for_test(5);
+        let (mut cordial_knowledge, _connection_knowledges) = cordial_knowledge_for_test(5, |_| {});
         let own_index = cordial_knowledge.context.own_index;
         cordial_knowledge.latest_own_block_round = 10;
         let author = AuthorityIndex::new_for_test(3);
@@ -2160,7 +2119,7 @@ mod tests {
         assert!(cordial_knowledge.missing_authors[own_index].is_none());
         let missing_author = cordial_knowledge.missing_authors[author].as_ref().unwrap();
         assert!(!missing_author.useful_peers.contains_key(&author));
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
         assert!(batch.iter().all(|msgs| msgs.is_empty()));
     }
 
@@ -2168,13 +2127,13 @@ mod tests {
     /// every connection that was asking is cleared exactly once.
     #[tokio::test]
     async fn test_asking_stops_without_useful_header_input() {
-        let (mut cordial_knowledge, connection_knowledges) = cordial_knowledge_for_test(6);
+        let (mut cordial_knowledge, connection_knowledges) = cordial_knowledge_for_test(6, |_| {});
         cordial_knowledge.latest_own_block_round = 10;
         let author = AuthorityIndex::new_for_test(5);
 
         report_missing(&mut cordial_knowledge, 1, 5);
         report_missing(&mut cordial_knowledge, 2, 5);
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
         for (index, msgs) in batch.into_iter().enumerate() {
             connection_knowledges[index]
                 .write()
@@ -2184,7 +2143,7 @@ mod tests {
         assert_eq!(selected_peers_gauge(&cordial_knowledge, author), 2);
 
         cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS + 1;
-        let mut batch = recompute(&mut cordial_knowledge);
+        let mut batch = refresh_requests(&mut cordial_knowledge);
 
         assert!(cordial_knowledge.missing_authors[author].is_none());
         assert_eq!(selected_peers_gauge(&cordial_knowledge, author), 0);
@@ -2198,8 +2157,8 @@ mod tests {
             assert!(asks_nothing(&connection_knowledges[index]));
         }
 
-        // Nothing left to clear, so a further recompute says nothing.
-        let batch = recompute(&mut cordial_knowledge);
+        // Nothing left to clear, so a further refresh says nothing.
+        let batch = refresh_requests(&mut cordial_knowledge);
         assert!(batch.iter().all(|msgs| msgs.is_empty()));
     }
 
@@ -2207,17 +2166,17 @@ mod tests {
     /// another peer keeps the author active.
     #[tokio::test]
     async fn test_asking_stops_when_one_peer_input_ages() {
-        let (mut cordial_knowledge, _connection_knowledges) = cordial_knowledge_for_test(6);
+        let (mut cordial_knowledge, _connection_knowledges) = cordial_knowledge_for_test(6, |_| {});
         let author = AuthorityIndex::new_for_test(5);
 
         cordial_knowledge.latest_own_block_round = 10;
         report_missing(&mut cordial_knowledge, 1, 5);
         cordial_knowledge.latest_own_block_round = 30;
         report_missing(&mut cordial_knowledge, 2, 5);
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
 
         cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS + 1;
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         assert_eq!(asked_authors(&batch[1]), Some(BTreeSet::new()));
         assert_eq!(asked_authors(&batch[2]), Some(BTreeSet::from([author])));
@@ -2227,7 +2186,7 @@ mod tests {
     /// the round of the peer's block that reported it.
     #[tokio::test]
     async fn test_rounds_are_stamped_from_the_local_clock() {
-        let (mut cordial_knowledge, _connection_knowledges) = cordial_knowledge_for_test(5);
+        let (mut cordial_knowledge, _connection_knowledges) = cordial_knowledge_for_test(5, |_| {});
         cordial_knowledge.latest_own_block_round = 42;
         let author = AuthorityIndex::new_for_test(4);
 
@@ -2239,7 +2198,7 @@ mod tests {
             missing_author.useful_peers[&AuthorityIndex::new_for_test(1)],
             42
         );
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
         match &batch[1][..] {
             [ConnectionKnowledgeMessage::SetUsefulHeadersFromPeer(set)] => {
                 assert_eq!(set[&author], 42);
@@ -2249,35 +2208,34 @@ mod tests {
     }
 
     /// At most MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER useful peers are asked
-    /// for one author.
+    /// for one author, and peers that are not useful are never selected.
     #[tokio::test]
     async fn test_at_most_three_peers_are_asked_for_one_author() {
         let (mut cordial_knowledge, _connection_knowledges) =
-            bounded_cordial_knowledge_for_test(10);
+            cordial_knowledge_for_test(10, |parameters| {
+                parameters.enable_bounded_header_advertisement = true
+            });
         cordial_knowledge.latest_own_block_round = 10;
         let author = AuthorityIndex::new_for_test(9);
 
-        for peer in 1..9 {
+        let useful_peers = [2, 4, 6, 8];
+        for peer in useful_peers {
             report_missing(&mut cordial_knowledge, peer, 9);
         }
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
-        let missing_author = cordial_knowledge.missing_authors[author].as_ref().unwrap();
-        assert_eq!(
-            missing_author.selected_peers.len(),
-            MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER
-        );
+        let selected = selected_peers(&cordial_knowledge, author);
+        assert_eq!(selected.len(), MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER);
         assert!(
-            missing_author
-                .selected_peers
+            selected
                 .iter()
-                .all(|peer| missing_author.useful_peers.contains_key(peer))
+                .all(|peer| useful_peers.contains(&(peer.value() as u8)))
         );
         assert_eq!(
             selected_peers_gauge(&cordial_knowledge, author),
             MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER as i64
         );
-        assert_eq!(unselected_useful_peers_gauge(&cordial_knowledge, author), 5);
+        assert_eq!(unselected_useful_peers_gauge(&cordial_knowledge, author), 1);
         let asked = batch
             .iter()
             .filter(|msgs| asked_authors(msgs).is_some_and(|set| set.contains(&author)))
@@ -2288,14 +2246,15 @@ mod tests {
     /// Without the bound every referencing peer is asked, as before.
     #[tokio::test]
     async fn test_every_referencing_peer_is_asked_when_unbounded() {
-        let (mut cordial_knowledge, _connection_knowledges) = cordial_knowledge_for_test(10);
+        let (mut cordial_knowledge, _connection_knowledges) =
+            cordial_knowledge_for_test(10, |_| {});
         cordial_knowledge.latest_own_block_round = 10;
         let author = AuthorityIndex::new_for_test(9);
 
         for peer in 1..9 {
             report_missing(&mut cordial_knowledge, peer, 9);
         }
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         assert!(selected_peers(&cordial_knowledge, author).is_empty());
         assert_eq!(selected_peers_gauge(&cordial_knowledge, author), 8);
@@ -2311,49 +2270,37 @@ mod tests {
     #[tokio::test]
     async fn test_only_useful_peers_are_selected() {
         let (mut cordial_knowledge, _connection_knowledges) =
-            bounded_cordial_knowledge_for_test(10);
+            cordial_knowledge_for_test(10, |parameters| {
+                parameters.enable_bounded_header_advertisement = true
+            });
         cordial_knowledge.latest_own_block_round = 10;
         let author = AuthorityIndex::new_for_test(9);
 
         report_missing(&mut cordial_knowledge, 4, 9);
         report_missing(&mut cordial_knowledge, 6, 9);
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
 
         assert_eq!(
             selected_peers(&cordial_knowledge, author),
             [4, 6].map(AuthorityIndex::new_for_test)
         );
         assert_eq!(unselected_useful_peers_gauge(&cordial_knowledge, author), 0);
-
-        let (mut cordial_knowledge, _connection_knowledges) =
-            bounded_cordial_knowledge_for_test(10);
-        cordial_knowledge.latest_own_block_round = 10;
-        for peer in [2, 4, 6, 8] {
-            report_missing(&mut cordial_knowledge, peer, 9);
-        }
-        recompute(&mut cordial_knowledge);
-
-        let chosen = selected_peers(&cordial_knowledge, author);
-        assert_eq!(chosen.len(), MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER);
-        assert!(
-            chosen
-                .iter()
-                .all(|peer| [2, 4, 6, 8].contains(&(peer.value() as u8)))
-        );
-        assert_eq!(unselected_useful_peers_gauge(&cordial_knowledge, author), 1);
     }
 
     /// A selected peer is removed when it is no longer useful.
     #[tokio::test]
     async fn test_selected_peer_is_replaced_after_usefulness_expires() {
-        let (mut cordial_knowledge, _connection_knowledges) = bounded_cordial_knowledge_for_test(6);
+        let (mut cordial_knowledge, _connection_knowledges) =
+            cordial_knowledge_for_test(6, |parameters| {
+                parameters.enable_bounded_header_advertisement = true
+            });
         cordial_knowledge.latest_own_block_round = 10;
         let author = AuthorityIndex::new_for_test(5);
 
         report_missing(&mut cordial_knowledge, 1, 5);
         report_missing(&mut cordial_knowledge, 2, 5);
         report_missing(&mut cordial_knowledge, 3, 5);
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
         assert_eq!(
             selected_peers(&cordial_knowledge, author),
             [1, 2, 3].map(AuthorityIndex::new_for_test)
@@ -2364,7 +2311,7 @@ mod tests {
         report_missing(&mut cordial_knowledge, 3, 5);
         report_missing(&mut cordial_knowledge, 4, 5);
         cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS + 1;
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
 
         assert_eq!(
             selected_peers(&cordial_knowledge, author),
@@ -2375,14 +2322,17 @@ mod tests {
     /// Selected useful peers are not redrawn from one own block to the next.
     #[tokio::test]
     async fn test_a_healthy_choice_is_not_redrawn() {
-        let (mut cordial_knowledge, _connection_knowledges) = bounded_cordial_knowledge_for_test(8);
+        let (mut cordial_knowledge, _connection_knowledges) =
+            cordial_knowledge_for_test(8, |parameters| {
+                parameters.enable_bounded_header_advertisement = true
+            });
         cordial_knowledge.latest_own_block_round = 10;
         let author = AuthorityIndex::new_for_test(7);
 
         for peer in 1..=4 {
             report_missing(&mut cordial_knowledge, peer, 7);
         }
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
         let chosen = selected_peers(&cordial_knowledge, author);
 
         for round in 11..=20 {
@@ -2390,7 +2340,7 @@ mod tests {
             for peer in 1..=4 {
                 report_missing(&mut cordial_knowledge, peer, 7);
             }
-            let batch = recompute(&mut cordial_knowledge);
+            let batch = refresh_requests(&mut cordial_knowledge);
             assert_eq!(selected_peers(&cordial_knowledge, author), chosen);
             for peer in &chosen {
                 assert_eq!(
@@ -2403,7 +2353,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_full_selection_explores_another_peer() {
-        let (mut cordial_knowledge, _connection_knowledges) = ranked_cordial_knowledge_for_test(8);
+        let (mut cordial_knowledge, _connection_knowledges) =
+            cordial_knowledge_for_test(8, |parameters| {
+                parameters.enable_bounded_header_advertisement = true;
+                parameters.enable_peer_responsiveness_ranking = true;
+            });
         let context = cordial_knowledge.context.clone();
         let author = AuthorityIndex::new_for_test(7);
         for (peer, latency_ms) in [(1, 10), (2, 20), (3, 30), (4, 40)] {
@@ -2417,7 +2371,7 @@ mod tests {
             report_missing(&mut cordial_knowledge, peer, 7);
         }
         cordial_knowledge.latest_own_block_round = 10;
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
         let initial = selected_peers(&cordial_knowledge, author);
         assert_eq!(initial, [1, 2, 3].map(AuthorityIndex::new_for_test));
 
@@ -2427,7 +2381,7 @@ mod tests {
             for peer in 1..=4 {
                 report_missing(&mut cordial_knowledge, peer, 7);
             }
-            recompute(&mut cordial_knowledge);
+            refresh_requests(&mut cordial_knowledge);
             let selected = selected_peers(&cordial_knowledge, author);
             if selected != initial {
                 assert_eq!(selected.len(), MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER);
@@ -2444,35 +2398,21 @@ mod tests {
         assert!(explored);
     }
 
+    /// A new useful peer replaces the slowest selected peer only when it is the
+    /// fastest useful peer.
+    #[rstest]
+    #[case::fastest(10, [1, 2, 4])]
+    #[case::faster_than_slowest_but_not_fastest(250, [1, 2, 3])]
     #[tokio::test]
-    async fn test_fastest_useful_peer_is_selected() {
-        let (mut cordial_knowledge, _connection_knowledges) = ranked_cordial_knowledge_for_test(8);
-        let context = cordial_knowledge.context.clone();
-        let author = AuthorityIndex::new_for_test(7);
-        let fastest_peer = AuthorityIndex::new_for_test(1);
-        for peer in 1..=6u8 {
-            let latency_ms = if peer == 1 { 10 } else { 1_000 };
-            context
-                .peer_responsiveness
-                .record_streaming_header_deliveries(
-                    AuthorityIndex::new_for_test(peer),
-                    latency_ms,
-                    [(author, 1, 0)],
-                );
-        }
-
-        cordial_knowledge.latest_own_block_round = 10;
-        for peer in 1..=6 {
-            report_missing(&mut cordial_knowledge, peer, 7);
-        }
-        recompute(&mut cordial_knowledge);
-
-        assert!(selected_peers(&cordial_knowledge, author).contains(&fastest_peer));
-    }
-
-    #[tokio::test]
-    async fn test_faster_useful_peer_replaces_slowest_selected_peer() {
-        let (mut cordial_knowledge, _connection_knowledges) = ranked_cordial_knowledge_for_test(8);
+    async fn test_useful_peer_replaces_slowest_selected_peer_only_if_fastest(
+        #[case] new_peer_latency_ms: u64,
+        #[case] selected: [u8; 3],
+    ) {
+        let (mut cordial_knowledge, _connection_knowledges) =
+            cordial_knowledge_for_test(8, |parameters| {
+                parameters.enable_bounded_header_advertisement = true;
+                parameters.enable_peer_responsiveness_ranking = true;
+            });
         let context = cordial_knowledge.context.clone();
         let author = AuthorityIndex::new_for_test(7);
         for (peer, latency_ms) in [(1, 100), (2, 200), (3, 300)] {
@@ -2488,54 +2428,27 @@ mod tests {
         for peer in 1..=3 {
             report_missing(&mut cordial_knowledge, peer, 7);
         }
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
         assert_eq!(
             selected_peers(&cordial_knowledge, author),
             [1, 2, 3].map(AuthorityIndex::new_for_test)
         );
 
-        let faster_peer = AuthorityIndex::new_for_test(4);
         context
             .peer_responsiveness
-            .record_streaming_header_deliveries(faster_peer, 10, [(author, 1, 0)]);
+            .record_streaming_header_deliveries(
+                AuthorityIndex::new_for_test(4),
+                new_peer_latency_ms,
+                [(author, 1, 0)],
+            );
         cordial_knowledge.latest_own_block_round = 11;
         report_missing(&mut cordial_knowledge, 4, 7);
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
 
-        let selected = selected_peers(&cordial_knowledge, author);
-        assert!(selected.contains(&faster_peer));
-        assert!(!selected.contains(&AuthorityIndex::new_for_test(3)));
-    }
-
-    #[tokio::test]
-    async fn test_slower_useful_peer_does_not_replace_selected_peer() {
-        let (mut cordial_knowledge, _connection_knowledges) = ranked_cordial_knowledge_for_test(8);
-        let context = cordial_knowledge.context.clone();
-        let author = AuthorityIndex::new_for_test(7);
-        for (peer, latency_ms) in [(1, 10), (2, 20), (3, 30), (4, 100)] {
-            context
-                .peer_responsiveness
-                .record_streaming_header_deliveries(
-                    AuthorityIndex::new_for_test(peer),
-                    latency_ms,
-                    [(author, 1, 0)],
-                );
-        }
-        cordial_knowledge.latest_own_block_round = 10;
-        for peer in 1..=3 {
-            report_missing(&mut cordial_knowledge, peer, 7);
-        }
-        recompute(&mut cordial_knowledge);
-        let selected = selected_peers(&cordial_knowledge, author);
-
-        cordial_knowledge.latest_own_block_round = 51;
-        for peer in &selected {
-            report_missing(&mut cordial_knowledge, peer.value() as u8, 7);
-        }
-        report_missing(&mut cordial_knowledge, 4, 7);
-        recompute(&mut cordial_knowledge);
-
-        assert_eq!(selected_peers(&cordial_knowledge, author), selected);
+        assert_eq!(
+            selected_peers(&cordial_knowledge, author),
+            selected.map(AuthorityIndex::new_for_test)
+        );
     }
 
     /// Test that cordial knowledge correctly tracks blocks from a byzantine
