@@ -79,7 +79,7 @@ async fn test_become_validator() -> Result<(), anyhow::Error> {
     }
     .execute(&mut test_cluster.wallet)
     .await?;
-    let IotaClientCommandResult::ExecutedTransaction(_, _) = stake_result else {
+    let IotaClientCommandResult::ExecutedTransaction(_) = stake_result else {
         panic!("Expected ExecutedTransaction");
     };
     // Wait some time to be sure that the tx is executed

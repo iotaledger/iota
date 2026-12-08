@@ -1099,13 +1099,13 @@ impl IotaClientCommands {
                 )
                 .await?;
 
-                if let IotaClientCommandResult::ExecutedTransaction(ref executed, _) = result {
+                if let IotaClientCommandResult::ExecutedTransaction(ref out) = result {
                     if let Err(e) = update_lock_file(
                         context,
                         LockCommand::Upgrade,
                         build_config.install_dir,
                         build_config.lock_file,
-                        executed,
+                        &out.executed,
                     )
                     .await
                     {
@@ -1216,13 +1216,13 @@ impl IotaClientCommands {
                 )
                 .await?;
 
-                if let IotaClientCommandResult::ExecutedTransaction(ref executed, _) = result {
+                if let IotaClientCommandResult::ExecutedTransaction(ref out) = result {
                     if let Err(e) = update_lock_file(
                         context,
                         LockCommand::Publish,
                         build_config.install_dir,
                         build_config.lock_file,
-                        executed,
+                        &out.executed,
                     )
                     .await
                     {
@@ -1371,10 +1371,10 @@ impl IotaClientCommands {
                     .into_iter()
                     .next()
                     .ok_or_else(|| anyhow!("transaction {digest} not found"))??;
-                IotaClientCommandResult::ExecutedTransaction(
-                    Box::new(executed),
-                    DisplayOption::all(),
-                )
+                IotaClientCommandResult::ExecutedTransaction(ExecutedTransactionOutput {
+                    executed: Box::new(executed),
+                    sections: DisplayOption::all(),
+                })
             }
             IotaClientCommands::Call {
                 package,
@@ -1905,19 +1905,19 @@ impl IotaClientCommands {
                 let transaction = TransactionEnvelope::from_user_sig_data(data, sigs);
 
                 let executed = context.execute_transaction_may_fail(transaction).await?;
-                IotaClientCommandResult::ExecutedTransaction(
-                    Box::new(executed),
-                    DisplayOption::all(),
-                )
+                IotaClientCommandResult::ExecutedTransaction(ExecutedTransactionOutput {
+                    executed: Box::new(executed),
+                    sections: DisplayOption::all(),
+                })
             }
             IotaClientCommands::ExecuteCombinedSignedTx { signed_tx_bytes } => {
                 let tx = SenderSignedTransaction::from_base64(&signed_tx_bytes).map_err(|_| anyhow!("Failed to parse SenderSignedTransaction bytes, check if it matches the output of iota client commands with --serialize-signed-transaction"))?;
                 let transaction = Envelope::<SenderSignedTransaction, EmptySignInfo>::new(tx);
                 let executed = context.execute_transaction_may_fail(transaction).await?;
-                IotaClientCommandResult::ExecutedTransaction(
-                    Box::new(executed),
-                    DisplayOption::all(),
-                )
+                IotaClientCommandResult::ExecutedTransaction(ExecutedTransactionOutput {
+                    executed: Box::new(executed),
+                    sections: DisplayOption::all(),
+                })
             }
             IotaClientCommands::Sign {
                 address,
@@ -2610,11 +2610,14 @@ impl Display for IotaClientCommandResult {
                     writeln!(f, "{table}")?
                 }
             }
-            IotaClientCommandResult::ExecutedTransaction(executed, sections) => {
+            IotaClientCommandResult::ExecutedTransaction(out) => {
                 write!(
                     writer,
                     "{}",
-                    crate::displays::ExecutedTransactionDisplay { executed, sections }
+                    crate::displays::ExecutedTransactionDisplay {
+                        executed: &out.executed,
+                        sections: &out.sections,
+                    }
                 )?;
             }
             IotaClientCommandResult::RawObject(object) => {
@@ -2801,13 +2804,13 @@ impl Display for IotaClientCommandResult {
                 writeln!(f, "{table}")?;
             }
             IotaClientCommandResult::NoOutput => {}
-            IotaClientCommandResult::DryRun(simulated, transaction) => {
+            IotaClientCommandResult::DryRun(result) => {
                 writeln!(
                     f,
                     "{}",
                     crate::displays::DryRunDisplay {
-                        simulated,
-                        transaction,
+                        simulated: &result.simulated,
+                        transaction: &result.transaction,
                     }
                 )?;
             }
@@ -3251,6 +3254,44 @@ where
     serializer.collect_str(value)
 }
 
+/// A successfully executed transaction plus the `--display` sections the user
+/// asked to render. Only the executed transaction is serialized for `--json`
+/// (as the historical `IotaTransactionBlockResponse` shape); the sections drive
+/// the human-readable `Display` and are not part of the JSON output.
+pub struct ExecutedTransactionOutput {
+    pub executed: Box<iota_grpc_types::v1::transaction::ExecutedTransaction>,
+    pub sections: HashSet<DisplayOption>,
+}
+
+impl Serialize for ExecutedTransactionOutput {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        crate::executed_transaction_response::serialize_executed_transaction(
+            &self.executed,
+            serializer,
+        )
+    }
+}
+
+/// A dry-run result plus the transaction it simulated. Only the simulated
+/// transaction is serialized for `--json`; the transaction drives the
+/// human-readable `Display`.
+pub struct DryRunResult {
+    pub simulated: Box<SimulatedTransaction>,
+    pub transaction: Transaction,
+}
+
+impl Serialize for DryRunResult {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serialize_simulated_transaction(&self.simulated, serializer)
+    }
+}
+
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum IotaClientCommandResult {
@@ -3262,23 +3303,14 @@ pub enum IotaClientCommandResult {
     ChainIdentifier(String),
     ComputeTransactionDigest(Transaction),
     DynamicFieldQuery(DynamicFieldOutput),
-    DryRun(
-        #[serde(serialize_with = "serialize_simulated_transaction")] Box<SimulatedTransaction>,
-        Transaction,
-    ),
+    DryRun(DryRunResult),
     DevInspect(
         #[serde(serialize_with = "serialize_simulated_transaction")] Box<SimulatedTransaction>,
     ),
     DryRunLocal(Box<DryRunOutput>),
     DevInspectLocal(Box<DevInspectOutput>),
     Envs(Vec<IotaEnv>, Option<String>),
-    ExecutedTransaction(
-        #[serde(
-            serialize_with = "crate::executed_transaction_response::serialize_executed_transaction"
-        )]
-        Box<iota_grpc_types::v1::transaction::ExecutedTransaction>,
-        #[serde(skip)] HashSet<DisplayOption>,
-    ),
+    ExecutedTransaction(ExecutedTransactionOutput),
     Gas(Vec<GasCoin>),
     NewAddress(NewAddressOutput),
     NewEnv(IotaEnv),
@@ -3590,7 +3622,10 @@ pub async fn execute_dry_run(
         sponsor,
     )
     .await?;
-    Ok(IotaClientCommandResult::DryRun(Box::new(simulated), tx))
+    Ok(IotaClientCommandResult::DryRun(DryRunResult {
+        simulated: Box::new(simulated),
+        transaction: tx,
+    }))
 }
 
 /// Call a dry run with the transaction data to estimate the gas budget.
@@ -3643,7 +3678,8 @@ pub fn budget_took_the_gas_coins(
             output.response.effects.status(),
             IotaExecutionStatus::Failure { error } if is_insufficient_balance(error)
         ),
-        IotaClientCommandResult::DryRun(simulated, _) => simulated
+        IotaClientCommandResult::DryRun(result) => result
+            .simulated
             .execution_error()
             .and_then(|error| error.source.as_deref())
             .is_some_and(is_insufficient_balance),
@@ -3994,8 +4030,10 @@ pub(crate) async fn dry_run_or_execute_or_serialize(
                 }
             }
             Ok(IotaClientCommandResult::ExecutedTransaction(
-                Box::new(executed),
-                display,
+                ExecutedTransactionOutput {
+                    executed: Box::new(executed),
+                    sections: display,
+                },
             ))
         }
     }

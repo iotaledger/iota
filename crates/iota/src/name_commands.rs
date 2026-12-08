@@ -48,8 +48,8 @@ use tabled::{
 use crate::{
     PrintableResult,
     client_commands::{
-        DisplayOption, GasDataArgs, IotaClientCommandResult, IotaClientCommands, PaymentArgs,
-        TxProcessingArgs,
+        DisplayOption, ExecutedTransactionOutput, GasDataArgs, IotaClientCommandResult,
+        IotaClientCommands, PaymentArgs, TxProcessingArgs,
     },
     client_ptb::ptb::PTB,
     key_identity::{KeyIdentity, get_identity_address},
@@ -612,8 +612,10 @@ impl NameCommand {
                     else {
                         return Ok(NameCommandResult::CommandResult(Box::new(
                             IotaClientCommandResult::ExecutedTransaction(
-                                Box::new(res),
-                                DisplayOption::all(),
+                                ExecutedTransactionOutput {
+                                    executed: Box::new(res),
+                                    sections: DisplayOption::all(),
+                                },
                             ),
                         )));
                     };
@@ -1814,8 +1816,8 @@ where
         println!("{res}\n");
     }
     Ok(
-        if let IotaClientCommandResult::ExecutedTransaction(executed, _) = res {
-            fun(*executed).await?
+        if let IotaClientCommandResult::ExecutedTransaction(out) = res {
+            fun(*out.executed).await?
         } else {
             NameCommandResult::CommandResult(Box::new(res))
         },
