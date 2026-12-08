@@ -756,6 +756,7 @@ mod tests {
     use iota_metrics::monitored_mpsc::{UnboundedReceiver, unbounded_channel};
     use parking_lot::RwLock;
     use rstest::rstest;
+    use tokio::sync::mpsc::error::TryRecvError;
 
     use super::*;
     use crate::{
@@ -1219,17 +1220,7 @@ mod tests {
 
     /// After receiving all expected subdags, ensure channel is empty
     fn verify_channel_empty(receiver: &mut UnboundedReceiver<CommittedSubDag>) {
-        match receiver.try_recv() {
-            Ok(_) => {
-                panic!("Expected the consensus output channel to be empty, but found more subdags.")
-            }
-            Err(e) => match e {
-                tokio::sync::mpsc::error::TryRecvError::Empty => {}
-                tokio::sync::mpsc::error::TryRecvError::Disconnected => {
-                    panic!("The consensus output channel was unexpectedly closed.")
-                }
-            },
-        }
+        assert_eq!(receiver.try_recv().err(), Some(TryRecvError::Empty));
     }
 
     /// When L5 is committed Optimistically, its ref + acks land in commit 5
