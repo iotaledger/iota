@@ -309,12 +309,11 @@ pub(crate) fn parse_dag(dag_string: &str) -> Result<DagBuilder, ParseDagError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block_header::BlockHeaderAPI;
+    use crate::block_header::{BlockHeaderAPI, BlockRef};
 
     #[tokio::test]
     async fn test_dag_parsing() {
-        telemetry_subscribers::init_for_testing();
-        let dag_str = "DAG { 
+        let dag_str = "DAG {
             Round 0 : { 4 },
             Round 1 : { * },
             Round 2 : { * },
@@ -342,72 +341,55 @@ mod tests {
                 C -> ([-A5],[]),
             }
          }";
-        let result = parse_dag(dag_str);
-        assert!(result.is_ok());
-
-        let dag_builder = result.unwrap();
+        let dag_builder = parse_dag(dag_str).expect("the DAG should parse");
         assert_eq!(dag_builder.genesis.len(), 4);
         assert_eq!(dag_builder.block_headers.len(), 23);
 
-        // Check the blocks were correctly parsed in Round 6
-        let blocks_a6 = dag_builder.get_uncommitted_blocks_at_slot(Slot::new(6, 0));
-        assert_eq!(blocks_a6.len(), 1);
-        let block_a6 = blocks_a6.first().unwrap();
-        assert_eq!(block_a6.round(), 6);
-        assert_eq!(block_a6.author(), 0.into());
-        assert_eq!(block_a6.ancestors().len(), 5);
-        let expected_block_a6_ancestor_slots = [
+        // References are not kept in the order written, so compare them sorted.
+        let sorted_slots = |refs: &[BlockRef]| {
+            let mut refs = refs.to_vec();
+            refs.sort();
+            refs.into_iter().map(Slot::from).collect::<Vec<_>>()
+        };
+        // A single list is used for both ancestors and acknowledgments.
+        let a6 = vec![
+            Slot::new(1, 0),
+            Slot::new(1, 1),
             Slot::new(3, 0),
             Slot::new(3, 1),
             Slot::new(3, 2),
-            Slot::new(1, 0),
-            Slot::new(1, 1),
         ];
-        for ancestor in block_a6.ancestors() {
-            assert!(expected_block_a6_ancestor_slots.contains(&Slot::from(*ancestor)));
-        }
-        // all ancestors have corresponding acknowledgments
-        // A -> [A3, B3, C3, A1, B1]
-        for transaction_ack in block_a6.acknowledgments() {
-            assert!(expected_block_a6_ancestor_slots.contains(&Slot::from(*transaction_ack)));
-        }
-
-        let blocks_b6 = dag_builder.get_uncommitted_blocks_at_slot(Slot::new(6, 1));
-        assert_eq!(blocks_b6.len(), 1);
-        let block_b6 = blocks_b6.first().unwrap();
-        assert_eq!(block_b6.round(), 6);
-        assert_eq!(block_b6.author(), 1.into());
-        assert_eq!(block_b6.ancestors().len(), 5);
-        let expected_block_b6_ancestor_slots = [
-            Slot::new(5, 0),
-            Slot::new(5, 1),
-            Slot::new(5, 2),
-            Slot::new(5, 3),
-            Slot::new(0, 0),
-        ];
-        let expected_block_b6_acknowledgments_slots = [Slot::new(1, 1), Slot::new(1, 2)];
-        for ancestor in block_b6.ancestors() {
-            assert!(expected_block_b6_ancestor_slots.contains(&Slot::from(*ancestor)));
-        }
-        // B -> ([*, A0],[B1, C1]),
-        for transaction_ack in block_b6.acknowledgments() {
-            assert!(
-                expected_block_b6_acknowledgments_slots.contains(&Slot::from(*transaction_ack))
+        for (author, ancestors, acknowledgments) in [
+            // A -> [A3, B3, C3, A1, B1]
+            (0, a6.clone(), a6),
+            // B -> ([*, A0],[B1, C1])
+            (
+                1,
+                vec![
+                    Slot::new(0, 0),
+                    Slot::new(5, 0),
+                    Slot::new(5, 1),
+                    Slot::new(5, 2),
+                    Slot::new(5, 3),
+                ],
+                vec![Slot::new(1, 1), Slot::new(1, 2)],
+            ),
+            // C -> ([-A5],[])
+            (
+                2,
+                vec![Slot::new(5, 1), Slot::new(5, 2), Slot::new(5, 3)],
+                vec![],
+            ),
+        ] {
+            let blocks = dag_builder.get_uncommitted_blocks_at_slot(Slot::new(6, author));
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(sorted_slots(blocks[0].ancestors()), ancestors, "{author}");
+            assert_eq!(
+                sorted_slots(blocks[0].acknowledgments()),
+                acknowledgments,
+                "{author}"
             );
         }
-
-        let blocks_c6 = dag_builder.get_uncommitted_blocks_at_slot(Slot::new(6, 2));
-        assert_eq!(blocks_c6.len(), 1);
-        let block_c6 = blocks_c6.first().unwrap();
-        assert_eq!(block_c6.round(), 6);
-        assert_eq!(block_c6.author(), 2.into());
-        assert_eq!(block_c6.ancestors().len(), 3);
-        let expected_block_c6_ancestor_slots = [Slot::new(5, 1), Slot::new(5, 2), Slot::new(5, 3)];
-        for ancestor in block_c6.ancestors() {
-            assert!(expected_block_c6_ancestor_slots.contains(&Slot::from(*ancestor)));
-        }
-        // C -> ([-A5],[]),
-        assert_eq!(block_c6.acknowledgments().len(), 0);
     }
 
     #[tokio::test]
