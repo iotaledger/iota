@@ -459,61 +459,37 @@ mod tests {
 
     #[tokio::test]
     async fn test_parse_author_and_connections() {
-        let expected_authority = 0.into(); // 'A'
+        use AncestorSelection::{ExcludeFrom, IncludeFrom, UseLast};
 
-        // case 1: all authorities
-        let dag_str = "A->[*]";
-        let result = parse_author_and_connections(dag_str);
-        assert!(result.is_ok());
-        let (_, ((actual_author, actual_connections), _)) = result.unwrap();
-        assert_eq!(actual_author, expected_authority);
-        assert_eq!(actual_connections, vec![AncestorSelection::UseLast]);
+        // Author A's single list is used for both ancestors and acknowledgments.
+        let check = |input: &str, expected: Vec<AncestorSelection>| {
+            let (_, ((author, ancestors), (_, acknowledgments))) =
+                parse_author_and_connections(input).unwrap();
+            assert_eq!(author, AuthorityIndex::from(0u8), "{input}");
+            assert_eq!(ancestors, expected, "{input}");
+            assert_eq!(acknowledgments, expected, "{input}");
+        };
 
-        // case 2: specific included authorities
-        let dag_str = "A->[A0,B0,C0]";
-        let result = parse_author_and_connections(dag_str);
-        assert!(result.is_ok());
-        let (_, ((actual_author, actual_connections), _)) = result.unwrap();
-        assert_eq!(actual_author, expected_authority);
-        assert_eq!(
-            actual_connections,
+        check("A->[*]", vec![UseLast]);
+        check(
+            "A->[A0,B0,C0]",
             vec![
-                AncestorSelection::IncludeFrom(Slot::new(0, 0)), // A0
-                AncestorSelection::IncludeFrom(Slot::new(0, 1)), // B0
-                AncestorSelection::IncludeFrom(Slot::new(0, 2)), // C0
-            ]
+                IncludeFrom(Slot::new(0, 0)),
+                IncludeFrom(Slot::new(0, 1)),
+                IncludeFrom(Slot::new(0, 2)),
+            ],
         );
-
-        // case 3: specific excluded authorities
-        let dag_str = "A->[-A0,-B0]";
-        let result = parse_author_and_connections(dag_str);
-        assert!(result.is_ok());
-        let (_, ((actual_author, actual_connections), _)) = result.unwrap();
-        assert_eq!(actual_author, expected_authority);
-        assert_eq!(
-            actual_connections,
+        check(
+            "A->[-A0,-B0]",
+            vec![ExcludeFrom(Slot::new(0, 0)), ExcludeFrom(Slot::new(0, 1))],
+        );
+        check(
+            "A->[*,A0,-B0]",
             vec![
-                AncestorSelection::ExcludeFrom(Slot::new(0, 0)), // -A0
-                AncestorSelection::ExcludeFrom(Slot::new(0, 1)), // -B0
-            ]
+                UseLast,
+                IncludeFrom(Slot::new(0, 0)),
+                ExcludeFrom(Slot::new(0, 1)),
+            ],
         );
-
-        // case 4: mixed all authorities + specific included/excluded authorities
-        let dag_str = "A->[*,A0,-B0]";
-        let result = parse_author_and_connections(dag_str);
-        assert!(result.is_ok());
-        let (_, ((actual_author, actual_connections), _)) = result.unwrap();
-        assert_eq!(actual_author, expected_authority);
-        assert_eq!(
-            actual_connections,
-            vec![
-                AncestorSelection::UseLast,                      // *
-                AncestorSelection::IncludeFrom(Slot::new(0, 0)), // A0
-                AncestorSelection::ExcludeFrom(Slot::new(0, 1)), // -B0
-            ]
-        );
-
-        // TODO: case 5: byzantine case of multiple blocks per slot; [*];
-        // timestamp=1
     }
 }
