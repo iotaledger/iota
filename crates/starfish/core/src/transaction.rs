@@ -974,12 +974,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn high_priority_transactions_included_first() {
-        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-            config.set_consensus_max_transaction_size_bytes_for_testing(2_000);
-            config.set_consensus_max_transactions_in_block_bytes_for_testing(2_000);
-            config
-        });
-
         let context = Arc::new(Context::new_for_test(4).0);
         let (client, tx_receiver, priority_tx_receiver) = TransactionClient::new(context.clone());
         let mut consumer =
