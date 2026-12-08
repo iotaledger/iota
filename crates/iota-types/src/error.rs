@@ -1050,6 +1050,8 @@ impl IotaError {
             IotaError::IncorrectSigner { .. } => false,
             IotaError::UnknownSigner { .. } => false,
             IotaError::InvalidAuthenticator => false,
+            IotaError::InvalidMoveAuthenticatorDigest => false,
+            IotaError::MoveAuthenticatorExecutionFailure { .. } => false,
 
             // Transaction lifecycle — non-retryable
             IotaError::TransactionExpired => false,
@@ -1131,6 +1133,9 @@ pub fn categorize(error: &IotaError) -> ErrorCategory {
         | IotaError::SignerSignatureNumberMismatch { .. }
         | IotaError::IncorrectSigner { .. }
         | IotaError::UnknownSigner { .. }
+        | IotaError::InvalidAuthenticator
+        | IotaError::InvalidMoveAuthenticatorDigest
+        | IotaError::MoveAuthenticatorExecutionFailure { .. }
         | IotaError::TransactionExpired => ErrorCategory::InvalidTransaction,
 
         IotaError::ObjectLockConflict { .. } => ErrorCategory::LockConflict,
