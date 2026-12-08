@@ -668,12 +668,10 @@ mod test {
 
         let service = f.authority_service.lock();
         assert!(service.handle_subscribed_block_bundle.len() >= 100);
-        assert!(
-            service
-                .handle_subscribed_block_bundle
-                .iter()
-                .all(|(peer, _)| *peer == f.peer)
-        );
+        for (peer, bundle) in &service.handle_subscribed_block_bundle {
+            assert_eq!(*peer, f.peer);
+            assert_eq!(*bundle, test_bundle());
+        }
         let rounds = f.network_client.last_received_rounds();
         assert!(
             rounds[1..].iter().all(|round| *round == 7),
