@@ -698,6 +698,7 @@ impl PeerResponsiveness {
 #[cfg(test)]
 mod tests {
     use rand::{SeedableRng, rngs::StdRng};
+    use rstest::rstest;
 
     use super::*;
     use crate::metrics::test_metrics;
@@ -958,19 +959,22 @@ mod tests {
         assert!(pr.select_shard_peers(&committee, idx(0), idx(6)).is_none());
     }
 
-    #[test]
-    fn failure_makes_a_fast_peer_slow() {
+    /// A failure raises a faster peer's latency to the timeout and leaves a
+    /// slower peer's latency as it is.
+    #[rstest]
+    #[case::fast_peer_becomes_slow(10, 2_000.0)]
+    #[case::slow_peer_never_improves(10_000, 10_000.0)]
+    fn failure_raises_latency_to_at_least_the_timeout(
+        #[case] success_ms: u64,
+        #[case] expected_ms: f64,
+    ) {
         let pr = responsiveness(4);
-        pr.record_success(DataSource::TransactionSynchronizer, idx(1), ms(10));
-        let before = pr
-            .effective_latency_ms(DataSource::TransactionSynchronizer, idx(1))
-            .unwrap();
+        pr.record_success(DataSource::TransactionSynchronizer, idx(1), ms(success_ms));
         pr.record_failure_with_timeout(DataSource::TransactionSynchronizer, idx(1), ms(2_000));
-        let after = pr
-            .effective_latency_ms(DataSource::TransactionSynchronizer, idx(1))
-            .unwrap();
-        assert!(after > before);
-        assert_eq!(after, 2_000.0);
+        assert_eq!(
+            pr.effective_latency_ms(DataSource::TransactionSynchronizer, idx(1)),
+            Some(expected_ms)
+        );
     }
 
     #[test]
@@ -981,17 +985,6 @@ mod tests {
         assert_eq!(
             pr.effective_latency_ms(DataSource::TransactionSynchronizer, idx(1)),
             Some(2_000.0)
-        );
-    }
-
-    #[test]
-    fn failure_never_improves_a_slow_peer() {
-        let pr = responsiveness(4);
-        pr.record_success(DataSource::TransactionSynchronizer, idx(1), ms(10_000));
-        pr.record_failure_with_timeout(DataSource::TransactionSynchronizer, idx(1), ms(2_000));
-        assert_eq!(
-            pr.effective_latency_ms(DataSource::TransactionSynchronizer, idx(1)),
-            Some(10_000.0)
         );
     }
 
