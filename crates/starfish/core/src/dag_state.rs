@@ -2998,90 +2998,45 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_contains_block_headers_in_cache_or_store() {
+    async fn test_block_headers_in_cache_or_store() {
         let (dag_state, dag_builder) = flushed_dag_state(Arc::new(MemStore::new()));
-
-        // Headers at or below the evicted round are found in the store, the
-        // rest in the DAG state.
-        let mut block_refs = dag_builder
-            .block_headers(1..=FLUSHED_ROUNDS)
+        let genesis_headers = dag_state.genesis_block_headers();
+        let block_headers = dag_builder.block_headers(1..=FLUSHED_ROUNDS);
+        let mut block_refs = genesis_headers
             .iter()
+            .chain(&block_headers)
             .map(|header| header.reference())
             .collect::<Vec<_>>();
-        let mut expected = vec![true; block_refs.len()];
-        assert_eq!(
-            dag_state.contains_block_headers(block_refs.clone()),
-            expected
-        );
-
-        // A header the DAG state lacks above the evicted round is missing
-        // without a store read.
-        let non_existent_ref = BlockRef::new(
-            FLUSHED_ROUNDS - 2,
-            AuthorityIndex::new_for_test(3),
-            BlockHeaderDigest::default(),
-        );
-        let reads = store_reads(&dag_state, "contains_block_headers");
-        assert_eq!(
-            dag_state.contains_block_headers(vec![non_existent_ref]),
-            vec![false]
-        );
-        assert_eq!(store_reads(&dag_state, "contains_block_headers"), reads);
-        block_refs.insert(3, non_existent_ref);
-        expected.insert(3, false);
-        assert_eq!(dag_state.contains_block_headers(block_refs), expected);
-    }
-
-    #[tokio::test]
-    async fn test_get_block_headers_in_cache_or_store() {
-        let (dag_state, dag_builder) = flushed_dag_state(Arc::new(MemStore::new()));
-        let block_headers = dag_builder.block_headers(1..=FLUSHED_ROUNDS);
+        let mut expected = genesis_headers
+            .into_iter()
+            .chain(block_headers)
+            .map(Some)
+            .collect::<Vec<_>>();
 
         // Headers at or below the evicted round are found in the store, the
         // rest in the DAG state.
-        let mut block_refs = block_headers
+        assert_eq!(dag_state.get_verified_block_headers(&block_refs), expected);
+        assert_eq!(
+            dag_state.contains_block_headers(block_refs.clone()),
+            vec![true; block_refs.len()]
+        );
+
+        // Only genesis and the headers above the evicted round are cached.
+        let expected_cached = expected
             .iter()
-            .map(|block_header| block_header.reference())
-            .collect::<Vec<_>>();
-        // Collect genesis block headers
-        let genesis_headers = dag_state.genesis_block_headers();
-
-        // Prepend genesis block references to block_refs
-        let mut genesis_refs = genesis_headers
-            .iter()
-            .map(|h| h.reference())
-            .collect::<Vec<_>>();
-        genesis_refs.extend(block_refs);
-        block_refs = genesis_refs;
-
-        let result = dag_state.get_verified_block_headers(&block_refs);
-
-        let mut expected_headers = block_headers
-            .into_iter()
-            .map(Some)
-            .collect::<Vec<Option<VerifiedBlockHeader>>>();
-        // Prepend genesis headers to expected
-        let mut genesis_expected = genesis_headers.into_iter().map(Some).collect::<Vec<_>>();
-        genesis_expected.extend(expected_headers);
-        expected_headers = genesis_expected;
-
-        // Ensure everything is found
-        assert_eq!(result, expected_headers.clone());
-
-        // Now try to find only cached headers
-        let result_cached = dag_state.get_cached_block_headers(&block_refs);
-        // Ensure everything is found in the cache above the evicted round
-        let expected_cached = expected_headers
-            .iter()
-            .map(|oh| {
-                oh.as_ref()
+            .map(|header| {
+                header
+                    .as_ref()
                     .filter(|h| {
                         h.round() > dag_state.evicted_header_round(h.author()) || h.round() == 0
                     })
                     .cloned()
             })
             .collect::<Vec<_>>();
-        assert_eq!(result_cached, expected_cached);
+        assert_eq!(
+            dag_state.get_cached_block_headers(&block_refs),
+            expected_cached
+        );
 
         // A header the DAG state lacks above the evicted round is missing
         // without a store read.
@@ -3090,18 +3045,32 @@ mod test {
             AuthorityIndex::new_for_test(3),
             BlockHeaderDigest::default(),
         );
-        let reads = store_reads(&dag_state, "get_verified_block_headers");
+        let get_reads = store_reads(&dag_state, "get_verified_block_headers");
+        let contains_reads = store_reads(&dag_state, "contains_block_headers");
         assert_eq!(
             dag_state.get_verified_block_headers(&[non_existent_ref]),
             vec![None]
         );
-        assert_eq!(store_reads(&dag_state, "get_verified_block_headers"), reads);
-        block_refs.insert(3, non_existent_ref);
-        let result = dag_state.get_verified_block_headers(&block_refs);
+        assert_eq!(
+            dag_state.contains_block_headers(vec![non_existent_ref]),
+            vec![false]
+        );
+        assert_eq!(
+            store_reads(&dag_state, "get_verified_block_headers"),
+            get_reads
+        );
+        assert_eq!(
+            store_reads(&dag_state, "contains_block_headers"),
+            contains_reads
+        );
 
-        // Then all should be found apart from the last one
-        expected_headers.insert(3, None);
-        assert_eq!(result, expected_headers);
+        block_refs.insert(3, non_existent_ref);
+        expected.insert(3, None);
+        assert_eq!(dag_state.get_verified_block_headers(&block_refs), expected);
+        assert_eq!(
+            dag_state.contains_block_headers(block_refs),
+            expected.iter().map(Option::is_some).collect::<Vec<_>>()
+        );
     }
 
     /// A restart during fast sync recovers the committed rounds from the
