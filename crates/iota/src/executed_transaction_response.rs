@@ -213,7 +213,9 @@ where
     S: serde::Serializer,
 {
     match executed_transaction_to_response(executed) {
-        Ok(response) => serde::Serialize::serialize(&narrow_response(response, sections), serializer),
+        Ok(response) => {
+            serde::Serialize::serialize(&narrow_response(response, sections), serializer)
+        }
         Err(error) => {
             use serde::ser::SerializeStruct;
             let mut state = serializer.serialize_struct("ExecutedTransaction", 1)?;
