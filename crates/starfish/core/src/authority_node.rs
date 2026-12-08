@@ -1327,7 +1327,7 @@ pub(crate) mod tests {
     }
 
     /// Authorities running with the fast commit syncer, and the commits they
-    /// output while one of them catches up.
+    /// output.
     struct FastSyncFixture {
         committee: Committee,
         keypairs: Vec<(NetworkKeyPair, ProtocolKeyPair)>,
@@ -1400,21 +1400,16 @@ pub(crate) mod tests {
             started
         }
 
-        /// Consumes the output of every running authority for `duration`.
+        /// Records the commits every running authority outputs for `duration`.
         async fn drain_for(&mut self, duration: Duration) {
             let start_time = Instant::now();
-            let mut committed_index = vec![0; self.authorities.len()];
             while start_time.elapsed() < duration {
-                for (index, receiver) in self.output_receivers.iter_mut().enumerate() {
+                for index in 0..self.output_receivers.len() {
                     if self.authorities[index].is_none() {
                         continue;
                     }
-                    while let Ok(committed_subdag) = receiver.try_recv() {
-                        let commit_index = committed_subdag.commit_ref.index;
-                        if commit_index > committed_index[index] {
-                            committed_index[index] = commit_index;
-                            self.consumer_monitors[index].set_highest_handled_commit(commit_index);
-                        }
+                    while let Ok(committed_subdag) = self.output_receivers[index].try_recv() {
+                        self.record_output(index, &committed_subdag);
                     }
                 }
                 sleep(Duration::from_millis(50)).await;
@@ -1439,8 +1434,7 @@ pub(crate) mod tests {
         /// Records the commits every authority outputs until a committed
         /// block of the authority at `index` is above the round recorded for
         /// it on entry and within `Self::CATCH_UP_THRESHOLD` rounds of the
-        /// highest recorded round, or until `max_wait` passes. Rounds are
-        /// recorded only here, not by `drain_for`.
+        /// highest recorded round, or until `max_wait` passes.
         async fn wait_until_caught_up(&mut self, index: usize, max_wait: Duration) {
             let round_before = self.last_round_committed_blocks[index];
             let start_time = Instant::now();
@@ -1448,35 +1442,16 @@ pub(crate) mod tests {
                 if start_time.elapsed() > max_wait {
                     break;
                 }
-                for (receiver_index, receiver) in self.output_receivers.iter_mut().enumerate() {
+                for receiver_index in 0..self.output_receivers.len() {
                     let deadline = Instant::now() + Duration::from_millis(25);
                     while Instant::now() < deadline {
                         let remaining = deadline - Instant::now();
-                        let Ok(Some(committed_subdag)) = timeout(remaining, receiver.recv()).await
+                        let Ok(Some(committed_subdag)) =
+                            timeout(remaining, self.output_receivers[receiver_index].recv()).await
                         else {
                             break;
                         };
-                        for block_ref in &committed_subdag.base.committed_header_refs {
-                            if block_ref.round > GENESIS_ROUND {
-                                let author_index = block_ref.author;
-                                self.last_round_committed_blocks[author_index] = max(
-                                    self.last_round_committed_blocks[author_index],
-                                    block_ref.round,
-                                );
-                            }
-                        }
-
-                        let commit_index = committed_subdag.commit_ref.index;
-                        let commit_digest = committed_subdag.commit_ref.digest;
-                        let leader = committed_subdag.leader;
-                        self.authority_commits[receiver_index]
-                            .insert(commit_index, (commit_digest, leader));
-
-                        if commit_index > self.last_committed_index[receiver_index] {
-                            self.last_committed_index[receiver_index] = commit_index;
-                            self.consumer_monitors[receiver_index]
-                                .set_highest_handled_commit(commit_index);
-                        }
+                        self.record_output(receiver_index, &committed_subdag);
                     }
                 }
 
@@ -1495,14 +1470,13 @@ pub(crate) mod tests {
             }
         }
 
-        /// Highest round of a committed block authored by the authority at
-        /// `author`, as recorded by `wait_until_caught_up`.
+        /// Highest round of a recorded committed block authored by the
+        /// authority at `author`.
         fn highest_committed_round_of(&self, author: usize) -> Round {
             self.last_round_committed_blocks[author]
         }
 
-        /// Highest round of a committed block of any authority, as recorded
-        /// by `wait_until_caught_up`.
+        /// Highest round of a recorded committed block of any authority.
         fn highest_committed_round(&self) -> Round {
             *self.last_round_committed_blocks.iter().max().unwrap()
         }
@@ -1627,6 +1601,31 @@ pub(crate) mod tests {
                 mismatches.join("\n")
             );
         }
+
+        /// Records a sub-dag output by the authority at `index`: the rounds of
+        /// its committed blocks and its commit, which is then marked handled.
+        fn record_output(&mut self, index: usize, committed_subdag: &CommittedSubDag) {
+            for block_ref in &committed_subdag.base.committed_header_refs {
+                if block_ref.round > GENESIS_ROUND {
+                    let author_index = block_ref.author;
+                    self.last_round_committed_blocks[author_index] = max(
+                        self.last_round_committed_blocks[author_index],
+                        block_ref.round,
+                    );
+                }
+            }
+
+            let commit_index = committed_subdag.commit_ref.index;
+            self.authority_commits[index].insert(
+                commit_index,
+                (committed_subdag.commit_ref.digest, committed_subdag.leader),
+            );
+
+            if commit_index > self.last_committed_index[index] {
+                self.last_committed_index[index] = commit_index;
+                self.consumer_monitors[index].set_highest_handled_commit(commit_index);
+            }
+        }
     }
 
     /// Test that FastCommitSyncer does not cause consensus divergence after
@@ -1643,12 +1642,13 @@ pub(crate) mod tests {
         nodes.stop(0).await;
         nodes.drain_for(FastSyncFixture::STABLE_WORK_DURATION).await;
         nodes.restart(0).await;
+        let round_before_first_sync = nodes.highest_committed_round_of(0);
         nodes
             .wait_until_caught_up(0, Duration::from_secs(120))
             .await;
         assert!(
-            nodes.highest_committed_round_of(0) > 0,
-            "Authority should have created blocks after first fast sync"
+            nodes.highest_committed_round_of(0) > round_before_first_sync,
+            "Authority should have created new blocks after first fast sync"
         );
         assert!(
             nodes.highest_committed_round_of(0) + FastSyncFixture::CATCH_UP_THRESHOLD
