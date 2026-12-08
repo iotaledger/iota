@@ -1041,24 +1041,35 @@ mod tests {
         }
     }
 
-    /// A commit-sync track with no samples yet still orders peers, using what
-    /// the transactions synchronizer has measured about the same peers.
-    #[test]
-    fn commit_sync_cold_start_follows_transaction_synchronizer_order() {
+    /// A track with no samples yet still orders peers, using what a fallback
+    /// source has measured about the same peers.
+    #[rstest]
+    #[case::commit_sync_from_transactions(
+        DataSource::CommitSyncer,
+        DataSource::TransactionSynchronizer
+    )]
+    #[case::transactions_from_header_sync(
+        DataSource::TransactionSynchronizer,
+        DataSource::HeaderSynchronizerRequested
+    )]
+    fn cold_start_follows_the_fallback_order(
+        #[case] source: DataSource,
+        #[case] fallback: DataSource,
+    ) {
         let pr = responsiveness(5);
         for (peer, latency) in [(1, 400), (2, 300), (3, 200), (4, 100)] {
-            pr.record_success(DataSource::TransactionSynchronizer, idx(peer), ms(latency));
+            pr.record_success(fallback, idx(peer), ms(latency));
         }
 
         let candidates = vec![idx(1), idx(2), idx(3), idx(4)];
-        let counts = lead_counts(&pr, DataSource::CommitSyncer, &candidates, 10_000, 7);
+        let counts = lead_counts(&pr, source, &candidates, 10_000, 7);
 
         // Without the fallback all four would tie on the neutral prior and lead
-        // equally often. Instead they lead in transactions-synchronizer order.
+        // equally often. Instead they lead in the fallback's order.
         let lead = |peer| *counts.get(&idx(peer)).unwrap_or(&0);
         assert!(
             lead(4) > lead(3) && lead(3) > lead(2) && lead(2) > lead(1),
-            "lead counts should follow the fallback order, got {counts:?}"
+            "{source:?} should follow the {fallback:?} order, got {counts:?}"
         );
         // The fallback latencies are close together, so the weights are too:
         // the fastest peer leads more than the uniform 25% but not always.
@@ -1095,35 +1106,6 @@ mod tests {
                 "{source:?} should rank by what {other:?} measured, got {counts:?}"
             );
         }
-    }
-
-    /// A transactions-synchronizer track that is still empty orders peers by
-    /// what the header synchronizer saw.
-    #[test]
-    fn transactions_cold_start_follows_header_synchronizer_order() {
-        let pr = responsiveness(5);
-        for (peer, latency) in [(1, 400), (2, 300), (3, 200), (4, 100)] {
-            pr.record_success(
-                DataSource::HeaderSynchronizerRequested,
-                idx(peer),
-                ms(latency),
-            );
-        }
-
-        let candidates = vec![idx(1), idx(2), idx(3), idx(4)];
-        let counts = lead_counts(
-            &pr,
-            DataSource::TransactionSynchronizer,
-            &candidates,
-            10_000,
-            7,
-        );
-
-        let lead = |peer| *counts.get(&idx(peer)).unwrap_or(&0);
-        assert!(
-            lead(4) > lead(3) && lead(3) > lead(2) && lead(2) > lead(1),
-            "lead counts should follow the header-synchronizer order, got {counts:?}"
-        );
     }
 
     /// Both commit syncers read the header synchronizer before the
