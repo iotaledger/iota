@@ -361,15 +361,15 @@ mod test {
         assert_eq!(stats.depth_counts[1][3], [4; ACK_DEPTH_BUCKETS]);
     }
 
-    #[tokio::test]
-    async fn acknowledgment_stats_count_ninety_five_percent_as_on_time() {
+    #[test]
+    fn acknowledgment_stats_count_ninety_five_percent_as_on_time() {
         let mut stats = AcknowledgmentStats::new(4);
         let voter = AuthorityIndex::from(1u8);
         let author = AuthorityIndex::from(3u8);
         let set = |stats: &mut AcknowledgmentStats, counts: [u16; 4]| {
             let mut all = [0; ACK_DEPTH_BUCKETS];
             all[..4].copy_from_slice(&counts);
-            stats.depth_counts[1][3] = all;
+            stats.depth_counts[voter][author] = all;
         };
 
         // Too few samples: on time.
@@ -385,10 +385,8 @@ mod test {
         assert!(stats.acknowledges_within(voter, author, 4));
         assert!(stats.acknowledges_within(voter, author, 60));
         // Samples in the last bucket are never on time, however old the ref.
-        let mut late = [0; ACK_DEPTH_BUCKETS];
-        late[0] = 19;
-        late[ACK_DEPTH_BUCKETS - 1] = 2;
-        stats.depth_counts[1][3] = late;
+        set(&mut stats, [19, 0, 0, 0]);
+        stats.depth_counts[voter][author][ACK_DEPTH_BUCKETS - 1] = 2;
         assert!(!stats.acknowledges_within(voter, author, ACK_DEPTH_BUCKETS as Round));
         assert!(!stats.acknowledges_within(voter, author, 60));
     }
