@@ -11,6 +11,11 @@ publish = false
 anyhow = "1.0"
 fastcrypto = "=0.1.12"
 hex = "0.4.3"
+iota-sdk-crypto = { version = "1.1.0", features = ["ed25519", "secp256k1", "secp256r1", "rand"] }
+iota-sdk-grpc-client = { version = "1.1.0", features = ["unstable"] }
+iota-sdk-move-types = { version = "1.1.0", features = ["serde", "unstable"] }
+iota-sdk-transaction-builder = { version = "1.1.0", features = ["unstable"] }
+iota-sdk-types = { version = "1.1.0", features = ["hash", "serde", "unstable"] }
 reqwest = { version = "0.13.1", features = ["json"] }
 serde = "1.0.228"
 serde_json = "1.0"
@@ -20,7 +25,6 @@ tokio = "1.46.1"
 iota-keys = { path = "../../../crates/iota-keys" }
 iota-move-build = { path = "../../../crates/iota-move-build" }
 iota-sdk = { path = "../../../crates/iota-sdk" }
-iota-sdk-types = { version = "1.1.0", features = ["unstable"] }
 iota-types = { path = "../../../crates/iota-types" }
 move-binary-format = { path = "../../../external-crates/move/crates/move-binary-format", features = ["fuzzing"] }
 
@@ -91,6 +95,43 @@ path = "abstract_account/authenticator-shared-object-swap.rs"
 [[example]]
 name = "authenticator-tx-data-cryptographic-protection"
 path = "abstract_account/authenticator-tx-data-cryptographic-protection.rs"
+
+# SmartAccount examples
+[[example]]
+name = "smart-account-create"
+path = "smart_account/create.rs"
+
+[[example]]
+name = "smart-account-send"
+path = "smart_account/send.rs"
+
+[[example]]
+name = "smart-account-claim"
+path = "smart_account/claim.rs"
+
+[[example]]
+name = "smart-account-rotate-public-key"
+path = "smart_account/rotate_public_key.rs"
+
+[[example]]
+name = "smart-account-switch-authenticator"
+path = "smart_account/switch_authenticator.rs"
+
+[[example]]
+name = "smart-account-find-by-key"
+path = "smart_account/find_by_key.rs"
+
+[[example]]
+name = "smart-account-read"
+path = "smart_account/read.rs"
+
+[[example]]
+name = "smart-account-gas-budget"
+path = "smart_account/gas_budget.rs"
+
+[[example]]
+name = "smart-account-tutorial"
+path = "smart_account/tutorial.rs"
 
 [package.metadata.cargo-machete]
 ignored = [
