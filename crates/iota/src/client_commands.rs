@@ -3573,7 +3573,10 @@ async fn simulate_dry_run(
         .read_mask([
             SimulateField::EXECUTED_TRANSACTION_TRANSACTION_DIGEST,
             SimulateField::EXECUTED_TRANSACTION_EFFECTS_BCS,
-            SimulateField::EXECUTED_TRANSACTION_EVENTS_EVENTS_BCS,
+            // The bare `events` parent pulls every event sub-field except the
+            // server-rendered `json_contents`, which is explicit-only.
+            SimulateField::EXECUTED_TRANSACTION_EVENTS,
+            SimulateField::EXECUTED_TRANSACTION_EVENTS_EVENTS_JSON_CONTENTS,
             SimulateField::EXECUTED_TRANSACTION_OBJECT_CHANGES,
             SimulateField::EXECUTED_TRANSACTION_BALANCE_CHANGES,
             SimulateField::EXECUTION_RESULT_EXECUTION_ERROR_SOURCE,
@@ -4051,7 +4054,10 @@ async fn execute_dev_inspect(
         .skip_checks(skip_checks.unwrap_or(true))
         .read_mask([
             SimulateField::EXECUTED_TRANSACTION_EFFECTS_BCS,
-            SimulateField::EXECUTED_TRANSACTION_EVENTS_EVENTS_BCS,
+            // The bare `events` parent pulls every event sub-field except the
+            // server-rendered `json_contents`, which is explicit-only.
+            SimulateField::EXECUTED_TRANSACTION_EVENTS,
+            SimulateField::EXECUTED_TRANSACTION_EVENTS_EVENTS_JSON_CONTENTS,
             SimulateField::EXECUTION_RESULT_COMMAND_RESULTS,
             SimulateField::EXECUTION_RESULT_EXECUTION_ERROR_SOURCE,
         ])
