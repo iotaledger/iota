@@ -184,6 +184,7 @@ const developer = [
                 items: [
                     'developer/tutorials/account-abstraction/basic-authentication-flow',
                     'developer/tutorials/account-abstraction/create-and-use-a-smart-account',
+                    'developer/tutorials/account-abstraction/smart-account-typescript',
                 ],
             },
             {
