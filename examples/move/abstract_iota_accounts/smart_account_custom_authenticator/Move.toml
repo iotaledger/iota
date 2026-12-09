@@ -1,0 +1,9 @@
+[package]
+name = "smart_account_custom_authenticator"
+edition = "2024"
+
+[dependencies]
+Iota = { local = "../../../../crates/iota-framework/packages/iota-framework" }
+
+[addresses]
+smart_account_custom_authenticator = "0x0"
