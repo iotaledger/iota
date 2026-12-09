@@ -925,23 +925,28 @@ fn remove_staging(staging: &Path, reason: &str, m: &MultiProgress) -> Result<()>
     fs::remove_dir_all(staging).with_context(|| format!("failed to remove {}", staging.display()))
 }
 
+/// Removes the staging directory `staging` and the downloaded files in
+/// `snapshot_dir`, for a restore that starts over.
+fn start_over(staging: &Path, snapshot_dir: &Path, m: &MultiProgress) -> Result<()> {
+    remove_staging(staging, "--no-resume is set", m)?;
+    if snapshot_dir.exists() {
+        fs::remove_dir_all(snapshot_dir)
+            .with_context(|| format!("failed to remove {}", snapshot_dir.display()))?;
+    }
+    Ok(())
+}
+
 /// The interrupted restore in `staging` that a restore of `epoch` continues
-/// from. There is none if `no_resume` is set, if `staging` records no
-/// snapshot, or if it records a snapshot of another epoch; then returns why,
-/// to pass to [`remove_interrupted_restore`].
-fn restore_to_continue(
-    staging: &Path,
-    epoch: EpochId,
-    no_resume: bool,
-) -> Result<RestoreSource, String> {
+/// from. There is none if `staging` records no snapshot or a snapshot of
+/// another epoch; then returns why, to pass to [`remove_interrupted_restore`].
+fn interrupted_restore_of_epoch(staging: &Path, epoch: EpochId) -> Result<RestoreSource, String> {
     match read_restore_source(staging) {
-        Some(previous) if !no_resume && previous.epoch == epoch => Ok(previous),
-        Some(previous) if !no_resume => Err(format!(
+        Some(previous) if previous.epoch == epoch => Ok(previous),
+        Some(previous) => Err(format!(
             "it holds an interrupted restore of epoch {}, the snapshot to restore is of epoch \
              {epoch}",
             previous.epoch
         )),
-        Some(_) => Err("--no-resume is set".to_string()),
         None => Err("it records no snapshot that its restore could continue from".to_string()),
     }
 }
@@ -1125,9 +1130,19 @@ pub async fn download_formal_snapshot(
     )?;
     let snapshot_dir = path.join("snapshot");
     let path = path.join("staging").to_path_buf();
-    // Nothing is removed before the snapshot passed the chain check below, so
-    // that a run against the wrong network keeps an interrupted restore.
-    let restore_to_continue = restore_to_continue(&path, epoch, no_resume);
+    if no_resume {
+        start_over(&path, &snapshot_dir, &m)?;
+    }
+    // Otherwise an interrupted restore is removed only after the snapshot
+    // passed the chain check below, so that a run against the wrong network
+    // keeps it.
+    let restore_to_continue = interrupted_restore_of_epoch(&path, epoch);
+
+    println_or_log(&m, format!("Loading genesis from {}", genesis.display()))?;
+    let genesis = Genesis::load(genesis)
+        .with_context(|| format!("failed to load genesis from {}", genesis.display()))?;
+    let genesis_committee = genesis.committee()?;
+    let expected_chain_id = ChainIdentifier::from(*genesis.checkpoint().digest());
 
     // The reader reads the snapshot's MANIFEST and nothing else, so the
     // EPOCH_INFO check below happens before any of the snapshot proper is
@@ -1148,12 +1163,6 @@ pub async fn download_formal_snapshot(
     )
     .await?
     .with_download_retry_timeout(download_retry_timeout);
-
-    println_or_log(&m, format!("Loading genesis from {}", genesis.display()))?;
-    let genesis = Genesis::load(genesis)
-        .with_context(|| format!("failed to load genesis from {}", genesis.display()))?;
-    let genesis_committee = genesis.committee()?;
-    let expected_chain_id = ChainIdentifier::from(*genesis.checkpoint().digest());
 
     // Chain-verify the snapshot's EPOCH_INFO up front: every entry's certified
     // closing summary is checked against the committee chain walked from the
@@ -1451,8 +1460,9 @@ mod tests {
 
     use super::{
         RESTORE_SOURCE_FILE, RestoreSource, check_root_state_hash,
-        forget_restore_on_digest_mismatch, open_restore_target, prepare_staging,
-        read_restore_source, remove_interrupted_restore, restore_to_continue, write_restore_source,
+        forget_restore_on_digest_mismatch, interrupted_restore_of_epoch, open_restore_target,
+        prepare_staging, read_restore_source, remove_interrupted_restore, start_over,
+        write_restore_source,
     };
 
     #[test]
@@ -1507,7 +1517,10 @@ mod tests {
     fn prepare(dir: &std::path::Path, current: &RestoreSource, no_resume: bool) -> bool {
         let m = make_multi_progress(true);
         let staging = dir.join("staging");
-        let previous = match restore_to_continue(&staging, current.epoch, no_resume) {
+        if no_resume {
+            start_over(&staging, &dir.join("snapshot"), &m).unwrap();
+        }
+        let previous = match interrupted_restore_of_epoch(&staging, current.epoch) {
             Ok(previous) => Some(previous),
             Err(reason) => {
                 remove_interrupted_restore(
@@ -1559,7 +1572,7 @@ mod tests {
         interrupted_restore(dir.path());
         assert!(!prepare(dir.path(), &PREVIOUS, true));
         assert!(!dir.path().join("staging/store").exists());
-        // The snapshot reader starts over in the directory of the epoch.
+        assert!(!dir.path().join("snapshot").exists());
     }
 
     #[test]
@@ -1570,9 +1583,16 @@ mod tests {
             epoch: 211,
             ..PREVIOUS
         };
+        // What the snapshot reader downloaded for the new epoch, and a stray
+        // file.
+        std::fs::create_dir_all(dir.path().join("snapshot/epoch_211")).unwrap();
+        std::fs::write(dir.path().join("snapshot/epoch_211/MANIFEST"), b"manifest").unwrap();
+        std::fs::write(dir.path().join("snapshot/stray"), b"stray").unwrap();
         assert!(!prepare(dir.path(), &current, false));
         assert!(!dir.path().join("staging/store").exists());
         assert!(!dir.path().join("snapshot/epoch_210").exists());
+        assert!(!dir.path().join("snapshot/stray").exists());
+        assert!(dir.path().join("snapshot/epoch_211/MANIFEST").exists());
     }
 
     fn digest_mismatch() -> anyhow::Error {

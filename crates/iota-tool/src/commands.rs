@@ -253,16 +253,12 @@ pub enum ToolCommand {
             help = "if set, no authentication is needed for snapshot restore"
         )]
         no_sign_request: bool,
-        /// Download snapshot of the latest available epoch.
-        /// If `--epoch` is specified, then this flag gets ignored.
-        #[arg(
-            long,
-            conflicts_with = "epoch",
-            help = "defaults to latest available snapshot in chosen bucket. To continue an \
-                    interrupted restore after a newer snapshot became available, run the \
-                    command with `--epoch` and the epoch of that restore instead; with \
-                    `--latest` it starts over with the newer snapshot"
-        )]
+        /// Restore the latest snapshot available in the chosen bucket. To
+        /// continue an interrupted restore after a newer snapshot became
+        /// available, run the command with `--epoch` and the epoch of that
+        /// restore instead; with `--latest` it starts over with the newer
+        /// snapshot.
+        #[arg(long, conflicts_with = "epoch")]
         latest: bool,
         /// If false (default), log level will be overridden to "off",
         /// and output will be reduced to necessary status information.
