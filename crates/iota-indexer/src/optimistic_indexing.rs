@@ -18,23 +18,25 @@ use iota_types::{
     effects::TransactionEffectsAPI, full_checkpoint_content::CheckpointTransaction,
     transaction::TransactionEnvelope,
 };
+use strum::IntoEnumIterator;
 
 use crate::{
     errors::IndexerError,
     ingestion::{
         common::{
-            persist::{CommitterWatermark, OptimisticIndexingTables},
+            orchestration::OperationalLevel, persist::OptimisticIndexingTables,
             prepare::extract_df_kind,
         },
         primary::{
             persist::TransactionObjectChangesToCommit,
-            prepare::{EventsTransformer, index_transaction},
+            prepare::{TransactionEventsTransformer, index_transaction},
         },
     },
     metrics::IndexerMetrics,
     models::{
         display::StoredDisplay,
         transactions::{OptimisticTransaction, StoredTransaction},
+        watermarks::WatermarkUpperBounds,
     },
     read::{IndexerReader, InputObjectsStatus},
     store::{IndexerStore, PgIndexerStore, diesel_macro::spawn_blocking_task},
@@ -151,12 +153,13 @@ impl OptimisticTransactionExecutor {
         optimistic_tx: Option<&OptimisticTransaction>,
     ) -> Result<(), IndexerError> {
         if let Some(tx) = optimistic_tx {
+            let watermark = WatermarkUpperBounds {
+                current_epoch: epoch as i64,
+                max_committed_cp: 0,
+                max_committed_tx: tx.optimistic_sequence_number,
+            };
             self.store
-                .update_watermarks_upper_bound::<OptimisticIndexingTables>(CommitterWatermark {
-                    current_epoch: epoch,
-                    max_committed_cp: 0,
-                    max_committed_tx: tx.optimistic_sequence_number as u64,
-                })
+                .update_watermarks_upper_bound(OptimisticIndexingTables::iter(), watermark)
                 .await
         } else {
             Ok(())
@@ -548,13 +551,13 @@ impl<'a> TransactionExtractor<'a> {
     }
 
     fn index_displays(&self) -> BTreeMap<String, StoredDisplay> {
-        let transformer = EventsTransformer::new(
+        let transformer = TransactionEventsTransformer::new(
             self.full_tx_data,
             self.optimistic_sequence_number,
             Self::UNKNOWN_CHECKPOINT_SEQUENCE_NUMBER,
             Self::UNKNOWN_CHECKPOINT_TIMESTAMP_MS,
         );
-        transformer.transform().displays
+        transformer.transform(OperationalLevel::Basic).displays
     }
 
     fn to_transaction_data_to_commit(&self) -> IndexerResult<TransactionDataToCommit> {

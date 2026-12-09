@@ -12,7 +12,7 @@ use std::{
 
 use async_trait::async_trait;
 use diesel::{
-    ExpressionMethods, OptionalExtension, PgConnection, QueryDsl, RunQueryDsl,
+    ExpressionMethods, OptionalExtension, PgConnection, QueryDsl, RunQueryDsl, SelectableHelper,
     dsl::{max, min, sql},
     sql_types::{Array, BigInt, Bytea, Nullable, SmallInt, Text},
     upsert::excluded,
@@ -22,7 +22,6 @@ use iota_protocol_config::ProtocolConfig;
 use iota_sdk_types::{CheckpointDigest, ObjectId};
 use iota_types::digests::ChainIdentifier;
 use itertools::Itertools;
-use strum::IntoEnumIterator;
 use tap::TapFallible;
 use tracing::info;
 
@@ -32,7 +31,7 @@ use crate::{
     errors::{Context, IndexerError},
     ingestion::{
         common::{
-            persist::CommitterWatermark,
+            persist::CommitterTables,
             prepare::{
                 CheckpointObjectChanges, LiveObject, RemovedObject,
                 retain_latest_objects_from_checkpoint_batch,
@@ -45,7 +44,10 @@ use crate::{
     models::{
         checkpoints::{StoredChainIdentifier, StoredCheckpoint, StoredCpTx},
         display::StoredDisplay,
-        epoch::{StoredEpochInfo, StoredFeatureFlag, StoredProtocolConfig},
+        epoch::{
+            EndOfEpochUpdate, EpochLowerBounds, StartOfEpochUpdate, StoredEpochInfo,
+            StoredFeatureFlag, StoredProtocolConfig,
+        },
         events::StoredEvent,
         obj_indices::StoredObjectVersion,
         objects::{
@@ -58,7 +60,7 @@ use crate::{
         },
         transactions::{OptimisticTransaction, StoredTransaction, TxGlobalOrder},
         tx_indices::TxIndexSplit,
-        watermarks::StoredWatermark,
+        watermarks::{StoredWatermark, WatermarkLowerBounds, WatermarkUpperBounds},
     },
     on_conflict_do_update, on_conflict_do_update_with_condition, persist_chunk_into_table,
     persist_chunk_into_table_in_existing_connection,
@@ -81,11 +83,22 @@ use crate::{
     },
 };
 
-/// Lower bounds of one epoch
-struct EpochLowerBounds {
-    first_checkpoint_id: u64,
-    first_tx_sequence_number: u64,
-    first_optimistic_sequence_number: u64,
+/// Lower bounds of epochs, by epoch number.
+pub(crate) struct EpochLowerBoundsMap(HashMap<u64, EpochLowerBounds>);
+
+impl EpochLowerBoundsMap {
+    /// Returns the lower bounds of `epoch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the `epochs` table has no row for `epoch`.
+    pub(crate) fn get(&self, epoch: u64) -> Result<&EpochLowerBounds, IndexerError> {
+        self.0.get(&epoch).ok_or_else(|| {
+            IndexerError::PersistentStorageDataCorruption(format!(
+                "epoch {epoch} not found in epoch mapping",
+            ))
+        })
+    }
 }
 
 #[macro_export]
@@ -131,7 +144,7 @@ pub struct PgIndexerStoreConfig {
 pub struct PgIndexerStore {
     blocking_cp: ConnectionPool,
     metrics: IndexerMetrics,
-    partition_manager: PgPartitionManager,
+    pub(crate) partition_manager: PgPartitionManager,
     pub(crate) config: PgIndexerStoreConfig,
 }
 
@@ -1262,49 +1275,53 @@ impl PgIndexerStore {
             })
     }
 
-    fn advance_epoch(&self, epoch_to_commit: EpochToCommit) -> Result<(), IndexerError> {
-        let last_epoch_id = epoch_to_commit.last_epoch.as_ref().map(|e| e.epoch);
-        // partition_0 has been created, so no need to advance it.
-        if let Some(last_epoch_id) = last_epoch_id {
-            let last_db_epoch: Option<StoredEpochInfo> =
-                read_only_blocking!(&self.blocking_cp, |conn| {
-                    epochs::table
-                        .filter(epochs::epoch.eq(last_epoch_id))
-                        .first::<StoredEpochInfo>(conn)
-                        .optional()
-                })
-                .context("Failed to read last epoch from PostgresDB")?;
-            if let Some(last_epoch) = last_db_epoch {
-                let epoch_partition_data =
-                    EpochPartitionData::compose_data(epoch_to_commit, last_epoch);
-                let table_partitions = self.partition_manager.get_table_partitions()?;
-                for (table, (_, last_partition)) in table_partitions {
-                    // Only advance epoch partition for epoch partitioned
-                    // tables.
-                    if !self
-                        .partition_manager
-                        .get_strategy(&table)
-                        .is_epoch_partitioned()
-                    {
-                        continue;
-                    }
-                    let guard = self.metrics.advance_epoch_latency.start_timer();
-                    self.partition_manager.advance_epoch(
-                        table.clone(),
-                        last_partition,
-                        &epoch_partition_data,
-                    )?;
-                    let elapsed = guard.stop_and_record();
-                    info!(
-                        elapsed,
-                        "Advanced epoch partition {last_partition} for table {table}"
-                    );
-                }
-            } else {
-                tracing::error!("last epoch: {last_epoch_id} from PostgresDB is None.");
-            }
-        }
+    fn compose_epoch_partition_data(
+        &self,
+        last_epoch_id: i64,
+        new_epoch: StartOfEpochUpdate,
+    ) -> Result<EpochPartitionData, IndexerError> {
+        let last_db_epoch: StoredEpochInfo = read_only_blocking!(&self.blocking_cp, |conn| {
+            epochs::table
+                .filter(epochs::epoch.eq(last_epoch_id))
+                .first::<StoredEpochInfo>(conn)
+        })
+        .context("Failed to read last epoch from PostgresDB")?;
+        Ok(EpochPartitionData::compose_data(new_epoch, last_db_epoch))
+    }
 
+    fn advance_epoch(
+        &self,
+        last_epoch: EndOfEpochUpdate,
+        new_epoch: StartOfEpochUpdate,
+        ingested_tables: Vec<CommitterTables>,
+    ) -> Result<(), IndexerError> {
+        let epoch_partition_data =
+            self.compose_epoch_partition_data(last_epoch.epoch, new_epoch)?;
+        let table_partitions = self.partition_manager.get_table_partitions()?;
+        for (table, (_, last_partition)) in table_partitions {
+            if !ingested_tables.iter().any(|t| t.as_ref() == table) {
+                continue;
+            }
+            // Only advance epoch partition for epoch partitioned tables.
+            if !self
+                .partition_manager
+                .get_strategy(&table)
+                .is_epoch_partitioned()
+            {
+                continue;
+            }
+            let guard = self.metrics.advance_epoch_latency.start_timer();
+            self.partition_manager.advance_epoch(
+                table.clone(),
+                last_partition,
+                &epoch_partition_data,
+            )?;
+            let elapsed = guard.stop_and_record();
+            info!(
+                elapsed,
+                "Advanced epoch partition {} for table {}", last_partition, table
+            );
+        }
         Ok(())
     }
 
@@ -1671,43 +1688,106 @@ impl PgIndexerStore {
         })
     }
 
-    fn update_watermarks_upper_bound<E: IntoEnumIterator>(
+    fn update_watermarks_upper_bound<Tables>(
         &self,
-        watermark: CommitterWatermark,
+        tables: Tables,
+        watermark: WatermarkUpperBounds,
     ) -> Result<(), IndexerError>
     where
-        E::Iterator: Iterator<Item: AsRef<str>>,
+        Tables: IntoIterator<Item: AsRef<str>> + Send + 'static,
     {
-        use diesel::query_dsl::methods::FilterDsl;
+        let guard = self
+            .metrics
+            .checkpoint_db_commit_latency_watermarks
+            .start_timer();
+
+        let upper_bound_updates = tables
+            .into_iter()
+            .map(|table| StoredWatermark::from_upper_bound_update(table.as_ref(), watermark))
+            .collect::<Vec<_>>();
+
+        transactional_blocking_with_retry!(
+            &self.blocking_cp,
+            |conn| Self::upsert_watermarks_upper_bound(conn, &upper_bound_updates),
+            PG_DB_COMMIT_SLEEP_DURATION
+        )
+        .tap_ok(|_| {
+            let elapsed = guard.stop_and_record();
+            info!(elapsed, "Persisted watermarks");
+        })
+        .tap_err(|e| {
+            tracing::error!("Failed to persist watermarks with error: {}", e);
+        })
+    }
+
+    /// Updates the watermarks of the given tables after the commit of a
+    /// checkpoint batch.
+    ///
+    /// 1. Sets the upper bound of each table to the end of the batch.
+    /// 2. Sets the lower bound of a new table to the start of the batch.
+    /// 3. Sets the lower bound of a table that has a gap before the batch to the start of the
+    ///    batch. A table has a gap if its `max_committed_cp` is below the greatest
+    ///    `max_committed_cp` in the `watermarks` table, which means that the writer did not write
+    ///    it for some batches.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the update on the database fails.
+    pub(crate) fn update_committer_watermarks<Tables>(
+        &self,
+        tables: Tables,
+        upper_bound: WatermarkUpperBounds,
+        lower_bound: WatermarkLowerBounds,
+    ) -> Result<(), IndexerError>
+    where
+        Tables: IntoIterator<Item: AsRef<str>> + Send + 'static,
+    {
+        use diesel::NullableExpressionMethods;
 
         let guard = self
             .metrics
             .checkpoint_db_commit_latency_watermarks
             .start_timer();
 
-        let upper_bound_updates = E::iter()
-            .map(|table| StoredWatermark::from_upper_bound_update(table.as_ref(), watermark))
+        let updates = tables
+            .into_iter()
+            .map(|table| StoredWatermark::from_bounds(table.as_ref(), upper_bound, lower_bound))
+            .collect::<Vec<_>>();
+        let entities = updates
+            .iter()
+            .map(|update| update.entity.clone())
             .collect::<Vec<_>>();
 
         transactional_blocking_with_retry!(
             &self.blocking_cp,
             |conn| {
-                diesel::insert_into(watermarks::table)
-                    .values(&upper_bound_updates)
-                    .on_conflict(watermarks::entity)
-                    .do_update()
-                    .set((
-                        watermarks::current_epoch.eq(excluded(watermarks::current_epoch)),
-                        watermarks::max_committed_cp.eq(excluded(watermarks::max_committed_cp)),
-                        watermarks::max_committed_tx.eq(excluded(watermarks::max_committed_tx)),
-                    ))
-                    .filter(excluded(watermarks::max_committed_cp).ge(watermarks::max_committed_cp))
-                    .filter(excluded(watermarks::max_committed_tx).ge(watermarks::max_committed_tx))
-                    .filter(excluded(watermarks::current_epoch).ge(watermarks::current_epoch))
-                    .execute(conn)
-                    .map_err(IndexerError::from)
-                    .context("Failed to update watermarks upper bound")?;
-                Ok::<(), IndexerError>(())
+                let others = diesel::alias!(watermarks as others);
+                // A table that is behind the other tables has a gap before this
+                // batch. This must run before the upsert moves its upper bound.
+                diesel::update(
+                    watermarks::table
+                        .filter(watermarks::entity.eq_any(&entities))
+                        .filter(
+                            watermarks::max_committed_cp.nullable().lt(others
+                                .select(max(others.field(watermarks::max_committed_cp)))
+                                .single_value()),
+                        ),
+                )
+                .set((
+                    watermarks::min_available_epoch.eq(lower_bound.min_available_epoch),
+                    watermarks::min_available_cp.eq(lower_bound.min_available_cp),
+                    watermarks::min_available_tx.eq(lower_bound.min_available_tx),
+                    watermarks::min_bounds_updated_at_timestamp_ms.eq(sql::<
+                        diesel::sql_types::BigInt,
+                    >(
+                        "(EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) * 1000)::bigint",
+                    )),
+                ))
+                .execute(conn)
+                .map_err(IndexerError::from)
+                .context("Failed to update watermarks lower bound after a gap")?;
+
+                Self::upsert_watermarks_upper_bound(conn, &updates)
             },
             PG_DB_COMMIT_SLEEP_DURATION
         )
@@ -1720,37 +1800,60 @@ impl PgIndexerStore {
         })
     }
 
-    fn map_epochs_to_low_bounds(
+    /// Inserts the given watermark rows, or updates the upper bound of the
+    /// rows that exist.
+    ///
+    /// The upper bound of an existing row does not go down. The lower bound of
+    /// an existing row does not change.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the upsert on the database fails.
+    fn upsert_watermarks_upper_bound(
+        conn: &mut PgConnection,
+        rows: &[StoredWatermark],
+    ) -> Result<(), IndexerError> {
+        use diesel::query_dsl::methods::FilterDsl;
+
+        diesel::insert_into(watermarks::table)
+            .values(rows)
+            .on_conflict(watermarks::entity)
+            .do_update()
+            .set((
+                watermarks::current_epoch.eq(excluded(watermarks::current_epoch)),
+                watermarks::max_committed_cp.eq(excluded(watermarks::max_committed_cp)),
+                watermarks::max_committed_tx.eq(excluded(watermarks::max_committed_tx)),
+            ))
+            .filter(excluded(watermarks::max_committed_cp).ge(watermarks::max_committed_cp))
+            .filter(excluded(watermarks::max_committed_tx).ge(watermarks::max_committed_tx))
+            .filter(excluded(watermarks::current_epoch).ge(watermarks::current_epoch))
+            .execute(conn)
+            .map_err(IndexerError::from)
+            .context("Failed to update watermarks upper bound")?;
+        Ok(())
+    }
+
+    pub(crate) fn map_epochs_to_low_bounds(
         &self,
         epochs: &[u64],
-    ) -> Result<HashMap<u64, EpochLowerBounds>, IndexerError> {
+    ) -> Result<EpochLowerBoundsMap, IndexerError> {
         let pool = &self.blocking_cp;
-        let results: Vec<(i64, i64, i64, i64)> = read_only_blocking!(pool, move |conn| {
+        let bounds: Vec<EpochLowerBounds> = read_only_blocking!(pool, move |conn| {
             epochs::table
                 .filter(epochs::epoch.eq_any(epochs.iter().map(|&e| e as i64)))
-                .select((
-                    epochs::epoch,
-                    epochs::first_checkpoint_id,
-                    epochs::first_tx_sequence_number,
-                    epochs::first_optimistic_sequence_number,
-                ))
-                .load::<(i64, i64, i64, i64)>(conn)
+                .select(EpochLowerBounds::as_select())
+                .load(conn)
         })
-        .context("Failed to fetch first checkpoint and tx seq num for epochs")?;
+        .context(&format!(
+            "Failed to fetch lower bounds for epochs {epochs:?}"
+        ))?;
 
-        Ok(results
-            .into_iter()
-            .map(|(epoch, checkpoint, tx, optimistic_seq)| {
-                (
-                    epoch as u64,
-                    EpochLowerBounds {
-                        first_checkpoint_id: checkpoint as u64,
-                        first_tx_sequence_number: tx as u64,
-                        first_optimistic_sequence_number: optimistic_seq as u64,
-                    },
-                )
-            })
-            .collect())
+        Ok(EpochLowerBoundsMap(
+            bounds
+                .into_iter()
+                .map(|bounds| (bounds.epoch as u64, bounds))
+                .collect(),
+        ))
     }
 
     fn update_watermarks_lower_bound<Table: AsRef<str>>(
@@ -1764,11 +1867,7 @@ impl PgIndexerStore {
         let lookups: Result<Vec<StoredWatermark>, IndexerError> = watermarks
             .into_iter()
             .map(|(table, epoch)| {
-                let bounds = epoch_mapping.get(&epoch).ok_or_else(|| {
-                    IndexerError::PersistentStorageDataCorruption(format!(
-                        "epoch {epoch} not found in epoch mapping",
-                    ))
-                })?;
+                let bounds = epoch_mapping.get(epoch)?;
 
                 // `optimistic_transactions` is bounded by optimistic sequence
                 // numbers, not tx sequence numbers.
@@ -1781,9 +1880,11 @@ impl PgIndexerStore {
 
                 Ok(StoredWatermark::from_lower_bound_update(
                     table.as_ref(),
-                    epoch,
-                    bounds.first_checkpoint_id,
-                    min_available_tx,
+                    WatermarkLowerBounds {
+                        min_available_epoch: epoch as i64,
+                        min_available_cp: bounds.first_checkpoint_id,
+                        min_available_tx,
+                    },
                 ))
             })
             .collect();
@@ -1894,6 +1995,22 @@ impl PgIndexerStore {
             },
             PG_DB_COMMIT_SLEEP_DURATION
         )
+    }
+
+    /// Returns the checkpoint with the highest sequence number, or `None` if the `checkpoints`
+    /// table is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database query fails.
+    pub(crate) fn get_latest_checkpoint(&self) -> Result<Option<StoredCheckpoint>, IndexerError> {
+        read_only_blocking!(&self.blocking_cp, |conn| {
+            checkpoints::dsl::checkpoints
+                .order_by(checkpoints::sequence_number.desc())
+                .first::<StoredCheckpoint>(conn)
+                .optional()
+        })
+        .context("Failed reading latest checkpoint from PostgresDB")
     }
 
     pub(crate) async fn execute_in_blocking_worker<F, R>(&self, f: F) -> Result<R, IndexerError>
@@ -2231,9 +2348,16 @@ impl IndexerStore for PgIndexerStore {
             .await
     }
 
-    async fn advance_epoch(&self, epoch: EpochToCommit) -> Result<(), IndexerError> {
-        self.execute_in_blocking_worker(move |this| this.advance_epoch(epoch))
-            .await
+    async fn advance_epoch(
+        &self,
+        last_epoch: EndOfEpochUpdate,
+        new_epoch: StartOfEpochUpdate,
+        ingested_tables: Vec<CommitterTables>,
+    ) -> Result<(), IndexerError> {
+        self.execute_in_blocking_worker(move |this| {
+            this.advance_epoch(last_epoch, new_epoch, ingested_tables)
+        })
+        .await
     }
 
     async fn get_network_total_transactions_by_end_of_epoch(
@@ -2251,15 +2375,16 @@ impl IndexerStore for PgIndexerStore {
             .await
     }
 
-    async fn update_watermarks_upper_bound<E: IntoEnumIterator>(
+    async fn update_watermarks_upper_bound<Tables>(
         &self,
-        watermark: CommitterWatermark,
+        tables: Tables,
+        watermark: WatermarkUpperBounds,
     ) -> Result<(), IndexerError>
     where
-        E::Iterator: Iterator<Item: AsRef<str>>,
+        Tables: IntoIterator<Item: AsRef<str>> + Send + 'static,
     {
         self.execute_in_blocking_worker(move |this| {
-            this.update_watermarks_upper_bound::<E>(watermark)
+            this.update_watermarks_upper_bound(tables, watermark)
         })
         .await
     }

@@ -22,10 +22,10 @@ use crate::{
     filter,
     raw_query::RawQuery,
     types::{
-        available_range::AvailableRange,
         base64::Base64,
         cursor::{Page, Target},
         iota_address::IotaAddress,
+        ledger_view::{LedgerView, LedgerViewKind},
         move_object::MoveObject,
         move_value::MoveValue,
         object::{self, ActiveObject, Object, StoredBackwardObject},
@@ -188,7 +188,7 @@ impl DynamicField {
     /// `checkpoint_viewed-at` parameter.`
     pub(crate) async fn paginate(
         db: &Db,
-        page: Page<object::Cursor>,
+        mut page: Page<object::Cursor>,
         parent: IotaAddress,
         parent_version: Option<u64>,
         checkpoint_viewed_at: u64,
@@ -202,15 +202,18 @@ impl DynamicField {
 
         let max_available_range = db.max_available_range;
 
-        let Some((prev, next, results)) = db
+        let Some((checkpoint_viewed_at, (prev, next, results))) = db
             .execute_repeatable(move |conn| {
-                if !AvailableRange::is_checkpoint_in_backward_history_range(
-                    conn,
-                    checkpoint_viewed_at,
-                    max_available_range,
-                )? {
+                let ledger_view = LedgerView::resolve(conn, max_available_range)?;
+                let Some(checkpoint_viewed_at) =
+                    ledger_view.resolve_checkpoint(checkpoint_viewed_at)
+                else {
                     return Ok::<_, diesel::result::Error>(None);
                 };
+
+                if ledger_view.kind == LedgerViewKind::Live {
+                    page.set_live_view(checkpoint_viewed_at);
+                }
 
                 let query = match parent_version {
                     Some(pv) => dynamic_fields::query(parent, pv, &page),
@@ -219,11 +222,14 @@ impl DynamicField {
                     }
                 };
 
-                Ok(Some(page.paginate_raw_query::<StoredBackwardObject>(
-                    conn,
+                Ok(Some((
                     checkpoint_viewed_at,
-                    query,
-                )?))
+                    page.paginate_raw_query::<StoredBackwardObject>(
+                        conn,
+                        checkpoint_viewed_at,
+                        query,
+                    )?,
+                )))
             })
             .await?
         else {
