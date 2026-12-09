@@ -1,0 +1,67 @@
+---
+description: 'How the ClaimAccount transaction turns the address of a key into a SmartAccount at the same address, why each address can be claimed once, and what changes for the address afterwards.'
+tags:
+  - explanation
+  - move-sc
+  - move-vm
+  - account-abstraction
+  - transaction
+---
+
+# Claiming an Address with ClaimAccount
+
+import SmartAccountAvailability from '../../../../_snippets/developer/move/smart-account.mdx';
+
+<SmartAccountAvailability />
+
+`ClaimAccount` is a transaction kind that turns the address a public key derives into a [`SmartAccount`](./overview.mdx) at that same address. The account gets the built-in authenticator with the claimed key attached, so the same key keeps signing for the address. Everything the address owns stays where it is: the account's address is the address that owned it.
+
+Claiming is how an existing user moves to a `SmartAccount` without moving assets or telling anyone a new address. It is also the only way to get a `SmartAccount` with a MultiSig key, since a MultiSig committee cannot sign a [key proof](./key-proof.mdx).
+
+## The Life of a Claim
+
+```mermaid
+sequenceDiagram
+    participant K as Key holder (sender)
+    participant S as Sponsor (optional)
+    participant N as Network
+    K->>N: ClaimAccount { public key }, signed with the claimed key
+    opt Sponsored claim
+        S->>N: Plain signature of the gas owner
+    end
+    Note over N: Checked from the transaction's bytes:<br/>the key derives the sender's address,<br/>the budget covers the most a claim can cost,<br/>every signature is a plain signature
+    Note over N: Consensus orders the claim:<br/>the first claim of the address wins
+    N-->>K: SmartAccount created at the address<br/>(PublicKeyAttached, MutableAccountCreated)
+    K->>N: Transaction with a MoveAuthenticator<br/>(the same key's signature)
+    N-->>K: Executed once the claim is a few commits old
+    K->>N: Transaction with a plain signature, or a second claim
+    N-->>K: Refused: PlainSignatureForExplicitAccount, AccountAlreadyExplicit
+```
+
+## What the Network Accepts as a Claim
+
+A claim carries one thing: the public key, as its scheme flag and raw bytes. It has no commands, so no Move code of your own runs in it. The node runs it as a call that builds the key with `public_key::create` and passes it to a private framework function, which checks that the key derives the sender's address and creates the account with its two dynamic fields. Only the node can call that function, and only for a transaction signed by the key that derives the address, so no package can create an account at someone else's address.
+
+The network checks a claim from its bytes alone before signing it, so a claim that is accepted cannot run out of gas when it runs. That is why the gas budget has a floor: it must cover the most a claim can cost, computed from the transaction's gas price, four protocol parameters and the length of the key (see the [reference](../../references/smart-account.mdx#claimaccount-transaction)). A claim with a lower budget is refused, not executed and charged.
+
+Every signature on a claim is a plain signature: the sender's, made with the claimed key, and the gas owner's if a sponsor pays. This decides who can pay for a claim:
+
+- **The address itself**, when it already holds coins.
+- **A sponsor**, which is how a service can claim addresses for its users. Since a claimed address can no longer sign plainly, the sponsor must be an address that was never claimed. A `SmartAccount` cannot sponsor a claim; it can send coins to the address instead, so that the claim pays for itself.
+
+Claims are accepted only where the network enables them. On Mainnet a `ClaimAccount` transaction is refused before it is signed, with an error saying that claim account transactions are not enabled on this network.
+
+## Each Address Is Claimed Once
+
+Claims are ordered by consensus, and the network keeps at most one claim of each address: the first one kept wins, and the address is claimed from then on. The two errors a claim can meet here tell a client where it stands:
+
+- **`AccountAlreadyExplicit`**: the address is already an account. This is what a later claim of the same address gets, including a claim sent again after the first one succeeded, or one that comes later in the same epoch while the first one is still being processed. The error names the address as **explicit**, the network's word for an address that is an account object.
+- **`AccountClaimPending`**: a validator still has another claim of the same address in flight. The error names that pending transaction, whose outcome decides whether the address is claimed.
+
+## What Changes for the Address After the Claim
+
+A claim cannot be undone. From the moment the network orders it, the address authenticates as a `SmartAccount`:
+
+- **The signature format changes.** The network refuses a plain signature for the address, as sender or as sponsor, with `PlainSignatureForExplicitAccount`. Transactions from the address carry the account's `MoveAuthenticator`, whose argument is the same key's signature over the transaction. A wallet or signing service needs to know whether an address is claimed to know which format to send (see [Read a SmartAccount](../../how-tos/smart-account/read-smart-account.mdx)).
+- **The first transactions take a little longer.** The network checks the account's `MoveAuthenticator` against the account as it was a few commits earlier. A transaction sent right after the claim is ordered again until the claim is that old, then executed: the client sees a short delay, with no error and no need to send the transaction again. A client that reads the account to build the `MoveAuthenticator`, as the SDK builder does, must wait until its node has the claim, for example by waiting for the claim's checkpoint.
+- **The account can still change how it authenticates**, as any `SmartAccount` can. It can [replace its key](../../how-tos/smart-account/rotate-public-key.mdx), after which the key that derived the address no longer signs for it, or [switch to a custom authenticator](../../how-tos/smart-account/switch-authenticator.mdx). The address stays the same in both cases.

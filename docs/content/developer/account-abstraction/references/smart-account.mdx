@@ -1,0 +1,215 @@
+---
+description: 'Formats, rules, errors, events and APIs of SmartAccount, the built-in authenticator, the key proof and the ClaimAccount transaction.'
+tags:
+  - reference
+  - move-sc
+  - move-vm
+  - account-abstraction
+  - rpc
+---
+
+# SmartAccount Reference
+
+import SmartAccountAvailability from '../../../_snippets/developer/move/smart-account.mdx';
+
+<SmartAccountAvailability />
+
+This page lists the formats, rules, errors, events and APIs of [`SmartAccount`](../explanations/smart-account/overview.mdx). The Move functions themselves are documented in the framework reference.
+
+## Move Modules
+
+| Module | Contents |
+| --- | --- |
+| [`iota::smart_account`](../../references/framework/devnet/iota/smart_account.mdx) | The `SmartAccount` type, `builder_v1` for a custom authenticator, `build_v1`, account fields, `rotate_auth_function_ref_v1` |
+| [`iota::smart_account_builtin_authenticator`](../../references/framework/devnet/iota/smart_account_builtin_authenticator.mdx) | `builder_v1` with a public key and its key proof, `rotate_public_key`, `rotate_to_builtin_authenticator_v1`, `rotate_to_custom_authenticator_v1`, `borrow_public_key` |
+| [`iota::builtin_authenticator_functions`](../../references/framework/devnet/iota/builtin_authenticator_functions.mdx) | The built-in authenticator, `builtin_authenticator_function_ref_v1`, the public key field and its events |
+| [`iota::public_key`](../../references/framework/devnet/iota/public_key.mdx) | The `PublicKey` type, `create`, `from_prefixed_bytes`, `to_iota_address` |
+| [`iota::signature_scheme`](../../references/framework/devnet/iota/signature_scheme.mdx) | The `SignatureScheme` type and its constructors |
+| [`iota::claim`](../../references/framework/devnet/iota/claim.mdx) | The address claim that `ClaimAccount` runs |
+
+The links point to the Devnet framework reference: the Mainnet one does not have these modules yet.
+
+## Public Key
+
+A `PublicKey` holds a scheme flag and the raw key bytes, without the flag.
+
+| Scheme | Flag | Raw bytes | Address |
+| --- | --- | --- | --- |
+| Ed25519 | `0x00` | 32 bytes | `blake2b256(raw)` |
+| Secp256k1 | `0x01` | 33 bytes, compressed | `blake2b256(0x01 ‖ raw)` |
+| Secp256r1 | `0x02` | 33 bytes, compressed | `blake2b256(0x02 ‖ raw)` |
+| MultiSig | `0x03` | BCS-encoded committee | `blake2b256(0x03 ‖ threshold as u16 little endian ‖ members)`, each Ed25519 member as `raw ‖ weight` and each other member as `flag ‖ raw ‖ weight` |
+| Passkey | `0x06` | 33 bytes, compressed | `blake2b256(0x06 ‖ raw)` |
+
+`public_key::create(scheme, raw_bytes)` and `public_key::from_prefixed_bytes(flag ‖ raw_bytes)` abort unless:
+
+- the scheme is one of the five above;
+- the raw bytes are a valid point on the scheme's curve, which also rejects a wrong length;
+- for MultiSig: the committee decodes, it has 1 to 10 members, no member is listed twice, every weight is above 0, the threshold is above 0 and at most the total weight, and it has no Ed25519 member next to members of other schemes. Member keys are not checked against their curves.
+
+## Key ID
+
+The lookup of accounts by key over JSON-RPC and GraphQL takes a key ID:
+
+```text
+key_id = blake2b256(flag ‖ raw_bytes)
+```
+
+encoded in Base58. For a MultiSig key the raw bytes are the BCS-encoded committee. For Secp256k1, Secp256r1 and passkey keys the key ID equals the key's address; for Ed25519 and MultiSig keys it differs. The gRPC lookup takes the key itself.
+
+## Key Proof Message
+
+The key holder signs, as an IOTA personal message, the UTF-8 bytes of this text, as written by `iota_sdk_types::key_proof::key_proof_message_v1` (Rust SDK, `unstable` feature):
+
+```text
+check: 0x2::smart_account_builtin_authenticator::verify_key_proof
+network: <chain identifier>
+account: <account>
+new account: <true or false>
+nonce: <nonce>
+valid until epoch: <epoch>
+```
+
+| Line | Value |
+| --- | --- |
+| `check` | Fixed. |
+| `network` | The 32-byte chain identifier, the digest of the genesis checkpoint, as 64 lowercase hex digits. Over gRPC every response carries it (`ResponseExt::chain_id` in the Rust SDK). The JSON-RPC method `iota_getChainIdentifier` returns only its first 4 bytes. |
+| `account` | For `builder_v1`: the transaction's sender. Otherwise: the account's address. `0x` and 64 lowercase hex digits. |
+| `new account` | `true` for `builder_v1`, `false` for `rotate_public_key` and `rotate_to_builtin_authenticator_v1`. |
+| `nonce` | The transaction's nonce as 64 lowercase hex digits: `blake2b256(0x00 ‖ BCS of the first gas coin's object reference)`, the reference as the transaction lists it. `Transaction::nonce()` in the Rust SDK computes it. |
+| `valid until epoch` | The last epoch in which the proof is accepted, in decimal. |
+
+Lines are separated by one line feed, with none at the end. The signature is passed in the flag-prefixed format of its scheme, as for a plain signature: Ed25519, Secp256k1, Secp256r1 or passkey. MultiSig keys cannot sign a key proof.
+
+## Built-in Authenticator Argument
+
+A transaction sent by a `SmartAccount` with the built-in authenticator carries a `MoveAuthenticator` with:
+
+- `object_to_authenticate`: the account, as a shared object at its initial shared version, not mutable;
+- no type arguments;
+- one call argument: a pure `vector<u8>` holding the key's signature over the transaction, in the flag-prefixed format of the attached key's scheme.
+
+The signature is the one the key would make for a plain transaction: over `IntentMessage(Intent::iota_transaction(), TransactionData)`.
+
+| Scheme | Signature bytes |
+| --- | --- |
+| Ed25519 | `0x00 ‖ signature (64) ‖ public key (32)`, 97 bytes |
+| Secp256k1 | `0x01 ‖ signature (64) ‖ public key (33)`, 98 bytes |
+| Secp256r1 | `0x02 ‖ signature (64) ‖ public key (33)`, 98 bytes |
+| MultiSig | `0x03 ‖ MultiSig signature`: the member signatures, the bitmap of the members who signed and the committee |
+| Passkey | `0x06 ‖ passkey authenticator`: authenticator data, client data JSON and the Secp256r1 signature; the challenge in the client data is `blake2b256` of the intent message |
+
+Secp256k1 and Secp256r1 signatures are compact (r, s) signatures, and their keys are compressed.
+
+## ClaimAccount Transaction
+
+The transaction kind `TransactionKind::ClaimAccount(ClaimAccountTransaction)` of the Rust SDK types (`unstable` feature) holds:
+
+| Field | Value |
+| --- | --- |
+| `kind` | `AccountClaimKind::SmartAccount(SmartAccountClaim)` |
+| `SmartAccountClaim::public_key_scheme` | The scheme flag of the key: `0x00`, `0x01`, `0x02`, `0x03` or `0x06` |
+| `SmartAccountClaim::public_key_raw_bytes` | The raw key bytes; the BCS-encoded committee for MultiSig |
+
+`SmartAccountClaim::new(&public_key)` and `SmartAccountClaim::new_multisig(&committee)` build the claim. The network accepts the transaction only if:
+
+- the network enables claims;
+- the key is valid for its scheme and derives the transaction's sender;
+- it has a gas payment, and its gas budget is at least
+  `claim_account_max_computation_units × gas price + (claim_account_storage_bytes_bound + raw key length) × obj_data_cost_refundable × storage_gas_price`,
+  where the gas price is the transaction's own and the other four values are protocol parameters of the current epoch;
+- every signature is a plain signature: the sender's, and the sponsor's if the gas owner is another address;
+- the address was not claimed before.
+
+The claim creates a shared `SmartAccount` whose object ID is the sender's address, and two dynamic field objects: the authenticator and the public key.
+
+## Errors
+
+Errors the network returns before a transaction runs:
+
+| Error | Message | Cause |
+| --- | --- | --- |
+| `AccountAlreadyExplicit` | Account `<address>` is already explicit: the address has been claimed, or another claim of it was accepted earlier in this epoch | A claim of an address that is already claimed. |
+| `PlainSignatureForExplicitAccount` | Account `<address>` is explicit, so it must sign with a MoveAuthenticator, not a plain signature | A plain signature for a claimed address, as sender or sponsor. |
+| `AccountClaimPending` | Account `<address>` has another claim pending on this validator: `<digest>` | A validator has another claim of the address in flight, the one named in the message. |
+| `Unsupported` | claim account transactions are not enabled on this network | A claim on a network that does not enable claims. |
+| `IncorrectUserSignature` | claimed public key derives `<address>` but the sender is `<address>` | The claimed key does not derive the sender. |
+| `GasBudgetTooLow` | Gas budget: `<budget>` is lower than min: `<minimum>` | A claim below its minimum budget. |
+
+A transaction whose built-in authenticator refuses the signature is rejected with a Move authentication failure that names `builtin_authenticator_functions::builtin_authenticator_v1`.
+
+Move aborts, by module:
+
+| Module | Code | Constant | Cause |
+| --- | --- | --- | --- |
+| `smart_account` | 0 | `ETransactionSenderIsNotTheSmartAccount` | A function that changes the account was called by another sender. |
+| `smart_account` | 1 | `ESmartAccountsNotEnabled` | The network does not enable `SmartAccount` creation. |
+| `smart_account_builtin_authenticator` | 0 | `EBuiltinAuthenticatorAlreadySet` | `rotate_to_builtin_authenticator_v1` on an account that already uses it; use `rotate_public_key`. |
+| `smart_account_builtin_authenticator` | 1 | `EBuiltinAuthenticatorNotSet` | `rotate_public_key` or `rotate_to_custom_authenticator_v1` on an account with a custom authenticator. |
+| `smart_account_builtin_authenticator` | 2 | `EAuthenticatorIsBuiltin` | `rotate_to_custom_authenticator_v1` with the built-in authenticator. |
+| `smart_account_builtin_authenticator` | 3 | `EKeyProofExpired` | The current epoch is after the proof's `valid until epoch`. |
+| `smart_account_builtin_authenticator` | 4 | `EInvalidKeyProof` | The key proof is not the key's signature over the expected text. |
+| `builtin_authenticator_functions` | 0 | `EBuiltinAuthenticatorsNotEnabled` | The network does not enable the built-in authenticator. |
+| `builtin_authenticator_functions` | 10 | `EPublicKeyMissing` | No public key attached. |
+| `builtin_authenticator_functions` | 11 | `EPublicKeyAlreadyAttached` | A public key is already attached. |
+| `builtin_authenticator_functions` | 20 | `EInvalidSignature` | The authenticator's argument is not a valid signature by the attached key. |
+| `builtin_authenticator_functions` | 30 | `EBuiltinAuthenticatorWithoutPublicKey` | The built-in authenticator would be set without a key. |
+| `builtin_authenticator_functions` | 31 | `EPublicKeyWithoutBuiltinAuthenticator` | A custom authenticator would be set while a key is attached. |
+| `public_key` | 0 | `EPublicKeyBytesEmpty` | Empty key bytes. |
+| `public_key` | 2 | `EInvalidPublicKeyBytes` | The bytes are not a valid key for the scheme. |
+| `signature_scheme` | 0 | `EUnknownScheme` | Unknown scheme flag, for example in `public_key::from_prefixed_bytes`. |
+
+## Events
+
+| Event | Fields | Emitted by |
+| --- | --- | --- |
+| `0x2::builtin_authenticator_functions::PublicKeyAttached` | `account_id: ID`, `public_key: PublicKey` | Account creation with a key, a claim, `rotate_to_builtin_authenticator_v1` |
+| `0x2::builtin_authenticator_functions::PublicKeyRotated` | `account_id: ID`, `from: PublicKey`, `to: PublicKey` | `rotate_public_key` |
+| `0x2::builtin_authenticator_functions::PublicKeyDetached` | `account_id: ID`, `public_key: PublicKey` | `rotate_to_custom_authenticator_v1` |
+| `0x2::account::MutableAccountCreated<0x2::smart_account::SmartAccount>` | `account_id: ID`, `authenticator` | Every account creation and claim |
+| `0x2::account::AuthenticatorFunctionRefV1Rotated<0x2::smart_account::SmartAccount>` | `account_id: ID`, `from`, `to` | Every switch of authenticator |
+
+## Dynamic Fields of a SmartAccount
+
+The `SmartAccount` object has only its `id`. Its state is in dynamic fields of the account:
+
+| Field name type | Value type | Present |
+| --- | --- | --- |
+| `0x2::account::AuthenticatorFunctionRefV1Key` | `0x2::authenticator_function::AuthenticatorFunctionRefV1<0x2::smart_account::SmartAccount>` | Always |
+| `0x2::builtin_authenticator_functions::PublicKeyFieldName` | `0x2::public_key::PublicKey` | While the built-in authenticator is set |
+
+Both name types are empty structs. Fields added with `smart_account::add_field` are dynamic fields of the account as well.
+
+## Lookup APIs
+
+| API | Method | Input | Returns | Served by |
+| --- | --- | --- | --- | --- |
+| gRPC | `StateService.ListSmartAccountsByKey` | Scheme flag and raw key bytes, page size and token | The account objects | Full nodes with gRPC enabled |
+| JSON-RPC | `iotax_getSmartAccounts` | Key ID, cursor, limit | A page of account IDs | Full nodes and the indexer |
+| GraphQL | `smartAccounts(filter: { keyId })` | Key ID | A connection of account objects | GraphQL service with its indexer |
+
+The index behind each API follows the chain as checkpoints are processed: a new, rotated or detached key shows up there about one checkpoint later. Only `SmartAccount`s are indexed. A MultiSig account is found by its whole committee, not by one member's key.
+
+## Protocol Feature Flags and Parameters
+
+| Name | Meaning |
+| --- | --- |
+| `enable_smart_accounts` | `SmartAccount` creation and claims create accounts. |
+| `enable_builtin_move_authenticators` | The built-in authenticator runs. |
+| `enable_claim_account_transaction` | `ClaimAccount` transactions are accepted. |
+| `reject_plain_signatures_for_explicit_accounts` | Plain signatures for claimed addresses are refused. |
+| `max_auth_gas` | The most gas, in NANOS, that authentication may use. |
+| `claim_account_max_computation_units`, `claim_account_storage_bytes_bound` | Bounds that set the minimum gas budget of a claim. |
+
+## SDK Support
+
+| Step | Rust SDK (`iota-sdk-*` crates) | TypeScript SDK |
+| --- | --- | --- |
+| Key proof text | `iota_sdk_types::key_proof::key_proof_message_v1` and `Transaction::nonce` | Not available |
+| Signing the key proof | `IotaSigner::sign_personal_message` | `signPersonalMessage` of a key pair |
+| Built-in authenticator argument | No helper: sign with `IotaSigner::sign_transaction` and pass the signature bytes as the one argument of a `MoveAuthenticatorBuilder` | No helper; `MoveSigner` takes a `MoveAuthenticator` built by hand |
+| `ClaimAccount` | Types only (`ClaimAccountTransaction`, `SmartAccountClaim`); no transaction builder support and no function for the minimum budget | Not available |
+| Accounts of a key | gRPC: `GrpcClient::smart_accounts_by_key`, `smart_account_ids_by_key`, `smart_accounts_by_multisig_committee`, `smart_account_ids_by_multisig_committee`; no function for the key ID | Not available |
+| Reading the account and events | `iota_sdk_move_types::iota_framework` types: `SmartAccount`, `PublicKey`, `PublicKeyAttached`, `PublicKeyRotated`, `PublicKeyDetached`, `is_builtin_authenticator_function_ref` | Not available |
+
+The how-tos show how to cover each missing step with the parts that exist.

@@ -1,0 +1,89 @@
+---
+description: 'How to switch a SmartAccount from the built-in authenticator to a custom authenticator of your own package and back, with the Rust SDK.'
+tags:
+  - how-to
+  - move-sc
+  - move-vm
+  - account-abstraction
+  - rust-sdk
+---
+
+# Switch a SmartAccount Between the Built-in and a Custom Authenticator
+
+import SmartAccountAvailability from '../../../../_snippets/developer/move/smart-account.mdx';
+import SmartAccountExamples from '../../../../_snippets/developer/move/smart-account-examples.mdx';
+
+<SmartAccountAvailability />
+
+This how-to demonstrates how to switch a [`SmartAccount`](../../explanations/smart-account/overview.mdx) from the built-in authenticator to a custom authenticator, an `#[authenticator]` function of your own package, and back. The account keeps its address throughout.
+
+The built-in authenticator and the account's public key go together, so the two switches go through [`smart_account_builtin_authenticator`](../../../references/framework/devnet/iota/smart_account_builtin_authenticator.mdx), which attaches or detaches the key with the switch:
+
+- [`rotate_to_custom_authenticator_v1`](../../../references/framework/devnet/iota/smart_account_builtin_authenticator.mdx#iota_smart_account_builtin_authenticator_rotate_to_custom_authenticator_v1) detaches the key and sets the custom authenticator. It needs no key proof.
+- [`rotate_to_builtin_authenticator_v1`](../../../references/framework/devnet/iota/smart_account_builtin_authenticator.mdx#iota_smart_account_builtin_authenticator_rotate_to_builtin_authenticator_v1) attaches a key, with its holder's [key proof](../../explanations/smart-account/key-proof.mdx), and sets the built-in authenticator.
+
+To move from one custom authenticator to another, use [`smart_account::rotate_auth_function_ref_v1`](../../../references/framework/devnet/iota/smart_account.mdx#iota_smart_account_rotate_auth_function_ref_v1) instead.
+
+<SmartAccountExamples />
+
+## Example Code
+
+1. Write the custom authenticator. This one checks an Ed25519 signature over the transaction digest against a key that it keeps in an account field of its own: the field of the built-in authenticator's key can only be changed by `smart_account_builtin_authenticator`. Publish the package.
+
+```move file=<rootDir>/examples/move/abstract_iota_accounts/smart_account_custom_authenticator/sources/ed25519_authenticator.move#L27-L60
+```
+
+```move file=<rootDir>/examples/move/abstract_iota_accounts/smart_account_custom_authenticator/sources/ed25519_authenticator.move#L69-L82
+```
+
+2. Switch to the custom authenticator in one transaction sent by the account: store the custom authenticator's key, create the `AuthenticatorFunctionRefV1<SmartAccount>` from the package's metadata object, and call `rotate_to_custom_authenticator_v1`. The account's current key authenticates this transaction through the built-in authenticator.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/switch_authenticator.rs#L37-L76
+```
+
+3. From now on the account sends with the custom authenticator: its `MoveAuthenticator` carries the arguments that the custom function takes, here the Ed25519 signature over the transaction digest.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/switch_authenticator.rs#L140-L156
+```
+
+4. Switch back with `rotate_to_builtin_authenticator_v1`, which takes the key for the built-in authenticator and its holder's key proof for this existing account. The custom authenticator authenticates this transaction. The example also removes the custom authenticator's key field, which is no longer needed, after the switch: `remove_public_key` aborts while the account still uses the custom authenticator, which could then authenticate nothing, not even the switch back.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/switch_authenticator.rs#L78-L122
+```
+
+:::caution
+
+A custom authenticator decides alone who controls the account. Before switching, follow the [Account Abstraction security practices](../security/tx-data-cryptographic-protection.mdx): the custom authenticator must check a signature over the whole transaction, as this one does with the transaction digest.
+
+:::
+
+## Expected Behavior
+
+- The switch to the custom authenticator emits `PublicKeyDetached` and `AuthenticatorFunctionRefV1Rotated`, and nodes no longer return the account among the [accounts of its former key](./find-accounts-by-key.mdx).
+- The switch back emits `PublicKeyAttached` and `AuthenticatorFunctionRefV1Rotated`, and the account's key signs for it again.
+- `rotate_to_builtin_authenticator_v1` aborts with `EBuiltinAuthenticatorAlreadySet` on an account that already uses the built-in authenticator; use [`rotate_public_key`](./rotate-public-key.mdx) there.
+
+## Full Example Code
+
+The example's name is `smart-account-switch-authenticator`.
+
+<Tabs groupId="file" queryString>
+<TabItem value="example" label="switch_authenticator.rs">
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/switch_authenticator.rs
+```
+
+</TabItem>
+<TabItem value="move" label="ed25519_authenticator.move">
+
+```move file=<rootDir>/examples/move/abstract_iota_accounts/smart_account_custom_authenticator/sources/ed25519_authenticator.move
+```
+
+</TabItem>
+<TabItem value="shared" label="smart_account.rs (shared steps)">
+
+```rust file=<rootDir>/docs/examples/rust/src/smart_account.rs
+```
+
+</TabItem>
+</Tabs>
