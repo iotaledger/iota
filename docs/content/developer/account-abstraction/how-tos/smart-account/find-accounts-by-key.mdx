@@ -1,0 +1,137 @@
+---
+description: 'How to find the SmartAccounts a public key is attached to, over gRPC, JSON-RPC and GraphQL.'
+tags:
+  - how-to
+  - account-abstraction
+  - rust-sdk
+  - rpc
+  - grpc
+---
+
+# Find the SmartAccounts of a Public Key
+
+import SmartAccountAvailability from '../../../../_snippets/developer/move/smart-account.mdx';
+import SmartAccountExamples from '../../../../_snippets/developer/move/smart-account-examples.mdx';
+
+<SmartAccountAvailability />
+
+This how-to demonstrates how to find the [`SmartAccount`](../../explanations/smart-account/overview.mdx)s that a public key is attached to, for example when a wallet restores a key and needs the accounts the key controls. The address of a `SmartAccount` created with `builder_v1` is not derived from its key, so a wallet cannot compute it: it asks a node, which keeps an index from each key to its accounts.
+
+The index lists the accounts the key is attached to now. It follows the chain as the node processes checkpoints, so an account shows up, or disappears after a key change, about one checkpoint after the transaction. The results are account IDs or account objects, depending on the call: read each account to see what it holds, as in [Read a SmartAccount](./read-smart-account.mdx).
+
+<SmartAccountExamples />
+
+## Find the Accounts over gRPC
+
+The gRPC method `StateService.ListSmartAccountsByKey` takes the key itself. The Rust SDK wraps it as `GrpcClient::smart_account_ids_by_key`, which returns the account IDs, and `smart_accounts_by_key`, which returns the account objects. Both page through the results.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/find_by_key.rs#L33-L49
+```
+
+For an account with a MultiSig key, use `smart_account_ids_by_multisig_committee` with the whole committee: the index is keyed on the committee, so one member's key does not find the account.
+
+## Compute the Key ID
+
+JSON-RPC and GraphQL take a **key ID** instead of the key: `blake2b256(flag ‖ raw key bytes)`, in Base58. For a MultiSig key the raw bytes are the BCS-encoded committee.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/find_by_key.rs#L83-L90
+```
+
+## Find the Accounts over JSON-RPC
+
+1. Call `iotax_getSmartAccounts` with the key ID, an optional cursor and an optional page size. Full nodes and the indexer serve it.
+
+```sh
+curl --location --request POST 'https://api.devnet.iota.cafe' \
+--header 'Content-Type: application/json' \
+--data-raw '{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "iotax_getSmartAccounts",
+  "params": ["<KEY-ID>", null, 50]
+}'
+```
+
+2. Read the account IDs from `data`. If `hasNextPage` is `true`, call again with `nextCursor` as the cursor.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "data": ["<ACCOUNT-ID>"],
+    "nextCursor": "<ACCOUNT-ID>",
+    "hasNextPage": false
+  }
+}
+```
+
+The example makes the same call:
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/find_by_key.rs#L92-L112
+```
+
+## Find the Accounts over GraphQL
+
+The `smartAccounts` query takes the key ID in its filter and returns the account objects, with the usual connection paging.
+
+```graphql
+{
+  smartAccounts(first: 50, filter: { keyId: "<KEY-ID>" }) {
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+    nodes {
+      address
+      version
+    }
+  }
+}
+```
+
+```json
+{
+  "data": {
+    "smartAccounts": {
+      "pageInfo": {
+        "hasNextPage": false,
+        "endCursor": "<CURSOR>"
+      },
+      "nodes": [
+        {
+          "address": "<ACCOUNT-ID>",
+          "version": 3
+        }
+      ]
+    }
+  }
+}
+```
+
+The GraphQL service reads the index from its indexer. On a local network, it runs when the network is started with `--with-graphql` (see [Local Network](/developer/getting-started/local-network.mdx)); the example then queries it if `GRAPHQL_URL` is set.
+
+## Expected Behavior
+
+- Each API returns the account for the key it was created or rotated with, and stops returning it after the key is replaced or detached.
+- A key that is attached to no account returns an empty list, not an error.
+- The index lists `SmartAccount`s only, and only keys attached by `SmartAccount`'s own functions, which require the key holder's approval.
+
+## Full Example Code
+
+The example's name is `smart-account-find-by-key`.
+
+<Tabs groupId="file" queryString>
+<TabItem value="example" label="find_by_key.rs">
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/find_by_key.rs
+```
+
+</TabItem>
+<TabItem value="shared" label="smart_account.rs (shared steps)">
+
+```rust file=<rootDir>/docs/examples/rust/src/smart_account.rs
+```
+
+</TabItem>
+</Tabs>

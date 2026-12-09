@@ -183,6 +183,7 @@ const developer = [
                 label: 'Account Abstraction',
                 items: [
                     'developer/tutorials/account-abstraction/basic-authentication-flow',
+                    'developer/tutorials/account-abstraction/create-and-use-a-smart-account',
                 ],
             },
             {
@@ -625,6 +626,15 @@ const developer = [
                     'developer/account-abstraction/explanations/introduction',
                     'developer/account-abstraction/explanations/components',
                     'developer/account-abstraction/explanations/design-principles',
+                    {
+                        type: 'category',
+                        label: 'SmartAccount',
+                        items: [
+                            'developer/account-abstraction/explanations/smart-account/overview',
+                            'developer/account-abstraction/explanations/smart-account/key-proof',
+                            'developer/account-abstraction/explanations/smart-account/claim-account',
+                        ],
+                    },
                 ],
             },
             {
@@ -671,6 +681,25 @@ const developer = [
                     },
                     {
                         type: 'category',
+                        label: 'SmartAccount',
+                        link: {
+                            type: 'generated-index',
+                            slug: 'developer/account-abstraction/how-tos/smart-account',
+                        },
+                        description: 'How to create, use and find SmartAccounts, the account type of the IOTA framework.',
+                        items: [
+                            'developer/account-abstraction/how-tos/smart-account/create-smart-account',
+                            'developer/account-abstraction/how-tos/smart-account/send-transaction',
+                            'developer/account-abstraction/how-tos/smart-account/rotate-public-key',
+                            'developer/account-abstraction/how-tos/smart-account/switch-authenticator',
+                            'developer/account-abstraction/how-tos/smart-account/claim-address',
+                            'developer/account-abstraction/how-tos/smart-account/find-accounts-by-key',
+                            'developer/account-abstraction/how-tos/smart-account/read-smart-account',
+                            'developer/account-abstraction/how-tos/smart-account/set-gas-budget',
+                        ],
+                    },
+                    {
+                        type: 'category',
                         label: 'Authentication Security Best Practices',
                         link: {
                             type: 'generated-index',
@@ -684,6 +713,13 @@ const developer = [
                             'developer/account-abstraction/how-tos/security/shared-object-inputs',
                         ],
                     },
+                ],
+            },
+            {
+                type: 'category',
+                label: 'References',
+                items: [
+                    'developer/account-abstraction/references/smart-account',
                 ],
             },
         ],

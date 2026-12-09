@@ -1,0 +1,89 @@
+---
+description: 'How to set the gas budget of transactions sent by a SmartAccount, of transactions with a key proof, and of ClaimAccount transactions.'
+tags:
+  - how-to
+  - account-abstraction
+  - rust-sdk
+  - transaction
+---
+
+# Set the Gas Budget of a SmartAccount Transaction
+
+import SmartAccountAvailability from '../../../../_snippets/developer/move/smart-account.mdx';
+import SmartAccountExamples from '../../../../_snippets/developer/move/smart-account-examples.mdx';
+
+<SmartAccountAvailability />
+
+This how-to demonstrates how to set the gas budget of the three kinds of transactions around a [`SmartAccount`](../../explanations/smart-account/overview.mdx). Each needs care for its own reason:
+
+- **A transaction sent by the account.** A simulation of it runs the commands but no authenticator, so its estimate leaves out the gas of authentication, which the account pays from the same budget.
+- **A transaction with a key proof.** The proof names the gas coin, so the simulation must use that coin.
+- **A `ClaimAccount` transaction.** It has a minimum budget, computed from protocol parameters.
+
+<SmartAccountExamples />
+
+## Transactions Sent by a SmartAccount
+
+1. Build the transaction with a provisional budget and simulate it. The simulation does not run the account's authenticator: it neither checks the signature nor charges for it.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/gas_budget.rs#L51-L52
+```
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/gas_budget.rs#L219-L230
+```
+
+2. Add a margin to the simulated amount, since the state the transaction reads can change before it executes. Then add the most gas that authentication may use, the protocol parameter `max_auth_gas` of the current epoch, in NANOS. Authentication must fit in it, as for every abstract account, so the sum covers the transaction.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/gas_budget.rs#L53-L56
+```
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/gas_budget.rs#L177-L181
+```
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/gas_budget.rs#L240-L254
+```
+
+Do not use the simulated amount alone as the budget: authentication can move the computation cost to its next step.
+
+## Transactions with a Key Proof
+
+A key proof names the transaction's nonce, which comes from the first gas coin. Simulate with that coin: a simulation with another coin, or with none, reads another nonce, and the proof check fails in it. The budget is not part of the nonce, so the transaction can be rebuilt with the simulated budget and the same proof.
+
+When a plain address creates an account, no authenticator runs, so the budget is the simulated amount with its margin:
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/gas_budget.rs#L89-L111
+```
+
+When the account itself sends a transaction with a key proof, as when it [rotates its key](./rotate-public-key.mdx), simulate with the coin the proof names and add `max_auth_gas` as well:
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/gas_budget.rs#L161-L169
+```
+
+## ClaimAccount Transactions
+
+A claim's gas budget must be at least its minimum, computed from the transaction's gas price, four protocol parameters of the current epoch and the length of the claimed key. The node refuses a claim below it with `GasBudgetTooLow` and accepts any claim at or above it, which then cannot run out of gas. [Claim an Address with ClaimAccount](./claim-address.mdx) shows how to compute it.
+
+## Expected Behavior
+
+- A transaction sent by a `SmartAccount` with the budget computed above executes; the gas it uses is at most the simulated amount plus the gas of authentication.
+- A transaction with a key proof simulates successfully with the gas coin the proof names, and its budget can change after the key holder signed.
+- The example prints the simulated amount, the budget and the gas used for each of its three transactions; the gas used is at most the budget.
+
+## Full Example Code
+
+The example's name is `smart-account-gas-budget`.
+
+<Tabs groupId="file" queryString>
+<TabItem value="example" label="gas_budget.rs">
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/gas_budget.rs
+```
+
+</TabItem>
+<TabItem value="shared" label="smart_account.rs (shared steps)">
+
+```rust file=<rootDir>/docs/examples/rust/src/smart_account.rs
+```
+
+</TabItem>
+</Tabs>

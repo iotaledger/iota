@@ -1,0 +1,15 @@
+## Before You Begin
+
+The examples on this page are Rust programs built on the crates of the [IOTA Rust SDK](https://github.com/iotaledger/iota-rust-sdk): `iota-sdk-types` (with its `unstable`, `hash` and `serde` features), `iota-sdk-crypto`, `iota-sdk-transaction-builder`, `iota-sdk-grpc-client` and, to decode the account's Move objects and events, `iota-sdk-move-types`. They talk to a node over gRPC and run against a [local network](/developer/getting-started/local-network.mdx), which has `SmartAccount` enabled:
+
+```sh
+iota-localnet start --force-regenesis --with-faucet
+```
+
+`--with-faucet` also turns on the full node's gRPC API. The examples live in the [IOTA repository](https://github.com/iotaledger/iota) under `docs/examples/rust/smart_account/`; the steps they share are in `docs/examples/rust/src/smart_account.rs`. From a checkout, run one with:
+
+```sh
+cargo run --manifest-path docs/examples/rust/Cargo.toml --example <example-name>
+```
+
+Each how-to gives the name of its example under Full Example Code.

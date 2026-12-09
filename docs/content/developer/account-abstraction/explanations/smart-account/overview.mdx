@@ -1,0 +1,136 @@
+---
+description: 'What a SmartAccount is, how it relates to abstract accounts and to addresses derived from a key, and how its public key and built-in authenticator work together.'
+tags:
+  - explanation
+  - move-sc
+  - move-vm
+  - account-abstraction
+  - address
+---
+
+# SmartAccount
+
+import SmartAccountAvailability from '../../../../_snippets/developer/move/smart-account.mdx';
+
+<SmartAccountAvailability />
+
+A [`SmartAccount`](../../../references/framework/devnet/iota/smart_account.mdx#iota_smart_account_SmartAccount) is an account type that the IOTA framework itself defines. Like every [abstract account](../introduction.mdx), it is a shared object whose object ID is its address, and a Move authenticator function decides whether a transaction may use it as sender. Unlike the account types of the other Account Abstraction guides, it needs no package of your own: the framework provides the type, the functions that create and change it, and a **built-in authenticator** that checks the standard IOTA signature schemes against a public key stored in the account.
+
+This makes a `SmartAccount` the account type that wallets, explorers and signing services can support once, for every user: a key signs for it as it signs for the address derived from it, and the account keeps its address when the key changes.
+
+## Two Ways to Get a SmartAccount
+
+```mermaid
+flowchart LR
+    K["Address derived from a key<br/>(signs with plain signatures)"]
+    N["SmartAccount at a new address"]
+    C["SmartAccount at the key's address"]
+    K -- "ClaimAccount transaction<br/>(signed by the key)" --> C
+    P["Any address"] -- "builder_v1 + build_v1<br/>(with the key holder's key proof)" --> N
+    N -- "rotate the key, or switch<br/>to a custom authenticator" --> N
+    C -- "rotate the key, or switch<br/>to a custom authenticator" --> C
+```
+
+- **A new account.** [`smart_account_builtin_authenticator::builder_v1`](../../../references/framework/devnet/iota/smart_account_builtin_authenticator.mdx#iota_smart_account_builtin_authenticator_builder_v1) followed by [`smart_account::build_v1`](../../../references/framework/devnet/iota/smart_account.mdx#iota_smart_account_build_v1) creates a `SmartAccount` with a fresh object ID, so its address is new. Any address can send this transaction for any key, but only with the [key proof](./key-proof.mdx): a signature by the key that approves attaching it.
+- **An existing address.** A [`ClaimAccount`](./claim-account.mdx) transaction turns the address that a key derives into a `SmartAccount` at that same address. Coins and objects the address already owns stay where they are, and the same key keeps signing for it. The key signs the claim itself, so no key proof is needed.
+
+## How a SmartAccount Relates to Abstract Accounts
+
+A `SmartAccount` is an abstract account in the sense of [IIP-0009](https://github.com/iotaledger/IIPs/blob/main/iips/IIP-0009/IIP-0009.md) and uses the same machinery as the accounts in the [Account Abstraction components](../components.mdx):
+
+- the account object holds an `AuthenticatorFunctionRefV1<SmartAccount>` in a dynamic field, which names the authenticator function the protocol runs;
+- a transaction sent by the account carries a `MoveAuthenticator` instead of a plain signature;
+- the account can switch to another authenticator without changing its address.
+
+What the framework adds is a ready-made type with one particular authenticator. The built-in authenticator is the framework function `0x2::builtin_authenticator_functions::builtin_authenticator_v1`. It is not a published `#[authenticator]` function: an account refers to it through [`builtin_authenticator_function_ref_v1`](../../../references/framework/devnet/iota/builtin_authenticator_functions.mdx#iota_builtin_authenticator_functions_builtin_authenticator_function_ref_v1), and only the protocol calls it.
+
+A `SmartAccount` can also use a **custom authenticator**, an `#[authenticator]` function of your own package, as any abstract account does. It then behaves like the accounts of the [Account Abstraction how-tos](../../how-tos/authenticator/basic.mdx), and it can switch back to the built-in authenticator later.
+
+## How a SmartAccount Relates to Addresses Derived from a Key
+
+A `SmartAccount` with the built-in authenticator is controlled by a key, as an address derived from a key is, and the key signs in exactly the same way for both: same scheme, same flag-prefixed signature, over the same transaction data. What differs is where the signature goes and what the network checks it against.
+
+```mermaid
+flowchart TB
+    S["The key signs the transaction data<br/>(flag-prefixed signature)"]
+    subgraph derived["Address derived from the key"]
+        A1["Transaction signature:<br/>the plain signature"] --> A2["The network checks the signature<br/>and that the key derives the sender"]
+    end
+    subgraph smart["SmartAccount with the built-in authenticator"]
+        B1["Transaction signature: a MoveAuthenticator<br/>with the signature as its one argument"] --> B2["The protocol runs<br/>builtin_authenticator_v1"] --> B3["The signature is checked against<br/>the public key stored in the account"]
+    end
+    S --> A1
+    S --> B1
+```
+
+Because the account object, not the address, names the key, a `SmartAccount` can do what an address derived from a key cannot:
+
+| | Address derived from a key | `SmartAccount` with the built-in authenticator |
+| --- | --- | --- |
+| What a transaction carries | The key's plain signature | A `MoveAuthenticator` whose argument is the key's signature |
+| What the signature is checked against | The key that derives the sender's address | The public key stored in the account |
+| Replacing the key | Not possible: a new key means a new address | [Rotate the key](../../how-tos/smart-account/rotate-public-key.mdx); the address, its objects and its history stay |
+| Changing how it authenticates | Not possible | [Switch to a custom authenticator](../../how-tos/smart-account/switch-authenticator.mdx), for example to add rules of its own, and back |
+| How it comes into existence | It exists as soon as the key does | Created at a new address with a key proof, or by claiming an address derived from a key |
+
+The last row links the two: a [claim](./claim-account.mdx) gives an address derived from a key the properties of a `SmartAccount` without moving its assets. After the claim, the address accepts only its `MoveAuthenticator`, and a plain signature for it is refused, because the account, not the key alone, now decides how the address authenticates.
+
+## The Public Key and the Built-in Authenticator
+
+### What the Key Is
+
+The account's key is a [`public_key::PublicKey`](../../../references/framework/devnet/iota/public_key.mdx#iota_public_key_PublicKey): a signature scheme and the raw key bytes. The built-in authenticator accepts the five schemes an IOTA address can be derived from: Ed25519, Secp256k1, Secp256r1, MultiSig and passkey. A `PublicKey` is created only through [`public_key::create`](../../../references/framework/devnet/iota/public_key.mdx#iota_public_key_create) or `from_prefixed_bytes`, which reject a key that is not valid for its scheme, so every key on chain has one encoding: ECDSA keys, for example, are stored compressed. The checks and the address derivation of each scheme are listed in the [reference](../../references/smart-account.mdx#public-key).
+
+The key lives in a dynamic field of the account, next to the authenticator reference.
+
+### The Key and the Authenticator Change Together
+
+**An account has the built-in authenticator and a public key, or neither.** Every change of a `SmartAccount`'s authentication keeps it in one of these two states:
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    state "Built-in authenticator<br/>and a public key" as Builtin
+    state "Custom authenticator,<br/>no public key" as Custom
+    [*] --> Builtin: builder_v1 + build_v1 (key proof)
+    [*] --> Builtin: ClaimAccount (the key's own signature)
+    Builtin --> Builtin: rotate_public_key (new key's proof)
+    Builtin --> Custom: rotate_to_custom_authenticator_v1
+    Custom --> Builtin: rotate_to_builtin_authenticator_v1 (key proof)
+    Custom --> Custom: rotate_auth_function_ref_v1
+```
+
+Three rules hold on every path:
+
+- **No key without the built-in authenticator, and no built-in authenticator without a key.** `build_v1` and the rotation functions refuse any change that would leave one without the other.
+- **A key is attached only with its holder's approval.** Only [`smart_account_builtin_authenticator`](../../../references/framework/devnet/iota/smart_account_builtin_authenticator.mdx) attaches, replaces and detaches the key of a `SmartAccount`. Every path that attaches a key needs either a [key proof](./key-proof.mdx) signed by that key or, for a claim, the key's own signature on the transaction.
+- **Only the account changes itself.** Once created, an account changes only through its own transactions: every function that changes it requires the transaction sender to be the account.
+
+## Finding the Accounts of a Key
+
+The address of a `SmartAccount` is not derived from its key, so a wallet that restores a key cannot compute the accounts the key controls. Full nodes and the indexer keep an index from each key to the `SmartAccount`s it is attached to, and serve it over gRPC, JSON-RPC and GraphQL (see [Find the SmartAccounts of a Public Key](../../how-tos/smart-account/find-accounts-by-key.mdx)).
+
+```mermaid
+flowchart LR
+    W["A wallet restores a key"] --> Q["Lookup by key<br/>(gRPC: the key;<br/>JSON-RPC, GraphQL: its key ID)"]
+    Q --> I[("Key → SmartAccount index<br/>on full nodes and the indexer")]
+    I --> R["The SmartAccounts the key<br/>is attached to now"]
+    C["Checkpoints the node processes"] -. "keep it up to date" .-> I
+```
+
+What a result tells you:
+
+- **The key is attached to the account now, give or take a checkpoint.** The index follows the chain as the node processes checkpoints, so a result can lag a rotation or a switch by about a checkpoint.
+- **The key holder agreed to it.** A `SmartAccount` takes a key only with the key holder's approval, so a key does not end up on an account its holder did not agree to.
+- **Other account types are not in it.** The index lists `SmartAccount`s only. Other account types can store a `PublicKey` in the same field through the lower-level functions of `builtin_authenticator_functions`, which check no approval, and those accounts are not in the index.
+
+## Limits to Plan For
+
+| Limit | What it means |
+| --- | --- |
+| Simulation leaves authentication out | A dry run or simulation of a transaction sent by a `SmartAccount` runs no authenticator. Its gas estimate does not include authentication, and it succeeds even if the signature would be refused. See [Set the Gas Budget](../../how-tos/smart-account/set-gas-budget.mdx). |
+| Authentication has its own gas limit | The authenticator must fit in the `max_auth_gas` protocol parameter, as for every abstract account. Its cost is small, but computation is charged in steps, so it can move a transaction's cost to the next step. |
+| A MultiSig key comes only through a claim | A MultiSig committee cannot sign a key proof, so a `SmartAccount` with a MultiSig key is created only by claiming the committee's address. |
+| The old key can still cost gas for a short time | After a key change, a transaction signed with the previous key fails. With validator attestation, a lagging or faulty validator can still make the account pay its gas, for at most `attestation_freshness_window_commits` commits and not past the end of the epoch. |
+| A claim cannot be undone | Once an address is claimed, it stays a `SmartAccount`. See [Claiming an Address](./claim-account.mdx). |
+| A new account's first transactions take a little longer | The network checks a `MoveAuthenticator` against the account as it was a few commits earlier. A transaction sent right after the account was created or claimed is executed once the account is that old, with no error and no need to send it again. |
