@@ -3639,8 +3639,9 @@ async fn downloads_that_keep_failing_end_the_restore() {
 /// When the server throttles, the number of parallel downloads bounds the
 /// downloads that run at the server. The store throttles an object file
 /// download that would make more than two run at once. Of the first five
-/// downloads, two wait at the gate, and the other three are throttled, which
-/// lowers the number of parallel downloads from five to two. The throttled
+/// downloads, two wait at the gate, and the other three are throttled. The
+/// first throttled one lowers the number of parallel downloads from five to
+/// two. The throttled
 /// files wait for their next attempts, and the running and waiting files
 /// together reach the maximum of five, so no file starts until the gate opens.
 /// From then on, no more than two downloads run at once.
@@ -3649,7 +3650,7 @@ async fn after_throttled_downloads_no_more_downloads_run_at_once_than_the_reduce
     const NUM_PARALLEL_DOWNLOADS: usize = 5;
     const MAX_DOWNLOADS_AT_THE_SERVER: usize = 2;
     const REDUCED_LIMIT: usize = 2;
-    // The throttled files that lower the limit.
+    // The downloads that are throttled before the gate opens.
     const NUM_THROTTLED_FILES: usize = NUM_PARALLEL_DOWNLOADS - MAX_DOWNLOADS_AT_THE_SERVER;
     let log_dir = iota_common::tempdir();
     let log_path = log_dir.path().join("log");

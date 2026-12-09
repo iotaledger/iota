@@ -47,7 +47,7 @@ use crate::download_queue::{
 /// them, before it gives up, unless the caller sets another timeout. A failed
 /// download is tried at least twice, unless the file is missing or access is
 /// denied.
-pub const DEFAULT_DOWNLOAD_RETRY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+pub const DEFAULT_DOWNLOAD_RETRY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// The `tracing` target every status line is logged under, so that a caller
 /// which otherwise silences its logs can keep them.
@@ -1197,14 +1197,12 @@ mod tests {
         let progress =
             DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 2, Some(10));
         let mut parallel_downloads = parallel_downloads(2);
-        for name in ["x", "y"] {
-            parallel_downloads.record_failure(
-                &Path::from(name),
-                DownloadFailure::Throttled,
-                0,
-                tokio::time::Instant::now(),
-            );
-        }
+        parallel_downloads.record_failure(
+            &Path::from("x"),
+            DownloadFailure::Throttled,
+            0,
+            tokio::time::Instant::now(),
+        );
         assert_eq!(parallel_downloads.limit(), 1);
 
         copy_files_with_progress(
