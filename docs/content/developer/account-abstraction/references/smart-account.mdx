@@ -203,13 +203,13 @@ The index behind each API follows the chain as checkpoints are processed: a new,
 
 ## SDK Support
 
-| Step | Rust SDK (`iota-sdk-*` crates) | TypeScript SDK |
+| Step | Rust SDK (`iota-sdk-*` crates) | TypeScript SDK (`@iota/iota-sdk` 1.17) |
 | --- | --- | --- |
-| Key proof text | `iota_sdk_types::key_proof::key_proof_message_v1` and `Transaction::nonce` | Not available |
+| Key proof text | `iota_sdk_types::key_proof::key_proof_message_v1` and `Transaction::nonce` | Not available; the demo writes both in `src/lib/encoding.ts` |
 | Signing the key proof | `IotaSigner::sign_personal_message` | `signPersonalMessage` of a key pair |
-| Built-in authenticator argument | No helper: sign with `IotaSigner::sign_transaction` and pass the signature bytes as the one argument of a `MoveAuthenticatorBuilder` | No helper; `MoveSigner` takes a `MoveAuthenticator` built by hand |
-| `ClaimAccount` | Types only (`ClaimAccountTransaction`, `SmartAccountClaim`); no transaction builder support and no function for the minimum budget | Not available |
-| Accounts of a key | gRPC: `GrpcClient::smart_accounts_by_key`, `smart_account_ids_by_key`, `smart_accounts_by_multisig_committee`, `smart_account_ids_by_multisig_committee`; no function for the key ID | Not available |
-| Reading the account and events | `iota_sdk_move_types::iota_framework` types: `SmartAccount`, `PublicKey`, `PublicKeyAttached`, `PublicKeyRotated`, `PublicKeyDetached`, `is_builtin_authenticator_function_ref` | Not available |
+| Built-in authenticator argument | No helper: sign with `IotaSigner::sign_transaction` and pass the signature bytes as the one argument of a `MoveAuthenticatorBuilder` | No helper: sign with `signTransaction` and pass the signature bytes to a `MoveAuthenticatorBuilder`, then `MoveSigner` (demo: `src/lib/authenticate.ts`) |
+| `ClaimAccount` | Types only (`ClaimAccountTransaction`, `SmartAccountClaim`); no transaction builder support and no function for the minimum budget | Not available; the demo declares the BCS layout and computes the minimum budget in `src/lib/claim.ts` |
+| Accounts of a key | gRPC: `GrpcClient::smart_accounts_by_key`, `smart_account_ids_by_key`, `smart_accounts_by_multisig_committee`, `smart_account_ids_by_multisig_committee`; no function for the key ID | Not available; the demo makes the requests in `src/lib/discovery.ts` |
+| Reading the account and events | `iota_sdk_move_types::iota_framework` types: `SmartAccount`, `PublicKey`, `PublicKeyAttached`, `PublicKeyRotated`, `PublicKeyDetached`, `is_builtin_authenticator_function_ref` | Generic object and dynamic field calls (demo: `src/lib/account.ts`) |
 
-The how-tos show how to cover each missing step with the parts that exist.
+The how-tos show how to cover each missing step with the Rust SDK. The demo, in `examples/smart-account-demo/` of the IOTA repository, does the same in TypeScript; see [Use a SmartAccount from TypeScript](../../tutorials/account-abstraction/smart-account-typescript.mdx).
