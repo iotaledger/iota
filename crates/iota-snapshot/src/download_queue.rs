@@ -604,6 +604,7 @@ mod tests {
         DownloadFailure, DownloadQueue, DownloadRetries, FailedAttempt, ParallelDownloads,
         classify_download_failure, constant_pauses, format_duration,
     };
+    use crate::tests::{capture_default_tool_logs, operator_lines};
 
     const NAMES: [&str; 10] = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
 
@@ -1351,6 +1352,117 @@ mod tests {
             assert!(queue.next().await.is_none());
         }
         assert_eq!(script.started_files(), ["a"]);
+    }
+
+    /// Takes every file out of a queue of `script`'s files, as
+    /// [`download_all`] does, and captures the log meanwhile. Returns the
+    /// result, how long it took, and the lines that `iota-tool` shows the
+    /// operator.
+    async fn download_all_showing_lines(
+        script: &Script,
+        parallel_downloads: &mut ParallelDownloads,
+        retries: DownloadRetries,
+    ) -> (anyhow::Result<Vec<&'static str>>, Duration, Vec<String>) {
+        let log_dir = iota_common::tempdir();
+        let log_path = log_dir.path().join("log");
+        let log_guard = capture_default_tool_logs(&log_path).unwrap();
+        let mut queue = DownloadQueue::new(
+            script.files(),
+            script.start_attempt(),
+            parallel_downloads,
+            retries,
+            hidden_multi_progress(),
+            Arc::default(),
+        );
+        let start = Instant::now();
+        let result = download_all(&mut queue).await;
+        let elapsed = start.elapsed();
+        drop(queue);
+        drop(log_guard);
+        let lines = operator_lines(&std::fs::read_to_string(&log_path).unwrap());
+        (result, elapsed, lines)
+    }
+
+    /// Checks that the run of `script` ends with `expected_error`, and that
+    /// the operator sees `expected_lines`.
+    async fn assert_run_ends_showing(
+        script: Script,
+        mut parallel_downloads: ParallelDownloads,
+        retries: DownloadRetries,
+        expected_error: &str,
+        expected_lines: &[&str],
+    ) {
+        let (result, _, lines) =
+            download_all_showing_lines(&script, &mut parallel_downloads, retries).await;
+        assert_eq!(format!("{:#}", result.unwrap_err()), expected_error);
+        assert_eq!(lines, expected_lines);
+    }
+
+    /// The attempt that ends the run is shown like the others, with why the
+    /// run ends.
+    #[tokio::test(start_paused = true)]
+    async fn the_operator_sees_why_a_failed_download_ends_the_run() {
+        // A missing file.
+        let not_found = format!("{:#}", status_error(http::StatusCode::NOT_FOUND));
+        assert_run_ends_showing(
+            Script::new(vec![("a", vec![after(10, Outcome::FindsNoFile)])]),
+            parallel_downloads(1),
+            retries(ms(10_000), ms(1)),
+            &format!("failed to download a: {not_found}"),
+            &[&format!(
+                "Download of a failed and is not retried: {not_found}"
+            )],
+        )
+        .await;
+        // A file whose bytes never match the checksum.
+        assert_run_ends_showing(
+            Script::new(vec![("a", vec![after(10, Outcome::HasWrongChecksum)])]),
+            parallel_downloads(1),
+            retries(ms(5_000), ms(1)),
+            "failed to download a: checksum does not match",
+            &[
+                "Download of a failed, next attempt in 10s (attempt 2 of 3): checksum does not \
+                 match",
+                "Download of a failed, next attempt in 10s (attempt 3 of 3): checksum does not \
+                 match",
+                "Download of a failed, its checksum did not match in 3 attempts: checksum does \
+                 not match",
+            ],
+        )
+        .await;
+        // A file whose attempts fail at once until its retry time is used up.
+        assert_run_ends_showing(
+            Script::new(vec![("a", vec![after(0, Outcome::FailsTransiently)])]),
+            parallel_downloads(1),
+            retries(ms(25), ms(10)),
+            "failed to download a: connection reset",
+            &[
+                "Download of a failed, next attempt in 10ms (retried for 0ms of 25ms): connection \
+                 reset",
+                "Download of a failed, next attempt in 10ms (retried for 10ms of 25ms): \
+                 connection reset",
+                "Download of a failed, its retries ran out after 20ms: connection reset",
+            ],
+        )
+        .await;
+        // Files that take turns at a limit of one and receive no bytes, as in
+        // `the_run_ends_when_no_download_received_bytes_for_the_retry_timeout`.
+        assert_run_ends_showing(
+            Script::all_names(&[after(100_000, Outcome::FailsTransiently)]),
+            parallel_downloads_lowered_to_one(),
+            retries(Duration::from_secs(300), ms(1)),
+            "failed to download b; no download made progress for 6m 40s: connection reset",
+            &[
+                "Download of a failed, next attempt in 1ms (retried for 1m 40s of 5m 0s): \
+                 connection reset",
+                "Download of b failed, next attempt in 1ms (retried for 1m 40s of 5m 0s): \
+                 connection reset",
+                "Download of a failed, next attempt in 1ms (retried for 3m 20s of 5m 0s): \
+                 connection reset",
+                "Download of b failed, and no download made progress for 6m 40s: connection reset",
+            ],
+        )
+        .await;
     }
 
     /// The counter of received bytes can hold bytes when the queue is created,
