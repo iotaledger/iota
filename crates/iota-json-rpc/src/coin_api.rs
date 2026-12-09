@@ -14,7 +14,7 @@ use iota_json_rpc_types::{
     Balance, CoinPage, IotaCirculatingSupply, IotaCoinMetadata, IotaSupply, OwnedObjectCursor,
 };
 use iota_mainnet_unlocks::MainnetUnlocksStore;
-use iota_metrics::spawn_monitored_task;
+use iota_metrics::{spawn_monitored_blocking, spawn_monitored_task};
 use iota_open_rpc::Module;
 use iota_protocol_config::Chain;
 use iota_sdk_move_types::iota_framework::balance::Supply;
@@ -124,7 +124,7 @@ impl CoinReadApiServer for CoinReadApi {
             let coin_type_tag = parse_to_type_tag(coin_type)?;
 
             self.internal
-                .get_coins_iterator(owner, cursor_position(cursor)?, Some(coin_type_tag), limit)
+                .get_coins_iterator(owner, cursor, Some(coin_type_tag), limit)
                 .await
         }
         .trace()
@@ -144,7 +144,7 @@ impl CoinReadApiServer for CoinReadApi {
             // needs no lookup here.
             let coins = self
                 .internal
-                .get_coins_iterator(owner, cursor_position(cursor)?, None, limit)
+                .get_coins_iterator(owner, cursor, None, limit)
                 .await?;
 
             Ok(coins)
@@ -454,7 +454,7 @@ pub trait CoinReadInternal {
     async fn get_coins_iterator(
         &self,
         owner: Address,
-        cursor: Option<IndexCursor>,
+        cursor: Option<OwnedObjectCursor>,
         coin_type: Option<TypeTag>,
         limit: Option<usize>,
     ) -> RpcInterimResult<CoinPage>;
@@ -521,39 +521,27 @@ impl CoinReadInternal for CoinReadInternalImpl {
     async fn get_coins_iterator(
         &self,
         owner: Address,
-        cursor: Option<IndexCursor>,
+        cursor: Option<OwnedObjectCursor>,
         coin_type: Option<TypeTag>,
         limit: Option<usize>,
     ) -> RpcInterimResult<CoinPage> {
         let limit = cap_page_limit(limit);
         self.metrics.get_coins_limit.observe(limit as f64);
+        let snapshot = cursor.and_then(|cursor| cursor.snapshot());
+        let cursor = cursor_position(cursor)?;
         let state = self.get_state();
-        let mut data = spawn_monitored_task!(async move {
-            state.get_owned_coins(owner, cursor, coin_type, limit + 1)
+        let page = spawn_monitored_blocking!(move || {
+            state.get_owned_coins(owner, cursor, snapshot, coin_type, limit)
         })
         .await??;
 
-        let has_next_page = data.len() > limit;
-        data.truncate(limit);
-
         self.metrics
             .get_coins_result_size
-            .observe(data.len() as f64);
+            .observe(page.data.len() as f64);
         self.metrics
             .get_coins_result_size_total
-            .inc_by(data.len() as u64);
-        // Only with a next page, as `getOwnedObjects` does, so that a client
-        // that reads the cursor as an object id can still parse a response
-        // that has a single page.
-        let next_cursor = has_next_page
-            .then(|| data.last().map(|(_, cursor)| *cursor))
-            .flatten();
-        Ok(CoinPage {
-            data: data.into_iter().map(|(coin, _)| coin).collect(),
-            next_cursor,
-            has_next_page,
-            oldest_available_checkpoint: None,
-        })
+            .inc_by(page.data.len() as u64);
+        Ok(page)
     }
 }
 
@@ -685,10 +673,18 @@ mod tests {
         }
     }
 
-    /// Pairs a coin with the cursor naming it, the way the store returns it.
-    fn with_cursor(coin: Coin) -> (Coin, OwnedObjectCursor) {
-        let cursor = OwnedObjectCursor::from_position(position(coin.coin_object_id));
-        (coin, cursor)
+    /// A page of `coins`, followed by another one when `has_next_page`.
+    fn page(coins: Vec<Coin>, has_next_page: bool) -> CoinPage {
+        let next_cursor = has_next_page
+            .then(|| coins.last())
+            .flatten()
+            .map(|coin| OwnedObjectCursor::from_position(position(coin.coin_object_id)));
+        CoinPage {
+            data: coins,
+            next_cursor,
+            has_next_page,
+            oldest_available_checkpoint: None,
+        }
     }
 
     fn get_test_coin(id_hex_literal: Option<&str>, coin_type: CoinType) -> Coin {
@@ -757,10 +753,11 @@ mod tests {
                 .with(
                     predicate::eq(owner),
                     predicate::eq(None),
+                    predicate::eq(None),
                     predicate::eq(Some(TypeTag::Struct(Box::new(StructTag::new_gas())))),
-                    predicate::eq(51),
+                    predicate::eq(50),
                 )
-                .return_once(move |_, _, _, _| Ok(vec![with_cursor(gas_coin_clone)]));
+                .return_once(move |_, _, _, _, _| Ok(page(vec![gas_coin_clone], false)));
 
             let coin_read_api = CoinReadApi::new_for_tests(Arc::new(mock_state), None);
             let response = coin_read_api.get_coins(owner, None, None, None).await;
@@ -796,12 +793,11 @@ mod tests {
                 .with(
                     predicate::eq(owner),
                     predicate::eq(Some(position(coins[0].coin_object_id))),
+                    predicate::eq(None),
                     predicate::eq(Some(TypeTag::Struct(Box::new(StructTag::new_gas())))),
-                    predicate::eq(limit + 1),
+                    predicate::eq(limit),
                 )
-                .return_once(move |_, _, _, _| {
-                    Ok(coins_clone.into_iter().map(with_cursor).collect())
-                });
+                .return_once(move |_, _, _, _, _| Ok(page(coins_clone[..limit].to_vec(), true)));
 
             let coin_read_api = CoinReadApi::new_for_tests(Arc::new(mock_state), None);
             let response = coin_read_api
@@ -848,10 +844,11 @@ mod tests {
                 .with(
                     predicate::eq(owner),
                     predicate::eq(None),
+                    predicate::eq(None),
                     predicate::eq(Some(coin_type_tag.clone())),
-                    predicate::eq(51),
+                    predicate::eq(50),
                 )
-                .return_once(move |_, _, _, _| Ok(vec![with_cursor(coin_clone)]));
+                .return_once(move |_, _, _, _, _| Ok(page(vec![coin_clone], false)));
 
             let coin_read_api = CoinReadApi::new_for_tests(Arc::new(mock_state), None);
             let response = coin_read_api
@@ -897,12 +894,11 @@ mod tests {
                 .with(
                     predicate::eq(owner),
                     predicate::eq(Some(cursor)),
+                    predicate::eq(None),
                     predicate::eq(Some(coin_type_tag.clone())),
-                    predicate::eq(limit + 1),
+                    predicate::eq(limit),
                 )
-                .return_once(move |_, _, _, _| {
-                    Ok(coins_clone.into_iter().map(with_cursor).collect())
-                });
+                .return_once(move |_, _, _, _, _| Ok(page(coins_clone[..limit].to_vec(), true)));
 
             let coin_read_api = CoinReadApi::new_for_tests(Arc::new(mock_state), None);
             let response = coin_read_api
@@ -980,7 +976,7 @@ mod tests {
                 .returning(|_| Ok(None));
             mock_state
                 .expect_get_owned_coins()
-                .returning(move |_, _, _, _| {
+                .returning(move |_, _, _, _, _| {
                     Err(StateReadError::Client(
                         IotaError::IndexStoreNotAvailable.into(),
                     ))
@@ -1010,7 +1006,7 @@ mod tests {
                 .returning(|_| Ok(None));
             mock_state
                 .expect_get_owned_coins()
-                .returning(move |_, _, _, _| {
+                .returning(move |_, _, _, _, _| {
                     Err(IotaError::Storage("mock rocksdb error".to_string()).into())
                 });
             let coin_read_api = CoinReadApi::new_for_tests(Arc::new(mock_state), None);
@@ -1050,9 +1046,10 @@ mod tests {
                     predicate::eq(owner),
                     predicate::eq(None),
                     predicate::eq(None),
-                    predicate::eq(51),
+                    predicate::eq(None),
+                    predicate::eq(50),
                 )
-                .return_once(move |_, _, _, _| Ok(vec![with_cursor(gas_coin_clone)]));
+                .return_once(move |_, _, _, _, _| Ok(page(vec![gas_coin_clone], false)));
             let coin_read_api = CoinReadApi::new_for_tests(Arc::new(mock_state), None);
             let response = coin_read_api
                 .get_all_coins(owner, None, Some(51))
@@ -1095,11 +1092,10 @@ mod tests {
                     predicate::eq(owner),
                     predicate::eq(Some(position(coins[0].coin_object_id))),
                     predicate::eq(None),
-                    predicate::eq(limit + 1),
+                    predicate::eq(None),
+                    predicate::eq(limit),
                 )
-                .return_once(move |_, _, _, _| {
-                    Ok(coins_clone.into_iter().map(with_cursor).collect())
-                });
+                .return_once(move |_, _, _, _, _| Ok(page(coins_clone[..limit].to_vec(), true)));
             let coin_read_api = CoinReadApi::new_for_tests(Arc::new(mock_state), None);
             let response = coin_read_api
                 .get_all_coins(
@@ -1129,7 +1125,7 @@ mod tests {
             // The store is never asked for the cursor's object.
             mock_state
                 .expect_get_owned_coins()
-                .return_once(move |_, _, _, _| Ok(vec![with_cursor(coin_clone)]));
+                .return_once(move |_, _, _, _, _| Ok(page(vec![coin_clone], false)));
 
             let coin_read_api = CoinReadApi::new_for_tests(Arc::new(mock_state), None);
             let response = coin_read_api

@@ -107,7 +107,7 @@ use iota_types::{
     object::{Object, ObjectRead, ObjectSet, PastObjectRead},
     storage::{
         BackingPackageStore, BackingStore, InputKey, ObjectKey, ObjectOrTombstone, ObjectStore,
-        OwnedObjectCursor, TrackingBackingStore,
+        OwnedObjectCursor, PageSnapshotRef, TrackingBackingStore,
     },
     supported_protocol_versions::{
         ProtocolConfig, SupportedProtocolVersions, SupportedProtocolVersionsWithHashes,
@@ -187,7 +187,7 @@ use crate::{
     rpc_indexes::{
         RpcIndexesStore,
         jsonrpc_api::{
-            CachingLayoutResolver, CoinInfo, OwnedObjectsPage, try_create_dynamic_field_info,
+            CachingLayoutResolver, OwnedCoinsPage, OwnedObjectsPage, try_create_dynamic_field_info,
         },
         schema::{IndexGroup, OwnerTypeFilter},
     },
@@ -1302,7 +1302,7 @@ pub struct AuthorityState {
     authority_per_epoch_pruner: AuthorityPerEpochStorePruner,
     /// The checkpoints execution responses still read superseded object
     /// versions from; bucket expiry keeps their epochs.
-    object_retention: ObjectRetention,
+    object_retention: Arc<ObjectRetention>,
 
     /// Announces each epoch entered to the task that expires the historic
     /// buckets.
@@ -3788,13 +3788,16 @@ impl AuthorityState {
                 .num_latest_epoch_dbs_to_retain,
         )
         .await;
-        let object_retention = ObjectRetention::new(
+        let object_retention = Arc::new(ObjectRetention::new(
             checkpoint_store
                 .get_highest_executed_checkpoint_seq_number()
                 .ok()
                 .flatten()
                 .unwrap_or_default(),
-        );
+        ));
+        if let Some(indexes) = &rpc_indexes_store {
+            indexes.set_object_retention(object_retention.clone());
+        }
         let num_epochs_to_retain = config.authority_store_pruning_config.num_epochs_to_retain;
         if epoch_store.committee().authority_exists(&name)
             && num_epochs_to_retain > 0
@@ -5142,6 +5145,7 @@ impl AuthorityState {
         owner: Address,
         // If `Some`, the query will start from the next item after the specified cursor
         cursor: Option<&OwnedObjectCursor>,
+        snapshot: Option<PageSnapshotRef>,
         limit: usize,
         filter: Option<IotaObjectDataFilter>,
         max_read: usize,
@@ -5150,6 +5154,7 @@ impl AuthorityState {
         indexes.get_owner_objects(
             owner,
             cursor,
+            snapshot,
             limit,
             filter,
             max_read,
@@ -5158,7 +5163,8 @@ impl AuthorityState {
     }
 
     /// One page of `owner`'s coins in the owner index's order, of
-    /// `coin_type` alone when it is given. The returned type tag is the
+    /// `coin_type` alone when it is given; see
+    /// [`RpcIndexesStore::get_owned_coins`]. The returned type tag is the
     /// coin's own `T`, not the `Coin<T>` the object carries.
     #[instrument(level = "trace", skip_all)]
     pub fn get_owned_coins_page(
@@ -5166,15 +5172,19 @@ impl AuthorityState {
         owner: Address,
         // If `Some`, the query will start from the next item after the specified cursor
         cursor: Option<&OwnedObjectCursor>,
+        snapshot: Option<PageSnapshotRef>,
         coin_type: Option<TypeTag>,
         limit: usize,
-    ) -> IotaResult<Vec<(TypeTag, ObjectId, CoinInfo, OwnedObjectCursor)>> {
+        max_read: usize,
+    ) -> IotaResult<OwnedCoinsPage> {
         let indexes = self.require_jsonrpc_indexes()?;
         indexes.get_owned_coins(
             owner,
             cursor,
+            snapshot,
             coin_type,
             limit,
+            max_read,
             &self.object_store_with_historic_fallback(),
         )
     }

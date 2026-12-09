@@ -14,6 +14,7 @@
 pub mod grpc_api;
 pub mod jsonrpc_api;
 pub mod live_scan;
+mod page_snapshots;
 pub mod schema;
 
 use std::{
@@ -27,6 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use iota_config::node::PageSnapshotConfig;
 use iota_sdk_types::{
     CheckpointContents, ObjectId, Owner, TransactionDigest, TransactionEffects, TransactionEvents,
 };
@@ -65,6 +67,7 @@ use self::{
         invalidate_balance_caches_instead_of_updating,
     },
     live_scan::{LiveObjectSetIndexer, LiveSetBackfill, SstFiles},
+    page_snapshots::PageSnapshots,
     schema::{
         CURRENT_DB_VERSION, CoinIndexInfo, CoinIndexKey, DisplayIndexInfo, DisplayIndexKey,
         HISTORY_BUCKET_DIR, HISTORY_CF_PREFIX, HistoryBucket, IndexStoreTables,
@@ -79,6 +82,7 @@ use crate::{
     authority::{
         AuthorityStore,
         historic_objects::{get_transaction_input_objects, get_transaction_output_objects},
+        object_retention::ObjectRetention,
     },
     checkpoints::CheckpointStore,
     epoch_buckets::{
@@ -188,6 +192,9 @@ pub struct RpcIndexesStore {
     /// created in different checkpoints, so a checkpoint's row is merged onto
     /// a row staged before it, which the coin table does not show yet.
     staged_coin_rows: Mutex<HashMap<CoinIndexKey, (CheckpointSequenceNumber, CoinIndexInfo)>>,
+    /// The snapshots that paginated gRPC and JSON-RPC queries read their
+    /// pages from.
+    page_snapshots: Arc<PageSnapshots>,
 }
 
 /// The highest checkpoint whose outputs are in the live object set:
@@ -671,6 +678,11 @@ impl RpcIndexesStore {
     /// under, and must be the same on every open of a database; a node names
     /// [`epoch_buckets::HISTORIC_DB_DIR`] in its live database directory.
     /// Unset, the root is that directory in `path` itself.
+    ///
+    /// # Panics
+    ///
+    /// If `registry` already holds the RPC index metrics, that is if another
+    /// store was opened with it.
     pub async fn new(
         path: PathBuf,
         historic_db_path: Option<&Path>,
@@ -681,6 +693,7 @@ impl RpcIndexesStore {
         authority_store: &Arc<AuthorityStore>,
         checkpoint_store: &Arc<CheckpointStore>,
         cancelled: Arc<AtomicBool>,
+        page_snapshot_config: &PageSnapshotConfig,
     ) -> Result<Arc<Self>, StorageError> {
         let historic_root = historic_root(&path, historic_db_path);
         // An unopenable database is rebuilt rather than crash-looping the
@@ -910,6 +923,7 @@ impl RpcIndexesStore {
             anchor,
             cancelled.clone(),
             epochs_to_retain,
+            page_snapshot_config,
         )?);
         // Blocking, before the store is wired into checkpoint execution, so
         // the live object set it scans is not mutated under it.
@@ -1061,6 +1075,7 @@ impl RpcIndexesStore {
                 0,
                 cancelled.clone(),
                 epochs_to_retain,
+                &PageSnapshotConfig::default(),
             )
             .map_err(StorageError::custom)?,
         );
@@ -1180,6 +1195,7 @@ impl RpcIndexesStore {
             0,
             Arc::default(),
             epochs_to_retain,
+            &PageSnapshotConfig::default(),
         )
         .expect("unable to open the RPC index database")
     }
@@ -1268,6 +1284,13 @@ impl RpcIndexesStore {
         self.next_sequence_number.load(Ordering::SeqCst)
     }
 
+    /// Keeps the object versions that the rows of a paginated query's
+    /// snapshot name readable while the snapshot is held. A later call
+    /// replaces the retention for the snapshots taken after it.
+    pub(crate) fn set_object_retention(&self, object_retention: Arc<ObjectRetention>) {
+        self.page_snapshots.set_object_retention(object_retention);
+    }
+
     /// The `max_type_length` this store was opened with, defaulting to 128.
     pub fn max_type_length(&self) -> u64 {
         self.max_type_length
@@ -1287,6 +1310,7 @@ impl RpcIndexesStore {
         next_sequence_number_floor: TxSequenceNumber,
         cancelled: Arc<AtomicBool>,
         epochs_to_retain: Option<u64>,
+        page_snapshot_config: &PageSnapshotConfig,
     ) -> Result<Self, TypedStoreError> {
         let OpenedIndexDb {
             tables,
@@ -1295,6 +1319,7 @@ impl RpcIndexesStore {
             history_paths,
             history,
         } = opened;
+        let page_snapshots = PageSnapshots::new(db.clone(), page_snapshot_config, registry);
         let history = EpochBuckets::open(
             db,
             "RPC index history",
@@ -1330,6 +1355,7 @@ impl RpcIndexesStore {
             display_current: display_current.into(),
             account_key_current: account_key_current.into(),
             staged_coin_rows: Mutex::new(HashMap::new()),
+            page_snapshots,
         })
     }
 
