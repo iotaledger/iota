@@ -2356,6 +2356,293 @@ async fn test_v2_notify_capabilities_feature_disabled() {
     );
 }
 
+/// A validator outside the committee signs a capability notification larger
+/// than consensus accepts and sends it more times than the receiving validator
+/// has submit permits. The endpoint refuses every copy with the size limit, so
+/// none is stored or handed to consensus, every submit permit stays free, and
+/// the receiving validator's `EndOfPublish` still reaches consensus at once.
+#[tokio::test]
+async fn oversized_capability_notification_refused_without_holding_submit_permits() {
+    use std::{
+        sync::{
+            Mutex as StdMutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use iota_config::node::ExpensiveSafetyCheckConfig;
+    use iota_multiaddr::Multiaddr;
+    use iota_types::{
+        crypto::NetworkPrivateKey,
+        error::IotaResult,
+        iota_system_state::epoch_start_iota_system_state::{
+            EpochStartSystemState, EpochStartSystemStateTrait, EpochStartValidatorInfoV1,
+        },
+        messages_checkpoint::CheckpointContentsExt,
+        messages_consensus::ConsensusTransactionKey,
+    };
+    use starfish_core::ClientError;
+
+    use crate::{
+        authority::epoch_start_configuration::{EpochFlag, EpochStartConfiguration},
+        consensus_adapter::{
+            BlockStatusReceiver, ConnectionMonitorStatusForTests, ConsensusAdapterMetrics,
+            ConsensusClient,
+        },
+        global_state_hasher::GlobalStateHasher,
+        starfish_adapter::to_iota_error,
+    };
+
+    /// Stands in for Starfish: refuses a transaction larger than
+    /// `max_transaction_size` once serialized, as the Starfish client reports
+    /// it, and otherwise records it and reports it as sequenced.
+    struct SizeCheckingClient {
+        max_transaction_size: u64,
+        accepted: Arc<StdMutex<Vec<ConsensusTransactionKey>>>,
+        refused: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ConsensusClient for SizeCheckingClient {
+        async fn submit(
+            &self,
+            transactions: &[ConsensusTransaction],
+            _epoch_store: &Arc<AuthorityPerEpochStore>,
+        ) -> IotaResult<BlockStatusReceiver> {
+            for transaction in transactions {
+                let size = bcs::serialized_size(transaction).unwrap() as u64;
+                if size > self.max_transaction_size {
+                    self.refused.fetch_add(1, Ordering::SeqCst);
+                    return Err(to_iota_error(ClientError::OversizedTransaction(
+                        size,
+                        self.max_transaction_size,
+                    )));
+                }
+            }
+            self.accepted
+                .lock()
+                .unwrap()
+                .extend(transactions.iter().map(|transaction| transaction.key()));
+
+            Ok(crate::mock_consensus::with_block_status(
+                starfish_core::BlockStatus::Sequenced(starfish_core::TransactionRef::default()),
+            ))
+        }
+    }
+
+    let state = TestAuthorityBuilder::new()
+        .insert_genesis_checkpoint()
+        .build()
+        .await;
+    let genesis_store = state.epoch_store_for_testing().clone();
+    // The genesis transaction is in the genesis checkpoint; record that, as
+    // checkpoint execution does, so that epoch 0 can be closed.
+    let checkpoint_store = state.get_checkpoint_store();
+    let genesis_checkpoint = checkpoint_store
+        .get_checkpoint_by_sequence_number(0)
+        .unwrap()
+        .unwrap();
+    let genesis_contents = checkpoint_store
+        .get_checkpoint_contents(&genesis_checkpoint.contents_digest)
+        .unwrap()
+        .unwrap();
+    let genesis_digests: Vec<_> = genesis_contents
+        .iter()
+        .map(|digests| digests.transaction)
+        .collect();
+    genesis_store
+        .handle_finalized_checkpoint(genesis_checkpoint.data(), &genesis_digests)
+        .unwrap();
+    assert!(
+        genesis_store
+            .protocol_config()
+            .track_non_committee_eligible_validators()
+    );
+
+    // Epoch 1: the same committee, plus one active validator outside it.
+    let start = genesis_store.epoch_start_state();
+    let committee_validators = start.committee_validators().to_vec();
+    let (sender_address, sender_key): (Address, AuthorityKeyPair) = get_authority_key_pair();
+    let sender_network_key = NetworkPrivateKey::random();
+    let mut active_validators = committee_validators.clone();
+    active_validators.push(EpochStartValidatorInfoV1 {
+        iota_address: sender_address,
+        authority_pubkey: sender_key.public().clone(),
+        network_pubkey: sender_network_key.public_key(),
+        protocol_pubkey: sender_network_key.public_key(),
+        iota_net_address: Multiaddr::empty(),
+        p2p_address: Multiaddr::empty(),
+        primary_address: Multiaddr::empty(),
+        voting_power: 0,
+        hostname: "non-committee".to_string(),
+    });
+    let epoch_1_start = EpochStartSystemState::new_v2(
+        1,
+        start.protocol_version().as_u64(),
+        start.reference_gas_price(),
+        false,
+        start.epoch_start_timestamp_ms(),
+        start.epoch_duration_ms(),
+        committee_validators,
+        active_validators,
+    );
+    let epoch_1_committee = epoch_1_start.get_iota_committee();
+    let hasher = Arc::new(GlobalStateHasher::new_for_tests(
+        state.get_global_state_hash_store().clone(),
+    ));
+    let epoch_store = state
+        .reconfigure(
+            &genesis_store,
+            SupportedProtocolVersions::SYSTEM_DEFAULT,
+            epoch_1_committee,
+            EpochStartConfiguration::new(
+                epoch_1_start,
+                Default::default(),
+                state.get_object_store(),
+                EpochFlag::default_flags_for_new_epoch(&state.config),
+            )
+            .unwrap(),
+            hasher,
+            &ExpensiveSafetyCheckConfig::new_disable_all(),
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(epoch_store.epoch(), 1);
+
+    const PERMITS: usize = 4;
+    let accepted = Arc::new(StdMutex::new(vec![]));
+    let refused = Arc::new(AtomicUsize::new(0));
+    let adapter = Arc::new(ConsensusAdapter::new(
+        Arc::new(SizeCheckingClient {
+            max_transaction_size: epoch_store.protocol_config().max_transaction_size_bytes(),
+            accepted: accepted.clone(),
+            refused: refused.clone(),
+        }),
+        state.get_checkpoint_store().clone(),
+        state.name,
+        Arc::new(ConnectionMonitorStatusForTests {}),
+        100_000,
+        PERMITS,
+        None,
+        None,
+        ConsensusAdapterMetrics::new_test(),
+        50,
+    ));
+    let validator_service = ValidatorService::new_for_tests(
+        state.clone(),
+        adapter.clone(),
+        Arc::new(ValidatorServiceMetrics::new_for_tests()),
+    );
+
+    let sender_name: AuthorityName = sender_key.public().into();
+    let sign = |capabilities: AuthorityCapabilitiesV1| {
+        let signature = AuthoritySignature::new_secure(
+            &IntentMessage::new(Intent::iota_app(AuthorityCapabilities), &capabilities),
+            &epoch_store.epoch(),
+            &sender_key,
+        );
+
+        HandleCapabilityNotificationRequestV1 {
+            message: SignedAuthorityCapabilitiesV1::new_from_data_and_sig(capabilities, signature),
+        }
+    };
+    let versions =
+        SupportedProtocolVersions::SYSTEM_DEFAULT.truncate_below(epoch_store.protocol_version());
+    let wait_until_accepted = |key: ConsensusTransactionKey| {
+        let accepted = accepted.clone();
+
+        tokio::time::timeout(Duration::from_secs(10), async move {
+            while !accepted.lock().unwrap().contains(&key) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+    };
+
+    // An ordinary notification from the sender reaches consensus. This shows
+    // that the endpoint accepts notifications from the sender, so the oversized
+    // copies are refused for their size alone.
+    let ordinary_capabilities = AuthorityCapabilitiesV1::new(
+        sender_name,
+        Chain::Mainnet,
+        versions,
+        vec![random_object_ref(); 5],
+    );
+    let ordinary_generation = ordinary_capabilities.generation;
+    let ordinary = sign(ordinary_capabilities);
+    let ordinary_key =
+        ConsensusTransaction::new_signed_capability_notification_v1(ordinary.message.clone()).key();
+    validator_service
+        .handle_capability_notification_v1(make_tonic_request_for_testing(ordinary))
+        .await
+        .expect("an ordinary notification should be accepted");
+    wait_until_accepted(ordinary_key)
+        .await
+        .expect("the ordinary notification should reach consensus");
+
+    // 4,000 object references: under the 4 MiB gRPC limit, but over the size
+    // consensus accepts.
+    let mut oversized_capabilities = AuthorityCapabilitiesV1::new(
+        sender_name,
+        Chain::Mainnet,
+        versions,
+        vec![random_object_ref(); 4_000],
+    );
+    oversized_capabilities.generation = ordinary_generation + 1;
+    let oversized = sign(oversized_capabilities);
+    let oversized_key =
+        ConsensusTransaction::new_signed_capability_notification_v1(oversized.message.clone())
+            .key();
+    assert!(bcs::to_bytes(&oversized).unwrap().len() < 4 * 1024 * 1024);
+
+    for _ in 0..=PERMITS {
+        let error = IotaError::from(
+            validator_service
+                .handle_capability_notification_v1(make_tonic_request_for_testing(
+                    oversized.clone(),
+                ))
+                .await
+                .expect_err("an oversized notification should be refused"),
+        );
+        assert!(
+            matches!(
+                error,
+                IotaError::UserInput {
+                    error: UserInputError::SizeLimitExceeded { .. }
+                }
+            ),
+            "expected the size limit, got {error:?}",
+        );
+    }
+
+    assert_eq!(
+        refused.load(Ordering::SeqCst),
+        0,
+        "no oversized copy may reach consensus"
+    );
+    assert!(
+        epoch_store
+            .get_all_pending_consensus_transactions()
+            .iter()
+            .all(|transaction| transaction.key() != oversized_key),
+        "no oversized copy may be stored for submission"
+    );
+    adapter
+        .check_consensus_overload()
+        .expect("every submit permit should stay free");
+
+    let end_of_publish = ConsensusTransaction::new_end_of_publish(state.name);
+    let end_of_publish_key = end_of_publish.key();
+    adapter
+        .submit(end_of_publish, None, &epoch_store)
+        .expect("EndOfPublish should be accepted for submission");
+    wait_until_accepted(end_of_publish_key)
+        .await
+        .expect("EndOfPublish should reach consensus at once");
+}
+
 // ── submit_tx rejections ─────────────────────────────────────────────────────
 
 fn v2_validator_service(authority_state: &Arc<AuthorityState>) -> Arc<ValidatorService> {
