@@ -14,16 +14,21 @@
 //! `json_contents`, so no Move type resolver is needed here.
 
 use anyhow::{Context, Result};
-use iota_grpc_types::v1::transaction::{
-    BalanceChange as ProtoBalanceChange, ExecutedTransaction, ObjectChange as ProtoObjectChange,
-    object_change::Kind as ProtoObjectChangeKind,
+use iota_grpc_types::v1::{
+    command::CommandOutput,
+    transaction::{
+        BalanceChange as ProtoBalanceChange, ExecutedTransaction,
+        ObjectChange as ProtoObjectChange, object_change::Kind as ProtoObjectChangeKind,
+    },
+    transaction_execution_service::SimulatedTransaction,
 };
 use iota_json_rpc_types::{
-    BalanceChange, BcsEvent, IotaEvent, IotaTransactionBlock, IotaTransactionBlockData,
+    BalanceChange, BcsEvent, DevInspectResults, DryRunTransactionBlockResponse, IotaArgument,
+    IotaEvent, IotaExecutionResult, IotaTransactionBlock, IotaTransactionBlockData,
     IotaTransactionBlockEffects, IotaTransactionBlockEvents, IotaTransactionBlockResponse,
-    ObjectChange,
+    IotaTypeTag, ObjectChange,
 };
-use iota_sdk_types::{StructTag, TransactionDigest, TypeTag, Version};
+use iota_sdk_types::{StructTag, Transaction, TransactionDigest, TypeTag, Version};
 use iota_types::event::EventID;
 use move_binary_format::CompiledModule;
 use move_bytecode_utils::module_cache::GetModule;
@@ -255,6 +260,150 @@ pub fn narrow_response(
         response.balance_changes = None;
     }
     response
+}
+
+/// Builds the historical `DryRunTransactionBlockResponse` `--json` shape from a
+/// gRPC simulation and the transaction it simulated. Move inputs render without
+/// their type layout (the offline CLI has no module cache), matching the
+/// executed-transaction path.
+pub fn simulated_to_dry_run_response(
+    simulated: &SimulatedTransaction,
+    transaction: &Transaction,
+) -> Result<DryRunTransactionBlockResponse> {
+    let executed = simulated
+        .executed_transaction()
+        .context("simulation result has no executed transaction")?;
+    let base = executed_transaction_to_response(executed)?;
+    let input = IotaTransactionBlockData::try_from_with_module_cache(
+        transaction.clone(),
+        &NoModuleResolver,
+        base.digest,
+    )
+    .context("converting dry-run input transaction")?;
+    Ok(DryRunTransactionBlockResponse {
+        effects: base.effects.context("dry-run result has no effects")?,
+        events: base.events.unwrap_or_default(),
+        object_changes: base.object_changes.unwrap_or_default(),
+        balance_changes: base.balance_changes.unwrap_or_default(),
+        input,
+        suggested_gas_price: None,
+        execution_error_source: simulated.execution_error().and_then(|e| e.source.clone()),
+    })
+}
+
+/// Builds the historical `DevInspectResults` `--json` shape from a gRPC
+/// simulation.
+pub fn simulated_to_dev_inspect_results(
+    simulated: &SimulatedTransaction,
+) -> Result<DevInspectResults> {
+    let executed = simulated
+        .executed_transaction()
+        .context("simulation result has no executed transaction")?;
+    let base = executed_transaction_to_response(executed)?;
+    let results = simulated
+        .command_results()
+        .map(|command_results| {
+            command_results
+                .results
+                .iter()
+                .map(command_result_to_execution_result)
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?;
+    Ok(DevInspectResults {
+        effects: base.effects.context("dev-inspect result has no effects")?,
+        events: base.events.unwrap_or_default(),
+        results,
+        error: simulated.execution_error().and_then(|e| e.source.clone()),
+        raw_txn_data: base.raw_transaction,
+        raw_effects: base.raw_effects,
+    })
+}
+
+fn command_result_to_execution_result(
+    result: &iota_grpc_types::v1::command::CommandResult,
+) -> Result<IotaExecutionResult> {
+    let mutable_reference_outputs = match result.mutated_by_ref() {
+        Ok(outputs) => outputs
+            .outputs
+            .iter()
+            .map(mutable_reference_output)
+            .collect::<Result<Vec<_>>>()?,
+        Err(_) => vec![],
+    };
+    let return_values = match result.return_values() {
+        Ok(outputs) => outputs
+            .outputs
+            .iter()
+            .map(return_value)
+            .collect::<Result<Vec<_>>>()?,
+        Err(_) => vec![],
+    };
+    Ok(IotaExecutionResult {
+        mutable_reference_outputs,
+        return_values,
+    })
+}
+
+fn mutable_reference_output(
+    output: &CommandOutput,
+) -> Result<(IotaArgument, Vec<u8>, IotaTypeTag)> {
+    Ok((
+        IotaArgument::try_from(output.argument()?)?,
+        output.output_bcs()?.to_vec(),
+        IotaTypeTag::from(output.type_tag()?),
+    ))
+}
+
+fn return_value(output: &CommandOutput) -> Result<(Vec<u8>, IotaTypeTag)> {
+    Ok((
+        output.output_bcs()?.to_vec(),
+        IotaTypeTag::from(output.type_tag()?),
+    ))
+}
+
+/// `serialize_with` for the dry-run `--json` field. On conversion failure the
+/// error message is serialized instead.
+pub(crate) fn serialize_dry_run<S>(
+    simulated: &SimulatedTransaction,
+    transaction: &Transaction,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serialize_or_error(simulated_to_dry_run_response(simulated, transaction), serializer)
+}
+
+/// `serialize_with` for the dev-inspect `--json` field. On conversion failure
+/// the error message is serialized instead.
+pub(crate) fn serialize_dev_inspect<S>(
+    simulated: &SimulatedTransaction,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serialize_or_error(simulated_to_dev_inspect_results(simulated), serializer)
+}
+
+fn serialize_or_error<T, S>(
+    result: Result<T>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    T: serde::Serialize,
+    S: serde::Serializer,
+{
+    match result {
+        Ok(value) => value.serialize(serializer),
+        Err(error) => {
+            use serde::ser::SerializeStruct;
+            let mut state = serializer.serialize_struct("SimulatedTransaction", 1)?;
+            state.serialize_field("error", &error.to_string())?;
+            state.end()
+        }
+    }
 }
 
 pub(crate) fn proto_balance_change_to_json_rpc(
