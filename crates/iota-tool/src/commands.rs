@@ -258,7 +258,10 @@ pub enum ToolCommand {
         #[arg(
             long,
             conflicts_with = "epoch",
-            help = "defaults to latest available snapshot in chosen bucket"
+            help = "defaults to latest available snapshot in chosen bucket. To continue an \
+                    interrupted restore after a newer snapshot became available, run the \
+                    command with `--epoch` and the epoch of that restore instead; with \
+                    `--latest` it starts over with the newer snapshot"
         )]
         latest: bool,
         /// If false (default), log level will be overridden to "off",

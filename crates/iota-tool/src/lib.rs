@@ -925,33 +925,58 @@ fn remove_staging(staging: &Path, reason: &str, m: &MultiProgress) -> Result<()>
     fs::remove_dir_all(staging).with_context(|| format!("failed to remove {}", staging.display()))
 }
 
-/// Removes the staging directory `staging` and the downloaded files in
-/// `snapshot_dir`, unless `staging` holds an interrupted restore of `epoch`
-/// and `no_resume` is not set. Returns the snapshot that the kept `staging`
-/// is restored from.
-fn keep_interrupted_restore_of_epoch(
+/// The interrupted restore in `staging` that a restore of `epoch` continues
+/// from. There is none if `no_resume` is set, if `staging` records no
+/// snapshot, or if it records a snapshot of another epoch; then returns why,
+/// to pass to [`remove_interrupted_restore`].
+fn restore_to_continue(
     staging: &Path,
-    snapshot_dir: &Path,
     epoch: EpochId,
     no_resume: bool,
-    m: &MultiProgress,
-) -> Result<Option<RestoreSource>> {
-    let reason = match read_restore_source(staging) {
-        Some(previous) if !no_resume && previous.epoch == epoch => return Ok(Some(previous)),
-        Some(previous) if !no_resume => format!(
+) -> Result<RestoreSource, String> {
+    match read_restore_source(staging) {
+        Some(previous) if !no_resume && previous.epoch == epoch => Ok(previous),
+        Some(previous) if !no_resume => Err(format!(
             "it holds an interrupted restore of epoch {}, the snapshot to restore is of epoch \
              {epoch}",
             previous.epoch
-        ),
-        Some(_) => "--no-resume is set".to_string(),
-        None => "it records no snapshot that its restore could continue from".to_string(),
-    };
-    remove_staging(staging, &reason, m)?;
-    if snapshot_dir.exists() {
-        fs::remove_dir_all(snapshot_dir)
-            .with_context(|| format!("failed to remove {}", snapshot_dir.display()))?;
+        )),
+        Some(_) => Err("--no-resume is set".to_string()),
+        None => Err("it records no snapshot that its restore could continue from".to_string()),
     }
-    Ok(None)
+}
+
+/// Removes the staging directory `staging`, telling why with `reason`, and
+/// the files that `snapshot_dir` holds for epochs other than `epoch`. The
+/// snapshot reader already started over in the directory of `epoch`.
+fn remove_interrupted_restore(
+    staging: &Path,
+    snapshot_dir: &Path,
+    epoch: EpochId,
+    reason: &str,
+    m: &MultiProgress,
+) -> Result<()> {
+    remove_staging(staging, reason, m)?;
+    if !snapshot_dir.exists() {
+        return Ok(());
+    }
+    let epoch_dir = format!("epoch_{epoch}");
+    let entries = fs::read_dir(snapshot_dir)
+        .with_context(|| format!("failed to read {}", snapshot_dir.display()))?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("failed to read {}", snapshot_dir.display()))?;
+        if entry.file_name() == epoch_dir.as_str() {
+            continue;
+        }
+        let path = entry.path();
+        let removed = if path.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        removed.with_context(|| format!("failed to remove {}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Passes on `result` of a check of the restored database in `staging`. If
@@ -1100,8 +1125,9 @@ pub async fn download_formal_snapshot(
     )?;
     let snapshot_dir = path.join("snapshot");
     let path = path.join("staging").to_path_buf();
-    let previous_source =
-        keep_interrupted_restore_of_epoch(&path, &snapshot_dir, epoch, no_resume, &m)?;
+    // Nothing is removed before the snapshot passed the chain check below, so
+    // that a run against the wrong network keeps an interrupted restore.
+    let restore_to_continue = restore_to_continue(&path, epoch, no_resume);
 
     // The reader reads the snapshot's MANIFEST and nothing else, so the
     // EPOCH_INFO check below happens before any of the snapshot proper is
@@ -1118,42 +1144,11 @@ pub async fn download_formal_snapshot(
         &local_store_config,
         num_parallel_downloads,
         m.clone(),
-        previous_source.is_some(), // skip_reset_local_store
+        restore_to_continue.is_ok(), // skip_reset_local_store
     )
     .await?
     .with_download_retry_timeout(download_retry_timeout);
 
-    let source = RestoreSource {
-        epoch,
-        manifest_digest: reader.manifest_digest(),
-    };
-    let staging_is_kept = prepare_staging(&path, previous_source.as_ref(), &source, &m)?;
-
-    let (perpetual_db, historic_objects, historic_ledger, epoch_markers) =
-        AuthorityPerpetualTables::open_with_historic_objects(
-            &path.join("store"),
-            perpetual_options(&path),
-        )?;
-    let perpetual_db = Arc::new(perpetual_db);
-    let historic_objects = Arc::new(historic_objects);
-    let historic_ledger = Arc::new(historic_ledger);
-    let resumed = staging_is_kept && !perpetual_db.database_is_empty()?;
-    if resumed {
-        println_or_log(
-            &m,
-            format!(
-                "Continuing the restore of epoch {epoch} from {}",
-                path.display()
-            ),
-        )?;
-        if !skip_rpc_indexes {
-            println_or_log(
-                &m,
-                "A continued restore does not build the RPC indexes, the node builds them on its \
-                 first start",
-            )?;
-        }
-    }
     println_or_log(&m, format!("Loading genesis from {}", genesis.display()))?;
     let genesis = Genesis::load(genesis)
         .with_context(|| format!("failed to load genesis from {}", genesis.display()))?;
@@ -1183,6 +1178,45 @@ pub async fn download_formal_snapshot(
         snapshot_chain_id,
         expected_chain_id,
     )?;
+
+    let source = RestoreSource {
+        epoch,
+        manifest_digest: reader.manifest_digest(),
+    };
+    let previous_source = match restore_to_continue {
+        Ok(previous) => Some(previous),
+        Err(reason) => {
+            remove_interrupted_restore(&path, &snapshot_dir, epoch, &reason, &m)?;
+            None
+        }
+    };
+    let staging_is_kept = prepare_staging(&path, previous_source.as_ref(), &source, &m)?;
+
+    let (perpetual_db, historic_objects, historic_ledger, epoch_markers) =
+        AuthorityPerpetualTables::open_with_historic_objects(
+            &path.join("store"),
+            perpetual_options(&path),
+        )?;
+    let perpetual_db = Arc::new(perpetual_db);
+    let historic_objects = Arc::new(historic_objects);
+    let historic_ledger = Arc::new(historic_ledger);
+    let resumed = staging_is_kept && !perpetual_db.database_is_empty()?;
+    if resumed {
+        println_or_log(
+            &m,
+            format!(
+                "Continuing the restore of epoch {epoch} from {}",
+                path.display()
+            ),
+        )?;
+        if !skip_rpc_indexes {
+            println_or_log(
+                &m,
+                "A continued restore does not build the RPC indexes, the node builds them on its \
+                 first start",
+            )?;
+        }
+    }
 
     let committee_store = Arc::new(CommitteeStore::new(
         path.join("epochs"),
@@ -1417,8 +1451,8 @@ mod tests {
 
     use super::{
         RESTORE_SOURCE_FILE, RestoreSource, check_root_state_hash,
-        forget_restore_on_digest_mismatch, keep_interrupted_restore_of_epoch, open_restore_target,
-        prepare_staging, read_restore_source, write_restore_source,
+        forget_restore_on_digest_mismatch, open_restore_target, prepare_staging,
+        read_restore_source, remove_interrupted_restore, restore_to_continue, write_restore_source,
     };
 
     #[test]
@@ -1456,15 +1490,16 @@ mod tests {
 
     /// Leaves in `dir` what an interrupted restore of `PREVIOUS` leaves: a
     /// staging directory with its record, a database file and RPC indexes,
-    /// and a downloaded file in the snapshot directory.
+    /// and a downloaded file in its epoch's directory of the snapshot
+    /// directory.
     fn interrupted_restore(dir: &std::path::Path) {
         let staging = dir.join("staging");
         std::fs::create_dir_all(staging.join("store")).unwrap();
         std::fs::write(staging.join("store").join("db"), b"db").unwrap();
         std::fs::create_dir_all(staging.join(RPC_INDEXES_DIR)).unwrap();
         write_restore_source(&staging, &PREVIOUS).unwrap();
-        std::fs::create_dir_all(dir.join("snapshot")).unwrap();
-        std::fs::write(dir.join("snapshot").join("ref"), b"ref").unwrap();
+        std::fs::create_dir_all(dir.join("snapshot/epoch_210")).unwrap();
+        std::fs::write(dir.join("snapshot/epoch_210/ref"), b"ref").unwrap();
     }
 
     /// Prepares the staging directory in `dir` for a restore of `current`,
@@ -1472,14 +1507,20 @@ mod tests {
     fn prepare(dir: &std::path::Path, current: &RestoreSource, no_resume: bool) -> bool {
         let m = make_multi_progress(true);
         let staging = dir.join("staging");
-        let previous = keep_interrupted_restore_of_epoch(
-            &staging,
-            &dir.join("snapshot"),
-            current.epoch,
-            no_resume,
-            &m,
-        )
-        .unwrap();
+        let previous = match restore_to_continue(&staging, current.epoch, no_resume) {
+            Ok(previous) => Some(previous),
+            Err(reason) => {
+                remove_interrupted_restore(
+                    &staging,
+                    &dir.join("snapshot"),
+                    current.epoch,
+                    &reason,
+                    &m,
+                )
+                .unwrap();
+                None
+            }
+        };
         let kept = prepare_staging(&staging, previous.as_ref(), current, &m).unwrap();
         assert_eq!(read_restore_source(&staging), Some(*current));
         kept
@@ -1491,7 +1532,7 @@ mod tests {
         interrupted_restore(dir.path());
         assert!(prepare(dir.path(), &PREVIOUS, false));
         assert!(dir.path().join("staging/store/db").exists());
-        assert!(dir.path().join("snapshot/ref").exists());
+        assert!(dir.path().join("snapshot/epoch_210/ref").exists());
         assert!(
             !dir.path().join("staging").join(RPC_INDEXES_DIR).exists(),
             "the RPC indexes of the earlier run must be removed"
@@ -1509,7 +1550,7 @@ mod tests {
         assert!(!prepare(dir.path(), &current, false));
         assert!(!dir.path().join("staging/store").exists());
         // Its reference files are checked against the new MANIFEST.
-        assert!(dir.path().join("snapshot/ref").exists());
+        assert!(dir.path().join("snapshot/epoch_210/ref").exists());
     }
 
     #[test]
@@ -1518,7 +1559,7 @@ mod tests {
         interrupted_restore(dir.path());
         assert!(!prepare(dir.path(), &PREVIOUS, true));
         assert!(!dir.path().join("staging/store").exists());
-        assert!(!dir.path().join("snapshot").exists());
+        // The snapshot reader starts over in the directory of the epoch.
     }
 
     #[test]
@@ -1531,7 +1572,7 @@ mod tests {
         };
         assert!(!prepare(dir.path(), &current, false));
         assert!(!dir.path().join("staging/store").exists());
-        assert!(!dir.path().join("snapshot").exists());
+        assert!(!dir.path().join("snapshot/epoch_210").exists());
     }
 
     fn digest_mismatch() -> anyhow::Error {
