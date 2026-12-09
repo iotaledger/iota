@@ -1,6 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
+
 use std::{
     any::Any,
     convert::Infallible,
@@ -33,7 +34,10 @@ use iota_graphql_rpc_headers::LIMITS_HEADER;
 use iota_grpc_client::GrpcClient;
 use iota_indexer::{
     apis::{OptimisticWriteApi, ReadApi, WriteApi},
-    db::{get_pool_connection, setup_postgres::check_db_migration_consistency},
+    db::{
+        ConnectionPoolConfig, get_pool_connection, new_connection_pool,
+        setup_postgres::check_db_migration_consistency,
+    },
     metrics::IndexerMetrics,
     optimistic_indexing::OptimisticTransactionExecutor,
     read::IndexerReader,
@@ -69,7 +73,10 @@ use crate::{
     server::{
         exchange_rates_task::TriggerExchangeRatesTask,
         system_package_task::SystemPackageTask,
-        version::{check_version_middleware, set_version_middleware},
+        version::{
+            IOTA_SDK_GRAPHQL_CLIENT_VERSION_MIN_HEADER, VERSION_HEADER, check_version_middleware,
+            set_version_middleware,
+        },
         watermark_task::{Watermark, WatermarkLock, WatermarkTask},
     },
     types::{
@@ -88,6 +95,9 @@ use crate::{
 const DEFAULT_MAX_CHECKPOINT_LAG: Duration = Duration::from_secs(300);
 /// The maximum complexity allowed for native [`async_graphql`] checks.
 const MAX_COMPLEXITY: usize = 6000;
+/// Subscriptions replay from their own pool, sized as the main pool divided
+/// by this, to limit the extra connections opened on the database.
+const SUBSCRIPTION_POOL_DIVISOR: u32 = 2;
 
 pub(crate) struct Server {
     router: Router,
@@ -317,7 +327,7 @@ impl ServerBuilder {
         self
     }
 
-    fn cors() -> Result<CorsLayer, Error> {
+    pub(crate) fn cors() -> Result<CorsLayer, Error> {
         let acl = match std::env::var("ACCESS_CONTROL_ALLOW_ORIGIN") {
             Ok(value) => {
                 let allow_hosts = value
@@ -340,7 +350,13 @@ impl ServerBuilder {
             .allow_methods([Method::POST, Method::GET])
             // Allow requests from any origin
             .allow_origin(acl)
-            .allow_headers([hyper::header::CONTENT_TYPE, LIMITS_HEADER.clone()]);
+            .allow_headers([hyper::header::CONTENT_TYPE, LIMITS_HEADER.clone()])
+            // A browser hides response headers from a client on another origin unless they are
+            // listed here.
+            .expose_headers([
+                VERSION_HEADER.clone(),
+                IOTA_SDK_GRAPHQL_CLIENT_VERSION_MIN_HEADER.clone(),
+            ]);
         Ok(cors)
     }
 
@@ -450,6 +466,7 @@ impl ServerBuilder {
             &config.historic_fallback,
             &registry,
         )
+        .await
         .map_err(|e| Error::ServerInit(format!("Failed to initialize indexer reader: {e}")))?;
 
         if !config.connection.skip_migration_consistency_check {
@@ -484,7 +501,25 @@ impl ServerBuilder {
             ));
         };
 
-        let graphql_streams = GraphQLStream::new(reader.clone(), &registry).await?;
+        // subscriptions replay from their own pool for better performance.
+        let mut subscription_pool_config = ConnectionPoolConfig::default();
+        // The live broker holds one connection for LISTEN, so keep at least one more for replays.
+        let pool_size = (config.connection.db_pool_size / SUBSCRIPTION_POOL_DIVISOR).max(2);
+        subscription_pool_config.set_pool_size(pool_size);
+        subscription_pool_config.set_statement_timeout(Duration::from_millis(
+            config.service.limits.request_timeout_ms.into(),
+        ));
+        let subscription_pool =
+            new_connection_pool(&config.connection.db_url, &subscription_pool_config).map_err(
+                |e| {
+                    Error::ServerInit(format!(
+                        "failed to create subscription connection pool: {e}"
+                    ))
+                },
+            )?;
+        let subscription_reader = IndexerReader::new_without_watermark_cache(subscription_pool);
+        let graphql_streams =
+            GraphQLStream::new(subscription_reader, &registry, &config.service.limits).await?;
 
         let fullnode_grpc_client =
             GrpcClient::new(fullnode_url).map_err(|e| Error::ServerInit(e.to_string()))?;
@@ -806,7 +841,7 @@ pub mod tests {
     /// Prepares a schema for tests dealing with extensions. Returns a
     /// `ServerBuilder` that can be further extended with `context_data` and
     /// `extension` for testing.
-    fn prep_schema(
+    async fn prep_schema(
         connection_config: Option<ConnectionConfig>,
         service_config: Option<ServiceConfig>,
     ) -> ServerBuilder {
@@ -823,6 +858,7 @@ pub mod tests {
             &HistoricFallbackOptions::default(),
             &registry,
         )
+        .await
         .expect("failed to create pg connection pool");
 
         let version = Version::for_testing();
@@ -913,6 +949,7 @@ pub mod tests {
             cfg.limits.mutation_timeout_ms = timeout.as_millis() as u32;
 
             let schema = prep_schema(None, Some(cfg))
+                .await
                 .context_data(write_api)
                 .extension(Timeout)
                 .extension(TimedExecuteExt {
@@ -1025,6 +1062,7 @@ pub mod tests {
             };
 
             let schema = prep_schema(None, Some(service_config))
+                .await
                 .context_data(PayloadSize(100))
                 .extension(QueryLimitsChecker)
                 .build_schema();
@@ -1078,6 +1116,7 @@ pub mod tests {
             };
 
             let schema = prep_schema(None, Some(service_config))
+                .await
                 .context_data(PayloadSize(100))
                 .extension(QueryLimitsChecker)
                 .build_schema();
@@ -1120,6 +1159,186 @@ pub mod tests {
         assert_eq!(err, vec!["Query has over 4 nodes".to_string()]);
     }
 
+    pub async fn test_introspection_query_depth_limit_impl() {
+        let service_config = ServiceConfig {
+            limits: Limits {
+                max_query_depth: 5,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let schema = prep_schema(None, Some(service_config))
+            .await
+            .context_data(PayloadSize(100))
+            .extension(QueryLimitsChecker)
+            .build_schema();
+
+        // `__Type.fields` and `__Field.type` let an introspection query nest
+        // without limit, and the size of the response grows with each level.
+        let response = schema
+            .execute("{ __schema { types { fields { type { fields { type { name } } } } } } }")
+            .await;
+        assert!(response.is_err(), "the query should fail");
+        let errs: Vec<_> = response
+            .into_result()
+            .unwrap_err()
+            .into_iter()
+            .map(|e| e.message)
+            .collect();
+        assert_eq!(errs, vec!["Query nesting is over 5".to_string()]);
+    }
+
+    pub async fn test_introspection_output_node_limit_impl() {
+        let service_config = ServiceConfig {
+            limits: Limits {
+                max_introspection_output_nodes: 500,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // The query has depth 19, so it is in the default depth limit. Each
+        // `fields { type {` pair multiplies the size of the response.
+        const QUERY: &str = "{ __schema { types { \
+            fields { type { fields { type { fields { type { fields { type { \
+            fields { type { fields { type { fields { type { fields { type { \
+            name \
+            } } } } } } } } } } } } } } } } } } }";
+
+        let schema = prep_schema(None, Some(service_config))
+            .await
+            .context_data(PayloadSize(QUERY.len() as u64))
+            .extension(QueryLimitsChecker)
+            .build_schema();
+
+        let response = schema.execute(QUERY).await;
+        assert!(response.is_err(), "the query should fail");
+        let mut errs: Vec<_> = response
+            .into_result()
+            .unwrap_err()
+            .into_iter()
+            .map(|e| e.message)
+            .collect();
+        // Each field that resolves after the limit adds the same error.
+        errs.dedup();
+        assert_eq!(
+            errs,
+            vec!["Introspection output has over 500 nodes".to_string()]
+        );
+    }
+
+    pub async fn test_standard_introspection_query_impl() {
+        // The query of `getIntrospectionQuery()` in graphql-js 16.15.0, with all
+        // boolean options set to `true` and the default `typeDepth` of 9.
+        // `experimentalDirectiveDeprecation` is the exception, because
+        // async-graphql does not support its fields. GraphiQL and client code
+        // generators send this query or a smaller variant of it:
+        // https://github.com/graphql/graphql-js/blob/v16.15.0/src/utilities/getIntrospectionQuery.ts#L102-L224
+        const QUERY: &str = r#"
+            query IntrospectionQuery {
+              __schema {
+                description
+                queryType { name kind }
+                mutationType { name kind }
+                subscriptionType { name kind }
+                types { ...FullType }
+                directives {
+                  name
+                  description
+                  isRepeatable
+                  locations
+                  args(includeDeprecated: true) { ...InputValue }
+                }
+              }
+            }
+
+            fragment FullType on __Type {
+              kind
+              name
+              description
+              specifiedByURL
+              isOneOf
+              fields(includeDeprecated: true) {
+                name
+                description
+                args(includeDeprecated: true) { ...InputValue }
+                type { ...TypeRef }
+                isDeprecated
+                deprecationReason
+              }
+              inputFields(includeDeprecated: true) { ...InputValue }
+              interfaces { ...TypeRef }
+              enumValues(includeDeprecated: true) {
+                name
+                description
+                isDeprecated
+                deprecationReason
+              }
+              possibleTypes { ...TypeRef }
+            }
+
+            fragment InputValue on __InputValue {
+              name
+              description
+              type { ...TypeRef }
+              defaultValue
+              isDeprecated
+              deprecationReason
+            }
+
+            fragment TypeRef on __Type {
+              kind
+              name
+              ofType {
+                kind
+                name
+                ofType {
+                  kind
+                  name
+                  ofType {
+                    kind
+                    name
+                    ofType {
+                      kind
+                      name
+                      ofType {
+                        kind
+                        name
+                        ofType {
+                          kind
+                          name
+                          ofType {
+                            kind
+                            name
+                            ofType {
+                              kind
+                              name
+                              ofType {
+                                kind
+                                name
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+        "#;
+
+        let schema = prep_schema(None, None)
+            .await
+            .context_data(PayloadSize(QUERY.len() as u64))
+            .extension(QueryLimitsChecker)
+            .build_schema();
+
+        let response = schema.execute(QUERY).await;
+        assert!(response.is_ok(), "{:?}", response.errors);
+    }
+
     pub async fn test_query_default_page_limit_impl(connection_config: ConnectionConfig) {
         let service_config = ServiceConfig {
             limits: Limits {
@@ -1128,7 +1347,9 @@ pub mod tests {
             },
             ..Default::default()
         };
-        let schema = prep_schema(Some(connection_config), Some(service_config)).build_schema();
+        let schema = prep_schema(Some(connection_config), Some(service_config))
+            .await
+            .build_schema();
 
         let resp = schema
             .execute("{ checkpoints { nodes { sequenceNumber } } }")
@@ -1166,7 +1387,7 @@ pub mod tests {
     }
 
     pub async fn test_query_max_page_limit_impl() {
-        let schema = prep_schema(None, None).build_schema();
+        let schema = prep_schema(None, None).await.build_schema();
 
         schema
             .execute("{ objects(first: 1) { nodes { version } } }")
@@ -1190,7 +1411,7 @@ pub mod tests {
     }
 
     pub async fn test_query_complexity_metrics_impl() {
-        let server_builder = prep_schema(None, None).context_data(PayloadSize(100));
+        let server_builder = prep_schema(None, None).await.context_data(PayloadSize(100));
         let metrics = server_builder.state.metrics.clone();
         let schema = server_builder
             .extension(QueryLimitsChecker) // QueryLimitsChecker is where we actually set the metrics
@@ -1225,7 +1446,7 @@ pub mod tests {
     }
 
     pub async fn test_health_check_impl() {
-        let server_builder = prep_schema(None, None);
+        let server_builder = prep_schema(None, None).await;
         let url = format!(
             "http://{}:{}/health",
             server_builder.state.connection.host, server_builder.state.connection.port
@@ -1250,6 +1471,7 @@ pub mod tests {
         };
 
         let schema = prep_schema(None, Some(service_config))
+            .await
             .context_data(PayloadSize(
                 // Payload size is usually set per request, and it is the size of the raw HTTP
                 // request, which includes the query, variables, and surrounding JSON. Simulate for

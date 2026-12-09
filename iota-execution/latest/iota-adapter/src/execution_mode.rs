@@ -23,6 +23,10 @@ pub trait ExecutionMode {
     /// Controls the calling of arbitrary Move functions
     fn allow_arbitrary_function_calls() -> bool;
 
+    /// Controls calling private and `public(package)` native functions
+    /// directly. Only checked when `allow_arbitrary_function_calls` is set.
+    fn allow_non_public_native_calls() -> bool;
+
     /// Controls the ability to instantiate any Move function parameter with a
     /// Pure call arg.  In other words, you can instantiate any struct or
     /// object or other value with its BCS byte
@@ -83,6 +87,88 @@ impl ExecutionMode for Normal {
     type ExecutionResults = ();
 
     fn allow_arbitrary_function_calls() -> bool {
+        false
+    }
+
+    fn allow_non_public_native_calls() -> bool {
+        false
+    }
+
+    fn allow_arbitrary_values() -> bool {
+        false
+    }
+
+    fn skip_conservation_checks() -> bool {
+        false
+    }
+
+    fn packages_are_predefined() -> bool {
+        false
+    }
+
+    fn empty_arguments() -> Self::ArgumentUpdates {}
+
+    fn empty_results() -> Self::ExecutionResults {}
+
+    fn add_argument_update(
+        _resolver: &impl TypeTagResolver,
+        _acc: &mut Self::ArgumentUpdates,
+        _arg: Argument,
+        _new_value: &Value,
+    ) -> Result<(), ExecutionError> {
+        Ok(())
+    }
+
+    fn finish_command(
+        _resolver: &impl TypeTagResolver,
+        _acc: &mut Self::ExecutionResults,
+        _argument_updates: Self::ArgumentUpdates,
+        _command_result: &[Value],
+    ) -> Result<(), ExecutionError> {
+        Ok(())
+    }
+
+    fn allow_auth_context() -> bool {
+        false
+    }
+
+    const TRACK_EXECUTION: bool = false;
+
+    fn add_argument_update_v2(
+        _acc: &mut Self::ArgumentUpdates,
+        _arg: Argument,
+        _bytes: Vec<u8>,
+        _type_: TypeTag,
+    ) -> Result<(), ExecutionError> {
+        invariant_violation!("should not be called");
+    }
+
+    fn finish_command_v2(
+        _acc: &mut Self::ExecutionResults,
+        _argument_updates: Vec<(Argument, Vec<u8>, TypeTag)>,
+        _command_result: Vec<(Vec<u8>, TypeTag)>,
+    ) -> Result<(), ExecutionError> {
+        invariant_violation!("should not be called");
+    }
+}
+
+/// Execution mode for a call to a private Move function that the node makes
+/// on behalf of a user transaction, in a PTB the node builds itself. The same
+/// as `Normal`, except that private and `public(package)` functions can be
+/// called.
+#[derive(Copy, Clone)]
+pub struct PrivateCall;
+
+impl ExecutionMode for PrivateCall {
+    type ArgumentUpdates = ();
+    type ExecutionResults = ();
+
+    fn allow_arbitrary_function_calls() -> bool {
+        true
+    }
+
+    fn allow_non_public_native_calls() -> bool {
+        // the node only calls private Move functions, never a native directly
         false
     }
 
@@ -152,6 +238,10 @@ impl ExecutionMode for Genesis {
     type ExecutionResults = ();
 
     fn allow_arbitrary_function_calls() -> bool {
+        true
+    }
+
+    fn allow_non_public_native_calls() -> bool {
         true
     }
 
@@ -228,6 +318,10 @@ impl ExecutionMode for System {
         true
     }
 
+    fn allow_non_public_native_calls() -> bool {
+        true
+    }
+
     fn allow_arbitrary_values() -> bool {
         // System transactions (e.g. RandomnessStateUpdate) need to pass
         // arbitrary pure values such as random bytes.
@@ -296,6 +390,10 @@ impl ExecutionMode for Authentication {
     type ExecutionResults = ();
 
     fn allow_arbitrary_function_calls() -> bool {
+        false
+    }
+
+    fn allow_non_public_native_calls() -> bool {
         false
     }
 
@@ -368,6 +466,10 @@ impl<const SKIP_ALL_CHECKS: bool> ExecutionMode for DevInspect<SKIP_ALL_CHECKS> 
 
     fn allow_arbitrary_function_calls() -> bool {
         SKIP_ALL_CHECKS
+    }
+
+    fn allow_non_public_native_calls() -> bool {
+        false
     }
 
     fn allow_arbitrary_values() -> bool {

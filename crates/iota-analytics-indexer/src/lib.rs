@@ -5,7 +5,6 @@
 use std::{ops::Range, path::PathBuf, sync::Arc};
 
 use anyhow::{Result, anyhow, bail};
-use arrow_array::Int32Array;
 use clap::*;
 use gcp_bigquery_client::{
     Client,
@@ -24,6 +23,7 @@ use num_enum::{IntoPrimitive, TryFromPrimitive};
 use object_store::path::Path;
 use serde::{Deserialize, Serialize};
 use snowflake_api::{QueryResult, SnowflakeApi};
+use snowflake_arrow_array::{Int32Array, RecordBatch};
 use strum::EnumIter;
 use tracing::info;
 
@@ -106,7 +106,7 @@ pub struct AnalyticsIndexerConfig {
     #[arg(long, value_enum, default_value = "csv", global = true)]
     pub file_format: FileFormat,
     // Type of data to write i.e. checkpoint, object, transaction, etc
-    #[arg(long, value_enum, long, global = true)]
+    #[arg(long, value_enum, global = true)]
     pub file_type: FileType,
     #[arg(
         long,
@@ -118,7 +118,6 @@ pub struct AnalyticsIndexerConfig {
     #[arg(
         long,
         value_enum,
-        long,
         global = true,
         default_value = "/opt/iota/db/package_cache"
     )]
@@ -202,6 +201,9 @@ impl MaxCheckpointReader for SnowflakeMaxCheckpointReader {
         let res = self.api.exec(&self.query).await?;
         match res {
             QueryResult::Arrow(a) => {
+                // Fails to compile if `snowflake-arrow-array` stops matching
+                // `snowflake-api`'s arrow, instead of the downcast panicking.
+                let a: Vec<RecordBatch> = a;
                 if let Some(record_batch) = a.first() {
                     let col = record_batch.column(0);
                     let col_array = col
@@ -346,8 +348,8 @@ impl FileType {
         checkpoint_range: Range<u64>,
     ) -> Path {
         self.dir_prefix()
-            .child(format!("{EPOCH_DIR_PREFIX}{epoch_num}"))
-            .child(format!(
+            .join(format!("{EPOCH_DIR_PREFIX}{epoch_num}"))
+            .join(format!(
                 "{}_{}.{}",
                 checkpoint_range.start,
                 checkpoint_range.end,
@@ -549,7 +551,7 @@ pub async fn read_store_for_checkpoint(
     let prefix = join_paths(dir_prefix, &file_type_prefix);
     let epoch_dirs = find_all_dirs_with_epoch_prefix(&remote_object_store, Some(&prefix)).await?;
     let epoch = epoch_dirs.last_key_value().map(|(k, _v)| *k).unwrap_or(0);
-    let epoch_prefix = prefix.child(format!("epoch_{epoch}"));
+    let epoch_prefix = prefix.join(format!("epoch_{epoch}"));
     let checkpoints =
         find_all_files_with_epoch_prefix(&remote_object_store, Some(&epoch_prefix)).await?;
     let next_checkpoint_seq_num = checkpoints
@@ -915,7 +917,7 @@ pub fn join_paths(base: Option<Path>, child: &Path) -> Path {
     base.map(|p| {
         let mut out_path = p;
         for part in child.parts() {
-            out_path = out_path.child(part)
+            out_path = out_path.join(part)
         }
         out_path
     })

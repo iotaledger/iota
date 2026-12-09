@@ -129,9 +129,12 @@ impl TransactionHandler {
                         _ => others += 1,
                     }
                 }
+            } else if let TransactionKind::ClaimAccount(_) = kind {
+                // A claim account transaction carries no commands, so every
+                // command counter stays at zero.
             } else {
                 error!(
-                    "transaction kind [{kind}] is not programmable transaction and not a system transaction"
+                    "transaction kind [{kind}] is neither a programmable, a system, nor a claim account transaction"
                 );
             }
             if move_calls_count != move_calls {
@@ -154,9 +157,11 @@ impl TransactionHandler {
             is_sponsored_tx,
             transaction_count: tx.kind().num_commands() as u64,
             execution_success: effects.status().is_success(),
-            // Calculate all objects(transaction + authenticators) amount.
+            // Calculate all objects(transaction + authenticators) amount, except
+            // the packages named by the authenticators' type arguments. In the context
+            // of ingestion packages are handled as part of the output objects.
             input: transaction
-                .input_objects()
+                .input_objects(false)
                 .expect("input objects must be valid")
                 .len() as u64,
             shared_input: transaction.shared_input_objects().len() as u64,

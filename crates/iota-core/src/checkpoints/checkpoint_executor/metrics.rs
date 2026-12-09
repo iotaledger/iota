@@ -5,9 +5,10 @@
 use std::sync::Arc;
 
 use prometheus_filtered::{
-    Histogram, IntCounter, IntCounterVec, IntGauge, MetricLevel, Registry,
+    Histogram, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, MetricLevel, Registry,
     register_histogram_with_registry, register_int_counter_vec_with_registry,
-    register_int_counter_with_registry, register_int_gauge_with_registry,
+    register_int_counter_with_registry, register_int_gauge_vec_with_registry,
+    register_int_gauge_with_registry,
 };
 
 pub struct CheckpointExecutorMetrics {
@@ -15,6 +16,12 @@ pub struct CheckpointExecutorMetrics {
     pub last_executed_checkpoint: IntGauge,
     pub last_executed_checkpoint_timestamp_ms: IntGauge,
     pub checkpoint_exec_errors: IntCounter,
+    pub checkpoint_exec_attestation_verdict_mismatches: IntCounter,
+    /// The attestation totals that the last executed checkpoint certifies, by
+    /// attestor's hostname: the sum of the squared units of the attestor's
+    /// `Refuted` verdicts since the epoch started. An attestor without such
+    /// a verdict in the epoch has no value.
+    pub attestation_certified_totals: IntGaugeVec,
     pub checkpoint_exec_epoch: IntGauge,
     pub checkpoint_exec_inflight: IntGauge,
     pub checkpoint_exec_latency: Histogram,
@@ -55,6 +62,21 @@ impl CheckpointExecutorMetrics {
             checkpoint_exec_errors: register_int_counter_with_registry!(
                 "checkpoint_exec_errors",
                 "Checkpoint execution errors count",
+                registry;
+                MetricLevel::Warn,
+            )
+            .unwrap(),
+            checkpoint_exec_attestation_verdict_mismatches: register_int_counter_with_registry!(
+                "checkpoint_exec_attestation_verdict_mismatches",
+                "Executed transactions whose locally recorded attestation verdict differs from the certified one",
+                registry;
+                MetricLevel::Warn,
+            )
+            .unwrap(),
+            attestation_certified_totals: register_int_gauge_vec_with_registry!(
+                "attestation_certified_totals",
+                "Sum of the squared units of an attestor's refuted verdicts since the epoch started, as the last executed checkpoint certifies it, by attestor's hostname",
+                &["authority"],
                 registry;
                 MetricLevel::Warn,
             )

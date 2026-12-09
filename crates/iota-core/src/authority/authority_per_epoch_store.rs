@@ -13,7 +13,7 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use dashmap::DashMap;
 use enum_dispatch::enum_dispatch;
 use fastcrypto::{groups::bls12381, traits::ToFromBytes};
-use fastcrypto_tbls::{dkg_v1, nodes::PartyId};
+use fastcrypto_threshold::{dkg_v1, nodes::PartyId};
 use futures::{
     StreamExt,
     future::{Either, join_all},
@@ -26,7 +26,7 @@ use iota_common::{
 use iota_config::node::ExpensiveSafetyCheckConfig;
 use iota_execution::{self, Executor};
 use iota_macros::{fail_point, fail_point_arg};
-use iota_metrics::monitored_scope;
+use iota_metrics::{monitored_mpsc::UnboundedReceiver, monitored_scope};
 use iota_protocol_config::{
     Chain, PerObjectCongestionControlMode, ProtocolConfig, ProtocolVersion,
 };
@@ -38,6 +38,7 @@ use iota_sdk_types::{
 };
 use iota_storage::mutex_table::{MutexGuard, MutexTable};
 use iota_types::{
+    attestation::AttestationTotals,
     base_types::{AuthorityName, CommitRound, ConciseableName, EpochId},
     committee::{Committee, CommitteeTrait, StakeUnit},
     crypto::{AuthoritySignInfo, AuthorityStrongQuorumSignInfo},
@@ -59,7 +60,8 @@ use iota_types::{
         ConsensusTransactionKind, SignedAuthorityCapabilitiesV1, TransactionDenyRuleProposal,
         VerifiedAuthorityCapabilitiesV1, VersionedDkgConfirmation,
     },
-    storage::{BackingPackageStore, InputKey},
+    signature::VerifyParams,
+    storage::{BackingPackageStore, InputKey, ObjectKey},
     transaction::{
         CertifiedTransaction, InputObjectKind, SenderSignedTransactionAPI, TransactionAPI,
         TransactionEnvelope, TransactionKey, TxValidityCheckContext, VerifiedCertificate,
@@ -73,7 +75,10 @@ use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use prometheus_filtered::IntCounter;
 use serde::{Deserialize, Serialize};
 use tap::TapOptional;
-use tokio::{sync::OnceCell, time::Instant};
+use tokio::{
+    sync::{OnceCell, watch},
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, instrument, trace, warn};
 use typed_store::{
@@ -101,7 +106,9 @@ use crate::{
             report_aggregator::ReportAggregator,
         },
         epoch_start_configuration::EpochStartConfiguration,
-        shared_object_congestion_tracker::{CongestionPerObjectDebt, CongestionWorkerDebt},
+        shared_object_congestion_tracker::{
+            CongestionPerObjectDebt, CongestionTransactionDebt, CongestionWorkerDebt,
+        },
         shared_object_version_manager::{
             AssignedTxAndVersions, AssignedVersions, ConsensusSharedObjVerAssignment, Schedulable,
             SharedObjVerManager,
@@ -120,17 +127,21 @@ use crate::{
     epoch::{
         epoch_metrics::EpochMetrics,
         randomness::{
-            CommitTimestampMs, DkgStatus, RandomnessManager, RandomnessReporter, SINGLETON_KEY,
-            VersionedProcessedMessage, VersionedUsedProcessedMessages,
+            AdvanceDkgError, CommitTimestampMs, DkgStatus, RandomnessManager, RandomnessReporter,
+            SINGLETON_KEY, VersionedProcessedMessage, VersionedUsedProcessedMessages,
         },
         reconfiguration::ReconfigState,
     },
-    execution_cache::{ObjectCacheRead, cache_types::CacheResult},
+    execution_cache::{ObjectCacheRead, TransactionCacheRead, cache_types::CacheResult},
+    execution_scheduler::transaction_manager::{
+        AttestationSource, SchedulableAttestedTransaction, VerifiedExecutableAttestedTransaction,
+    },
     fallback_fetch::do_fallback_lookup,
     module_cache_metrics::ResolverMetrics,
     overload_monitor::should_reject_tx,
+    post_consensus_input_reader::reader::horizon,
     post_consensus_tx_reorder::PostConsensusTxReorder,
-    post_consensus_validation,
+    post_consensus_validation::{self, PostConsensusDecision, SavedPostConsensusDecision},
     signature_verifier::*,
     stake_aggregator::StakeAggregator,
 };
@@ -157,6 +168,9 @@ pub(crate) type EncG = bls12381::G2Element;
 #[path = "consensus_quarantine.rs"]
 pub(crate) mod consensus_quarantine;
 
+#[path = "handler_object_state.rs"]
+pub mod handler_object_state;
+
 #[path = "misbehavior.rs"]
 pub(crate) mod misbehavior;
 #[path = "misbehavior_monitor.rs"]
@@ -169,8 +183,12 @@ pub(crate) mod scorer;
 use consensus_quarantine::{
     ConsensusCommitOutput, ConsensusOutputCache, ConsensusOutputQuarantine,
 };
+use handler_object_state::{
+    AssignedCommit, CommitIndex, FlushedCommitRows, HandlerObjectState, HandlerProcessedObject,
+    handler_rows_for_commit,
+};
 use iota_types::crypto::AggregateAuthorityPublicKey;
-use scorer::Scoreboard;
+use scorer::{Scoreboard, scores_by_committee_member_index};
 
 // `TxLockGuard` and `TxGuard` are functionally identical right now, but we
 // retain a distinction anyway. If we need to support distributed object
@@ -314,12 +332,20 @@ impl CongestionControlParameters {
     /// from a given consensus commit.
     pub(super) fn get_estimated_execution_duration(
         &self,
-        transaction: &VerifiedExecutableTransaction,
+        transaction: &VerifiedExecutableAttestedTransaction,
     ) -> ExecutionTime {
         match self.per_object_congestion_control_mode {
             PerObjectCongestionControlMode::None => 0,
             PerObjectCongestionControlMode::TotalGasBudget => transaction.gas_budget(),
             PerObjectCongestionControlMode::TotalTxCount => 1,
+            PerObjectCongestionControlMode::TotalComputationUnits => {
+                transaction.attested_computation_units().unwrap_or_else(|| {
+                    transaction
+                        .gas_budget()
+                        .checked_div(transaction.transaction().gas_price())
+                        .unwrap_or(0)
+                })
+            }
         }
     }
 
@@ -387,12 +413,59 @@ impl CongestionControlParameters {
     }
 }
 
+/// The round from which the transaction `digest` was first deferred, or
+/// `commit_round` when it was not deferred before. Every deferral keeps it, so
+/// the deferral limit counts from the first deferral.
+pub(crate) fn deferred_from_round(
+    previously_deferred_tx_digests: &PreviouslyDeferredTransactions,
+    digest: &TransactionDigest,
+    commit_round: CommitRound,
+) -> CommitRound {
+    previously_deferred_tx_digests
+        .get(digest)
+        .map_or(commit_round, |(deferral_key, _)| {
+            deferral_key.deferred_from_round()
+        })
+}
+
 /// An alias type for a collection used to hold previously deferred
 /// transactions, where `Option<u64>` is used to hold suggested gas
 /// price for transactions deferred due to shared object congestion
-/// (`None` for transactions deferred due to "randomness not available").
+/// (`None` for transactions deferred due to "randomness not available",
+/// or only for their transaction dependency).
 pub(crate) type PreviouslyDeferredTransactions =
     HashMap<TransactionDigest, (DeferralKey, Option<u64>)>;
+
+/// What `process_consensus_transactions` knows so far about the commit's
+/// transactions while it schedules them, so a transaction with a dependency
+/// input is scheduled only once its dependency is a root.
+pub(crate) struct CommitDependencyState {
+    /// Every transaction of the commit with a digest, before sequencing.
+    batch: HashSet<TransactionDigest>,
+    /// Scheduled or cancelled at this commit so far, the roots, each with
+    /// whether it executes in the randomness phase.
+    scheduled: HashMap<TransactionDigest, bool>,
+}
+
+impl CommitDependencyState {
+    /// The state for a commit of `transactions`, or `None` when none of them
+    /// has a dependency.
+    fn new<'a>(
+        transactions: impl IntoIterator<Item = &'a VerifiedSequencedConsensusTransaction> + Clone,
+    ) -> Option<Self> {
+        transactions
+            .clone()
+            .into_iter()
+            .any(|tx| tx.0.transaction.transaction_dependency().is_some())
+            .then(|| Self {
+                batch: transactions
+                    .into_iter()
+                    .filter_map(|tx| tx.0.transaction.executable_transaction_digest())
+                    .collect(),
+                scheduled: HashMap::new(),
+            })
+    }
+}
 
 /// Holds a verified sequenced consensus transaction that is deferred
 /// and optionally a suggested gas price for that transaction.
@@ -404,7 +477,7 @@ pub struct DeferredTransaction {
     /// Suggested gas price is `Some(u64)` for transactions deferred due
     /// to shared object congestion if gas price feedback is enabled, and
     /// it is `None` otherwise and for transactions deferred due to
-    /// "randomness not available".
+    /// "randomness not available", or only for their transaction dependency.
     suggested_gas_price: Option<u64>,
 }
 
@@ -500,7 +573,7 @@ pub enum ConsensusTransactionResult {
     /// start_time 0, meaning they are not dependent on another transaction
     /// and they will not wait for another transaction.
     Scheduled {
-        transaction: VerifiedExecutableTransaction,
+        transaction: VerifiedExecutableAttestedTransaction,
         start_time: ExecutionTime,
     },
 
@@ -532,7 +605,7 @@ pub enum ConsensusTransactionResult {
     /// `CancelConsensusTransactionReason`.
     Cancelled(
         (
-            VerifiedExecutableTransaction,
+            VerifiedExecutableAttestedTransaction,
             CancelConsensusTransactionReason,
         ),
     ),
@@ -555,6 +628,7 @@ pub trait ConsensusStatsAPI {
 #[enum_dispatch(ConsensusStatsAPI)]
 pub enum ConsensusStats {
     V1(ConsensusStatsV1),
+    V2(ConsensusStatsV2),
 }
 
 impl ConsensusStats {
@@ -579,6 +653,79 @@ pub struct ConsensusStatsV1 {
 }
 
 impl ConsensusStatsAPI for ConsensusStatsV1 {
+    fn is_initialized(&self) -> bool {
+        !self.num_messages.is_empty()
+    }
+
+    fn get_num_messages(&self, authority: usize) -> u64 {
+        self.num_messages[authority]
+    }
+
+    fn inc_num_messages(&mut self, authority: usize, num_of_new_messages: u64) -> u64 {
+        self.num_messages[authority] += num_of_new_messages;
+        self.num_messages[authority]
+    }
+
+    fn get_num_user_transactions(&self, authority: usize) -> u64 {
+        self.num_user_transactions[authority]
+    }
+
+    fn inc_num_user_transactions(&mut self, authority: usize) -> u64 {
+        self.num_user_transactions[authority] += 1;
+        self.num_user_transactions[authority]
+    }
+}
+
+/// Per-authority consensus stats that also count absences.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ConsensusStatsV2 {
+    pub num_messages: Vec<u64>,
+    pub num_user_transactions: Vec<u64>,
+    /// Gaps of at least this many rounds without a committed header of an
+    /// authority count as its absence.
+    pub absent_rounds_min_gap: u64,
+    /// Per authority, the highest round of its committed headers so far, or 0
+    /// before its first one.
+    pub last_committed_header_round: Vec<u64>,
+    /// Per authority, the distinct rounds with a committed header so far.
+    pub num_committed_header_rounds: Vec<u64>,
+    /// Per authority, the rounds counted as absences so far.
+    pub absent_rounds: Vec<u64>,
+}
+
+impl ConsensusStatsV2 {
+    /// Empty stats for `size` authorities that count gaps of at least
+    /// `absent_rounds_min_gap` rounds as absences.
+    pub fn new(size: usize, absent_rounds_min_gap: u64) -> Self {
+        Self {
+            num_messages: vec![0; size],
+            num_user_transactions: vec![0; size],
+            absent_rounds_min_gap,
+            last_committed_header_round: vec![0; size],
+            num_committed_header_rounds: vec![0; size],
+            absent_rounds: vec![0; size],
+        }
+    }
+
+    /// Records a committed header of `authority` at `round`. A round not above
+    /// the authority's last recorded one is ignored. Otherwise the rounds
+    /// since that one (since round 0 for its first header) count in full as
+    /// an absence if there are at least `absent_rounds_min_gap` of them.
+    pub fn record_committed_header_round(&mut self, authority: usize, round: u64) {
+        let last = self.last_committed_header_round[authority];
+        if round <= last {
+            return;
+        }
+        let gap = round - last - 1;
+        if gap >= self.absent_rounds_min_gap {
+            self.absent_rounds[authority] += gap;
+        }
+        self.num_committed_header_rounds[authority] += 1;
+        self.last_committed_header_round[authority] = round;
+    }
+}
+
+impl ConsensusStatsAPI for ConsensusStatsV2 {
     fn is_initialized(&self) -> bool {
         !self.num_messages.is_empty()
     }
@@ -685,6 +832,15 @@ pub struct AuthorityPerEpochStore {
     /// Holds various data from consensus_quarantine in a more easily
     /// accessible form.
     consensus_output_cache: ConsensusOutputCache,
+    /// The handler object state for the P-COOL flow: the map from transaction
+    /// key to assigned commit, and the rows not yet written to the table.
+    /// `None` without the flow.
+    handler_object_state: Option<HandlerObjectState>,
+    /// See [`Self::pcool_bookkeeping_enabled`].
+    pcool_bookkeeping_enabled: bool,
+    /// See [`Self::fail_next_watcher_completion_for_testing`].
+    #[cfg(test)]
+    fail_next_watcher_completion: std::sync::atomic::AtomicBool,
 
     protocol_config: ProtocolConfig,
 
@@ -729,6 +885,13 @@ pub struct AuthorityPerEpochStore {
     /// `Rejected` response instead of waiting for the gRPC deadline.
     dropped_tx_status_cache: super::dropped_tx_status_cache::DroppedTxStatusCache,
 
+    /// The attestors cut off for the rest of the epoch, as of the last
+    /// checkpoint this node executed: the squared units of their refuted
+    /// attestations reached `attestation_max_refuted_units_squared`, so every
+    /// validator drops the transactions they attest. A fullnode reads the set
+    /// to submit through other validators. Kept by the checkpoint executor.
+    cut_off_attestors: RwLock<BTreeSet<AuthorityName>>,
+
     /// The active deny rule set: the union of the mirrored on-chain state
     /// and the stake-weighted aggregate of the recorded deny rule proposals.
     /// Recomputed via `store_active_transaction_deny_rules` in
@@ -756,6 +919,11 @@ pub struct AuthorityPerEpochStore {
     /// in `start_epoch_specific_validator_components`. Left empty in tests.
     soft_locks: OnceCell<Arc<PreConsensusSoftLocks>>,
 
+    /// Effects of executed transactions, read by the quarantine flush to
+    /// derive a commit's rows of the handler object state. Wired by `AuthorityState`
+    /// once the execution cache exists; the next epoch's store inherits it.
+    effects_store: OnceCell<Arc<dyn TransactionCacheRead>>,
+
     /// Used to notify all epoch specific tasks that user certs are closed.
     user_certs_closed_notify: NotifyOnce,
 
@@ -780,6 +948,8 @@ pub struct AuthorityPerEpochStore {
     /// MutexTable for transaction locks (prevent concurrent execution of same
     /// transaction)
     mutex_table: MutexTable<TransactionDigest>,
+    /// MutexTable for signing, so concurrent requests sign a transaction once
+    signing_mutex_table: MutexTable<TransactionDigest>,
     /// Mutex table for shared version assignment
     version_assignment_mutex_table: MutexTable<ObjectId>,
 
@@ -809,6 +979,15 @@ pub struct AuthorityPerEpochStore {
     randomness_manager: OnceCell<tokio::sync::Mutex<RandomnessManager>>,
     randomness_reporter: OnceCell<RandomnessReporter>,
 
+    /// Set once this node executes downloaded checkpoints for the rest of the
+    /// epoch instead of building them from consensus.
+    synced_checkpoint_execution: watch::Sender<bool>,
+    /// Held by the consensus handler while it processes a commit.
+    consensus_commit_guard: tokio::sync::Mutex<()>,
+    /// The last commit the consensus handler finished processing, seeded
+    /// from the consensus resume point.
+    last_handled_commit: std::sync::atomic::AtomicU64,
+
     /// Monitors local observations of misbehaviors and sends reports.
     pub(crate) misbehavior_monitor: MisbehaviorMonitor,
     /// Aggregates incoming misbehavior reports from peers.
@@ -830,6 +1009,23 @@ pub struct AuthorityEpochTables {
     /// Map from ObjectReference to transaction locking that object
     #[default_options_override_fn = "owned_object_locked_transactions_table_default_config"]
     owned_object_locked_transactions: DBMap<ObjectReference, LockDetailsWrapper>,
+
+    /// The rows of the handler object state, for P-COOL deterministic
+    /// post-consensus validation (see [`handler_object_state`]): every object
+    /// version produced by a commit the handler assigned. Written by each
+    /// commit's quarantine flush in the same batch as `last_consensus_stats`,
+    /// and by the checkpoint executor in a separate batch just before each
+    /// checkpoint's outputs. One write per written object version per
+    /// commit. Validation reads the row at an input's version by key, and
+    /// seeks the rows of the input's id above or below a version, so the
+    /// table is indexed by id as well as by key.
+    #[default_options_override_fn = "handler_processed_objects_table_default_config"]
+    handler_processed_objects: DBMap<ObjectKey, HandlerProcessedObject>,
+
+    /// The `Refuted` attestation totals of each commit that has any (see
+    /// [`handler_object_state`]). Written by the commit's quarantine flush in
+    /// the same batch as `last_consensus_stats`; read when the store opens.
+    attestation_totals_by_commit: DBMap<CommitIndex, AttestationTotals>,
 
     /// Signatures over transaction effects that we have signed and returned to
     /// users. We store this to avoid re-signing the same effects twice.
@@ -863,6 +1059,35 @@ pub struct AuthorityEpochTables {
     /// that we won't receive another handle_consensus_transaction call for
     /// the given digest. This probably means at epoch change.
     consensus_message_processed: DBMap<SequencedConsensusTransactionKey, bool>,
+
+    /// The post-consensus validation decision of every candidate of a
+    /// consensus commit, keyed by commit and transaction digest. Written when
+    /// the handler first validates the commit and deleted when the commit's
+    /// output flushes, so a commit replayed after a restart finds them. The
+    /// rows of a commit whose output never flushes, such as one the handler
+    /// abandons at the switch to synced checkpoints, stay until the epoch ends.
+    pub(crate) post_consensus_decisions:
+        DBMap<(CommitIndex, TransactionDigest), SavedPostConsensusDecision>,
+    /// The candidates of a consensus commit in consensus order, written in
+    /// the same batch as their rows in `post_consensus_decisions`, so its
+    /// presence means every candidate of the commit has a decision. A digest
+    /// appears once per copy of the transaction validated at the commit.
+    pub(crate) post_consensus_decision_candidates: DBMap<CommitIndex, Vec<TransactionDigest>>,
+
+    /// The last commit the consensus handler processed before this node
+    /// switched to executing synced checkpoints for the rest of the epoch,
+    /// under the key 0. Written when the switch starts, so a restart replays
+    /// the commits up to it and processes none after it.
+    last_commit_before_synced_checkpoint_execution: DBMap<u64, CommitIndex>,
+
+    /// The commit whose roots include the transaction, for every root of the
+    /// epoch with a digest, system transactions included, when the epoch
+    /// enables transaction dependencies. Written when the
+    /// commit's output flushes and never deleted within the epoch, so
+    /// post-consensus validation of a later commit places a transaction
+    /// dependency at its commit however far the flush or local execution has
+    /// got. Held in the quarantine overlay before the flush.
+    pub(crate) root_commits: DBMap<TransactionDigest, CommitIndex>,
 
     /// Map stores pending transactions that this authority submitted to
     /// consensus
@@ -973,7 +1198,9 @@ pub struct AuthorityEpochTables {
     pub(crate) dkg_output: DBMap<u64, dkg_v1::Output<PkG, EncG>>,
     /// Successor of `dkg_output`. Wraps the output in an `Option` so the
     /// terminal-failure verdict is persistable: `Some(out)` = success,
-    /// `None` = DKG failed (terminal), table-absent = still pending.
+    /// `None` = DKG failed (terminal), table-absent = still pending. `None` is
+    /// only written when `allow_dkg_completion_after_timeout` is off; with the
+    /// flag on, DKG times out per commit instead and can still complete.
     /// `RandomnessManager::try_new` loads this table first and falls back to
     /// `dkg_output` for backward compatibility with existing epoch stores.
     pub(crate) dkg_output_v2: DBMap<u64, Option<dkg_v1::Output<PkG, EncG>>>,
@@ -994,6 +1221,13 @@ pub struct AuthorityEpochTables {
     /// Accumulated per-object debts for congestion control.
     congestion_control_object_debts: DBMap<ObjectId, CongestionPerObjectDebt>,
 
+    /// The execution time, past the budget of the commit that scheduled it,
+    /// still ahead of a transaction, for its dependents at later commits. A
+    /// row stays until the epoch ends, also once its debt has aged to
+    /// nothing: `root_commits` holds a row for each of these transactions
+    /// for as long.
+    congestion_control_transaction_debts: DBMap<TransactionDigest, CongestionTransactionDebt>,
+
     /// Accumulated per-object debts for randomness congestion control.
     congestion_control_randomness_object_debts: DBMap<ObjectId, CongestionPerObjectDebt>,
 
@@ -1011,6 +1245,12 @@ pub struct AuthorityEpochTables {
     /// construction.
     pub(crate) received_reports_state:
         DBMap<u8, report_aggregator::DBReceivedReportsStatePerAuthority>,
+
+    /// The scores computed in the commit that completes the EndOfPublish
+    /// quorum, by a scorer version that scores there (singleton, keyed by
+    /// `SINGLETON_KEY`). Written in that commit's batch; read when the store
+    /// opens.
+    pub(crate) final_validator_scores: DBMap<u64, Vec<u64>>,
 }
 
 fn signed_transactions_table_default_config() -> DBOptions {
@@ -1033,6 +1273,13 @@ fn pending_consensus_transactions_table_default_config() -> DBOptions {
     default_db_options()
         .optimize_for_write_throughput()
         .optimize_for_large_values_no_scan(1 << 10)
+}
+
+/// The lock table's options plus a prefix extractor over the object id, the
+/// leading [`ObjectId::LENGTH`] bytes of the serialized [`ObjectKey`].
+fn handler_processed_objects_table_default_config() -> DBOptions {
+    owned_object_locked_transactions_table_default_config()
+        .with_fixed_prefix_extractor(ObjectId::LENGTH)
 }
 
 impl AuthorityEpochTables {
@@ -1268,11 +1515,39 @@ impl AuthorityPerEpochStore {
             committee.clone(),
             non_committee_validators,
             signature_verifier_metrics,
-            protocol_config.accept_passkey_in_multisig(),
-            protocol_config.additional_multisig_checks(),
+            VerifyParams::from_protocol_config(&protocol_config),
         );
 
-        let consensus_output_cache = ConsensusOutputCache::new(&tables);
+        let consensus_output_cache = ConsensusOutputCache::new(&tables, &protocol_config);
+        let resume_point = protocol_config.enable_pcool_flow().then(|| {
+            tables
+                .get_last_consensus_index()
+                .expect("AuthorityEpochTables should hold a readable consensus resume point")
+                .unwrap_or_default()
+                .sub_dag_index
+        });
+        let handler_object_state = resume_point
+            .map(|resume_point| -> IotaResult<_> {
+                let attestation_totals = tables
+                    .attestation_totals_by_commit
+                    .safe_iter()
+                    .collect::<Result<BTreeMap<_, _>, _>>()?;
+                let state =
+                    HandlerObjectState::new(resume_point, attestation_totals, metrics.clone());
+                // Seeds the sum, so a restart does not forget who is cut off.
+                if let Some(max_refuted_units_squared) =
+                    protocol_config.attestation_max_refuted_units_squared_as_option()
+                {
+                    state.attestors_cut_off_as_of(
+                        horizon(&protocol_config, resume_point),
+                        max_refuted_units_squared,
+                    );
+                }
+                Ok(state)
+            })
+            .transpose()?;
+        let pcool_bookkeeping_enabled =
+            committee.authority_exists(&name) && protocol_config.enable_pcool_flow();
 
         // Seed the quarantine's in-memory overload-notification cache from the
         // persisted table. This is the only point we iterate the table; all
@@ -1318,6 +1593,13 @@ impl AuthorityPerEpochStore {
         // correct for the fresh-epoch path.
         if protocol_config.calculate_validator_scores() {
             scoreboard.update_scores(&report_aggregator);
+            if let Some(scores) = tables
+                .final_validator_scores
+                .get(&SINGLETON_KEY)
+                .expect("AuthorityEpochTables should be readable")
+            {
+                scoreboard.restore_final_scores(scores);
+            }
         }
 
         let s = Arc::new(Self {
@@ -1326,6 +1608,10 @@ impl AuthorityPerEpochStore {
             protocol_config,
             tables: ArcSwapOption::new(Some(Arc::new(tables))),
             consensus_output_cache,
+            handler_object_state,
+            pcool_bookkeeping_enabled,
+            #[cfg(test)]
+            fail_next_watcher_completion: Default::default(),
             consensus_quarantine: RwLock::new(ConsensusOutputQuarantine::new(
                 highest_executed_checkpoint,
                 cached_overload_notifications,
@@ -1346,12 +1632,15 @@ impl AuthorityPerEpochStore {
             executed_digests_notify_read: NotifyRead::new(),
             signed_effects_digests_cache,
             dropped_tx_status_cache: super::dropped_tx_status_cache::DroppedTxStatusCache::new(),
+            cut_off_attestors: Default::default(),
             active_transaction_deny_rules,
             mirrored_transaction_deny_rules,
             soft_locks: OnceCell::new(),
+            effects_store: OnceCell::new(),
             end_of_publish: Mutex::new(end_of_publish),
             pending_consensus_certificates: RwLock::new(pending_consensus_certificates),
             mutex_table: MutexTable::new(MUTEX_TABLE_SIZE),
+            signing_mutex_table: MutexTable::new(MUTEX_TABLE_SIZE),
             version_assignment_mutex_table: MutexTable::new(MUTEX_TABLE_SIZE),
             epoch_open_time: current_time,
             epoch_close_time: Default::default(),
@@ -1361,6 +1650,11 @@ impl AuthorityPerEpochStore {
             chain,
             randomness_manager: OnceCell::new(),
             randomness_reporter: OnceCell::new(),
+            synced_checkpoint_execution: watch::channel(false).0,
+            consensus_commit_guard: tokio::sync::Mutex::new(()),
+            last_handled_commit: std::sync::atomic::AtomicU64::new(
+                resume_point.unwrap_or_default(),
+            ),
             misbehavior_monitor,
             report_aggregator,
             scoreboard,
@@ -1413,6 +1707,84 @@ impl AuthorityPerEpochStore {
         self.randomness_reporter.get().cloned()
     }
 
+    /// Whether this node executes downloaded checkpoints for the rest of the
+    /// epoch instead of building them from consensus. Once set, the
+    /// consensus handler processes no further commits of the epoch and the
+    /// checkpoint builder stops.
+    pub fn is_executing_synced_checkpoints(&self) -> bool {
+        *self.synced_checkpoint_execution.borrow()
+    }
+
+    /// Marks that this node executes downloaded checkpoints for the rest of
+    /// the epoch. Returns once the consensus handler is between commits, so no
+    /// commit is processed against state that executing those checkpoints
+    /// writes, and once the last commit the handler processed is saved, so
+    /// a restart processes no later commit. Returns at once if this was
+    /// already done.
+    pub async fn start_executing_synced_checkpoints(&self) {
+        if self.synced_checkpoint_execution.send_replace(true) {
+            return;
+        }
+        let _commit_guard = self.consensus_commit_guard.lock().await;
+        // The tables are gone only once the epoch has ended, when nothing
+        // replays this epoch's commits any more.
+        if let Ok(tables) = self.tables() {
+            let last_handled_commit = self
+                .last_handled_commit
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if tables
+                .last_commit_before_synced_checkpoint_execution
+                .get(&0)
+                .expect("db error")
+                .is_none()
+            {
+                tables
+                    .last_commit_before_synced_checkpoint_execution
+                    .insert(&0, &last_handled_commit)
+                    .expect("db error");
+            }
+        }
+    }
+
+    /// The last commit the consensus handler processed before this node
+    /// switched to executing synced checkpoints in this epoch, if it did.
+    /// Saved by [`Self::start_executing_synced_checkpoints`].
+    pub fn last_commit_before_synced_checkpoint_execution(
+        &self,
+    ) -> IotaResult<Option<CommitIndex>> {
+        Ok(self
+            .tables()?
+            .last_commit_before_synced_checkpoint_execution
+            .get(&0)?)
+    }
+
+    /// Records that the consensus handler finished processing commit
+    /// `index`. Call with the commit guard held.
+    pub(crate) fn record_handled_commit(&self, index: CommitIndex) {
+        self.last_handled_commit
+            .fetch_max(index, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Marks this node as executing synced checkpoints for the rest of the
+    /// epoch again after a restart, from the consensus handler once it reaches
+    /// a commit after the one [`Self::last_commit_before_synced_checkpoint_execution`]
+    /// returns. The caller holds the commit guard, so no commit is in progress.
+    pub(crate) fn resume_executing_synced_checkpoints(&self) {
+        self.synced_checkpoint_execution.send_replace(true);
+    }
+
+    /// Completes once `start_executing_synced_checkpoints` has been called.
+    pub async fn wait_for_synced_checkpoint_execution(&self) {
+        let mut started = self.synced_checkpoint_execution.subscribe();
+        // The sender lives as long as `self`, so this cannot fail.
+        let _ = started.wait_for(|started| *started).await;
+    }
+
+    /// Held by the consensus handler while it processes one commit.
+    pub(crate) async fn lock_consensus_commit(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.consensus_commit_guard.lock().await
+    }
+
     pub async fn set_randomness_manager(
         &self,
         mut randomness_manager: RandomnessManager,
@@ -1451,6 +1823,33 @@ impl AuthorityPerEpochStore {
         self.epoch_start_configuration.epoch_start_state()
     }
 
+    /// Feeds `report` into this epoch's report aggregator as if `reporter`
+    /// had sent it through consensus, then recomputes the scores of scorer
+    /// versions 1 and 2. Scorer version 3 scores only in the commit that
+    /// completes the EndOfPublish quorum, so this call leaves its scores
+    /// unchanged. The aggregator row is not persisted, so the report does not
+    /// survive a restart of the node.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn process_misbehavior_report_for_testing(
+        &self,
+        reporter: crate::consensus_types::AuthorityIndex,
+        report: &iota_types::messages_consensus::VersionedMisbehaviorReport,
+    ) {
+        self.report_aggregator
+            .validate_report(report)
+            .expect("report must match the epoch's scorer version and committee size");
+        self.report_aggregator.process_report(reporter, report);
+        self.scoreboard.update_scores(&self.report_aggregator);
+    }
+
+    /// The latest published scores, one entry per consensus authority index.
+    /// Under scorer version 3 they stay at `MAX_SCORE` until the commit that
+    /// completes the EndOfPublish quorum.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn current_scores_for_testing(&self) -> Vec<u64> {
+        self.scoreboard.current_scores()
+    }
+
     pub fn get_chain_identifier(&self) -> ChainIdentifier {
         self.chain.0
     }
@@ -1471,7 +1870,7 @@ impl AuthorityPerEpochStore {
         assert_eq!(self.epoch() + 1, new_committee.epoch);
         self.record_reconfig_halt_duration_metric();
         self.record_epoch_total_duration_metric();
-        Self::new(
+        let next_epoch_store = Self::new(
             name,
             Arc::new(new_committee),
             &self.parent_path,
@@ -1484,7 +1883,13 @@ impl AuthorityPerEpochStore {
             expensive_safety_check_config,
             self.chain,
             previous_epoch_last_checkpoint,
-        )
+        )?;
+        // The execution cache outlives the epoch, so the next store reads
+        // effects through the same handle.
+        if let Some(effects_store) = self.effects_store.get() {
+            next_epoch_store.set_effects_store(effects_store.clone());
+        }
+        Ok(next_epoch_store)
     }
 
     pub fn new_at_next_epoch_for_testing(
@@ -1512,6 +1917,43 @@ impl AuthorityPerEpochStore {
 
     pub fn committee(&self) -> &Arc<Committee> {
         &self.committee
+    }
+
+    /// Returns the hostname of the validator at `authority_index` in this
+    /// epoch's committee, or `None` when the committee has no such member.
+    pub(crate) fn hostname_by_authority_index(&self, authority_index: u32) -> Option<&str> {
+        // `committee_validators()` is not in authority index order, so the
+        // validator is found by its name.
+        let name = self.committee.authority_by_index(authority_index)?;
+
+        self.epoch_start_state()
+            .committee_validators()
+            .iter()
+            .find(|validator| validator.authority_name() == *name)
+            .map(|validator| validator.hostname.as_str())
+    }
+
+    /// Returns the scores in committee member index order, which is how
+    /// `validator_set::advance_epoch()` reads the scores vector of the
+    /// change-epoch transaction: the entry at position `p` is the score of
+    /// the validator whose committee member index is `p`.
+    /// `scores_by_authority_index` is as `Scoreboard::current_scores()`
+    /// returns it; the committee member indices come from this epoch's
+    /// [`EpochStartSystemState::authority_indices_to_committee_member_indices()`].
+    ///
+    /// # Panics
+    ///
+    /// If `scores_by_authority_index` has more or fewer entries than the
+    /// committee has members.
+    pub fn scores_for_advance_epoch(&self, scores_by_authority_index: &[u64]) -> Vec<u64> {
+        let committee_member_indices_by_authority_index = self
+            .epoch_start_state()
+            .authority_indices_to_committee_member_indices(&self.committee);
+
+        scores_by_committee_member_index(
+            scores_by_authority_index,
+            &committee_member_indices_by_authority_index,
+        )
     }
 
     pub fn protocol_config(&self) -> &ProtocolConfig {
@@ -1625,6 +2067,12 @@ impl AuthorityPerEpochStore {
         TxLockGuard(self.mutex_table.acquire_lock(*digest))
     }
 
+    /// Acquire the lock for signing a tx, held from the check for an earlier
+    /// signature until the signed tx is written.
+    pub(crate) fn acquire_signing_lock(&self, digest: &TransactionDigest) -> MutexGuard {
+        self.signing_mutex_table.acquire_lock(*digest)
+    }
+
     pub fn store_reconfig_state(&self, new_state: &ReconfigState) -> IotaResult {
         self.tables()?
             .reconfig_state
@@ -1720,6 +2168,713 @@ impl AuthorityPerEpochStore {
         } else {
             Ok(tables.transaction_key_to_digest.get(key).expect("db error"))
         }
+    }
+
+    /// Whether this node keeps the handler object state: the
+    /// `enable_pcool_flow` flag is on and this node is in the epoch's
+    /// committee. Every write to the handler object state, the execution
+    /// watcher and the commit assignment check this rather than the flag alone.
+    /// A node outside the committee runs no consensus handler, so no
+    /// transaction it executes would have its commit assigned.
+    pub fn pcool_bookkeeping_enabled(&self) -> bool {
+        self.pcool_bookkeeping_enabled
+    }
+
+    /// Makes the execution watcher's next commit completion fail with a
+    /// storage error instead of marking the commit fully executed.
+    #[cfg(test)]
+    pub fn fail_next_watcher_completion_for_testing(&self) {
+        self.fail_next_watcher_completion
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The error [`Self::fail_next_watcher_completion_for_testing`] asked
+    /// for, once.
+    #[cfg(test)]
+    pub(crate) fn injected_watcher_completion_error(&self) -> IotaResult {
+        if self
+            .fail_next_watcher_completion
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(IotaError::Storage(
+                "injected failure of the execution watcher's commit completion".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Assigns commit `index` to its roots and hands the commit to the
+    /// execution watcher; see
+    /// [`HandlerObjectState::assign_commit_to_transactions`]. Call it once per
+    /// commit while the handler processes it, before any of its transactions
+    /// can be scheduled: [`Self::record_executed_transaction`] records rows
+    /// only for a transaction whose commit is assigned.
+    pub fn assign_commit_to_transactions(&self, index: CommitIndex, roots: Vec<TransactionKey>) {
+        let Some(handler_object_state) = &self.handler_object_state else {
+            return;
+        };
+        handler_object_state.assign_commit_to_transactions(index, roots);
+    }
+
+    /// See [`HandlerObjectState::assign_to_a_new_commit_for_testing`]. Does
+    /// nothing on a node that keeps no handler object state.
+    pub fn assign_to_a_new_commit_for_testing(&self, keys: &[TransactionKey]) {
+        if let Some(handler_object_state) = &self.handler_object_state {
+            handler_object_state.assign_to_a_new_commit_for_testing(keys);
+        }
+    }
+
+    /// The execution watcher's end of the assigned-commit channel; `None` once
+    /// a watcher has taken it, or without the P-COOL flow. See
+    /// [`HandlerObjectState::take_assigned_commits_receiver`].
+    pub fn take_assigned_commits_receiver(&self) -> Option<UnboundedReceiver<AssignedCommit>> {
+        let Some(handler_object_state) = &self.handler_object_state else {
+            return None;
+        };
+        handler_object_state.take_assigned_commits_receiver()
+    }
+
+    /// Receiver of the highest fully executed commit, or `None` without the
+    /// P-COOL flow; see
+    /// [`HandlerObjectState::subscribe_highest_fully_executed_commit`].
+    pub fn subscribe_highest_fully_executed_commit(&self) -> Option<watch::Receiver<CommitIndex>> {
+        let Some(handler_object_state) = &self.handler_object_state else {
+            return None;
+        };
+        Some(handler_object_state.subscribe_highest_fully_executed_commit())
+    }
+
+    /// Records that the execution watcher stopped on `error`; see
+    /// [`HandlerObjectState::record_execution_watcher_error`].
+    pub(crate) fn record_execution_watcher_error(&self, error: &IotaError) {
+        let Some(handler_object_state) = &self.handler_object_state else {
+            return;
+        };
+        handler_object_state.record_execution_watcher_error(error)
+    }
+
+    /// Waits until commit `index` and everything below it is fully executed;
+    /// see [`HandlerObjectState::wait_for_fully_executed_commit`], including
+    /// when it panics.
+    pub async fn wait_for_fully_executed_commit(&self, index: CommitIndex) {
+        let Some(handler_object_state) = &self.handler_object_state else {
+            return;
+        };
+        handler_object_state
+            .wait_for_fully_executed_commit(index)
+            .await
+    }
+
+    /// The highest commit whose post-consensus validation decisions are saved,
+    /// if any. A commit's decisions are deleted in the batch that moves the
+    /// consensus resume point past it, so this is the last commit the handler
+    /// validated, or `None` when it validated none above the resume point.
+    pub(crate) fn last_validated_commit(&self) -> IotaResult<Option<CommitIndex>> {
+        Ok(self
+            .tables()?
+            .post_consensus_decision_candidates
+            .safe_range_iter_reversed(..)
+            .next()
+            .transpose()?
+            .map(|(index, _)| index))
+    }
+
+    /// The saved post-consensus validation decision for `digest` at commit
+    /// `index`, if the handler validated that commit and its output has not
+    /// flushed yet.
+    pub(crate) fn post_consensus_decision(
+        &self,
+        index: CommitIndex,
+        digest: TransactionDigest,
+    ) -> IotaResult<Option<SavedPostConsensusDecision>> {
+        Ok(self
+            .tables()?
+            .post_consensus_decisions
+            .get(&(index, digest))?)
+    }
+
+    /// Whether a post-consensus validation decision for `digest` at commit
+    /// `index` is saved; see [`Self::post_consensus_decision`]. For cluster
+    /// tests.
+    #[cfg(msim)]
+    pub fn has_post_consensus_decision_for_testing(
+        &self,
+        index: CommitIndex,
+        digest: TransactionDigest,
+    ) -> IotaResult<bool> {
+        Ok(self.post_consensus_decision(index, digest)?.is_some())
+    }
+
+    /// Saves the decisions of every candidate of commit `index`, in consensus
+    /// order, together with the commit's candidate list, in one batch. A
+    /// digest with several copies validated appears once per copy, each entry
+    /// with the digest's decision.
+    pub(crate) fn persist_post_consensus_decisions(
+        &self,
+        index: CommitIndex,
+        decisions: &[(TransactionDigest, SavedPostConsensusDecision)],
+    ) -> IotaResult {
+        let tables = self.tables()?;
+        let mut batch = tables.post_consensus_decisions.batch();
+        batch.insert_batch(
+            &tables.post_consensus_decisions,
+            decisions
+                .iter()
+                .map(|(digest, decision)| ((index, *digest), decision)),
+        )?;
+        batch.insert_batch(
+            &tables.post_consensus_decision_candidates,
+            [(
+                index,
+                decisions
+                    .iter()
+                    .map(|(digest, _)| *digest)
+                    .collect::<Vec<_>>(),
+            )],
+        )?;
+        batch.write()?;
+        Ok(())
+    }
+
+    /// Records the rows of one executed transaction in the handler object
+    /// state; see
+    /// [`HandlerObjectState::record_executed_transaction`]. The caller skips
+    /// genesis transactions, the epoch-0 migration transactions among them,
+    /// and the change-epoch transaction, which run outside any commit.
+    ///
+    /// Every other execution belongs to a commit the handler has assigned,
+    /// unless this node executes synced checkpoints for the rest of the
+    /// epoch; then the handler processes no further commit and nothing is
+    /// recorded.
+    ///
+    /// # Panics
+    ///
+    /// On any other execution the handler has not assigned. Its outputs would
+    /// become readable without rows, and validation would then read state the
+    /// rows do not describe. The panic comes before the outputs are written,
+    /// so after a restart the handler replays the commit and assigns it before
+    /// the transaction executes again.
+    pub fn record_executed_transaction(&self, key: &TransactionKey, effects: &TransactionEffects) {
+        let Some(handler_object_state) = &self.handler_object_state else {
+            return;
+        };
+        if handler_object_state.record_executed_transaction(key, effects)
+            || self.is_executing_synced_checkpoints()
+        {
+            return;
+        }
+        fatal!("transaction {key:?} executed without its commit assigned by the consensus handler");
+    }
+
+    /// Marks commit `index` fully executed, or does nothing once the quarantine
+    /// flush has completed the commit; see
+    /// [`HandlerObjectState::record_commit_fully_executed`].
+    pub fn record_commit_fully_executed(
+        &self,
+        index: CommitIndex,
+        upserts: &[(ObjectKey, HandlerProcessedObject)],
+        attestation_totals: AttestationTotals,
+    ) -> IotaResult {
+        let Some(handler_object_state) = &self.handler_object_state else {
+            return Ok(());
+        };
+        let tables = self.tables()?;
+        // The check needs no lock: a row that exists is never removed, it
+        // only moves from memory to the table. A row that appears right after
+        // this check is put in memory a second time with the same value, and
+        // the commit's flush writes it and removes it from memory.
+        let inserts = handler_object_state.rows_not_yet_present(&tables, upserts)?;
+        // Held so a flush cannot complete this commit between the guard inside
+        // and the upserts: the flush runs under the write lock throughout.
+        let _quarantine = self.consensus_quarantine.read();
+        handler_object_state.record_commit_fully_executed(
+            index,
+            upserts,
+            &inserts,
+            attestation_totals,
+        );
+        Ok(())
+    }
+
+    /// The `Refuted` attestation totals of `roots`, one commit's transactions;
+    /// empty when this node does not cut off attestors.
+    pub fn commit_attestation_totals(
+        &self,
+        roots: &[TransactionDigest],
+    ) -> IotaResult<AttestationTotals> {
+        if self.cutoff_max_refuted_units_squared().is_none() {
+            return Ok(AttestationTotals::default());
+        }
+        let records = self
+            .effects_store()
+            .try_multi_get_attestation_records_in_epoch(self.epoch(), roots)?;
+        Ok(AttestationTotals::default().with_records(&records))
+    }
+
+    /// The attestors whose squared refuted units in the commits through
+    /// `horizon` reached `attestation_max_refuted_units_squared`; empty when
+    /// this node does not cut off attestors.
+    pub fn attestors_cut_off_as_of(&self, horizon: CommitIndex) -> BTreeSet<u8> {
+        match (
+            &self.handler_object_state,
+            self.cutoff_max_refuted_units_squared(),
+        ) {
+            (Some(state), Some(max_refuted_units_squared)) => {
+                state.attestors_cut_off_as_of(horizon, max_refuted_units_squared)
+            }
+            _ => BTreeSet::new(),
+        }
+    }
+
+    /// This validator's committee index if it is cut off as of the highest
+    /// horizon read so far, the resume point's at open or validation's since;
+    /// `None` otherwise, or when this node does not cut off attestors.
+    pub fn own_index_if_cut_off(&self) -> Option<u8> {
+        let max_refuted_units_squared = self.cutoff_max_refuted_units_squared()?;
+        let state = self.handler_object_state.as_ref()?;
+        let index = u8::try_from(self.committee().authority_index(&self.name)?).ok()?;
+        state
+            .is_cut_off_as_of_highest_horizon(index, max_refuted_units_squared)
+            .then_some(index)
+    }
+
+    /// The attestors cut off for the rest of the epoch, as of the last
+    /// checkpoint this node executed; empty when the cutoff is off.
+    pub fn cut_off_attestors(&self) -> BTreeSet<AuthorityName> {
+        self.cut_off_attestors.read().clone()
+    }
+
+    /// Replaces the cut-off attestors with `attestors` and logs each one
+    /// that was not among them before.
+    pub(crate) fn set_cut_off_attestors(&self, attestors: BTreeSet<AuthorityName>) {
+        let mut cut_off_attestors = self.cut_off_attestors.write();
+        for attestor in attestors.difference(&cut_off_attestors) {
+            info!(
+                epoch = self.epoch(),
+                attestor = ?attestor.concise(),
+                "attestor cut off for the rest of the epoch, as of the last executed checkpoint"
+            );
+        }
+        *cut_off_attestors = attestors;
+    }
+
+    /// `attestation_max_refuted_units_squared`, when set and this node keeps
+    /// the P-COOL bookkeeping.
+    fn cutoff_max_refuted_units_squared(&self) -> Option<u64> {
+        self.pcool_bookkeeping_enabled
+            .then(|| {
+                self.protocol_config()
+                    .attestation_max_refuted_units_squared_as_option()
+            })
+            .flatten()
+    }
+
+    /// Stages the rows of a commit flushing out of the quarantine into
+    /// `batch`. Returns them for the caller to remove from memory once `batch`
+    /// is written, or `None` when this node does not keep the handler object
+    /// state.
+    ///
+    /// A commit the execution watcher completed stages only its rows still
+    /// held in memory; see [`HandlerObjectState::take_completed_commit_rows`].
+    /// Otherwise the flush completes the commit, deriving its rows from the
+    /// effects of the transactions it checkpointed. A commit replayed after a
+    /// restart has no rows in memory, since its transactions executed before
+    /// the crash and are not executed again.
+    fn stage_flushed_commit_rows(
+        &self,
+        index: CommitIndex,
+        pending_checkpoints: &[PendingCheckpoint],
+        batch: &mut DBBatch,
+    ) -> IotaResult<Option<FlushedCommitRows>> {
+        let Some(handler_object_state) = &self.handler_object_state else {
+            return Ok(None);
+        };
+        if !self.pcool_bookkeeping_enabled {
+            return Ok(None);
+        }
+        let tables = self.tables()?;
+        let rows = match handler_object_state.take_completed_commit_rows(index) {
+            Some(rows) => rows,
+            None => {
+                let roots = self.commit_root_digests(&tables, index, pending_checkpoints)?;
+                let rows = self.handler_rows_from_effects(index, &roots)?;
+                handler_object_state.complete_commit_at_flush(
+                    index,
+                    &rows,
+                    self.commit_attestation_totals(&roots)?,
+                );
+                rows
+            }
+        };
+        handler_object_state.write_commit_rows_to_batch(&tables, batch, index, &rows)?;
+        Ok(Some(FlushedCommitRows { index, rows }))
+    }
+
+    /// The digests of the roots of commit `index`, the transactions its
+    /// pending checkpoints hold.
+    ///
+    /// Every root of a flushing commit is in a checkpoint that has been built
+    /// and executed, so a root without a digest is an error.
+    fn commit_root_digests(
+        &self,
+        tables: &AuthorityEpochTables,
+        index: CommitIndex,
+        pending_checkpoints: &[PendingCheckpoint],
+    ) -> IotaResult<Vec<TransactionDigest>> {
+        let mut digests = Vec::new();
+        for key in pending_checkpoints
+            .iter()
+            .flat_map(|checkpoint| checkpoint.roots())
+        {
+            let digest = match key {
+                TransactionKey::Digest(digest) => *digest,
+                key => tables.transaction_key_to_digest.get(key)?.ok_or_else(|| {
+                    IotaError::GenericAuthority {
+                        error: format!("no digest for root {key:?} of flushing commit {index}"),
+                    }
+                })?,
+            };
+            digests.push(digest);
+        }
+        Ok(digests)
+    }
+
+    /// The rows of commit `index`, derived from the effects of its `roots`. A
+    /// root without effects is an error, so the flush batch is never written
+    /// without its rows.
+    fn handler_rows_from_effects(
+        &self,
+        index: CommitIndex,
+        roots: &[TransactionDigest],
+    ) -> IotaResult<Vec<(ObjectKey, HandlerProcessedObject)>> {
+        let effects = self
+            .effects_store()
+            .multi_get_executed_effects(roots)
+            .into_iter()
+            .zip(roots)
+            .map(|(effects, digest)| {
+                effects.ok_or(IotaError::TransactionEffectsNotFound { digest: *digest })
+            })
+            .collect::<IotaResult<Vec<_>>>()?;
+        Ok(handler_rows_for_commit(&effects, index))
+    }
+
+    /// Removes the rows of the flushed commits from memory, and raises the
+    /// highest fully executed commit. Call only after the flush batch has
+    /// been written.
+    fn evict_flushed_commit_rows(&self, flushed: &[FlushedCommitRows]) {
+        let Some(handler_object_state) = &self.handler_object_state else {
+            return;
+        };
+        for commit in flushed {
+            handler_object_state.evict_flushed_commit_rows(commit.index, &commit.rows);
+        }
+    }
+
+    /// Writes to the table the rows that the executions behind `effects`, the
+    /// transactions of one checkpoint, put in memory, then removes them from
+    /// memory. The checkpoint executor calls this before writing the
+    /// checkpoint's outputs and before its commits' quarantine flushes, so an
+    /// object is never written without its row. Does nothing when this node
+    /// does not keep the handler object state or the epoch has ended.
+    ///
+    /// Takes no lock: rows never change once written for a key, and no flush
+    /// deletes them, so this write commutes with every other row write.
+    pub fn persist_checkpoint_bookkeeping<'a>(
+        &self,
+        effects: impl IntoIterator<Item = &'a TransactionEffects>,
+    ) -> IotaResult {
+        let Some(handler_object_state) = &self.handler_object_state else {
+            return Ok(());
+        };
+        if !self.pcool_bookkeeping_enabled {
+            return Ok(());
+        }
+        let tables = match self.tables() {
+            Ok(tables) => tables,
+            Err(IotaError::EpochEnded(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let _scope = monitored_scope("PersistCheckpointBookkeeping");
+        let rows = {
+            let _scope = monitored_scope("PersistCheckpointBookkeeping::CollectRows");
+            handler_object_state.checkpoint_rows(effects)
+        };
+        if rows.is_empty() {
+            return Ok(());
+        }
+        {
+            let _scope = monitored_scope("PersistCheckpointBookkeeping::WriteBatch");
+            let mut batch = tables.handler_processed_objects.batch();
+            handler_object_state.write_checkpoint_rows_to_batch(&tables, &mut batch, &rows)?;
+            batch.write()?;
+        }
+        // Lets a test crash the node with the checkpoint's rows written and
+        // its outputs not.
+        fail_point!("crash-after-checkpoint-bookkeeping-write");
+        let _scope = monitored_scope("PersistCheckpointBookkeeping::EvictRows");
+        handler_object_state.evict_flushed_checkpoint_rows(&rows);
+        Ok(())
+    }
+
+    /// The row at `key`, the exact version a transaction names; see
+    /// [`HandlerObjectState::handler_processed_object`].
+    pub fn handler_processed_object(
+        &self,
+        key: &ObjectKey,
+    ) -> IotaResult<Option<HandlerProcessedObject>> {
+        let Some(handler_object_state) = &self.handler_object_state else {
+            return Ok(None);
+        };
+        let tables = self.tables()?;
+        handler_object_state.handler_processed_object(&tables, key)
+    }
+
+    /// The row of `id` at its highest version, with its key.
+    pub fn highest_handler_processed_row(
+        &self,
+        id: &ObjectId,
+    ) -> IotaResult<Option<(ObjectKey, HandlerProcessedObject)>> {
+        let Some(handler_object_state) = &self.handler_object_state else {
+            return Ok(None);
+        };
+        let tables = self.tables()?;
+        handler_object_state.highest_handler_processed_row(&tables, id)
+    }
+
+    /// The row of `id` at its lowest version above `version`, with its key.
+    pub fn lowest_handler_processed_row_above(
+        &self,
+        id: &ObjectId,
+        version: Version,
+    ) -> IotaResult<Option<(ObjectKey, HandlerProcessedObject)>> {
+        let Some(handler_object_state) = &self.handler_object_state else {
+            return Ok(None);
+        };
+        let tables = self.tables()?;
+        handler_object_state.lowest_handler_processed_row_above(&tables, id, version)
+    }
+
+    /// The row of `id` at its highest version below `version`, with its key;
+    /// see
+    /// [`HandlerObjectState::highest_handler_processed_row_below`].
+    pub fn highest_handler_processed_row_below(
+        &self,
+        id: &ObjectId,
+        version: Version,
+    ) -> IotaResult<Option<(ObjectKey, HandlerProcessedObject)>> {
+        let Some(handler_object_state) = &self.handler_object_state else {
+            return Ok(None);
+        };
+        let tables = self.tables()?;
+        handler_object_state.highest_handler_processed_row_below(&tables, id, version)
+    }
+
+    #[cfg(test)]
+    pub fn handler_object_state_for_testing(&self) -> &HandlerObjectState {
+        self.handler_object_state
+            .as_ref()
+            .expect("tests of the handler object state turn the P-COOL flow on")
+    }
+
+    /// Writes `handler_rows` to the table, then removes them from memory, with
+    /// the quarantine flush's locking and order of the two steps, but without
+    /// deriving the rows or completing the commit. Like the flush's
+    /// `last_consensus_stats`, the same batch raises the resume point a
+    /// reopened epoch store starts from to `commit_index`, unless it is
+    /// already higher. Tests of the flush itself use
+    /// [`Self::flush_commit_through_quarantine_for_testing`].
+    #[cfg(test)]
+    pub fn flush_commit_rows_for_testing(
+        &self,
+        commit_index: CommitIndex,
+        handler_rows: Vec<(ObjectKey, HandlerProcessedObject)>,
+    ) -> IotaResult {
+        self.flush_commit_rows_interleaved_for_testing(commit_index, handler_rows, || {})
+    }
+
+    /// [`Self::flush_commit_rows_for_testing`] with `between` run once the
+    /// rows are staged and before the batch is written, still
+    /// under the quarantine write lock.
+    #[cfg(test)]
+    pub fn flush_commit_rows_interleaved_for_testing(
+        &self,
+        commit_index: CommitIndex,
+        handler_rows: Vec<(ObjectKey, HandlerProcessedObject)>,
+        between: impl FnOnce(),
+    ) -> IotaResult {
+        let tables = self.tables()?;
+        let _quarantine = self.consensus_quarantine.write();
+        let mut batch = tables.handler_processed_objects.batch();
+        self.handler_object_state_for_testing()
+            .write_commit_rows_to_batch(&tables, &mut batch, commit_index, &handler_rows)?;
+        let resume_point = tables
+            .get_last_consensus_index()?
+            .map_or(0, |index| index.sub_dag_index);
+        if commit_index > resume_point {
+            batch.insert_batch(
+                &tables.last_consensus_stats,
+                [(
+                    LAST_CONSENSUS_STATS_ADDR,
+                    ExecutionIndicesWithStats {
+                        index: ExecutionIndices {
+                            last_committed_round: commit_index,
+                            sub_dag_index: commit_index,
+                            transaction_index: 0,
+                        },
+                        ..Default::default()
+                    },
+                )],
+            )?;
+        }
+        between();
+        batch.write()?;
+        self.handler_object_state_for_testing()
+            .evict_flushed_commit_rows(commit_index, &handler_rows);
+        Ok(())
+    }
+
+    /// The row at `key` in the table, skipping the rows held in memory and the
+    /// read-through cache.
+    #[cfg(test)]
+    pub fn durable_handler_processed_object_for_testing(
+        &self,
+        key: &ObjectKey,
+    ) -> IotaResult<Option<HandlerProcessedObject>> {
+        Ok(self.tables()?.handler_processed_objects.get(key)?)
+    }
+
+    /// Runs `during` while holding the consensus quarantine write lock, as a
+    /// commit push or a quarantine flush does.
+    #[cfg(test)]
+    pub fn hold_consensus_quarantine_for_testing(&self, during: impl FnOnce()) {
+        let _quarantine = self.consensus_quarantine.write();
+        during();
+    }
+
+    /// Flushes commit `index` out of the consensus quarantine through the
+    /// same path a running node takes, with one pending checkpoint of `roots`
+    /// at height `index` and checkpoint sequence number `index`. Calls must
+    /// use increasing indices. Returns the rows the flush wrote.
+    #[cfg(test)]
+    pub fn flush_commit_through_quarantine_for_testing(
+        &self,
+        index: CommitIndex,
+        roots: Vec<TransactionDigest>,
+    ) -> IotaResult<Vec<(ObjectKey, HandlerProcessedObject)>> {
+        self.push_commit_with_one_pending_checkpoint_for_testing(index, &roots)?;
+        self.flush_pushed_commits_for_testing(index, index, roots)
+    }
+
+    /// Flushes the commits already in the consensus quarantine whose pending
+    /// checkpoints are at or below `height`, through the same path a running
+    /// node takes: builds checkpoint `sequence` of `roots` at `height` and
+    /// handles it as executed. `sequence` must be above every checkpoint
+    /// built before. Returns the rows the flush wrote.
+    #[cfg(test)]
+    pub fn flush_pushed_commits_for_testing(
+        &self,
+        height: CheckpointHeight,
+        sequence: CheckpointSequenceNumber,
+        roots: Vec<TransactionDigest>,
+    ) -> IotaResult<Vec<(ObjectKey, HandlerProcessedObject)>> {
+        let summary = self.build_checkpoint_for_testing(height, sequence, &roots);
+        Ok(self
+            .finalize_checkpoint(&summary, &roots)?
+            .into_iter()
+            .flat_map(|commit| commit.rows)
+            .collect())
+    }
+
+    /// [`Self::flush_commit_through_quarantine_for_testing`] with `between`
+    /// run once the flush has completed the commit and staged its rows, and
+    /// before the batch is written, still under the quarantine write lock.
+    /// Runs only the flush part of the finalized checkpoint's handling.
+    #[cfg(test)]
+    pub fn flush_commit_through_quarantine_interleaved_for_testing(
+        &self,
+        index: CommitIndex,
+        roots: Vec<TransactionDigest>,
+        between: impl FnOnce(),
+    ) -> IotaResult {
+        self.push_commit_with_one_pending_checkpoint_for_testing(index, &roots)?;
+        self.build_checkpoint_for_testing(index, index, &roots);
+        let tables = self.tables()?;
+        let mut batch = tables.signed_effects_digests.batch();
+        let mut quarantine = self.consensus_quarantine.write();
+        let flushed = quarantine.update_highest_executed_checkpoint(index, self, &mut batch)?;
+        between();
+        batch.write()?;
+        self.evict_flushed_commit_rows(&flushed);
+        Ok(())
+    }
+
+    /// Pushes commit `index`, in consensus round `index`, into the consensus
+    /// quarantine with one pending checkpoint of `roots` at height `index`.
+    #[cfg(test)]
+    fn push_commit_with_one_pending_checkpoint_for_testing(
+        &self,
+        index: CommitIndex,
+        roots: &[TransactionDigest],
+    ) -> IotaResult {
+        let checkpoint = PendingCheckpoint::V1(PendingCheckpointContentsV1 {
+            roots: roots.iter().copied().map(TransactionKey::Digest).collect(),
+            details: PendingCheckpointInfo {
+                timestamp_ms: 0,
+                last_of_epoch: false,
+                checkpoint_height: index,
+            },
+        });
+        let mut output = ConsensusCommitOutput::new(index, index);
+        self.write_pending_checkpoint(&mut output, &checkpoint)?;
+        // Not the default stats: the stored `sub_dag_index` is the resume
+        // point a reopened epoch store starts from.
+        output.record_consensus_commit_stats(ExecutionIndicesWithStats {
+            index: ExecutionIndices {
+                last_committed_round: index,
+                sub_dag_index: index,
+                transaction_index: 0,
+            },
+            ..Default::default()
+        });
+        self.push_consensus_output_for_tests(output);
+        Ok(())
+    }
+
+    /// Builds checkpoint `sequence` of `roots` at checkpoint height `height`,
+    /// as the checkpoint builder does, so that its execution flushes the
+    /// commits whose pending checkpoints are at or below `height`.
+    #[cfg(test)]
+    fn build_checkpoint_for_testing(
+        &self,
+        height: CheckpointHeight,
+        sequence: CheckpointSequenceNumber,
+        roots: &[TransactionDigest],
+    ) -> CheckpointSummary {
+        use iota_sdk_types::GasCostSummary;
+        use iota_types::{base_types::ExecutionDigests, messages_checkpoint::CheckpointSummaryExt};
+
+        let contents = CheckpointContents::new_with_digests_only_for_tests(
+            roots
+                .iter()
+                .map(|digest| ExecutionDigests::new(*digest, TransactionEffectsDigest::ZERO)),
+        );
+        let summary = CheckpointSummary::new_with_protocol_config(
+            self.protocol_config(),
+            self.epoch(),
+            sequence,
+            0,
+            &contents,
+            None,
+            GasCostSummary::default(),
+            None,
+            0,
+            Vec::new(),
+            Vec::new(),
+            iota_types::attestation::AttestationTotals::default(),
+        );
+        self.process_constructed_checkpoint(height, NonEmpty::new((summary.clone(), contents)));
+        summary
     }
 
     pub fn revert_executed_transaction(&self, tx_digest: &TransactionDigest) -> IotaResult {
@@ -1936,6 +3091,19 @@ impl AuthorityPerEpochStore {
             .await
     }
 
+    /// Wait for any drop of a transaction at a commit. Unlike
+    /// [`Self::notify_read_dropped_digests`], this also returns on the drop of
+    /// this validator's own copy of the transaction for a reason that may come
+    /// from that copy's own signatures, which leaves the digest open for
+    /// another copy.
+    /// Not for answering a client: the error returned is not necessarily
+    /// the final status of the transaction.
+    pub(crate) async fn notify_read_any_drop(&self, digest: TransactionDigest) -> IotaError {
+        self.dropped_tx_status_cache
+            .notify_read_any_drop(digest)
+            .await
+    }
+
     #[cfg(test)]
     pub(crate) fn pending_dropped_digest_requests_for_testing(&self) -> usize {
         self.dropped_tx_status_cache.num_pending_for_testing()
@@ -1952,6 +3120,27 @@ impl AuthorityPerEpochStore {
         self.soft_locks
             .set(soft_locks)
             .expect("soft_locks should only be set once");
+    }
+
+    /// Wires the effects reader of the quarantine flush and the execution
+    /// watcher.
+    ///
+    /// # Panics
+    /// Panics if called more than once on the same instance.
+    pub fn set_effects_store(&self, effects_store: Arc<dyn TransactionCacheRead>) {
+        assert!(
+            self.effects_store.set(effects_store).is_ok(),
+            "effects_store should only be set once"
+        );
+    }
+
+    /// The effects reader of the quarantine flush and the execution watcher,
+    /// both of which run only with the P-COOL flow on, by which point
+    /// `AuthorityState` has wired it.
+    pub(crate) fn effects_store(&self) -> &Arc<dyn TransactionCacheRead> {
+        self.effects_store
+            .get()
+            .expect("effects_store should be wired before the first consensus commit flushes")
     }
 
     pub async fn notify_read_running_root(
@@ -1977,11 +3166,22 @@ impl AuthorityPerEpochStore {
         checkpoint: &CheckpointSummary,
         digests: &[TransactionDigest],
     ) -> IotaResult<()> {
+        self.finalize_checkpoint(checkpoint, digests)?;
+        Ok(())
+    }
+
+    /// [`Self::handle_finalized_checkpoint`], returning the rows of the
+    /// commits it flushed out of the quarantine.
+    fn finalize_checkpoint(
+        &self,
+        checkpoint: &CheckpointSummary,
+        digests: &[TransactionDigest],
+    ) -> IotaResult<Vec<FlushedCommitRows>> {
         let tables = match self.tables() {
             Ok(tables) => tables,
             // After Epoch ends, it is no longer necessary to remove pending transactions
             // because the table will not be used anymore and be deleted eventually.
-            Err(IotaError::EpochEnded(_)) => return Ok(()),
+            Err(IotaError::EpochEnded(_)) => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
         let mut batch = tables.signed_effects_digests.batch();
@@ -1993,8 +3193,13 @@ impl AuthorityPerEpochStore {
         let seq = checkpoint.sequence_number();
 
         let mut quarantine = self.consensus_quarantine.write();
-        quarantine.update_highest_executed_checkpoint(seq, self, &mut batch)?;
+        let flushed = quarantine.update_highest_executed_checkpoint(seq, self, &mut batch)?;
+        // No fsync: the write-then-evict order below, and the order against the
+        // effects the rows were derived from, hold across a process crash
+        // only; see the `handler_object_state` module docs.
         batch.write()?;
+        // Evict only after the corresponding entries are flushed to disk.
+        self.evict_flushed_commit_rows(&flushed);
 
         for digest in digests {
             self.signed_effects_digests_cache.remove(digest);
@@ -2003,7 +3208,7 @@ impl AuthorityPerEpochStore {
         self.consensus_output_cache
             .remove_executed_in_epoch(digests);
 
-        Ok(())
+        Ok(flushed)
     }
 
     pub fn get_all_pending_consensus_transactions(&self) -> Vec<ConsensusTransaction> {
@@ -2384,33 +3589,83 @@ impl AuthorityPerEpochStore {
     #[instrument("transactions_sequencing", level = "trace", skip_all, fields(tx_digest = ?transaction.digest(), scheduling_result = tracing::field::Empty))]
     fn try_schedule(
         &self,
-        transaction: &VerifiedExecutableTransaction,
+        transaction: &VerifiedExecutableAttestedTransaction,
         commit_round: CommitRound,
         dkg_failed: bool,
         generating_randomness: bool,
         previously_deferred_tx_digests: &PreviouslyDeferredTransactions,
         shared_object_congestion_tracker: &mut SharedObjectCongestionTracker,
+        dependency_state: Option<&CommitDependencyState>,
+        authority_metrics: &AuthorityMetrics,
     ) -> SchedulingResult {
         // Defer transaction if it uses randomness but we aren't generating any this
-        // round. Don't defer if DKG has permanently failed; in that case we
-        // need to ignore.
+        // round. Don't defer if DKG has failed or timed out for this commit; in
+        // that case we need to ignore.
         if !dkg_failed && !generating_randomness && transaction.uses_randomness() {
-            let deferred_from_round = previously_deferred_tx_digests
-                .get(transaction.digest())
-                .map(|previous_key_suggested_gas_price_pair| {
-                    previous_key_suggested_gas_price_pair
-                        .0
-                        .deferred_from_round()
-                })
-                .unwrap_or(commit_round);
             let result = SchedulingResult::Defer(
-                DeferralKey::new_for_randomness(deferred_from_round),
+                DeferralKey::new_for_randomness(deferred_from_round(
+                    previously_deferred_tx_digests,
+                    transaction.digest(),
+                    commit_round,
+                )),
                 DeferralReason::RandomnessNotReady,
             );
 
             // Record the result of scheduling for tracing.
             tracing::Span::current().record("scheduling_result", tracing::field::debug(&result));
             return result;
+        }
+
+        // A dependent is scheduled only once the transaction it depends on is
+        // a root of this or an earlier commit. Otherwise it would wait in the
+        // execution scheduler for a transaction that is scheduled only at a
+        // later commit, holding its assigned shared-object versions meanwhile
+        // and, under P-COOL, keeping this commit from being fully executed.
+        // A root of this commit's randomness phase counts only for a dependent
+        // in that phase: the regular phase is assigned versions first, so a
+        // dependent outside it would hold the lower version of a common object
+        // while waiting for the higher one. There is no `dependency_state`
+        // only when no transaction of the commit has a dependency. The wait
+        // is a deferral for congestion, with the same limit.
+        if let Some((dependency, dependency_state)) = transaction
+            .data()
+            .transaction()
+            .transaction_dependency()
+            .zip(dependency_state)
+        {
+            let dependency_is_root =
+                dependency_state
+                    .scheduled
+                    .get(&dependency)
+                    .is_some_and(|&in_randomness_phase| {
+                        !in_randomness_phase || transaction.uses_randomness()
+                    });
+            let dependency_pending = dependency_state.batch.contains(&dependency)
+                || self.is_deferred_transaction(&dependency);
+            if !dependency_is_root && dependency_pending {
+                let deferred_from_round = deferred_from_round(
+                    previously_deferred_tx_digests,
+                    transaction.digest(),
+                    commit_round,
+                );
+                debug!(
+                    ?dependency,
+                    "deferring the transaction until its dependency is scheduled"
+                );
+                let deferral_key =
+                    DeferralKey::new_for_consensus_round(commit_round + 1, deferred_from_round);
+                self.count_dependency_deferral(&deferral_key, authority_metrics);
+                let result = SchedulingResult::Defer(
+                    deferral_key,
+                    DeferralReason::Congestion {
+                        congested_objects: Vec::new(),
+                        for_dependency: true,
+                    },
+                );
+                tracing::Span::current()
+                    .record("scheduling_result", tracing::field::debug(&result));
+                return result;
+            }
         }
 
         let result = if shared_object_congestion_tracker
@@ -2431,7 +3686,25 @@ impl AuthorityPerEpochStore {
                 SequencingResult::Defer(deferral_key, congested_objects) => {
                     SchedulingResult::Defer(
                         deferral_key,
-                        DeferralReason::SharedObjectCongestion(congested_objects),
+                        DeferralReason::Congestion {
+                            congested_objects,
+                            for_dependency: false,
+                        },
+                    )
+                }
+                SequencingResult::DeferForDependency(deferral_key, dependency) => {
+                    debug!(
+                        ?dependency,
+                        "deferring the transaction until its dependency ends within a commit's \
+                         budget"
+                    );
+                    self.count_dependency_deferral(&deferral_key, authority_metrics);
+                    SchedulingResult::Defer(
+                        deferral_key,
+                        DeferralReason::Congestion {
+                            congested_objects: Vec::new(),
+                            for_dependency: true,
+                        },
                     )
                 }
                 SequencingResult::Schedule(start_time) => SchedulingResult::Schedule(start_time),
@@ -2444,6 +3717,25 @@ impl AuthorityPerEpochStore {
         // Record the result of scheduling for tracing.
         tracing::Span::current().record("scheduling_result", tracing::field::debug(&result));
         result
+    }
+
+    /// Counts a deferral for the transaction dependency, unless `deferral_key`
+    /// is past the deferral limit and `handle_scheduling_result` cancels the
+    /// transaction instead.
+    fn count_dependency_deferral(
+        &self,
+        deferral_key: &DeferralKey,
+        authority_metrics: &AuthorityMetrics,
+    ) {
+        if transaction_deferral_within_limit(
+            deferral_key,
+            self.protocol_config()
+                .max_deferral_rounds_for_congestion_control(),
+        ) {
+            authority_metrics
+                .consensus_handler_dependency_deferred_transactions
+                .inc();
+        }
     }
 
     /// Assign a sequence number for the shared objects of the input transaction
@@ -2485,11 +3777,11 @@ impl AuthorityPerEpochStore {
             .pending_consensus_transactions
             .multi_insert(key_value_pairs)?;
 
-        // NOTE: If the P-COOL flow is enabled, we do not
-        // insert `UserTransactionV1` into the pending set because there is no
-        // pre-consensus "promise" (a certificate) that `UserTransactionV1` will be
-        // executed before the end of epoch. Thus, the below insertion is only for
-        // certificates, i.e., when the P-COOL flow is disabled.
+        // NOTE: If the P-COOL flow is enabled, we do not insert user
+        // transactions (`UserTransactionV1`) into the pending set because
+        // there is no pre-consensus "promise" (a certificate) that they will
+        // be executed before the end of epoch. Thus, the below insertion is
+        // only for certificates, i.e., when the P-COOL flow is disabled.
         if !self.protocol_config.enable_pcool_flow() {
             // TODO: lock once for all insert() calls.
             for transaction in transactions {
@@ -2557,6 +3849,49 @@ impl AuthorityPerEpochStore {
         self.pending_consensus_certificates
             .read()
             .contains(tx_digest)
+    }
+
+    /// Whether this validator submitted the user transaction `tx_digest` to
+    /// consensus and has not seen it sequenced yet.
+    pub fn is_pending_consensus_user_transaction(
+        &self,
+        tx_digest: &TransactionDigest,
+    ) -> IotaResult<bool> {
+        Ok(self
+            .tables()?
+            .pending_consensus_transactions
+            .contains_key(&ConsensusTransactionKey::UserTransaction(*tx_digest))?)
+    }
+
+    /// The commit whose roots include `digest`, if the handler scheduled or
+    /// cancelled it from a commit of this epoch: from the quarantine overlay
+    /// for a commit whose output has not flushed yet, else from the epoch
+    /// table. Both hold the same value, so the answer does not depend on when
+    /// the flush ran.
+    pub(crate) fn root_commit_of(
+        &self,
+        digest: &TransactionDigest,
+    ) -> IotaResult<Option<CommitIndex>> {
+        if let Some(index) = self.consensus_quarantine.read().get_root_commit(digest) {
+            return Ok(Some(index));
+        }
+        Ok(self.tables()?.root_commits.get(digest)?)
+    }
+
+    /// Whether `digest` is deferred: sequenced and kept at an earlier commit,
+    /// not scheduled yet. Consensus state, the same on every validator at the
+    /// same commit.
+    pub(crate) fn is_deferred_transaction(&self, digest: &TransactionDigest) -> bool {
+        self.consensus_output_cache.is_deferred_transaction(digest)
+    }
+
+    /// The final drop this validator recorded for `digest` at a commit, if
+    /// any. Validator-local: admission uses it to reject a dependent early.
+    pub(crate) fn recorded_dropped_transaction(
+        &self,
+        digest: &TransactionDigest,
+    ) -> Option<IotaError> {
+        self.dropped_tx_status_cache.recorded_drop(digest)
     }
 
     pub fn deferred_transactions_empty(&self) -> bool {
@@ -2841,6 +4176,9 @@ impl AuthorityPerEpochStore {
 
     /// Note: caller usually need to call consensus_message_processed_notify
     /// before this call
+    ///
+    /// Does not remove the signatures; `process_constructed_checkpoint` drops
+    /// them once the checkpoints that contain the transactions are built.
     pub fn user_signatures_for_checkpoint(
         &self,
         transactions: &[VerifiedTransaction],
@@ -2849,17 +4187,17 @@ impl AuthorityPerEpochStore {
         assert_eq!(transactions.len(), digests.len());
 
         let signatures: Vec<_> = {
-            let mut user_sigs = self
+            let user_sigs = self
                 .consensus_output_cache
                 .user_signatures_for_checkpoints
                 .lock();
-            digests.iter().map(|d| user_sigs.remove(d)).collect()
+            digests.iter().map(|d| user_sigs.get(d).cloned()).collect()
         };
 
         let mut result = Vec::with_capacity(digests.len());
         for (signatures, transaction) in signatures.into_iter().zip(transactions.iter()) {
             let signatures = if let Some(signatures) = signatures {
-                signatures
+                signatures.to_vec()
             } else if matches!(
                 transaction.inner().transaction().kind(),
                 TransactionKind::RandomnessStateUpdate(_)
@@ -2880,6 +4218,18 @@ impl AuthorityPerEpochStore {
             result.push(signatures);
         }
         Ok(result)
+    }
+
+    /// Drops all user signatures kept for the checkpoint builder. Call once
+    /// the checkpoint builder of this epoch has stopped.
+    pub(crate) fn clear_user_signatures_for_checkpoints(&self) {
+        let removed = std::mem::take(
+            &mut *self
+                .consensus_output_cache
+                .user_signatures_for_checkpoints
+                .lock(),
+        );
+        drop(removed);
     }
 
     pub fn clear_override_protocol_upgrade_buffer_stake(&self) -> IotaResult {
@@ -3103,9 +4453,8 @@ impl AuthorityPerEpochStore {
         self.mirrored_transaction_deny_rules.load_full()
     }
 
-    /// Test access to the epoch metrics.
-    #[cfg(any(test, msim))]
-    pub fn metrics_for_testing(&self) -> &Arc<EpochMetrics> {
+    /// Metrics shared by the epoch stores of all epochs.
+    pub fn epoch_metrics(&self) -> &Arc<EpochMetrics> {
         &self.metrics
     }
 
@@ -3236,6 +4585,106 @@ impl AuthorityPerEpochStore {
         }
     }
 
+    /// Computes the part of `mirror` that may leave the object: a deny list
+    /// entry once 2f+1 stake has announced a proposal without it, a kill
+    /// switch once f+1 stake has. Past that much explicit non-support the
+    /// entry or switch cannot reach its activation threshold whatever the
+    /// validators still to announce propose, so none of them can reactivate
+    /// it. Stake that has not announced counts neither way. Pure, like
+    /// `compute_active_transaction_deny_rules`.
+    pub(crate) fn compute_removable_transaction_deny_rules(
+        proposals: &BTreeMap<AuthorityName, TransactionDenyRuleProposal>,
+        committee: &Committee,
+        mirror: &DenyRuleSet,
+    ) -> DenyRuleSet {
+        let announced = Self::announced_stake(proposals, committee);
+        let mut address_stakes: BTreeMap<Address, StakeUnit> = BTreeMap::new();
+        let mut object_stakes: BTreeMap<ObjectId, StakeUnit> = BTreeMap::new();
+        let mut package_stakes: BTreeMap<ObjectId, StakeUnit> = BTreeMap::new();
+
+        for (authority, proposal) in proposals {
+            let stake = committee.weight(authority);
+            let rules = &proposal.proposed_rules;
+            for address in rules
+                .denied_addresses
+                .intersection(&mirror.denied_addresses)
+            {
+                *address_stakes.entry(*address).or_default() += stake;
+            }
+            for object in rules.denied_objects.intersection(&mirror.denied_objects) {
+                *object_stakes.entry(*object).or_default() += stake;
+            }
+            for package in rules.denied_packages.intersection(&mirror.denied_packages) {
+                *package_stakes.entry(*package).or_default() += stake;
+            }
+        }
+
+        fn removable<T: Ord + Copy>(
+            entries: &BTreeSet<T>,
+            stakes: BTreeMap<T, StakeUnit>,
+            announced: StakeUnit,
+            threshold: StakeUnit,
+        ) -> BTreeSet<T> {
+            entries
+                .iter()
+                .filter(|entry| announced - stakes.get(entry).copied().unwrap_or(0) >= threshold)
+                .copied()
+                .collect()
+        }
+
+        let validity_threshold = committee.validity_threshold();
+        let quorum_threshold = committee.quorum_threshold();
+        let switch_removable = |mirror_switch: bool, enabled: fn(&DenyRuleSet) -> bool| {
+            let supporting = proposals
+                .iter()
+                .filter(|(_, proposal)| enabled(&proposal.proposed_rules))
+                .map(|(authority, _)| committee.weight(authority))
+                .sum::<StakeUnit>();
+            mirror_switch && announced - supporting >= validity_threshold
+        };
+        DenyRuleSet {
+            denied_addresses: removable(
+                &mirror.denied_addresses,
+                address_stakes,
+                announced,
+                quorum_threshold,
+            ),
+            denied_objects: removable(
+                &mirror.denied_objects,
+                object_stakes,
+                announced,
+                quorum_threshold,
+            ),
+            denied_packages: removable(
+                &mirror.denied_packages,
+                package_stakes,
+                announced,
+                quorum_threshold,
+            ),
+            package_publish_disabled: switch_removable(mirror.package_publish_disabled, |rules| {
+                rules.package_publish_disabled
+            }),
+            package_upgrade_disabled: switch_removable(mirror.package_upgrade_disabled, |rules| {
+                rules.package_upgrade_disabled
+            }),
+            shared_object_disabled: switch_removable(mirror.shared_object_disabled, |rules| {
+                rules.shared_object_disabled
+            }),
+            user_transaction_disabled: switch_removable(
+                mirror.user_transaction_disabled,
+                |rules| rules.user_transaction_disabled,
+            ),
+            receiving_objects_disabled: switch_removable(
+                mirror.receiving_objects_disabled,
+                |rules| rules.receiving_objects_disabled,
+            ),
+            move_authenticator_disabled: switch_removable(
+                mirror.move_authenticator_disabled,
+                |rules| rules.move_authenticator_disabled,
+            ),
+        }
+    }
+
     pub fn get_quarantined_owned_object_lock(
         &self,
         obj_ref: &ObjectReference,
@@ -3271,7 +4720,7 @@ impl AuthorityPerEpochStore {
         self.consensus_output_cache
             .user_signatures_for_checkpoints
             .lock()
-            .insert(digest, signatures);
+            .insert(digest, signatures.into());
         // Match the key the checkpoint builder waits on: in the P-COOL flow
         // user transactions are submitted as UserTransaction, not as
         // Certificate.
@@ -3290,6 +4739,15 @@ impl AuthorityPerEpochStore {
             .push_consensus_output(output, self)
             .expect("push_consensus_output should not fail");
         self.consensus_notify_read.notify(&key, &());
+    }
+
+    /// The final validator scores of each commit still in the consensus
+    /// quarantine, oldest first.
+    #[cfg(test)]
+    pub(crate) fn queued_final_validator_scores_for_tests(&self) -> Vec<Option<Vec<u64>>> {
+        self.consensus_quarantine
+            .read()
+            .queued_final_validator_scores_for_test()
     }
 
     #[cfg(test)]
@@ -3328,11 +4786,14 @@ impl AuthorityPerEpochStore {
             .apply_cached_deny_rule_proposal_for_test(proposal);
     }
 
-    fn process_user_signatures<'a>(&self, transactions: impl Iterator<Item = &'a Schedulable>) {
+    fn process_user_signatures<'a>(
+        &self,
+        transactions: impl Iterator<Item = &'a SchedulableAttestedTransaction>,
+    ) {
         let sigs: Vec<_> = transactions
             .filter_map(|schedulable| match schedulable {
                 Schedulable::Transaction(transaction) => {
-                    Some((*transaction.digest(), transaction.signatures().to_vec()))
+                    Some((*transaction.digest(), Arc::from(transaction.signatures())))
                 }
                 Schedulable::RandomnessStateUpdate(_, _) => None,
             })
@@ -3395,6 +4856,11 @@ impl AuthorityPerEpochStore {
         debug!("All pending epoch tasks completed");
     }
 
+    /// Whether [`Self::epoch_terminated`] has been called.
+    pub fn is_epoch_terminated(&self) -> bool {
+        self.epoch_alive_token.is_cancelled()
+    }
+
     /// Waits for the notification about epoch termination
     pub async fn wait_epoch_terminated(&self) {
         self.epoch_alive_token.cancelled().await
@@ -3440,12 +4906,16 @@ impl AuthorityPerEpochStore {
             .map(|_| VerifiedAuthorityCapabilitiesV1::new_from_verified(authority_capabilities))
     }
 
-    /// Verifies transaction signatures and other data
-    /// Important: This function can potentially be called in parallel and you
-    /// can not rely on order of transactions to perform verification
-    /// If this function return an error, transaction is skipped and is not
-    /// passed to handle_consensus_transaction This function returns unit
-    /// error and is responsible for emitting log messages for internal errors
+    /// Checks a sequenced consensus transaction before its commit is processed.
+    /// Returns `None` if the transaction must be skipped, so it is not passed
+    /// to `process_consensus_transactions_and_commit_boundary`, and logs the
+    /// reason.
+    ///
+    /// Must be called for the transactions of a commit in consensus order,
+    /// after all earlier commits were processed. The result may depend on the
+    /// state left by earlier commits, but not on other transactions of the
+    /// same commit. Within a commit, a transaction is skipped as a duplicate
+    /// of an earlier one with the same key that passed this check.
     pub(crate) fn verify_consensus_transaction(
         &self,
         transaction: SequencedConsensusTransaction,
@@ -3464,6 +4934,38 @@ impl AuthorityPerEpochStore {
             skipped_consensus_txns.inc();
             return None;
         }
+        // A user transaction from an authority that has sent EndOfPublish must not be processed.
+        // Drop it here, before its key enters the duplicate checks of this commit, so that it
+        // cannot make a later transaction with the same key be skipped.
+        if let Some(digest) = transaction.transaction.user_transaction_digest() {
+            if self
+                .protocol_config()
+                .consensus_dedup_only_recorded_messages()
+                && self
+                    .has_sent_end_of_publish(&transaction.certificate_author)
+                    .expect("the end-of-publish set is readable")
+            {
+                warn!(
+                    "[Byzantine authority] Authority {:?} sent user transaction {:?} after it \
+                     sent EndOfPublish message to consensus",
+                    transaction.certificate_author.concise(),
+                    digest,
+                );
+                // The copy is not recorded as processed, so the consensus
+                // adapter that submitted it would hold its submit permit until
+                // the epoch ends. Only this validator's adapter is told: another
+                // author's copy can still be kept. Without the P-COOL flow the
+                // adapter waits until the epoch ends, as for the other copies
+                // ignored at the end of the epoch.
+                if self.protocol_config().enable_pcool_flow()
+                    && transaction.certificate_author == self.name
+                {
+                    self.dropped_tx_status_cache
+                        .notify_dropped_copies(&[(digest, IotaError::ValidatorHaltedAtEpochEnd)]);
+                }
+                return None;
+            }
+        }
         // Signatures are verified as part of the consensus payload verification in
         // IotaTxValidator
         match &transaction.transaction {
@@ -3472,14 +4974,43 @@ impl AuthorityPerEpochStore {
                 ..
             }) => {}
             SequencedConsensusTransactionKind::External(ConsensusTransaction {
-                kind: ConsensusTransactionKind::UserTransactionV1(transaction),
+                kind: ConsensusTransactionKind::UserTransactionV1(user_transaction),
                 ..
             }) => {
                 if !self.protocol_config().enable_pcool_flow() {
                     debug!(
                         "Ignoring UserTransactionV1 {:?}: the P-COOL flow is disabled",
-                        transaction.digest()
+                        user_transaction.digest()
                     );
+                    return None;
+                }
+                // Once the epoch no longer accepts consensus transactions, such
+                // a transaction is ignored when scheduled, so it never
+                // executes. Under the P-COOL flow it is skipped here instead:
+                // kept at validation, it would hold its owned-object locks
+                // until the epoch ends, and it would hide a later copy of the
+                // same transaction in this commit. A transaction from an author
+                // that sent EndOfPublish was already dropped above. A deferred
+                // transaction is reloaded without passing through here, so it
+                // stays eligible.
+                if self.protocol_config().enable_pcool_flow()
+                    && !self
+                        .get_reconfig_state_read_lock_guard()
+                        .should_accept_consensus_certs()
+                {
+                    debug!(
+                        "Ignoring UserTransactionV1 {:?}: the epoch no longer accepts consensus \
+                         transactions",
+                        user_transaction.digest()
+                    );
+                    // An ignored copy is not recorded as processed, so the
+                    // consensus adapter that submitted it would hold its submit
+                    // permit until the epoch ends. Only the adapter is told:
+                    // another copy may still be kept.
+                    self.dropped_tx_status_cache.notify_dropped_copies(&[(
+                        *user_transaction.digest(),
+                        IotaError::ValidatorHaltedAtEpochEnd,
+                    )]);
                     return None;
                 }
             }
@@ -3629,7 +5160,7 @@ impl AuthorityPerEpochStore {
                 kind: ConsensusTransactionKind::TransactionDenyRuleProposal(proposal),
                 ..
             }) => {
-                if !self.protocol_config().deny_rule_governance() {
+                if !self.protocol_config().enable_pcool_flow() {
                     debug!(
                         "Ignoring TransactionDenyRuleProposal from {:?}: deny rule governance is disabled",
                         proposal.authority.concise()
@@ -3659,6 +5190,16 @@ impl AuthorityPerEpochStore {
             .expect("test should not be write past end of epoch")
     }
 
+    /// Processes one consensus commit. Returns the transactions to schedule,
+    /// their assigned versions, and the keys of the consensus messages the
+    /// commit recorded as processed, without the keys of system transactions
+    /// it created. The keys are returned only with
+    /// `consensus_dedup_only_recorded_messages` on; otherwise the list
+    /// is empty.
+    ///
+    /// Returns `Err(AdvanceDkgError::RuntimeShutdown)` if runtime shutdown
+    /// cancelled DKG message processing. The commit's output is then not
+    /// persisted, and it is replayed after restart.
     #[instrument(level = "trace", skip_all)]
     pub(crate) async fn process_consensus_transactions_and_commit_boundary<
         C: CheckpointServiceNotify,
@@ -3671,7 +5212,43 @@ impl AuthorityPerEpochStore {
         consensus_commit_info: &ConsensusCommitInfo,
         authority_metrics: &Arc<AuthorityMetrics>,
         authority_state: &AuthorityState,
-    ) -> IotaResult<(Vec<Schedulable>, AssignedTxAndVersions)> {
+    ) -> Result<
+        (
+            Vec<SchedulableAttestedTransaction>,
+            AssignedTxAndVersions,
+            Vec<SequencedConsensusTransactionKey>,
+        ),
+        AdvanceDkgError,
+    > {
+        let enable_pcool = self.protocol_config.enable_pcool_flow();
+        // Only `process_consensus_transactions` below moves the reconfig state
+        // to `RejectAllTx`, so this value holds until it runs. Only the P-COOL
+        // flow reads it.
+        let accepts_tx =
+            enable_pcool && self.get_reconfig_state_read_lock_guard().should_accept_tx();
+
+        // Validation reads rows produced at or below the horizon, so every
+        // commit up to it must be fully executed before any input is read.
+        // Only a node that keeps the handler object state advances the highest
+        // fully executed commit. Commits after the final round make no
+        // checkpoint and are never assigned, so the highest fully executed
+        // commit cannot reach them. They admit no user transaction either, so
+        // they do not wait.
+        //
+        // A commit that reserves a randomness round is fully executed only once
+        // that round's randomness state update executes, which needs the
+        // validators to exchange the round's partial signatures. So this wait
+        // can last that long even on a validator whose execution keeps up.
+        if self.pcool_bookkeeping_enabled && accepts_tx {
+            let _scope = monitored_scope("ProcessConsensusCommit::WaitForHorizon");
+            self.within_alive_epoch(self.wait_for_fully_executed_commit(horizon(
+                &self.protocol_config,
+                consensus_commit_info.index,
+            )))
+            .await?;
+        }
+        let mut phase_scope = monitored_scope("ProcessConsensusCommit::Prepare");
+
         // Split transactions into different types for processing.
         let mut system_transactions = Vec::with_capacity(verified_transactions.len());
         let mut current_commit_sequenced_consensus_transactions =
@@ -3679,7 +5256,6 @@ impl AuthorityPerEpochStore {
         let mut current_commit_sequenced_randomness_transactions =
             Vec::with_capacity(verified_transactions.len());
         let mut end_of_publish_transactions = Vec::with_capacity(verified_transactions.len());
-        let enable_pcool = self.protocol_config.enable_pcool_flow();
 
         // Post-consensus load shedding: compute the drop percentage once before
         // the loop so user transactions can be dropped inline during categorization.
@@ -3717,9 +5293,11 @@ impl AuthorityPerEpochStore {
         let drop_seed = consensus_commit_info.round;
 
         // Transactions dropped by post-consensus load shedding in this commit.
-        // Fed to `dropped_tx_status_cache.insert_and_notify` after the loop so
-        // the submitter's `await_consensus_or_checkpoint` wait is woken and its
-        // consensus-submission semaphore slot is released.
+        // Waiters are notified after the loop so the submitter's
+        // `await_consensus_or_checkpoint` wait is woken and its
+        // consensus-submission semaphore slot is released. The drops are not
+        // recorded so a retry goes through consensus again; a status request
+        // that arrives after this commit waits for the retry or its timeout.
         let mut load_shedding_dropped: Vec<(TransactionDigest, IotaError)> = Vec::new();
         for tx in verified_transactions {
             if tx.0.is_end_of_publish() {
@@ -3757,11 +5335,22 @@ impl AuthorityPerEpochStore {
             }
         }
         if !load_shedding_dropped.is_empty() {
-            self.dropped_tx_status_cache
-                .insert_and_notify(&load_shedding_dropped);
+            if self
+                .protocol_config
+                .consensus_dedup_only_recorded_messages()
+            {
+                self.dropped_tx_status_cache
+                    .notify_without_recording(&load_shedding_dropped);
+            } else {
+                // Recorded so a retry is not submitted: the handler's cache
+                // would skip it without notifying its submitter.
+                self.dropped_tx_status_cache
+                    .insert_and_notify(&load_shedding_dropped);
+            }
         }
 
-        let mut output = ConsensusCommitOutput::new(consensus_commit_info.round);
+        let mut output =
+            ConsensusCommitOutput::new(consensus_commit_info.round, consensus_commit_info.index);
 
         // Load transactions deferred from previous commits.
         let deferred_txs: Vec<(DeferralKey, Vec<DeferredTransaction>)> = self
@@ -3822,9 +5411,9 @@ impl AuthorityPerEpochStore {
             let randomness_manager = randomness_manager
                 .as_mut()
                 .expect("randomness manager should exist if randomness is enabled");
-            match randomness_manager.dkg_status() {
+            match randomness_manager.dkg_status_for_commit_round(consensus_commit_info.round)? {
                 DkgStatus::Pending => None,
-                DkgStatus::Failed => {
+                DkgStatus::TimedOut => {
                     dkg_failed = true;
                     None
                 }
@@ -3877,12 +5466,35 @@ impl AuthorityPerEpochStore {
         sequenced_transactions.extend(current_commit_sequenced_consensus_transactions);
         sequenced_randomness_transactions.extend(current_commit_sequenced_randomness_transactions);
 
+        // Every list ordered for dependencies or searched for their debts
+        // below holds only transactions from these two, so checking them here
+        // covers the whole commit. Ordering is needed only when a transaction
+        // depends on another transaction of the commit.
+        let dependencies: HashSet<TransactionDigest> =
+            if self.protocol_config.enable_transaction_dependencies() {
+                sequenced_transactions
+                    .iter()
+                    .chain(&sequenced_randomness_transactions)
+                    .filter_map(|transaction| transaction.0.transaction.transaction_dependency())
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+        let has_transaction_dependencies = !dependencies.is_empty();
+        let has_dependency_in_commit = has_transaction_dependencies
+            && sequenced_transactions
+                .iter()
+                .chain(&sequenced_randomness_transactions)
+                .filter_map(|transaction| transaction.0.transaction.executable_transaction_digest())
+                .any(|digest| dependencies.contains(&digest));
+
         // Post-consensus validation and owned-object conflict resolution in a
         // single pass: validates UserTransactionV1 transactions and resolves
         // lock conflicts before reordering. Deferred txs from previous commits
-        // already have persistent locks, giving them natural precedence.
-        // Also collects all UserTransactionV1 digests for soft lock release
-        // after the consensus output is quarantined.
+        // still hold the locks they took there, giving them natural precedence;
+        // they are kept without being validated again. Also collects all
+        // UserTransactionV1 digests for soft lock release after the consensus
+        // output is quarantined.
         let congestion_control_parameters = CongestionControlParameters::new(&self.protocol_config);
 
         // When execution-worker congestion control is active, one combined
@@ -3892,7 +5504,13 @@ impl AuthorityPerEpochStore {
             .max_concurrent_execution_workers()
             .is_some();
 
-        let mut soft_lock_release_tx_digests = Vec::new();
+        // Transactions dropped by load shedding never reach conflict
+        // resolution, so they are added here and released with the others
+        // after the consensus output is quarantined.
+        let mut soft_lock_release_tx_digests: Vec<TransactionDigest> = load_shedding_dropped
+            .iter()
+            .map(|(digest, _)| *digest)
+            .collect();
         if enable_pcool {
             // Invariant: P-COOL flow categorization funnels all user transactions
             // (regular + randomness) into `sequenced_transactions`, leaving
@@ -3911,22 +5529,109 @@ impl AuthorityPerEpochStore {
                 );
             }
 
+            // With the P-COOL flow, a commit's rows are written before the
+            // highest fully executed commit advances past it, so after the wait
+            // above every row produced at or below the horizon is readable
+            // before validation of `C` starts, and does not change during it.
+            // Rows produced above the horizon can still appear, but they answer
+            // missing. Validating before that wait would make the result depend
+            // on how far this validator's execution has got.
+            //
+            // After the final round no user transaction executes or reaches a
+            // checkpoint, so they are all ignored here. Validating them
+            // without the wait would save decisions that no checkpoint retires
+            // and that a replay after a restart could contradict.
+            if !accepts_tx {
+                sequenced_transactions.retain(|tx| {
+                    let user_transaction = match &tx.0.transaction {
+                        SequencedConsensusTransactionKind::External(ext) => {
+                            ext.kind.as_user_transaction()
+                        }
+                        SequencedConsensusTransactionKind::System(_) => None,
+                    };
+                    match user_transaction {
+                        Some(transaction) => {
+                            soft_lock_release_tx_digests.push(*transaction.digest());
+                            false
+                        }
+                        None => true,
+                    }
+                });
+            }
+            // A transaction is validated after the transaction it depends on
+            // when both are in the commit, so the dependency's decision is
+            // known first.
+            if has_dependency_in_commit {
+                PostConsensusTxReorder::order_dependents_after_dependencies(
+                    &mut sequenced_transactions,
+                );
+            }
+            drop(phase_scope.take());
+            // The digests this validator has a copy of in the commit.
+            let own_copies: HashSet<TransactionDigest> = sequenced_transactions
+                .iter()
+                .filter(|tx| tx.0.certificate_author == self.name)
+                .filter_map(|tx| tx.0.transaction.user_transaction_digest())
+                .collect();
             let (dropped, owned_object_locks, soft_lock_digests) =
                 post_consensus_validation::validate_and_resolve_conflicts(
                     authority_state,
                     self,
+                    consensus_commit_info.index,
+                    &previously_deferred_tx_digests,
                     &mut sequenced_transactions,
                 )
                 .await?;
+            phase_scope = monitored_scope("ProcessConsensusCommit::AfterValidation");
             output.set_owned_object_locks(owned_object_locks);
-            soft_lock_release_tx_digests = soft_lock_digests;
+            soft_lock_release_tx_digests.extend(soft_lock_digests);
+            let kept: Vec<_> = sequenced_transactions
+                .iter()
+                .filter_map(|tx| tx.0.transaction.user_transaction_digest())
+                .collect();
+            self.dropped_tx_status_cache.remove_kept(&kept);
             // TODO: possibly record dropped digests in ConsensusCommitPrologue for
             //  consistent view
             if !dropped.is_empty() {
-                self.dropped_tx_status_cache.insert_and_notify(&dropped);
                 authority_metrics
                     .consensus_handler_validation_dropped_transactions
                     .inc_by(dropped.len() as u64);
+                // A drop for an input not visible at the horizon yet is not
+                // final for the digest, so it is not recorded as its status.
+                // A drop that may come from the signatures of the copy
+                // validated is not even reported to the current waiters:
+                // another copy can be kept, so they wait for its outcome, or
+                // until their own timeout or the end of the epoch. Only the
+                // consensus adapter of a validator whose own copy was dropped
+                // is told; another validator's adapter waits for its own copy.
+                let mut final_drops = Vec::new();
+                let mut not_final = Vec::new();
+                let mut dropped_copies = Vec::new();
+                for (digest, error, decision) in dropped {
+                    match decision {
+                        PostConsensusDecision::DroppedCopy => {
+                            if own_copies.contains(&digest) {
+                                dropped_copies.push((digest, error))
+                            }
+                        }
+                        PostConsensusDecision::DroppedInputNotVisibleYet => {
+                            not_final.push((digest, error))
+                        }
+                        // The client is told too: the copy can be kept when
+                        // sequenced again.
+                        PostConsensusDecision::DroppedCopyInputNotVisibleYet => {
+                            if own_copies.contains(&digest) {
+                                not_final.push((digest, error))
+                            }
+                        }
+                        _ => final_drops.push((digest, error)),
+                    }
+                }
+                self.dropped_tx_status_cache.insert_and_notify(&final_drops);
+                self.dropped_tx_status_cache
+                    .notify_without_recording(&not_final);
+                self.dropped_tx_status_cache
+                    .notify_dropped_copies(&dropped_copies);
             }
 
             // Split back for downstream processing (separate reordering and
@@ -3983,9 +5688,12 @@ impl AuthorityPerEpochStore {
             })
             .collect();
 
+        drop(phase_scope.take());
+        let assign_versions_scope = monitored_scope("ProcessConsensusCommit::AssignVersions");
         // Order transactions by gas price. With the combined congestion
         // tracker this is one order across regular and randomness-using
-        // transactions.
+        // transactions. A transaction then follows the transaction it depends
+        // on, so the congestion tracker sees the dependency first.
         PostConsensusTxReorder::reorder(
             &mut sequenced_transactions,
             self.protocol_config.consensus_transaction_ordering(),
@@ -3994,6 +5702,14 @@ impl AuthorityPerEpochStore {
             &mut sequenced_randomness_transactions,
             self.protocol_config.consensus_transaction_ordering(),
         );
+        if has_dependency_in_commit {
+            PostConsensusTxReorder::order_dependents_after_dependencies(
+                &mut sequenced_transactions,
+            );
+            PostConsensusTxReorder::order_dependents_after_dependencies(
+                &mut sequenced_randomness_transactions,
+            );
+        }
         // Worker debt exists only when execution-worker congestion control
         // is active; without it, the tracker ignores the debt, so skip the
         // quarantine scan and DB read entirely.
@@ -4001,6 +5717,15 @@ impl AuthorityPerEpochStore {
             self.consensus_quarantine
                 .read()
                 .load_initial_worker_debt(self, consensus_commit_info.round)?
+        } else {
+            Vec::new()
+        };
+        // The end times of the transactions this commit's transactions depend
+        // on, whichever tracker scheduled them: both trackers get all of them.
+        let initial_transaction_debts = if has_transaction_dependencies {
+            self.consensus_quarantine
+                .read()
+                .load_initial_transaction_debts(self, consensus_commit_info.round, &dependencies)?
         } else {
             Vec::new()
         };
@@ -4012,6 +5737,7 @@ impl AuthorityPerEpochStore {
                 &sequenced_transactions,
             )?,
             initial_worker_debt,
+            initial_transaction_debts.iter().copied(),
             congestion_control_parameters.clone(),
         );
         let shared_object_using_randomness_congestion_tracker = if use_combined_congestion_tracker {
@@ -4027,6 +5753,7 @@ impl AuthorityPerEpochStore {
                 // No worker debt: worker congestion control implies a single
                 // tracker, so the randomness tracker never carries one.
                 Vec::new(),
+                initial_transaction_debts.iter().copied(),
                 congestion_control_parameters,
             ))
         };
@@ -4034,6 +5761,11 @@ impl AuthorityPerEpochStore {
         system_transactions.extend(sequenced_transactions);
         let sequenced_non_randomness_transactions = system_transactions;
 
+        // Only `process_consensus_transactions` below stops accepting consensus
+        // certificates, in the commit where EndOfPublish reaches a quorum.
+        let accepted_consensus_certs = self
+            .get_reconfig_state_read_lock_guard()
+            .should_accept_consensus_certs();
         let (
             verified_non_randomness_transactions,
             verified_randomness_transactions,
@@ -4062,6 +5794,8 @@ impl AuthorityPerEpochStore {
                 shared_object_using_randomness_congestion_tracker,
             )
             .await?;
+        drop(assign_versions_scope);
+        let write_output_scope = monitored_scope("ProcessConsensusCommit::WriteOutput");
         // Update scores on the consensus handler thread, right after processing
         // reports and snapshotting. This avoids cross-thread reads of the
         // aggregator — the checkpoint service only reads the published score
@@ -4072,9 +5806,31 @@ impl AuthorityPerEpochStore {
         // All validators see the same `report_state_snapshots` emptiness, so
         // they all skip / run in lock-step — `current_scores` stays consistent
         // across the network.
-        if self.protocol_config().calculate_validator_scores() && output.has_report_state_changes()
-        {
-            self.scoreboard.update_scores(&self.report_aggregator);
+        if self.protocol_config().calculate_validator_scores() {
+            if output.has_report_state_changes() {
+                self.scoreboard.update_scores(&self.report_aggregator);
+            }
+            let completes_end_of_publish_quorum = accepted_consensus_certs
+                && lock
+                    .as_ref()
+                    .is_some_and(|lock| !lock.should_accept_consensus_certs());
+            if completes_end_of_publish_quorum {
+                if let Some(scores) = self.scoreboard.finalize_scores(
+                    &self.report_aggregator,
+                    self.committee.quorum_threshold(),
+                    &consensus_stats.stats,
+                    consensus_commit_info.round,
+                ) {
+                    info!(
+                        epoch = self.epoch(),
+                        commit_index = consensus_commit_info.index,
+                        round = consensus_commit_info.round,
+                        ?scores,
+                        "Final validator scores, by authority index",
+                    );
+                    output.record_final_validator_scores(scores);
+                }
+            }
         }
         self.process_user_signatures(
             verified_non_randomness_transactions
@@ -4115,13 +5871,45 @@ impl AuthorityPerEpochStore {
             }
 
             // Determine whether to write pending checkpoint for user tx with randomness.
-            // - If randomness is not generated for this commit, we will skip the checkpoint
-            //   with the associated height. Therefore checkpoint heights may not be
-            //   contiguous.
-            // - Exception: if DKG fails, we always need to write out a PendingCheckpoint
-            //   for randomness tx that are canceled.
+            // - If randomness is not generated for this commit, we will skip the checkpoint with
+            //   the associated height. Therefore checkpoint heights may not be contiguous.
+            // - Exception: if DKG fails, we always need to write out a PendingCheckpoint for
+            //   randomness tx that are canceled.
             let should_write_random_checkpoint =
                 randomness_round.is_some() || (dkg_failed && !randomness_roots.is_empty());
+
+            // The handler object state assigns the commit to exactly the
+            // roots written to its pending checkpoints, and `root_commits`
+            // records the same roots when transaction dependencies are enabled.
+            if self.pcool_bookkeeping_enabled {
+                let mut commit_roots = non_randomness_roots.clone();
+                if should_write_random_checkpoint {
+                    commit_roots.extend(randomness_roots.iter().copied());
+                }
+                if self.protocol_config.enable_transaction_dependencies() {
+                    output.set_root_transactions(
+                        commit_roots
+                            .iter()
+                            .filter_map(|key| match key {
+                                TransactionKey::Digest(digest) => Some(*digest),
+                                _ => None,
+                            })
+                            .collect(),
+                    );
+                }
+                self.assign_commit_to_transactions(consensus_commit_info.index, commit_roots);
+                if let Some(highest_fully_executed) = self.subscribe_highest_fully_executed_commit()
+                {
+                    authority_metrics
+                        .consensus_handler_commit_execution_lag
+                        .set(
+                            consensus_commit_info
+                                .index
+                                .saturating_sub(*highest_fully_executed.borrow())
+                                as i64,
+                        );
+                }
+            }
 
             let pending_checkpoint = PendingCheckpoint::V1(PendingCheckpointContentsV1 {
                 roots: non_randomness_roots,
@@ -4165,10 +5953,28 @@ impl AuthorityPerEpochStore {
             }
         }
 
+        let processed_keys = if self
+            .protocol_config
+            .consensus_dedup_only_recorded_messages()
+        {
+            output
+                .consensus_messages_processed()
+                .filter(|key| matches!(key, SequencedConsensusTransactionKey::External(_)))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         // Write details of the this consensus commit to consensus output quarantine.
         self.consensus_quarantine
             .write()
             .push_consensus_output(output, self)?;
+        // After the push, so that a transaction scheduled from the deferred
+        // set is in `root_commits` before it leaves the index.
+        self.consensus_output_cache
+            .rebuild_deferred_transaction_digests(&self.protocol_config);
+        drop(write_output_scope);
 
         // Release pre-consensus soft locks now that permanent locks are visible
         // in the quarantine. Both accepted and rejected transactions are
@@ -4232,7 +6038,7 @@ impl AuthorityPerEpochStore {
         ]
         .concat();
 
-        Ok((all_txns, assigned_versions))
+        Ok((all_txns, assigned_versions, processed_keys))
     }
 
     fn calculate_pending_checkpoint_height(&self, consensus_round: u64) -> u64 {
@@ -4241,19 +6047,19 @@ impl AuthorityPerEpochStore {
 
     /// Injects `TransactionDenyRulesUpdate` system transactions bringing the
     /// on-chain object to the current proposal aggregate, chunked and gated
-    /// by `compute_deny_rule_update_chunks`. Advances the mirrored state to
-    /// the injected target in the same commit output that persists it. Each
-    /// scheduled update becomes a checkpoint root: nothing else in the commit
-    /// can depend on the object, so an unrooted update would never be
-    /// checkpointed.
+    /// by `compute_deny_rule_update_chunks`. Runs only for commits that record
+    /// a proposal. Advances the mirrored state to the injected target in the
+    /// same commit output that persists it. Each scheduled update becomes a
+    /// checkpoint root: nothing else in the commit can depend on the object,
+    /// so an unrooted update would never be checkpointed.
     pub(crate) fn add_deny_rule_update_transactions(
         &self,
         output: &mut ConsensusCommitOutput,
-        transactions: &mut VecDeque<Schedulable>,
+        transactions: &mut VecDeque<SchedulableAttestedTransaction>,
         roots: &mut BTreeSet<TransactionKey>,
         consensus_commit_info: &ConsensusCommitInfo,
     ) -> IotaResult<()> {
-        if !self.protocol_config().deny_rule_governance_on_chain() {
+        if !self.protocol_config().enable_pcool_flow() {
             return Ok(());
         }
         // Mirroring starts the epoch after the object is created: without the
@@ -4264,6 +6070,10 @@ impl AuthorityPerEpochStore {
         else {
             return Ok(());
         };
+        // A commit that records no proposal would find nothing new.
+        if output.deny_rule_proposals().is_empty() {
+            return Ok(());
+        }
 
         // The aggregate from every recorded proposal, this commit's included.
         let mut proposals = self
@@ -4276,28 +6086,18 @@ impl AuthorityPerEpochStore {
                 .iter()
                 .map(|(authority, proposal)| (*authority, proposal.clone())),
         );
-        // No proposals means an empty aggregate and zero announced stake.
-        // The diff can produce no chunk from that.
-        if proposals.is_empty() {
-            return Ok(());
-        }
         let aggregate = Self::compute_active_transaction_deny_rules(&proposals, self.committee());
         let mirror = self.mirrored_transaction_deny_rules.load_full();
-
-        // Removals wait for enough of the committee to re-announce, so entries
-        // do not drop out while announcements are still arriving.
-        let announced_stake = Self::announced_stake(&proposals, self.committee());
-        let removals_unlocked = announced_stake >= self.committee().quorum_threshold()
-            && consensus_commit_info.round
-                >= self.protocol_config().deny_rule_removal_grace_round_floor();
-        self.metrics
-            .deny_rule_removals_unlocked
-            .set(removals_unlocked as i64);
+        // A validator that has not announced this epoch may still support
+        // what the object holds, so removals wait for explicit non-support
+        // rather than for a share of the committee to have announced.
+        let removable =
+            Self::compute_removable_transaction_deny_rules(&proposals, self.committee(), &mirror);
 
         let (chunks, target) = compute_deny_rule_update_chunks(
             &aggregate,
             &mirror,
-            removals_unlocked,
+            &removable,
             self.protocol_config().deny_rule_update_max_entries_per_tx() as usize,
             self.epoch(),
             consensus_commit_info.round,
@@ -4333,8 +6133,12 @@ impl AuthorityPerEpochStore {
                 *transaction.digest(),
             ));
         }
-        // Holding the mirror back when a chunk was skipped (epoch closing) makes
-        // the next commit re-derive the same delta; re-application is a no-op.
+        // Scheduling is all-or-nothing today: proposals are recorded only
+        // while transactions are still accepted, and the epoch closes after
+        // this runs. A partial schedule would leave the object ahead of the
+        // held-back mirror until the next proposal-recording commit re-sends
+        // the delta or the boundary re-seeds the mirror from the object, so a
+        // removal the object applied would stay enforced until then.
         if all_scheduled {
             self.metrics.deny_rule_updates_injected.inc();
             self.metrics
@@ -4342,10 +6146,6 @@ impl AuthorityPerEpochStore {
                 .inc_by(chunk_count as u64);
             output.record_deny_rule_mirror(target.clone());
             self.mirrored_transaction_deny_rules.store(Arc::new(target));
-            // The recompute in `push_consensus_output` only runs for commits
-            // that record proposals, so a removal unlocking on a proposal-free
-            // commit would otherwise stay enforced after the object dropped it.
-            self.store_active_transaction_deny_rules(&proposals);
         }
 
         Ok(())
@@ -4358,7 +6158,7 @@ impl AuthorityPerEpochStore {
     fn add_consensus_commit_prologue_transaction(
         &self,
         output: &mut ConsensusCommitOutput,
-        transactions: &mut VecDeque<Schedulable>,
+        transactions: &mut VecDeque<SchedulableAttestedTransaction>,
         consensus_commit_info: &ConsensusCommitInfo,
         cancelled_txns: &BTreeMap<TransactionDigest, CancelConsensusTransactionReason>,
     ) -> IotaResult<Option<TransactionKey>> {
@@ -4431,8 +6231,8 @@ impl AuthorityPerEpochStore {
     fn process_consensus_transaction_shared_object_versions(
         &self,
         cache_reader: &dyn ObjectCacheRead,
-        non_randomness_transactions: &[Schedulable],
-        randomness_transactions: &[Schedulable],
+        non_randomness_transactions: &[SchedulableAttestedTransaction],
+        randomness_transactions: &[SchedulableAttestedTransaction],
         cancelled_txns: &BTreeMap<TransactionDigest, CancelConsensusTransactionReason>,
         output: &mut ConsensusCommitOutput,
     ) -> IotaResult<AssignedTxAndVersions> {
@@ -4465,6 +6265,9 @@ impl AuthorityPerEpochStore {
     // VerifiedSequencedConsensusTransaction.
     // Also, ConsensusStats and hash will not be updated in the db with this
     // function, unlike in process_consensus_transactions_and_commit_boundary().
+    /// # Panics
+    ///
+    /// Panics if runtime shutdown cancels DKG message processing.
     pub async fn process_consensus_transactions_for_tests<C: CheckpointServiceNotify>(
         self: &Arc<Self>,
         transactions: Vec<SequencedConsensusTransaction>,
@@ -4473,9 +6276,27 @@ impl AuthorityPerEpochStore {
         authority_metrics: &Arc<AuthorityMetrics>,
         skip_consensus_commit_prologue_in_test: bool,
         authority_state: &AuthorityState,
-    ) -> IotaResult<(Vec<Schedulable>, AssignedTxAndVersions)> {
+    ) -> IotaResult<(Vec<SchedulableAttestedTransaction>, AssignedTxAndVersions)> {
+        let round = self.get_highest_pending_checkpoint_height() / 2 + 1;
+        // With the handler object state, each commit takes a new index, and
+        // the earlier ones count as fully executed: no execution watcher runs
+        // here to complete them.
+        let commit_index = match &self.handler_object_state {
+            Some(handler_object_state) => {
+                let index = handler_object_state.next_commit_index_for_testing();
+                handler_object_state.mark_fully_executed_for_testing(index - 1);
+                index
+            }
+            None => round,
+        };
         let verified_transactions = transactions
             .into_iter()
+            .map(|mut transaction| {
+                // Sequenced in this commit, as the handler would record.
+                transaction.consensus_index.sub_dag_index = commit_index;
+                transaction.consensus_index.last_committed_round = round;
+                transaction
+            })
             .filter_map(|transaction| {
                 self.verify_consensus_transaction(
                     transaction,
@@ -4489,7 +6310,8 @@ impl AuthorityPerEpochStore {
             checkpoint_service,
             cache_reader,
             &ConsensusCommitInfo::new_for_test(
-                self.get_highest_pending_checkpoint_height() / 2 + 1,
+                commit_index,
+                round,
                 0,
                 skip_consensus_commit_prologue_in_test,
             ),
@@ -4497,6 +6319,11 @@ impl AuthorityPerEpochStore {
             authority_state,
         )
         .await
+        .map(|(schedulables, assigned_versions, _)| (schedulables, assigned_versions))
+        .map_err(|e| match e {
+            AdvanceDkgError::Iota(e) => e,
+            AdvanceDkgError::RuntimeShutdown => panic!("runtime shutdown during test commit"),
+        })
     }
 
     pub fn assign_shared_object_versions_for_tests(
@@ -4504,11 +6331,16 @@ impl AuthorityPerEpochStore {
         cache_reader: &dyn ObjectCacheRead,
         transactions: &[VerifiedExecutableTransaction],
     ) -> IotaResult<AssignedTxAndVersions> {
-        let mut output = ConsensusCommitOutput::new(0);
+        let mut output = ConsensusCommitOutput::new(0, 0);
         let transactions: Vec<_> = transactions
             .iter()
             .cloned()
-            .map(Schedulable::Transaction)
+            .map(|tx| {
+                Schedulable::Transaction(VerifiedExecutableAttestedTransaction::new(
+                    tx,
+                    AttestationSource::Unattested,
+                ))
+            })
             .collect();
         let assigned_versions = self.process_consensus_transaction_shared_object_versions(
             cache_reader,
@@ -4570,15 +6402,20 @@ impl AuthorityPerEpochStore {
         mut shared_object_using_randomness_congestion_tracker: Option<
             SharedObjectCongestionTracker,
         >,
-    ) -> IotaResult<(
-        Vec<Schedulable>,                      // non-randomness transactions to schedule
-        Vec<Schedulable>,                      // randomness transactions to schedule
-        Vec<SequencedConsensusTransactionKey>, // keys to notify as complete
-        Option<RwLockWriteGuard<'_, ReconfigState>>,
-        bool,                   // true if final round
-        Option<TransactionKey>, // consensus commit prologue root
-        AssignedTxAndVersions,
-    )> {
+    ) -> Result<
+        (
+            // non-randomness transactions to schedule
+            Vec<SchedulableAttestedTransaction>,
+            // randomness transactions to schedule
+            Vec<SchedulableAttestedTransaction>,
+            Vec<SequencedConsensusTransactionKey>, // keys to notify as complete
+            Option<RwLockWriteGuard<'_, ReconfigState>>,
+            bool,                   // true if final round
+            Option<TransactionKey>, // consensus commit prologue root
+            AssignedTxAndVersions,
+        ),
+        AdvanceDkgError,
+    > {
         if randomness_round.is_some() {
             assert!(!dkg_failed); // invariant check
         }
@@ -4630,6 +6467,15 @@ impl AuthorityPerEpochStore {
         let mut randomness_state_updated = false;
         let mut sequenced_non_randomness = Vec::new();
         let mut sequenced_randomness = Vec::new();
+        let mut dependency_state = if self.protocol_config.enable_transaction_dependencies() {
+            CommitDependencyState::new(
+                non_randomness_transactions
+                    .iter()
+                    .chain(randomness_transactions.iter()),
+            )
+        } else {
+            None
+        };
 
         for entry in non_randomness_transactions
             .iter()
@@ -4679,6 +6525,7 @@ impl AuthorityPerEpochStore {
                     congestion_tracker,
                     sgp_calculator,
                     authority_metrics,
+                    dependency_state.as_ref(),
                 )
                 .await?
             {
@@ -4687,6 +6534,11 @@ impl AuthorityPerEpochStore {
                     start_time,
                 } => {
                     notifications.push(key.clone());
+                    if let Some(dependency_state) = &mut dependency_state {
+                        dependency_state
+                            .scheduled
+                            .insert(*transaction.digest(), transaction.uses_randomness());
+                    }
                     // Transactions using randomness execute in the separate
                     // randomness phase and checkpoint, whichever list they
                     // were scheduled from.
@@ -4715,6 +6567,13 @@ impl AuthorityPerEpochStore {
                 }
                 ConsensusTransactionResult::Cancelled((transaction, reason)) => {
                     notifications.push(key.clone());
+                    // A cancelled transaction executes, so its dependents
+                    // can be scheduled: they fail at execution.
+                    if let Some(dependency_state) = &mut dependency_state {
+                        dependency_state
+                            .scheduled
+                            .insert(*transaction.digest(), transaction.uses_randomness());
+                    }
                     assert!(
                         cancelled_txns
                             .insert(*transaction.digest(), reason)
@@ -4736,11 +6595,12 @@ impl AuthorityPerEpochStore {
                     filter_roots = true;
                 }
                 // Note: ignored external transactions must not be recorded as processed. Otherwise
-                // they may not get reverted after restart during epoch change.
-                // TODO: once the P-COOL flow is rolled out there is no pre-consensus execution
-                // left to revert, so ignored transactions can be recorded as processed too. That
-                // keeps the consensus handler's duplicate cache and this table in agreement and
-                // lets waiters on `consensus_messages_processed_notify` learn about the drop.
+                // they may not get reverted after restart during epoch change. A later copy of
+                // an ignored transaction is then processed like a new one, so every validator
+                // must reach it: the consensus handler's processed-transaction cache must hold
+                // only recorded keys (see `consensus_dedup_only_recorded_messages`).
+                // TODO: waiters on `consensus_messages_processed_notify` do not learn about the
+                // drop.
                 ConsensusTransactionResult::Ignored => {
                     ignored = true;
                     filter_roots = true;
@@ -4852,6 +6712,18 @@ impl AuthorityPerEpochStore {
             {
                 output.set_congestion_control_worker_debt(debt);
             }
+            if self.protocol_config.enable_transaction_dependencies() {
+                let mut transaction_debts = shared_object_congestion_tracker
+                    .accumulated_transaction_debts(max_execution_duration_per_commit);
+                if let Some(randomness_tracker) = &shared_object_using_randomness_congestion_tracker
+                {
+                    transaction_debts.extend(
+                        randomness_tracker
+                            .accumulated_transaction_debts(max_execution_duration_per_commit),
+                    );
+                }
+                output.set_congestion_control_transaction_debts(transaction_debts);
+            }
             output.set_congestion_control_object_debts(
                 shared_object_congestion_tracker
                     .accumulated_object_debts(max_execution_duration_per_commit),
@@ -4863,17 +6735,25 @@ impl AuthorityPerEpochStore {
             }
         }
 
-        // Advance the DKG state machine on every commit while it is still
-        // pending, even when no new messages or confirmations arrived this
-        // commit, so it can resolve from already-persisted state -- completing,
-        // or failing once the timeout round passes. Without this, advance_dkg
-        // only runs on commits carrying fresh DKG traffic, so a validator that
-        // sees no new inbound traffic (e.g. one that restarted) can stay Pending
-        // forever -- deferring all randomness-using transactions and blocking
-        // epoch close.
-        let dkg_pending = randomness_manager
-            .as_ref()
-            .is_some_and(|rm| rm.dkg_status() == DkgStatus::Pending);
+        // With `allow_dkg_completion_after_timeout` off, advance the DKG state
+        // machine on every commit while it is still pending, even when no new
+        // messages or confirmations arrived this commit, so it can resolve from
+        // already-persisted state -- completing, or failing once the timeout
+        // round passes. Without this, advance_dkg only runs on commits carrying
+        // fresh DKG traffic, so a validator that sees no new inbound traffic
+        // (e.g. one that restarted) can stay Pending forever -- deferring all
+        // randomness-using transactions and blocking epoch close.
+        //
+        // With the flag on, DKG never fails, and the timeout is checked per
+        // commit by `dkg_status_for_commit_round`, so randomness-using
+        // transactions are canceled instead of deferred and do not block epoch
+        // close. Merging and completion can then only make progress when new
+        // DKG messages or confirmations arrive, so DKG is advanced only on
+        // those commits.
+        let dkg_pending = !self.protocol_config().allow_dkg_completion_after_timeout()
+            && randomness_manager
+                .as_ref()
+                .is_some_and(|rm| rm.dkg_status() == DkgStatus::Pending);
         if randomness_state_updated || dkg_pending {
             if let Some(randomness_manager) = randomness_manager.as_mut() {
                 randomness_manager
@@ -5051,12 +6931,13 @@ impl AuthorityPerEpochStore {
         shared_object_congestion_tracker: &mut SharedObjectCongestionTracker,
         suggested_gas_price_calculator: &mut SuggestedGasPriceCalculator,
         authority_metrics: &Arc<AuthorityMetrics>,
+        dependency_state: Option<&CommitDependencyState>,
     ) -> IotaResult<ConsensusTransactionResult> {
         let _scope = monitored_scope("HandleConsensusTransaction");
         let VerifiedSequencedConsensusTransaction(SequencedConsensusTransaction {
             certificate_author_index: _,
             certificate_author,
-            consensus_index: _,
+            consensus_index,
             transaction,
         }) = transaction;
         let tracking_id = transaction.get_tracking_id();
@@ -5075,6 +6956,8 @@ impl AuthorityPerEpochStore {
                     );
                     return Ok(ConsensusTransactionResult::Ignored);
                 }
+                // TODO(#13170): remove with the flag. With it on, `verify_consensus_transaction`
+                // already dropped this copy.
                 if self.has_sent_end_of_publish(certificate_author)?
                     && !previously_deferred_tx_digests.contains_key(certificate.digest())
                 {
@@ -5116,18 +6999,25 @@ impl AuthorityPerEpochStore {
                     return Ok(ConsensusTransactionResult::Ignored);
                 }
 
+                let attested_transaction = VerifiedExecutableAttestedTransaction::new(
+                    transaction,
+                    AttestationSource::Unattested,
+                );
+
                 let scheduling_result = self.try_schedule(
-                    &transaction,
+                    &attested_transaction,
                     commit_round,
                     dkg_failed,
                     generating_randomness,
                     previously_deferred_tx_digests,
                     shared_object_congestion_tracker,
+                    dependency_state,
+                    authority_metrics,
                 );
 
                 self.handle_scheduling_result(
                     scheduling_result,
-                    transaction,
+                    attested_transaction,
                     previously_deferred_tx_digests,
                     dkg_failed,
                     shared_object_congestion_tracker,
@@ -5317,13 +7207,16 @@ impl AuthorityPerEpochStore {
                 Ok(ConsensusTransactionResult::RandomnessConsensusMessage)
             }
             SequencedConsensusTransactionKind::External(ConsensusTransaction {
-                kind: ConsensusTransactionKind::UserTransactionV1(transaction),
+                kind: ConsensusTransactionKind::UserTransactionV1(attested_tx),
                 ..
             }) => {
+                let transaction = &attested_tx.transaction;
                 if transaction.is_system_tx() {
                     warn!("UserTransactionV1 contains system transaction, ignoring");
                     return Ok(ConsensusTransactionResult::Ignored);
                 }
+                // TODO(#13170): remove with the flag. With it on, `verify_consensus_transaction`
+                // already dropped this copy.
                 if self.has_sent_end_of_publish(certificate_author)?
                     && !previously_deferred_tx_digests.contains_key(transaction.digest())
                 {
@@ -5358,11 +7251,21 @@ impl AuthorityPerEpochStore {
                 // In contrast to `new_from_certificate` (the proof was authorized by 2f+1
                 // pre-consensus signatures), the `ConsensusOrdered` certificate proof
                 // is authorized by consensus ordering post owned-object conflict resolution.
-                let executable_tx = VerifiedExecutableTransaction::new_unchecked(
-                    ExecutableTransaction::new_from_data_and_sig(
-                        transaction.data().clone(),
-                        CertificateProof::ConsensusOrdered(self.epoch()),
+                let attestation = match attested_tx.attestation.clone() {
+                    Some(attestation) => AttestationSource::Attestation {
+                        attestation,
+                        sequenced_at: *consensus_index,
+                    },
+                    None => AttestationSource::Unattested,
+                };
+                let executable_tx = VerifiedExecutableAttestedTransaction::new(
+                    VerifiedExecutableTransaction::new_unchecked(
+                        ExecutableTransaction::new_from_data_and_sig(
+                            transaction.data().clone(),
+                            CertificateProof::ConsensusOrdered(self.epoch()),
+                        ),
                     ),
+                    attestation,
                 );
 
                 let scheduling_result = self.try_schedule(
@@ -5372,6 +7275,8 @@ impl AuthorityPerEpochStore {
                     generating_randomness,
                     previously_deferred_tx_digests,
                     shared_object_congestion_tracker,
+                    dependency_state,
+                    authority_metrics,
                 );
 
                 self.handle_scheduling_result(
@@ -5410,7 +7315,7 @@ impl AuthorityPerEpochStore {
                 kind: ConsensusTransactionKind::TransactionDenyRuleProposal(proposal),
                 ..
             }) => {
-                // The `deny_rule_governance` feature gate is enforced in
+                // The `enable_pcool_flow` feature gate is enforced in
                 // `verify_consensus_transaction`, which filters every
                 // sequenced transaction before it reaches this point.
                 if !self
@@ -5449,7 +7354,7 @@ impl AuthorityPerEpochStore {
     fn handle_scheduling_result(
         &self,
         scheduling_result: SchedulingResult,
-        verified_executable_tx: VerifiedExecutableTransaction,
+        verified_executable_tx: VerifiedExecutableAttestedTransaction,
         previously_deferred_tx_digests: &PreviouslyDeferredTransactions,
         dkg_failed: bool,
         shared_object_congestion_tracker: &mut SharedObjectCongestionTracker,
@@ -5471,12 +7376,27 @@ impl AuthorityPerEpochStore {
                             suggested_gas_price: None,
                         }
                     }
-                    DeferralReason::SharedObjectCongestion(congested_objects) => {
+                    DeferralReason::Congestion {
+                        congested_objects,
+                        for_dependency,
+                    } => {
                         authority_metrics
                             .consensus_handler_congested_transactions
                             .inc();
 
-                        let suggested_gas_price = if self
+                        let within_limit = transaction_deferral_within_limit(
+                            &deferral_key,
+                            self.protocol_config()
+                                .max_deferral_rounds_for_congestion_control(),
+                        );
+                        let suggested_gas_price = if for_dependency && within_limit {
+                            // The transaction waits for its dependency, not for its own
+                            // objects, so this deferral records no price of its own. It
+                            // keeps the one an earlier deferral recorded, if any.
+                            previously_deferred_tx_digests
+                                .get(verified_executable_tx.digest())
+                                .and_then(|(_, suggested_gas_price)| *suggested_gas_price)
+                        } else if self
                             .protocol_config
                             .congestion_control_gas_price_feedback_mechanism()
                         {
@@ -5508,11 +7428,7 @@ impl AuthorityPerEpochStore {
                             None
                         };
 
-                        if transaction_deferral_within_limit(
-                            &deferral_key,
-                            self.protocol_config()
-                                .max_deferral_rounds_for_congestion_control(),
-                        ) {
+                        if within_limit {
                             ConsensusTransactionResult::Deferred {
                                 deferral_key,
                                 suggested_gas_price,
@@ -5520,12 +7436,13 @@ impl AuthorityPerEpochStore {
                         } else {
                             // Cancel the transaction that has been deferred for too long.
                             //
-                            // A deferral caused by execution-worker congestion reports no
-                            // congested objects. Cancellation is signalled through assigned
-                            // versions on the transaction's shared inputs, so treat all of
-                            // them as congested; the suggested gas price is what matters to
-                            // the client either way. A transaction without shared inputs is
-                            // handled in version assignment via its gas object instead.
+                            // A deferral caused by execution-worker congestion, or by a wait
+                            // for the transaction dependency, reports no congested objects.
+                            // Cancellation is signalled through assigned versions on the
+                            // transaction's shared inputs, so treat all of them as congested;
+                            // the suggested gas price is what matters to the client either
+                            // way. A transaction without shared inputs is handled in version
+                            // assignment via its gas object instead.
                             let congested_objects = if congested_objects.is_empty() {
                                 verified_executable_tx
                                     .shared_input_objects()
@@ -5573,10 +7490,12 @@ impl AuthorityPerEpochStore {
 
                 // This transaction will be scheduled. We update the congestion
                 // tracker (execution slots / worker slots) and the suggested
-                // gas price calculator when it touches a shared object, or — when
-                // execution-worker congestion control is active — for every
-                // transaction (including owned-object-only ones, which still
-                // occupy an execution worker).
+                // gas price calculator when it touches a shared object, when
+                // execution-worker congestion control is active (every
+                // transaction occupies an execution worker), or when the epoch
+                // enables transaction dependencies (the tracker records when
+                // every transaction ends, for the transactions that depend on
+                // it).
                 let worker_congestion_control_active = shared_object_congestion_tracker
                     .congestion_control_parameters()
                     .max_concurrent_execution_workers()
@@ -5585,7 +7504,8 @@ impl AuthorityPerEpochStore {
                     .congestion_control_parameters()
                     .is_congestion_control_enabled()
                     && (verified_executable_tx.contains_shared_object()
-                        || worker_congestion_control_active)
+                        || worker_congestion_control_active
+                        || self.protocol_config.enable_transaction_dependencies())
                 {
                     // We only need to do this if congestion control is enabled,
                     // since otherwise this bumping will panic as object execution
@@ -5620,7 +7540,10 @@ impl AuthorityPerEpochStore {
         // If needed we can support owned object system transactions as well...
         assert!(system_transaction.contains_shared_object());
         ConsensusTransactionResult::Scheduled {
-            transaction: system_transaction.clone(),
+            transaction: VerifiedExecutableAttestedTransaction::new(
+                system_transaction.clone(),
+                AttestationSource::Unattested,
+            ),
             start_time: 0,
         }
     }
@@ -5674,6 +7597,23 @@ impl AuthorityPerEpochStore {
         commit_height: CheckpointHeight,
         content_info: NonEmpty<(CheckpointSummary, CheckpointContents)>,
     ) {
+        // A build that fails before this point reads the user signatures
+        // again when it retries.
+        let removed_signatures: Vec<_> = {
+            let mut user_sigs = self
+                .consensus_output_cache
+                .user_signatures_for_checkpoints
+                .lock();
+            content_info
+                .iter()
+                .flat_map(|(_, contents)| contents.iter())
+                .filter_map(|digests| user_sigs.remove(&digests.transaction))
+                .collect()
+        };
+        // Free the signatures without holding the lock the consensus handler
+        // needs.
+        drop(removed_signatures);
+
         let mut consensus_quarantine = self.consensus_quarantine.write();
         for (position_in_commit, (summary, transactions)) in content_info.into_iter().enumerate() {
             let sequence_number = summary.sequence_number;
@@ -5941,6 +7881,18 @@ impl AuthorityPerEpochStore {
         );
     }
 
+    /// Loads the stored transaction debts of `digests` from the consensus
+    /// quarantine, as `(round, debt)`.
+    #[cfg(test)]
+    pub(crate) fn load_stored_transaction_debts_for_testing(
+        &self,
+        digests: &[TransactionDigest],
+    ) -> Vec<Option<(CommitRound, u64)>> {
+        self.consensus_quarantine
+            .read()
+            .load_stored_transaction_debts_for_testing(digests)
+    }
+
     // Only for testing purposes. Loads initial object debts from the consensus
     // quarantine.
     #[cfg(test)]
@@ -6059,30 +8011,37 @@ pub(crate) fn union_deny_rule_sets(mut rules: DenyRuleSet, other: &DenyRuleSet) 
 }
 
 /// Computes the `TransactionDenyRulesUpdate` transactions that bring the
-/// on-chain object from `mirror` to `aggregate`: additions and switch
-/// activations always, removals and switch deactivations only when
-/// `removals_unlocked`. A delta larger than `max_entries_per_tx` is split into
-/// disjoint chunks of the sorted delta, each carrying the absolute switch
+/// on-chain object from `mirror` towards `aggregate`: additions and switch
+/// activations always, removals and switch deactivations only for the part of
+/// `mirror` in `removable`. A delta larger than `max_entries_per_tx` is split
+/// into disjoint chunks of the sorted delta, each carrying the absolute switch
 /// states. Returns the chunks (empty when the object is up to date) and the
-/// state the object holds once they have executed — the next mirror. Pure, so
-/// every validator derives the same transactions at the same commit.
+/// state the object holds once they have executed, which is the next mirror.
+/// Pure, so every validator derives the same transactions at the same commit.
 pub(crate) fn compute_deny_rule_update_chunks(
     aggregate: &DenyRuleSet,
     mirror: &DenyRuleSet,
-    removals_unlocked: bool,
+    removable: &DenyRuleSet,
     max_entries_per_tx: usize,
     epoch: EpochId,
     round: u64,
     deny_rules_obj_initial_shared_version: Version,
 ) -> (Vec<TransactionDenyRulesUpdate>, DenyRuleSet) {
-    let switch = |aggregate_switch: bool, mirror_switch: bool| {
-        if removals_unlocked {
-            aggregate_switch
-        } else {
-            aggregate_switch || mirror_switch
-        }
+    let switch = |aggregate_switch: bool, mirror_switch: bool, removable_switch: bool| {
+        aggregate_switch || (mirror_switch && !removable_switch)
     };
-    let mut delta = TransactionDenyRulesUpdate {
+    fn removed<T: Ord + Copy>(
+        mirror: &BTreeSet<T>,
+        aggregate: &BTreeSet<T>,
+        removable: &BTreeSet<T>,
+    ) -> BTreeSet<T> {
+        mirror
+            .difference(aggregate)
+            .filter(|entry| removable.contains(entry))
+            .copied()
+            .collect()
+    }
+    let delta = TransactionDenyRulesUpdate {
         epoch,
         round,
         added_addresses: aggregate
@@ -6090,62 +8049,63 @@ pub(crate) fn compute_deny_rule_update_chunks(
             .difference(&mirror.denied_addresses)
             .copied()
             .collect(),
-        removed_addresses: BTreeSet::new(),
+        removed_addresses: removed(
+            &mirror.denied_addresses,
+            &aggregate.denied_addresses,
+            &removable.denied_addresses,
+        ),
         added_objects: aggregate
             .denied_objects
             .difference(&mirror.denied_objects)
             .copied()
             .collect(),
-        removed_objects: BTreeSet::new(),
+        removed_objects: removed(
+            &mirror.denied_objects,
+            &aggregate.denied_objects,
+            &removable.denied_objects,
+        ),
         added_packages: aggregate
             .denied_packages
             .difference(&mirror.denied_packages)
             .copied()
             .collect(),
-        removed_packages: BTreeSet::new(),
+        removed_packages: removed(
+            &mirror.denied_packages,
+            &aggregate.denied_packages,
+            &removable.denied_packages,
+        ),
         package_publish_disabled: switch(
             aggregate.package_publish_disabled,
             mirror.package_publish_disabled,
+            removable.package_publish_disabled,
         ),
         package_upgrade_disabled: switch(
             aggregate.package_upgrade_disabled,
             mirror.package_upgrade_disabled,
+            removable.package_upgrade_disabled,
         ),
         shared_object_disabled: switch(
             aggregate.shared_object_disabled,
             mirror.shared_object_disabled,
+            removable.shared_object_disabled,
         ),
         user_transaction_disabled: switch(
             aggregate.user_transaction_disabled,
             mirror.user_transaction_disabled,
+            removable.user_transaction_disabled,
         ),
         receiving_objects_disabled: switch(
             aggregate.receiving_objects_disabled,
             mirror.receiving_objects_disabled,
+            removable.receiving_objects_disabled,
         ),
         move_authenticator_disabled: switch(
             aggregate.move_authenticator_disabled,
             mirror.move_authenticator_disabled,
+            removable.move_authenticator_disabled,
         ),
         deny_rules_obj_initial_shared_version,
     };
-    if removals_unlocked {
-        delta.removed_addresses = mirror
-            .denied_addresses
-            .difference(&aggregate.denied_addresses)
-            .copied()
-            .collect();
-        delta.removed_objects = mirror
-            .denied_objects
-            .difference(&aggregate.denied_objects)
-            .copied()
-            .collect();
-        delta.removed_packages = mirror
-            .denied_packages
-            .difference(&aggregate.denied_packages)
-            .copied()
-            .collect();
-    }
 
     // The object state once the delta has executed.
     let target = DenyRuleSet {

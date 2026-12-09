@@ -34,7 +34,7 @@ use iota_keys::{
     },
     keystore::{AccountKeystore, Keystore, StoredKey},
 };
-use iota_ledger::Ledger;
+use iota_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
 use iota_sdk_crypto::{
     Signer as _, ToFromBase64, ToFromBech32, ToFromBytes as _, ed25519::Ed25519PrivateKey,
     simple::SimpleKeypair,
@@ -68,7 +68,7 @@ use crate::{
     key_identity::{
         KeyIdentity, get_identity_address_from_keystore, get_identity_alias_from_keystore,
     },
-    signing::{ExternalKeySource, SignData, sign_secure},
+    signing::{ExternalKeySource, SignData, connect_ledger, ledger_path, sign_secure},
 };
 
 #[derive(Subcommand)]
@@ -87,6 +87,11 @@ pub enum KeyToolCommand {
         tx_bytes: String,
         #[arg(long)]
         sig: Option<UserSignature>,
+        /// The network whose signature rules to verify against, at the newest
+        /// protocol version this CLI supports. Use `unknown` for devnet and
+        /// local networks.
+        #[arg(long, value_enum, default_value_t = Chain::Unknown)]
+        network: Chain,
     },
     /// Given a Base64 encoded MultiSig signature, decode its components.
     /// If tx_bytes is passed in, verify the multisig.
@@ -95,6 +100,11 @@ pub enum KeyToolCommand {
         multisig: MultisigAggregatedSignature,
         #[arg(long)]
         tx_bytes: Option<String>,
+        /// The network whose signature rules to verify against, at the newest
+        /// protocol version this CLI supports. Use `unknown` for devnet and
+        /// local networks.
+        #[arg(long, value_enum, default_value_t = Chain::Unknown)]
+        network: Chain,
     },
     /// Decode a Base64 encoded signature and print its deserialized content.
     /// Also supports decoding a Base64 encoded SenderSignedTransaction and
@@ -425,7 +435,11 @@ impl KeyToolCommand {
                 let result = convert_private_key_to_bech32(value)?;
                 CommandOutput::Convert(result)
             }
-            KeyToolCommand::DecodeMultiSig { multisig, tx_bytes } => {
+            KeyToolCommand::DecodeMultiSig {
+                multisig,
+                tx_bytes,
+                network,
+            } => {
                 let members = multisig.committee().members();
                 let signatures = multisig.signatures();
                 let indices = multisig.indices()?;
@@ -465,8 +479,11 @@ impl KeyToolCommand {
                     let tx = Transaction::from_base64(&tx_bytes)
                         .map_err(|e| anyhow!("Invalid tx bytes: {e}"))?;
                     let s = UserSignature::Multisig(multisig);
-                    let res =
-                        s.verify_claims(&tx.intent_message(), address, &VerifyParams::default());
+                    let res = s.verify_claims(
+                        &tx.intent_message(),
+                        address,
+                        &latest_verify_params(network),
+                    );
 
                     match res {
                         Ok(()) => output.sig_verify_result = "OK".to_string(),
@@ -561,7 +578,11 @@ impl KeyToolCommand {
                 };
                 CommandOutput::DecodeSig(decoded)
             }
-            KeyToolCommand::DecodeOrVerifyTx { tx_bytes, sig } => {
+            KeyToolCommand::DecodeOrVerifyTx {
+                tx_bytes,
+                sig,
+                network,
+            } => {
                 let tx = Transaction::from_base64(&tx_bytes)
                     .map_err(|e| anyhow!("Invalid tx bytes: {e:?}"))?;
                 match sig {
@@ -572,7 +593,7 @@ impl KeyToolCommand {
                         let res = s.verify_claims(
                             &tx.intent_message(),
                             tx.sender(),
-                            &VerifyParams::default(),
+                            &latest_verify_params(network),
                         );
                         CommandOutput::DecodeOrVerifyTx(DecodeOrVerifyTxOutput {
                             tx,
@@ -695,16 +716,19 @@ impl KeyToolCommand {
                 derivation_path,
             } => {
                 info!("Importing Ledger to keystore");
-                let mut ledger = Ledger::new_with_default()?;
-                ledger.ensure_app_is_open()?;
-                let response = ledger.get_public_key(&derivation_path)?;
+                let ledger = connect_ledger()?;
+                ledger.open_app().await?;
+                let public_key = ledger
+                    .get_public_key(&ledger_path(&derivation_path)?)
+                    .await?;
                 keystore.import_from_external(
                     ExternalKeySource::Ledger.as_str(),
-                    response.public_key,
+                    PublicKey::try_from_bytes(SignatureScheme::Ed25519, public_key.bytes())
+                        .map_err(|e| anyhow!(e))?,
                     Some(derivation_path),
                     alias,
                 )?;
-                let ikp = keystore.get_key(&response.address)?;
+                let ikp = keystore.get_key(&public_key.derive_address())?;
                 let mut key = Key::from(ikp);
 
                 key.alias = Some(keystore.get_alias_by_address(&key.iota_address)?);
@@ -815,7 +839,7 @@ impl KeyToolCommand {
                 let digest = hasher.finalize().digest;
 
                 let signature =
-                    sign_secure(keystore, &address, &intent_msg.value, intent_msg.intent)?;
+                    sign_secure(keystore, &address, &intent_msg.value, intent_msg.intent).await?;
 
                 CommandOutput::Sign(SignData {
                     iota_address: address,
@@ -1138,6 +1162,15 @@ impl Debug for CommandOutput {
 
 impl PrintableResult for CommandOutput {}
 
+/// The signature checks `chain` applies at the newest protocol version this
+/// CLI supports.
+fn latest_verify_params(chain: Chain) -> VerifyParams {
+    VerifyParams::from_protocol_config(&ProtocolConfig::get_for_version(
+        ProtocolVersion::MAX,
+        chain,
+    ))
+}
+
 /// Build and validate a [`MultisigCommittee`] from a list of public keys and
 /// their corresponding weights. The number of keys must match the number of
 /// weights.
@@ -1163,8 +1196,7 @@ fn multisig_public_key(
 
 /// Converts legacy formatted private key to 33 bytes bech32 encoded private key
 /// or vice versa. It can handle:
-/// 1) Hex encoded 32 byte private key (assumes scheme is Ed25519), this is the
-///    legacy wallet format
+/// 1) Hex encoded 32 byte private key (assumes scheme is Ed25519), this is the legacy wallet format
 /// 2) Base64 encoded 32 bytes private key (assumes scheme is Ed25519)
 /// 3) Base64 encoded 33 bytes private key with flag.
 /// 4) Bech32 encoded 33 bytes private key with flag.

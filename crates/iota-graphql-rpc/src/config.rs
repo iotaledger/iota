@@ -2,7 +2,7 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::BTreeSet, fmt::Display};
+use std::{collections::BTreeSet, fmt::Display, num::NonZeroU32};
 
 use async_graphql::*;
 use iota_graphql_config::GraphQLConfig;
@@ -59,10 +59,9 @@ pub struct ConnectionConfig {
     /// to connect to, on start-up.
     #[arg(long, default_value_t = ConnectionConfig::default().skip_migration_consistency_check)]
     pub skip_migration_consistency_check: bool,
-    /// Maximum number of checkpoints to look back for consistent view queries.
-    /// Directly influences the `availableRange` size. Larger values let
-    /// pagination cursors stay valid for longer, downside is that older cursors
-    /// have higher DB cost.
+    /// Maximum number of checkpoints to look back for consistent `ledgerView`
+    /// queries. Larger values let pagination cursors stay valid for longer, downside
+    /// is that older cursors have higher DB cost.
     #[arg(
         long,
         default_value_t = ConnectionConfig::default().max_available_range,
@@ -105,12 +104,21 @@ pub struct HistoricFallbackOptions {
         help = "Experimental: Cache size for historic fallback."
     )]
     pub fallback_kv_cache_size: u64,
+
+    #[arg(
+        long,
+        default_value_t = HistoricFallbackOptions::DEFAULT_MAX_RESPONSE_SIZE_BYTES,
+        env = "FALLBACK_KV_MAX_RESPONSE_SIZE_BYTES",
+        help = "Experimental: Maximum size in bytes of a single response body accepted from the fallback KV store. Larger responses are rejected."
+    )]
+    pub fallback_kv_max_response_size_bytes: usize,
 }
 
 impl HistoricFallbackOptions {
     pub const DEFAULT_MULTI_FETCH_BATCH_SIZE: usize = 100;
     pub const DEFAULT_CONCURRENT_FETCHES: usize = 10;
     pub const DEFAULT_CACHE_SIZE: u64 = 100_000;
+    pub const DEFAULT_MAX_RESPONSE_SIZE_BYTES: usize = 128 * 1024 * 1024;
 }
 
 impl Default for HistoricFallbackOptions {
@@ -120,6 +128,7 @@ impl Default for HistoricFallbackOptions {
             fallback_kv_multi_fetch_batch_size: Self::DEFAULT_MULTI_FETCH_BATCH_SIZE,
             fallback_kv_concurrent_fetches: Self::DEFAULT_CONCURRENT_FETCHES,
             fallback_kv_cache_size: Self::DEFAULT_CACHE_SIZE,
+            fallback_kv_max_response_size_bytes: Self::DEFAULT_MAX_RESPONSE_SIZE_BYTES,
         }
     }
 }
@@ -151,6 +160,9 @@ pub struct Limits {
     pub max_query_nodes: u32,
     /// Maximum number of output nodes allowed in the response.
     pub max_output_nodes: u32,
+    /// Maximum number of introspection fields and list items allowed in the
+    /// response.
+    pub max_introspection_output_nodes: u32,
     /// Maximum size in bytes allowed for the `txBytes` and `signatures` fields
     /// of a GraphQL mutation request in the `executeTransactionBlock` node,
     /// and for the `txBytes` of a `dryRunTransactionBlock` node.
@@ -181,15 +193,25 @@ pub struct Limits {
     pub max_type_argument_depth: u32,
     /// Maximum number of type parameters a type can have.
     pub max_type_argument_width: u32,
-    /// Maximum size of a fully qualified type.
+    /// Maximum number of datatypes processed and nodes in each type tag during resolution.
     pub max_type_nodes: u32,
     /// Maximum deph of a move value.
     pub max_move_value_depth: u32,
+    /// Maximum cumulative number of layout and type-tag nodes constructed or
+    /// copied.
+    pub max_type_resolution_work: u32,
     /// Maximum number of transaction ids that can be passed to a
-    /// `TransactionBlockFilter` or to `transaction_blocks_by_digests`.
+    /// `TransactionBlockFilter` or to `transactions_by_digests`.
     pub max_transaction_ids: u32,
-    /// Maximum number of candidates to scan when gathering a page of results.
-    pub max_scan_limit: u32,
+    /// Maximum number of checkpoints a subscription may replay from the
+    /// database when resuming from `startAfter`, measured as the difference
+    /// between the sequence number of the latest indexed checkpoint and that
+    /// of the checkpoint containing the `startAfter` digest. A digest further
+    /// behind is rejected.
+    pub max_subscription_recovery_checkpoints: NonZeroU32,
+    /// Maximum number of subscriptions that may be active at the same time
+    /// across all connections.
+    pub max_active_subscriptions: NonZeroU32,
 }
 
 #[GraphQLConfig]
@@ -328,6 +350,15 @@ impl ServiceConfig {
         try_into_int(self.limits.max_output_nodes).extend()
     }
 
+    /// The maximum number of introspection fields and list items in a GraphQL
+    /// response.
+    ///
+    /// The service counts each field and each list item of `__schema` and
+    /// `__type` as it resolves them, and fails the request above this limit.
+    pub async fn max_introspection_output_nodes(&self) -> Result<i32> {
+        try_into_int(self.limits.max_introspection_output_nodes).extend()
+    }
+
     /// Maximum estimated cost of a database query used to serve a GraphQL
     /// request.  This is measured in the same units that the database uses
     /// in EXPLAIN queries.
@@ -394,8 +425,8 @@ impl ServiceConfig {
         try_into_int(self.limits.max_type_argument_width).extend()
     }
 
-    /// Maximum number of structs that need to be processed when calculating the
-    /// layout of a single Move Type.
+    /// Maximum number of datatypes processed and nodes in each type tag during
+    /// resolution.
     async fn max_type_nodes(&self) -> Result<i32> {
         try_into_int(self.limits.max_type_nodes).extend()
     }
@@ -406,15 +437,16 @@ impl ServiceConfig {
         try_into_int(self.limits.max_move_value_depth).extend()
     }
 
+    /// Maximum cumulative number of layout and type-tag nodes constructed or
+    /// copied.
+    async fn max_type_resolution_work(&self) -> Result<i32> {
+        try_into_int(self.limits.max_type_resolution_work).extend()
+    }
+
     /// Maximum number of transaction ids that can be passed to a
     /// `TransactionBlockFilter`.
     async fn max_transaction_ids(&self) -> Result<i32> {
         try_into_int(self.limits.max_transaction_ids).extend()
-    }
-
-    /// Maximum number of candidates to scan when gathering a page of results.
-    async fn max_scan_limit(&self) -> Result<i32> {
-        try_into_int(self.limits.max_scan_limit).extend()
     }
 }
 
@@ -508,6 +540,7 @@ impl Limits {
             max_type_argument_width: self.max_type_argument_width as usize,
             max_type_nodes: self.max_type_nodes as usize,
             max_move_value_depth: self.max_move_value_depth as usize,
+            max_type_resolution_work: self.max_type_resolution_work as usize,
         }
     }
 }
@@ -563,6 +596,7 @@ impl Default for Limits {
             max_query_depth: 20,
             max_query_nodes: 300,
             max_output_nodes: 100_000,
+            max_introspection_output_nodes: 25_000,
             max_query_payload_size: 5_000,
             max_db_query_cost: 20_000,
             default_page_size: DEFAULT_PAGE_SIZE,
@@ -582,15 +616,19 @@ impl Default for Limits {
             max_type_nodes: 256,
             // <https://github.com/iotaledger/iota/blob/4b934f87acae862cecbcbefb3da34cabb79805aa/crates/iota-protocol-config/src/lib.rs#L1988>
             max_move_value_depth: 128,
+            max_type_resolution_work: iota_package_resolver::DEFAULT_MAX_TYPE_RESOLUTION_WORK
+                as u32,
             // Filter-specific limits, such as the number of transaction ids that can be specified
             // for the `TransactionBlockFilter`.
             max_transaction_ids: 1000,
-            max_scan_limit: 1_000_000,
             // Protocol limit for max transaction bytes allowed + base64
             // overhead (roughly 1/3 of the original string). This is rounded up.
             //
             // <https://github.com/iotaledger/iota/blob/29c410ac809dd7c71dbf0237a96f08d72b406e52/crates/iota-protocol-config/src/lib.rs#L1566>
             max_tx_payload_size: (128u32 * 1024u32 * 4u32).div_ceil(3),
+            max_subscription_recovery_checkpoints: NonZeroU32::new(20_000)
+                .expect("value must be non zero"),
+            max_active_subscriptions: NonZeroU32::new(1000).expect("value must be non zero"),
         }
     }
 }
@@ -643,6 +681,7 @@ mod tests {
                 max-query-depth = 100
                 max-query-nodes = 300
                 max-output-nodes = 200000
+                max-introspection-output-nodes = 50000
                 max-tx-payload-size = 174763
                 max-query-payload-size = 2000
                 max-db-query-cost = 50
@@ -654,8 +693,10 @@ mod tests {
                 max-type-argument-width = 64
                 max-type-nodes = 128
                 max-move-value-depth = 256
+                max-type-resolution-work = 5000
                 max-transaction-ids = 11
-                max-scan-limit = 50
+                max-subscription-recovery-checkpoints = 500
+                max-active-subscriptions = 20
             "#,
         )
         .unwrap();
@@ -665,6 +706,7 @@ mod tests {
                 max_query_depth: 100,
                 max_query_nodes: 300,
                 max_output_nodes: 200000,
+                max_introspection_output_nodes: 50000,
                 max_tx_payload_size: 174763,
                 max_query_payload_size: 2000,
                 max_db_query_cost: 50,
@@ -676,8 +718,10 @@ mod tests {
                 max_type_argument_width: 64,
                 max_type_nodes: 128,
                 max_move_value_depth: 256,
+                max_type_resolution_work: 5000,
                 max_transaction_ids: 11,
-                max_scan_limit: 50,
+                max_subscription_recovery_checkpoints: NonZeroU32::new(500).unwrap(),
+                max_active_subscriptions: NonZeroU32::new(20).unwrap(),
             },
             ..Default::default()
         };
@@ -730,6 +774,7 @@ mod tests {
                 max-query-depth = 42
                 max-query-nodes = 320
                 max-output-nodes = 200000
+                max-introspection-output-nodes = 40000
                 max-tx-payload-size = 181017
                 max-query-payload-size = 200
                 max-db-query-cost = 20
@@ -741,8 +786,10 @@ mod tests {
                 max-type-argument-width = 64
                 max-type-nodes = 128
                 max-move-value-depth = 256
+                max-type-resolution-work = 4200
                 max-transaction-ids = 42
-                max-scan-limit = 420
+                max-subscription-recovery-checkpoints = 4200
+                max-active-subscriptions = 42
 
                 [experiments]
                 test-flag = true
@@ -755,6 +802,7 @@ mod tests {
                 max_query_depth: 42,
                 max_query_nodes: 320,
                 max_output_nodes: 200000,
+                max_introspection_output_nodes: 40000,
                 max_tx_payload_size: 181017,
                 max_query_payload_size: 200,
                 max_db_query_cost: 20,
@@ -766,8 +814,10 @@ mod tests {
                 max_type_argument_width: 64,
                 max_type_nodes: 128,
                 max_move_value_depth: 256,
+                max_type_resolution_work: 4200,
                 max_transaction_ids: 42,
-                max_scan_limit: 420,
+                max_subscription_recovery_checkpoints: NonZeroU32::new(4200).unwrap(),
+                max_active_subscriptions: NonZeroU32::new(42).unwrap(),
             },
             disabled_features: BTreeSet::from([FunctionalGroup::Analytics]),
             experiments: Experiments { test_flag: true },

@@ -16,6 +16,7 @@ use diesel::{BoolExpressionMethods, ExpressionMethods, QueryDsl, SelectableHelpe
 use iota_indexer::{
     ingestion::common::CommitterTables,
     models::objects::{StoredHistoryObject, StoredObject},
+    pruning::oldest_available_checkpoint::OldestAvailableCheckpoint,
     schema::objects,
     types::{ObjectStatus as NativeObjectStatus, OwnerType},
 };
@@ -29,31 +30,32 @@ use serde::{Deserialize, Serialize};
 use crate::{
     backward_view::{HistoricalFilter, consistent, historical},
     config::DEFAULT_PAGE_SIZE,
-    connection::ScanConnection,
-    consistency::{Checkpointed, UNAVAILABLE_CHECKPOINT_SEQUENCE_NUMBER},
+    consistency::{Checkpointed, LiveCursor, UNAVAILABLE_CHECKPOINT_SEQUENCE_NUMBER},
     data::{DataLoader, Db, DbConnection, QueryExecutor, package_resolver::PackageResolver},
     error::Error,
     filter, or_filter,
     raw_query::RawQuery,
     types::{
-        available_range::AvailableRange,
         balance::{self, Balance},
         base64::Base64,
         big_int::BigInt,
         coin::Coin,
         coin_metadata::CoinMetadata,
-        cursor::{self, Page, RawPaginated, ScanLimited, Target},
+        cursor::{self, Page, RawPaginated, Target},
         digest::Digest,
         display::{Display, DisplayEntry},
         dynamic_field::{DynamicField, DynamicFieldName},
         intersect,
         iota_address::{IotaAddress, addr},
         iota_names_registration::{NameFormat, NameRegistration},
+        ledger_view::{LedgerView, LedgerViewKind},
         move_object::MoveObject,
         move_package::MovePackage,
         owner::{Owner, OwnerImpl},
         stake::StakedIota,
-        transaction_block::{self, TransactionBlock, TransactionBlockFilter},
+        transaction_block::{
+            self, TransactionBlock, TransactionBlockConnection, TransactionBlockFilter,
+        },
         type_filter::{ExactTypeFilter, TypeFilter},
         uint53::UInt53,
     },
@@ -122,8 +124,7 @@ pub(crate) struct ObjectRef {
 ///
 /// - Type matches the `type` filter,
 /// - AND, whose owner matches the `owner` filter,
-/// - AND, whose ID is in `objectIds` OR whose ID and version is in
-///   `objectKeys`.
+/// - AND, whose ID is in `objectIds` OR whose ID and version is in `objectKeys`.
 #[derive(InputObject, Default, Debug, Clone, Eq, PartialEq)]
 pub(crate) struct ObjectFilter {
     /// Filter objects by their type's `package`, `package::module`, or their
@@ -288,12 +289,7 @@ pub(crate) struct HistoricalObjectCursor {
         arg(name = "last", ty = "Option<u64>"),
         arg(name = "before", ty = "Option<transaction_block::Cursor>"),
         arg(name = "filter", ty = "Option<TransactionBlockFilter>"),
-        arg(
-            name = "scan_limit",
-            ty = "Option<u64>",
-            deprecation = "`scanLimit` will be removed with v1.38, along with the support for combining complex filters."
-        ),
-        ty = "ScanConnection<String, TransactionBlock>",
+        ty = "TransactionBlockConnection",
         desc = "The transaction blocks that sent objects to this object."
     ),
     field(
@@ -464,10 +460,10 @@ impl Object {
 
     /// The current status of the object as read from the off-chain store. The
     /// possible states are:
-    /// - NOT_INDEXED: The object is loaded from serialized data, such as the
-    ///   contents of a genesis or system package upgrade transaction.
-    /// - INDEXED: The object is retrieved from the off-chain index and
-    ///   represents the most recent or historical state of the object.
+    /// - NOT_INDEXED: The object is loaded from serialized data, such as the contents of a genesis
+    ///   or system package upgrade transaction.
+    /// - INDEXED: The object is retrieved from the off-chain index and represents the most recent
+    ///   or historical state of the object.
     pub(crate) async fn status(&self) -> ObjectStatus {
         ObjectImpl(self).status().await
     }
@@ -500,35 +496,6 @@ impl Object {
     }
 
     /// The transaction blocks that sent objects to this object.
-    ///
-    /// `scanLimit` restricts the number of candidate transactions scanned when
-    /// gathering a page of results. It is required for queries that apply two
-    /// or more complex filters (on function, affected address, recipient, input
-    /// object, changed object, or wrapped or deleted object), and can be at
-    /// most `serviceConfig.maxScanLimit`. A `kind` filter cannot be
-    /// combined with any of them.
-    ///
-    /// When the scan limit is reached the page will be returned even if it has
-    /// fewer than `first` results when paginating forward (`last` when
-    /// paginating backwards). If there are more transactions to scan,
-    /// `pageInfo.hasNextPage` (or `pageInfo.hasPreviousPage`) will be set to
-    /// `true`, and `PageInfo.endCursor` (or `PageInfo.startCursor`) will be set
-    /// to the last transaction that was scanned as opposed to the last (or
-    /// first) transaction in the page.
-    ///
-    /// Requesting the next (or previous) page after this cursor will resume the
-    /// search, scanning the next `scanLimit` many transactions in the
-    /// direction of pagination, and so on until all transactions in the
-    /// scanning range have been visited.
-    ///
-    /// By default, the scanning range includes all transactions known to
-    /// GraphQL, but it can be restricted by the `after` and `before`
-    /// cursors, and the `beforeCheckpoint`, `afterCheckpoint` and
-    /// `atCheckpoint` filters.
-    ///
-    /// DEPRECATION NOTICE: Support for the combination of two or more complex
-    /// filters as discussed above will stop with the v1.38 release. `scanLimit`
-    /// will thus become obsolete and will be removed as well.
     #[graphql(
         complexity = "first.or(last).unwrap_or(DEFAULT_PAGE_SIZE as u64) as usize * child_complexity"
     )]
@@ -540,13 +507,9 @@ impl Object {
         last: Option<u64>,
         before: Option<transaction_block::Cursor>,
         filter: Option<TransactionBlockFilter>,
-        #[graphql(
-            deprecation = "`scanLimit` will be removed with v1.38, along with the support for combining complex filters."
-        )]
-        scan_limit: Option<u64>,
-    ) -> Result<ScanConnection<String, TransactionBlock>> {
+    ) -> Result<TransactionBlockConnection> {
         ObjectImpl(self)
-            .received_transaction_blocks(ctx, first, after, last, before, filter, scan_limit)
+            .received_transaction_blocks(ctx, first, after, last, before, filter)
             .await
     }
 
@@ -700,8 +663,7 @@ impl ObjectImpl<'_> {
         last: Option<u64>,
         before: Option<transaction_block::Cursor>,
         filter: Option<TransactionBlockFilter>,
-        scan_limit: Option<u64>,
-    ) -> Result<ScanConnection<String, TransactionBlock>> {
+    ) -> Result<TransactionBlockConnection> {
         let page = Page::from_params(ctx.data_unchecked(), first, after, last, before)?;
 
         let Some(filter) = filter
@@ -711,10 +673,14 @@ impl ObjectImpl<'_> {
                 ..Default::default()
             })
         else {
-            return Ok(ScanConnection::new(false, false));
+            return Ok(Connection::with_additional_fields(
+                false,
+                false,
+                Default::default(),
+            ));
         };
 
-        TransactionBlock::paginate(ctx, page, filter, self.0.checkpoint_viewed_at, scan_limit)
+        TransactionBlock::paginate(ctx, page, filter, self.0.checkpoint_viewed_at)
             .await
             .extend()
     }
@@ -765,6 +731,34 @@ impl ObjectImpl<'_> {
 }
 
 impl Object {
+    /// The oldest checkpoint an object at a given version is available from:
+    /// the value reported on `DATA_PRUNED`. The fallback serves both the
+    /// version and the content.
+    pub(crate) fn oldest_available_checkpoint_at_version(db: &Db) -> OldestAvailableCheckpoint {
+        OldestAvailableCheckpoint::for_tables(
+            &db.inner,
+            &[
+                CommitterTables::ObjectsVersion,
+                CommitterTables::ObjectsBackwardHistory,
+            ],
+            true,
+        )
+    }
+
+    /// The oldest checkpoint the latest version of an object at or below a
+    /// parent version is available from: the value reported on `DATA_PRUNED`.
+    /// The version comes from `objects_version` in the database only, as the
+    /// fallback keeps no version history and cannot pick it. The fallback
+    /// serves the content.
+    pub(crate) fn oldest_available_checkpoint_under_parent(db: &Db) -> OldestAvailableCheckpoint {
+        OldestAvailableCheckpoint::for_tables(&db.inner, &[CommitterTables::ObjectsVersion], false)
+            .max(OldestAvailableCheckpoint::for_tables(
+                &db.inner,
+                &[CommitterTables::ObjectsBackwardHistory],
+                true,
+            ))
+    }
+
     /// Construct a GraphQL object from a native object, without its stored
     /// (indexed) counterpart.
     ///
@@ -846,7 +840,7 @@ impl Object {
     /// cursor.
     pub(crate) async fn paginate_subtype<T: OutputType>(
         db: &Db,
-        page: Page<Cursor>,
+        mut page: Page<Cursor>,
         filter: ObjectFilter,
         checkpoint_viewed_at: u64,
         downcast: impl Fn(Object) -> Result<T, Error>,
@@ -860,15 +854,18 @@ impl Object {
 
         let max_available_range = db.max_available_range;
 
-        let Some((prev, next, results)) = db
+        let Some((checkpoint_viewed_at, (prev, next, results))) = db
             .execute_repeatable(move |conn| {
-                if !AvailableRange::is_checkpoint_in_backward_history_range(
-                    conn,
-                    checkpoint_viewed_at,
-                    max_available_range,
-                )? {
+                let ledger_view = LedgerView::resolve(conn, max_available_range)?;
+                let Some(checkpoint_viewed_at) =
+                    ledger_view.resolve_checkpoint(checkpoint_viewed_at)
+                else {
                     return Ok::<_, diesel::result::Error>(None);
                 };
+
+                if ledger_view.kind == LedgerViewKind::Live {
+                    page.set_live_view(checkpoint_viewed_at);
+                }
 
                 let (prev, next, results_iter) = page.paginate_raw_query::<StoredBackwardObject>(
                     conn,
@@ -876,7 +873,7 @@ impl Object {
                     backward_objects_query(&filter, checkpoint_viewed_at, &page),
                 )?;
                 let results: Vec<StoredBackwardObject> = results_iter.collect();
-                Ok(Some((prev, next, results)))
+                Ok(Some((checkpoint_viewed_at, (prev, next, results))))
             })
             .await?
         else {
@@ -1055,8 +1052,7 @@ impl TryFrom<StoredHistoryObject> for ActiveObject {
     ///
     /// Fails in the following cases:
     ///
-    /// - The row is not active (a wrapped or deleted tombstone, or an
-    ///   unrecognized status).
+    /// - The row is not active (a wrapped or deleted tombstone, or an unrecognized status).
     /// - The row has no serialized object, or it fails to deserialize.
     fn try_from(stored: StoredHistoryObject) -> Result<Self, Self::Error> {
         if !matches!(
@@ -1273,7 +1269,15 @@ impl Checkpointed for Cursor {
     }
 }
 
-impl ScanLimited for Cursor {}
+impl LiveCursor for Cursor {
+    fn set_checkpoint_viewed_at(&mut self, checkpoint_viewed_at: u64) {
+        *self = Cursor::new(HistoricalObjectCursor::new(
+            self.object_id.clone(),
+            self.object_version.into(),
+            checkpoint_viewed_at,
+        ));
+    }
+}
 
 /// Query-result struct for the backward diff read path. Used by
 /// `build_backward_objects_query` which unions `checkpointed_objects` and
@@ -1427,25 +1431,17 @@ impl FallbackObjectKey for ParentVersionKey {
     }
 }
 
-/// Checks if `objects_version` table covers the whole chain history.
-///
-/// This function currently returns false for indexer restored from snapshot.
-fn objects_version_complete(db: &Db) -> bool {
-    db.inner
-        .ensure_data_not_pruned_for_checkpoint(0, &[CommitterTables::ObjectsVersion])
-        .is_ok()
-}
-
 /// Fills the missing `results` entries with objects fetched from the
 /// historical fallback.
 ///
 /// It stores nothing when the object does not exist at the requested version
 /// (e.g. when the object is wrapped or deleted). It stores
-/// [`Error::DataPruned`] per key when the historical fallback is not
-/// configured.
+/// [`Error::DataPruned`] reporting `oldest_available_checkpoint` per key when
+/// the historical fallback is not configured.
 async fn fill_missing_objects_from_fallback<K: FallbackObjectKey>(
     db: &Db,
     keys_with_refs: Vec<(K, (ObjectId, Version))>,
+    oldest_available_checkpoint: OldestAvailableCheckpoint,
     results: &mut HashMap<K, Result<Object, Error>>,
 ) -> Result<(), Error> {
     if keys_with_refs.is_empty() {
@@ -1467,9 +1463,10 @@ async fn fill_missing_objects_from_fallback<K: FallbackObjectKey>(
         object_refs
             .iter()
             .map(|(id, _)| {
-                Err(Error::DataPruned(format!(
-                    "data for object {id} potentially pruned"
-                )))
+                Err(Error::DataPruned {
+                    message: format!("data for object {id} potentially pruned"),
+                    oldest_available_checkpoint,
+                })
             })
             .collect()
     };
@@ -1613,7 +1610,7 @@ impl Loader<HistoricalKey> for Db {
         // When version history is complete, unresolved key = nonexisting object
         // version. When history is incomplete we have to query the KV to know
         // if object exists or not.
-        if !objects_version_complete(self) {
+        if self.inner.is_pruned(CommitterTables::ObjectsVersion) {
             fallback_keys.append(&mut unresolved_keys);
         }
 
@@ -1621,7 +1618,13 @@ impl Loader<HistoricalKey> for Db {
             .into_iter()
             .map(|key| (key, (key.id.into(), Version::from(key.version))))
             .collect();
-        fill_missing_objects_from_fallback(self, keys_with_refs, &mut result).await?;
+        fill_missing_objects_from_fallback(
+            self,
+            keys_with_refs,
+            Object::oldest_available_checkpoint_at_version(self),
+            &mut result,
+        )
+        .await?;
 
         Ok(result)
     }
@@ -1875,19 +1878,27 @@ impl Loader<ParentVersionKey> for Db {
         // cases, since this cannot be handled by KV currently: before_version
         // query will not work properly since we don't store wrapped-or-deleted
         // version in the KV.
-        if !objects_version_complete(self) {
+        let oldest_available_checkpoint = Object::oldest_available_checkpoint_under_parent(self);
+        if self.inner.is_pruned(CommitterTables::ObjectsVersion) {
             for key in unresolved_keys {
                 let id = key.id;
                 results.insert(
                     key,
-                    Err(Error::DataPruned(format!(
-                        "data for object {id} potentially pruned"
-                    ))),
+                    Err(Error::DataPruned {
+                        message: format!("data for object {id} potentially pruned"),
+                        oldest_available_checkpoint,
+                    }),
                 );
             }
         }
 
-        fill_missing_objects_from_fallback(self, fallback_keys, &mut results).await?;
+        fill_missing_objects_from_fallback(
+            self,
+            fallback_keys,
+            oldest_available_checkpoint,
+            &mut results,
+        )
+        .await?;
 
         Ok(results)
     }
@@ -1917,14 +1928,11 @@ impl Loader<LatestAtKey> for Db {
                 .into_iter()
                 .map(|(checkpoint_viewed_at, ids)| {
                     self.execute_repeatable(move |conn| {
-                        if !AvailableRange::is_checkpoint_in_backward_history_range(
-                            conn,
-                            checkpoint_viewed_at,
-                            max_available_range,
-                        )? {
-                            return Ok::<Vec<(u64, StoredHistoryObject)>, diesel::result::Error>(
-                                vec![],
-                            );
+                        let ledger_view = LedgerView::resolve(conn, max_available_range)?;
+                        let Some(view_checkpoint) =
+                            ledger_view.resolve_checkpoint(checkpoint_viewed_at)
+                        else {
+                            return Ok::<_, diesel::result::Error>(vec![]);
                         };
 
                         let filter = ObjectFilter {
@@ -1934,7 +1942,7 @@ impl Loader<LatestAtKey> for Db {
 
                         let results: Vec<StoredBackwardObject> = conn.results(move || {
                             consistent::query(
-                                checkpoint_viewed_at,
+                                view_checkpoint,
                                 &Page::bounded(ids.len() as u64),
                                 |q| filter.apply(q),
                             )
@@ -1946,7 +1954,8 @@ impl Loader<LatestAtKey> for Db {
                             .map(|r| {
                                 (
                                     checkpoint_viewed_at,
-                                    r.into_stored_history(checkpoint_viewed_at),
+                                    view_checkpoint,
+                                    r.into_stored_history(view_checkpoint),
                                 )
                             })
                             .collect())
@@ -1958,12 +1967,14 @@ impl Loader<LatestAtKey> for Db {
 
         let mut results = HashMap::new();
         for group in groups {
-            for (checkpoint_viewed_at, stored) in
+            for (checkpoint_viewed_at, view_checkpoint, stored) in
                 group.map_err(|e| Error::Internal(format!("Failed to fetch objects: {e}")))?
             {
                 let active_object = ActiveObject::try_from(stored)?;
-                let object = Object::from_active_object(active_object, checkpoint_viewed_at, None);
+                let object = Object::from_active_object(active_object, view_checkpoint, None);
 
+                // The key must match the requested key, which can differ from
+                // the checkpoint of the view.
                 let key = LatestAtKey {
                     id: object.address,
                     checkpoint_viewed_at,

@@ -21,13 +21,14 @@ use iota_sdk_types::{
 };
 use iota_types::{
     account_abstraction::authenticator_function::{
-        AuthenticatorFunctionRef, AuthenticatorFunctionRefForExecution,
+        AuthenticatorFunctionRef, MoveAuthenticatorsForExecution,
     },
     auth_context::AuthContextData,
     base_types::TxContext,
     committee::EpochId,
-    error::{ExecutionError, IotaError, IotaResult},
-    execution::{ExecutionResult, ExecutionTiming, TypeLayoutStore},
+    digests::ChainIdentifier,
+    error::{ExecutionError, ExecutionErrorKind, IotaError, IotaResult},
+    execution::{AuthenticateThenExecuteOutput, ExecutionResult, ExecutionTiming, TypeLayoutStore},
     gas::IotaGasStatus,
     inner_temporary_store::InnerTemporaryStore,
     layout_resolver::LayoutResolver,
@@ -80,6 +81,7 @@ impl executor::Executor for Executor {
         metrics: Arc<LimitsMetrics>,
         enable_expensive_checks: bool,
         certificate_deny_set: &HashSet<TransactionDigest>,
+        chain_identifier: ChainIdentifier,
         epoch_id: &EpochId,
         epoch_timestamp_ms: u64,
         input_objects: CheckedInputObjects,
@@ -105,6 +107,7 @@ impl executor::Executor for Executor {
             transaction_signer,
             transaction_digest,
             &self.0,
+            chain_identifier,
             epoch_id,
             epoch_timestamp_ms,
             protocol_config,
@@ -122,6 +125,7 @@ impl executor::Executor for Executor {
         metrics: Arc<LimitsMetrics>,
         enable_expensive_checks: bool,
         certificate_deny_set: &HashSet<TransactionDigest>,
+        chain_identifier: ChainIdentifier,
         epoch_id: &EpochId,
         epoch_timestamp_ms: u64,
         input_objects: CheckedInputObjects,
@@ -131,6 +135,7 @@ impl executor::Executor for Executor {
         transaction_signer: Address,
         transaction_digest: TransactionDigest,
         skip_all_checks: bool,
+        trace_builder_opt: &mut Option<MoveTraceBuilder>,
     ) -> (
         InnerTemporaryStore,
         IotaGasStatus,
@@ -147,13 +152,14 @@ impl executor::Executor for Executor {
                 transaction_signer,
                 transaction_digest,
                 &self.0,
+                chain_identifier,
                 epoch_id,
                 epoch_timestamp_ms,
                 protocol_config,
                 metrics,
                 enable_expensive_checks,
                 certificate_deny_set,
-                &mut None,
+                trace_builder_opt,
             )
         } else {
             execute_transaction_to_effects::<execution_mode::DevInspect<false>>(
@@ -165,13 +171,14 @@ impl executor::Executor for Executor {
                 transaction_signer,
                 transaction_digest,
                 &self.0,
+                chain_identifier,
                 epoch_id,
                 epoch_timestamp_ms,
                 protocol_config,
                 metrics,
                 enable_expensive_checks,
                 certificate_deny_set,
-                &mut None,
+                trace_builder_opt,
             )
         };
         (inner_temp_store, gas_status, effects, result)
@@ -185,6 +192,8 @@ impl executor::Executor for Executor {
         metrics: Arc<LimitsMetrics>,
         enable_expensive_checks: bool,
         certificate_deny_set: &HashSet<TransactionDigest>,
+        // Chain
+        chain_identifier: ChainIdentifier,
         // Epoch
         epoch_id: &EpochId,
         epoch_timestamp_ms: u64,
@@ -192,12 +201,9 @@ impl executor::Executor for Executor {
         gas_data: GasPayment,
         gas_status: IotaGasStatus,
         // Authentication
-        authenticators: Vec<(
-            MoveAuthenticator,
-            AuthenticatorFunctionRefForExecution,
-            CheckedInputObjects,
-        )>,
+        authenticators: MoveAuthenticatorsForExecution,
         authenticator_and_transaction_input_objects: CheckedInputObjects,
+        gas_owner_pays: Option<&dyn Fn(&ExecutionErrorKind) -> bool>,
         // Transaction
         transaction_kind: TransactionKind,
         transaction_signer: Address,
@@ -205,25 +211,21 @@ impl executor::Executor for Executor {
         auth_context_data: AuthContextData,
         // Tracing
         trace_builder_opt: &mut Option<MoveTraceBuilder>,
-    ) -> (
-        InnerTemporaryStore,
-        IotaGasStatus,
-        TransactionEffects,
-        Vec<ExecutionTiming>,
-        Result<(), ExecutionError>,
-    ) {
+    ) -> AuthenticateThenExecuteOutput<()> {
         authenticate_then_execute_transaction_to_effects::<execution_mode::Normal>(
             store,
             protocol_config,
             metrics,
             enable_expensive_checks,
             certificate_deny_set,
+            chain_identifier,
             epoch_id,
             epoch_timestamp_ms,
             gas_data,
             gas_status,
             authenticators,
             authenticator_and_transaction_input_objects,
+            gas_owner_pays,
             transaction_kind,
             transaction_signer,
             transaction_digest,
@@ -239,6 +241,8 @@ impl executor::Executor for Executor {
         // Configuration
         protocol_config: &ProtocolConfig,
         metrics: Arc<LimitsMetrics>,
+        // Chain
+        chain_identifier: ChainIdentifier,
         // Epoch
         epoch_id: &EpochId,
         epoch_timestamp_ms: u64,
@@ -259,11 +263,12 @@ impl executor::Executor for Executor {
         auth_context_data: AuthContextData,
         // Tracing
         trace_builder_opt: &mut Option<MoveTraceBuilder>,
-    ) -> Result<(), ExecutionError> {
+    ) -> (IotaGasStatus, Result<(), ExecutionError>) {
         authenticate_transaction(
             store,
             protocol_config,
             metrics,
+            chain_identifier,
             epoch_id,
             epoch_timestamp_ms,
             gas_data,
@@ -312,8 +317,8 @@ impl verifier::Verifier for Verifier<'_> {
         Box::new(IotaVerifierMeter::new(config))
     }
 
-    fn override_deprecate_global_storage_ops_during_deserialization(&self) -> Option<bool> {
-        Some(true)
+    fn deprecate_global_storage_ops(&self) -> bool {
+        self.config.deprecate_global_storage_ops
     }
 
     fn meter_compiled_modules(

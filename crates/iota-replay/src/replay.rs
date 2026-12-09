@@ -25,14 +25,14 @@ use iota_sdk_types::{
 use iota_types::{
     IOTA_DENY_LIST_OBJECT_ID,
     account_abstraction::authenticator_function::{
-        AuthenticatorFunctionRefForExecution,
-        authenticator_function_ref_v1_from_dynamic_field_object,
+        AuthenticatorFunctionRefForExecution, MoveAuthenticatorForExecution,
+        MoveAuthenticatorsForExecution, authenticator_function_ref_v1_from_dynamic_field_object,
         derive_authenticator_function_ref_v1_dynamic_field_id, extract_auth_fun_refs,
     },
     auth_context::AuthContextData,
     base_types::VersionNumber,
     committee::EpochId,
-    error::{ExecutionError, IotaError, IotaResult},
+    error::{ExecutionError, ExecutionErrorKind, IotaError, IotaResult},
     executable_transaction::VerifiedExecutableTransaction,
     execution::SharedInput,
     gas::IotaGasStatus,
@@ -48,7 +48,8 @@ use iota_types::{
     },
     transaction::{
         CheckedInputObjects, InputObjectKind, InputObjects, ObjectReadResult, ObjectReadResultKind,
-        SenderSignedTransactionAPI, TransactionAPI, TransactionEnvelope, VerifiedTransaction,
+        SenderSignedTransactionAPI, TransactionAPI, TransactionDependencyReadResult,
+        TransactionEnvelope, VerifiedTransaction,
     },
 };
 use move_binary_format::CompiledModule;
@@ -516,7 +517,7 @@ impl LocalExec {
                     .package_cache
                     .lock()
                     .expect("Cannot lock")
-                    .insert(o_ref.object_id, obj.clone());
+                    .insert(o_ref.object_id, obj);
             }
         }
         Ok(objs.collect())
@@ -796,6 +797,7 @@ impl LocalExec {
                 metrics.clone(),
                 expensive_checks,
                 &certificate_deny_set,
+                tx_info.chain_identifier,
                 &tx_info.executed_epoch,
                 tx_info.epoch_start_timestamp,
                 CheckedInputObjects::new_for_replay(input_objects.clone()),
@@ -850,11 +852,13 @@ impl LocalExec {
                             },
                         )?;
 
-                        Ok((
-                            move_authenticator.to_owned(),
-                            authenticator_function_ref,
-                            CheckedInputObjects::new_for_replay(authenticator_inputs),
-                        ))
+                        Ok(MoveAuthenticatorForExecution {
+                            authenticator: move_authenticator.to_owned(),
+                            function_ref: authenticator_function_ref,
+                            input_objects: CheckedInputObjects::new_for_replay(
+                                authenticator_inputs,
+                            ),
+                        })
                     },
                 )
                 .collect::<Result<Vec<_>, ReplayEngineError>>()?;
@@ -868,8 +872,8 @@ impl LocalExec {
                 extract_auth_fun_refs(tx_info.sender, gas_data.owner, |address| {
                     move_authenticators
                         .iter()
-                        .find(|t| t.0.address() == address)
-                        .map(|t| t.1.authenticator_function_ref.clone())
+                        .find(|a| a.authenticator.address() == address)
+                        .map(|a| a.function_ref.authenticator_function_ref.clone())
                 });
 
             let auth_context_data = AuthContextData {
@@ -881,24 +885,31 @@ impl LocalExec {
                 sponsor_authenticator_function_ref,
             };
 
-            executor.authenticate_then_execute_transaction_to_effects(
-                &self,
-                protocol_config,
-                metrics.clone(),
-                expensive_checks,
-                &certificate_deny_set,
-                &tx_info.executed_epoch,
-                tx_info.epoch_start_timestamp,
-                gas_data,
-                gas_status,
-                move_authenticators,
-                CheckedInputObjects::new_for_replay(input_objects.clone()),
-                transaction_kind.clone(),
-                tx_info.sender,
-                *tx_digest,
-                auth_context_data,
-                &mut None,
-            )
+            // The authentication error only feeds the validator's attestation
+            // verdict; replay must reproduce effects regardless, so drop it.
+            let (inner_store, gas_status, effects, timings, result, _authentication_error) =
+                executor.authenticate_then_execute_transaction_to_effects(
+                    &self,
+                    protocol_config,
+                    metrics.clone(),
+                    expensive_checks,
+                    &certificate_deny_set,
+                    tx_info.chain_identifier,
+                    &tx_info.executed_epoch,
+                    tx_info.epoch_start_timestamp,
+                    gas_data,
+                    gas_status,
+                    MoveAuthenticatorsForExecution::Resolved(move_authenticators),
+                    CheckedInputObjects::new_for_replay(input_objects.clone()),
+                    gas_owner_pays(protocol_config),
+                    transaction_kind.clone(),
+                    tx_info.sender,
+                    *tx_digest,
+                    auth_context_data,
+                    &mut None,
+                );
+
+            (inner_store, gas_status, effects, timings, result)
         };
 
         if let Err(err) = self.pretty_print_for_tracing(
@@ -963,6 +974,7 @@ impl LocalExec {
                             metrics,
                             expensive_checks,
                             &HashSet::new(),
+                            tx_info.chain_identifier,
                             &tx_info.executed_epoch,
                             tx_info.epoch_start_timestamp,
                             CheckedInputObjects::new_for_replay(input_objects),
@@ -977,6 +989,7 @@ impl LocalExec {
                             tx_info.sender,
                             tx_info.sender_signed_data.digest(),
                             skip_checks,
+                            &mut None,
                         )
                         .3
                         .unwrap_or_default(),
@@ -1049,9 +1062,12 @@ impl LocalExec {
 
         let (_, _, effects, _timings, exec_res) = if move_authenticators.is_empty() {
             // Standard path: no MoveAuthenticator
-            let input_objects = store.read_input_objects_for_transaction(
+            let mut input_objects = store.read_input_objects_for_transaction(
                 &TransactionEnvelope::new(sender_signed_data.clone()),
             );
+            if let Some(dependency) = pre_run_sandbox.transaction_info.transaction_dependency {
+                input_objects.set_transaction_dependency(dependency);
+            }
             let (gas_status, input_objects) = iota_transaction_checks::check_certificate_input(
                 &executable,
                 input_objects,
@@ -1066,6 +1082,7 @@ impl LocalExec {
                 Arc::new(LimitsMetrics::new(&Registry::new())),
                 true,
                 &HashSet::new(),
+                pre_run_sandbox.transaction_info.chain_identifier,
                 &executed_epoch,
                 epoch_start_timestamp,
                 input_objects,
@@ -1080,9 +1097,11 @@ impl LocalExec {
             // MoveAuthenticator path: read all objects (tx + auth), split, and
             // run authentication before PTB execution.
             let all_input_object_kinds = sender_signed_data
-                .collect_all_input_object_kind_for_reading()
+                .collect_all_input_object_kind_for_reading(
+                    protocol_config.move_authenticator_type_arg_packages_as_inputs(),
+                )
                 .unwrap();
-            let all_input_objects: InputObjects = all_input_object_kinds
+            let mut all_input_objects: InputObjects = all_input_object_kinds
                 .into_iter()
                 .map(|kind| {
                     let id = kind.object_id();
@@ -1094,6 +1113,9 @@ impl LocalExec {
                 })
                 .collect::<Vec<_>>()
                 .into();
+            if let Some(dependency) = pre_run_sandbox.transaction_info.transaction_dependency {
+                all_input_objects.set_transaction_dependency(dependency);
+            }
 
             let (tx_input_objects, per_authenticator_inputs) = sender_signed_data
                 .split_input_objects_into_groups_for_reading(all_input_objects)
@@ -1142,9 +1164,10 @@ impl LocalExec {
             let authenticator_gas_budget = protocol_config.max_auth_gas();
             let (gas_status, per_authenticator_checked_input_objects, union_checked_input_objects) =
                 iota_transaction_checks::check_certificate_and_move_authenticator_input(
-                    &executable,
+                    executable.data().transaction(),
                     tx_input_objects,
                     per_authenticator_input_objects,
+                    None,
                     authenticator_gas_budget,
                     &protocol_config,
                     reference_gas_price,
@@ -1166,11 +1189,11 @@ impl LocalExec {
                         (move_authenticator, (_, authenticator_function_ref_for_execution)),
                         authenticator_checked_input_objects,
                     )| {
-                        (
-                            move_authenticator.to_owned(),
-                            authenticator_function_ref_for_execution,
-                            authenticator_checked_input_objects,
-                        )
+                        MoveAuthenticatorForExecution {
+                            authenticator: move_authenticator.to_owned(),
+                            function_ref: authenticator_function_ref_for_execution,
+                            input_objects: authenticator_checked_input_objects,
+                        }
                     },
                 )
                 .collect::<Vec<_>>();
@@ -1184,8 +1207,8 @@ impl LocalExec {
                 extract_auth_fun_refs(signer, gas_data.owner, |address| {
                     move_authenticators
                         .iter()
-                        .find(|t| t.0.address() == address)
-                        .map(|t| t.1.authenticator_function_ref.clone())
+                        .find(|a| a.authenticator.address() == address)
+                        .map(|a| a.function_ref.authenticator_function_ref.clone())
                 });
 
             let auth_context_data = AuthContextData {
@@ -1197,24 +1220,31 @@ impl LocalExec {
                 sponsor_authenticator_function_ref,
             };
 
-            executor.authenticate_then_execute_transaction_to_effects(
-                &store,
-                &protocol_config,
-                Arc::new(LimitsMetrics::new(&Registry::new())),
-                true,
-                &HashSet::new(),
-                &executed_epoch,
-                epoch_start_timestamp,
-                gas_data,
-                gas_status,
-                move_authenticators,
-                union_checked_input_objects,
-                kind,
-                signer,
-                *executable.digest(),
-                auth_context_data,
-                &mut None,
-            )
+            // The authentication error only feeds the validator's attestation
+            // verdict; replay must reproduce effects regardless, so drop it.
+            let (inner_store, gas_status, effects, timings, exec_res, _authentication_error) =
+                executor.authenticate_then_execute_transaction_to_effects(
+                    &store,
+                    &protocol_config,
+                    Arc::new(LimitsMetrics::new(&Registry::new())),
+                    true,
+                    &HashSet::new(),
+                    pre_run_sandbox.transaction_info.chain_identifier,
+                    &executed_epoch,
+                    epoch_start_timestamp,
+                    gas_data,
+                    gas_status,
+                    MoveAuthenticatorsForExecution::Resolved(move_authenticators),
+                    union_checked_input_objects,
+                    gas_owner_pays(&protocol_config),
+                    kind,
+                    signer,
+                    *executable.digest(),
+                    auth_context_data,
+                    &mut None,
+                );
+
+            (inner_store, gas_status, effects, timings, exec_res)
         };
 
         let effects =
@@ -1765,8 +1795,19 @@ impl LocalExec {
 
         let raw_tx_bytes = tx_info.clone().raw_transaction;
         let orig_tx: SenderSignedTransaction = bcs::from_bytes(&raw_tx_bytes).unwrap();
+
+        let epoch_id = effects.executed_epoch;
+        let chain = chain_from_chain_id(self.fetcher.get_chain_id().await?.as_str());
+        let chain_identifier = self.fetcher.get_chain_identifier().await?;
+        // Find the protocol version for this epoch
+        // This assumes we already initialized the protocol version table
+        // `protocol_version_epoch_table`
+        let protocol_config = self.get_protocol_config(epoch_id, chain).await?;
+
         let input_objs = orig_tx
-            .collect_all_input_object_kind_for_reading()
+            .collect_all_input_object_kind_for_reading(
+                protocol_config.move_authenticator_type_arg_packages_as_inputs(),
+            )
             .map_err(|e| match e {
                 IotaError::UserInput { error } => ReplayEngineError::UserInputError { err: error },
                 other => ReplayEngineError::GeneralError {
@@ -1802,12 +1843,13 @@ impl LocalExec {
             .map(|obj_ref| (obj_ref.object_id, obj_ref.version))
             .collect();
 
-        let epoch_id = effects.executed_epoch;
-        let chain = chain_from_chain_id(self.fetcher.get_chain_id().await?.as_str());
-
         // Extract the epoch start timestamp
         let (epoch_start_timestamp, reference_gas_price) = self
             .get_epoch_start_timestamp_and_rgp(epoch_id, tx_digest)
+            .await?;
+
+        let transaction_dependency = self
+            .resolve_transaction_dependency(&orig_tx, &effects)
             .await?;
 
         Ok(OnChainTransactionInfo {
@@ -1822,18 +1864,17 @@ impl LocalExec {
             gas_price: gas_data.price,
             executed_epoch: epoch_id,
             dependencies: effects.dependencies().to_vec(),
+            transaction_dependency,
             effects: IotaTransactionBlockEffects::V1(effects),
             receiving_objs,
             config_objects,
-            // Find the protocol version for this epoch
-            // This assumes we already initialized the protocol version table
-            // `protocol_version_epoch_table`
-            protocol_version: self.get_protocol_config(epoch_id, chain).await?.version,
+            protocol_version: protocol_config.version,
             tx_digest: *tx_digest,
             epoch_start_timestamp,
             sender_signed_data: orig_tx.clone(),
             reference_gas_price,
             chain,
+            chain_identifier,
         })
     }
 
@@ -1856,8 +1897,18 @@ impl LocalExec {
         // Fetch full transaction content
         // let tx_info = self.fetcher.get_transaction(tx_digest).await?;
 
+        let epoch_id = dp.node_state_dump.executed_epoch;
+
+        let chain = chain_from_chain_id(self.fetcher.get_chain_id().await?.as_str());
+        let chain_identifier = self.fetcher.get_chain_identifier().await?;
+
+        let protocol_config =
+            ProtocolConfig::get_for_version(dp.node_state_dump.protocol_version.into(), chain);
+
         let input_objs = orig_tx
-            .collect_all_input_object_kind_for_reading()
+            .collect_all_input_object_kind_for_reading(
+                protocol_config.move_authenticator_type_arg_packages_as_inputs(),
+            )
             .map_err(|e| match e {
                 IotaError::UserInput { error } => ReplayEngineError::UserInputError { err: error },
                 other => ReplayEngineError::GeneralError {
@@ -1889,12 +1940,6 @@ impl LocalExec {
             .map(|obj_ref| (obj_ref.object_id, obj_ref.version))
             .collect();
 
-        let epoch_id = dp.node_state_dump.executed_epoch;
-
-        let chain = chain_from_chain_id(self.fetcher.get_chain_id().await?.as_str());
-
-        let protocol_config =
-            ProtocolConfig::get_for_version(dp.node_state_dump.protocol_version.into(), chain);
         // Extract the epoch start timestamp
         let (epoch_start_timestamp, reference_gas_price) = self
             .get_epoch_start_timestamp_and_rgp(epoch_id, tx_digest)
@@ -1914,6 +1959,7 @@ impl LocalExec {
             gas_price: gas_data.price,
             executed_epoch: epoch_id,
             dependencies: effects.dependencies().to_vec(),
+            transaction_dependency: dp.node_state_dump.transaction_dependency,
             effects,
             receiving_objs,
             config_objects,
@@ -1923,7 +1969,44 @@ impl LocalExec {
             sender_signed_data: orig_tx.clone(),
             reference_gas_price,
             chain,
+            chain_identifier,
         })
+    }
+
+    /// The outcome of the transaction named by `transaction`'s dependency
+    /// input, read from the dependency's own effects, when `effects`, the
+    /// effects of `transaction`, show that execution read it: no shared object
+    /// has a cancellation version, and the dependencies include the
+    /// dependency. A transaction cancelled at sequencing never reads its
+    /// dependency, which can still be among its dependencies as the previous
+    /// transaction of an input object.
+    async fn resolve_transaction_dependency(
+        &self,
+        transaction: &SenderSignedTransaction,
+        effects: &impl IotaTransactionBlockEffectsAPI,
+    ) -> Result<Option<TransactionDependencyReadResult>, ReplayEngineError> {
+        let Some(digest) = transaction.transaction().transaction_dependency() else {
+            return Ok(None);
+        };
+        let cancelled_at_sequencing = effects
+            .shared_objects()
+            .iter()
+            .any(|shared_object| shared_object.version.is_canceled());
+        if cancelled_at_sequencing || !effects.dependencies().contains(&digest) {
+            return Ok(None);
+        }
+        let dependency_effects = self
+            .fetcher
+            .get_transaction(&digest)
+            .await?
+            .effects
+            .ok_or_else(|| ReplayEngineError::GeneralError {
+                err: format!("transaction dependency {digest} has no effects"),
+            })?;
+        Ok(Some(TransactionDependencyReadResult {
+            digest,
+            succeeded: dependency_effects.status().is_ok(),
+        }))
     }
 
     async fn resolve_download_input_objects(
@@ -2104,9 +2187,12 @@ impl LocalExec {
         self.multi_download_and_store(&gas_refs).await?;
 
         // Fetch the input objects we know from the raw transaction
-        let input_objs = self
+        let mut input_objs = self
             .resolve_download_input_objects(tx_info, deleted_shared_refs)
             .await?;
+        if let Some(dependency) = tx_info.transaction_dependency {
+            input_objs.set_transaction_dependency(dependency);
+        }
 
         // Fetch the receiving objects
         self.multi_download_and_store(&tx_info.receiving_objs)
@@ -2166,18 +2252,42 @@ fn load_authenticator_function_ref(
         .object_to_authenticate_components()
         .map_err(|e| ReplayEngineError::GeneralError { err: e.to_string() })?;
 
-    let field_id = derive_authenticator_function_ref_v1_dynamic_field_id(account_object_id)
-        .map_err(|e| ReplayEngineError::GeneralError { err: e.to_string() })?;
+    let authenticator_function_ref_field_id =
+        derive_authenticator_function_ref_v1_dynamic_field_id(account_object_id)
+            .map_err(|e| ReplayEngineError::GeneralError { err: e.to_string() })?;
 
-    let field_obj = get_object(&field_id).ok_or_else(|| ReplayEngineError::GeneralError {
-        err: format!(
-            "Authenticator function ref dynamic field {field_id} not found in storage \
+    let authenticator_function_ref_field_obj = get_object(&authenticator_function_ref_field_id).ok_or_else(|| {
+        ReplayEngineError::GeneralError {
+            err: format!(
+                "Authenticator function ref dynamic field {authenticator_function_ref_field_id} not found in storage \
              for account object {account_object_id} at version {account_object_version}"
-        ),
+            ),
+        }
     })?;
 
-    authenticator_function_ref_v1_from_dynamic_field_object(account_object_id, &field_obj)
-        .map_err(|e| ReplayEngineError::GeneralError { err: e.to_string() })
+    authenticator_function_ref_v1_from_dynamic_field_object(
+        account_object_id,
+        &authenticator_function_ref_field_obj,
+    )
+    .map_err(|e| ReplayEngineError::GeneralError { err: e.to_string() })
+}
+
+/// Whether the gas owner pays for a failed Move authentication, as replay
+/// answers it. Replay has no judge and no certified record. In an epoch with
+/// validator attestation, every user transaction was attested, and the gas
+/// owner paid unless the judge found the attestor at fault or could not
+/// decide. Replay assumes it paid, so only those two cases replay wrongly.
+fn gas_owner_pays(
+    protocol_config: &ProtocolConfig,
+) -> Option<&'static dyn Fn(&ExecutionErrorKind) -> bool> {
+    fn always_pays(_: &ExecutionErrorKind) -> bool {
+        true
+    }
+
+    // TODO: read the certified record from the checkpoint summary.
+    protocol_config
+        .enable_validator_attestation()
+        .then_some(&always_pays)
 }
 
 // <---------------------  Implement necessary traits for LocalExec to work with

@@ -1,5 +1,6 @@
 // Copyright (c) 2025 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
+
 use std::{collections::BTreeMap, time::Duration};
 
 use diesel::{
@@ -9,33 +10,40 @@ use downcast::Any;
 use fastcrypto::encoding::Base64;
 use iota_grpc_client::{GrpcClient, read_mask_fields::TransactionField};
 use iota_grpc_types::v1::transaction::ExecutedTransaction;
-use iota_sdk_types::{ObjectId, Transaction, TransactionDigest, UserSignature, Version};
+use iota_sdk_types::{
+    CheckpointSequenceNumber, CheckpointTimestamp, ObjectId, Transaction, TransactionDigest,
+    UserSignature, Version,
+};
 use iota_types::{
     effects::TransactionEffectsAPI, full_checkpoint_content::CheckpointTransaction,
     transaction::TransactionEnvelope,
 };
+use strum::IntoEnumIterator;
 
 use crate::{
     errors::IndexerError,
     ingestion::{
         common::{
-            persist::{CommitterWatermark, OptimisticIndexingTables},
+            orchestration::OperationalLevel, persist::OptimisticIndexingTables,
             prepare::extract_df_kind,
         },
         primary::{
             persist::TransactionObjectChangesToCommit,
-            prepare::{IndexedTransactionComponents, PrimaryWorker},
+            prepare::{TransactionEventsTransformer, index_transaction},
         },
     },
     metrics::IndexerMetrics,
     models::{
         display::StoredDisplay,
         transactions::{OptimisticTransaction, StoredTransaction},
+        watermarks::WatermarkUpperBounds,
     },
     read::{IndexerReader, InputObjectsStatus},
     store::{IndexerStore, PgIndexerStore, diesel_macro::spawn_blocking_task},
     transactional_blocking_with_retry_with_conditional_abort,
-    types::{IndexedDeletedObject, IndexedObject, IndexerResult, grpc_conversion},
+    types::{
+        IndexedDeletedObject, IndexedObject, IndexedTransaction, IndexerResult, grpc_conversion,
+    },
 };
 
 const WAIT_FOR_DEPS_MAX_ELAPSED_TIME: Duration = Duration::from_secs(3);
@@ -145,12 +153,13 @@ impl OptimisticTransactionExecutor {
         optimistic_tx: Option<&OptimisticTransaction>,
     ) -> Result<(), IndexerError> {
         if let Some(tx) = optimistic_tx {
+            let watermark = WatermarkUpperBounds {
+                current_epoch: epoch as i64,
+                max_committed_cp: 0,
+                max_committed_tx: tx.optimistic_sequence_number,
+            };
             self.store
-                .update_watermarks_upper_bound::<OptimisticIndexingTables>(CommitterWatermark {
-                    current_epoch: epoch,
-                    max_committed_cp: 0,
-                    max_committed_tx: tx.optimistic_sequence_number as u64,
-                })
+                .update_watermarks_upper_bound(OptimisticIndexingTables::iter(), watermark)
                 .await
         } else {
             Ok(())
@@ -240,11 +249,8 @@ impl OptimisticTransactionExecutor {
 
         let response = self
             .rpc_client
-            .execute_transaction(
-                signed_transaction.into(),
-                None,
-                EXECUTE_TRANSACTION_READ_MASK,
-            )
+            .execute_transaction(signed_transaction.into())
+            .read_mask(EXECUTE_TRANSACTION_READ_MASK)
             .await;
 
         match response {
@@ -487,6 +493,10 @@ struct TransactionExtractor<'a> {
 }
 
 impl<'a> TransactionExtractor<'a> {
+    // Placeholder values for the unknown checkpoint data.
+    const UNKNOWN_CHECKPOINT_SEQUENCE_NUMBER: CheckpointSequenceNumber = 0;
+    const UNKNOWN_CHECKPOINT_TIMESTAMP_MS: CheckpointTimestamp = 0;
+
     fn new(
         full_tx_data: &'a CheckpointTransaction,
         optimistic_sequence_number: u64,
@@ -526,26 +536,34 @@ impl<'a> TransactionExtractor<'a> {
         })
     }
 
-    fn get_indexed_transactions_events_and_displays(
-        &self,
-    ) -> IndexerResult<IndexedTransactionComponents> {
+    fn index_transaction(&self) -> IndexerResult<IndexedTransaction> {
         let handle = tokio::runtime::Handle::current();
         handle.block_on(async move {
-            PrimaryWorker::index_transaction_components(
+            index_transaction(
                 self.full_tx_data,
                 self.optimistic_sequence_number,
-                0, // checkpoint sequence number - unknown
-                0, // checkpoint timestamp - unknown
+                Self::UNKNOWN_CHECKPOINT_SEQUENCE_NUMBER,
+                Self::UNKNOWN_CHECKPOINT_TIMESTAMP_MS,
                 self.metrics,
             )
             .await
         })
     }
 
+    fn index_displays(&self) -> BTreeMap<String, StoredDisplay> {
+        let transformer = TransactionEventsTransformer::new(
+            self.full_tx_data,
+            self.optimistic_sequence_number,
+            Self::UNKNOWN_CHECKPOINT_SEQUENCE_NUMBER,
+            Self::UNKNOWN_CHECKPOINT_TIMESTAMP_MS,
+        );
+        transformer.transform(OperationalLevel::Basic).displays
+    }
+
     fn to_transaction_data_to_commit(&self) -> IndexerResult<TransactionDataToCommit> {
         let object_changes = self.get_object_changes()?;
-        let (indexed_tx, _, _, _, indexed_displays) =
-            self.get_indexed_transactions_events_and_displays()?;
+        let indexed_tx = self.index_transaction()?;
+        let indexed_displays = self.index_displays();
 
         let optimistic_tx = OptimisticTransaction::from_stored((&indexed_tx).into());
 

@@ -88,6 +88,29 @@ curl http://localhost:9124 \
 
 More available flags can be found in this [file](https://github.com/iotaledger/iota/blob/develop/crates/iota-indexer/src/lib.rs).
 
+The indexer defines four operational levels as a stack of predefined configurations that select which tables will be ingested from the network. A lower level ingests fewer tables, so the writer can keep up with a higher rate of checkpoints. The tradeoff is that the reader services cannot support the queries that use the disabled tables of the chosen level.
+
+The default level is `combined-event-filters`, which ingests all the tables and supports all the queries. The other levels are described in the following table, where each row lists the queries that the level adds to the queries of the lower levels.
+
+| Level                              | JSON-RPC                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | GraphQL                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `basic`                            | Transaction execution and dry run. Lookups by key: object by ID, transaction by digest, checkpoint, epoch, protocol config, chain identifier. Transaction queries with no filter and by checkpoint, with `queryTransactionBlocks`. The events of one transaction, with `getEvents`. Coin and balance reads, Move module and type metadata, staking and system state. Transaction building. Paged queries on live objects, in the order of object ID, with no consistent view. | The same execution and lookups by key. Transaction queries with no filter, by checkpoint, and by transaction digests. The events of one transaction, through the effects of that transaction. Paged queries on live objects, in the order of object ID and then version, with no consistent view: each page reads the latest version of the objects. Thus an object that changes between two pages can appear on both pages, and an object that is created between two pages can appear on no page. Reads of an object at a specific version, if that version is still live. |
+| `objects-history`                  | Lookups by key of past object versions.                                                                                                                                                                                                                                                                                                                                                                                                                                       | The same lookups of past object versions. Consistent views: all the fields of a response read the state at one checkpoint, and all the pages of a query read the same checkpoint.                                                                                                                                                                                                                                                                                                                                                                                            |
+| `filtered-queries`                 | Filtered transaction queries: by sender, recipient, input object, changed object, package, module, function, and kind. `queryEvents` with each supported filter: transaction digest, sender, emitting package, emitting module, event type, and module of the event type.                                                                                                                                                                                                     | Filtered transaction queries, as in JSON-RPC. Event queries with no filter and by transaction digest.                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `combined-event-filters` (default) | No other queries.                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Event queries with any filter other than the transaction digest alone.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+
+To set the operational level upon start set the `--operational-level` option
+
+```sh
+iota-indexer \
+  --db-url <DATABASE_URL> \
+  indexer \
+  --remote-store-url <REMOTE_STORE_URL> \
+  --operational-level <basic|objects-history|filtered-queries|combined-event-filters>
+```
+
+For the effects on the reader services and the caveats of a level change, see [Operational levels](../../docs/content/operator/extended-data-services/iota-indexer.mdx#operational-levels) in the operator docs.
+
 ### Pruning
 
 The indexer supports automatic pruning of historical data to control database size. Pruning removes old data based on epoch-based retention policies.
@@ -261,7 +284,7 @@ The crate provides following tests currently:
 
 - unit tests for DB models (objects, events) which test the conversion between the database representation and the Rust representation of the objects and events.
 - unit tests for the DB query filters, which test the conversion of filters to the correct SQL queries.
-- integration tests (see [ingestion_tests](tests/ingestion_tests.rs)) to make sure the indexer correctly indexes transaction data from a full node by comparing the data in the database with the data received from the fullnode.
+- integration tests (see [ingestion_tests](tests/ingestion_tests/)) to make sure the indexer correctly indexes transaction data from a full node by comparing the data in the database with the data received from the fullnode.
 - rpc tests (see [rpc-tests](tests/rpc-tests/main.rs))
 
 > [!NOTE]
@@ -269,7 +292,7 @@ The crate provides following tests currently:
 
 ```sh
 # run tests requiring only postgres integration
-cargo test --features pg_integration -- --test-threads 1
+cargo test --features pg_integration
 # run rpc tests with shared runtime
 cargo test --profile simulator --features shared_test_runtime
 ```
@@ -285,5 +308,5 @@ For a better testing experience is possible to use [nextest](https://nexte.st/)
 
 ```sh
 # run tests requiring only postgres integration
-cargo nextest run --features pg_integration --test-threads 1
+cargo nextest run --features pg_integration
 ```

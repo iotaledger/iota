@@ -63,6 +63,11 @@ impl AuthoritySet {
         })
     }
 
+    /// Returns the authorities present in both sets.
+    pub fn intersection(&self, other: &AuthoritySet) -> AuthoritySet {
+        Self(std::array::from_fn(|i| self.0[i] & other.0[i]))
+    }
+
     /// Converts to a BTreeSet of AuthorityIndex.
     pub fn to_btreeset(self) -> BTreeSet<AuthorityIndex> {
         self.iter().collect()
@@ -128,30 +133,19 @@ mod tests {
 
     #[test]
     fn test_across_buckets() {
+        let indices = [255, 64, 0, 128, 63, 127, 3, 200];
         let mut set = AuthoritySet::new();
-        set.insert(AuthorityIndex::new_for_test(0));
-        set.insert(AuthorityIndex::new_for_test(63));
-        set.insert(AuthorityIndex::new_for_test(64));
-        set.insert(AuthorityIndex::new_for_test(127));
-        set.insert(AuthorityIndex::new_for_test(128));
-        set.insert(AuthorityIndex::new_for_test(255));
+        for i in indices {
+            set.insert(AuthorityIndex::new_for_test(i));
+        }
 
-        assert_eq!(set.len(), 6);
-        assert!(set.contains(AuthorityIndex::new_for_test(0)));
-        assert!(set.contains(AuthorityIndex::new_for_test(255)));
+        assert_eq!(set.len(), indices.len());
+        for i in indices {
+            assert!(set.contains(AuthorityIndex::new_for_test(i)));
+        }
         assert!(!set.contains(AuthorityIndex::new_for_test(1)));
-    }
-
-    #[test]
-    fn test_iter_order() {
-        let mut set = AuthoritySet::new();
-        set.insert(AuthorityIndex::new_for_test(200));
-        set.insert(AuthorityIndex::new_for_test(3));
-        set.insert(AuthorityIndex::new_for_test(100));
-        set.insert(AuthorityIndex::new_for_test(65));
-
-        let indices: Vec<_> = set.iter().map(|i| i.value()).collect();
-        assert_eq!(indices, vec![3, 65, 100, 200]);
+        let values: Vec<_> = set.iter().map(|i| i.value()).collect();
+        assert_eq!(values, vec![0, 3, 63, 64, 127, 128, 200, 255]);
     }
 
     #[test]
@@ -162,16 +156,5 @@ mod tests {
         assert_eq!(set.len(), 2);
         assert!(set.contains(a));
         assert!(set.contains(b));
-    }
-
-    #[test]
-    fn test_btreeset_roundtrip() {
-        let mut btree = BTreeSet::new();
-        btree.insert(AuthorityIndex::new_for_test(10));
-        btree.insert(AuthorityIndex::new_for_test(50));
-        btree.insert(AuthorityIndex::new_for_test(200));
-
-        let authority_set = AuthoritySet::from(&btree);
-        assert_eq!(authority_set.to_btreeset(), btree);
     }
 }

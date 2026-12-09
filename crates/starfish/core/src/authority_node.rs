@@ -40,9 +40,21 @@ use crate::{
     transactions_synchronizer::{TransactionsSynchronizer, TransactionsSynchronizerHandle},
 };
 
+/// When each step of [`ConsensusAuthority::stop`] finished, in order.
+#[derive(Clone, Copy, Debug)]
+pub struct StopTimings {
+    /// The tasks that call into the core thread have stopped.
+    pub tasks_stopped: Instant,
+    /// The core thread has stopped.
+    pub core_stopped: Instant,
+    /// The last writes have been flushed to the store.
+    pub dag_flushed: Instant,
+    /// The network client and server have stopped.
+    pub network_stopped: Instant,
+}
+
 pub struct ConsensusAuthority {
     context: Arc<Context>,
-    start_time: Instant,
     transaction_client: Arc<TransactionClient>,
     header_synchronizer: Arc<HeaderSynchronizerHandle>,
     transactions_synchronizer: Arc<TransactionsSynchronizerHandle>,
@@ -110,10 +122,6 @@ impl ConsensusAuthority {
                 .join(", ")
         );
         info!("Consensus parameters: {:?}", parameters);
-        info!(
-            "Protocol consensus flags: starfish_speed={}",
-            protocol_config.consensus_starfish_speed(),
-        );
         info!("Consensus committee: {:?}", committee);
         let context = Arc::new(Context::new(
             epoch_start_timestamp_ms,
@@ -124,10 +132,11 @@ impl ConsensusAuthority {
             initialise_metrics(registry),
             clock,
         ));
-        let start_time = Instant::now();
 
-        let (tx_client, tx_receiver) = TransactionClient::new(context.clone());
-        let tx_consumer = TransactionConsumer::new(tx_receiver, context.clone());
+        let (tx_client, tx_receiver, priority_tx_receiver) =
+            TransactionClient::new(context.clone());
+        let tx_consumer =
+            TransactionConsumer::new(tx_receiver, priority_tx_receiver, context.clone());
 
         let (core_signals, signals_receivers) = CoreSignals::new(context.clone());
 
@@ -152,8 +161,8 @@ impl ConsensusAuthority {
         let highest_known_commit_at_startup = dag_state.read().last_commit_index();
 
         // Sync last known own block is enabled when:
-        // 1. This is the first boot of the authority node (e.g. disable if the
-        //    validator was active in the previous epoch) and
+        // 1. This is the first boot of the authority node (e.g. disable if the validator was active
+        //    in the previous epoch) and
         // 2. The timeout for syncing last known own block is not set to zero.
         let sync_last_known_own_block = boot_counter == 0
             && !context
@@ -342,7 +351,9 @@ impl ConsensusAuthority {
             }
         }
 
-        network_manager.install_service(network_service).await;
+        network_manager
+            .install_service(network_service, misbehavior_store)
+            .await;
 
         // Optionally start the DAG visualizer server.
         #[cfg(feature = "dag-visualizer")]
@@ -367,12 +378,11 @@ impl ConsensusAuthority {
 
         info!(
             "Consensus authority started, took {:?}",
-            start_time.elapsed()
+            context.start_time.elapsed()
         );
 
         Self {
             context,
-            start_time,
             transaction_client: Arc::new(tx_client),
             header_synchronizer,
             shard_reconstructor,
@@ -394,10 +404,10 @@ impl ConsensusAuthority {
         }
     }
 
-    pub async fn stop(mut self) {
+    pub async fn stop(mut self) -> StopTimings {
         info!(
             "Stopping authority. Total run time: {:?}",
-            self.start_time.elapsed()
+            self.context.start_time.elapsed()
         );
 
         // Gracefully stop DAG visualizer server if running.
@@ -453,21 +463,32 @@ impl ConsensusAuthority {
             handle.stop().await;
         }
         self.leader_timeout_handle.stop().await;
+        let tasks_stopped = Instant::now();
         // Shutdown Core to stop block productions and broadcast.
         // When using streaming, all subscribers to broadcast blocks stop after this.
         self.core_thread_handle.stop().await;
+        let core_stopped = Instant::now();
         // Final flush to ensure all buffered data (including pending transactions
         // referenced by not-yet-solid commits) is persisted before shutdown.
         self.dag_state.write().flush();
+        let dag_flushed = Instant::now();
         // Stop outgoing long-lived streams before stopping network server.
         self.subscriber.stop();
         self.network_manager.stop().await;
+        let network_stopped = Instant::now();
 
         self.context
             .metrics
             .node_metrics
             .uptime
-            .observe(self.start_time.elapsed().as_secs_f64());
+            .observe(self.context.start_time.elapsed().as_secs_f64());
+
+        StopTimings {
+            tasks_stopped,
+            core_stopped,
+            dag_flushed,
+            network_stopped,
+        }
     }
 
     #[cfg(msim)]
@@ -549,7 +570,7 @@ pub(crate) mod tests {
         block_header::GENESIS_ROUND,
         commit::CommitIndex,
         storage::{Store, WriteBatch},
-        transaction::NoopTransactionVerifier,
+        transaction::{NoopTransactionVerifier, Priority},
     };
 
     #[tokio::test]
@@ -746,7 +767,7 @@ pub(crate) mod tests {
             submitted_transactions.insert(txn.clone());
             authorities[i as usize % authorities.len()]
                 .transaction_client()
-                .submit(vec![txn])
+                .submit(vec![txn], Priority::Normal)
                 .await
                 .unwrap();
         }
@@ -797,7 +818,7 @@ pub(crate) mod tests {
             submitted_transactions.insert(txn.clone());
             authorities[i as usize % authorities.len()]
                 .transaction_client()
-                .submit(vec![txn])
+                .submit(vec![txn], Priority::Normal)
                 .await
                 .unwrap();
         }
@@ -812,7 +833,7 @@ pub(crate) mod tests {
             submitted_transactions.insert(txn.clone());
             authorities[i as usize % authorities.len()]
                 .transaction_client()
-                .submit(vec![txn])
+                .submit(vec![txn], Priority::Normal)
                 .await
                 .unwrap();
         }
@@ -837,45 +858,56 @@ pub(crate) mod tests {
         let start_time = Instant::now();
         let mut last_committed_index = vec![0; num_of_authorities];
         let mut last_round_committed_blocks = vec![0; num_of_authorities];
+        let mut record_commit = |index: usize, committed_subdag: CommittedSubDag| {
+            for block_ref in &committed_subdag.base.committed_header_refs {
+                if block_ref.round > GENESIS_ROUND {
+                    let author_index = block_ref.author;
+                    last_round_committed_blocks[author_index] =
+                        max(last_round_committed_blocks[author_index], block_ref.round);
+                }
+            }
+
+            if index == stopped_authority_index.value() {
+                for txns in &committed_subdag.transactions {
+                    for txn in txns.transactions().iter().map(|t| t.data().to_vec()) {
+                        assert!(
+                            expected_transactions.remove(&txn),
+                            "Transaction not submitted or already seen: {txn:?}"
+                        );
+                    }
+                }
+            }
+            let commit_index = committed_subdag.commit_ref.index;
+            assert!(last_committed_index[index] < commit_index);
+            last_committed_index[index] = commit_index;
+            // Manually update the commit consumer monitor with the highest handled commit
+            consumer_monitors[index].set_highest_handled_commit(commit_index);
+        };
         loop {
             if start_time.elapsed() > Duration::from_secs(60) {
                 break;
             }
             for (index, receiver) in output_receivers.iter_mut().enumerate() {
-                // Manually update the commit consumer monitor with the highest handled commit
                 let deadline = Instant::now() + Duration::from_millis(25);
                 while Instant::now() < deadline {
                     let remaining = deadline - Instant::now();
                     if let Ok(Some(committed_subdag)) =
                         tokio::time::timeout(remaining, receiver.recv()).await
                     {
-                        for block_ref in &committed_subdag.base.committed_header_refs {
-                            if block_ref.round > GENESIS_ROUND {
-                                let author_index = block_ref.author;
-                                last_round_committed_blocks[author_index] =
-                                    max(last_round_committed_blocks[author_index], block_ref.round);
-                            }
-                        }
-
-                        if index == stopped_authority_index.value() {
-                            for txns in &committed_subdag.transactions {
-                                for txn in txns.transactions().iter().map(|t| t.data().to_vec()) {
-                                    assert!(
-                                        expected_transactions.remove(&txn),
-                                        "Transaction not submitted or already seen: {txn:?}"
-                                    );
-                                }
-                            }
-                        }
-                        let commit_index = committed_subdag.commit_ref.index;
-                        assert!(last_committed_index[index] < commit_index);
-                        last_committed_index[index] = commit_index;
-                        consumer_monitors[index].set_highest_handled_commit(commit_index);
+                        record_commit(index, committed_subdag);
                     } else {
                         // If we time out, we assume that no new dags were committed.
                         break;
                     }
                 }
+            }
+        }
+
+        // The loop above reads the receivers one after another while authorities keep
+        // committing; draining them without awaiting reads all of them at one moment.
+        for (index, receiver) in output_receivers.iter_mut().enumerate() {
+            while let Ok(committed_subdag) = receiver.try_recv() {
+                record_commit(index, committed_subdag);
             }
         }
 
@@ -947,7 +979,7 @@ pub(crate) mod tests {
             submitted_transactions.insert(txn.clone());
             authorities[i as usize % authorities.len()]
                 .transaction_client()
-                .submit(vec![txn])
+                .submit(vec![txn], Priority::Normal)
                 .await
                 .unwrap();
         }
@@ -1064,12 +1096,11 @@ pub(crate) mod tests {
         }
 
         // Stop authorities 1, 2 & 3.
-        // * Authority 1 will be used to wipe out their DB and practically "force" the
-        //   amnesia recovery.
-        // * Authorities 2 and 3 are stopped to simulate less than 2f+1 availability,
-        //   which will make authority 1 retry during amnesia recovery until it has
-        //   finally managed to successfully get back 2f+1 responses, once authority 2
-        //   is up and running again.
+        // * Authority 1 will be used to wipe out their DB and practically "force" the amnesia
+        //   recovery.
+        // * Authorities 2 and 3 are stopped to simulate less than 2f+1 availability, which will
+        //   make authority 1 retry during amnesia recovery until it has finally managed to
+        //   successfully get back 2f+1 responses, once authority 2 is up and running again.
         sleep(Duration::from_secs(1)).await;
         authorities.remove(&index_1).unwrap().stop().await;
         // We wait for the rest of the authorities to create some blocks without

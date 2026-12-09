@@ -5,7 +5,7 @@
 //! [`GraphQLStore`], which mirrors `GrpcStore` but fetches over GraphQL.
 
 use iota_sdk_graphql_client::GraphQLClient;
-use iota_sdk_types::{ObjectId, Version};
+use iota_sdk_types::{CheckpointDigest, ObjectId, Version};
 use iota_types::{digests::ChainIdentifier, object::Object};
 
 use crate::{
@@ -31,16 +31,15 @@ pub struct GraphQLStore {
 }
 
 impl GraphQLStore {
-    /// Wrap an existing client. The store starts with the built-in framework
-    /// packages already loaded so Move calls resolve.
+    /// Wrap an existing client. The store starts empty and fetches every
+    /// object a run needs, framework packages included, from the node.
     pub fn new(client: GraphQLClient) -> Self {
         Self {
             cache: CachingStore::new(GraphQLFetcher { client }),
         }
     }
 
-    /// Connect to a GraphQL endpoint (by URL) and create a store containing
-    /// only the built-in framework packages.
+    /// Connect to a GraphQL endpoint (by URL) and create an empty store.
     ///
     /// # Errors
     ///
@@ -51,22 +50,18 @@ impl GraphQLStore {
         Ok(Self::new(client))
     }
 
-    /// A snapshot clone of the objects cached so far (framework packages plus
-    /// anything fetched on demand).
+    /// A snapshot clone of the objects fetched or inserted so far.
     pub fn store(&self) -> InMemoryStore {
         self.cache.store()
     }
 
     /// Fetch the chain parameters a [`LocalVm`](crate::LocalVm) needs.
     ///
-    /// The [`Chain`](crate::Chain) is resolved from the node's chain identifier
-    /// so chain-gated protocol features match the real chain; an unrecognised
-    /// identifier maps to [`Chain::Unknown`](crate::Chain).
-    ///
     /// # Errors
     ///
     /// Returns [`VmSdkError::Store`] if a query fails or epoch fields are
-    /// missing.
+    /// missing, or if the node no longer serves the genesis checkpoint of a
+    /// chain other than mainnet or testnet.
     pub async fn fetch_chain_context(&self) -> Result<ChainContext, VmSdkError> {
         let query = r#"{
             epoch {
@@ -110,15 +105,15 @@ impl GraphQLStore {
             .and_then(|v| v.as_u64())
             .ok_or_else(|| StoreError::new("GraphQL epoch", "missing protocolVersion"))?;
         let chain_id = chain_id.map_err(|e| StoreError::new("fetch chain identifier", e))?;
-        let chain = ChainIdentifier::from_chain_short_id(&chain_id)
-            .map(|id| id.chain())
-            .unwrap_or(iota_protocol_config::Chain::Unknown);
+        let chain_identifier =
+            resolve_chain_identifier(&chain_id, || fetcher.genesis_checkpoint_digest(&chain_id))
+                .await?;
         Ok(ChainContext {
             protocol_version: iota_protocol_config::ProtocolVersion::new(protocol_version),
             reference_gas_price,
             epoch_id,
             epoch_timestamp_ms,
-            chain,
+            chain_identifier,
         })
     }
 }
@@ -170,6 +165,45 @@ impl GraphQLFetcher {
             .await
             .map_err(|e| StoreError::new(context, e))
     }
+
+    /// Fetch the digest of the genesis checkpoint of the chain whose short
+    /// identifier is `chain_id`. Fails once the indexer has pruned it.
+    async fn genesis_checkpoint_digest(
+        &self,
+        chain_id: &str,
+    ) -> Result<CheckpointDigest, StoreError> {
+        let context = format!("fetch the genesis checkpoint of chain {chain_id} via GraphQL");
+        let data = self
+            .query(
+                &context,
+                "{ checkpoint(id: { sequenceNumber: 0 }) { digest } }",
+            )
+            .await?;
+        let digest = data
+            .pointer("/checkpoint/digest")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| StoreError::new(&context, "missing checkpoint digest"))?;
+        CheckpointDigest::from_base58(digest).map_err(|e| StoreError::new(&context, e))
+    }
+}
+
+/// The chain identifier of the chain whose short identifier is `chain_id`.
+///
+/// Mainnet and testnet are known from their short identifier, so only another
+/// chain calls `genesis_checkpoint_digest`, whose checkpoint a node may have
+/// pruned.
+async fn resolve_chain_identifier<F, Fut>(
+    chain_id: &str,
+    genesis_checkpoint_digest: F,
+) -> Result<ChainIdentifier, StoreError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<CheckpointDigest, StoreError>>,
+{
+    match ChainIdentifier::from_chain_short_id(chain_id) {
+        Some(known) => Ok(known),
+        None => genesis_checkpoint_digest().await.map(ChainIdentifier::from),
+    }
 }
 
 impl ObjectFetcher for GraphQLFetcher {
@@ -183,9 +217,11 @@ impl ObjectFetcher for GraphQLFetcher {
         // exist must read as absent, not fault), so missing refs are skipped.
         let mut objects = Vec::with_capacity(refs.len());
         for (id, version) in refs {
-            if let Some(obj) = self
-                .client
-                .object(*id, *version)
+            let mut query = self.client.object(*id);
+            if let Some(version) = *version {
+                query = query.version(version);
+            }
+            if let Some(obj) = query
                 .await
                 .map_err(|e| StoreError::new(format!("fetch object {id} via GraphQL"), e))?
             {
@@ -209,7 +245,44 @@ fn parse_start_timestamp_millis(s: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_start_timestamp_millis;
+    use iota_sdk_types::CheckpointDigest;
+    use iota_types::digests::{
+        ChainIdentifier, get_mainnet_chain_identifier, get_testnet_chain_identifier,
+    };
+
+    use super::{parse_start_timestamp_millis, resolve_chain_identifier};
+    use crate::error::StoreError;
+
+    #[tokio::test]
+    async fn mainnet_and_testnet_resolve_without_the_genesis_checkpoint() {
+        for known in [
+            get_mainnet_chain_identifier(),
+            get_testnet_chain_identifier(),
+        ] {
+            let resolved = resolve_chain_identifier(&known.to_string(), || async {
+                Err::<CheckpointDigest, _>(StoreError::new("genesis checkpoint", "pruned"))
+            })
+            .await
+            .expect("a known chain must not need the genesis checkpoint");
+            assert_eq!(resolved, known);
+        }
+    }
+
+    #[tokio::test]
+    async fn another_chain_resolves_from_its_genesis_checkpoint() {
+        let genesis = CheckpointDigest::new([7; 32]);
+        let resolved = resolve_chain_identifier("0a0b0c0d", || async { Ok(genesis) })
+            .await
+            .expect("the genesis checkpoint must resolve another chain");
+        assert_eq!(resolved, ChainIdentifier::from(genesis));
+
+        let error = resolve_chain_identifier("0a0b0c0d", || async {
+            Err::<CheckpointDigest, _>(StoreError::new("genesis checkpoint", "pruned"))
+        })
+        .await
+        .expect_err("another chain must fail without its genesis checkpoint");
+        assert!(error.to_string().contains("pruned"), "{error}");
+    }
 
     #[test]
     fn start_timestamp_parses_rfc3339_and_integer_millis() {

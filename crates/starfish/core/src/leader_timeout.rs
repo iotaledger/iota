@@ -44,7 +44,6 @@ pub(crate) struct LeaderTimeoutTask<D: CoreThreadDispatcher> {
     leader_timeout: Duration,
     min_block_delay: Duration,
     soft_leader_timeout: Duration,
-    starfish_speed_enabled: bool,
     stop: Receiver<()>,
 }
 
@@ -67,7 +66,6 @@ impl<D: CoreThreadDispatcher> LeaderTimeoutTask<D> {
             leader_timeout: context.parameters.leader_timeout,
             min_block_delay: context.parameters.min_block_delay,
             soft_leader_timeout: context.parameters.soft_leader_timeout,
-            starfish_speed_enabled: context.protocol_config.consensus_starfish_speed(),
         };
         let handle = tokio::spawn(async move { me.run().await });
 
@@ -117,8 +115,8 @@ impl<D: CoreThreadDispatcher> LeaderTimeoutTask<D> {
                     min_block_delay_timed_out = true;
                 },
                 // When the soft leader timeout expires, attempt block creation without requiring
-                // a strong-vote quorum. Only active when starfish speed is enabled.
-                () = &mut soft_timeout, if !soft_timed_out && self.starfish_speed_enabled => {
+                // a strong-vote quorum.
+                () = &mut soft_timeout, if !soft_timed_out => {
                     if Self::dispatch_new_block(&self.dispatcher, &self.transactions_synchronizer, clock_round, ReasonToCreateBlock::SoftTimeout).await {
                         return;
                     }
@@ -186,9 +184,8 @@ impl<D: CoreThreadDispatcher> LeaderTimeoutTask<D> {
                     debug!(
                         "Missing committed transactions after creating new block: {missing_committed_txns:?}"
                     );
-                    if let Err(err) = transactions_synchronizer
-                        .fetch_transactions(missing_committed_txns)
-                        .await
+                    if let Err(err) =
+                        transactions_synchronizer.fetch_transactions(missing_committed_txns)
                     {
                         warn!(
                             "Error while trying to fetch missing transactions via transactions synchronizer: {err}"
@@ -213,7 +210,6 @@ mod tests {
 
     use bytes::Bytes;
     use parking_lot::RwLock;
-    use rstest::rstest;
     use starfish_config::{AuthorityIndex, Parameters};
     use tokio::time::{Instant, sleep};
 
@@ -227,9 +223,9 @@ mod tests {
         core_thread::tests::MockCoreThreadDispatcher,
         dag_state::DagState,
         encoder::create_encoder,
-        error::{ConsensusError, ConsensusResult},
+        error::ConsensusResult,
         leader_timeout::LeaderTimeoutTask,
-        network::{BlockBundleStream, NetworkClient},
+        network::{BlockBundleStream, FetchedCommitsAndTransactions, NetworkClient},
         storage::mem_store::MemStore,
         transaction_ref::TransactionRef,
         transactions_synchronizer::TransactionsSynchronizer,
@@ -292,136 +288,15 @@ mod tests {
             _peer: AuthorityIndex,
             _commit_range: CommitRange,
             _timeout: Duration,
-        ) -> ConsensusResult<(Vec<Bytes>, Vec<Bytes>, Vec<Bytes>, Option<ConsensusError>)> {
+        ) -> ConsensusResult<FetchedCommitsAndTransactions> {
             unimplemented!("Unimplemented")
         }
     }
 
-    #[rstest]
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn basic_leader_timeout(#[values(false, true)] starfish_speed: bool) {
+    async fn multiple_leader_timeouts() {
         telemetry_subscribers::init_for_testing();
-        let (mut context, _signers) = Context::new_for_test(4);
-        context
-            .protocol_config
-            .set_consensus_starfish_speed_for_testing(starfish_speed);
-        let dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let leader_timeout = Duration::from_millis(500);
-        let min_block_delay = Duration::from_millis(50);
-        // Chosen so no timer deadline coincides with a sleep below — a tie
-        // would make the drained call sequence racy.
-        let soft_leader_timeout = Duration::from_millis(200);
-        let parameters = Parameters {
-            leader_timeout,
-            min_block_delay,
-            soft_leader_timeout,
-            ..Default::default()
-        };
-        let context = Arc::new(context.with_parameters(parameters));
-        let start = Instant::now();
-
-        let (mut signals, signal_receivers) = CoreSignals::new(context.clone());
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            Arc::new(FakeNetworkClient::default()),
-            context.clone(),
-            dispatcher.clone(),
-            Arc::new(RwLock::new(DagState::new(
-                context.clone(),
-                Arc::new(MemStore::new()),
-            ))),
-            Arc::new(NoopBlockVerifier),
-        );
-
-        // spawn the task
-        let _handle = LeaderTimeoutTask::start(
-            dispatcher.clone(),
-            transactions_synchronizer,
-            &signal_receivers,
-            context.clone(),
-        );
-
-        // send a signal that own block was created at round 8 to initialize the
-        // broadcaster
-        let mut encoder = create_encoder(&context);
-        let input_block = VerifiedBlock::new_for_test(
-            TestBlockHeader::new_with_commitment(8, 0, &context, &mut encoder).build(),
-        );
-        // send a signal that a new round has been advanced to initialize the watcher.
-        signals.new_round(9);
-
-        signals
-            .new_block(input_block)
-            .expect("We should expect correct sending a new block");
-        sleep(min_block_delay / 2).await;
-        // send a signal that own block was created at round 9, which will start min
-        // block delay timeout
-        let input_block = VerifiedBlock::new_for_test(
-            TestBlockHeader::new_with_commitment(9, 0, &context, &mut encoder).build(),
-        );
-        signals
-            .new_block(input_block)
-            .expect("We should expect correct sending a new block");
-        // send a signal that a new round has been advanced.
-        signals.new_round(10);
-
-        // wait enough until the min block delay has passed and a new_block call is
-        // triggered
-        sleep(2 * min_block_delay).await;
-        let all_calls = dispatcher.get_new_block_calls().await;
-        assert_eq!(all_calls.len(), 1);
-
-        let (round, reason, timestamp) = all_calls[0];
-        assert_eq!(round, 10);
-        assert_eq!(reason, ReasonToCreateBlock::MinBlockDelayTimeout);
-        assert!(
-            min_block_delay <= timestamp - start,
-            "Leader timeout min setting {:?} should be less than actual time difference {:?}",
-            min_block_delay,
-            timestamp - start
-        );
-
-        // wait enough until a new_block has been received
-        sleep(2 * leader_timeout).await;
-        let all_calls = dispatcher.get_new_block_calls().await;
-        // With starfish speed enabled the soft leader timeout fires before the
-        // max leader timeout.
-        let expected = if starfish_speed {
-            vec![
-                (ReasonToCreateBlock::SoftTimeout, soft_leader_timeout),
-                (ReasonToCreateBlock::MaxLeaderTimeout, leader_timeout),
-            ]
-        } else {
-            vec![(ReasonToCreateBlock::MaxLeaderTimeout, leader_timeout)]
-        };
-        assert_eq!(all_calls.len(), expected.len());
-        for ((round, reason, timestamp), (expected_reason, timeout)) in
-            all_calls.iter().zip(&expected)
-        {
-            assert_eq!(*round, 10);
-            assert_eq!(reason, expected_reason);
-            assert!(
-                *timeout <= *timestamp - start,
-                "Timeout setting {:?} should be less than actual time difference {:?}",
-                timeout,
-                *timestamp - start
-            );
-        }
-
-        // now wait another 2 * leader_timeout, no other call should be received
-        sleep(2 * leader_timeout).await;
-        let all_calls = dispatcher.get_new_block_calls().await;
-
-        assert_eq!(all_calls.len(), 0);
-    }
-
-    #[rstest]
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn multiple_leader_timeouts(#[values(false, true)] starfish_speed: bool) {
-        telemetry_subscribers::init_for_testing();
-        let (mut context, _signers) = Context::new_for_test(4);
-        context
-            .protocol_config
-            .set_consensus_starfish_speed_for_testing(starfish_speed);
+        let (context, _signers) = Context::new_for_test(4);
         let dispatcher = Arc::new(MockCoreThreadDispatcher::default());
         let leader_timeout = Duration::from_millis(500);
         let min_block_delay = Duration::from_millis(50);
@@ -489,24 +364,24 @@ mod tests {
         signals
             .new_block(input_block)
             .expect("We should expect correct sending a new block");
-        sleep(2 * leader_timeout).await;
 
-        // only the last round should be received; with starfish speed enabled
-        // the soft leader timeout fires between the min block delay and the
-        // max leader timeout.
+        // Wait until only the min block delay has passed.
+        sleep(2 * min_block_delay).await;
         let all_calls = dispatcher.get_new_block_calls().await;
-        let expected = if starfish_speed {
-            vec![
-                (ReasonToCreateBlock::MinBlockDelayTimeout, min_block_delay),
-                (ReasonToCreateBlock::SoftTimeout, soft_leader_timeout),
-                (ReasonToCreateBlock::MaxLeaderTimeout, leader_timeout),
-            ]
-        } else {
-            vec![
-                (ReasonToCreateBlock::MinBlockDelayTimeout, min_block_delay),
-                (ReasonToCreateBlock::MaxLeaderTimeout, leader_timeout),
-            ]
-        };
+        assert_eq!(all_calls.len(), 1);
+        let (round, reason, timestamp) = all_calls[0];
+        assert_eq!(round, 15);
+        assert_eq!(reason, ReasonToCreateBlock::MinBlockDelayTimeout);
+        assert!(min_block_delay < timestamp - now);
+
+        // only the last round should be received; the soft leader timeout
+        // fires before the max leader timeout.
+        sleep(2 * leader_timeout).await;
+        let all_calls = dispatcher.get_new_block_calls().await;
+        let expected = [
+            (ReasonToCreateBlock::SoftTimeout, soft_leader_timeout),
+            (ReasonToCreateBlock::MaxLeaderTimeout, leader_timeout),
+        ];
         assert_eq!(all_calls.len(), expected.len());
         for ((round, reason, timestamp), (expected_reason, timeout)) in
             all_calls.iter().zip(&expected)
@@ -515,5 +390,9 @@ mod tests {
             assert_eq!(reason, expected_reason);
             assert!(*timeout < *timestamp - now);
         }
+
+        // Each timer fires once until a new round or a new own block resets it.
+        sleep(2 * leader_timeout).await;
+        assert!(dispatcher.get_new_block_calls().await.is_empty());
     }
 }

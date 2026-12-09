@@ -47,10 +47,9 @@ async fn transaction_builder_via_node_internal_client() {
             .is_some()
     );
 
-    // A zero limit falls back to the default page size instead of clamping
-    // to one, matching the gRPC server.
+    // Without a limit, the default page size covers every genesis gas coin.
     let full_page = client
-        .objects(Some(StructTag::new_gas_coin()), sender, None, Some(0))
+        .objects(Some(StructTag::new_gas_coin()), sender, None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -59,6 +58,16 @@ async fn transaction_builder_via_node_internal_client() {
         "the full listing returns every genesis gas coin of the account",
     );
     assert!(full_page.next_cursor.is_none());
+
+    // A zero limit is rejected, as the gRPC server rejects a zero page size.
+    let error = client
+        .objects(Some(StructTag::new_gas_coin()), sender, None, Some(0))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, iota_node_transaction_builder::Error::ZeroLimit),
+        "unexpected error: {error:?}"
+    );
 
     // Owned-object listing with cursor pagination through the gRPC indexes.
     let first_page = client

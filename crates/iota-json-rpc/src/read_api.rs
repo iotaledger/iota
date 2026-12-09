@@ -2,12 +2,11 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc};
 
 use anyhow::anyhow;
 use async_trait::async_trait;
-use backoff::{ExponentialBackoff, future::retry};
-use futures::{StreamExt, TryStreamExt, future::join_all, stream};
+use futures::{StreamExt, future::join_all, stream};
 use indexmap::map::IndexMap;
 use iota_core::authority::AuthorityState;
 use iota_json_rpc_api::{
@@ -15,26 +14,25 @@ use iota_json_rpc_api::{
     ReadApiServer, validate_limit,
 };
 use iota_json_rpc_types::{
-    BalanceChange, Checkpoint, CheckpointId, CheckpointPage, DisplayFieldsResponse, EventFilter,
-    IotaEvent, IotaGetPastObjectRequest, IotaMoveStruct, IotaMoveValue, IotaMoveVariant,
-    IotaObjectData, IotaObjectDataOptions, IotaObjectResponse, IotaObjectResponseError,
-    IotaPastObjectResponse, IotaTransactionBlock, IotaTransactionBlockEffects,
-    IotaTransactionBlockEvents, IotaTransactionBlockResponse, IotaTransactionBlockResponseOptions,
-    ObjectChange, ProtocolConfigResponse, iota_primitives::SequenceNumberU64,
+    BalanceChange, Checkpoint, CheckpointId, CheckpointPage, DisplayFieldsResponse, IotaEvent,
+    IotaGetPastObjectRequest, IotaMoveValue, IotaObjectData, IotaObjectDataOptions,
+    IotaObjectResponse, IotaObjectResponseError, IotaPastObjectResponse, IotaTransactionBlock,
+    IotaTransactionBlockEffects, IotaTransactionBlockEvents, IotaTransactionBlockResponse,
+    IotaTransactionBlockResponseOptions, MAX_DISPLAY_OUTPUT_SIZE, ObjectChange,
+    ProtocolConfigResponse, iota_primitives::SequenceNumberU64, render_display_template,
 };
 use iota_metrics::{add_server_timing, spawn_monitored_task};
 use iota_open_rpc::Module;
 use iota_package_resolver::{
-    Package, PackageStore, Resolver, error::Error as PackageResolverError,
+    Limits, Package, PackageStore, Resolver, error::Error as PackageResolverError,
 };
 use iota_protocol_config::{ProtocolConfig, ProtocolVersion};
-use iota_sdk_move_types::iota_framework::vec_map::VecMap;
+use iota_sdk_move_types::iota_framework::vec_map::{Entry, VecMap};
 use iota_sdk_types::{
     Address, ObjectId, StructTag, TransactionDigest, TransactionEffects, TransactionEvents, Version,
 };
 use iota_storage::key_value_store::TransactionKeyValueStore;
 use iota_types::{
-    display::DisplayVersionUpdatedEvent,
     effects::{TransactionEffectsAPI, TransactionEffectsExt},
     error::IotaError,
     iota_serde::BigInt,
@@ -47,17 +45,16 @@ use jsonrpsee::{RpcModule, core::RpcResult};
 use move_bytecode_utils::module_cache::GetModule;
 use move_core_types::annotated_value::{MoveStruct, MoveStructLayout, MoveValue};
 use tap::TapFallible;
-use tracing::{debug, error, instrument, trace, warn};
+use tracing::{Instrument, debug, error, instrument, trace, warn};
 
 use crate::{
     IotaRpcModule, ObjectProvider, ObjectProviderCache,
     authority_state::{StateRead, StateReadError, StateReadResult},
-    error::{Error, IotaRpcInputError, RpcInterimResult},
+    error::{Error, IotaRpcInputError},
     get_balance_changes_from_effect, get_object_changes,
     logger::FutureWithTracing as _,
 };
 
-const MAX_DISPLAY_NESTED_LEVEL: usize = 10;
 /// Size of buffer of concurrent tasks
 const FUTURES_BUFFERED_SIZE: usize = 10;
 
@@ -93,9 +90,53 @@ impl IntermediateTransactionResponse {
             ..Default::default()
         }
     }
+}
 
-    pub fn transaction(&self) -> &Option<TransactionEnvelope> {
-        &self.transaction
+/// Fills in the balance and object changes requested in `opts`. Leaves them out
+/// when `cache_entry` has no transaction or no effects; failures to derive them
+/// are added to the entry's errors.
+async fn add_balance_and_object_changes<P>(
+    cache_entry: &mut IntermediateTransactionResponse,
+    opts: &IotaTransactionBlockResponseOptions,
+    object_cache: &P,
+) where
+    P: ObjectProvider,
+    P::Error: std::fmt::Display,
+{
+    let (Some(transaction), Some(effects)) = (&cache_entry.transaction, &cache_entry.effects)
+    else {
+        return;
+    };
+
+    if opts.show_balance_changes {
+        let input_objects = transaction
+            .data()
+            .transaction()
+            .input_objects()
+            .unwrap_or_default();
+        match get_balance_changes_from_effect(object_cache, effects, input_objects, None).await {
+            Ok(balance_changes) => cache_entry.balance_changes = Some(balance_changes),
+            Err(e) => cache_entry
+                .errors
+                .push(format!("cannot retrieve balance changes: {e}")),
+        }
+    }
+
+    if opts.show_object_changes {
+        let object_changes = get_object_changes(
+            object_cache,
+            transaction.data().transaction().sender(),
+            effects.modified_at_versions(),
+            effects.all_changed_objects(),
+            effects.all_removed_objects(),
+        )
+        .await;
+        match object_changes {
+            Ok(object_changes) => cache_entry.object_changes = Some(object_changes),
+            Err(e) => cache_entry
+                .errors
+                .push(format!("cannot retrieve object changes: {e}")),
+        }
     }
 }
 
@@ -110,6 +151,13 @@ impl ReadApi {
             transaction_kv_store,
             metrics,
         }
+    }
+
+    /// The checkpoint the node's indexes are complete through: a transaction
+    /// is reported in a checkpoint only up to it, so that an index-backed read
+    /// sent right after sees it. `None` before the first checkpoint executes.
+    fn indexed_through(&self) -> Option<CheckpointSequenceNumber> {
+        self.state.get_latest_checkpoint_sequence_number().ok()
     }
 
     async fn get_checkpoint_internal(&self, id: CheckpointId) -> Result<Checkpoint, Error> {
@@ -207,7 +255,7 @@ impl ReadApi {
         let opts = opts.unwrap_or_default();
 
         // use LinkedHashMap to dedup and can iterate in insertion order.
-        let mut temp_response: IndexMap<TransactionDigest, IntermediateTransactionResponse> =
+        let temp_response: IndexMap<TransactionDigest, IntermediateTransactionResponse> =
             IndexMap::from_iter(
                 digests
                     .iter()
@@ -217,244 +265,15 @@ impl ReadApi {
             Err(IotaRpcInputError::ContainsDuplicates)?
         }
 
-        if opts.require_input() {
-            trace!("getting input");
-            let digests_clone = digests.clone();
-            let transactions =
-                self.transaction_kv_store.multi_get_tx(&digests_clone).await.tap_err(
-                    |err| debug!(digests=?digests_clone, "Failed to multi get transactions: {:?}", err),
-                )?;
-
-            for ((_digest, cache_entry), txn) in temp_response.iter_mut().zip(transactions) {
-                cache_entry.transaction = txn;
-            }
-        }
-
-        // Fetch effects when `show_events` is true because events relies on effects
-        if opts.require_effects() {
-            trace!("getting effects");
-            let digests_clone = digests.clone();
-            let effects_list = self.transaction_kv_store
-                .multi_get_fx_by_tx_digest(&digests_clone)
-                .await
-                .tap_err(
-                    |err| debug!(digests=?digests_clone, "Failed to multi get effects for transactions: {:?}", err),
-                )?;
-            for ((_digest, cache_entry), e) in temp_response.iter_mut().zip(effects_list) {
-                cache_entry.effects = e;
-            }
-        }
-
-        trace!("getting checkpoint sequence numbers");
-        let checkpoint_seq_list = self
-            .transaction_kv_store
-            .multi_get_transactions_perpetual_checkpoints(&digests)
-            .await
-            .tap_err(
-                |err| debug!(digests=?digests, "Failed to multi get checkpoint sequence number: {:?}", err))?;
-        for ((_digest, cache_entry), seq) in temp_response.iter_mut().zip(checkpoint_seq_list) {
-            cache_entry.checkpoint_seq = seq;
-        }
-
-        let unique_checkpoint_numbers = temp_response
-            .values()
-            .filter_map(|cache_entry| cache_entry.checkpoint_seq)
-            // It's likely that many transactions have the same checkpoint, so we don't
-            // need to over-fetch
-            .unique()
-            .collect::<Vec<CheckpointSequenceNumber>>();
-
-        // fetch timestamp from the DB
-        trace!("getting checkpoint summaries");
-        let timestamps = self
-            .transaction_kv_store
-            .multi_get_checkpoints_summaries(&unique_checkpoint_numbers)
-            .await
-            .map_err(|e| {
-                Error::Unexpected(format!("Failed to fetch checkpoint summaries by these checkpoint ids: {unique_checkpoint_numbers:?} with error: {e:?}"))
-            })?
+        let converted_tx_block_resps = self
+            .load_transaction_block_responses(temp_response, &opts)
+            .await?
             .into_iter()
-            .map(|c| c.map(|checkpoint| checkpoint.timestamp_ms));
-
-        // construct a hashmap of checkpoint -> timestamp for fast lookup
-        let checkpoint_to_timestamp = unique_checkpoint_numbers
-            .into_iter()
-            .zip(timestamps)
-            .collect::<HashMap<_, _>>();
-
-        // fill cache with the timestamp
-        for (_, cache_entry) in temp_response.iter_mut() {
-            if let Some(checkpoint_seq) = &cache_entry.checkpoint_seq {
-                // safe to unwrap because is_some is checked
-                cache_entry.timestamp = *checkpoint_to_timestamp
-                    .get(checkpoint_seq)
-                    // Safe to unwrap because checkpoint_seq is guaranteed to exist in
-                    // checkpoint_to_timestamp
-                    .unwrap();
-            }
-        }
-
-        if opts.show_events {
-            trace!("getting events");
-            let mut non_empty_digests = vec![];
-            for cache_entry in temp_response.values() {
-                if let Some(effects) = &cache_entry.effects {
-                    if effects.events_digest().is_some() {
-                        non_empty_digests.push(cache_entry.digest);
-                    }
-                }
-            }
-            // fetch events from the DB with retry, retry each 0.5s for 3s
-            let backoff = ExponentialBackoff {
-                max_elapsed_time: Some(Duration::from_secs(3)),
-                multiplier: 1.0,
-                ..ExponentialBackoff::default()
-            };
-            let mut events = retry(backoff, || async {
-                match self
-                    .transaction_kv_store
-                    .multi_get_events_by_tx_digests(&non_empty_digests)
-                    .await
-                {
-                    // Only return Ok when all the queried transaction events are found, otherwise
-                    // retry until timeout, then return Err.
-                    Ok(events) if !events.contains(&None) => Ok(events),
-                    Ok(_) => Err(backoff::Error::transient(Error::Unexpected(
-                        "events not found, transaction execution may be incomplete.".into(),
-                    ))),
-                    Err(e) => Err(backoff::Error::permanent(Error::Unexpected(format!(
-                        "failed to call multi_get_events: {e:?}"
-                    )))),
-                }
+            .map(|(mut response, conversion_errors)| {
+                response.errors.extend(conversion_errors);
+                response
             })
-            .await
-            .map_err(|e| {
-                Error::Unexpected(format!(
-                    "retrieving events with retry failed for transaction digests {digests:?}: {e:?}"
-                ))
-            })?
-            .into_iter();
-
-            // fill cache with the events
-            for (_, cache_entry) in temp_response.iter_mut() {
-                let transaction_digest = cache_entry.digest;
-                if let Some(events_digest) =
-                    cache_entry.effects.as_ref().and_then(|e| e.events_digest())
-                {
-                    match events.next() {
-                        Some(Some(ev)) => {
-                            cache_entry.events =
-                                Some(to_iota_transaction_events(self, cache_entry.digest, ev)?)
-                        }
-                        None | Some(None) => {
-                            error!(
-                                "failed to fetch events with event digest {events_digest} for txn {transaction_digest}"
-                            );
-                            cache_entry.errors.push(format!(
-                                "failed to fetch events with event digest {events_digest}",
-                            ))
-                        }
-                    }
-                } else {
-                    // events field will be Some if and only if `show_events` is true and
-                    // there is no error in converting fetching events
-                    cache_entry.events = Some(IotaTransactionBlockEvents::default());
-                }
-            }
-        }
-
-        let object_cache =
-            ObjectProviderCache::new((self.state.clone(), self.transaction_kv_store.clone()));
-        if opts.show_balance_changes {
-            trace!("getting balance changes");
-
-            let mut results = vec![];
-            for resp in temp_response.values() {
-                let input_objects = if let Some(tx) = resp.transaction() {
-                    tx.data().transaction().input_objects().unwrap_or_default()
-                } else {
-                    // don't have the input tx, so not much we can do. perhaps this is an Err?
-                    Vec::new()
-                };
-                results.push(get_balance_changes_from_effect(
-                    &object_cache,
-                    resp.effects.as_ref().ok_or_else(|| {
-                        IotaRpcInputError::GenericNotFound(
-                            "unable to derive balance changes because effect is empty".to_string(),
-                        )
-                    })?,
-                    input_objects,
-                    None,
-                ));
-            }
-            let results = join_all(results).await;
-            for (result, entry) in results.into_iter().zip(temp_response.iter_mut()) {
-                match result {
-                    Ok(balance_changes) => entry.1.balance_changes = Some(balance_changes),
-                    Err(e) => entry
-                        .1
-                        .errors
-                        .push(format!("Failed to fetch balance changes {e:?}")),
-                }
-            }
-        }
-
-        if opts.show_object_changes {
-            trace!("getting object changes");
-
-            let mut results = vec![];
-            for resp in temp_response.values() {
-                let effects = resp.effects.as_ref().ok_or_else(|| {
-                    IotaRpcInputError::GenericNotFound(
-                        "unable to derive object changes because effect is empty".to_string(),
-                    )
-                })?;
-
-                results.push(get_object_changes(
-                    &object_cache,
-                    resp.transaction
-                        .as_ref()
-                        .ok_or_else(|| {
-                            IotaRpcInputError::GenericNotFound(
-                                "unable to derive object changes because transaction is empty"
-                                    .to_string(),
-                            )
-                        })?
-                        .data()
-                        .transaction()
-                        .sender(),
-                    effects.modified_at_versions(),
-                    effects.all_changed_objects(),
-                    effects.all_removed_objects(),
-                ));
-            }
-            let results = join_all(results).await;
-            for (result, entry) in results.into_iter().zip(temp_response.iter_mut()) {
-                match result {
-                    Ok(object_changes) => entry.1.object_changes = Some(object_changes),
-                    Err(e) => entry
-                        .1
-                        .errors
-                        .push(format!("Failed to fetch object changes {e:?}")),
-                }
-            }
-        }
-
-        let epoch_store = self.state.load_epoch_store_one_call_per_task();
-        let resolver = Resolver::new(self.clone());
-
-        let converted_tx_block_resps: Vec<_> = stream::iter(temp_response)
-            .map(|(_, interim_response)| {
-                convert_to_response(
-                    interim_response,
-                    &opts,
-                    epoch_store.module_cache(),
-                    &resolver,
-                )
-            })
-            .buffered(FUTURES_BUFFERED_SIZE)
-            .try_collect()
-            .await?;
+            .collect::<Vec<_>>();
 
         self.metrics
             .get_tx_blocks_result_size
@@ -466,6 +285,242 @@ impl ReadApi {
         trace!("done");
 
         Ok(converted_tx_block_resps)
+    }
+
+    /// Loads what `opts` asks for into each entry and returns, in the same
+    /// order, each response with the errors from converting its fields.
+    /// Transactions and effects already in an entry are not loaded again. A
+    /// failing read of transactions, effects, checkpoints or events fails the
+    /// whole call; anything else missing or failing for one transaction is
+    /// reported in that transaction's `errors`.
+    async fn load_transaction_block_responses(
+        &self,
+        mut temp_response: IndexMap<TransactionDigest, IntermediateTransactionResponse>,
+        opts: &IotaTransactionBlockResponseOptions,
+    ) -> Result<Vec<(IotaTransactionBlockResponse, Vec<String>)>, Error> {
+        // The transaction is always read: existence is determined from the
+        // transaction, never from the effects.
+        trace!("getting transactions and effects");
+        let transaction_keys = temp_response
+            .values()
+            .filter(|cache_entry| cache_entry.transaction.is_none())
+            .map(|cache_entry| cache_entry.digest)
+            .collect::<Vec<_>>();
+        // Fetch effects when `show_events` is true because events relies on effects
+        let effects_keys = if opts.require_effects() {
+            temp_response
+                .values()
+                .filter(|cache_entry| cache_entry.effects.is_none())
+                .map(|cache_entry| cache_entry.digest)
+                .collect::<Vec<_>>()
+        } else {
+            vec![]
+        };
+        if !transaction_keys.is_empty() || !effects_keys.is_empty() {
+            let (transactions, effects_list) = self
+                .transaction_kv_store
+                .multi_get(&transaction_keys, &effects_keys)
+                .await
+                .tap_err(|err| {
+                    debug!(
+                        ?transaction_keys,
+                        ?effects_keys,
+                        "Failed to multi get transactions and effects: {err:?}"
+                    )
+                })?;
+            check_result_count(transaction_keys.len(), transactions.len(), "transactions")?;
+            check_result_count(effects_keys.len(), effects_list.len(), "effects")?;
+            for (digest, transaction) in transaction_keys.iter().zip(transactions) {
+                if let Some(cache_entry) = temp_response.get_mut(digest) {
+                    cache_entry.transaction = transaction;
+                }
+            }
+            for (digest, effects) in effects_keys.iter().zip(effects_list) {
+                if let Some(cache_entry) = temp_response.get_mut(digest) {
+                    cache_entry.effects = effects;
+                }
+            }
+        }
+
+        // One error per entry for a missing transaction or missing effects; the
+        // fields that can't be derived without them are then left out without
+        // further errors.
+        for cache_entry in temp_response.values_mut() {
+            let digest = cache_entry.digest;
+            if cache_entry.transaction.is_none() {
+                // Effects can still be found when the fallback store answers the
+                // two reads differently; an unknown transaction reports none.
+                cache_entry.effects = None;
+                cache_entry
+                    .errors
+                    .push(IotaError::TransactionNotFound { digest }.to_string());
+            } else if opts.require_effects() && cache_entry.effects.is_none() {
+                cache_entry
+                    .errors
+                    .push(IotaError::TransactionEffectsNotFound { digest }.to_string());
+            }
+        }
+
+        trace!("getting checkpoint sequence numbers");
+        let known_digests = temp_response
+            .values()
+            .filter(|cache_entry| cache_entry.transaction.is_some())
+            .map(|cache_entry| cache_entry.digest)
+            .collect::<Vec<_>>();
+        if !known_digests.is_empty() {
+            let checkpoint_seq_list = self
+                .transaction_kv_store
+                .multi_get_transactions_perpetual_checkpoints(&known_digests)
+                .await
+                .tap_err(|err| {
+                    debug!(digests = ?known_digests, "Failed to multi get checkpoint sequence number: {err:?}")
+                })?;
+            check_result_count(
+                known_digests.len(),
+                checkpoint_seq_list.len(),
+                "checkpoint sequence numbers",
+            )?;
+            let indexed_through = self.indexed_through();
+            for (digest, seq) in known_digests.iter().zip(checkpoint_seq_list) {
+                if let Some(cache_entry) = temp_response.get_mut(digest) {
+                    cache_entry.checkpoint_seq =
+                        seq.filter(|seq| indexed_through.is_some_and(|i| *seq <= i));
+                }
+            }
+        }
+
+        let unique_checkpoint_numbers = temp_response
+            .values()
+            .filter_map(|cache_entry| cache_entry.checkpoint_seq)
+            // It's likely that many transactions have the same checkpoint, so we don't
+            // need to over-fetch
+            .unique()
+            .collect::<Vec<CheckpointSequenceNumber>>();
+
+        if !unique_checkpoint_numbers.is_empty() {
+            trace!("getting checkpoint summaries");
+            let summaries = self
+                .transaction_kv_store
+                .multi_get_checkpoints_summaries(&unique_checkpoint_numbers)
+                .await
+                .tap_err(|err| {
+                    debug!(checkpoints = ?unique_checkpoint_numbers, "Failed to multi get checkpoint summaries: {err:?}")
+                })?;
+            check_result_count(
+                unique_checkpoint_numbers.len(),
+                summaries.len(),
+                "checkpoint summaries",
+            )?;
+            let checkpoint_to_timestamp = unique_checkpoint_numbers
+                .into_iter()
+                .zip(
+                    summaries
+                        .into_iter()
+                        .map(|summary| summary.map(|summary| summary.timestamp_ms)),
+                )
+                .collect::<HashMap<_, _>>();
+            for cache_entry in temp_response.values_mut() {
+                cache_entry.timestamp = cache_entry.checkpoint_seq.and_then(|checkpoint_seq| {
+                    checkpoint_to_timestamp
+                        .get(&checkpoint_seq)
+                        .copied()
+                        .flatten()
+                });
+            }
+        }
+
+        if opts.show_events {
+            trace!("getting events");
+            let digests_with_events = temp_response
+                .values()
+                .filter(|cache_entry| {
+                    cache_entry
+                        .effects
+                        .as_ref()
+                        .is_some_and(|effects| effects.events_digest().is_some())
+                })
+                .map(|cache_entry| cache_entry.digest)
+                .collect::<Vec<_>>();
+            if !digests_with_events.is_empty() {
+                let events = self
+                    .transaction_kv_store
+                    .multi_get_events_by_tx_digests(&digests_with_events)
+                    .await
+                    .tap_err(|err| {
+                        debug!(digests = ?digests_with_events, "Failed to multi get events: {err:?}")
+                    })?;
+                check_result_count(digests_with_events.len(), events.len(), "events")?;
+                for (digest, events) in digests_with_events.iter().zip(events) {
+                    let Some(cache_entry) = temp_response.get_mut(digest) else {
+                        continue;
+                    };
+                    match events {
+                        Some(events) => match to_iota_transaction_events(self, *digest, events) {
+                            Ok(events) => cache_entry.events = Some(events),
+                            Err(e) => cache_entry.errors.push(e.to_string()),
+                        },
+                        None => {
+                            warn!(tx_digest = %digest, "events listed in the transaction's effects are missing");
+                            cache_entry.errors.push(
+                                IotaError::TransactionEventsNotFound { digest: *digest }
+                                    .to_string(),
+                            )
+                        }
+                    }
+                }
+            }
+            // The effects show that these transactions have no events.
+            for cache_entry in temp_response.values_mut().filter(|cache_entry| {
+                cache_entry
+                    .effects
+                    .as_ref()
+                    .is_some_and(|effects| effects.events_digest().is_none())
+            }) {
+                cache_entry.events = Some(IotaTransactionBlockEvents::default());
+            }
+        }
+
+        if opts.show_balance_changes || opts.show_object_changes {
+            trace!("getting balance and object changes");
+            let object_cache =
+                ObjectProviderCache::new((self.state.clone(), self.transaction_kv_store.clone()));
+            let changes = temp_response
+                .values_mut()
+                .map(|cache_entry| add_balance_and_object_changes(cache_entry, opts, &object_cache))
+                .collect::<Vec<_>>();
+            stream::iter(changes)
+                .buffered(FUTURES_BUFFERED_SIZE)
+                .collect::<Vec<()>>()
+                .await;
+        }
+
+        let epoch_store = opts
+            .show_input
+            .then(|| self.state.load_epoch_store_one_call_per_task());
+        let module_cache = epoch_store
+            .as_ref()
+            .map(|epoch_store| epoch_store.module_cache());
+        let resolver = Resolver::new_with_limits(self.clone(), Limits::default());
+
+        Ok(stream::iter(temp_response)
+            .map(|(_, interim_response)| {
+                convert_to_response(interim_response, opts, module_cache, &resolver)
+            })
+            .buffered(FUTURES_BUFFERED_SIZE)
+            .collect()
+            .await)
+    }
+}
+
+/// Fails when a store read returned a different number of results than it was
+/// given keys, so that no entry is silently left without its data or an error.
+fn check_result_count(keys: usize, results: usize, what: &str) -> Result<(), Error> {
+    if keys == results {
+        Ok(())
+    } else {
+        Err(Error::Unexpected(format!(
+            "the store returned {results} {what} for {keys} keys"
+        )))
     }
 }
 
@@ -487,47 +542,7 @@ impl ReadApiServer for ReadApi {
             })
             .await
             .map_err(Error::from)??;
-            let options = options.unwrap_or_default();
-
-            match object_read {
-                ObjectRead::NotExists(id) => Ok(IotaObjectResponse::new_with_error(
-                    IotaObjectResponseError::NotExists { object_id: id },
-                )),
-                ObjectRead::Exists(object_ref, o, layout) => {
-                    let mut display_fields = None;
-                    if options.show_display {
-                        match get_display_fields(self, &self.transaction_kv_store, &o, &layout)
-                            .await
-                        {
-                            Ok(rendered_fields) => display_fields = Some(rendered_fields),
-                            Err(e) => {
-                                return Ok(IotaObjectResponse::new(
-                                    Some(IotaObjectData::new(
-                                        object_ref, o, layout, &options, None,
-                                    )?),
-                                    Some(IotaObjectResponseError::Display {
-                                        error: e.to_string(),
-                                    }),
-                                ));
-                            }
-                        }
-                    }
-                    Ok(IotaObjectResponse::new_with_data(IotaObjectData::new(
-                        object_ref,
-                        o,
-                        layout,
-                        &options,
-                        display_fields,
-                    )?))
-                }
-                ObjectRead::Deleted(object_ref) => Ok(IotaObjectResponse::new_with_error(
-                    IotaObjectResponseError::Deleted {
-                        object_id: object_ref.object_id,
-                        version: object_ref.version.into(),
-                        digest: object_ref.digest,
-                    },
-                )),
-            }
+            object_response(&self.state, object_read, &options.unwrap_or_default()).await
         }
         .trace()
         .await
@@ -607,7 +622,7 @@ impl ReadApiServer for ReadApi {
                     let display_fields = if options.show_display {
                         // TODO (jian): api breaking change to also modify past objects.
                         Some(
-                            get_display_fields(self, &self.transaction_kv_store, &o, &layout)
+                            get_display_fields(&self.state, &o, &layout)
                                 .await
                                 .map_err(|e| {
                                     Error::Unexpected(format!(
@@ -723,27 +738,19 @@ impl ReadApiServer for ReadApi {
 
     #[instrument(skip(self, digest), fields(digest = %digest))]
     async fn is_transaction_indexed_on_node(&self, digest: TransactionDigest) -> RpcResult<bool> {
-        let transaction = async move {
-            let transaction_kv_store = self.transaction_kv_store.clone();
-            let mut transactions = spawn_monitored_task!(async move {
-                let ret = transaction_kv_store
-                    .multi_get_tx(&[digest])
-                    .await
-                    .map_err(|err| {
-                        debug!(tx_digest=?digest, "Failed to get transaction: {:?}", err);
-                        Error::from(err)
-                    });
-                add_server_timing("tx_kv_lookup");
-                ret
-            })
-            .await??;
-            Ok(transactions
-                .pop()
-                .expect("there should be one tx lookup response"))
+        let checkpoint = async move {
+            self.transaction_kv_store
+                .get_transaction_perpetual_checkpoint(digest)
+                .await
+                .map_err(|err| {
+                    debug!(tx_digest=?digest, "Failed to get the transaction's checkpoint: {:?}", err);
+                    Error::from(err)
+                })
         }
         .trace()
         .await?;
-        Ok(transaction.map(|tx| *tx.digest()) == Some(digest))
+        let indexed_through = self.indexed_through();
+        Ok(checkpoint.is_some_and(|seq| indexed_through.is_some_and(|i| seq <= i)))
     }
 
     #[instrument(skip(self, digest), fields(digest = %digest))]
@@ -756,152 +763,71 @@ impl ReadApiServer for ReadApi {
             let opts = opts.unwrap_or_default();
             let mut temp_response = IntermediateTransactionResponse::new(digest);
 
-            // Fetch transaction to determine existence
+            // Unlike in the multi-get, a missing transaction, or missing effects
+            // when they are needed, fail the request.
             let transaction_kv_store = self.transaction_kv_store.clone();
-            let transaction = spawn_monitored_task!(async move {
-                let ret = transaction_kv_store.get_tx(digest).await.map_err(|err| {
-                    debug!(tx_digest=?digest, "Failed to get transaction: {:?}", err);
-                    Error::from(err)
-                });
+            let effects_keys = if opts.require_effects() {
+                vec![digest]
+            } else {
+                vec![]
+            };
+            let (transactions, effects_list) = spawn_monitored_task!(async move {
+                let ret = transaction_kv_store
+                    .multi_get(&[digest], &effects_keys)
+                    .await
+                    .map_err(|err| {
+                        debug!(tx_digest=?digest, "Failed to get transaction and effects: {:?}", err);
+                        Error::from(err)
+                    });
                 add_server_timing("tx_kv_lookup");
                 ret
             })
             .await
             .map_err(Error::from)??;
-            let input_objects = transaction
-                .data()
-                .transaction()
-                .input_objects()
-                .unwrap_or_default();
-
-            // the input is needed for object_changes to retrieve the sender address.
-            if opts.require_input() {
-                temp_response.transaction = Some(transaction);
-            }
-
-            // Fetch effects when `show_events` is true because events relies on effects
+            temp_response.transaction = Some(
+                transactions
+                    .into_iter()
+                    .next()
+                    .flatten()
+                    .ok_or(IotaError::TransactionNotFound { digest })?,
+            );
             if opts.require_effects() {
-                let transaction_kv_store = self.transaction_kv_store.clone();
                 temp_response.effects = Some(
-                    spawn_monitored_task!(async move {
-                        transaction_kv_store
-                            .get_fx_by_tx_digest(digest)
-                            .await
-                            .map_err(|err| {
-                                debug!(tx_digest=?digest, "Failed to get effects: {:?}", err);
-                                Error::from(err)
-                            })
-                    })
-                    .await
-                    .map_err(Error::from)??,
+                    effects_list
+                        .into_iter()
+                        .next()
+                        .flatten()
+                        .ok_or(IotaError::TransactionNotFound { digest })?,
                 );
             }
 
-            // `AuthorityPerpetualTables::executed_transactions_to_checkpoint`
-            // table and `CheckpointCache` trait exist for the sole purpose
-            // of being able to execute the following call below.
-            // It if gets removed or rewritten then the table and associated
-            // code can be removed as well.
-            temp_response.checkpoint_seq = self
-                .transaction_kv_store
-                .get_transaction_perpetual_checkpoint(digest)
-                .await
-                .map_err(|e| {
-                    error!("failed to retrieve checkpoint sequence for transaction {digest} with error: {e:?}");
-                    Error::from(e)
-                })?;
-
-            if let Some(checkpoint_seq) = &temp_response.checkpoint_seq {
-                let kv_store = self.transaction_kv_store.clone();
-                let checkpoint_seq = *checkpoint_seq;
-                let checkpoint = spawn_monitored_task!(async move {
-                    kv_store
-                    // safe to unwrap because we have checked `is_some` above
-                    .get_checkpoint_summary(checkpoint_seq)
-                    .await
-                    .map_err(|e| {
-                        error!("failed to get checkpoint by sequence number: {checkpoint_seq:?} with error: {e:?}");
-                        Error::from(e)
-                    })
-                }).await.map_err(Error::from)??;
-                // TODO(chris): we don't need to fetch the whole checkpoint summary
-                temp_response.timestamp = Some(checkpoint.timestamp_ms);
-            }
-
-            if opts.show_events && temp_response.effects.is_some() {
-                let transaction_kv_store = self.transaction_kv_store.clone();
-                let events = spawn_monitored_task!(async move {
-                    transaction_kv_store
-                        .multi_get_events_by_tx_digests(&[digest])
+            let read_api = self.clone();
+            let load_opts = opts.clone();
+            let (response, conversion_errors) = spawn_monitored_task!(
+                async move {
+                    read_api
+                        .load_transaction_block_responses(
+                            IndexMap::from([(digest, temp_response)]),
+                            &load_opts,
+                        )
                         .await
-                        .map_err(|e| {
-                            error!("failed to call get transaction events for transaction: {digest} with error {e:?}");
-                            Error::from(e)
-                        })
-                    })
-                    .await
-                    .map_err(Error::from)??
-                    .pop()
-                    .flatten();
-                match events {
-                    None => temp_response.events = Some(IotaTransactionBlockEvents::default()),
-                    Some(events) => match to_iota_transaction_events(self, digest, events) {
-                        Ok(e) => temp_response.events = Some(e),
-                        Err(e) => temp_response.errors.push(e.to_string()),
-                    },
                 }
+                .in_current_span()
+            )
+            .await
+            .map_err(Error::from)??
+            .pop()
+            .ok_or_else(|| Error::Unexpected(format!("no response for transaction {digest}")))?;
+
+            // The requested transaction and effects were found above, so a field
+            // that fails to convert fails the request.
+            if !conversion_errors.is_empty() {
+                return Err(Error::Unexpected(format!(
+                    "failed to convert transaction {digest}: {}",
+                    conversion_errors.join("; ")
+                )));
             }
-
-            let object_cache =
-                ObjectProviderCache::new((self.state.clone(), self.transaction_kv_store.clone()));
-            if opts.show_balance_changes {
-                if let Some(effects) = &temp_response.effects {
-                    let balance_changes = get_balance_changes_from_effect(
-                        &object_cache,
-                        effects,
-                        input_objects,
-                        None,
-                    )
-                    .await;
-
-                    if let Ok(balance_changes) = balance_changes {
-                        temp_response.balance_changes = Some(balance_changes);
-                    } else {
-                        temp_response.errors.push(format!(
-                            "Cannot retrieve balance changes: {}",
-                            balance_changes.unwrap_err()
-                        ));
-                    }
-                }
-            }
-
-            if opts.show_object_changes {
-                if let (Some(effects), Some(input)) =
-                    (&temp_response.effects, &temp_response.transaction)
-                {
-                    let sender = input.data().transaction().sender();
-                    let object_changes = get_object_changes(
-                        &object_cache,
-                        sender,
-                        effects.modified_at_versions(),
-                        effects.all_changed_objects(),
-                        effects.all_removed_objects(),
-                    )
-                    .await;
-
-                    if let Ok(object_changes) = object_changes {
-                        temp_response.object_changes = Some(object_changes);
-                    } else {
-                        temp_response.errors.push(format!(
-                            "Cannot retrieve object changes: {}",
-                            object_changes.unwrap_err()
-                        ));
-                    }
-                }
-            }
-            let epoch_store = self.state.load_epoch_store_one_call_per_task();
-            let resolver = Resolver::new(self.clone());
-            convert_to_response(temp_response, &opts, epoch_store.module_cache(), &resolver).await
+            Ok(response)
         }
         .trace()
         .await
@@ -1030,6 +956,7 @@ impl ReadApiServer for ReadApi {
                 data,
                 next_cursor,
                 has_next_page,
+                oldest_available_checkpoint: None,
             })
         }
         .trace()
@@ -1118,16 +1045,55 @@ pub enum ObjectDisplayError {
     #[error(transparent)]
     Deserialization(#[from] IotaError),
 
-    #[error("Failed to deserialize 'VersionUpdatedEvent': {0}")]
-    Bcs(#[from] bcs::Error),
-
     #[error(transparent)]
     StateRead(#[from] StateReadError),
 }
 
+/// The response for `object_read`, with `options` applied.
+pub(crate) async fn object_response(
+    state: &Arc<dyn StateRead>,
+    object_read: ObjectRead,
+    options: &IotaObjectDataOptions,
+) -> Result<IotaObjectResponse, Error> {
+    match object_read {
+        ObjectRead::NotExists(id) => Ok(IotaObjectResponse::new_with_error(
+            IotaObjectResponseError::NotExists { object_id: id },
+        )),
+        ObjectRead::Exists(object_ref, o, layout) => {
+            let mut display_fields = None;
+            if options.show_display {
+                match get_display_fields(state, &o, &layout).await {
+                    Ok(rendered_fields) => display_fields = Some(rendered_fields),
+                    Err(e) => {
+                        return Ok(IotaObjectResponse::new(
+                            Some(IotaObjectData::new(object_ref, o, layout, options, None)?),
+                            Some(IotaObjectResponseError::Display {
+                                error: e.to_string(),
+                            }),
+                        ));
+                    }
+                }
+            }
+            Ok(IotaObjectResponse::new_with_data(IotaObjectData::new(
+                object_ref,
+                o,
+                layout,
+                options,
+                display_fields,
+            )?))
+        }
+        ObjectRead::Deleted(object_ref) => Ok(IotaObjectResponse::new_with_error(
+            IotaObjectResponseError::Deleted {
+                object_id: object_ref.object_id,
+                version: object_ref.version.into(),
+                digest: object_ref.digest,
+            },
+        )),
+    }
+}
+
 async fn get_display_fields(
-    fullnode_api: &ReadApi,
-    kv_store: &Arc<TransactionKeyValueStore>,
+    state: &Arc<dyn StateRead>,
     original_object: &Object,
     original_layout: &Option<MoveStructLayout>,
 ) -> Result<DisplayFieldsResponse, ObjectDisplayError> {
@@ -1138,42 +1104,20 @@ async fn get_display_fields(
             error: None,
         });
     };
-    if let Some(display_object) =
-        get_display_object_by_type(kv_store, fullnode_api, &object_type).await?
-    {
-        return get_rendered_fields(display_object.fields, &layout);
+    // The Display template is a point lookup by type in the shared RPC index.
+    if let Some(fields) = state.get_display_fields(&object_type)? {
+        let fields = VecMap::new(
+            fields
+                .into_iter()
+                .map(|(key, value)| Entry::new(key, value))
+                .collect(),
+        );
+        return get_rendered_fields(fields, &layout);
     }
     Ok(DisplayFieldsResponse {
         data: None,
         error: None,
     })
-}
-
-async fn get_display_object_by_type(
-    kv_store: &Arc<TransactionKeyValueStore>,
-    fullnode_api: &ReadApi,
-    object_type: &StructTag,
-    // TODO: add query version support
-) -> Result<Option<DisplayVersionUpdatedEvent>, ObjectDisplayError> {
-    let mut events = fullnode_api
-        .state
-        .query_events(
-            kv_store,
-            EventFilter::MoveEventType(StructTag::new_display_version_updated(object_type.clone())),
-            None,
-            1,
-            true,
-        )
-        .await?;
-
-    // If there's any recent version of Display, give it to the client.
-    // TODO: add support for version query.
-    if let Some(event) = events.pop() {
-        let display: DisplayVersionUpdatedEvent = bcs::from_bytes(&event.bcs.into_bytes())?;
-        Ok(Some(display))
-    } else {
-        Ok(None)
-    }
 }
 
 pub fn get_object_type_and_struct(
@@ -1205,22 +1149,24 @@ pub fn get_rendered_fields(
 ) -> Result<DisplayFieldsResponse, ObjectDisplayError> {
     let iota_move_value: IotaMoveValue = MoveValue::Struct(move_struct.clone()).into();
     if let IotaMoveValue::Struct(move_struct) = iota_move_value {
-        let fields =
-            fields
-                .contents
-                .iter()
-                .map(|entry| match parse_template(&entry.value, &move_struct) {
-                    Ok(value) => Ok((entry.key.clone(), value)),
-                    Err(e) => Err(e),
-                });
+        let mut output_budget = MAX_DISPLAY_OUTPUT_SIZE;
+        let fields = fields.contents.iter().map(|entry| {
+            match render_display_template(&entry.value, &move_struct, &mut output_budget) {
+                Ok(value) => Ok((entry.key.clone(), value)),
+                Err(e) => Err(e),
+            }
+        });
         let (oks, errs): (Vec<_>, Vec<_>) = fields.partition(Result::is_ok);
         let success = oks.into_iter().filter_map(Result::ok).collect();
-        let errors: Vec<_> = errs.into_iter().filter_map(Result::err).collect();
-        let error_string = errors
-            .iter()
+        let mut errors: Vec<_> = errs
+            .into_iter()
+            .filter_map(Result::err)
             .map(|e| e.to_string())
-            .collect::<Vec<String>>()
-            .join("; ");
+            .collect();
+        // Once the output limit is reached, every remaining field fails with
+        // the same error.
+        errors.dedup();
+        let error_string = errors.join("; ");
         let error = if !error_string.is_empty() {
             Some(IotaObjectResponseError::Display {
                 error: anyhow!("{error_string}").to_string(),
@@ -1237,151 +1183,64 @@ pub fn get_rendered_fields(
     Err(ObjectDisplayError::NotMoveStruct)?
 }
 
-fn parse_template(template: &str, move_struct: &IotaMoveStruct) -> Result<String, Error> {
-    let mut output = template.to_string();
-    let mut var_name = String::new();
-    let mut in_braces = false;
-    let mut escaped = false;
-
-    for ch in template.chars() {
-        match ch {
-            '\\' => {
-                escaped = true;
-                continue;
-            }
-            '{' if !escaped => {
-                in_braces = true;
-                var_name.clear();
-            }
-            '}' if !escaped => {
-                in_braces = false;
-                let value = get_value_from_move_struct(move_struct, &var_name)?;
-                output = output.replace(&format!("{{{var_name}}}"), &value.to_string());
-            }
-            _ if !escaped && in_braces => {
-                var_name.push(ch);
-            }
-            _ => {}
-        }
-        escaped = false;
-    }
-
-    Ok(output.replace('\\', ""))
-}
-
-fn get_value_from_move_struct(
-    move_struct: &IotaMoveStruct,
-    var_name: &str,
-) -> Result<String, Error> {
-    let parts: Vec<&str> = var_name.split('.').collect();
-    if parts.is_empty() {
-        Err(anyhow!("Display template value cannot be empty"))?;
-    }
-    if parts.len() > MAX_DISPLAY_NESTED_LEVEL {
-        Err(anyhow!(
-            "Display template value nested depth cannot exist {MAX_DISPLAY_NESTED_LEVEL}"
-        ))?;
-    }
-    let mut current_value = &IotaMoveValue::Struct(move_struct.clone());
-    // iterate over the parts and try to access the corresponding field
-    for part in parts {
-        match current_value {
-            IotaMoveValue::Struct(move_struct) => {
-                if let IotaMoveStruct::WithTypes {
-                    struct_tag: _,
-                    fields,
-                }
-                | IotaMoveStruct::WithFields(fields) = move_struct
-                {
-                    if let Some(value) = fields.get(part) {
-                        current_value = value;
-                    } else {
-                        Err(anyhow!("Field value {var_name} cannot be found in struct"))?;
-                    }
-                } else {
-                    Err(Error::Unexpected(format!(
-                        "Unexpected move struct type for field {var_name}"
-                    )))?;
-                }
-            }
-            IotaMoveValue::Variant(IotaMoveVariant {
-                fields, variant, ..
-            }) => {
-                if let Some(value) = fields.get(part) {
-                    current_value = value;
-                } else {
-                    Err(anyhow!(
-                        "Field value {var_name} cannot be found in variant {variant}",
-                    ))?
-                }
-            }
-            _ => {
-                Err(Error::Unexpected(format!(
-                    "Unexpected move value type for field {var_name}"
-                )))?;
-            }
-        }
-    }
-
-    match current_value {
-        IotaMoveValue::Option(move_option) => match move_option.as_ref() {
-            Some(move_value) => Ok(move_value.to_string()),
-            None => Ok("".to_string()),
-        },
-        IotaMoveValue::Vector(_) => Err(anyhow!(
-            "Vector is not supported as a Display value {var_name}"
-        ))?,
-
-        _ => Ok(current_value.to_string()),
-    }
-}
-
+/// Converts `cache` to a response with the fields `opts` asks for, and returns
+/// it with the errors from fields that failed to convert; those fields are left
+/// out. `module_cache` is needed when `opts.show_input` is set.
 async fn convert_to_response<S: PackageStore>(
     cache: IntermediateTransactionResponse,
     opts: &IotaTransactionBlockResponseOptions,
-    module_cache: &impl GetModule,
+    module_cache: Option<&impl GetModule>,
     resolver: &Resolver<S>,
-) -> RpcInterimResult<IotaTransactionBlockResponse> {
+) -> (IotaTransactionBlockResponse, Vec<String>) {
     let mut response = IotaTransactionBlockResponse::new(cache.digest);
     response.errors = cache.errors;
+    let mut conversion_errors = vec![];
 
     if opts.show_raw_input {
         if let Some(transaction) = &cache.transaction {
-            let sender_signed_data = transaction.data();
-            let raw_tx = bcs::to_bytes(sender_signed_data)
-                .map_err(|e| anyhow!("Failed to serialize raw transaction with error: {e}"))?; // TODO: is this a client or server error?
-            response.raw_transaction = raw_tx;
+            match bcs::to_bytes(transaction.data()) {
+                Ok(raw_tx) => response.raw_transaction = raw_tx,
+                Err(e) => {
+                    conversion_errors.push(format!("failed to serialize raw transaction: {e}"))
+                }
+            }
         }
     }
 
     if opts.show_input {
         if let Some(transaction) = cache.transaction {
-            let tx_block = IotaTransactionBlock::try_from(
-                transaction.into_data(),
-                module_cache,
-                cache.digest,
-            )?;
-            response.transaction = Some(tx_block);
+            match module_cache {
+                Some(module_cache) => match IotaTransactionBlock::try_from(
+                    transaction.into_data(),
+                    module_cache,
+                    cache.digest,
+                ) {
+                    Ok(tx_block) => response.transaction = Some(tx_block),
+                    Err(e) => conversion_errors.push(format!("failed to convert transaction: {e}")),
+                },
+                None => conversion_errors
+                    .push("failed to convert transaction: no module cache".to_string()),
+            }
         }
     }
 
     if opts.show_raw_effects {
-        let raw_effects = cache
-            .effects
-            .as_ref()
-            .map(bcs::to_bytes)
-            .transpose()
-            .map_err(|e| anyhow!("Failed to serialize raw effects with error: {e}"))?
-            .unwrap_or_default();
-        response.raw_effects = raw_effects;
+        if let Some(effects) = &cache.effects {
+            match bcs::to_bytes(effects) {
+                Ok(raw_effects) => response.raw_effects = raw_effects,
+                Err(e) => conversion_errors.push(format!("failed to serialize raw effects: {e}")),
+            }
+        }
     }
 
     if opts.show_effects {
         if let Some(effects) = cache.effects {
-            let effects =
-                IotaTransactionBlockEffects::from_native_with_clever_error(effects, resolver)
-                    .await?;
-            response.effects = Some(effects);
+            match IotaTransactionBlockEffects::from_native_with_clever_error(effects, resolver)
+                .await
+            {
+                Ok(effects) => response.effects = Some(effects),
+                Err(e) => conversion_errors.push(format!("failed to convert effects: {e}")),
+            }
         }
     }
 
@@ -1400,7 +1259,7 @@ async fn convert_to_response<S: PackageStore>(
         response.object_changes = cache.object_changes;
     }
 
-    Ok(response)
+    (response, conversion_errors)
 }
 
 fn calculate_checkpoint_numbers(
@@ -1464,7 +1323,7 @@ mod tests {
     use iota_protocol_config::ProtocolConfig;
     use iota_sdk_types::{
         CheckpointContents, CheckpointDigest, CheckpointSummary, GasCostSummary,
-        TransactionEffectsDigest, TransactionEvents,
+        TransactionEffectsDigest, TransactionEvents, TransactionEventsDigest,
     };
     use iota_storage::{
         key_value_store::{
@@ -1475,6 +1334,7 @@ mod tests {
     use iota_types::{
         base_types::ExecutionDigests,
         crypto::AuthorityStrongQuorumSignInfo,
+        effects::TestEffectsBuilder,
         error::IotaResult,
         message_envelope::Envelope,
         messages_checkpoint::{
@@ -1482,6 +1342,7 @@ mod tests {
         },
         object::Object,
         storage::ObjectKey,
+        transaction::VerifiedTransaction,
     };
     use mockall::mock;
     use roaring::RoaringBitmap;
@@ -1645,6 +1506,8 @@ mod tests {
             None,
             0,
             Vec::new(),
+            Vec::new(),
+            Default::default(),
         );
         let auth_sig = AuthorityStrongQuorumSignInfo {
             epoch: 0,
@@ -1729,5 +1592,221 @@ mod tests {
                 checkpoint.sequence_number,
             );
         }
+    }
+
+    // A key-value store that answers transaction reads from the given maps and
+    // has no checkpoints. Events are never found.
+    fn test_read_api(
+        transactions: HashMap<TransactionDigest, TransactionEnvelope>,
+        effects: HashMap<TransactionDigest, TransactionEffects>,
+    ) -> ReadApi {
+        let mut mock_kv = MockCheckpointKvStore::new();
+        mock_kv
+            .expect_multi_get()
+            .returning(move |transaction_digests, effects_digests| {
+                Ok((
+                    transaction_digests
+                        .iter()
+                        .map(|digest| transactions.get(digest).cloned())
+                        .collect(),
+                    effects_digests
+                        .iter()
+                        .map(|digest| effects.get(digest).cloned())
+                        .collect(),
+                ))
+            });
+        mock_kv
+            .expect_multi_get_transactions_perpetual_checkpoints()
+            .returning(|digests| Ok(vec![None; digests.len()]));
+        mock_kv
+            .expect_multi_get_checkpoints()
+            .returning(|_, _, _| Ok((vec![], vec![], vec![])));
+        mock_kv
+            .expect_multi_get_events_by_tx_digests()
+            .returning(|digests| Ok(vec![None; digests.len()]));
+        let mut mock_state = MockStateRead::new();
+        mock_state
+            .expect_get_latest_checkpoint_sequence_number()
+            .returning(|| Ok(0));
+
+        ReadApi {
+            state: Arc::new(mock_state),
+            transaction_kv_store: Arc::new(TransactionKeyValueStore::new(
+                "test",
+                KeyValueStoreMetrics::new_for_tests(),
+                Arc::new(mock_kv),
+            )),
+            metrics: Arc::new(JsonRpcMetrics::new_for_tests()),
+        }
+    }
+
+    fn test_transaction() -> TransactionEnvelope {
+        VerifiedTransaction::new_genesis_transaction(vec![], vec![]).into_inner()
+    }
+
+    #[tokio::test]
+    async fn multi_get_reports_missing_transaction_and_effects_per_entry() {
+        let without_effects = TransactionDigest::new([1; 32]);
+        let unknown = TransactionDigest::new([2; 32]);
+        let read_api = test_read_api(
+            HashMap::from([(without_effects, test_transaction())]),
+            HashMap::new(),
+        );
+        let options = IotaTransactionBlockResponseOptions::default()
+            .with_events()
+            .with_balance_changes();
+
+        let responses = read_api
+            .multi_get_transaction_blocks_internal(vec![without_effects, unknown], Some(options))
+            .await
+            .unwrap();
+
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0].digest, without_effects);
+        assert_eq!(
+            responses[0].errors,
+            vec![
+                IotaError::TransactionEffectsNotFound {
+                    digest: without_effects
+                }
+                .to_string()
+            ]
+        );
+        assert_eq!(responses[1].digest, unknown);
+        assert_eq!(
+            responses[1].errors,
+            vec![IotaError::TransactionNotFound { digest: unknown }.to_string()]
+        );
+        for response in &responses {
+            assert!(response.events.is_none());
+            assert!(response.balance_changes.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_get_reports_missing_events_per_entry() {
+        let transaction = test_transaction();
+        let events_digest = TransactionEventsDigest::new([3; 32]);
+        let with_events = TransactionDigest::new([1; 32]);
+        let without_events = TransactionDigest::new([2; 32]);
+        let read_api = test_read_api(
+            HashMap::from([
+                (with_events, transaction.clone()),
+                (without_events, transaction.clone()),
+            ]),
+            HashMap::from([
+                (
+                    with_events,
+                    TestEffectsBuilder::new(transaction.data())
+                        .with_events_digest(events_digest)
+                        .build(),
+                ),
+                (
+                    without_events,
+                    TestEffectsBuilder::new(transaction.data()).build(),
+                ),
+            ]),
+        );
+
+        let responses = read_api
+            .multi_get_transaction_blocks_internal(
+                vec![with_events, without_events],
+                Some(IotaTransactionBlockResponseOptions::default().with_events()),
+            )
+            .await
+            .unwrap();
+
+        assert!(responses[0].events.is_none());
+        assert_eq!(
+            responses[0].errors,
+            vec![
+                IotaError::TransactionEventsNotFound {
+                    digest: with_events
+                }
+                .to_string()
+            ]
+        );
+        assert_eq!(responses[1].events, Some(Default::default()));
+        assert!(responses[1].errors.is_empty(), "{:?}", responses[1].errors);
+    }
+
+    #[tokio::test]
+    async fn get_transaction_block_reports_missing_events() {
+        let transaction = test_transaction();
+        let events_digest = TransactionEventsDigest::new([3; 32]);
+        let digest = TransactionDigest::new([1; 32]);
+        let read_api = test_read_api(
+            HashMap::from([(digest, transaction.clone())]),
+            HashMap::from([(
+                digest,
+                TestEffectsBuilder::new(transaction.data())
+                    .with_events_digest(events_digest)
+                    .build(),
+            )]),
+        );
+
+        let response = read_api
+            .get_transaction_block(
+                digest,
+                Some(IotaTransactionBlockResponseOptions::default().with_events()),
+            )
+            .await
+            .unwrap();
+
+        assert!(response.events.is_none());
+        assert_eq!(
+            response.errors,
+            vec![IotaError::TransactionEventsNotFound { digest }.to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_get_reports_no_effects_for_an_unknown_transaction() {
+        let transaction = test_transaction();
+        let unknown = TransactionDigest::new([1; 32]);
+        let read_api = test_read_api(
+            HashMap::new(),
+            HashMap::from([(unknown, TestEffectsBuilder::new(transaction.data()).build())]),
+        );
+        let options = IotaTransactionBlockResponseOptions::default()
+            .with_effects()
+            .with_raw_effects()
+            .with_events();
+
+        let responses = read_api
+            .multi_get_transaction_blocks_internal(vec![unknown], Some(options))
+            .await
+            .unwrap();
+
+        assert!(responses[0].effects.is_none());
+        assert!(responses[0].raw_effects.is_empty());
+        assert!(responses[0].events.is_none());
+        assert_eq!(
+            responses[0].errors,
+            vec![IotaError::TransactionNotFound { digest: unknown }.to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn get_transaction_block_fails_for_an_unknown_transaction() {
+        let unknown = TransactionDigest::new([1; 32]);
+        let read_api = test_read_api(HashMap::new(), HashMap::new());
+
+        let error = read_api
+            .get_transaction_block(
+                unknown,
+                Some(IotaTransactionBlockResponseOptions::default().with_effects()),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.code(),
+            iota_json_rpc_api::TRANSACTION_NOT_FOUND_ERROR_CODE
+        );
+        assert_eq!(
+            error.message(),
+            IotaError::TransactionNotFound { digest: unknown }.to_string()
+        );
     }
 }

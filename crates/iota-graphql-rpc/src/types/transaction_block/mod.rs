@@ -8,14 +8,19 @@ use std::{
     sync::Arc,
 };
 
-use async_graphql::{connection::CursorType, dataloader::Loader, *};
-use connection::Edge;
+use async_graphql::{
+    connection::{Connection, CursorType, Edge},
+    dataloader::Loader,
+    *,
+};
 use cursor::TxLookup;
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
 use fastcrypto::encoding::{Base58, Encoding};
 use iota_indexer::{
     apis::ReadApi,
+    ingestion::common::CommitterTables,
     models::transactions::{OptimisticTransaction, StoredTransaction},
+    pruning::oldest_available_checkpoint::OldestAvailableCheckpoint,
     read::TransactionRead,
     schema::{checkpoints, transactions},
     types::IndexedBalanceChange,
@@ -33,7 +38,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     config::ServiceConfig,
-    connection::ScanConnection,
+    connection::OldestAvailableCheckpointField,
     consistency::UNAVAILABLE_CHECKPOINT_SEQUENCE_NUMBER,
     data::{self, DataLoader, Db, DbConnection, QueryExecutor},
     error::Error,
@@ -41,7 +46,9 @@ use crate::{
     types::{
         address::Address,
         base64::Base64,
-        cursor::{JsonCursor, Page, Target},
+        cursor::{
+            JsonCursor, Page, Target, oldest_viewable_checkpoint, pruned_checkpoint_viewed_at_error,
+        },
         digest::Digest,
         epoch::Epoch,
         gas::GasInput,
@@ -58,7 +65,11 @@ mod tx_lookups;
 
 pub(crate) use cursor::Cursor;
 pub(crate) use filter::TransactionBlockFilter;
-pub(crate) use tx_lookups::{TxBounds, subqueries};
+pub(crate) use tx_lookups::{TxBounds, checkpoint_bounds_from_filter, subqueries};
+
+/// A page of transaction blocks, reporting `oldestAvailableCheckpoint`.
+pub(crate) type TransactionBlockConnection =
+    Connection<String, TransactionBlock, OldestAvailableCheckpointField>;
 
 /// Wraps the actual transaction block data with the checkpoint sequence number
 /// at which the data was viewed, for consistent results on paginating through
@@ -111,7 +122,9 @@ impl TransactionBlockInner {
     }
 }
 
-/// An input filter selecting for either system or programmable transactions.
+/// An input filter selecting transactions by kind: system transactions,
+/// programmable transactions, claims of an account, or one kind of system
+/// transaction.
 #[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
 pub(crate) enum TransactionBlockKindInput {
     /// A system transaction can be one of several types of transactions.
@@ -127,6 +140,8 @@ pub(crate) enum TransactionBlockKindInput {
     RandomnessStateUpdate = 5,
     /// The end of epoch transaction block.
     EndOfEpochTx = 6,
+    /// A claim of the sender's address as an account object.
+    ClaimAccount = 8,
 }
 
 type Query<ST, GB> = data::Query<ST, transactions::table, GB>;
@@ -349,13 +364,44 @@ impl TransactionBlock {
         }
     }
 
+    /// The oldest available checkpoint for transactions looked up by digest.
+    pub(crate) fn oldest_available_checkpoint_by_digest(db: &Db) -> OldestAvailableCheckpoint {
+        OldestAvailableCheckpoint::for_tables(
+            &db.inner,
+            &[
+                CommitterTables::TxGlobalOrder,
+                CommitterTables::Transactions,
+            ],
+            true,
+        )
+    }
+
     /// Look up a `TransactionBlock` in the database, by its transaction digest
     /// or sequence number. Treats it as if it is being viewed at the
     /// `checkpoint_viewed_at` (e.g. the state of all relevant addresses
     /// will be at that checkpoint).
+    ///
+    /// Fails with `DATA_PRUNED` when the transaction is not found and may have
+    /// been pruned. Returns `None` when the requested transaction certainly
+    /// does not exist.
     pub(crate) async fn query(ctx: &Context<'_>, key: DigestKey) -> Result<Option<Self>, Error> {
         let DataLoader(loader) = ctx.data_unchecked();
-        loader.load_one(key).await
+        if let Some(block) = loader.load_one(key).await? {
+            return Ok(Some(block));
+        }
+
+        let oldest_available_checkpoint =
+            Self::oldest_available_checkpoint_by_digest(ctx.data_unchecked());
+        if oldest_available_checkpoint.has_full_history() {
+            return Ok(None);
+        }
+        Err(Error::DataPruned {
+            message: format!(
+                "transaction {} not found, it may have been pruned",
+                key.digest
+            ),
+            oldest_available_checkpoint,
+        })
     }
 
     /// Look up multiple `TransactionBlock`s by their digests. Returns a map
@@ -397,39 +443,42 @@ impl TransactionBlock {
     /// If the `Page<Cursor>` is set, then this function will defer to the
     /// `checkpoint_viewed_at` in the cursor if they are consistent.
     ///
-    /// Filters that involve a combination of `recvAddress`, `inputObject`,
-    /// `changedObject`, and `function` should provide a value for
-    /// `scan_limit`. This modifies querying behavior by limiting how many
-    /// transactions to scan through before applying filters, and also affects
-    /// pagination behavior.
+    /// The connection reports the oldest checkpoint the query (with given `filter`) has data from.
+    /// A checkpoint range or a cursor below it fails with `DATA_PRUNED`.
     pub(crate) async fn paginate(
         ctx: &Context<'_>,
         page: Page<Cursor>,
         filter: TransactionBlockFilter,
         checkpoint_viewed_at: u64,
-        scan_limit: Option<u64>,
-    ) -> Result<ScanConnection<String, TransactionBlock>, Error> {
+    ) -> Result<TransactionBlockConnection, Error> {
+        let db: &Db = ctx.data_unchecked();
+        let oldest_available_checkpoint = filter.oldest_available_checkpoint(db);
+        let mut conn = Self::paginate_impl(
+            ctx,
+            page,
+            filter,
+            checkpoint_viewed_at,
+            oldest_available_checkpoint,
+        )
+        .await?;
+        conn.additional_fields = oldest_available_checkpoint.into();
+        Ok(conn)
+    }
+
+    /// [`Self::paginate`] without the reported checkpoint set on the
+    /// connection.
+    async fn paginate_impl(
+        ctx: &Context<'_>,
+        page: Page<Cursor>,
+        filter: TransactionBlockFilter,
+        checkpoint_viewed_at: u64,
+        oldest_available_checkpoint: OldestAvailableCheckpoint,
+    ) -> Result<TransactionBlockConnection, Error> {
         let limits = &ctx.data_unchecked::<ServiceConfig>().limits;
 
         if filter.is_unsupported() {
             return Err(Error::Client(
                 "The provided filter combination is not supported".into(),
-            ));
-        }
-
-        // If the caller has provided some arbitrary combination of `function`,
-        // `recvAddress`, `inputObject`, or `changedObject`, we require setting a
-        // `scanLimit`.
-        if let Some(scan_limit) = scan_limit {
-            if scan_limit > limits.max_scan_limit as u64 {
-                return Err(Error::Client(format!(
-                    "Scan limit exceeds max limit of '{}'",
-                    limits.max_scan_limit
-                )));
-            }
-        } else if filter.requires_scan_limit() {
-            return Err(Error::Client(
-                "A scan limit must be specified for the given filter combination".to_string(),
             ));
         }
 
@@ -442,19 +491,21 @@ impl TransactionBlock {
             }
         }
 
-        // If page size or scan limit is 0, we want to standardize behavior by returning
-        // an empty connection
-        if filter.is_empty() || page.limit() == 0 || scan_limit.is_some_and(|v| v == 0) {
-            return Ok(ScanConnection::new(false, false));
+        // If page size is 0, we want to standardize behavior by returning an empty
+        // connection
+        if filter.is_empty() || page.limit() == 0 {
+            return Ok(Connection::with_additional_fields(
+                false,
+                false,
+                Default::default(),
+            ));
         }
 
         let cursor_viewed_at = page.validate_cursor_consistency()?;
         let checkpoint_viewed_at = cursor_viewed_at.unwrap_or(checkpoint_viewed_at);
         let db: &Db = ctx.data_unchecked();
-        let is_from_front = page.is_from_front();
 
         // For the only-`atCheckpoint` case, we support fallback.
-        // `scan_limit` is ignored here
         if let Some(at_checkpoint) = filter.only_at_checkpoint() {
             return Self::paginate_at_checkpoint_with_fallback(
                 db,
@@ -466,19 +517,18 @@ impl TransactionBlock {
         }
 
         // For the only-`affectedAddress` case, we support fallback.
-        // `scan_limit` is ignored here
         if let Some(address) = filter.only_affected_address() {
             return Self::paginate_by_affected_address_with_fallback(
                 db,
                 page,
                 address,
                 checkpoint_viewed_at,
+                oldest_available_checkpoint,
             )
             .await;
         }
 
         // For the only-`transactionIds` case, we support fallback.
-        // `scan_limit` is ignored here
         if let Some(transaction_ids) = filter.only_transaction_ids() {
             return Self::paginate_by_transaction_ids_with_fallback(
                 db,
@@ -489,25 +539,35 @@ impl TransactionBlock {
             .await;
         }
 
+        // All filters that support fallback were handled above.
+        // Remaining filters, handled below, read data only from DB so we check only the DB
+        // watermarks.
+        page.check_cursor_not_expired(db, oldest_available_checkpoint)?;
+        page.check_cursors_not_pruned(oldest_available_checkpoint)?;
+
+        let Some(cp_bounds) = checkpoint_bounds_from_filter(&filter, checkpoint_viewed_at) else {
+            return Ok(Connection::with_additional_fields(
+                false,
+                false,
+                Default::default(),
+            ));
+        };
+        if *cp_bounds.end() < oldest_available_checkpoint.db_checkpoint() {
+            return Err(Error::DataPruned {
+                message: "all transactions in the requested checkpoint range have been pruned"
+                    .into(),
+                oldest_available_checkpoint,
+            });
+        }
+        // If part of the data is pruned, we serve what we have in the DB
+        let cp_bounds = (*cp_bounds.start()).max(oldest_available_checkpoint.db_checkpoint())
+            ..=*cp_bounds.end();
+
         use transactions::dsl as tx;
-        let (prev, next, transactions, tx_bounds): (
-            bool,
-            bool,
-            Vec<StoredTransaction>,
-            Option<TxBounds>,
-        ) = db
+        let (prev, next, transactions): (bool, bool, Vec<StoredTransaction>) = db
             .execute_repeatable(move |conn| {
-                let Some(tx_bounds) = TxBounds::query(
-                    conn,
-                    filter.after_checkpoint.map(u64::from),
-                    filter.at_checkpoint.map(u64::from),
-                    filter.before_checkpoint.map(u64::from),
-                    checkpoint_viewed_at,
-                    scan_limit,
-                    &page,
-                )?
-                else {
-                    return Ok::<_, diesel::result::Error>((false, false, Vec::new(), None));
+                let Some(tx_bounds) = TxBounds::query(conn, cp_bounds, &page)? else {
+                    return Ok::<_, diesel::result::Error>((false, false, Vec::new()));
                 };
 
                 // If no filters are selected, or if the filter is composed of only checkpoint
@@ -521,8 +581,8 @@ impl TransactionBlock {
                         checkpoint_viewed_at,
                         move || {
                             tx::transactions
-                                .filter(tx::tx_sequence_number.ge(tx_bounds.scan_lo() as i64))
-                                .filter(tx::tx_sequence_number.lt(tx_bounds.scan_hi() as i64))
+                                .filter(tx::tx_sequence_number.ge(tx_bounds.db_lo() as i64))
+                                .filter(tx::tx_sequence_number.lt(tx_bounds.db_hi() as i64))
                                 .into_boxed()
                         },
                     )?;
@@ -546,25 +606,11 @@ impl TransactionBlock {
                     (prev, next, transactions)
                 };
 
-                Ok::<_, diesel::result::Error>((prev, next, transactions, Some(tx_bounds)))
+                Ok::<_, diesel::result::Error>((prev, next, transactions))
             })
             .await?;
 
-        let mut conn = ScanConnection::new(prev, next);
-
-        let Some(tx_bounds) = tx_bounds else {
-            return Ok(conn);
-        };
-
-        if scan_limit.is_some() {
-            apply_scan_limited_pagination(
-                &mut conn,
-                tx_bounds,
-                checkpoint_viewed_at,
-                is_from_front,
-            );
-        }
-
+        let mut conn = Connection::with_additional_fields(prev, next, Default::default());
         for stored in transactions {
             let cursor = stored.cursor(checkpoint_viewed_at).encode_cursor();
             let inner = TransactionBlockInner::try_from(stored)?;
@@ -589,9 +635,13 @@ impl TransactionBlock {
         page: Page<Cursor>,
         at_checkpoint: u64,
         checkpoint_viewed_at: u64,
-    ) -> Result<ScanConnection<String, TransactionBlock>, Error> {
+    ) -> Result<TransactionBlockConnection, Error> {
         if at_checkpoint > checkpoint_viewed_at {
-            return Ok(ScanConnection::new(false, false));
+            return Ok(Connection::with_additional_fields(
+                false,
+                false,
+                Default::default(),
+            ));
         }
 
         // Fetch the page plus the rows at the cursors, to later compute
@@ -625,7 +675,7 @@ impl TransactionBlock {
             results,
         );
 
-        let mut conn = ScanConnection::new(prev, next);
+        let mut conn = Connection::with_additional_fields(prev, next, Default::default());
         for stored in results {
             let cursor = stored.cursor(checkpoint_viewed_at).encode_cursor();
             let inner = TransactionBlockInner::try_from(stored)?;
@@ -642,12 +692,15 @@ impl TransactionBlock {
 
     /// Paginates the transactions that affect `address`, with fallback
     /// support when part of the history has been pruned from Postgres.
+    /// `oldest_available_checkpoint` is reported when `checkpoint_viewed_at`
+    /// has been pruned.
     async fn paginate_by_affected_address_with_fallback(
         db: &Db,
         page: Page<Cursor>,
         address: IotaAddress,
         checkpoint_viewed_at: u64,
-    ) -> Result<ScanConnection<String, TransactionBlock>, Error> {
+        oldest_available_checkpoint: OldestAvailableCheckpoint,
+    ) -> Result<TransactionBlockConnection, Error> {
         use checkpoints::dsl;
         // Exclusive upperbound, we cannot return newer data than
         // `checkpoint_viewed_at`.
@@ -662,7 +715,11 @@ impl TransactionBlock {
             })
             .await?
             .ok_or_else(|| {
-                Error::DataPruned(format!("checkpoint {checkpoint_viewed_at} has been pruned"))
+                pruned_checkpoint_viewed_at_error(
+                    oldest_viewable_checkpoint(db),
+                    checkpoint_viewed_at,
+                    oldest_available_checkpoint,
+                )
             })?;
 
         // Page cursors are inclusive, we need to convert them to exclusive
@@ -709,7 +766,7 @@ impl TransactionBlock {
             results,
         );
 
-        let mut conn = ScanConnection::new(prev, next);
+        let mut conn = Connection::with_additional_fields(prev, next, Default::default());
         for stored in results {
             let cursor = stored.cursor(checkpoint_viewed_at).encode_cursor();
             let inner = TransactionBlockInner::try_from(stored)?;
@@ -730,7 +787,7 @@ impl TransactionBlock {
         page: Page<Cursor>,
         transaction_ids: &[Digest],
         checkpoint_viewed_at: u64,
-    ) -> Result<ScanConnection<String, TransactionBlock>, Error> {
+    ) -> Result<TransactionBlockConnection, Error> {
         let digests: Vec<TransactionDigest> = transaction_ids.iter().map(|d| (*d).into()).collect();
 
         let mut results: Vec<StoredTransaction> = db
@@ -768,7 +825,7 @@ impl TransactionBlock {
             results,
         );
 
-        let mut conn = ScanConnection::new(prev, next);
+        let mut conn = Connection::with_additional_fields(prev, next, Default::default());
         for stored in results {
             let cursor = stored.cursor(checkpoint_viewed_at).encode_cursor();
             let inner = TransactionBlockInner::try_from(stored)?;
@@ -979,93 +1036,5 @@ impl TryFrom<TransactionBlockEffects> for TransactionBlock {
             inner,
             checkpoint_viewed_at,
         })
-    }
-}
-
-fn apply_scan_limited_pagination(
-    conn: &mut ScanConnection<String, TransactionBlock>,
-    tx_bounds: TxBounds,
-    checkpoint_viewed_at: u64,
-    is_from_front: bool,
-) {
-    if is_from_front {
-        apply_forward_scan_limited_pagination(conn, tx_bounds, checkpoint_viewed_at);
-    } else {
-        apply_backward_scan_limited_pagination(conn, tx_bounds, checkpoint_viewed_at);
-    }
-}
-
-/// When paginating forwards on a scan-limited query, the starting cursor and
-/// previous page flag will be the first tx scanned in the current window, and
-/// whether this window is within the scanning range. The ending cursor and next
-/// page flag wraps the last element of the result set if there are more matches
-/// in the scanned window that are truncated - if the page size is smaller
-/// than the scan limit - but otherwise is expanded out to the last tx scanned.
-fn apply_forward_scan_limited_pagination(
-    conn: &mut ScanConnection<String, TransactionBlock>,
-    tx_bounds: TxBounds,
-    checkpoint_viewed_at: u64,
-) {
-    conn.has_previous_page = tx_bounds.scan_has_prev_page();
-    conn.start_cursor = Some(
-        Cursor::new(cursor::TransactionBlockCursor {
-            checkpoint_viewed_at: UInt53::new_unchecked(checkpoint_viewed_at),
-            tx_sequence_number: UInt53::new_unchecked(tx_bounds.scan_start_cursor()),
-            is_scan_limited: true,
-        })
-        .encode_cursor(),
-    );
-
-    // There may be more results within the scanned range that got truncated, which
-    // occurs when page size is less than `scan_limit`, so only overwrite the
-    // end when the base pagination reports no next page.
-    if !conn.has_next_page {
-        conn.has_next_page = tx_bounds.scan_has_next_page();
-        conn.end_cursor = Some(
-            Cursor::new(cursor::TransactionBlockCursor {
-                checkpoint_viewed_at: UInt53::new_unchecked(checkpoint_viewed_at),
-                tx_sequence_number: UInt53::new_unchecked(tx_bounds.scan_end_cursor()),
-                is_scan_limited: true,
-            })
-            .encode_cursor(),
-        );
-    }
-}
-
-/// When paginating backwards on a scan-limited query, the ending cursor and
-/// next page flag will be the last tx scanned in the current window, and
-/// whether this window is within the scanning range. The starting cursor and
-/// previous page flag wraps the first element of the result set if there
-/// are more matches in the scanned window that are truncated - if the page size
-/// is smaller than the scan limit - but otherwise is expanded out to the first
-/// tx scanned.
-fn apply_backward_scan_limited_pagination(
-    conn: &mut ScanConnection<String, TransactionBlock>,
-    tx_bounds: TxBounds,
-    checkpoint_viewed_at: u64,
-) {
-    conn.has_next_page = tx_bounds.scan_has_next_page();
-    conn.end_cursor = Some(
-        Cursor::new(cursor::TransactionBlockCursor {
-            checkpoint_viewed_at: UInt53::new_unchecked(checkpoint_viewed_at),
-            tx_sequence_number: UInt53::new_unchecked(tx_bounds.scan_end_cursor()),
-            is_scan_limited: true,
-        })
-        .encode_cursor(),
-    );
-
-    // There may be more results within the scanned range that are truncated,
-    // especially if page size is less than `scan_limit`, so only overwrite the
-    // end when the base pagination reports no next page.
-    if !conn.has_previous_page {
-        conn.has_previous_page = tx_bounds.scan_has_prev_page();
-        conn.start_cursor = Some(
-            Cursor::new(cursor::TransactionBlockCursor {
-                checkpoint_viewed_at: UInt53::new_unchecked(checkpoint_viewed_at),
-                tx_sequence_number: UInt53::new_unchecked(tx_bounds.scan_start_cursor()),
-                is_scan_limited: true,
-            })
-            .encode_cursor(),
-        );
     }
 }

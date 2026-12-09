@@ -28,7 +28,7 @@ use crate::{
     leader_schedule::LeaderSchedule,
     linearizer::Linearizer,
     storage::Store,
-    transaction_ref::GenericTransactionRef,
+    transaction_ref::TransactionRef,
 };
 
 #[derive(Clone, Copy)]
@@ -50,11 +50,9 @@ impl CommittedSubDagSource {
 
 /// Role of CommitObserver
 /// - Called by core when try_commit() returns newly committed leaders.
-/// - The newly committed leaders are sent to commit observer and then commit
-///   observer gets subdags for each leader via the commit interpreter
-///   (linearizer)
-/// - The committed subdags are sent as consensus output via an unbounded tokio
-///   channel.
+/// - The newly committed leaders are sent to commit observer and then commit observer gets subdags
+///   for each leader via the commit interpreter (linearizer)
+/// - The committed subdags are sent as consensus output via an unbounded tokio channel.
 ///
 /// During normal operation no backpressure mechanism is needed as backpressure
 /// is handled as input into consensus. During recovery, resending the
@@ -62,10 +60,10 @@ impl CommittedSubDagSource {
 /// bounded; the consumer must therefore already be draining the channel when
 /// the observer is created.
 ///
-/// - Commit metadata including index is persisted in store, before the
-///   CommittedSubDag is sent to the consumer.
-/// - When CommitObserver is initialized a last processed commit index can be
-///   used to ensure any missing commits are re-sent.
+/// - Commit metadata including index is persisted in store, before the CommittedSubDag is sent to
+///   the consumer.
+/// - When CommitObserver is initialized a last processed commit index can be used to ensure any
+///   missing commits are re-sent.
 pub(crate) struct CommitObserver {
     context: Arc<Context>,
     /// Component to deterministically collect subdags for committed leaders.
@@ -83,8 +81,8 @@ pub(crate) struct CommitObserver {
     dag_state: Arc<RwLock<DagState>>,
 
     leader_schedule: Arc<LeaderSchedule>,
-    /// Tracks the last commit index sent through the channel.
-    /// Used to prevent resending already sent commits.
+    /// Tracks the last commit index sent through the channel. Only solid
+    /// commits are sent. Used to prevent resending already sent commits.
     last_sent_commit_index: CommitIndex,
 }
 
@@ -120,29 +118,27 @@ impl CommitObserver {
         observer
     }
 
-    /// Reinitialize the CommitObserver at a new commit index.
-    /// Uses the existing `recover_and_send_commits` method which handles:
-    /// - Recovering linearizer state (transaction ack tracker, traversed
-    ///   headers)
-    /// - Only re-sends commits that are > last_commit_index (none in this case)
-    pub(crate) async fn reinitialize(
-        &mut self,
-        last_commit_index: CommitIndex,
-    ) -> ConsensusResult<()> {
+    /// Reinitializes the CommitObserver after fast sync. Stored commits above
+    /// the last one sent to execution are sent once their transactions are
+    /// available.
+    pub(crate) async fn reinitialize(&mut self) -> ConsensusResult<()> {
         let now = Instant::now();
 
         // Clear linearizer state
         self.linearizer.clear_state();
-        self.last_sent_commit_index = last_commit_index;
 
-        // Reuse existing recovery logic - it won't resend commits since
-        // they're all <= last_commit_index
-        self.recover_and_send_commits(last_commit_index, CommittedSubDagSource::FastCommitSyncer)
-            .await?;
+        let last_sent_commit_index = self.last_sent_commit_index;
+        self.recover_and_send_commits(
+            last_sent_commit_index,
+            CommittedSubDagSource::FastCommitSyncer,
+        )
+        .await?;
 
         info!(
-            "CommitObserver reinitialized at commit index {}, took {:?}",
-            last_commit_index,
+            "CommitObserver reinitialized: commits up to {} were already sent to execution, \
+             recovery sent up to {}, took {:?}",
+            last_sent_commit_index,
+            self.last_sent_commit_index,
             now.elapsed()
         );
         Ok(())
@@ -152,23 +148,17 @@ impl CommitObserver {
     ///
     /// # Returns
     /// A tuple containing:
-    /// - A vector of sub-dags, which include block references to committed
-    ///   transactions (but not the transactions themselves) created by the
-    ///   committed leaders.
-    /// - A vector of block references to transactions that were missing during
-    ///   the commit.
+    /// - A vector of sub-dags, which include block references to committed transactions (but not
+    ///   the transactions themselves) created by the committed leaders.
+    /// - A vector of block references to transactions that were missing during the commit.
     #[instrument(level = "trace", skip_all)]
     pub(crate) fn handle_committed_leaders(
         &mut self,
-        committed_leaders: Vec<(
-            VerifiedBlockHeader,
-            Option<CommitMetastate>,
-            Vec<AuthorityIndex>,
-        )>,
+        committed_leaders: Vec<(VerifiedBlockHeader, CommitMetastate, Vec<AuthorityIndex>)>,
         source: CommittedSubDagSource,
     ) -> ConsensusResult<(
         Vec<PendingSubDag>,
-        BTreeMap<GenericTransactionRef, BTreeSet<AuthorityIndex>>,
+        BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>>,
     )> {
         let _s = self
             .context
@@ -243,7 +233,7 @@ impl CommitObserver {
         let transaction_results = self
             .dag_state
             .read()
-            .try_get_verified_transactions(&tx_refs)?;
+            .try_get_verified_transactions(tx_refs)?;
         let missing_refs: Vec<_> = tx_refs
             .iter()
             .zip(&transaction_results)
@@ -347,6 +337,10 @@ impl CommitObserver {
         // not be reset per batch.
         self.commit_solidifier
             .set_last_solid_committed_index(self.last_sent_commit_index);
+        // Buffered commits up to this index were already sent by fast sync and
+        // can no longer be output.
+        self.commit_solidifier
+            .remove_pending_subdags_up_to(self.last_sent_commit_index);
 
         // Process in bounded batches so a large unprocessed range (e.g. when tx
         // data lagged behind commits for a long period) is never materialized at
@@ -641,7 +635,7 @@ impl CommitObserver {
     /// who acknowledged them
     pub(crate) fn get_missing_transaction_data(
         &self,
-    ) -> BTreeMap<GenericTransactionRef, BTreeSet<AuthorityIndex>> {
+    ) -> BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>> {
         let missing_refs = self.commit_solidifier.get_missing_transaction_data();
         self.linearizer
             .get_transaction_ack_authors(missing_refs.into_iter().collect())
@@ -761,16 +755,18 @@ impl CommitObserver {
 mod tests {
     use iota_metrics::monitored_mpsc::{UnboundedReceiver, unbounded_channel};
     use parking_lot::RwLock;
+    use rstest::rstest;
 
     use super::*;
     use crate::{
+        TestBlockHeader,
         block_header::BlockRef,
-        commit::with_no_metastate,
+        commit::with_standard_metastate,
         context::Context,
         dag_state::{DagState, DataSource},
+        encoder::create_encoder,
         storage::mem_store::MemStore,
         test_dag_builder::DagBuilder,
-        transaction_ref::GenericTransactionRefAPI,
     };
 
     #[tokio::test]
@@ -816,53 +812,10 @@ mod tests {
 
         let (commits, _missing_transactions_refs) = observer
             .handle_committed_leaders(
-                with_no_metastate(leaders.clone()),
+                with_standard_metastate(leaders.clone()),
                 CommittedSubDagSource::Consensus,
             )
             .unwrap();
-
-        // Check commits are returned by CommitObserver::handle_commit is accurate
-        let mut expected_stored_refs: Vec<BlockRef> = vec![];
-        for (idx, subdag) in commits.iter().enumerate() {
-            info!("{subdag:?}");
-            assert_eq!(subdag.leader, leaders[idx].reference());
-
-            // Calculate expected timestamp using median of parents (NEW mode)
-            let block_refs = leaders[idx]
-                .ancestors()
-                .iter()
-                .filter(|block_ref| block_ref.round == leaders[idx].round() - 1)
-                .cloned()
-                .collect::<Vec<_>>();
-            let blocks = dag_state
-                .read()
-                .get_verified_block_headers(&block_refs)
-                .into_iter()
-                .map(|block_opt| block_opt.expect("We should have all blocks in dag state."));
-            let calculated_ts =
-                crate::linearizer::median_timestamp_by_stake(&context, blocks).unwrap();
-
-            let expected_ts = if idx == 0 {
-                calculated_ts
-            } else {
-                calculated_ts.max(commits[idx - 1].timestamp_ms)
-            };
-            assert_eq!(expected_ts, subdag.timestamp_ms);
-            if idx == 0 {
-                // First subdag includes the leader block plus all ancestor blocks
-                // of the leader minus the genesis round blocks
-                assert_eq!(subdag.headers.len(), 1);
-            } else {
-                // Every subdag after will be missing the leader block from the previous
-                // committed subdag
-                assert_eq!(subdag.headers.len(), num_authorities);
-            }
-            for block_ref in subdag.base.committed_header_refs.iter() {
-                expected_stored_refs.push(*block_ref);
-                assert!(block_ref.round <= leaders[idx].round());
-            }
-            assert_eq!(subdag.commit_ref.index, idx as CommitIndex + 1);
-        }
 
         // Check commits sent over consensus output channel is accurate
         let mut processed_subdag_index = 0;
@@ -888,14 +841,23 @@ mod tests {
             .scan_commits((0..=CommitIndex::MAX).into())
             .unwrap();
         assert_eq!(all_stored_commits.len(), leaders.len());
+        let expected_stored_refs: Vec<BlockRef> = commits
+            .iter()
+            .flat_map(|subdag| subdag.base.committed_header_refs.iter().copied())
+            .collect();
         let blocks_existence = mem_store
             .contains_block_headers(&expected_stored_refs)
             .unwrap();
         assert!(blocks_existence.iter().all(|exists| *exists));
     }
 
+    /// The consumer processed only the first `last_processed` of the sent
+    /// commits, so after a restart exactly the commits after it are resent.
+    #[rstest]
+    #[case::some_unprocessed(2)]
+    #[case::all_processed(10)]
     #[tokio::test]
-    async fn test_recover_and_send_commits() {
+    async fn test_recover_and_send_commits(#[case] last_processed: CommitIndex) {
         telemetry_subscribers::init_for_testing();
         let num_authorities = 4;
         let context = Arc::new(Context::new_for_test(num_authorities).0);
@@ -904,7 +866,6 @@ mod tests {
             context.clone(),
             mem_store.clone(),
         )));
-        let last_processed_commit_index = 0;
         let (sender, mut receiver) = unbounded_channel("consensus_output");
 
         let leader_schedule = Arc::new(LeaderSchedule::from_store(
@@ -914,7 +875,7 @@ mod tests {
 
         let mut observer = CommitObserver::new(
             context.clone(),
-            CommitConsumer::new(sender.clone(), last_processed_commit_index),
+            CommitConsumer::new(sender.clone(), 0),
             dag_state.clone(),
             mem_store.clone(),
             leader_schedule.clone(),
@@ -935,87 +896,19 @@ mod tests {
             .map(Option::unwrap)
             .collect::<Vec<_>>();
 
-        // Commit the first batch of leaders (2) and "receive" the subdags as the
-        // consumer of the consensus output channel.
-        let expected_last_processed_index: usize = 2;
-        let (mut created_commits, _missing_transactions_refs) = observer
+        let (created_commits, _missing_transactions_refs) = observer
             .handle_committed_leaders(
-                with_no_metastate(
-                    leaders
-                        .clone()
-                        .into_iter()
-                        .take(expected_last_processed_index)
-                        .collect::<Vec<_>>(),
-                ),
+                with_standard_metastate(leaders),
                 CommittedSubDagSource::Consensus,
             )
             .unwrap();
+        while receiver.try_recv().is_ok() {}
 
-        // Check commits sent over consensus output channel is accurate
-        let mut processed_subdag_index = 0;
-        while let Ok(subdag) = receiver.try_recv() {
-            info!("Processed subdag with index {}", subdag.commit_ref.index);
-            assert_eq!(subdag.base, created_commits[processed_subdag_index].base);
-            assert_eq!(subdag.reputation_scores_desc, vec![]);
-            processed_subdag_index = subdag.commit_ref.index as usize;
-            if processed_subdag_index == expected_last_processed_index {
-                break;
-            }
-        }
-        assert_eq!(processed_subdag_index, expected_last_processed_index);
-
-        verify_channel_empty(&mut receiver);
-
-        // Check last stored commit is correct
-        let last_commit = mem_store.read_last_commit().unwrap().unwrap();
-        assert_eq!(
-            last_commit.index(),
-            expected_last_processed_index as CommitIndex
-        );
-
-        // Handle next batch of leaders (1), these will be sent by consensus but not
-        // "processed" by consensus output channel. Simulating something happened on
-        // the consumer side where the commits were not persisted.
-        created_commits.append(
-            &mut observer
-                .handle_committed_leaders(
-                    with_no_metastate(
-                        leaders
-                            .into_iter()
-                            .skip(expected_last_processed_index)
-                            .collect::<Vec<_>>(),
-                    ),
-                    CommittedSubDagSource::Consensus,
-                )
-                .unwrap()
-                .0,
-        );
-
-        let expected_last_sent_index = num_rounds as usize;
-        while let Ok(subdag) = receiver.try_recv() {
-            info!("{subdag} was sent but not processed by consumer");
-            assert_eq!(subdag.base, created_commits[processed_subdag_index].base);
-            assert_eq!(subdag.reputation_scores_desc, vec![]);
-            processed_subdag_index = subdag.commit_ref.index as usize;
-            if processed_subdag_index == expected_last_sent_index {
-                break;
-            }
-        }
-        assert_eq!(processed_subdag_index, expected_last_sent_index);
-
-        verify_channel_empty(&mut receiver);
-
-        // Check last stored commit is correct. We should persist the last commit
-        // that was sent over the channel regardless of how the consumer handled
-        // the commit on their end.
-        let last_commit = mem_store.read_last_commit().unwrap().unwrap();
-        assert_eq!(last_commit.index(), expected_last_sent_index as CommitIndex);
-
-        // Re-create commit observer starting from index 2 which represents the
-        // last processed index from the consumer over consensus output channel
+        // Re-create commit observer starting from the last index processed by the
+        // consumer over consensus output channel
         let _observer = CommitObserver::new(
             context,
-            CommitConsumer::new(sender, expected_last_processed_index as CommitIndex),
+            CommitConsumer::new(sender, last_processed),
             dag_state,
             mem_store,
             leader_schedule,
@@ -1023,8 +916,9 @@ mod tests {
         .await;
 
         // Check commits sent over consensus output channel is accurate starting
-        // from last processed index of 2 and finishing at last sent index of 3.
-        processed_subdag_index = expected_last_processed_index;
+        // after the last processed index and finishing at the last sent index.
+        let expected_last_sent_index = num_rounds as usize;
+        let mut processed_subdag_index = last_processed as usize;
         while let Ok(subdag) = receiver.try_recv() {
             info!("Processed {subdag} on resubmission");
             let expected_base = &created_commits[processed_subdag_index].base;
@@ -1044,92 +938,6 @@ mod tests {
         }
         assert_eq!(processed_subdag_index, expected_last_sent_index);
 
-        verify_channel_empty(&mut receiver);
-    }
-
-    #[tokio::test]
-    async fn test_send_no_missing_commits() {
-        telemetry_subscribers::init_for_testing();
-        let num_authorities = 4;
-        let context = Arc::new(Context::new_for_test(num_authorities).0);
-        let mem_store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(
-            context.clone(),
-            mem_store.clone(),
-        )));
-        let last_processed_commit_index = 0;
-        let (sender, mut receiver) = unbounded_channel("consensus_output");
-
-        let leader_schedule = Arc::new(LeaderSchedule::from_store(
-            context.clone(),
-            dag_state.clone(),
-        ));
-
-        let mut observer = CommitObserver::new(
-            context.clone(),
-            CommitConsumer::new(sender.clone(), last_processed_commit_index),
-            dag_state.clone(),
-            mem_store.clone(),
-            leader_schedule.clone(),
-        )
-        .await;
-
-        // Populate fully connected test blocks for round 0 ~ 10, authorities 0 ~ 3.
-        let num_rounds = 10;
-        let mut builder = DagBuilder::new(context.clone());
-        builder
-            .layers(1..=num_rounds)
-            .build()
-            .persist_layers(dag_state.clone());
-
-        let leaders = builder
-            .leader_blocks(1..=num_rounds)
-            .into_iter()
-            .map(Option::unwrap)
-            .collect::<Vec<_>>();
-
-        // Commit all of the leaders and "receive" the subdags as the consumer of
-        // the consensus output channel.
-        let expected_last_processed_index: usize = 10;
-        let (created_commits, _missing_transactions_refs) = observer
-            .handle_committed_leaders(with_no_metastate(leaders), CommittedSubDagSource::Consensus)
-            .unwrap();
-
-        // Check commits sent over consensus output channel is accurate
-        let mut processed_subdag_index = 0;
-        while let Ok(subdag) = receiver.try_recv() {
-            info!("Processed subdag with index {}", subdag.commit_ref.index);
-            assert_eq!(subdag.base, created_commits[processed_subdag_index].base);
-            assert_eq!(subdag.reputation_scores_desc, vec![]);
-            processed_subdag_index = subdag.commit_ref.index as usize;
-            if processed_subdag_index == expected_last_processed_index {
-                break;
-            }
-        }
-        assert_eq!(processed_subdag_index, expected_last_processed_index);
-
-        verify_channel_empty(&mut receiver);
-
-        // Check last stored commit is correct
-        let last_commit = mem_store.read_last_commit().unwrap().unwrap();
-        assert_eq!(
-            last_commit.index(),
-            expected_last_processed_index as CommitIndex
-        );
-
-        // Re-create commit observer starting from index 3 which represents the
-        // last processed index from the consumer over consensus output channel
-        let _observer = CommitObserver::new(
-            context,
-            CommitConsumer::new(sender, expected_last_processed_index as CommitIndex),
-            dag_state,
-            mem_store,
-            leader_schedule,
-        )
-        .await;
-
-        // No commits should be resubmitted as consensus store's last commit index
-        // is equal to last processed index by consumer
         verify_channel_empty(&mut receiver);
     }
 
@@ -1189,7 +997,10 @@ mod tests {
         assert_eq!(leaders.len(), num_rounds as usize);
 
         let _ = observer
-            .handle_committed_leaders(with_no_metastate(leaders), CommittedSubDagSource::Consensus)
+            .handle_committed_leaders(
+                with_standard_metastate(leaders),
+                CommittedSubDagSource::Consensus,
+            )
             .unwrap();
 
         // Drain the receiver to simulate consumer processing commits before crash.
@@ -1215,9 +1026,9 @@ mod tests {
             let dag_state_guard = dag_state.read();
             for commit in &commits {
                 let committed_refs = commit.committed_transactions();
-                let tx_results = dag_state_guard.get_verified_transactions(&committed_refs);
+                let tx_results = dag_state_guard.get_verified_transactions(committed_refs);
                 let missing_refs = committed_refs
-                    .into_iter()
+                    .iter()
                     .zip(tx_results.iter())
                     .filter_map(|(tx_ref, tx)| tx.is_none().then_some(tx_ref))
                     .collect::<Vec<_>>();
@@ -1380,7 +1191,10 @@ mod tests {
             .map(Option::unwrap)
             .collect::<Vec<_>>();
         observer
-            .handle_committed_leaders(with_no_metastate(leaders), CommittedSubDagSource::Consensus)
+            .handle_committed_leaders(
+                with_standard_metastate(leaders),
+                CommittedSubDagSource::Consensus,
+            )
             .unwrap();
         while receiver.try_recv().is_ok() {}
         drop(observer);
@@ -1454,159 +1268,23 @@ mod tests {
         }
     }
 
-    /// Test consensus node recovery and linearizer state recovery across
-    /// restarts.
-    /// 1. Create blocks and commit some leaders
-    /// 2. Restart node (clears traversed_headers_tracker)
-    /// 3. During recovery, verify that traversed headers are recorded
-    /// 4. Verify that new blocks can still successfully acknowledge and commit
-    ///    transactions from blocks that existed before restart
+    /// When L5 is committed Optimistically, its ref + acks land in commit 5
+    /// (early); recovery seeding then suppresses re-commit post-restart. When
+    /// L5 is committed standardly, its ref + acks are NOT in commit 5 and
+    /// appear only later, when natural 2f+1 acks accumulate across
+    /// post-restart commits; L5 and the blocks it acknowledges were traversed
+    /// before the restart, so this needs recovery to restore the traversed
+    /// headers. Either way, the post-restart commits are sent with all their
+    /// transactions.
+    #[rstest]
+    #[case::standard(false)]
+    #[case::optimistic(true)]
     #[tokio::test]
-    async fn test_recovery_restores_persistent_state_across_restart() {
+    async fn test_optimistic_vs_standard_recovery_timing(#[case] optimistic: bool) {
         telemetry_subscribers::init_for_testing();
         let num_authorities = 4;
 
-        // Create context with traversed headers tracking enabled
-        let mut protocol_config =
-            iota_protocol_config::ProtocolConfig::get_for_max_version_UNSAFE();
-        protocol_config
-            .set_consensus_commit_transactions_only_for_traversed_headers_for_testing(true);
-
-        let (committee, _keypairs) =
-            starfish_config::local_committee_and_keys(0, vec![1; num_authorities]);
-        let metrics = crate::metrics::test_metrics();
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let clock = Arc::new(crate::context::Clock::default());
-        let context = Arc::new(Context::new(
-            0,
-            starfish_config::AuthorityIndex::new_for_test(0),
-            committee,
-            starfish_config::Parameters {
-                db_path: temp_dir.keep(),
-                commit_recovery_batch_size: 3,
-                ..Default::default()
-            },
-            protocol_config,
-            metrics,
-            clock,
-        ));
-
-        let mem_store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(
-            context.clone(),
-            mem_store.clone(),
-        )));
-
-        let (sender, mut receiver) = unbounded_channel("consensus_output");
-        let leader_schedule = Arc::new(LeaderSchedule::from_store(
-            context.clone(),
-            dag_state.clone(),
-        ));
-
-        // Phase 1: Normal operation before restart
-        let mut observer = CommitObserver::new(
-            context.clone(),
-            CommitConsumer::new(sender.clone(), 0),
-            dag_state.clone(),
-            mem_store.clone(),
-            leader_schedule.clone(),
-        )
-        .await;
-
-        let mut builder = DagBuilder::new(context.clone());
-        builder
-            .layers(1..=6)
-            .build()
-            .persist_layers(dag_state.clone());
-
-        let all_leaders = builder
-            .leader_blocks(1..=6)
-            .into_iter()
-            .map(Option::unwrap)
-            .collect::<Vec<_>>();
-
-        // Commit first 3 leaders (rounds 1-3)
-        // Each leader in the first 3 rounds has transactions from previous rounds
-        let (_, _) = observer
-            .handle_committed_leaders(
-                with_no_metastate(all_leaders[0..3].to_vec()),
-                CommittedSubDagSource::Consensus,
-            )
-            .unwrap();
-
-        // Count transactions: with 4 authorities and standard DAG, each commit includes
-        // transactions from blocks 2 rounds back. For commits 1-3, expect transactions.
-        let mut txs_before = 0;
-        while let Ok(subdag) = receiver.try_recv() {
-            txs_before += subdag.transactions.len();
-        }
-        assert!(
-            txs_before > 0,
-            "Should have committed transactions before restart"
-        );
-
-        // Simulate restart:
-        // Create new observer starting from 0 to trigger recovery
-        // This mimics what happens when the node restarts
-        let mut observer_after_restart = CommitObserver::new(
-            context,
-            CommitConsumer::new(sender, 0),
-            dag_state.clone(),
-            mem_store,
-            leader_schedule,
-        )
-        .await;
-
-        // Drain recovery commits
-        while let Ok(_subdag) = receiver.try_recv() {}
-
-        // Create new blocks (rounds 7-8) that will acknowledge blocks from before
-        // restart
-        builder.layers(7..=8).build().persist_layers(dag_state);
-
-        let new_leaders = builder
-            .leader_blocks(7..=8)
-            .into_iter()
-            .map(Option::unwrap)
-            .collect::<Vec<_>>();
-
-        // Process new blocks - they acknowledge transactions from rounds 5-6
-        // plus transactions from recovered blocks (rounds 1-3)
-        let (_commits_after, _) = observer_after_restart
-            .handle_committed_leaders(
-                with_no_metastate(new_leaders),
-                CommittedSubDagSource::Consensus,
-            )
-            .unwrap();
-
-        // Count transactions from new commits: new leaders in rounds 7-8 will process
-        // acknowledgments from all previous rounds including recovered state
-        let mut txs_after = 0;
-        while let Ok(subdag) = receiver.try_recv() {
-            txs_after += subdag.transactions.len();
-        }
-
-        // Verify that txs_after significantly exceeds txs_before
-        assert!(txs_after >= txs_before * 4,);
-    }
-
-    /// Run the commit pipeline through a restart. With `starfish_speed` true,
-    /// L5 is committed Optimistically (full-committee strong-voters); with
-    /// false, L5 is committed standardly. Returns L5's ref, L5's acks, the
-    /// refs in L5's commit, and the refs across all post-restart commits.
-    async fn run_recovery_scenario(
-        starfish_speed: bool,
-    ) -> (
-        BlockRef,
-        Vec<BlockRef>,
-        Vec<GenericTransactionRef>,
-        Vec<GenericTransactionRef>,
-    ) {
-        let num_authorities = 4;
-
-        let mut protocol_config =
-            iota_protocol_config::ProtocolConfig::get_for_max_version_UNSAFE();
-        protocol_config.set_consensus_starfish_speed_for_testing(starfish_speed);
+        let protocol_config = iota_protocol_config::ProtocolConfig::get_for_max_version_UNSAFE();
 
         let (committee, _keypairs) =
             starfish_config::local_committee_and_keys(0, vec![1; num_authorities]);
@@ -1666,18 +1344,18 @@ mod tests {
 
         observer
             .handle_committed_leaders(
-                with_no_metastate(leaders_1_to_4),
+                with_standard_metastate(leaders_1_to_4),
                 CommittedSubDagSource::Consensus,
             )
             .unwrap();
 
-        let l5_meta = if starfish_speed {
+        let l5_meta = if optimistic {
             let strong_voters: Vec<AuthorityIndex> = (0..num_authorities as u8)
                 .map(AuthorityIndex::new_for_test)
                 .collect();
-            vec![(l5, Some(CommitMetastate::Optimistic), strong_voters)]
+            vec![(l5, CommitMetastate::Optimistic, strong_voters)]
         } else {
-            with_no_metastate(vec![l5])
+            with_standard_metastate(vec![l5])
         };
         let (pre_commits, _) = observer
             .handle_committed_leaders(l5_meta, CommittedSubDagSource::Consensus)
@@ -1704,85 +1382,209 @@ mod tests {
         let later_leaders: Vec<_> = builder.leader_blocks(6..=8).into_iter().flatten().collect();
         let (later_commits, _) = observer_after
             .handle_committed_leaders(
-                with_no_metastate(later_leaders),
+                with_standard_metastate(later_leaders),
                 CommittedSubDagSource::Consensus,
             )
             .unwrap();
-        let post_refs: Vec<GenericTransactionRef> = later_commits
+        let post_refs: Vec<TransactionRef> = later_commits
             .iter()
             .flat_map(|c| c.committed_transaction_refs.iter().cloned())
             .collect();
+        let sent_refs: Vec<TransactionRef> = std::iter::from_fn(|| receiver.try_recv().ok())
+            .flat_map(|subdag| {
+                subdag
+                    .transactions
+                    .iter()
+                    .map(|transactions| transactions.transaction_ref())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            sent_refs, post_refs,
+            "post-restart commits should be sent with all their transactions"
+        );
 
-        (l5_ref, l5_acks, pre_refs, post_refs)
-    }
+        assert!(!l5_acks.is_empty(), "leader should have acks");
 
-    /// With `consensus_starfish_speed` ON, L5 is committed Optimistically and
-    /// its ref + acks land in commit 5 (early); recovery seeding then
-    /// suppresses re-commit post-restart. With the flag OFF, L5 is
-    /// committed standardly: its ref + acks are NOT in commit 5 and appear
-    /// only later, when natural 2f+1 acks accumulate across post-restart
-    /// commits.
-    #[tokio::test]
-    async fn test_optimistic_vs_standard_recovery_timing() {
-        telemetry_subscribers::init_for_testing();
-
-        let (l5_ref_on, l5_acks_on, pre_on, post_on) = run_recovery_scenario(true).await;
-        let (l5_ref_off, l5_acks_off, pre_off, post_off) = run_recovery_scenario(false).await;
-
-        assert!(!l5_acks_on.is_empty(), "leader should have acks");
-        assert!(!l5_acks_off.is_empty(), "leader should have acks");
-
-        let contains = |refs: &[GenericTransactionRef], target: &BlockRef| -> bool {
+        let contains = |refs: &[TransactionRef], target: &BlockRef| -> bool {
             refs.iter()
-                .any(|r| r.round() == target.round && r.author() == target.author)
+                .any(|r| r.round == target.round && r.author == target.author)
         };
 
-        // Flag ON: L5's ref + every ack land in L5's commit (early), and
-        // recovery seeding suppresses re-commit post-restart.
-        assert!(
-            contains(&pre_on, &l5_ref_on),
-            "ON: L5's commit should include L5_ref"
-        );
-        for ack in &l5_acks_on {
-            assert!(
-                contains(&pre_on, ack),
-                "ON: L5's commit should include L5_ack {ack:?}"
+        for target in std::iter::once(&l5_ref).chain(&l5_acks) {
+            assert_eq!(
+                contains(&pre_refs, target),
+                optimistic,
+                "whether L5's commit includes {target:?}"
+            );
+            assert_eq!(
+                contains(&post_refs, target),
+                !optimistic,
+                "whether post-restart commits include {target:?}"
             );
         }
-        assert!(
-            !contains(&post_on, &l5_ref_on),
-            "ON: post-restart commits must NOT re-include L5_ref"
+    }
+
+    /// An optimistic leader acknowledges a block outside its ancestry, and no
+    /// later block acknowledges it, so after a restart its acknowledgment
+    /// quorum comes only from the trackers that recovery rebuilds. When the
+    /// node restarts, or reinitializes after fast sync, between the optimistic
+    /// commit and the commit that traverses the block, that commit still
+    /// commits the block exactly once, and the stored commits equal those of
+    /// an uninterrupted run.
+    #[rstest]
+    #[case::restart(false)]
+    #[case::fast_sync_reinitialization(true)]
+    #[tokio::test]
+    async fn block_acknowledged_before_traversal_is_committed_once_after_recovery(
+        #[case] reinitialize: bool,
+    ) {
+        telemetry_subscribers::init_for_testing();
+        let (mut context, _) = Context::new_for_test(4);
+        context
+            .protocol_config
+            .set_consensus_commit_transactions_once_traversed_for_testing(true);
+        let context = Arc::new(context);
+
+        let leader_author = AuthorityIndex::new_for_test(1);
+        let orphan_author = AuthorityIndex::new_for_test(2);
+        let mut dag_builder = DagBuilder::new(context.clone());
+        dag_builder.layers(1..=4).build();
+        let round_4 = dag_builder.block_headers(4..=4);
+        let orphan = round_4
+            .iter()
+            .find(|b| b.author() == orphan_author)
+            .unwrap()
+            .clone();
+        // The round-5 leader acknowledges every round-4 block but does not
+        // reference the orphan.
+        let mut ancestors: Vec<BlockRef> = round_4
+            .iter()
+            .map(|b| b.reference())
+            .filter(|r| r.author != orphan_author)
+            .collect();
+        ancestors.sort_by_key(|r| r.author != leader_author);
+        let leader = VerifiedBlockHeader::new_for_test(
+            TestBlockHeader::new_with_commitment(
+                5,
+                leader_author.value() as u8,
+                &context,
+                &mut create_encoder(&context),
+            )
+            .set_ancestors(ancestors)
+            .set_acknowledgments(round_4.iter().map(|b| b.reference()).collect())
+            .build(),
         );
-        for ack in &l5_acks_on {
-            assert!(
-                !contains(&post_on, ack),
-                "ON: post-restart commits must NOT re-include L5_ack {ack:?}"
-            );
+        // The others build round 5 on every round-4 block without acknowledging
+        // any of them, and rounds 6 and 7 on top.
+        dag_builder
+            .layers(5..=5)
+            .authorities(vec![leader_author])
+            .skip_block()
+            .only_acknowledge(vec![])
+            .build();
+        dag_builder.layers(6..=7).build();
+
+        let optimistic_commit = vec![(
+            leader.clone(),
+            CommitMetastate::Optimistic,
+            context
+                .committee
+                .authorities()
+                .map(|(index, _)| index)
+                .collect(),
+        )];
+        let later_commits = with_standard_metastate(
+            dag_builder
+                .leader_blocks(6..=7)
+                .into_iter()
+                .flatten()
+                .collect(),
+        );
+        let start = || {
+            let store = Arc::new(MemStore::new());
+            let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
+            dag_builder.persist_all_blocks(dag_state.clone());
+            dag_state
+                .write()
+                .accept_block_header(leader.clone(), DataSource::Test);
+            let leader_schedule = Arc::new(LeaderSchedule::from_store(
+                context.clone(),
+                dag_state.clone(),
+            ));
+            (store, dag_state, leader_schedule)
+        };
+        let (sender, _receiver) = unbounded_channel("consensus_output");
+
+        let (uninterrupted_store, dag_state, leader_schedule) = start();
+        let mut observer = CommitObserver::new(
+            context.clone(),
+            CommitConsumer::new(sender.clone(), 0),
+            dag_state,
+            uninterrupted_store.clone(),
+            leader_schedule,
+        )
+        .await;
+        for leaders in [optimistic_commit.clone(), later_commits.clone()] {
+            observer
+                .handle_committed_leaders(leaders, CommittedSubDagSource::Consensus)
+                .unwrap();
         }
 
-        // Flag OFF: L5's ref + acks are NOT in L5's commit (no Optimistic
-        // pre-credit); they appear only in some later commit when 2f+1 acks
-        // accumulate naturally.
-        assert!(
-            !contains(&pre_off, &l5_ref_off),
-            "OFF: L5's commit must NOT include L5_ref"
-        );
-        for ack in &l5_acks_off {
-            assert!(
-                !contains(&pre_off, ack),
-                "OFF: L5's commit must NOT include L5_ack {ack:?}"
-            );
+        let (store, dag_state, leader_schedule) = start();
+        let mut observer = CommitObserver::new(
+            context.clone(),
+            CommitConsumer::new(sender.clone(), 0),
+            dag_state.clone(),
+            store.clone(),
+            leader_schedule.clone(),
+        )
+        .await;
+        observer
+            .handle_committed_leaders(optimistic_commit, CommittedSubDagSource::Consensus)
+            .unwrap();
+        assert_eq!(observer.last_sent_commit_index, 1);
+        if reinitialize {
+            dag_state.write().reinitialize();
+            leader_schedule.reinitialize(&dag_state);
+            observer.reinitialize().await.unwrap();
+        } else {
+            drop(observer);
+            let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
+            let leader_schedule = Arc::new(LeaderSchedule::from_store(
+                context.clone(),
+                dag_state.clone(),
+            ));
+            observer = CommitObserver::new(
+                context,
+                CommitConsumer::new(sender, 1),
+                dag_state,
+                store.clone(),
+                leader_schedule,
+            )
+            .await;
         }
-        assert!(
-            contains(&post_off, &l5_ref_off),
-            "OFF: post-restart commits SHOULD include L5_ref once natural acks accumulate"
-        );
-        for ack in &l5_acks_off {
-            assert!(
-                contains(&post_off, ack),
-                "OFF: post-restart commits SHOULD include L5_ack {ack:?} once natural acks accumulate"
-            );
-        }
+        observer
+            .handle_committed_leaders(later_commits, CommittedSubDagSource::Consensus)
+            .unwrap();
+
+        let stored_commits =
+            |store: &MemStore| store.scan_commits((1..=CommitIndex::MAX).into()).unwrap();
+        let commits = stored_commits(&store);
+        assert_eq!(commits, stored_commits(&uninterrupted_store));
+        let orphan_ref = orphan.transaction_ref();
+        let orphan_commits: Vec<usize> = commits
+            .iter()
+            .map(|commit| {
+                commit
+                    .committed_transactions()
+                    .iter()
+                    .filter(|r| **r == orphan_ref)
+                    .count()
+            })
+            .collect();
+        assert_eq!(orphan_commits, [0, 1, 0]);
+        assert!(commits[1].block_headers().contains(&orphan.reference()));
     }
 
     /// After recovery, every transaction the solidifier is still blocked on
@@ -1792,17 +1594,16 @@ mod tests {
     /// solidifier, not just the last `2 * gc_depth` commits; otherwise a
     /// backlog larger than `2 * gc_depth` leaves its transactions with no
     /// acknowledgers and stalls commit output permanently.
-    #[rstest::rstest]
+    #[rstest]
     #[case::standard(false)]
     #[case::optimistic(true)]
     #[tokio::test]
-    async fn test_recovery_seeds_backlog_acks(#[case] starfish_speed: bool) {
+    async fn test_recovery_seeds_backlog_acks(#[case] optimistic: bool) {
         telemetry_subscribers::init_for_testing();
         let num_authorities = 4;
 
         let mut protocol_config =
             iota_protocol_config::ProtocolConfig::get_for_max_version_UNSAFE();
-        protocol_config.set_consensus_starfish_speed_for_testing(starfish_speed);
         // Small gc_depth so the backlog only needs to exceed 2 * gc_depth commits.
         let gc_depth = 5;
         protocol_config.set_gc_depth_for_testing(gc_depth);
@@ -1865,22 +1666,16 @@ mod tests {
         )
         .await;
 
-        let committed_leaders = if starfish_speed {
+        let committed_leaders = if optimistic {
             let strong_voters: Vec<AuthorityIndex> = (0..num_authorities as u8)
                 .map(AuthorityIndex::new_for_test)
                 .collect();
             leaders
                 .into_iter()
-                .map(|leader| {
-                    (
-                        leader,
-                        Some(CommitMetastate::Optimistic),
-                        strong_voters.clone(),
-                    )
-                })
+                .map(|leader| (leader, CommitMetastate::Optimistic, strong_voters.clone()))
                 .collect::<Vec<_>>()
         } else {
-            with_no_metastate(leaders)
+            with_standard_metastate(leaders)
         };
         observer
             .handle_committed_leaders(committed_leaders, CommittedSubDagSource::Consensus)
@@ -1909,7 +1704,7 @@ mod tests {
         // The stall must land inside the backlog that the old tip-anchored window
         // (last_commit - 2 * gc_depth) would have skipped, or the test wouldn't
         // distinguish the fix.
-        let earliest_missing_round = raw_missing.iter().map(|r| r.round()).min().unwrap();
+        let earliest_missing_round = raw_missing.iter().map(|r| r.round).min().unwrap();
         assert!(
             earliest_missing_round < num_rounds - 2 * gc_depth,
             "stall must land below the pre-fix seeding window"

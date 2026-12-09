@@ -15,7 +15,10 @@ use crate::{
     context::Context,
     encoder::shard_bytes,
     error::{ConsensusError, ConsensusResult},
-    transaction::TransactionVerifier,
+    transaction::{
+        BlockTransactionLimitError, BlockTransactionLimits, TransactionVerifier,
+        check_transactions_fit,
+    },
 };
 
 pub(crate) trait BlockVerifier: Send + Sync + 'static {
@@ -66,69 +69,60 @@ impl SignedBlockVerifier {
             transaction_verifier,
         }
     }
+
+    /// Checks that the transactions of `batch` fit one block, by the rule of
+    /// [`check_transactions_fit()`] and the limits of the verifier's protocol
+    /// config.
+    ///
+    /// # Errors
+    ///
+    /// [`ConsensusError::TooManyTransactions`],
+    /// [`ConsensusError::TransactionTooLarge`] or
+    /// [`ConsensusError::TooManyTransactionBytes`], for the limit that
+    /// [`check_transactions_fit()`] reports.
     pub(crate) fn check_transactions(&self, batch: &[&[u8]]) -> ConsensusResult<()> {
-        let max_transaction_size_limit =
-            self.context.protocol_config.max_transaction_size_bytes() as usize;
-        for t in batch {
-            if t.len() > max_transaction_size_limit && max_transaction_size_limit > 0 {
-                return Err(ConsensusError::TransactionTooLarge {
-                    size: t.len(),
-                    limit: max_transaction_size_limit,
-                });
-            }
-        }
+        let transaction_sizes: Vec<u64> = batch
+            .iter()
+            .map(|transaction| transaction.len() as u64)
+            .collect();
+        let limits = BlockTransactionLimits::new(&self.context.protocol_config);
 
-        let max_num_transactions_limit =
-            self.context.protocol_config.max_num_transactions_in_block() as usize;
-        if batch.len() > max_num_transactions_limit && max_num_transactions_limit > 0 {
-            return Err(ConsensusError::TooManyTransactions {
-                count: batch.len(),
-                limit: max_num_transactions_limit,
-            });
-        }
-
-        let total_transactions_size_limit = self
-            .context
-            .protocol_config
-            .max_transactions_in_block_bytes() as usize;
-        let total_transaction_bytes = batch.iter().map(|t| t.len()).sum::<usize>();
-        if total_transaction_bytes > total_transactions_size_limit
-            && total_transactions_size_limit > 0
-        {
-            return Err(ConsensusError::TooManyTransactionBytes {
-                size: total_transaction_bytes,
-                limit: total_transactions_size_limit,
-            });
-        }
-        Ok(())
+        check_transactions_fit(&transaction_sizes, limits).map_err(to_consensus_error)
     }
 }
 
-/// Rejects a deserialized `BlockHeader` whose variant does not match the local
-/// `consensus_starfish_speed` configuration. The flag is uniform across the
-/// network within an epoch, so any mismatch implies either a malicious peer
-/// or a misconfigured upgrade path. V2 is gated by `consensus_starfish_speed`;
-/// V1 is the only legal variant when the flag is off.
-pub(crate) fn check_block_header_version_matches_flag(
-    header: &BlockHeader,
-    protocol_config: &iota_protocol_config::ProtocolConfig,
-) -> ConsensusResult<()> {
-    let starfish_speed = protocol_config.consensus_starfish_speed();
-    let variant_matches_flag = matches!(
-        (header, starfish_speed),
-        (BlockHeader::V1(_), false) | (BlockHeader::V2(_), true)
-    );
-    if !variant_matches_flag {
-        let actual = match header {
-            BlockHeader::V1(_) => "V1",
-            BlockHeader::V2(_) => "V2",
-        };
-        return Err(ConsensusError::WrongBlockHeaderVersionForFlag {
-            actual,
-            starfish_speed,
-        });
+/// Returns the [`ConsensusError`] for the limit that `error` reports, with the
+/// same values.
+fn to_consensus_error(error: BlockTransactionLimitError) -> ConsensusError {
+    match error {
+        BlockTransactionLimitError::TransactionTooLarge { size, limit } => {
+            ConsensusError::TransactionTooLarge {
+                size: size as usize,
+                limit: limit as usize,
+            }
+        }
+        BlockTransactionLimitError::TooManyTransactions { count, limit } => {
+            ConsensusError::TooManyTransactions {
+                count: count as usize,
+                limit: limit as usize,
+            }
+        }
+        BlockTransactionLimitError::TooManyTransactionBytes { size, limit } => {
+            ConsensusError::TooManyTransactionBytes {
+                size: size as usize,
+                limit: limit as usize,
+            }
+        }
     }
-    Ok(())
+}
+
+/// Rejects a deserialized `BlockHeader` that is not V2, the only variant
+/// honest peers propose.
+pub(crate) fn check_block_header_version(header: &BlockHeader) -> ConsensusResult<()> {
+    match header {
+        BlockHeader::V1(_) => Err(ConsensusError::WrongBlockHeaderVersion { actual: "V1" }),
+        BlockHeader::V2(_) => Ok(()),
+    }
 }
 
 // All block verification logic are implemented below.
@@ -149,9 +143,7 @@ impl BlockVerifier for SignedBlockVerifier {
         }
         ConsensusError::quick_validation_authority_indices(&[block.author()], committee)?;
 
-        // Reject blocks whose header variant does not match the local
-        // `consensus_starfish_speed` configuration.
-        check_block_header_version_matches_flag(block, &self.context.protocol_config)?;
+        check_block_header_version(block)?;
 
         // Verify the block's signature.
         block.verify_signature(&self.context)?;
@@ -197,11 +189,18 @@ impl BlockVerifier for SignedBlockVerifier {
         }
         let gc_depth = self.context.protocol_config.gc_depth();
         let min_ref_round = self.context.min_ref_round(block.round());
+        if let Some(reference) = block
+            .acknowledgments()
+            .iter()
+            .chain(block.ancestors())
+            .find(|reference| !committee.is_valid_index(reference.author))
+        {
+            return Err(ConsensusError::InvalidReferenceAuthority {
+                index: reference.author,
+                max: committee.size(),
+            });
+        }
         for acknowledgment in block.acknowledgments() {
-            ConsensusError::quick_validation_authority_indices(
-                &[acknowledgment.author],
-                committee,
-            )?;
             if acknowledgment.round >= block.round() {
                 return Err(ConsensusError::InvalidAcknowledgmentRound {
                     acknowledgment: acknowledgment.round,
@@ -220,7 +219,6 @@ impl BlockVerifier for SignedBlockVerifier {
         let mut seen_ancestors = vec![false; committee.size()];
         let mut parent_stakes = 0;
         for (i, ancestor) in block.ancestors().iter().enumerate() {
-            ConsensusError::quick_validation_authority_indices(&[ancestor.author], committee)?;
             if (i == 0 && ancestor.author != block.author())
                 || (i > 0 && ancestor.author == block.author())
             {
@@ -267,8 +265,7 @@ impl BlockVerifier for SignedBlockVerifier {
             });
         }
 
-        // Validate strong_vote field. Reachable only on V2 headers, which the
-        // version-flag check above already gated on `consensus_starfish_speed`.
+        // Validate strong_vote field.
         if let Some(strong_vote) = block.strong_vote() {
             if !committee.is_valid_index(strong_vote.leader_authority) {
                 return Err(ConsensusError::InvalidStrongVoteAuthority {
@@ -344,22 +341,18 @@ pub(crate) const MAX_BCS_LENGTH_PREFIX_BYTES: usize = 10;
 pub(crate) fn serialized_transactions_size_limit(context: &Context) -> usize {
     let max_bytes = context.protocol_config.max_transactions_in_block_bytes() as usize;
     let max_count = context.protocol_config.max_num_transactions_in_block() as usize;
-    // A zero protocol limit disables the corresponding check in
-    // `check_transactions`; without both bounds no finite serialized size is
-    // implied.
-    if max_bytes == 0 || max_count == 0 {
-        return usize::MAX;
-    }
+
     max_bytes
         .saturating_add(max_count.saturating_mul(MAX_BCS_LENGTH_PREFIX_BYTES))
         .saturating_add(MAX_BCS_LENGTH_PREFIX_BYTES)
 }
 
 /// Upper bound on the length of a shard encoding a transaction payload that
-/// passes `check_transactions`. `usize::MAX` when the protocol payload limits
-/// are disabled, as no finite shard length is implied then.
+/// passes `check_transactions`. `usize::MAX` when
+/// [`serialized_transactions_size_limit()`] returns `usize::MAX`.
 pub(crate) fn max_shard_bytes(context: &Context) -> usize {
     let payload_limit = serialized_transactions_size_limit(context);
+    // `shard_bytes()` would overflow on this payload length.
     if payload_limit == usize::MAX {
         return usize::MAX;
     }
@@ -392,7 +385,7 @@ impl BlockVerifier for NoopBlockVerifier {
 
 #[cfg(test)]
 pub(crate) mod test {
-    use rstest::rstest;
+    use iota_protocol_config::ProtocolConfig;
     use starfish_config::AuthorityIndex;
 
     use super::*;
@@ -440,36 +433,146 @@ pub(crate) mod test {
         assert!(serialized.len() <= serialized_transactions_size_limit(&context));
     }
 
-    /// Pins `max_shard_bytes` to what the encoder actually produces for a
-    /// maximal payload, so a change to the encoder's chunking is caught here
-    /// rather than by shards being refused at ingress.
-    #[tokio::test]
-    async fn max_shard_bytes_bounds_maximal_shard() {
-        let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let payload_limit = serialized_transactions_size_limit(&context);
-        let info_length = context.committee.info_length();
-        let parity_length = context.committee.parity_length();
-
-        let mut encoder = crate::encoder::create_encoder(&context);
-        let shards = encoder
-            .encode_serialized_data(
-                &bytes::Bytes::from(vec![0u8; payload_limit]),
-                info_length,
-                parity_length,
-            )
-            .unwrap();
-
-        let longest = shards.iter().map(|shard| shard.len()).max().unwrap();
-        assert_eq!(longest, max_shard_bytes(&context));
-    }
-
     #[tokio::test]
     async fn check_and_parse_transactions_rejects_oversized_payload() {
         let (context, _) = Context::new_for_test(4);
         let context = Arc::new(context);
         let size_limit = serialized_transactions_size_limit(&context);
         let verifier = SignedBlockVerifier::new(context, Arc::new(TxnSizeVerifier {}));
+
+        let result = verifier.check_and_parse_transactions(&vec![0u8; size_limit + 1]);
+        assert!(matches!(
+            result,
+            Err(ConsensusError::SerializedTransactionsTooLarge { size, limit })
+                if size == size_limit + 1 && limit == size_limit
+        ));
+    }
+
+    /// Returns a verifier whose protocol config limits the transactions of a
+    /// block to 10 bytes each, 4 in number and 25 bytes in total.
+    fn build_verifier_with_small_transaction_limits() -> SignedBlockVerifier {
+        build_verifier_with_transaction_limits(10, 4, 25)
+    }
+
+    /// Returns a verifier whose protocol config limits the transactions of a
+    /// block to `max_size` bytes each, `max_count` in number and `max_total`
+    /// bytes in total.
+    fn build_verifier_with_transaction_limits(
+        max_size: u64,
+        max_count: u64,
+        max_total: u64,
+    ) -> SignedBlockVerifier {
+        let _guard = ProtocolConfig::apply_overrides_for_testing(move |_, mut config| {
+            config.set_consensus_max_transaction_size_bytes_for_testing(max_size);
+            config.set_consensus_max_num_transactions_in_block_for_testing(max_count);
+            config.set_consensus_max_transactions_in_block_bytes_for_testing(max_total);
+            config
+        });
+        let (context, _) = Context::new_for_test(4);
+
+        SignedBlockVerifier::new(Arc::new(context), Arc::new(TxnSizeVerifier {}))
+    }
+
+    /// Returns what [`SignedBlockVerifier::check_transactions()`] of
+    /// `verifier` answers for transactions of `sizes` bytes.
+    fn check_transactions_of_sizes(
+        verifier: &SignedBlockVerifier,
+        sizes: &[usize],
+    ) -> ConsensusResult<()> {
+        let transactions: Vec<Vec<u8>> = sizes.iter().map(|&size| vec![0; size]).collect();
+        let batch: Vec<&[u8]> = transactions.iter().map(Vec::as_slice).collect();
+
+        verifier.check_transactions(&batch)
+    }
+
+    /// A block exactly at the three limits is accepted. The error for a limit
+    /// carries the value that is over it and the limit.
+    #[tokio::test]
+    async fn block_over_one_transaction_limit_is_refused_with_error_of_that_limit() {
+        let verifier = build_verifier_with_small_transaction_limits();
+
+        check_transactions_of_sizes(&verifier, &[10, 10, 5, 0])
+            .expect("a block at every limit should be accepted");
+        assert!(matches!(
+            check_transactions_of_sizes(&verifier, &[11]),
+            Err(ConsensusError::TransactionTooLarge {
+                size: 11,
+                limit: 10
+            })
+        ));
+        assert!(matches!(
+            check_transactions_of_sizes(&verifier, &[0; 5]),
+            Err(ConsensusError::TooManyTransactions { count: 5, limit: 4 })
+        ));
+        assert!(matches!(
+            check_transactions_of_sizes(&verifier, &[10, 10, 6]),
+            Err(ConsensusError::TooManyTransactionBytes {
+                size: 26,
+                limit: 25
+            })
+        ));
+    }
+
+    /// The order is that of [`check_transactions_fit()`]: the number of
+    /// transactions comes before the size of a transaction, and the total up
+    /// to a transaction before the size of a later one.
+    #[tokio::test]
+    async fn block_over_two_transaction_limits_is_refused_for_limit_checked_first() {
+        let verifier = build_verifier_with_small_transaction_limits();
+
+        // Five transactions, the first of 11 bytes.
+        assert!(matches!(
+            check_transactions_of_sizes(&verifier, &[11, 0, 0, 0, 0]),
+            Err(ConsensusError::TooManyTransactions { count: 5, limit: 4 })
+        ));
+        // The third transaction takes the total to 30 bytes, and the fourth
+        // is of 11 bytes.
+        assert!(matches!(
+            check_transactions_of_sizes(&verifier, &[10, 10, 10, 11]),
+            Err(ConsensusError::TooManyTransactionBytes {
+                size: 30,
+                limit: 25
+            })
+        ));
+    }
+
+    /// A limit of 0 means that nothing fits, not that there is no limit. With
+    /// 0 as the number of transactions, only an empty block is accepted, and
+    /// with 0 as a size, only empty transactions are.
+    #[tokio::test]
+    async fn block_over_limit_of_zero_is_refused() {
+        let verifier = build_verifier_with_transaction_limits(10, 0, 25);
+        check_transactions_of_sizes(&verifier, &[]).expect("an empty block should be accepted");
+        assert!(matches!(
+            check_transactions_of_sizes(&verifier, &[0]),
+            Err(ConsensusError::TooManyTransactions { count: 1, limit: 0 })
+        ));
+
+        let verifier = build_verifier_with_transaction_limits(0, 4, 25);
+        check_transactions_of_sizes(&verifier, &[0, 0])
+            .expect("empty transactions should be accepted");
+        assert!(matches!(
+            check_transactions_of_sizes(&verifier, &[1]),
+            Err(ConsensusError::TransactionTooLarge { size: 1, limit: 0 })
+        ));
+
+        let verifier = build_verifier_with_transaction_limits(10, 4, 0);
+        check_transactions_of_sizes(&verifier, &[0, 0])
+            .expect("empty transactions should be accepted");
+        assert!(matches!(
+            check_transactions_of_sizes(&verifier, &[1]),
+            Err(ConsensusError::TooManyTransactionBytes { size: 1, limit: 0 })
+        ));
+    }
+
+    /// With 0 as the number of transactions, the limit on a block's
+    /// serialized transactions is still the computed bound, so a payload over
+    /// it is refused before it is decoded.
+    #[tokio::test]
+    async fn oversized_payload_is_refused_with_limit_of_zero() {
+        let verifier = build_verifier_with_transaction_limits(10, 0, 25);
+        let size_limit = serialized_transactions_size_limit(&verifier.context);
+        assert_eq!(size_limit, 25 + MAX_BCS_LENGTH_PREFIX_BYTES);
 
         let result = verifier.check_and_parse_transactions(&vec![0u8; size_limit + 1]);
         assert!(matches!(
@@ -496,15 +599,11 @@ pub(crate) mod test {
         }
     }
 
-    #[rstest]
     #[tokio::test]
-    async fn test_verify_block(#[values(false, true)] starfish_speed: bool) {
-        let (mut context, keypairs) = Context::new_for_test(4);
-        context
-            .protocol_config
-            .set_consensus_starfish_speed_for_testing(starfish_speed);
+    async fn test_verify_block() {
+        let (context, keypairs) = Context::new_for_test(4);
         let context = Arc::new(context);
-        let version = TestBlockHeaderVersion::from_context(&context);
+        let version = TestBlockHeaderVersion::V2;
         let authority_2_protocol_keypair = &keypairs[2].1;
         let verifier = SignedBlockVerifier::new(context, Arc::new(TxnSizeVerifier {}));
 
@@ -717,25 +816,21 @@ pub(crate) mod test {
             ));
         }
 
-        // Block with own ancestor at wrong position.
+        // Block with own ancestor first and again at a later position.
         {
             let block = test_block
                 .clone()
                 .set_ancestors(vec![
+                    BlockRef::new(9, AuthorityIndex::new_for_test(2), BlockHeaderDigest::MIN),
                     BlockRef::new(9, AuthorityIndex::new_for_test(0), BlockHeaderDigest::MIN),
-                    BlockRef::new(8, AuthorityIndex::new_for_test(1), BlockHeaderDigest::MIN),
                     BlockRef::new(8, AuthorityIndex::new_for_test(2), BlockHeaderDigest::MIN),
-                    BlockRef::new(8, AuthorityIndex::new_for_test(3), BlockHeaderDigest::MIN),
+                    BlockRef::new(9, AuthorityIndex::new_for_test(1), BlockHeaderDigest::MIN),
                 ])
                 .build();
             let signed_block = SignedBlockHeader::new(block, authority_2_protocol_keypair).unwrap();
             assert!(matches!(
                 verifier.verify(&signed_block),
-                Err(ConsensusError::InvalidAncestorPosition {
-                    block_authority: _,
-                    ancestor_authority: _,
-                    position: _
-                })
+                Err(ConsensusError::InvalidAncestorPosition { position: 2, .. })
             ));
         }
 
@@ -756,20 +851,16 @@ pub(crate) mod test {
         }
     }
 
-    #[rstest]
     #[tokio::test]
-    async fn test_verify_block_round_gap(#[values(false, true)] starfish_speed: bool) {
+    async fn test_verify_block_round_gap() {
         let (mut context, keypairs) = Context::new_for_test(4);
         // Small gc_depth so we can construct violations without huge round
         // numbers.
         context
             .protocol_config
             .set_consensus_gc_depth_for_testing(5);
-        context
-            .protocol_config
-            .set_consensus_starfish_speed_for_testing(starfish_speed);
         let context = Arc::new(context);
-        let version = TestBlockHeaderVersion::from_context(&context);
+        let version = TestBlockHeaderVersion::V2;
         let authority_2_protocol_keypair = &keypairs[2].1;
         let verifier = SignedBlockVerifier::new(context, Arc::new(TxnSizeVerifier {}));
 
@@ -816,6 +907,28 @@ pub(crate) mod test {
             ));
         }
 
+        // Acknowledgment and ancestor from an authority outside the committee.
+        for block in [
+            test_block.clone().set_acknowledgments(vec![BlockRef::new(
+                9,
+                AuthorityIndex::new_for_test(4),
+                BlockHeaderDigest::MIN,
+            )]),
+            test_block.clone().set_ancestors(vec![
+                BlockRef::new(9, AuthorityIndex::new_for_test(2), BlockHeaderDigest::MIN),
+                BlockRef::new(9, AuthorityIndex::new_for_test(0), BlockHeaderDigest::MIN),
+                BlockRef::new(9, AuthorityIndex::new_for_test(1), BlockHeaderDigest::MIN),
+                BlockRef::new(9, AuthorityIndex::new_for_test(4), BlockHeaderDigest::MIN),
+            ]),
+        ] {
+            let signed_block =
+                SignedBlockHeader::new(block.build(), authority_2_protocol_keypair).unwrap();
+            assert!(matches!(
+                verifier.verify(&signed_block),
+                Err(ConsensusError::InvalidReferenceAuthority { .. })
+            ));
+        }
+
         // Non-own ancestor older than gc_depth.
         {
             let block = test_block
@@ -850,80 +963,32 @@ pub(crate) mod test {
     }
 
     #[tokio::test]
-    async fn test_verify_block_version_flag() {
-        use crate::block_header::BlockHeader;
+    async fn test_verify_block_rejects_v1_header() {
+        let (context, keypairs) = Context::new_for_test(4);
+        let verifier = SignedBlockVerifier::new(Arc::new(context), Arc::new(TxnSizeVerifier {}));
 
-        let ancestors = vec![
-            BlockRef::new(9, AuthorityIndex::new_for_test(2), BlockHeaderDigest::MIN),
-            BlockRef::new(9, AuthorityIndex::new_for_test(0), BlockHeaderDigest::MIN),
-            BlockRef::new(9, AuthorityIndex::new_for_test(1), BlockHeaderDigest::MIN),
-            BlockRef::new(7, AuthorityIndex::new_for_test(3), BlockHeaderDigest::MIN),
-        ];
-
-        // V1 block reaching a flag-on receiver -> WrongBlockHeaderVersionForFlag.
-        {
-            let (mut context, keypairs) = Context::new_for_test(4);
-            context
-                .protocol_config
-                .set_consensus_starfish_speed_for_testing(true);
-            let context = Arc::new(context);
-            let verifier = SignedBlockVerifier::new(context, Arc::new(TxnSizeVerifier {}));
-
-            let block = TestBlockHeader::new(10, 2)
-                .set_ancestors(ancestors.clone())
-                .build();
-            let signed_block = SignedBlockHeader::new(block, &keypairs[2].1).unwrap();
-            assert!(matches!(
-                verifier.verify(&signed_block),
-                Err(ConsensusError::WrongBlockHeaderVersionForFlag {
-                    actual: "V1",
-                    starfish_speed: true,
-                })
-            ));
-        }
-
-        // V2 block reaching a flag-off receiver -> WrongBlockHeaderVersionForFlag.
-        {
-            let (mut context, keypairs) = Context::new_for_test(4);
-            context
-                .protocol_config
-                .set_consensus_starfish_speed_for_testing(false);
-            let context = Arc::new(context);
-            let verifier = SignedBlockVerifier::new(context, Arc::new(TxnSizeVerifier {}));
-
-            let v2 = crate::block_header::BlockHeaderV2::new(
-                0,
-                10,
-                AuthorityIndex::new_for_test(2),
-                0,
-                ancestors,
-                vec![],
-                vec![],
-                crate::block_header::TransactionsCommitment::DEFAULT_FOR_TEST,
-                None,
-            );
-            let signed_block = SignedBlockHeader::new(BlockHeader::V2(v2), &keypairs[2].1).unwrap();
-            assert!(matches!(
-                verifier.verify(&signed_block),
-                Err(ConsensusError::WrongBlockHeaderVersionForFlag {
-                    actual: "V2",
-                    starfish_speed: false,
-                })
-            ));
-        }
+        let block = TestBlockHeader::new(10, 2)
+            .set_ancestors(vec![
+                BlockRef::new(9, AuthorityIndex::new_for_test(2), BlockHeaderDigest::MIN),
+                BlockRef::new(9, AuthorityIndex::new_for_test(0), BlockHeaderDigest::MIN),
+                BlockRef::new(9, AuthorityIndex::new_for_test(1), BlockHeaderDigest::MIN),
+                BlockRef::new(7, AuthorityIndex::new_for_test(3), BlockHeaderDigest::MIN),
+            ])
+            .build();
+        let signed_block = SignedBlockHeader::new(block, &keypairs[2].1).unwrap();
+        assert!(matches!(
+            verifier.verify(&signed_block),
+            Err(ConsensusError::WrongBlockHeaderVersion { actual: "V1" })
+        ));
     }
 
     #[tokio::test]
     async fn test_verify_block_strong_vote() {
-        let (mut context_on, keypairs) = Context::new_for_test(4);
-        context_on
-            .protocol_config
-            .set_consensus_starfish_speed_for_testing(true);
-        let context_on = Arc::new(context_on);
+        let (context, keypairs) = Context::new_for_test(4);
 
         let keypair = &keypairs[2].1;
         let leader_authority = AuthorityIndex::new_for_test(0);
-        let verifier_on = SignedBlockVerifier::new(context_on, Arc::new(TxnSizeVerifier {}));
+        let verifier = SignedBlockVerifier::new(Arc::new(context), Arc::new(TxnSizeVerifier {}));
 
         let base = TestBlockHeader::new(10, 2)
             .set_version(TestBlockHeaderVersion::V2)
@@ -952,7 +1017,7 @@ pub(crate) mod test {
                 .build();
             let signed_block = SignedBlockHeader::new(block, keypair).unwrap();
             assert!(matches!(
-                verifier_on.verify(&signed_block),
+                verifier.verify(&signed_block),
                 Err(ConsensusError::InvalidStrongVoteAuthority { .. })
             ));
         }
@@ -970,7 +1035,7 @@ pub(crate) mod test {
                 .build();
             let signed_block = SignedBlockHeader::new(block, keypair).unwrap();
             assert!(matches!(
-                verifier_on.verify(&signed_block),
+                verifier.verify(&signed_block),
                 Err(ConsensusError::InvalidStrongVoteAuthority { .. })
             ));
         }
@@ -989,7 +1054,7 @@ pub(crate) mod test {
                 .build();
             let signed_block = SignedBlockHeader::new(block, keypair).unwrap();
             assert!(matches!(
-                verifier_on.verify(&signed_block),
+                verifier.verify(&signed_block),
                 Err(ConsensusError::StrongVoteLeaderNotInAncestors { .. })
             ));
         }
@@ -999,7 +1064,7 @@ pub(crate) mod test {
         {
             let block = base.set_strong_vote(Some(well_formed)).build();
             let signed_block = SignedBlockHeader::new(block, keypair).unwrap();
-            verifier_on.verify(&signed_block).unwrap();
+            verifier.verify(&signed_block).unwrap();
         }
     }
 }

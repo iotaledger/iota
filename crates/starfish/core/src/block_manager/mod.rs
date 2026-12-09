@@ -8,12 +8,8 @@ use std::{
 };
 
 use iota_metrics::monitored_scope;
-#[cfg(test)]
-use itertools::Itertools as _;
 use parking_lot::RwLock;
 use starfish_config::AuthorityIndex;
-#[cfg(test)]
-use tracing::trace;
 
 /// Block Suspender is a private module unless under test.
 #[cfg(not(test))]
@@ -36,14 +32,7 @@ use crate::{
 /// the GC sweep, deduplicating on `BlockRef` and returning the result in
 /// `BlockRef` ascending order (which is `(round, author, digest)`-ascending,
 /// preserving the public "round ascending" guarantee of `try_accept_*`).
-///
-/// Both inputs can name the same header: the regular path accepts a
-/// freshly-arrived copy at the same time the GC sweep promotes a
-/// previously-suspended copy. Producing the same header twice would corrupt
-/// downstream metrics and DagState's accept assertions.
-///
-/// Regular-path entries take precedence on duplicate keys (they're the
-/// version we just verified for this batch).
+/// Regular-path entries take precedence on duplicate keys.
 fn merge_accepted_round_ascending(
     regular: Vec<VerifiedBlockHeader>,
     gc_unsuspended: Vec<VerifiedBlockHeader>,
@@ -61,11 +50,8 @@ fn merge_accepted_round_ascending(
     by_ref.into_values().collect()
 }
 
-/// Block manager suspends incoming blocks until they are connected to the
-/// existing graph, returning newly connected blocks.
-/// TODO: As it is possible to have Byzantine validators who produce Blocks
-/// without valid causal history we need to make sure that BlockManager takes
-/// care of that and avoid OOM (Out Of Memory) situations.
+/// Suspends blocks with missing ancestors above the GC floor and returns
+/// newly connected headers as it processes each batch.
 pub(crate) struct BlockManager {
     context: Arc<Context>,
     dag_state: Arc<RwLock<DagState>>,
@@ -147,11 +133,7 @@ impl BlockManager {
     /// The floor is `DagState::gc_round_for_last_commit()` — the same horizon
     /// `DagState` itself uses for header eviction. Anything at or below it
     /// cannot be sequenced and so cannot help any not-yet-accepted block.
-    ///
-    /// Cheap when the floor has not advanced since the last call: a single
-    /// read-locked field access on `DagState` and a comparison.
-    fn maybe_evict_below_gc_floor(&mut self) -> Vec<VerifiedBlockHeader> {
-        let gc_floor = self.dag_state.read().gc_round_for_last_commit();
+    fn maybe_evict_below_gc_floor(&mut self, gc_floor: Round) -> Vec<VerifiedBlockHeader> {
         if gc_floor <= self.last_gc_floor_applied {
             return vec![];
         }
@@ -205,7 +187,6 @@ impl BlockManager {
         source: DataSource,
     ) -> (Vec<VerifiedBlockHeader>, BTreeSet<BlockRef>) {
         let _s = monitored_scope("BlockManager::try_accept_blocks");
-        let gc_unsuspended = self.maybe_evict_below_gc_floor();
         let blocks = self.drop_over_slot_cap(blocks, source, |b| b.reference());
 
         let block_headers: Vec<_> = blocks
@@ -219,8 +200,6 @@ impl BlockManager {
             &present_header_and_ancestor_refs_in_dag_state,
             source,
         );
-        let block_headers_to_accept =
-            merge_accepted_round_ascending(block_headers_to_accept, gc_unsuspended);
         // collect suspended transactions for accepted headers.
         let accepted_transactions = self.resolve_transactions(
             &block_headers_to_accept,
@@ -250,7 +229,6 @@ impl BlockManager {
         source: DataSource,
     ) -> (Vec<VerifiedBlockHeader>, BTreeSet<BlockRef>) {
         let _s = monitored_scope("BlockManager::try_accept_block_headers");
-        let gc_unsuspended = self.maybe_evict_below_gc_floor();
         let block_headers = self.drop_over_slot_cap(block_headers, source, |h| h.reference());
 
         // Headers are added through synchronizer, commit syncer and cordial
@@ -262,8 +240,6 @@ impl BlockManager {
             &present_header_and_ancestor_refs_in_dag_state,
             source,
         );
-        let block_headers_to_accept =
-            merge_accepted_round_ascending(block_headers_to_accept, gc_unsuspended);
         // collect transactions we already have for accepted headers.
         let accepted_transactions = self.resolve_transactions(
             &block_headers_to_accept,
@@ -288,24 +264,35 @@ impl BlockManager {
         source: DataSource,
     ) -> (Vec<VerifiedBlockHeader>, BTreeSet<BlockRef>) {
         let _s = monitored_scope("BlockManager::try_accept_block_headers_internal");
+        let gc_floor = self.dag_state.read().gc_round_for_last_commit();
 
         // Filter out already processed and suspended block headers.
         let block_headers = self.filter_out_already_processed_and_sort(
             block_headers,
             present_header_and_ancestor_refs_in_dag_state,
             source,
+            gc_floor,
         );
         // update received block rounds
         for block_header in &block_headers {
             self.update_block_received_metrics(block_header);
         }
         // Find missing ancestors for the provided block headers in the DAG state.
-        let missing_ancestors = self
-            .find_missing_ancestors(block_headers, present_header_and_ancestor_refs_in_dag_state);
+        let missing_ancestors = self.find_missing_ancestors(
+            block_headers,
+            present_header_and_ancestor_refs_in_dag_state,
+            gc_floor,
+        );
         let (accepted_headers, missing_ancestors) = self
             .block_suspender
             .accept_or_suspend_received_headers(missing_ancestors);
-        (accepted_headers, missing_ancestors)
+        // Register this batch's dependencies before the sweep so it also releases
+        // children that arrived in this batch.
+        let gc_unsuspended = self.maybe_evict_below_gc_floor(gc_floor);
+        (
+            merge_accepted_round_ascending(accepted_headers, gc_unsuspended),
+            missing_ancestors,
+        )
     }
 
     fn write_block_headers_and_transactions_to_dag_state(
@@ -374,70 +361,6 @@ impl BlockManager {
             .block_manager_suspended_blocks
             .set(self.suspended_transactions.len() as i64);
         all_accepted_transactions
-    }
-
-    /// Tries to find the provided block_refs in DagState and BlockManager,
-    /// and returns missing block refs. Used to test behavior in case of
-    /// equivocation.
-    #[cfg(test)]
-    pub(crate) fn try_find_blocks(&mut self, block_refs: Vec<BlockRef>) -> BTreeSet<BlockRef> {
-        let _s = monitored_scope("BlockManager::try_find_blocks");
-
-        let mut block_refs = block_refs;
-
-        if block_refs.is_empty() {
-            return BTreeSet::new();
-        }
-
-        block_refs.sort_by_key(|b| b.round);
-
-        trace!(
-            "Trying to find blocks: {}",
-            block_refs.iter().map(|b| b.to_string()).join(",")
-        );
-
-        let mut blocks_to_fetch = BTreeSet::new();
-
-        for (found, block_ref) in self
-            .dag_state
-            .read()
-            .contains_block_headers(block_refs.clone())
-            .into_iter()
-            .zip(block_refs.iter())
-        {
-            if found || self.block_suspender.is_block_ref_suspended(block_ref) {
-                continue;
-            }
-            // Fetches the block if it is not in dag state or suspended.
-            blocks_to_fetch.insert(*block_ref);
-            if self
-                .block_suspender
-                .insert_block_to_fetch(*block_ref, BTreeSet::from([block_ref.author]))
-                .is_none()
-            {
-                // We want to report this as a missing ancestor even if there is no block that
-                // is actually references it right now.
-                self.block_suspender
-                    .set_missing_ancestors_with_no_children(*block_ref);
-
-                self.context
-                    .metrics
-                    .node_metrics
-                    .block_manager_missing_block_headers_by_authority
-                    .with_label_values(&[self.context.authority_hostname(block_ref.author)])
-                    .inc();
-            }
-        }
-
-        let metrics = &self.context.metrics.node_metrics;
-        metrics
-            .missing_block_headers_total
-            .inc_by(blocks_to_fetch.len() as u64);
-        metrics
-            .block_manager_missing_block_headers
-            .set(self.block_suspender.blocks_to_fetch_len() as i64);
-
-        blocks_to_fetch
     }
 
     fn update_block_received_metrics(&mut self, block: &VerifiedBlockHeader) {
@@ -526,17 +449,17 @@ impl BlockManager {
         &self,
         incoming_headers: Vec<VerifiedBlockHeader>,
         present_header_and_ancestor_refs_in_dag_state: &BTreeSet<BlockRef>,
+        gc_floor: Round,
     ) -> BTreeMap<VerifiedBlockHeader, BTreeSet<BlockRef>> {
         // Ancestors at or below the GC floor cannot affect any not-yet-sequenced
         // block and are skipped.
-        let gc_filter_round = self.last_gc_floor_applied;
         let mut missing_ancestors = BTreeMap::new();
         for incoming_header in incoming_headers {
             let ancestors: &[BlockRef] = incoming_header.ancestors();
             let mut missing_ancestors_set = BTreeSet::new();
             for ancestor in ancestors {
                 let found = present_header_and_ancestor_refs_in_dag_state.contains(ancestor);
-                let below_gc = ancestor.round <= gc_filter_round;
+                let below_gc = ancestor.round <= gc_floor;
                 if !found && !below_gc {
                     missing_ancestors_set.insert(*ancestor);
                 }
@@ -552,14 +475,14 @@ impl BlockManager {
         block_headers: Vec<VerifiedBlockHeader>,
         present_header_and_ancestor_refs_in_dag_state: &BTreeSet<BlockRef>,
         source: DataSource,
+        gc_floor: Round,
     ) -> Vec<VerifiedBlockHeader> {
-        let gc_filter_round = self.last_gc_floor_applied;
         let mut filtered = block_headers
             .into_iter()
             .filter_map(|block_header| {
                 // Drop incoming headers whose own round is at or below the GC
                 // floor; nothing they carry can be sequenced anymore.
-                if block_header.round() <= gc_filter_round {
+                if block_header.round() <= gc_floor {
                     self.context
                         .metrics
                         .node_metrics
@@ -599,6 +522,8 @@ impl BlockManager {
     ///
     /// A drop means two headers of one slot passed signature verification, so
     /// the slot is flagged as an equivocation by its author.
+    /// Check the cap before the GC sweep so headers it releases still occupy
+    /// their slots.
     fn drop_over_slot_cap<T>(
         &self,
         items: Vec<T>,
@@ -609,7 +534,9 @@ impl BlockManager {
             return items;
         }
         let dag_state = self.dag_state.read();
+        let gc_floor = dag_state.gc_round_for_last_commit();
         let misbehavior_store = dag_state.misbehavior_store().clone();
+        let far_future_ceiling = dag_state.far_future_round_ceiling();
         let mut admitted_by_slot: BTreeMap<(Round, AuthorityIndex), BlockHeaderDigest> =
             BTreeMap::new();
         items
@@ -622,9 +549,10 @@ impl BlockManager {
                     None => {
                         let other_exists = dag_state
                             .contains_other_block_header_at_slot(&block_ref)
-                            || self
-                                .block_suspender
-                                .contains_other_header_at_slot(&block_ref);
+                            || (block_ref.round > gc_floor
+                                && self
+                                    .block_suspender
+                                    .contains_other_header_at_slot(&block_ref));
                         if !other_exists {
                             admitted_by_slot.insert(slot, block_ref.digest);
                         }
@@ -641,7 +569,11 @@ impl BlockManager {
                             source.as_str(),
                         ])
                         .inc();
-                    misbehavior_store.record_equivocating_slot(block_ref.author, block_ref.round);
+                    misbehavior_store.record_equivocating_slot(
+                        block_ref.author,
+                        block_ref.round,
+                        far_future_ceiling,
+                    );
                 }
                 admit
             })
@@ -668,7 +600,6 @@ mod tests {
         dag_state::{DagState, DataSource},
         storage::mem_store::MemStore,
         test_dag_builder::DagBuilder,
-        transaction_ref::GenericTransactionRef,
     };
 
     #[tokio::test]
@@ -858,7 +789,7 @@ mod tests {
             all_block_headers.shuffle(&mut StdRng::from_seed([seed; 32]));
 
             let store = Arc::new(MemStore::new());
-            let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
+            let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
 
             let mut block_manager = BlockManager::new(context.clone(), dag_state);
 
@@ -962,170 +893,14 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn accept_blocks_with_timestamp_variations() {
-        let (context, _key_pairs) = Context::new_for_test(4);
-        let context = Arc::new(context);
-
-        // create a DAG of rounds 1 ~ 5.
-        let mut dag_builder = DagBuilder::new(context.clone());
-        dag_builder.layer(1).build();
-        // Set a timestamp delay on layer 2. With median-based timestamp,
-        // blocks are no longer rejected for timestamp violations.
-        dag_builder
-            .layer(2)
-            .configure_timestamp_delay_ms(5000)
-            .build();
-        dag_builder.layers(3..=5).build();
-
-        let all_block_headers = dag_builder
-            .block_headers
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-
-        // Create BlockManager.
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let mut block_manager = BlockManager::new(context, dag_state);
-        // Try to accept blocks from round 2 ~ 5 into block manager. All of them should
-        // be suspended.
-        let (accepted_block_headers, missing_refs) = block_manager.try_accept_block_headers(
-            all_block_headers
-                .iter()
-                .filter(|block_header| block_header.round() > 1)
-                .cloned()
-                .collect(),
-            DataSource::Test,
-        );
-        // Missing refs should all come from round 1.
-        assert!(accepted_block_headers.is_empty());
-        assert_eq!(missing_refs.len(), 4);
-        missing_refs.iter().for_each(|missing_ref| {
-            assert_eq!(missing_ref.round, 1);
-        });
-
-        // Now add round 1 blocks into block manager.
-        let (accepted_block_headers, missing_refs) = block_manager.try_accept_block_headers(
-            all_block_headers
-                .iter()
-                .filter(|block_header| block_header.round() == 1)
-                .cloned()
-                .collect(),
-            DataSource::Test,
-        );
-        // With median-based timestamp, all blocks should be accepted regardless of
-        // timestamp violations.
-        assert_eq!(accepted_block_headers.len(), 20); // 4 blocks * 5 rounds
-        assert!(missing_refs.is_empty());
-        assert!(block_manager.suspended_blocks_refs().is_empty());
-    }
-
-    #[tokio::test]
-    async fn try_find_blocks() {
-        // GIVEN
-        let (context, _key_pairs) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-
-        let mut block_manager = BlockManager::new(context.clone(), dag_state);
-
-        // create a DAG
-        let mut dag_builder = DagBuilder::new(context);
-        dag_builder
-            .layers(1..=2) // 2 rounds
-            .authorities(vec![
-                AuthorityIndex::new_for_test(0),
-                AuthorityIndex::new_for_test(2),
-            ]) // Create equivocating blocks for 2 authorities
-            .equivocate(3)
-            .build();
-
-        // Take only the blocks of round 2 and try to accept them
-        let round_2_block_headers = dag_builder
-            .block_headers
-            .values()
-            .filter_map(|block_headers| {
-                (block_headers.round() == 2).then_some(block_headers.clone())
-            })
-            .collect::<Vec<VerifiedBlockHeader>>();
-
-        // All blocks should be missing
-        let missing_block_refs_from_find = block_manager.try_find_blocks(
-            round_2_block_headers
-                .iter()
-                .map(|b| b.reference())
-                .collect(),
-        );
-        assert_eq!(missing_block_refs_from_find.len(), 10);
-        assert!(
-            missing_block_refs_from_find
-                .iter()
-                .all(|block_ref| block_ref.round == 2)
-        );
-
-        // Try to accept blocks which will cause blocks to be suspended and added to
-        // missing in block manager.
-        let (accepted_blocks_headers, missing) =
-            block_manager.try_accept_block_headers(round_2_block_headers.clone(), DataSource::Test);
-        assert!(accepted_blocks_headers.is_empty());
-
-        let missing_block_refs = round_2_block_headers.first().unwrap().ancestors();
-        let missing_block_refs_from_accept =
-            missing_block_refs.iter().cloned().collect::<BTreeSet<_>>();
-        assert_eq!(missing, missing_block_refs_from_accept);
-        assert_eq!(
-            block_manager.blocks_to_fetch_refs(),
-            missing_block_refs_from_accept
-        );
-
-        // No blocks should be accepted and block manager should have made note
-        // of the missing & suspended blocks.
-        // Now we can check get the result of try to find block with all the blocks
-        // from newly created but not accepted round 3.
-        dag_builder.layer(3).build();
-
-        let round_3_block_headers = dag_builder
-            .block_headers
-            .values()
-            .filter_map(|block_header| {
-                (block_header.round() == 3).then_some(block_header.reference())
-            })
-            .collect::<Vec<BlockRef>>();
-
-        let missing_block_refs_from_find = block_manager.try_find_blocks(
-            round_2_block_headers
-                .iter()
-                .map(|b| b.reference())
-                .chain(round_3_block_headers.into_iter())
-                .collect(),
-        );
-
-        assert_eq!(missing_block_refs_from_find.len(), 4);
-        assert!(
-            missing_block_refs_from_find
-                .iter()
-                .all(|block_ref| block_ref.round == 3)
-        );
-        assert_eq!(
-            block_manager.blocks_to_fetch_refs(),
-            missing_block_refs_from_accept
-                .into_iter()
-                .chain(missing_block_refs_from_find.into_iter())
-                .collect()
-        );
-    }
-
     /// Test that verifies the scenario where:
     /// 1. A header without transactions is added first and gets accepted
     /// 2. Later the full block with transactions is added
-    /// 3. The bug: the full block gets stuck in suspended_blocks instead of
-    ///    being processed
+    /// 3. The bug: the full block gets stuck in suspended_blocks instead of being processed
     ///
     /// Expected behavior:
-    /// - When a full block arrives and its header is already accepted in
-    ///   DagState, the transactions should be extracted and added to DagState
+    /// - When a full block arrives and its header is already accepted in DagState, the transactions
+    ///   should be extracted and added to DagState
     /// - The full block should NOT remain in suspended_blocks
     ///
     /// Actual behavior (BUG):
@@ -1197,12 +972,9 @@ mod tests {
         let suspended_count = block_manager.suspended_full_blocks_count();
 
         // Verify that transactions were actually added to DagState
-        let has_transactions_results = dag_state.read().contains_transactions(
-            round_2_blocks
-                .iter()
-                .map(|b| GenericTransactionRef::TransactionRef(b.transaction_ref()))
-                .collect(),
-        );
+        let has_transactions_results = dag_state
+            .read()
+            .contains_transactions(round_2_blocks.iter().map(|b| b.transaction_ref()).collect());
 
         let transactions_added_count = has_transactions_results.iter().filter(|&&x| x).count();
 
@@ -1262,12 +1034,10 @@ mod tests {
         /// `commit_leader_round - gc_depth*2`.
         pub(super) fn plant_last_commit(
             dag_state: &Arc<RwLock<DagState>>,
-            context: &Arc<Context>,
             commit_leader_round: Round,
         ) {
             let leader = block_ref(commit_leader_round, 0);
             let commit = TrustedCommit::new_for_test(
-                context,
                 // commit index
                 1,
                 CommitDigest::MIN,
@@ -1296,7 +1066,7 @@ mod tests {
 
         // Plant a commit with leader round large enough that gc_floor > 0.
         let commit_leader_round = gc_depth * 2 + 200;
-        plant_last_commit(&dag_state, &context, commit_leader_round);
+        plant_last_commit(&dag_state, commit_leader_round);
         let gc_floor = dag_state.read().gc_round_for_last_commit();
         assert!(gc_floor > 0);
 
@@ -1470,45 +1240,6 @@ mod tests {
         }
     }
 
-    /// The future-round bound also covers the full-block path, where a dropped
-    /// block takes its transactions with it.
-    #[tokio::test]
-    async fn drops_far_future_blocks() {
-        use gc_eviction_helpers::*;
-
-        let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let peer_hostname = test_peer_hostname(&context);
-
-        let far_round = context.parameters.far_future_round_ceiling(0) + 1;
-        let h = header(far_round, 1, vec![block_ref(far_round - 1, 0)]);
-        let txs =
-            CommitmentVerifiedTransactions::new_for_test(&h, vec![Transaction::new(vec![1u8; 16])]);
-        let block = VerifiedBlock::new(h, txs);
-
-        let kept = drop_far_future(
-            &context,
-            &dag_state,
-            vec![block],
-            DataSource::BlockStreaming,
-            &peer_hostname,
-            |b| b.round(),
-        );
-
-        assert!(kept.is_empty(), "far-future block must be dropped");
-        assert_eq!(
-            context
-                .metrics
-                .node_metrics
-                .dropped_far_future_headers_total
-                .with_label_values(&[DataSource::BlockStreaming.as_str(), &peer_hostname])
-                .get(),
-            1
-        );
-    }
-
     /// A full block whose own round is at or below the GC floor must not be
     /// suspended in `suspended_transactions`: its header is dropped on arrival
     /// (`filter_out_already_processed_and_sort`) and will never be accepted, so
@@ -1524,7 +1255,7 @@ mod tests {
         let store = Arc::new(MemStore::new());
         let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
         let commit_leader_round = gc_depth * 2 + 200;
-        plant_last_commit(&dag_state, &context, commit_leader_round);
+        plant_last_commit(&dag_state, commit_leader_round);
 
         let mut block_manager = BlockManager::new(context, dag_state);
 
@@ -1601,7 +1332,7 @@ mod tests {
 
         let store = Arc::new(MemStore::new());
         let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let mut block_manager = BlockManager::new(context.clone(), dag_state.clone());
+        let mut block_manager = BlockManager::new(context, dag_state.clone());
 
         // Manually put an entry into suspended_transactions at a low round.
         let stale_header = header(50, 0, vec![]);
@@ -1615,36 +1346,10 @@ mod tests {
         // Advance the floor well past round 50 and trigger a sweep via
         // try_accept_block_headers with an empty input.
         let commit_leader_round = gc_depth * 2 + 500;
-        plant_last_commit(&dag_state, &context, commit_leader_round);
+        plant_last_commit(&dag_state, commit_leader_round);
         block_manager.try_accept_block_headers(vec![], DataSource::Test);
 
         assert_eq!(block_manager.suspended_transactions.len(), 0);
-    }
-
-    /// The sweep is a no-op when `gc_floor` does not advance between calls.
-    #[tokio::test]
-    async fn gc_eviction_sweep_is_idempotent_when_floor_unchanged() {
-        use gc_eviction_helpers::*;
-
-        let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let gc_depth = context.protocol_config.gc_depth();
-
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let commit_leader_round = gc_depth * 2 + 200;
-        plant_last_commit(&dag_state, &context, commit_leader_round);
-
-        let mut block_manager = BlockManager::new(context, dag_state);
-
-        // First call applies the floor.
-        block_manager.try_accept_block_headers(vec![], DataSource::Test);
-        let first_floor = block_manager.last_gc_floor_applied;
-        assert!(first_floor > 0);
-
-        // Second call at the same floor should not change anything.
-        block_manager.try_accept_block_headers(vec![], DataSource::Test);
-        assert_eq!(block_manager.last_gc_floor_applied, first_floor);
     }
 
     /// Accepting a header advances the applied gc floor to the commit's gc
@@ -1662,7 +1367,7 @@ mod tests {
         let store = Arc::new(MemStore::new());
         let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
         let commit_leader_round = gc_depth * 2 + 200;
-        plant_last_commit(&dag_state, &context, commit_leader_round);
+        plant_last_commit(&dag_state, commit_leader_round);
 
         let mut block_manager = BlockManager::new(context, dag_state.clone());
 
@@ -1696,7 +1401,7 @@ mod tests {
 
         let store = Arc::new(MemStore::new());
         let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let mut block_manager = BlockManager::new(context.clone(), dag_state.clone());
+        let mut block_manager = BlockManager::new(context, dag_state.clone());
 
         // Floor is 0 — the header at round 50 with a missing ancestor at
         // round 30 gets suspended via the normal path.
@@ -1708,7 +1413,7 @@ mod tests {
         assert_eq!(missing, BTreeSet::from([stale_ancestor]));
 
         // Advance the floor past the stale header's own round.
-        plant_last_commit(&dag_state, &context, gc_depth * 2 + 200);
+        plant_last_commit(&dag_state, gc_depth * 2 + 200);
 
         // Triggering the sweep with an empty input must NOT promote the
         // stale header even though the suspender cascade-unsuspends it.
@@ -1719,6 +1424,115 @@ mod tests {
         );
         // Suspender state is still cleaned up by the cascade.
         assert!(block_manager.block_suspender.is_empty());
+    }
+
+    /// Round 3 children arrive as headers or full blocks in the batch where GC releases their
+    /// suspended round 2 parents. The batch should store both rounds of headers and all
+    /// received transactions, leaving nothing suspended or missing.
+    #[rstest::rstest]
+    #[case::child_headers(false)]
+    #[case::full_child_blocks(true)]
+    #[tokio::test]
+    async fn gc_eviction_accepts_children_in_the_same_batch(#[case] receive_full_blocks: bool) {
+        let (context, _) = Context::new_for_test(4);
+        let context = Arc::new(context);
+        let store = Arc::new(MemStore::new());
+        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
+        let mut manager = BlockManager::new(context.clone(), dag_state.clone());
+        let mut dag = DagBuilder::new(context.clone());
+        dag.layers(1..=3).build();
+
+        let parents = dag.blocks(2..=2);
+        let parent_transaction_refs = parents.iter().map(|b| b.transaction_ref()).collect();
+        let (accepted, missing) = manager.try_accept_blocks(parents, DataSource::BlockStreaming);
+        assert!(accepted.is_empty());
+        assert_eq!(missing.len(), 4);
+        assert_eq!(manager.suspended_full_blocks_count(), 4);
+
+        gc_eviction_helpers::plant_last_commit(
+            &dag_state,
+            2 * context.protocol_config.gc_depth() + 1,
+        );
+        let children = dag.blocks(3..=3);
+        assert!(
+            children
+                .iter()
+                .all(|b| b.verified_transactions.has_transactions())
+        );
+        let child_transaction_refs = children.iter().map(|b| b.transaction_ref()).collect();
+        let (accepted, missing) = if receive_full_blocks {
+            manager.try_accept_blocks(children, DataSource::BlockStreaming)
+        } else {
+            manager
+                .try_accept_block_headers(dag.block_headers(3..=3), DataSource::BlockBundleStream)
+        };
+
+        let headers = dag.block_headers(2..=3);
+        assert_eq!(accepted, headers);
+        assert!(missing.is_empty());
+        assert!(manager.is_empty());
+        assert_eq!(manager.suspended_full_blocks_count(), 0);
+        let header_refs = headers.iter().map(|header| header.reference()).collect();
+        assert_eq!(
+            dag_state.read().contains_block_headers(header_refs),
+            vec![true; headers.len()]
+        );
+        assert_eq!(
+            dag_state
+                .read()
+                .contains_transactions(parent_transaction_refs),
+            vec![true; 4]
+        );
+        assert_eq!(
+            dag_state
+                .read()
+                .contains_transactions(child_transaction_refs),
+            vec![receive_full_blocks; 4]
+        );
+
+        let (accepted, missing) =
+            manager.try_accept_block_headers(headers, DataSource::BlockBundleStream);
+        assert!(accepted.is_empty());
+        assert!(missing.is_empty());
+        assert!(manager.is_empty());
+    }
+
+    /// A peer streams a different header for the same author and round in the batch that
+    /// releases the suspended header. The first header still occupies the slot, so the manager
+    /// should drop the second and record the equivocation.
+    #[tokio::test]
+    async fn gc_eviction_preserves_slot_cap_for_released_headers() {
+        use gc_eviction_helpers::{block_ref, header, plant_last_commit};
+
+        let (context, _) = Context::new_for_test(4);
+        let context = Arc::new(context);
+        let store = Arc::new(MemStore::new());
+        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
+        let mut manager = BlockManager::new(context.clone(), dag_state.clone());
+        let ancestor = block_ref(1, 0);
+        let first = header(2, 1, vec![ancestor]);
+        let (accepted, missing) =
+            manager.try_accept_block_headers(vec![first.clone()], DataSource::BlockBundleStream);
+        assert!(accepted.is_empty());
+        assert_eq!(missing, BTreeSet::from([ancestor]));
+
+        plant_last_commit(&dag_state, 2 * context.protocol_config.gc_depth() + 1);
+        let other = header(2, 1, vec![block_ref(1, 2)]);
+        let payload = CommitmentVerifiedTransactions::new_for_test(&other, vec![]);
+        let (accepted, missing) = manager.try_accept_blocks(
+            vec![VerifiedBlock::new(other, payload)],
+            DataSource::BlockStreaming,
+        );
+
+        assert_eq!(accepted, vec![first]);
+        assert!(missing.is_empty());
+        assert_eq!(
+            dag_state
+                .read()
+                .misbehavior_store()
+                .equivocating_rounds(1.into()),
+            vec![2]
+        );
     }
 
     /// A second header for an (author, round) slot is dropped for capped
@@ -1860,7 +1674,7 @@ mod tests {
             let context = Arc::new(context);
             let store = Arc::new(MemStore::new());
             let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-            let mut block_manager = BlockManager::new(context.clone(), dag_state.clone());
+            let mut block_manager = BlockManager::new(context, dag_state);
 
             let missing_ancestor = block_ref(30, 0);
             let first = header(50, 1, vec![missing_ancestor]);

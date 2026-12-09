@@ -57,6 +57,11 @@ pub(crate) fn production_config() -> (VerifierConfig, MeterConfig) {
             additional_borrow_checks: true,
             sanity_check_with_regex_reference_safety: Some(2_200_000),
             check_cyclic_dependencies: true,
+            meter_instantiation_loops: false,
+            max_instantiation_loop_graph_edges: None,
+            deprecate_global_storage_ops: true,
+            max_generic_instantiation_type_nodes_per_function: Some(10_000),
+            max_generic_instantiation_type_nodes_per_module: Some(500_000),
         },
         MeterConfig::old_default(),
     )

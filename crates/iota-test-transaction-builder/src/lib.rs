@@ -5,7 +5,6 @@
 use std::path::PathBuf;
 
 use iota_genesis_builder::validator_info::GenesisValidatorMetadata;
-use iota_grpc_client::read_mask_fields::{ObjectReadMask, OwnedObjectReadMask};
 use iota_move_build::{BuildConfig, CompiledPackage};
 use iota_sdk::{
     rpc_types::{
@@ -18,8 +17,8 @@ use iota_sdk_crypto::Signer;
 use iota_sdk_transaction_builder::PTBArgumentList;
 use iota_sdk_types::{
     Address, Identifier, Input, ObjectId, ObjectReference, Owner, ProgrammableTransaction,
-    SharedObjectReference, StructTag, Transaction, TransactionDigest, TransactionKind, TypeTag,
-    UserSignature, Version,
+    SharedObjectReference, StructTag, Transaction, TransactionDigest, TransactionExpiration,
+    TransactionKind, TypeTag, UserSignature, Version,
     crypto::{BitmapUnit, MultisigAggregatedSignature, MultisigCommittee, SimpleSignature},
 };
 use iota_types::{
@@ -39,6 +38,8 @@ pub struct TestTransactionBuilder {
     gas_price: u64,
     gas_budget: Option<u64>,
     nonce: Option<u64>,
+    /// A transaction dependency input and the epoch expiration it requires.
+    transaction_dependency: Option<(TransactionDigest, u64)>,
 }
 
 impl TestTransactionBuilder {
@@ -50,6 +51,7 @@ impl TestTransactionBuilder {
             gas_price,
             gas_budget: None,
             nonce: None,
+            transaction_dependency: None,
         }
     }
 
@@ -199,6 +201,18 @@ impl TestTransactionBuilder {
         )
     }
 
+    pub fn call_unstaking(self, staked_iota: ObjectReference) -> Self {
+        self.move_call(
+            ObjectId::SYSTEM,
+            Identifier::IOTA_SYSTEM_MODULE.as_str(),
+            "request_withdraw_stake",
+            vec![
+                CallArg::IOTA_SYSTEM_MUTABLE,
+                CallArg::ImmutableOrOwned(staked_iota),
+            ],
+        )
+    }
+
     pub fn call_emit_random(
         self,
         package_id: ObjectId,
@@ -312,8 +326,21 @@ impl TestTransactionBuilder {
         self
     }
 
+    /// Makes the transaction depend on `dependency`: it carries a transaction
+    /// dependency input and expires after `epoch`, as a dependency requires.
+    /// Only for programmable transactions.
+    pub fn with_transaction_dependency(
+        mut self,
+        dependency: TransactionDigest,
+        epoch: u64,
+    ) -> Self {
+        self.transaction_dependency = Some((dependency, epoch));
+        self
+    }
+
     pub fn build(self) -> Transaction {
         let nonce = self.nonce;
+        let transaction_dependency = self.transaction_dependency;
         let mut data = self.build_inner();
         if let Some(nonce) = nonce {
             // A trailing pure input that no command references leaves execution
@@ -322,6 +349,15 @@ impl TestTransactionBuilder {
             if let TransactionKind::Programmable(pt) = data.kind_mut() {
                 pt.inputs.push(Input::Pure(nonce.to_le_bytes().to_vec()));
             }
+        }
+        if let Some((dependency, epoch)) = transaction_dependency {
+            match data.kind_mut() {
+                TransactionKind::Programmable(pt) => {
+                    pt.inputs.push(Input::TransactionDependency(dependency));
+                }
+                _ => panic!("with_transaction_dependency requires a programmable transaction"),
+            }
+            *data.expiration_mut_for_testing() = TransactionExpiration::Epoch(epoch);
         }
         data
     }
@@ -585,6 +621,24 @@ pub async fn publish_package(context: &WalletContext, path: PathBuf) -> ObjectRe
     get_new_package_obj_from_response(&resp).unwrap()
 }
 
+/// Executes a transaction to publish the package at `path` together with its
+/// unpublished dependencies, as one package, and returns the package object
+/// ref.
+pub async fn publish_package_with_unpublished_deps(
+    context: &WalletContext,
+    path: PathBuf,
+) -> ObjectReference {
+    let (sender, gas_object) = context.get_one_gas_object().await.unwrap().unwrap();
+    let gas_price = context.get_reference_gas_price().await.unwrap();
+    let txn = context.sign_transaction(
+        &TestTransactionBuilder::new(sender, gas_object, gas_price)
+            .publish_with_deps(path)
+            .build(),
+    );
+    let resp = context.execute_transaction_must_succeed(txn).await;
+    get_new_package_obj_from_response(&resp).unwrap()
+}
+
 /// Executes a transaction to publish the `basics` package and returns the
 /// package object ref.
 pub async fn publish_basics_package(context: &WalletContext) -> ObjectReference {
@@ -662,7 +716,18 @@ pub async fn emit_new_random_u128(
 ) -> IotaTransactionBlockResponse {
     let (sender, gas_object) = context.get_one_gas_object().await.unwrap().unwrap();
     let rgp = context.get_reference_gas_price().await.unwrap();
+    let random_call_arg = randomness_state_call_arg(context).await;
 
+    let txn = context.sign_transaction(
+        &TestTransactionBuilder::new(sender, gas_object, rgp)
+            .move_call(package_id, "random", "new", vec![random_call_arg])
+            .build(),
+    );
+    context.execute_transaction_must_succeed(txn).await
+}
+
+/// Builds the `CallArg` for reading the shared randomness state object.
+pub async fn randomness_state_call_arg(context: &WalletContext) -> CallArg {
     let client = context.get_client().await.unwrap();
     let random_obj = client
         .read_api()
@@ -681,18 +746,11 @@ pub async fn emit_new_random_u128(
     let Owner::Shared(initial_shared_version) = random_obj_owner else {
         panic!("Expect Randomness to be shared object")
     };
-    let random_call_arg = CallArg::Shared(SharedObjectReference::new(
+    CallArg::Shared(SharedObjectReference::new(
         ObjectId::RANDOMNESS_STATE,
         initial_shared_version,
         false,
-    ));
-
-    let txn = context.sign_transaction(
-        &TestTransactionBuilder::new(sender, gas_object, rgp)
-            .move_call(package_id, "random", "new", vec![random_call_arg])
-            .build(),
-    );
-    context.execute_transaction_must_succeed(txn).await
+    ))
 }
 
 /// Executes a transaction to publish the specified examples package and returns
@@ -800,21 +858,17 @@ pub async fn delete_nft(
 /// Fetch one IOTA coin owned by `sender` to use as an explicit gas coin.
 ///
 /// Without an explicit gas coin,
-/// [`TransactionBuilder::finish`](iota_sdk_transaction_builder::TransactionBuilder::finish) auto-adds
-/// every IOTA coin the sender owns as gas inputs and merges the leftover into
+/// [`TransactionBuilder::finish`](iota_sdk_transaction_builder::TransactionBuilder::finish)
+/// auto-adds every IOTA coin the sender owns as gas inputs and merges the leftover into
 /// one output coin, breaking tests that observe the sender's coin count.
 pub async fn select_gas_coin(
     grpc_client: &iota_grpc_client::GrpcClient,
     sender: Address,
 ) -> ObjectId {
     let gas_coin = grpc_client
-        .owned_objects(
-            sender,
-            Some(StructTag::new_gas_coin()),
-            Some(1),
-            None,
-            OwnedObjectReadMask::default(),
-        )
+        .owned_objects(sender)
+        .object_type(StructTag::new_gas_coin())
+        .page_size(1)
         .collect(Some(1))
         .await
         .expect("failed to fetch gas coin")
@@ -873,7 +927,7 @@ pub async fn split_coin_equal_tx(
     gas_budget: u64,
 ) -> Transaction {
     let coin_object = grpc_client
-        .objects([coin_to_split], ObjectReadMask::default())
+        .objects([coin_to_split])
         .await
         .expect("failed to fetch coin")
         .into_inner()

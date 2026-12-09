@@ -18,7 +18,7 @@ use iota_json_rpc_types::{
     IotaTransactionBlockResponseOptions, IotaTypeTag, MoveFunctionName, ObjectChange,
 };
 use iota_open_rpc::Module;
-use iota_package_resolver::{PackageStore, Resolver};
+use iota_package_resolver::{Limits, PackageStore, Resolver};
 use iota_sdk_types::{
     Address, GasPayment, SenderSignedTransaction, Transaction, TransactionEffects,
     TransactionEvents, TransactionExpiration, TransactionKind, TransactionV1, UserSignature,
@@ -112,7 +112,10 @@ impl WriteApi {
         Self {
             fullnode_grpc_client,
             transaction_builder: TransactionBuilder::new(Arc::new(reader)),
-            package_resolver: Arc::new(Resolver::new(package_resolver)),
+            package_resolver: Arc::new(Resolver::new_with_limits(
+                package_resolver,
+                Limits::default(),
+            )),
         }
     }
 
@@ -157,7 +160,9 @@ impl WriteApi {
 
         let response = self
             .fullnode_grpc_client
-            .simulate_transaction(tx, skip_checks, read_mask)
+            .simulate_transaction(tx)
+            .skip_checks(skip_checks)
+            .read_mask(read_mask)
             .await?
             .into_inner();
         let executed_transaction = response.executed_transaction()?;
@@ -280,10 +285,10 @@ impl WriteApi {
         // Resolve types against the packages the simulation published before falling
         // back to the database, so that a transaction publishing a package can decode
         // the types it introduces — an event from its `init`, for one.
-        let package_resolver = Arc::new(Resolver::new(SimulationPackageStore::new(
-            &sim.output_objects,
-            package_resolver.clone(),
-        )));
+        let package_resolver = Arc::new(Resolver::new_with_limits(
+            SimulationPackageStore::new(&sim.output_objects, package_resolver.clone()),
+            Limits::default(),
+        ));
 
         let fut1 = IotaTransactionBlock::try_from_with_package_resolver(
             sender_signed_tx,
@@ -384,10 +389,10 @@ impl WriteApi {
         // Resolve types against the packages the simulation published before falling
         // back to the database, so that a transaction publishing a package can decode
         // the types it introduces — an event from its `init`, for one.
-        let package_resolver = Arc::new(Resolver::new(SimulationPackageStore::new(
-            &simulation.output_objects,
-            package_resolver.clone(),
-        )));
+        let package_resolver = Arc::new(Resolver::new_with_limits(
+            SimulationPackageStore::new(&simulation.output_objects, package_resolver.clone()),
+            Limits::default(),
+        ));
         // timestamp is None because it represent a checkpoint one, on a dev inspect
         // operation we don't have this information.
         let events =

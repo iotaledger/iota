@@ -55,8 +55,6 @@ ignore = [
   "RUSTSEC-2024-0436",
   # backoff is unmaintained
   "RUSTSEC-2025-0012",
-  # adler is unmaintained
-  "RUSTSEC-2025-0056",
   # bincode is unmaintained
   "RUSTSEC-2025-0141",
   # soundness flaw in lru::IterMut. We do not call
@@ -70,25 +68,37 @@ ignore = [
   # we store have a `Drop` that can panic. Fixed in 0.18.2, which is blocked by
   # the msim determinism problem described above.
   "RUSTSEC-2026-0253",
-  # proc-macro-error2 is unmaintained
-  # Can be removed once `getset` updates: https://github.com/jbaublitz/getset/issues/132
-  "RUSTSEC-2026-0173",
-  # quick-xml DoS advisories, only reachable transitively via `object_store`
-  # (cloud-storage list XML parsing). Fixed in quick-xml >=0.41.0, but no
-  # released `object_store` pulls it yet (latest 0.14.0 requires ^0.40.1), so
-  # there is no upgrade path. Remove once `object_store` updates quick-xml.
+  # quick-xml DoS advisories in the cloud-storage list XML parsing of
+  # `object_store`. Fixed in quick-xml >=0.41.0, which our own `object_store`
+  # 0.14 uses, but `iota-analytics-indexer` still pulls quick-xml 0.37 through
+  # `snowflake-api` -> `object_store` 0.11. Every `snowflake-api` release
+  # requires `object_store` <=0.12, which never reaches quick-xml 0.41. Remove
+  # once a `snowflake-api` release moves to a fixed `object_store`.
   "RUSTSEC-2026-0194",
   # Same as above
   "RUSTSEC-2026-0195",
-  # `im` is unmaintained and its `OrdSet` insertion is unsound, together with
-  # its `bitmaps` dependency. Only reachable through `fastcrypto-zkp`; remove
-  # all three once that switches to `imbl`.
-  "RUSTSEC-2026-0248",
-  "RUSTSEC-2026-0251",
-  "RUSTSEC-2026-0247",
+  # crypto-bigint timing side channels, fixed only in >=0.7.6. The 0.5 line
+  # comes in through elliptic-curve 0.13 (k256, p256, p384 via fastcrypto) and
+  # has no patched release. Validators sign with Ed25519 and BLS; secp256k1 and
+  # secp256r1 secret keys are only used client-side. Remove once fastcrypto
+  # moves to elliptic-curve 0.14.
+  "RUSTSEC-2026-0387",
   # `clear_on_drop` is unmaintained. Only reachable through `bulletproofs`,
   # pinned by `fastcrypto`; neither has a newer release that drops it.
   "RUSTSEC-2026-0283",
+  # curve25519-dalek AVX-512 backend bug, fixed only in >=5.1.0. 4.1.3 comes in
+  # through `fastcrypto` and `bulletproofs`, whose latest releases still require
+  # 4.x. On 4.1.3 the AVX-512 backend is only used on nightly; we build on stable.
+  "RUSTSEC-2026-0620",
+  # `pin-utils` is unmaintained. Newer `hyper` and `aws-smithy-*` releases
+  # drop it, but `wasm-timer` (final release) still needs it, via
+  # `snowflake-api` -> `reqwest-retry` 0.7 in `iota-analytics-indexer`. The
+  # latest `snowflake-api` still requires `reqwest-retry` 0.7.
+  "RUSTSEC-2026-0441",
+  # `chrono` is unmaintained, and so is `humantime` because it wraps it. Both
+  # come in through `diesel`, `arrow`, `async-graphql` and `object_store`.
+  "RUSTSEC-2026-0543",
+  "RUSTSEC-2026-0542",
 ]
 # Threshold for security vulnerabilities, any vulnerability with a CVSS score
 # lower than the range specified will be ignored. Note that ignored advisories
@@ -250,12 +260,10 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # List of URLs for allowed Git repositories
 allow-git = [
   "https://github.com/iotaledger/iota-sim.git",
-  "https://github.com/MystenLabs/fastcrypto.git",
   "https://github.com/mystenlabs/anemo.git",
   "https://github.com/iotaledger/tokio-madsim-fork.git",
   "https://github.com/nextest-rs/datatest-stable.git",
   "https://github.com/zhiburt/tabled.git",
-  "https://github.com/iotaledger/iota-rust-sdk.git",
   "https://github.com/iotaledger/iota-bigtable.git",
   "https://github.com/iotaledger/flamegraph-svg.git",
 ]

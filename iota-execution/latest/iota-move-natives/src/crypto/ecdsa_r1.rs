@@ -12,8 +12,9 @@ use fastcrypto::{
     },
     traits::{RecoverableSignature, ToFromBytes},
 };
-use move_binary_format::errors::PartialVMResult;
-use move_core_types::gas_algebra::InternalGas;
+use iota_types::crypto::is_secp256r1_compact_encoding;
+use move_binary_format::errors::{PartialVMError, PartialVMResult};
+use move_core_types::{gas_algebra::InternalGas, vm_status::StatusCode};
 use move_vm_runtime::{native_charge_gas_early_exit, native_functions::NativeContext};
 use move_vm_types::{
     loaded_data::runtime_types::Type,
@@ -23,7 +24,7 @@ use move_vm_types::{
 };
 use smallvec::smallvec;
 
-use crate::NativesCostTable;
+use crate::{NativesCostTable, get_extension, object_runtime::ObjectRuntime};
 
 pub const FAIL_TO_RECOVER_PUBKEY: u64 = 0;
 pub const INVALID_SIGNATURE: u64 = 1;
@@ -63,10 +64,10 @@ pub struct EcdsaR1EcrecoverCostParams {
 /// `keccak256` cost constants, otherwise we use the `sha256` cost constants.
 ///   gas cost: ecdsa_r1_ecrecover_cost_base                    | covers various
 /// fixed costs in the oper
-///              + ecdsa_r1_ecrecover_msg_cost_per_byte    * size_of(msg) |
-///                covers cost of operating on each byte of `msg`
-///              + ecdsa_r1_ecrecover_msg_cost_per_block   * num_blocks(msg) |
-///                covers cost of operating on each block in `msg`
+///              + ecdsa_r1_ecrecover_msg_cost_per_byte    * size_of(msg) | covers cost of operating
+///                on each byte of `msg`
+///              + ecdsa_r1_ecrecover_msg_cost_per_block   * num_blocks(msg) | covers cost of
+///                operating on each block in `msg`
 /// Note: each block is of size `KECCAK256_BLOCK_SIZE` bytes for `keccak256` and
 /// `SHA256_BLOCK_SIZE` for `sha256`, and we round up.       `signature` is
 /// fixed size, so the cost is included in the base cost. **********************
@@ -137,9 +138,15 @@ pub fn ecrecover(
         return Ok(NativeResult::err(cost, INVALID_SIGNATURE));
     };
 
-    let pk = match hash {
-        KECCAK256 => sig.recover_with_hash::<Keccak256>(&msg_ref),
-        SHA256 => sig.recover_with_hash::<Sha256>(&msg_ref),
+    let strict = get_extension!(context, ObjectRuntime)?
+        .protocol_config
+        .secp256r1_ecrecover_checks_x_below_p();
+
+    let pk = match (hash, strict) {
+        (KECCAK256, true) => sig.recover_with_hash::<Keccak256>(&msg_ref),
+        (KECCAK256, false) => sig.recover_with_hash_legacy::<Keccak256>(&msg_ref),
+        (SHA256, true) => sig.recover_with_hash::<Sha256>(&msg_ref),
+        (SHA256, false) => sig.recover_with_hash_legacy::<Sha256>(&msg_ref),
         _ => Err(FastCryptoError::InvalidInput),
     };
 
@@ -181,11 +188,10 @@ pub struct EcdsaR1Secp256R1VerifyCostParams {
 /// If hash = 0, we use the `keccak256` cost constants, otherwise we use the
 /// `sha256` cost constants.   gas cost: ecdsa_r1_secp256r1_verify_cost_base
 /// | covers various fixed costs in the oper
-///              + ecdsa_r1_secp256r1_verify_msg_cost_per_byte    * size_of(msg)
-///                | covers cost of operating on each byte of `msg`
-///              + ecdsa_r1_secp256r1_verify_msg_cost_per_block   *
-///                num_blocks(msg)     | covers cost of operating on each block
-///                in `msg`
+///              + ecdsa_r1_secp256r1_verify_msg_cost_per_byte    * size_of(msg) | covers cost of
+///                operating on each byte of `msg`
+///              + ecdsa_r1_secp256r1_verify_msg_cost_per_block   * num_blocks(msg)     | covers
+///                cost of operating on each block in `msg`
 /// Note: each block is of size `KECCAK256_BLOCK_SIZE` bytes for `keccak256` and
 /// `SHA256_BLOCK_SIZE` for `sha256`, and we round up.       `signature` and
 /// `public_key` are fixed size, so their costs are included in the base cost.
@@ -259,6 +265,16 @@ pub fn secp256r1_verify(
         return Ok(NativeResult::ok(cost, smallvec![Value::bool(false)]));
     };
 
+    // Earlier protocol versions accept the SEC1 compact encoding.
+    // TODO(https://github.com/iotaledger/iota/issues/13951): when the
+    // fastcrypto dependency is updated to a version with
+    // `Secp256r1PublicKey::from_bytes_strict`, parse with it here instead.
+    let strict = get_extension!(context, ObjectRuntime)?
+        .protocol_config
+        .secp256r1_strict_public_keys();
+    if strict && is_secp256r1_compact_encoding(&public_key_bytes_ref) {
+        return Ok(NativeResult::ok(cost, smallvec![Value::bool(false)]));
+    }
     let Ok(pk) = <Secp256r1PublicKey as ToFromBytes>::from_bytes(&public_key_bytes_ref) else {
         return Ok(NativeResult::ok(cost, smallvec![Value::bool(false)]));
     };
@@ -270,4 +286,49 @@ pub fn secp256r1_verify(
     };
 
     Ok(NativeResult::ok(cost, smallvec![Value::bool(result)]))
+}
+
+#[derive(Clone)]
+pub struct EcdsaR1Secp256r1ValidatePubkeyCostParams {
+    pub ecdsa_r1_secp256r1_validate_pubkey_cost_base: Option<InternalGas>,
+}
+
+/// Implementation of the Move native function
+/// `ecdsa_r1::secp256r1_validate_pubkey(public_key: &vector<u8>): bool`
+///
+/// Returns `true` if `public_key` is a valid point on the secp256r1 curve in
+/// SEC1 form, compressed (33 bytes) or uncompressed (65 bytes), `false`
+/// otherwise. The SEC1 compact encoding (first byte `0x05`) is rejected.
+/// Passkey public keys use the same secp256r1 curve.
+///
+/// gas cost: ecdsa_r1_secp256r1_validate_pubkey_cost_base
+pub fn secp256r1_validate_pubkey(
+    context: &mut NativeContext,
+    ty_args: Vec<Type>,
+    mut args: VecDeque<Value>,
+) -> PartialVMResult<NativeResult> {
+    debug_assert!(ty_args.is_empty());
+    debug_assert!(args.len() == 1);
+
+    let cost_base = context
+        .extensions()
+        .get::<NativesCostTable>()?
+        .ecdsa_r1_secp256r1_validate_pubkey_cost_params
+        .ecdsa_r1_secp256r1_validate_pubkey_cost_base
+        .ok_or_else(|| {
+            PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+                .with_message("Gas cost for secp256r1_validate_pubkey not available".to_string())
+        })?;
+    native_charge_gas_early_exit!(context, cost_base);
+
+    let pubkey = pop_arg!(args, VectorRef);
+    let pubkey_ref = pubkey.as_bytes_ref();
+    let cost = context.gas_used();
+
+    // TODO(https://github.com/iotaledger/iota/issues/13951): when the
+    // fastcrypto dependency is updated to a version with
+    // `Secp256r1PublicKey::from_bytes_strict`, parse with it here instead.
+    let is_valid = !is_secp256r1_compact_encoding(&pubkey_ref)
+        && Secp256r1PublicKey::from_bytes(&pubkey_ref).is_ok();
+    Ok(NativeResult::ok(cost, smallvec![Value::bool(is_valid)]))
 }

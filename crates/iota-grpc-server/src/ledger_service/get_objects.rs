@@ -23,7 +23,7 @@ use prost_types::FieldMask;
 use crate::{
     constants::validate_max_message_size,
     error::{ObjectNotFoundError, RpcError},
-    merge::Merge,
+    metrics::{RequestMetrics, ResponseItemKind},
     types::{GrpcReader, ObjectsStreamResult},
     validation::validate_read_mask,
 };
@@ -67,20 +67,27 @@ pub(crate) fn validate_get_object_requests(
 /// ## Reference Fields
 /// - `reference` - includes all reference fields
 ///   - `reference.object_id` - the ID of the object to fetch
-///   - `reference.version` - the version of the object, which can be used to
-///     fetch a specific historical version or the latest version if not
-///     provided
-///   - `reference.digest` - the digest of the object contents, which can be
-///     used for integrity verification
+///   - `reference.version` - the version of the object, which can be used to fetch a specific
+///     historical version or the latest version if not provided
+///   - `reference.digest` - the digest of the object contents, which can be used for integrity
+///     verification
 ///
 /// ## Data Fields
 /// - `bcs` - the full BCS-encoded object
+/// - `json` - the object's Move contents rendered as JSON. Must be named explicitly in the read
+///   mask; a bare `*` wildcard or parent does not pull it in, since rendering it requires Move
+///   type-layout resolution.
+/// - `display` - the object's rendered Display template output. Must be named explicitly in the
+///   read mask; a bare `*` wildcard or parent does not pull it in, since rendering it requires Move
+///   type-layout resolution and a display-template lookup.
 #[tracing::instrument(
-    skip(reader, requests),
+    skip(reader, metrics, requests),
     fields(batch_size = requests.as_ref().map_or(0, |r| r.requests.len()))
 )]
 pub(crate) fn get_objects(
     reader: Arc<GrpcReader>,
+    max_json_move_value_size: usize,
+    metrics: RequestMetrics,
     GetObjectsRequest {
         requests,
         read_mask,
@@ -88,6 +95,7 @@ pub(crate) fn get_objects(
         ..
     }: GetObjectsRequest,
 ) -> Result<impl Stream<Item = ObjectsStreamResult> + Send, RpcError> {
+    metrics.record_requested_max_message_size(max_message_size_bytes);
     let requests = requests
         .map(|r| r.requests)
         .unwrap_or_default()
@@ -111,7 +119,13 @@ pub(crate) fn get_objects(
         (object_id, version),
         {
             // Lazily fetch the object only when needed
-            let object_result = match get_object_impl(&reader, object_id, version, &read_mask) {
+            let object_result = match get_object_impl(
+                &reader,
+                object_id,
+                version,
+                max_json_move_value_size,
+                &read_mask,
+            ) {
                 Ok(object) => ObjectResult::default().with_object(object),
                 Err(error) => ObjectResult::default().with_error(error.into_status_proto()),
             };
@@ -119,6 +133,7 @@ pub(crate) fn get_objects(
             let object_size = object_result.encoded_len();
             (object_result, object_size)
         },
+        |size| metrics.record_response_item(ResponseItemKind::Object, size),
         max_message_size,
         GetObjectsResponse,
         objects,
@@ -128,9 +143,10 @@ pub(crate) fn get_objects(
 
 #[tracing::instrument(skip(reader))]
 fn get_object_impl(
-    reader: &GrpcReader,
+    reader: &Arc<GrpcReader>,
     object_id: ObjectId,
     version: Option<u64>,
+    max_json_move_value_size: usize,
     read_mask: &FieldMaskTree,
 ) -> Result<Object, RpcError> {
     let object = if let Some(version) = version {
@@ -143,5 +159,6 @@ fn get_object_impl(
             .ok_or_else(|| ObjectNotFoundError::new(object_id))?
     };
 
-    Object::merge_from(object, read_mask).map_err(|e| e.with_context("failed to merge object"))
+    crate::merge::merge_object(object, reader, max_json_move_value_size, read_mask)
+        .map_err(|e| e.with_context("failed to merge object"))
 }

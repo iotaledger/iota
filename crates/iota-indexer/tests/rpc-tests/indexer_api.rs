@@ -2,43 +2,56 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    collections::HashMap,
     str::FromStr,
     time::{Duration, SystemTime},
 };
 
-use iota_indexer::errors::IndexerError;
+use iota_indexer::{config::RetentionConfig, errors::IndexerError, pruning::pruner::PrunableTable};
 use iota_json::{call_args, type_args};
-use iota_json_rpc_api::{IndexerApiClient, TransactionBuilderClient, WriteApiClient};
+use iota_json_rpc_api::{
+    IndexerApiClient, ReadApiClient, TransactionBuilderClient, WriteApiClient,
+};
 use iota_json_rpc_types::{
-    EventFilter, EventPage, IotaMoveValue, IotaObjectDataFilter, IotaObjectDataOptions,
-    IotaObjectResponseQuery, IotaTransactionBlockData, IotaTransactionBlockKind,
-    IotaTransactionBlockResponseOptions, IotaTransactionBlockResponseQuery,
-    IotaTransactionBlockResponseQueryV2, IotaTransactionKind, ObjectsPage, TransactionFilter,
-    TransactionFilterV2,
+    CheckpointId, EventFilter, EventPage, IotaMoveValue, IotaObjectDataFilter,
+    IotaObjectDataOptions, IotaObjectResponseQuery, IotaTransactionBlockData,
+    IotaTransactionBlockKind, IotaTransactionBlockResponseOptions,
+    IotaTransactionBlockResponseQuery, IotaTransactionBlockResponseQueryV2, IotaTransactionKind,
+    MAX_FILTER_NODES, ObjectsPage, TransactionFilter, TransactionFilterV2,
 };
 use iota_sdk_crypto::simple::SimpleKeypair;
 use iota_sdk_types::{
-    Address, Command, Identifier, ObjectId, StructTag, Transaction, TransactionDigest, TypeTag,
+    Address, Command, Digest, Identifier, ObjectId, ObjectReference, StructTag, Transaction,
+    TransactionDigest, TypeTag,
 };
 use iota_test_transaction_builder::{TestTransactionBuilder, split_coin_equal_tx};
 use iota_types::{
     crypto::{AccountPrivateKey, get_key_pair},
     dynamic_field::DynamicFieldName,
+    effects::TransactionEffectsAPI,
     programmable_transaction_builder::ProgrammableTransactionBuilder,
     quorum_driver_types::ExecuteTransactionRequestType,
     transaction::{CallArg, TransactionAPI},
     utils::to_sender_signed_transaction,
 };
 use itertools::Itertools;
-use jsonrpsee::http_client::HttpClient;
+use jsonrpsee::{core::ClientError, http_client::HttpClient, types::error::INVALID_PARAMS_CODE};
 use move_core_types::annotated_value::MoveValue;
+use rstest::rstest;
+use test_cluster::smart_account::{
+    CUSTOM_AUTHENTICATOR_FUNCTION, CUSTOM_AUTHENTICATOR_MODULE, chain_identifier,
+    create_account_tx, created_account, custom_authenticator_package_path, ed25519_key, key_id,
+    rotate_public_key, rotate_to_custom_authenticator,
+};
 
 use crate::{
     coin_api::execute_move_call,
     common::{
-        ApiTestSetup, execute_tx_and_wait_for_indexer_checkpoint, execute_tx_must_succeed,
-        indexer_wait_for_checkpoint, indexer_wait_for_latest_checkpoint, indexer_wait_for_object,
-        indexer_wait_for_transaction, publish_test_move_package, rpc_call_error_msg_matches,
+        ApiTestSetup, WATERMARK_REFRESH_TIMEOUT, assert_reports_data_pruned,
+        execute_dummy_tx_and_wait_for_indexer, execute_tx_and_wait_for_indexer_checkpoint,
+        execute_tx_must_succeed, indexer_wait_for_checkpoint, indexer_wait_for_latest_checkpoint,
+        indexer_wait_for_object, indexer_wait_for_transaction, publish_move_package,
+        publish_test_move_package, retry_with_timeout, rpc_call_error_msg_matches,
         start_test_cluster_with_read_write_indexer,
     },
     write_api::{create_basic_object, deploy_basics_pkg},
@@ -71,7 +84,13 @@ fn query_events_no_events_descending() {
             .await
             .unwrap();
 
-        assert_eq!(indexer_events, EventPage::empty())
+        assert_eq!(
+            indexer_events,
+            EventPage {
+                oldest_available_checkpoint: Some(0u64.into()),
+                ..EventPage::empty()
+            }
+        )
     });
 }
 
@@ -102,8 +121,323 @@ fn query_events_no_events_ascending() {
             .await
             .unwrap();
 
-        assert_eq!(indexer_events, EventPage::empty())
+        assert_eq!(
+            indexer_events,
+            EventPage {
+                oldest_available_checkpoint: Some(0u64.into()),
+                ..EventPage::empty()
+            }
+        )
     });
+}
+
+/// Returns the `oldest_available_checkpoint` reported for `filter`.
+async fn events_oldest_available_checkpoint(
+    client: &HttpClient,
+    filter: EventFilter,
+) -> Option<u64> {
+    client
+        .query_events(filter, None, None, None)
+        .await
+        .expect("query_events should succeed")
+        .oldest_available_checkpoint
+        .map(|cp| *cp)
+}
+
+#[tokio::test]
+async fn query_events_reports_oldest_available_checkpoint() {
+    // Only `tx_senders` is pruned; every other table, `events` included, is
+    // retained. A sender-filtered query reads `tx_senders` while a
+    // package-filtered one does not, so they report different checkpoints.
+    let overrides = HashMap::from([(PrunableTable::TxSenders, 1)]);
+    let (cluster, store, client) = &start_test_cluster_with_read_write_indexer(
+        Some("test_query_events_reports_oldest_available_checkpoint"),
+        None,
+        Some(RetentionConfig::new(100, overrides)),
+    )
+    .await;
+
+    indexer_wait_for_checkpoint(store, 1).await;
+
+    let by_sender = EventFilter::Sender(
+        Address::from_str("0x9a934a2644c4ca2decbe3d126d80720429c5e31896aa756765afa23ae2cb4b99")
+            .unwrap(),
+    );
+    let by_package = EventFilter::Package(ObjectId::from_str("0x2").unwrap());
+
+    let oldest = retry_with_timeout(WATERMARK_REFRESH_TIMEOUT, || {
+        events_oldest_available_checkpoint(client, by_sender.clone())
+    })
+    .await
+    .expect("timeout waiting for the reported oldest available checkpoint");
+    assert_eq!(oldest, 0);
+    assert_eq!(
+        events_oldest_available_checkpoint(client, by_package.clone()).await,
+        Some(0)
+    );
+
+    let transactions = client
+        .query_transaction_blocks(
+            IotaTransactionBlockResponseQuery {
+                filter: None,
+                options: None,
+            },
+            None,
+            Some(1),
+            None,
+        )
+        .await
+        .unwrap();
+    let tx_digest = transactions
+        .data
+        .first()
+        .expect("the indexer has at least one transaction")
+        .digest;
+    assert_eq!(
+        events_oldest_available_checkpoint(client, EventFilter::Transaction(tx_digest)).await,
+        Some(0)
+    );
+
+    cluster.force_new_epoch().await;
+
+    // Once `tx_senders` is pruned, the sender filter reports a checkpoint
+    // above the genesis one.
+    retry_with_timeout(WATERMARK_REFRESH_TIMEOUT, || async {
+        events_oldest_available_checkpoint(client, by_sender.clone())
+            .await
+            .filter(|cp| *cp > 0)
+    })
+    .await
+    .expect("timeout waiting for a checkpoint above the pruned genesis one");
+
+    // The package filter does not read `tx_senders`, so pruning it does not
+    // change what that filter reports.
+    assert_eq!(
+        events_oldest_available_checkpoint(client, by_package).await,
+        Some(0)
+    );
+}
+
+/// Returns the `oldest_available_checkpoint` reported for `filter` by
+/// `iotax_queryTransactionBlocks`.
+///
+/// Queries in descending order, since an ascending page with no cursor starts
+/// below the watermark once `tx_senders` is pruned, which `FromOrToAddress`
+/// answers with an error rather than a page.
+async fn transaction_blocks_oldest_available_checkpoint(
+    client: &HttpClient,
+    filter: TransactionFilter,
+) -> Option<u64> {
+    client
+        .query_transaction_blocks(
+            IotaTransactionBlockResponseQuery::new_with_filter(filter),
+            None,
+            None,
+            Some(true),
+        )
+        .await
+        .expect("query_transaction_blocks should succeed")
+        .oldest_available_checkpoint
+        .map(|cp| *cp)
+}
+
+#[tokio::test]
+async fn query_transaction_blocks_reports_oldest_available_checkpoint() {
+    // Only `tx_senders` is pruned; every other table is retained. A
+    // sender-filtered query reads `tx_senders` while a kind-filtered one does
+    // not, so they report different checkpoints.
+    let overrides = HashMap::from([(PrunableTable::TxSenders, 1)]);
+    let (cluster, store, client) = &start_test_cluster_with_read_write_indexer(
+        Some("test_query_transaction_blocks_reports_oldest_available_checkpoint"),
+        None,
+        Some(RetentionConfig::new(100, overrides)),
+    )
+    .await;
+
+    indexer_wait_for_checkpoint(store, 1).await;
+
+    let sender =
+        Address::from_str("0x9a934a2644c4ca2decbe3d126d80720429c5e31896aa756765afa23ae2cb4b99")
+            .unwrap();
+    let by_sender = TransactionFilter::FromAddress(sender);
+    // Reads `tx_senders` too.
+    let by_affected_address = TransactionFilter::FromOrToAddress { addr: sender };
+    let by_kind = TransactionFilter::TransactionKind(IotaTransactionKind::ProgrammableTransaction);
+    // Reads `transactions`, `pruner_cp_watermark` and `tx_global_order`, none
+    // of which this test prunes.
+    let by_checkpoint = TransactionFilter::Checkpoint(0);
+
+    let oldest = retry_with_timeout(WATERMARK_REFRESH_TIMEOUT, || {
+        transaction_blocks_oldest_available_checkpoint(client, by_sender.clone())
+    })
+    .await
+    .expect("timeout waiting for the reported oldest available checkpoint");
+    assert_eq!(oldest, 0);
+    for filter in [
+        by_affected_address.clone(),
+        by_kind.clone(),
+        by_checkpoint.clone(),
+    ] {
+        assert_eq!(
+            transaction_blocks_oldest_available_checkpoint(client, filter).await,
+            Some(0)
+        );
+    }
+
+    cluster.force_new_epoch().await;
+
+    // Once `tx_senders` is pruned, the filters that read it report a checkpoint
+    // above the genesis one.
+    for filter in [by_sender, by_affected_address] {
+        retry_with_timeout(WATERMARK_REFRESH_TIMEOUT, || async {
+            transaction_blocks_oldest_available_checkpoint(client, filter.clone())
+                .await
+                .filter(|cp| *cp > 0)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timeout waiting for {filter:?} to report a checkpoint above the pruned genesis one"
+            )
+        });
+    }
+
+    // These filters do not read `tx_senders`, so pruning it does not change
+    // what they report.
+    for filter in [by_kind, by_checkpoint] {
+        assert_eq!(
+            transaction_blocks_oldest_available_checkpoint(client, filter).await,
+            Some(0)
+        );
+    }
+}
+
+/// A `Checkpoint` filter reads `tx_global_order` alongside the tables holding
+/// the transactions, so pruning it alone is enough to make the query fail.
+#[tokio::test]
+async fn query_transaction_blocks_by_checkpoint_fails_when_tx_global_order_is_pruned() {
+    // Only `tx_global_order` is pruned; the tables holding the transactions
+    // are retained.
+    let overrides = HashMap::from([(PrunableTable::TxGlobalOrder, 1)]);
+    let (cluster, store, client) = &start_test_cluster_with_read_write_indexer(
+        Some("test_query_transaction_blocks_by_checkpoint_fails_when_tx_global_order_is_pruned"),
+        None,
+        Some(RetentionConfig::new(100, overrides)),
+    )
+    .await;
+
+    indexer_wait_for_checkpoint(store, 1).await;
+
+    let by_checkpoint = TransactionFilter::Checkpoint(0);
+    assert_eq!(
+        transaction_blocks_oldest_available_checkpoint(client, by_checkpoint.clone()).await,
+        Some(0)
+    );
+
+    cluster.force_new_epoch().await;
+
+    // Once `tx_global_order` is pruned past the genesis checkpoint, a query for
+    // that checkpoint fails.
+    retry_with_timeout(WATERMARK_REFRESH_TIMEOUT, || async {
+        client
+            .query_transaction_blocks(
+                IotaTransactionBlockResponseQuery::new_with_filter(by_checkpoint.clone()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .err()
+    })
+    .await
+    .expect("timeout waiting for the pruned checkpoint query to fail");
+}
+
+/// A cursor digest pruned from `tx_global_order` is reported as pruned data,
+/// whichever other tables the query reads.
+#[tokio::test]
+async fn queries_report_a_pruned_cursor_as_data_pruned() {
+    // Only `tx_global_order` is pruned; every other table is retained.
+    let overrides = HashMap::from([(PrunableTable::TxGlobalOrder, 1)]);
+    let (cluster, store, client) = &start_test_cluster_with_read_write_indexer(
+        Some("test_queries_report_a_pruned_cursor_as_data_pruned"),
+        None,
+        Some(RetentionConfig::new(100, overrides)),
+    )
+    .await;
+
+    indexer_wait_for_checkpoint(store, 1).await;
+    let epoch_0_tx_digest = *client
+        .get_checkpoint(CheckpointId::SequenceNumber(0))
+        .await
+        .expect("the genesis checkpoint is still there")
+        .transactions
+        .first()
+        .expect("the genesis checkpoint holds the genesis transaction");
+
+    cluster.force_new_epoch().await;
+    let oldest_available_epoch = 1;
+    let epoch_1_tx_digest = execute_dummy_tx_and_wait_for_indexer(cluster, store, client).await;
+    let epoch_1_checkpoint = *client
+        .get_latest_checkpoint_sequence_number()
+        .await
+        .expect("the latest checkpoint is indexed");
+
+    let address = Address::ZERO;
+    for filter in [
+        TransactionFilter::FromOrToAddress { addr: address },
+        TransactionFilter::FromAddress(address),
+        TransactionFilter::Checkpoint(epoch_1_checkpoint),
+    ] {
+        let query = IotaTransactionBlockResponseQuery::new_with_filter(filter.clone());
+        assert_reports_data_pruned(
+            client,
+            &format!("iotax_queryTransactionBlocks {filter:?}"),
+            oldest_available_epoch,
+            || {
+                client.query_transaction_blocks(
+                    query.clone(),
+                    Some(epoch_0_tx_digest),
+                    None,
+                    Some(true),
+                )
+            },
+        )
+        .await;
+
+        client
+            .query_transaction_blocks(query, Some(epoch_1_tx_digest), None, Some(true))
+            .await
+            .expect("a cursor from the current epoch works");
+    }
+
+    let pruned_cursor = iota_types::event::EventID {
+        tx_digest: epoch_0_tx_digest,
+        event_seq: 0,
+    };
+    assert_reports_data_pruned(client, "iotax_queryEvents", oldest_available_epoch, || {
+        client.query_events(
+            EventFilter::Sender(address),
+            Some(pruned_cursor),
+            None,
+            Some(true),
+        )
+    })
+    .await;
+
+    let available_cursor = iota_types::event::EventID {
+        tx_digest: epoch_1_tx_digest,
+        event_seq: 0,
+    };
+    client
+        .query_events(
+            EventFilter::Sender(address),
+            Some(available_cursor),
+            None,
+            Some(true),
+        )
+        .await
+        .expect("a cursor from the current epoch works");
 }
 
 #[test]
@@ -529,6 +863,73 @@ fn test_get_owned_objects() -> Result<(), anyhow::Error> {
         assert_eq!(5, objects.data.len());
 
         Ok(())
+    })
+}
+
+/// Returns `count` copies of the same struct type filter.
+fn struct_type_terms(count: usize) -> Vec<IotaObjectDataFilter> {
+    let struct_tag = StructTag::from_str("0x2::coin::Coin").expect("valid struct tag");
+    vec![IotaObjectDataFilter::StructType(struct_tag); count]
+}
+
+/// The combining filter counts as one node, so the largest accepted filter has
+/// `MAX_FILTER_NODES - 1` terms.
+#[rstest]
+#[case::match_any(IotaObjectDataFilter::MatchAny(struct_type_terms(MAX_FILTER_NODES - 1)))]
+#[case::match_none(IotaObjectDataFilter::MatchNone(struct_type_terms(MAX_FILTER_NODES - 1)))]
+fn get_owned_objects_filter_passes(#[case] filter: IotaObjectDataFilter) {
+    let ApiTestSetup {
+        runtime,
+        store,
+        client,
+        cluster,
+    } = ApiTestSetup::get_or_init();
+
+    runtime.block_on(async move {
+        indexer_wait_for_checkpoint(store, 1).await;
+
+        client
+            .get_owned_objects(
+                cluster.get_address_0(),
+                Some(IotaObjectResponseQuery::new_with_filter(filter)),
+                None,
+                None,
+            )
+            .await
+            .expect("a filter within the node limit must succeed");
+    })
+}
+
+#[rstest]
+#[case::match_any(IotaObjectDataFilter::MatchAny(struct_type_terms(MAX_FILTER_NODES)))]
+#[case::match_none(IotaObjectDataFilter::MatchNone(struct_type_terms(MAX_FILTER_NODES)))]
+fn get_owned_objects_filter_rejected(#[case] filter: IotaObjectDataFilter) {
+    let ApiTestSetup {
+        runtime,
+        store,
+        client,
+        cluster,
+    } = ApiTestSetup::get_or_init();
+
+    runtime.block_on(async move {
+        indexer_wait_for_checkpoint(store, 1).await;
+
+        let result = client
+            .get_owned_objects(
+                cluster.get_address_0(),
+                Some(IotaObjectResponseQuery::new_with_filter(filter)),
+                None,
+                None,
+            )
+            .await;
+        let Err(ClientError::Call(error)) = result else {
+            panic!("expected a call error, got {result:?}");
+        };
+        assert_eq!(error.code(), INVALID_PARAMS_CODE);
+        assert_eq!(
+            error.message(),
+            format!("invalid object filter: filter exceeds the limit of {MAX_FILTER_NODES} nodes")
+        );
     })
 }
 
@@ -1835,5 +2236,172 @@ fn get_owned_objects_matches_struct_type_exactly() {
                 .await
                 .is_empty()
         );
+    })
+}
+
+/// Returns the `key_id` of `key` in the form `getSmartAccounts` takes it.
+fn key_digest(key: &SimpleKeypair) -> Digest {
+    Digest::new(key_id(&key.public_key()))
+}
+
+/// Creates a `SmartAccount` with `key` attached, sent by a fresh funded
+/// address, and waits for the indexer to index it.
+async fn create_account(setup: &ApiTestSetup, key: &SimpleKeypair) -> ObjectReference {
+    let ApiTestSetup {
+        cluster,
+        store,
+        client,
+        ..
+    } = setup;
+    let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
+    let rgp = cluster.get_reference_gas_price().await;
+    let gas = cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), sender)
+        .await;
+    let tx = create_account_tx(&chain_identifier(cluster), sender, gas, rgp, key);
+    let effects = cluster
+        .execute_transaction(to_sender_signed_transaction(tx, &sender_key))
+        .await;
+    indexer_wait_for_transaction(*effects.transaction_digest(), store, client).await;
+    created_account(&effects)
+}
+
+/// Publishes the test package with an authenticator that is not the built-in
+/// one, sent by a fresh funded address, waits for the indexer to index it, and
+/// returns the package id.
+async fn publish_custom_authenticator(setup: &ApiTestSetup) -> ObjectId {
+    let ApiTestSetup {
+        cluster,
+        store,
+        client,
+        ..
+    } = setup;
+    let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
+    let keypair = SimpleKeypair::from(sender_key);
+    let rgp = cluster.get_reference_gas_price().await;
+    let gas = cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), sender)
+        .await;
+    indexer_wait_for_object(client, gas.object_id, gas.version).await;
+    let (package_ref, response) = publish_move_package(
+        client,
+        sender,
+        &keypair,
+        &custom_authenticator_package_path(),
+    )
+    .await
+    .expect("publishing the custom authenticator package should succeed");
+    indexer_wait_for_transaction(response.digest, store, client).await;
+    package_ref.object_id
+}
+
+/// Two accounts with the same key are paged by id, one per page.
+#[test]
+fn get_smart_accounts_pages_by_account_id() -> Result<(), anyhow::Error> {
+    let setup = ApiTestSetup::get_or_init();
+    let ApiTestSetup {
+        runtime, client, ..
+    } = setup;
+
+    runtime.block_on(async move {
+        let key = ed25519_key(10);
+        let mut accounts = [
+            create_account(setup, &key).await.object_id,
+            create_account(setup, &key).await.object_id,
+        ];
+        accounts.sort();
+        let [first, second] = accounts;
+
+        let page = client
+            .get_smart_accounts(key_digest(&key), None, Some(1))
+            .await?;
+        assert_eq!(page.data, vec![first]);
+        assert_eq!(page.next_cursor, Some(first));
+        assert!(page.has_next_page);
+
+        let page = client
+            .get_smart_accounts(key_digest(&key), page.next_cursor, None)
+            .await?;
+        assert_eq!(page.data, vec![second]);
+        assert_eq!(page.next_cursor, Some(second));
+        assert!(!page.has_next_page);
+        Ok(())
+    })
+}
+
+/// Rotating the key moves the account from the old key to the new one.
+#[test]
+fn get_smart_accounts_follows_a_key_rotation() -> Result<(), anyhow::Error> {
+    let setup = ApiTestSetup::get_or_init();
+    let ApiTestSetup {
+        runtime,
+        cluster,
+        store,
+        client,
+    } = setup;
+
+    runtime.block_on(async move {
+        let key = ed25519_key(11);
+        let new_key = ed25519_key(12);
+        let account = create_account(setup, &key).await;
+        let page = client
+            .get_smart_accounts(key_digest(&new_key), None, None)
+            .await?;
+        assert_eq!(page.data, vec![]);
+
+        let effects =
+            rotate_public_key(cluster, &chain_identifier(cluster), account, &key, &new_key).await;
+        indexer_wait_for_transaction(*effects.transaction_digest(), store, client).await;
+
+        let page = client
+            .get_smart_accounts(key_digest(&key), None, None)
+            .await?;
+        assert_eq!(page.data, vec![]);
+        let page = client
+            .get_smart_accounts(key_digest(&new_key), None, None)
+            .await?;
+        assert_eq!(page.data, vec![account.object_id]);
+        Ok(())
+    })
+}
+
+/// Switching the account to a custom authenticator detaches its key.
+#[test]
+fn get_smart_accounts_omits_a_detached_key() -> Result<(), anyhow::Error> {
+    let setup = ApiTestSetup::get_or_init();
+    let ApiTestSetup {
+        runtime,
+        cluster,
+        store,
+        client,
+    } = setup;
+
+    runtime.block_on(async move {
+        let key = ed25519_key(13);
+        let account = create_account(setup, &key).await;
+        let page = client
+            .get_smart_accounts(key_digest(&key), None, None)
+            .await?;
+        assert_eq!(page.data, vec![account.object_id]);
+
+        let package_id = publish_custom_authenticator(setup).await;
+        let effects = rotate_to_custom_authenticator(
+            cluster,
+            account,
+            &key,
+            package_id,
+            CUSTOM_AUTHENTICATOR_MODULE,
+            CUSTOM_AUTHENTICATOR_FUNCTION,
+        )
+        .await;
+        indexer_wait_for_transaction(*effects.transaction_digest(), store, client).await;
+
+        let page = client
+            .get_smart_accounts(key_digest(&key), None, None)
+            .await?;
+        assert_eq!(page.data, vec![]);
+        assert_eq!(page.next_cursor, None);
+        assert!(!page.has_next_page);
+        Ok(())
     })
 }

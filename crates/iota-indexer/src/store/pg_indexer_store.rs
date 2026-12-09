@@ -3,11 +3,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use core::result::Result::Ok;
-use std::{any::Any as StdAny, collections::HashMap, time::Duration};
+use std::{
+    any::Any as StdAny,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use diesel::{
-    ExpressionMethods, OptionalExtension, PgConnection, QueryDsl, RunQueryDsl,
+    ExpressionMethods, OptionalExtension, PgConnection, QueryDsl, RunQueryDsl, SelectableHelper,
     dsl::{max, min, sql},
     sql_types::{Array, BigInt, Bytea, Nullable, SmallInt, Text},
     upsert::excluded,
@@ -17,7 +22,6 @@ use iota_protocol_config::ProtocolConfig;
 use iota_sdk_types::{CheckpointDigest, ObjectId};
 use iota_types::digests::ChainIdentifier;
 use itertools::Itertools;
-use strum::IntoEnumIterator;
 use tap::TapFallible;
 use tracing::info;
 
@@ -27,7 +31,7 @@ use crate::{
     errors::{Context, IndexerError},
     ingestion::{
         common::{
-            persist::CommitterWatermark,
+            persist::CommitterTables,
             prepare::{
                 CheckpointObjectChanges, LiveObject, RemovedObject,
                 retain_latest_objects_from_checkpoint_batch,
@@ -40,7 +44,10 @@ use crate::{
     models::{
         checkpoints::{StoredChainIdentifier, StoredCheckpoint, StoredCpTx},
         display::StoredDisplay,
-        epoch::{StoredEpochInfo, StoredFeatureFlag, StoredProtocolConfig},
+        epoch::{
+            EndOfEpochUpdate, EpochLowerBounds, StartOfEpochUpdate, StoredEpochInfo,
+            StoredFeatureFlag, StoredProtocolConfig,
+        },
         events::StoredEvent,
         obj_indices::StoredObjectVersion,
         objects::{
@@ -48,9 +55,12 @@ use crate::{
             StoredObject, StoredObjects,
         },
         packages::StoredPackage,
+        smart_account_keys::{
+            StoredSmartAccountKey, key_rows_to_delete, keys_of_smart_accounts, smart_accounts_among,
+        },
         transactions::{OptimisticTransaction, StoredTransaction, TxGlobalOrder},
         tx_indices::TxIndexSplit,
-        watermarks::StoredWatermark,
+        watermarks::{StoredWatermark, WatermarkLowerBounds, WatermarkUpperBounds},
     },
     on_conflict_do_update, on_conflict_do_update_with_condition, persist_chunk_into_table,
     persist_chunk_into_table_in_existing_connection,
@@ -61,9 +71,9 @@ use crate::{
         event_emit_package, event_senders, event_struct_instantiation, event_struct_module,
         event_struct_name, event_struct_package, events, feature_flags, objects,
         objects_backward_history, objects_version, optimistic_transactions, packages,
-        protocol_configs, pruner_cp_watermark, transactions, tx_calls_fun, tx_calls_mod,
-        tx_calls_pkg, tx_changed_objects, tx_global_order, tx_input_objects, tx_kinds,
-        tx_recipients, tx_senders, tx_wrapped_or_deleted_objects, watermarks,
+        protocol_configs, pruner_cp_watermark, smart_account_keys, transactions, tx_calls_fun,
+        tx_calls_mod, tx_calls_pkg, tx_changed_objects, tx_global_order, tx_input_objects,
+        tx_kinds, tx_recipients, tx_senders, tx_wrapped_or_deleted_objects, watermarks,
     },
     store::{IndexerStore, diesel_macro},
     transactional_blocking_with_retry,
@@ -73,11 +83,22 @@ use crate::{
     },
 };
 
-/// Lower bounds of one epoch
-struct EpochLowerBounds {
-    first_checkpoint_id: u64,
-    first_tx_sequence_number: u64,
-    first_optimistic_sequence_number: u64,
+/// Lower bounds of epochs, by epoch number.
+pub(crate) struct EpochLowerBoundsMap(HashMap<u64, EpochLowerBounds>);
+
+impl EpochLowerBoundsMap {
+    /// Returns the lower bounds of `epoch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the `epochs` table has no row for `epoch`.
+    pub(crate) fn get(&self, epoch: u64) -> Result<&EpochLowerBounds, IndexerError> {
+        self.0.get(&epoch).ok_or_else(|| {
+            IndexerError::PersistentStorageDataCorruption(format!(
+                "epoch {epoch} not found in epoch mapping",
+            ))
+        })
+    }
 }
 
 #[macro_export]
@@ -123,7 +144,7 @@ pub struct PgIndexerStoreConfig {
 pub struct PgIndexerStore {
     blocking_cp: ConnectionPool,
     metrics: IndexerMetrics,
-    partition_manager: PgPartitionManager,
+    pub(crate) partition_manager: PgPartitionManager,
     pub(crate) config: PgIndexerStoreConfig,
 }
 
@@ -257,10 +278,39 @@ impl PgIndexerStore {
         Ok(())
     }
 
+    /// Persists to `objects` only, without writing to `smart_account_keys`.
     pub(crate) fn persist_live_objects(
         &self,
         objects: Vec<LiveObject>,
     ) -> Result<(), IndexerError> {
+        self.persist_live_objects_and_smart_account_keys(objects, &HashSet::new())
+    }
+
+    /// Writes `objects`, and the public key fields among them that are attached to one of
+    /// `smart_accounts` to `smart_account_keys`, in one database transaction.
+    ///
+    /// Since the keys are picked from `objects`, the synchronization between optimistic and
+    /// checkpoint indexing that we have for `objects` also covers `smart_account_keys`.
+    ///
+    /// The rows/versions already written earlier by the optimistic path are skipped, for both
+    /// tables.
+    ///
+    /// # Errors
+    /// Fails if a key field does not decode as a public key, see
+    /// [`StoredSmartAccountKey::from_key_field`].
+    pub(crate) fn persist_live_objects_and_smart_account_keys(
+        &self,
+        objects: Vec<LiveObject>,
+        smart_accounts: &HashSet<ObjectId>,
+    ) -> Result<(), IndexerError> {
+        let smart_account_keys = keys_of_smart_accounts(&objects, smart_accounts)
+            .map(|live| {
+                Ok((
+                    StoredSmartAccountKey::from_key_field(live.object())?,
+                    live.transaction_digest.into_bytes().to_vec(),
+                ))
+            })
+            .collect::<Result<Vec<_>, IndexerError>>()?;
         let guard = self
             .metrics
             .checkpoint_db_commit_latency_objects_chunks
@@ -364,6 +414,7 @@ impl PgIndexerStore {
             &self.blocking_cp,
             |conn| {
                 query.clone().execute(conn)?;
+                self.persist_checkpointed_smart_account_keys(conn, &smart_account_keys)?;
                 Ok::<(), IndexerError>(())
             },
             PG_DB_COMMIT_SLEEP_DURATION
@@ -377,12 +428,15 @@ impl PgIndexerStore {
         })
     }
 
+    /// Removes `objects` from `objects` table and the corresponding rows from `smart_account_keys`
+    /// table, in one database transaction.
     fn persist_removed_objects(&self, objects: Vec<RemovedObject>) -> Result<(), IndexerError> {
         let guard = self
             .metrics
             .checkpoint_db_commit_latency_objects_chunks
             .start_timer();
         let len = objects.len();
+        let smart_account_key_deletions = key_rows_to_delete(&objects);
         let raw_query = r#"
             DELETE FROM objects
             USING (
@@ -416,6 +470,10 @@ impl PgIndexerStore {
             &self.blocking_cp,
             |conn| {
                 query.clone().execute(conn)?;
+                self.delete_smart_account_keys_in_existing_transaction(
+                    conn,
+                    &smart_account_key_deletions,
+                )?;
                 Ok::<(), IndexerError>(())
             },
             PG_DB_COMMIT_SLEEP_DURATION
@@ -539,6 +597,143 @@ impl PgIndexerStore {
             .map_err(IndexerError::from)
             .context("Failed to write object deletion to PostgresDB")?;
         Ok::<(), IndexerError>(())
+    }
+
+    /// Writes `keys` to `smart_account_keys`, skipping the rows of the transactions that the
+    /// optimistic path already wrote, analogous to [`Self::persist_live_objects`]. Like the
+    /// `objects` upsert, a row is replaced only by a higher version.
+    ///
+    /// Every key comes with the digest of the transaction that wrote it.
+    fn persist_checkpointed_smart_account_keys(
+        &self,
+        conn: &mut PgConnection,
+        keys: &[(StoredSmartAccountKey, Vec<u8>)],
+    ) -> Result<(), IndexerError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let raw_query = r#"
+            INSERT INTO smart_account_keys (object_id, object_version, account_id, key_id)
+            SELECT new_key.object_id, new_key.object_version, new_key.account_id, new_key.key_id
+            FROM UNNEST(
+                $1::BYTEA[],
+                $2::BIGINT[],
+                $3::BYTEA[],
+                $4::BYTEA[],
+                $5::BYTEA[]
+            ) AS new_key(object_id, object_version, account_id, key_id, tx_digest)
+            LEFT JOIN tx_global_order tx_order ON tx_order.tx_digest = new_key.tx_digest
+            WHERE tx_order.optimistic_sequence_number IS NULL OR tx_order.optimistic_sequence_number = -1
+            ON CONFLICT (object_id) DO UPDATE
+            SET
+                object_version = EXCLUDED.object_version,
+                account_id = EXCLUDED.account_id,
+                key_id = EXCLUDED.key_id
+            WHERE EXCLUDED.object_version > smart_account_keys.object_version
+        "#;
+        let mut object_ids = Vec::with_capacity(keys.len());
+        let mut object_versions = Vec::with_capacity(keys.len());
+        let mut account_ids = Vec::with_capacity(keys.len());
+        let mut key_ids = Vec::with_capacity(keys.len());
+        let mut tx_digests = Vec::with_capacity(keys.len());
+        for (key, tx_digest) in keys {
+            object_ids.push(key.object_id.clone());
+            object_versions.push(key.object_version);
+            account_ids.push(key.account_id.clone());
+            key_ids.push(key.key_id.clone());
+            tx_digests.push(tx_digest.clone());
+        }
+        diesel::sql_query(raw_query)
+            .bind::<Array<Bytea>, _>(object_ids)
+            .bind::<Array<BigInt>, _>(object_versions)
+            .bind::<Array<Bytea>, _>(account_ids)
+            .bind::<Array<Bytea>, _>(key_ids)
+            .bind::<Array<Bytea>, _>(tx_digests)
+            .execute(conn)
+            .map_err(IndexerError::from)
+            .context("Failed to write smart account keys to PostgresDB")?;
+        info!("Persisted {} smart account keys", keys.len());
+        Ok(())
+    }
+
+    /// Writes `keys` to `smart_account_keys`. Like the `objects` upsert, a row
+    /// is replaced only by a higher version.
+    fn persist_smart_account_keys_in_existing_transaction(
+        &self,
+        conn: &mut PgConnection,
+        keys: &[StoredSmartAccountKey],
+    ) -> Result<(), IndexerError> {
+        for chunk in keys.chunks(PG_COMMIT_CHUNK_SIZE_INTRA_DB_TX) {
+            on_conflict_do_update_with_condition!(
+                smart_account_keys::table,
+                chunk,
+                smart_account_keys::object_id,
+                (
+                    smart_account_keys::object_version
+                        .eq(excluded(smart_account_keys::object_version)),
+                    smart_account_keys::account_id.eq(excluded(smart_account_keys::account_id)),
+                    smart_account_keys::key_id.eq(excluded(smart_account_keys::key_id)),
+                ),
+                excluded(smart_account_keys::object_version).gt(smart_account_keys::object_version),
+                conn
+            );
+        }
+        Ok(())
+    }
+
+    /// Removes from `smart_account_keys` the rows specified in `deletions`.
+    ///
+    /// Rows with version newer than the one in `deletions` are silently ignored.
+    /// Nonexistent rows (e.g. of a field attached to an object other than a `SmartAccount`) are
+    /// silently ignored.
+    /// Returns how many rows were removed.
+    fn delete_smart_account_keys_in_existing_transaction(
+        &self,
+        conn: &mut PgConnection,
+        deletions: &[StoredDeletedObject],
+    ) -> Result<usize, IndexerError> {
+        if deletions.is_empty() {
+            return Ok(0);
+        }
+        let (object_ids, object_versions): (Vec<_>, Vec<_>) = deletions
+            .iter()
+            .map(|o| (o.object_id.clone(), o.object_version))
+            .unzip();
+        let raw_query = r#"
+            DELETE FROM smart_account_keys
+            USING UNNEST($1::BYTEA[], $2::BIGINT[]) AS to_delete(object_id, object_version)
+            WHERE smart_account_keys.object_id = to_delete.object_id
+            AND smart_account_keys.object_version < to_delete.object_version
+        "#;
+        diesel::sql_query(raw_query)
+            .bind::<Array<Bytea>, _>(object_ids)
+            .bind::<Array<BigInt>, _>(object_versions)
+            .execute(conn)
+            .map_err(IndexerError::from)
+            .context("Failed to delete smart account keys from PostgresDB")
+            .tap_ok(|deleted| {
+                if *deleted > 0 {
+                    info!("Deleted {deleted} smart account keys");
+                }
+            })
+    }
+
+    pub(crate) fn persist_smart_account_keys_chunk(
+        &self,
+        keys: Vec<StoredSmartAccountKey>,
+    ) -> Result<(), IndexerError> {
+        let len = keys.len();
+        transactional_blocking_with_retry!(
+            &self.blocking_cp,
+            |conn| self.persist_smart_account_keys_in_existing_transaction(conn, &keys),
+            PG_DB_COMMIT_SLEEP_DURATION
+        )
+        .tap_ok(|_| {
+            info!("Persisted {len} smart account keys");
+        })
+        .tap_err(|e| {
+            tracing::error!("failed to persist smart account keys with error: {e}");
+        })
     }
 
     fn persist_objects_backward_history_chunk(
@@ -1080,51 +1275,53 @@ impl PgIndexerStore {
             })
     }
 
-    fn advance_epoch(&self, epoch_to_commit: EpochToCommit) -> Result<(), IndexerError> {
-        let last_epoch_id = epoch_to_commit.last_epoch.as_ref().map(|e| e.epoch);
-        // partition_0 has been created, so no need to advance it.
-        if let Some(last_epoch_id) = last_epoch_id {
-            let last_db_epoch: Option<StoredEpochInfo> =
-                read_only_blocking!(&self.blocking_cp, |conn| {
-                    epochs::table
-                        .filter(epochs::epoch.eq(last_epoch_id))
-                        .first::<StoredEpochInfo>(conn)
-                        .optional()
-                })
-                .context("Failed to read last epoch from PostgresDB")?;
-            if let Some(last_epoch) = last_db_epoch {
-                let epoch_partition_data =
-                    EpochPartitionData::compose_data(epoch_to_commit, last_epoch);
-                let table_partitions = self.partition_manager.get_table_partitions()?;
-                for (table, (_, last_partition)) in table_partitions {
-                    // Only advance epoch partition for epoch partitioned
-                    // tables.
-                    if !self
-                        .partition_manager
-                        .get_strategy(&table)
-                        .is_epoch_partitioned()
-                    {
-                        continue;
-                    }
-                    let guard = self.metrics.advance_epoch_latency.start_timer();
-                    self.partition_manager.advance_epoch(
-                        table.clone(),
-                        last_partition,
-                        &epoch_partition_data,
-                    )?;
-                    let elapsed = guard.stop_and_record();
-                    info!(
-                        elapsed,
-                        "Advanced epoch partition {} for table {}",
-                        last_partition,
-                        table.clone()
-                    );
-                }
-            } else {
-                tracing::error!("last epoch: {last_epoch_id} from PostgresDB is None.");
-            }
-        }
+    fn compose_epoch_partition_data(
+        &self,
+        last_epoch_id: i64,
+        new_epoch: StartOfEpochUpdate,
+    ) -> Result<EpochPartitionData, IndexerError> {
+        let last_db_epoch: StoredEpochInfo = read_only_blocking!(&self.blocking_cp, |conn| {
+            epochs::table
+                .filter(epochs::epoch.eq(last_epoch_id))
+                .first::<StoredEpochInfo>(conn)
+        })
+        .context("Failed to read last epoch from PostgresDB")?;
+        Ok(EpochPartitionData::compose_data(new_epoch, last_db_epoch))
+    }
 
+    fn advance_epoch(
+        &self,
+        last_epoch: EndOfEpochUpdate,
+        new_epoch: StartOfEpochUpdate,
+        ingested_tables: Vec<CommitterTables>,
+    ) -> Result<(), IndexerError> {
+        let epoch_partition_data =
+            self.compose_epoch_partition_data(last_epoch.epoch, new_epoch)?;
+        let table_partitions = self.partition_manager.get_table_partitions()?;
+        for (table, (_, last_partition)) in table_partitions {
+            if !ingested_tables.iter().any(|t| t.as_ref() == table) {
+                continue;
+            }
+            // Only advance epoch partition for epoch partitioned tables.
+            if !self
+                .partition_manager
+                .get_strategy(&table)
+                .is_epoch_partitioned()
+            {
+                continue;
+            }
+            let guard = self.metrics.advance_epoch_latency.start_timer();
+            self.partition_manager.advance_epoch(
+                table.clone(),
+                last_partition,
+                &epoch_partition_data,
+            )?;
+            let elapsed = guard.stop_and_record();
+            info!(
+                elapsed,
+                "Advanced epoch partition {} for table {}", last_partition, table
+            );
+        }
         Ok(())
     }
 
@@ -1491,43 +1688,106 @@ impl PgIndexerStore {
         })
     }
 
-    fn update_watermarks_upper_bound<E: IntoEnumIterator>(
+    fn update_watermarks_upper_bound<Tables>(
         &self,
-        watermark: CommitterWatermark,
+        tables: Tables,
+        watermark: WatermarkUpperBounds,
     ) -> Result<(), IndexerError>
     where
-        E::Iterator: Iterator<Item: AsRef<str>>,
+        Tables: IntoIterator<Item: AsRef<str>> + Send + 'static,
     {
-        use diesel::query_dsl::methods::FilterDsl;
+        let guard = self
+            .metrics
+            .checkpoint_db_commit_latency_watermarks
+            .start_timer();
+
+        let upper_bound_updates = tables
+            .into_iter()
+            .map(|table| StoredWatermark::from_upper_bound_update(table.as_ref(), watermark))
+            .collect::<Vec<_>>();
+
+        transactional_blocking_with_retry!(
+            &self.blocking_cp,
+            |conn| Self::upsert_watermarks_upper_bound(conn, &upper_bound_updates),
+            PG_DB_COMMIT_SLEEP_DURATION
+        )
+        .tap_ok(|_| {
+            let elapsed = guard.stop_and_record();
+            info!(elapsed, "Persisted watermarks");
+        })
+        .tap_err(|e| {
+            tracing::error!("Failed to persist watermarks with error: {}", e);
+        })
+    }
+
+    /// Updates the watermarks of the given tables after the commit of a
+    /// checkpoint batch.
+    ///
+    /// 1. Sets the upper bound of each table to the end of the batch.
+    /// 2. Sets the lower bound of a new table to the start of the batch.
+    /// 3. Sets the lower bound of a table that has a gap before the batch to the start of the
+    ///    batch. A table has a gap if its `max_committed_cp` is below the greatest
+    ///    `max_committed_cp` in the `watermarks` table, which means that the writer did not write
+    ///    it for some batches.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the update on the database fails.
+    pub(crate) fn update_committer_watermarks<Tables>(
+        &self,
+        tables: Tables,
+        upper_bound: WatermarkUpperBounds,
+        lower_bound: WatermarkLowerBounds,
+    ) -> Result<(), IndexerError>
+    where
+        Tables: IntoIterator<Item: AsRef<str>> + Send + 'static,
+    {
+        use diesel::NullableExpressionMethods;
 
         let guard = self
             .metrics
             .checkpoint_db_commit_latency_watermarks
             .start_timer();
 
-        let upper_bound_updates = E::iter()
-            .map(|table| StoredWatermark::from_upper_bound_update(table.as_ref(), watermark))
+        let updates = tables
+            .into_iter()
+            .map(|table| StoredWatermark::from_bounds(table.as_ref(), upper_bound, lower_bound))
+            .collect::<Vec<_>>();
+        let entities = updates
+            .iter()
+            .map(|update| update.entity.clone())
             .collect::<Vec<_>>();
 
         transactional_blocking_with_retry!(
             &self.blocking_cp,
             |conn| {
-                diesel::insert_into(watermarks::table)
-                    .values(&upper_bound_updates)
-                    .on_conflict(watermarks::entity)
-                    .do_update()
-                    .set((
-                        watermarks::current_epoch.eq(excluded(watermarks::current_epoch)),
-                        watermarks::max_committed_cp.eq(excluded(watermarks::max_committed_cp)),
-                        watermarks::max_committed_tx.eq(excluded(watermarks::max_committed_tx)),
-                    ))
-                    .filter(excluded(watermarks::max_committed_cp).ge(watermarks::max_committed_cp))
-                    .filter(excluded(watermarks::max_committed_tx).ge(watermarks::max_committed_tx))
-                    .filter(excluded(watermarks::current_epoch).ge(watermarks::current_epoch))
-                    .execute(conn)
-                    .map_err(IndexerError::from)
-                    .context("Failed to update watermarks upper bound")?;
-                Ok::<(), IndexerError>(())
+                let others = diesel::alias!(watermarks as others);
+                // A table that is behind the other tables has a gap before this
+                // batch. This must run before the upsert moves its upper bound.
+                diesel::update(
+                    watermarks::table
+                        .filter(watermarks::entity.eq_any(&entities))
+                        .filter(
+                            watermarks::max_committed_cp.nullable().lt(others
+                                .select(max(others.field(watermarks::max_committed_cp)))
+                                .single_value()),
+                        ),
+                )
+                .set((
+                    watermarks::min_available_epoch.eq(lower_bound.min_available_epoch),
+                    watermarks::min_available_cp.eq(lower_bound.min_available_cp),
+                    watermarks::min_available_tx.eq(lower_bound.min_available_tx),
+                    watermarks::min_bounds_updated_at_timestamp_ms.eq(sql::<
+                        diesel::sql_types::BigInt,
+                    >(
+                        "(EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) * 1000)::bigint",
+                    )),
+                ))
+                .execute(conn)
+                .map_err(IndexerError::from)
+                .context("Failed to update watermarks lower bound after a gap")?;
+
+                Self::upsert_watermarks_upper_bound(conn, &updates)
             },
             PG_DB_COMMIT_SLEEP_DURATION
         )
@@ -1540,37 +1800,60 @@ impl PgIndexerStore {
         })
     }
 
-    fn map_epochs_to_low_bounds(
+    /// Inserts the given watermark rows, or updates the upper bound of the
+    /// rows that exist.
+    ///
+    /// The upper bound of an existing row does not go down. The lower bound of
+    /// an existing row does not change.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the upsert on the database fails.
+    fn upsert_watermarks_upper_bound(
+        conn: &mut PgConnection,
+        rows: &[StoredWatermark],
+    ) -> Result<(), IndexerError> {
+        use diesel::query_dsl::methods::FilterDsl;
+
+        diesel::insert_into(watermarks::table)
+            .values(rows)
+            .on_conflict(watermarks::entity)
+            .do_update()
+            .set((
+                watermarks::current_epoch.eq(excluded(watermarks::current_epoch)),
+                watermarks::max_committed_cp.eq(excluded(watermarks::max_committed_cp)),
+                watermarks::max_committed_tx.eq(excluded(watermarks::max_committed_tx)),
+            ))
+            .filter(excluded(watermarks::max_committed_cp).ge(watermarks::max_committed_cp))
+            .filter(excluded(watermarks::max_committed_tx).ge(watermarks::max_committed_tx))
+            .filter(excluded(watermarks::current_epoch).ge(watermarks::current_epoch))
+            .execute(conn)
+            .map_err(IndexerError::from)
+            .context("Failed to update watermarks upper bound")?;
+        Ok(())
+    }
+
+    pub(crate) fn map_epochs_to_low_bounds(
         &self,
         epochs: &[u64],
-    ) -> Result<HashMap<u64, EpochLowerBounds>, IndexerError> {
+    ) -> Result<EpochLowerBoundsMap, IndexerError> {
         let pool = &self.blocking_cp;
-        let results: Vec<(i64, i64, i64, i64)> = read_only_blocking!(pool, move |conn| {
+        let bounds: Vec<EpochLowerBounds> = read_only_blocking!(pool, move |conn| {
             epochs::table
                 .filter(epochs::epoch.eq_any(epochs.iter().map(|&e| e as i64)))
-                .select((
-                    epochs::epoch,
-                    epochs::first_checkpoint_id,
-                    epochs::first_tx_sequence_number,
-                    epochs::first_optimistic_sequence_number,
-                ))
-                .load::<(i64, i64, i64, i64)>(conn)
+                .select(EpochLowerBounds::as_select())
+                .load(conn)
         })
-        .context("Failed to fetch first checkpoint and tx seq num for epochs")?;
+        .context(&format!(
+            "Failed to fetch lower bounds for epochs {epochs:?}"
+        ))?;
 
-        Ok(results
-            .into_iter()
-            .map(|(epoch, checkpoint, tx, optimistic_seq)| {
-                (
-                    epoch as u64,
-                    EpochLowerBounds {
-                        first_checkpoint_id: checkpoint as u64,
-                        first_tx_sequence_number: tx as u64,
-                        first_optimistic_sequence_number: optimistic_seq as u64,
-                    },
-                )
-            })
-            .collect())
+        Ok(EpochLowerBoundsMap(
+            bounds
+                .into_iter()
+                .map(|bounds| (bounds.epoch as u64, bounds))
+                .collect(),
+        ))
     }
 
     fn update_watermarks_lower_bound<Table: AsRef<str>>(
@@ -1584,11 +1867,7 @@ impl PgIndexerStore {
         let lookups: Result<Vec<StoredWatermark>, IndexerError> = watermarks
             .into_iter()
             .map(|(table, epoch)| {
-                let bounds = epoch_mapping.get(&epoch).ok_or_else(|| {
-                    IndexerError::PersistentStorageDataCorruption(format!(
-                        "epoch {epoch} not found in epoch mapping",
-                    ))
-                })?;
+                let bounds = epoch_mapping.get(epoch)?;
 
                 // `optimistic_transactions` is bounded by optimistic sequence
                 // numbers, not tx sequence numbers.
@@ -1601,9 +1880,11 @@ impl PgIndexerStore {
 
                 Ok(StoredWatermark::from_lower_bound_update(
                     table.as_ref(),
-                    epoch,
-                    bounds.first_checkpoint_id,
-                    min_available_tx,
+                    WatermarkLowerBounds {
+                        min_available_epoch: epoch as i64,
+                        min_available_cp: bounds.first_checkpoint_id,
+                        min_available_tx,
+                    },
                 ))
             })
             .collect();
@@ -1716,6 +1997,22 @@ impl PgIndexerStore {
         )
     }
 
+    /// Returns the checkpoint with the highest sequence number, or `None` if the `checkpoints`
+    /// table is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database query fails.
+    pub(crate) fn get_latest_checkpoint(&self) -> Result<Option<StoredCheckpoint>, IndexerError> {
+        read_only_blocking!(&self.blocking_cp, |conn| {
+            checkpoints::dsl::checkpoints
+                .order_by(checkpoints::sequence_number.desc())
+                .first::<StoredCheckpoint>(conn)
+                .optional()
+        })
+        .context("Failed reading latest checkpoint from PostgresDB")
+    }
+
     pub(crate) async fn execute_in_blocking_worker<F, R>(&self, f: F) -> Result<R, IndexerError>
     where
         F: FnOnce(Self) -> Result<R, IndexerError> + Send + 'static,
@@ -1787,6 +2084,9 @@ impl IndexerStore for PgIndexerStore {
         }
 
         let (indexed_mutations, indexed_deletions) = retain_latest_indexed_objects(object_changes);
+        let smart_account_keys = StoredSmartAccountKey::from_objects(
+            indexed_mutations.iter().map(|mutation| &mutation.object),
+        )?;
         let object_mutations = indexed_mutations
             .into_iter()
             .map(StoredObject::from)
@@ -1797,6 +2097,10 @@ impl IndexerStore for PgIndexerStore {
             .collect::<Vec<_>>();
 
         self.persist_object_mutation_chunk_in_existing_transaction(conn, object_mutations)?;
+        self.persist_smart_account_keys_in_existing_transaction(conn, &smart_account_keys)?;
+        // We have no type information for deleted objects here, so we pass all of them. For
+        // objects that are not key fields it is a no-op anyway.
+        self.delete_smart_account_keys_in_existing_transaction(conn, &object_deletions)?;
         self.persist_object_deletion_chunk_in_existing_transaction(conn, object_deletions)?;
 
         Ok(())
@@ -2044,9 +2348,16 @@ impl IndexerStore for PgIndexerStore {
             .await
     }
 
-    async fn advance_epoch(&self, epoch: EpochToCommit) -> Result<(), IndexerError> {
-        self.execute_in_blocking_worker(move |this| this.advance_epoch(epoch))
-            .await
+    async fn advance_epoch(
+        &self,
+        last_epoch: EndOfEpochUpdate,
+        new_epoch: StartOfEpochUpdate,
+        ingested_tables: Vec<CommitterTables>,
+    ) -> Result<(), IndexerError> {
+        self.execute_in_blocking_worker(move |this| {
+            this.advance_epoch(last_epoch, new_epoch, ingested_tables)
+        })
+        .await
     }
 
     async fn get_network_total_transactions_by_end_of_epoch(
@@ -2064,15 +2375,16 @@ impl IndexerStore for PgIndexerStore {
             .await
     }
 
-    async fn update_watermarks_upper_bound<E: IntoEnumIterator>(
+    async fn update_watermarks_upper_bound<Tables>(
         &self,
-        watermark: CommitterWatermark,
+        tables: Tables,
+        watermark: WatermarkUpperBounds,
     ) -> Result<(), IndexerError>
     where
-        E::Iterator: Iterator<Item: AsRef<str>>,
+        Tables: IntoIterator<Item: AsRef<str>> + Send + 'static,
     {
         self.execute_in_blocking_worker(move |this| {
-            this.update_watermarks_upper_bound::<E>(watermark)
+            this.update_watermarks_upper_bound(tables, watermark)
         })
         .await
     }
@@ -2201,12 +2513,20 @@ impl IndexerStore for PgIndexerStore {
         } = retain_latest_objects_from_checkpoint_batch(objects);
         let mutation_len = mutations.len();
         let deletion_len = deletions.len();
+        // A key field and its SmartAccount can be in different chunks, so we collect accounts from
+        // the whole batch first.
+        let smart_accounts = Arc::new(smart_accounts_among(
+            mutations.iter().map(LiveObject::object),
+        ));
 
         let mutation_chunks = chunk!(mutations, self.config.parallel_objects_chunk_size);
         let deletion_chunks = chunk!(deletions, self.config.parallel_objects_chunk_size);
-        let mutation_futures = mutation_chunks
-            .into_iter()
-            .map(|c| self.spawn_blocking_task(move |this| this.persist_live_objects(c)));
+        let mutation_futures = mutation_chunks.into_iter().map(|chunk| {
+            let smart_accounts = Arc::clone(&smart_accounts);
+            self.spawn_blocking_task(move |this| {
+                this.persist_live_objects_and_smart_account_keys(chunk, &smart_accounts)
+            })
+        });
         let deletion_futures = deletion_chunks
             .into_iter()
             .map(|c| self.spawn_blocking_task(move |this| this.persist_removed_objects(c)));

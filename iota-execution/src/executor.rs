@@ -11,13 +11,14 @@ use iota_sdk_types::{
 };
 use iota_types::{
     account_abstraction::authenticator_function::{
-        AuthenticatorFunctionRef, AuthenticatorFunctionRefForExecution,
+        AuthenticatorFunctionRef, MoveAuthenticatorsForExecution,
     },
     auth_context::AuthContextData,
     base_types::TxContext,
     committee::EpochId,
-    error::ExecutionError,
-    execution::{ExecutionResult, ExecutionTiming, TypeLayoutStore},
+    digests::ChainIdentifier,
+    error::{ExecutionError, ExecutionErrorKind},
+    execution::{AuthenticateThenExecuteOutput, ExecutionResult, ExecutionTiming, TypeLayoutStore},
     gas::IotaGasStatus,
     inner_temporary_store::InnerTemporaryStore,
     layout_resolver::LayoutResolver,
@@ -37,6 +38,8 @@ pub trait Executor {
         metrics: Arc<LimitsMetrics>,
         enable_expensive_checks: bool,
         certificate_deny_set: &HashSet<TransactionDigest>,
+        // Chain
+        chain_identifier: ChainIdentifier,
         // Epoch
         epoch_id: &EpochId,
         epoch_timestamp_ms: u64,
@@ -66,6 +69,8 @@ pub trait Executor {
         metrics: Arc<LimitsMetrics>,
         enable_expensive_checks: bool,
         certificate_deny_set: &HashSet<TransactionDigest>,
+        // Chain
+        chain_identifier: ChainIdentifier,
         // Epoch
         epoch_id: &EpochId,
         epoch_timestamp_ms: u64,
@@ -79,6 +84,7 @@ pub trait Executor {
         transaction_signer: Address,
         transaction_digest: TransactionDigest,
         skip_all_checks: bool,
+        trace_builder_opt: &mut Option<MoveTraceBuilder>,
     ) -> (
         InnerTemporaryStore,
         IotaGasStatus,
@@ -94,6 +100,8 @@ pub trait Executor {
         metrics: Arc<LimitsMetrics>,
         enable_expensive_checks: bool,
         certificate_deny_set: &HashSet<TransactionDigest>,
+        // Chain
+        chain_identifier: ChainIdentifier,
         // Epoch
         epoch_id: &EpochId,
         epoch_timestamp_ms: u64,
@@ -101,12 +109,19 @@ pub trait Executor {
         gas_data: GasPayment,
         gas_status: IotaGasStatus,
         // Authentication
-        authenticators: Vec<(
-            MoveAuthenticator,
-            AuthenticatorFunctionRefForExecution,
-            CheckedInputObjects,
-        )>,
+        // Fails the transaction before any authenticator runs when resolution
+        // failed.
+        authenticators: MoveAuthenticatorsForExecution,
         authenticator_and_transaction_input_objects: CheckedInputObjects,
+        // Decides whether the gas owner pays for a failed Move authentication,
+        // under `enable_validator_attestation`; for a gas owner that authorized
+        // the transaction, only under `refuted_attestation_charges_nobody`. Not
+        // called for a cancellation at the consensus commit or an invariant
+        // violation; a denied certificate is judged, since the deny list applies
+        // after authentication. It gets the authentication error's kind, with a
+        // wrapping `MoveAuthentication` status removed. When not called, or
+        // `None`, a gas owner pays only if it authorized the transaction.
+        gas_owner_pays: Option<&dyn Fn(&ExecutionErrorKind) -> bool>,
         // Transaction
         transaction_kind: TransactionKind,
         transaction_signer: Address,
@@ -115,13 +130,7 @@ pub trait Executor {
         auth_context_data: AuthContextData,
         // Tracing
         trace_builder_opt: &mut Option<MoveTraceBuilder>,
-    ) -> (
-        InnerTemporaryStore,
-        IotaGasStatus,
-        TransactionEffects,
-        Vec<ExecutionTiming>,
-        Result<(), ExecutionError>,
-    );
+    ) -> AuthenticateThenExecuteOutput<()>;
 
     fn authenticate_transaction(
         &self,
@@ -129,6 +138,8 @@ pub trait Executor {
         // Configuration
         protocol_config: &ProtocolConfig,
         metrics: Arc<LimitsMetrics>,
+        // Chain
+        chain_identifier: ChainIdentifier,
         // Epoch
         epoch_id: &EpochId,
         epoch_timestamp_ms: u64,
@@ -150,7 +161,11 @@ pub trait Executor {
         auth_context_data: AuthContextData,
         // Tracing
         trace_builder_opt: &mut Option<MoveTraceBuilder>,
-    ) -> Result<(), ExecutionError>;
+    ) -> (
+        // The gas status the authentication was metered on.
+        IotaGasStatus,
+        Result<(), ExecutionError>,
+    );
 
     fn update_genesis_state(
         &self,

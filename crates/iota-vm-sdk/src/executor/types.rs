@@ -12,8 +12,11 @@ use iota_sdk_types::{
     TransactionEffects, TransactionEvents,
 };
 use iota_types::{
-    error::{ExecutionError, IotaError},
+    digests::{ChainIdentifier, get_mainnet_chain_identifier, get_testnet_chain_identifier},
+    error::{ExecutionError, IotaError, IotaResult},
+    layout_resolver::LayoutResolver,
     object::Object,
+    storage::{BackingPackageStore, PackageObject},
     transaction::TransactionAPI as _,
 };
 use move_binary_format::CompiledModule;
@@ -21,8 +24,10 @@ use move_bytecode_utils::module_cache::GetModule;
 use move_core_types::{annotated_value::MoveValue, language_storage::ModuleId};
 
 use crate::{
+    VmSdkError,
     debug::{DebugArtifacts, DebugConfig},
     executor::LocalVm,
+    store::StoreBackend,
 };
 
 /// The chain parameters a [`LocalVm`](super::LocalVm) needs.
@@ -41,22 +46,39 @@ pub struct ChainContext {
     pub epoch_id: u64,
     /// Epoch start timestamp in milliseconds (the VM clock).
     pub epoch_timestamp_ms: u64,
-    /// Which chain this is (`Mainnet` / `Testnet` / `Unknown`), used for
-    /// chain-specific protocol behaviour.
-    pub chain: Chain,
+    /// Digest of the chain's genesis checkpoint, which Move reads from the
+    /// `TxContext`. Also selects the chain-specific protocol behaviour.
+    pub chain_identifier: ChainIdentifier,
 }
 
 impl ChainContext {
     /// Start from the protocol version and chain. The epoch fields default to
     /// `0`; set them with the `with_*` methods.
+    ///
+    /// For [`Chain::Unknown`] the chain identifier is all zeros; set the real
+    /// one with [`with_chain_identifier`](Self::with_chain_identifier).
     pub fn new(protocol_version: ProtocolVersion, chain: Chain) -> Self {
+        let chain_identifier = match chain {
+            Chain::Mainnet => get_mainnet_chain_identifier(),
+            Chain::Testnet => get_testnet_chain_identifier(),
+            Chain::Unknown => ChainIdentifier::default(),
+        };
         Self {
             protocol_version,
             reference_gas_price: 0,
             epoch_id: 0,
             epoch_timestamp_ms: 0,
-            chain,
+            chain_identifier,
         }
+    }
+
+    /// Set the chain identifier of a chain other than mainnet or testnet. It
+    /// also selects the protocol config, replacing the chain given to
+    /// [`new`](Self::new).
+    #[must_use]
+    pub fn with_chain_identifier(mut self, chain_identifier: ChainIdentifier) -> Self {
+        self.chain_identifier = chain_identifier;
+        self
     }
 
     /// Set the reference gas price for the epoch, in NANOS.
@@ -105,6 +127,12 @@ pub enum ExecutionMode {
     /// A transaction that aborts commits nothing — not even the gas charge — so
     /// across multiple runs the store does not reflect a node's post-abort
     /// state.
+    ///
+    /// A transaction dependency is assumed to have succeeded, since the store
+    /// keeps no executed transactions. A dependent of a transaction that
+    /// failed therefore runs its commands and commits its writes here, where a
+    /// node fails it with `TransactionDependencyFailed` without running any
+    /// command.
     Execute,
 }
 
@@ -298,6 +326,22 @@ impl ExecutionResult {
             vm,
         }
     }
+
+    /// A type-layout resolver over the same packages as
+    /// [`module_resolver`](Self::module_resolver): the run's own published
+    /// packages first, then `vm`'s store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmSdkError`] when the executor cannot be built.
+    pub fn layout_resolver<'a>(
+        &'a self,
+        vm: &'a LocalVm,
+    ) -> Result<Box<dyn LayoutResolver + 'a>, VmSdkError> {
+        Ok(vm
+            .cached_executor()?
+            .type_layout_resolver(Box::new(self.module_resolver(vm))))
+    }
 }
 
 /// Module resolver for one execution, built with
@@ -305,6 +349,15 @@ impl ExecutionResult {
 pub struct ExecutionModuleResolver<'a> {
     published: BTreeMap<ObjectId, &'a Object>,
     vm: &'a LocalVm,
+}
+
+impl BackingPackageStore for ExecutionModuleResolver<'_> {
+    fn get_package_object(&self, package_id: &ObjectId) -> IotaResult<Option<PackageObject>> {
+        match self.published.get(package_id) {
+            Some(object) => Ok(Some(PackageObject::new((*object).clone()))),
+            None => StoreBackend::new(self.vm.store()).get_package_object(package_id),
+        }
+    }
 }
 
 impl GetModule for ExecutionModuleResolver<'_> {
@@ -343,4 +396,19 @@ pub struct DecodedEvent {
     pub event: Event,
     /// The event contents decoded against their Move type.
     pub value: MoveValue,
+}
+
+#[cfg(test)]
+mod tests {
+    use iota_protocol_config::{Chain, ProtocolVersion};
+
+    use super::ChainContext;
+
+    #[test]
+    fn new_sets_the_identifier_of_the_chain() {
+        for chain in [Chain::Mainnet, Chain::Testnet, Chain::Unknown] {
+            let ctx = ChainContext::new(ProtocolVersion::MAX, chain);
+            assert_eq!(ctx.chain_identifier.chain(), chain);
+        }
+    }
 }

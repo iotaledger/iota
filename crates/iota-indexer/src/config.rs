@@ -13,7 +13,8 @@ use strum::IntoEnumIterator;
 use url::Url;
 
 use crate::{
-    backfill::BackfillKind, db::ConnectionPoolConfig, pruning::pruner::PrunableTable,
+    backfill::BackfillKind, db::ConnectionPoolConfig,
+    ingestion::common::orchestration::OperationalLevel, pruning::pruner::PrunableTable,
     restore::Network, types::IndexerResult,
 };
 
@@ -145,12 +146,21 @@ pub struct HistoricFallbackOptions {
         help = "Experimental: Cache size for historic fallback."
     )]
     pub fallback_kv_cache_size: u64,
+
+    #[arg(
+        long,
+        default_value_t = Self::DEFAULT_MAX_RESPONSE_SIZE_BYTES,
+        env = "FALLBACK_KV_MAX_RESPONSE_SIZE_BYTES",
+        help = "Experimental: Maximum size in bytes of a single response body accepted from the fallback KV store. Larger responses are rejected."
+    )]
+    pub fallback_kv_max_response_size_bytes: usize,
 }
 
 impl HistoricFallbackOptions {
     pub const DEFAULT_MULTI_FETCH_BATCH_SIZE: usize = 100;
     pub const DEFAULT_CONCURRENT_FETCHES: usize = 10;
     pub const DEFAULT_CACHE_SIZE: u64 = 100_000;
+    pub const DEFAULT_MAX_RESPONSE_SIZE_BYTES: usize = 128 * 1024 * 1024;
 }
 
 impl Default for HistoricFallbackOptions {
@@ -160,6 +170,7 @@ impl Default for HistoricFallbackOptions {
             fallback_kv_multi_fetch_batch_size: Self::DEFAULT_MULTI_FETCH_BATCH_SIZE,
             fallback_kv_concurrent_fetches: Self::DEFAULT_CONCURRENT_FETCHES,
             fallback_kv_cache_size: Self::DEFAULT_CACHE_SIZE,
+            fallback_kv_max_response_size_bytes: Self::DEFAULT_MAX_RESPONSE_SIZE_BYTES,
         }
     }
 }
@@ -223,6 +234,14 @@ pub struct IngestionConfig {
         env = "CHECKPOINT_PROCESSING_BATCH_DATA_LIMIT",
     )]
     pub checkpoint_download_queue_size_bytes: usize,
+
+    /// Determines what tables are ingested from the network.
+    ///
+    /// Switching levels without a database reset creates data gaps in disabled or newly enabled
+    /// tables. It should thus be avoided. Support for seamless switching from one level to another
+    /// will be provided in a future release.
+    #[arg(long, value_enum, default_value_t = Default::default())]
+    pub operational_level: OperationalLevel,
 }
 
 impl IngestionConfig {
@@ -239,6 +258,7 @@ impl Default for IngestionConfig {
             checkpoint_download_timeout: Self::DEFAULT_CHECKPOINT_DOWNLOAD_TIMEOUT,
             checkpoint_download_queue_size_bytes:
                 Self::DEFAULT_CHECKPOINT_DOWNLOAD_QUEUE_SIZE_BYTES,
+            operational_level: Default::default(),
         }
     }
 }
@@ -282,6 +302,9 @@ pub enum Command {
     /// backfill if needed, which then can be processed and written back to
     /// the DB. To add a new backfill, add a new module and implement the
     /// `BackfillTask` trait.
+    ///
+    /// NOTE: On success, the watermarks table has to be updated manually with the correct lower
+    /// bounds in order for the pruner to work correctly.
     RunBackfill {
         /// Start of the range to backfill, inclusive.
         /// It can be a checkpoint number or an epoch or any other identifier

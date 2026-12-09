@@ -13,25 +13,20 @@
 //! # High-level Overview of StateSync
 //!
 //! StateSync discovers new checkpoints via a few different sources:
-//! 1. If this node is a Validator, checkpoints will be produced via consensus
-//!    at which point consensus can notify state-sync of the new checkpoint via
-//!    [Handle::send_checkpoint].
-//! 2. A peer notifies us of the latest checkpoint which they have synchronized.
-//!    State-Sync will also periodically query its peers to discover what their
-//!    latest checkpoint is.
+//! 1. If this node is a Validator, checkpoints will be produced via consensus at which point
+//!    consensus can notify state-sync of the new checkpoint via [Handle::send_checkpoint].
+//! 2. A peer notifies us of the latest checkpoint which they have synchronized. State-Sync will
+//!    also periodically query its peers to discover what their latest checkpoint is.
 //!
 //! We keep track of two different watermarks:
-//! * highest_verified_checkpoint - This is the highest checkpoint header that
-//!   we've locally verified. This indicated that we have in our persistent
-//!   store (and have verified) all checkpoint headers up to and including this
-//!   value.
-//! * highest_synced_checkpoint - This is the highest checkpoint that we've
-//!   fully synchronized, meaning we've downloaded and have in our persistent
-//!   stores all of the transactions, and their effects (but not the objects),
-//!   for all checkpoints up to and including this point. This is the watermark
-//!   that is shared with other peers, either via notification or when they
-//!   query for our latest checkpoint, and is intended to be used as a guarantee
-//!   of data availability.
+//! * highest_verified_checkpoint - This is the highest checkpoint header that we've locally
+//!   verified. This indicated that we have in our persistent store (and have verified) all
+//!   checkpoint headers up to and including this value.
+//! * highest_synced_checkpoint - This is the highest checkpoint that we've fully synchronized,
+//!   meaning we've downloaded and have in our persistent stores all of the transactions, and their
+//!   effects (but not the objects), for all checkpoints up to and including this point. This is the
+//!   watermark that is shared with other peers, either via notification or when they query for our
+//!   latest checkpoint, and is intended to be used as a guarantee of data availability.
 //!
 //! The `PeerHeights` struct is used to track the highest_synced_checkpoint
 //! watermark for all of our peers.
@@ -62,14 +57,17 @@
 //! synchronized checkpoint so that it can help other peers synchronize.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     num::NonZeroUsize,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use anemo::{PeerId, Request, Response, Result, types::PeerEvent};
-use anyhow::{anyhow, bail};
+use anyhow::{bail, ensure};
 use futures::{Future, FutureExt, StreamExt, stream::FuturesOrdered};
 use iota_config::p2p::StateSyncConfig;
 use iota_data_ingestion_core::{
@@ -77,6 +75,7 @@ use iota_data_ingestion_core::{
     ShimProgressStore, Worker, WorkerPool,
     reader::v2::{CheckpointReaderConfig, RemoteUrl},
 };
+use iota_macros::fail_point;
 use iota_sdk_types::{CheckpointDigest, EndOfEpochData};
 use iota_types::{
     committee::Committee,
@@ -88,7 +87,7 @@ use iota_types::{
 };
 use prometheus_filtered::Registry;
 use rand::RngExt;
-use tap::{Pipe, TapFallible, TapOptional};
+use tap::{TapFallible, TapOptional};
 use tokio::{
     sync::{broadcast, mpsc, oneshot, watch},
     task::{AbortHandle, JoinSet},
@@ -121,10 +120,6 @@ pub use server::{
 use worker::{StateSyncReducer, StateSyncWorker};
 
 const PEER_BALANCER_SELECTION_WINDOW: usize = 10;
-
-// Periodically prune `peer_heights` so the temp maps don't accumulate the
-// entire sync range.
-const PEER_HEIGHTS_CLEANUP_CHECKPOINT_INTERVAL: u64 = 10_000;
 
 /// Caps the memory the archive reader may hold in downloaded checkpoints that
 /// have not been inserted yet. Without it the reader keeps downloading until it
@@ -174,8 +169,14 @@ const PRUNED_SYNC_LOG_INTERVAL: Duration = Duration::from_secs(30);
 struct PeerHeights {
     /// Table used to track the highest checkpoint for each of our peers.
     peers: HashMap<PeerId, PeerStateSyncInfo>,
-    unprocessed_checkpoints: HashMap<CheckpointDigest, Checkpoint>,
-    sequence_number_to_digest: HashMap<CheckpointSequenceNumber, CheckpointDigest>,
+    /// Summaries from peers that are not verified yet, at most one per
+    /// sequence number, each with the peer that sent it.
+    unprocessed_checkpoints: BTreeMap<CheckpointSequenceNumber, (Checkpoint, PeerId)>,
+    /// How far above the highest verified checkpoint a summary from a peer can
+    /// be and still be stored.
+    max_checkpoint_lookahead: u64,
+    /// Largest serialized size of a summary from a peer that can be stored.
+    max_checkpoint_summary_size: usize,
 
     // The amount of time to wait before retry if there are no peers to sync content from.
     wait_interval_when_no_peer_to_sync_content: Duration,
@@ -195,12 +196,6 @@ struct PeerStateSyncInfo {
 }
 
 impl PeerHeights {
-    pub fn highest_known_checkpoint(&self) -> Option<&Checkpoint> {
-        self.highest_known_checkpoint_sequence_number()
-            .and_then(|s| self.sequence_number_to_digest.get(&s))
-            .and_then(|digest| self.unprocessed_checkpoints.get(digest))
-    }
-
     pub fn highest_known_checkpoint_sequence_number(&self) -> Option<CheckpointSequenceNumber> {
         self.peers
             .values()
@@ -224,63 +219,159 @@ impl PeerHeights {
         peer_id: PeerId,
         checkpoint: Checkpoint,
         low_watermark: Option<CheckpointSequenceNumber>,
+        highest_verified_checkpoint: CheckpointSequenceNumber,
     ) -> bool {
         debug!("Update peer info");
 
-        let info = match self.peers.get_mut(&peer_id) {
-            Some(info) if info.on_same_chain_as_us => info,
-            _ => return false,
-        };
-
-        info.height = std::cmp::max(checkpoint.sequence_number(), info.height);
-        if let Some(low_watermark) = low_watermark {
-            info.lowest = low_watermark;
+        if !self.update_peer_height(peer_id, checkpoint.sequence_number(), low_watermark) {
+            return false;
         }
-        self.insert_checkpoint(checkpoint);
+        self.insert_peer_checkpoint(checkpoint, peer_id, highest_verified_checkpoint);
 
         true
     }
 
+    /// Records `info` for `peer_id` and returns whether the peer is on our
+    /// chain. A peer already marked as not on our chain stays marked. The
+    /// cached summaries of a peer that is not on our chain are dropped.
     #[instrument(level = "debug", skip_all, fields(peer_id=?peer_id, lowest = ?info.lowest, height = ?info.height))]
-    pub fn insert_peer_info(&mut self, peer_id: PeerId, info: PeerStateSyncInfo) {
+    pub fn insert_peer_info(&mut self, peer_id: PeerId, info: PeerStateSyncInfo) -> bool {
         use std::collections::hash_map::Entry;
         debug!("Insert peer info");
 
-        match self.peers.entry(peer_id) {
+        let (was_on_same_chain, on_same_chain) = match self.peers.entry(peer_id) {
             Entry::Occupied(mut entry) => {
                 // If there's already an entry and the genesis checkpoint digests match then
                 // update the maximum height. Otherwise we'll use the more
                 // recent one
                 let entry = entry.get_mut();
+                let was_on_same_chain = entry.on_same_chain_as_us;
                 if entry.genesis_checkpoint_digest == info.genesis_checkpoint_digest {
                     entry.height = std::cmp::max(entry.height, info.height);
                     entry.lowest = info.lowest;
                 } else {
-                    *entry = info;
+                    *entry = PeerStateSyncInfo {
+                        on_same_chain_as_us: entry.on_same_chain_as_us && info.on_same_chain_as_us,
+                        ..info
+                    };
                 }
+                (was_on_same_chain, entry.on_same_chain_as_us)
             }
-            Entry::Vacant(entry) => {
-                entry.insert(info);
-            }
+            // A peer that is not in `peers` has no cached summaries.
+            Entry::Vacant(entry) => (false, entry.insert(info).on_same_chain_as_us),
+        };
+        if was_on_same_chain && !on_same_chain {
+            self.remove_checkpoints_from(peer_id);
         }
+        on_same_chain
     }
 
+    /// Updates the peer's height without storing any checkpoint data.
+    /// Returns false if the peer doesn't exist or is not on the same chain.
+    pub fn update_peer_height(
+        &mut self,
+        peer_id: PeerId,
+        height: CheckpointSequenceNumber,
+        low_watermark: Option<CheckpointSequenceNumber>,
+    ) -> bool {
+        let info = match self.peers.get_mut(&peer_id) {
+            Some(info) if info.on_same_chain_as_us => info,
+            _ => return false,
+        };
+
+        info.height = std::cmp::max(height, info.height);
+        if let Some(low_watermark) = low_watermark {
+            info.lowest = low_watermark;
+        }
+
+        true
+    }
+
+    /// Records a peer from its handshake and returns whether it is on our
+    /// chain, as [`Self::insert_peer_info`] does. Also stores the peer's
+    /// highest synced checkpoint if the peer is on our chain and
+    /// `highest_verified_checkpoint` is given.
+    pub fn insert_peer_from_handshake(
+        &mut self,
+        peer_id: PeerId,
+        handshake: server::StateSyncHandshake,
+        our_genesis_digest: &CheckpointDigest,
+        highest_verified_checkpoint: Option<CheckpointSequenceNumber>,
+    ) -> bool {
+        let genesis_checkpoint_digest = *handshake.genesis_checkpoint.digest();
+        let on_same_chain = self.insert_peer_info(
+            peer_id,
+            PeerStateSyncInfo {
+                genesis_checkpoint_digest,
+                on_same_chain_as_us: genesis_checkpoint_digest == *our_genesis_digest,
+                height: handshake.highest_synced_checkpoint.sequence_number(),
+                lowest: handshake.lowest_available_checkpoint,
+            },
+        );
+        if let (true, Some(highest_verified_checkpoint)) =
+            (on_same_chain, highest_verified_checkpoint)
+        {
+            self.insert_peer_checkpoint(
+                handshake.highest_synced_checkpoint,
+                peer_id,
+                highest_verified_checkpoint,
+            );
+        }
+        on_same_chain
+    }
+
+    /// Returns whether a handshake from `peer_id` with `genesis_digest` can
+    /// lead to storing a summary: the genesis is ours and the peer is not
+    /// marked as not on our chain.
+    pub fn may_store_from_handshake(
+        &self,
+        peer_id: &PeerId,
+        genesis_digest: &CheckpointDigest,
+        our_genesis_digest: &CheckpointDigest,
+    ) -> bool {
+        genesis_digest == our_genesis_digest
+            && self
+                .peers
+                .get(peer_id)
+                .is_none_or(|info| info.on_same_chain_as_us)
+    }
+
+    /// Returns whether `peer_id` is known and on our chain.
+    pub fn is_on_same_chain(&self, peer_id: &PeerId) -> bool {
+        self.peers
+            .get(peer_id)
+            .is_some_and(|info| info.on_same_chain_as_us)
+    }
+
+    /// Marks `peer_id` as not on our chain and drops its cached summaries.
     pub fn mark_peer_as_not_on_same_chain(&mut self, peer_id: PeerId) {
+        // Only peers on our chain have cached summaries.
         if let Some(info) = self.peers.get_mut(&peer_id) {
+            let was_on_same_chain = info.on_same_chain_as_us;
             info.on_same_chain_as_us = false;
+            if was_on_same_chain {
+                self.remove_checkpoints_from(peer_id);
+            }
         }
     }
 
+    /// Forgets `peer_id` and drops its cached summaries.
+    pub fn remove_peer(&mut self, peer_id: PeerId) {
+        if self
+            .peers
+            .remove(&peer_id)
+            .is_some_and(|info| info.on_same_chain_as_us)
+        {
+            self.remove_checkpoints_from(peer_id);
+        }
+    }
+
+    /// Drops cached summaries at or below `sequence_number`.
     pub fn cleanup_old_checkpoints(&mut self, sequence_number: CheckpointSequenceNumber) {
-        // `retain` leaves tombstones that count toward the load factor; without
-        // the follow-up `shrink_to_fit`, the bucket array keeps doubling on
-        // subsequent inserts during long syncs.
-        self.unprocessed_checkpoints
-            .retain(|_digest, checkpoint| checkpoint.sequence_number() > sequence_number);
-        self.unprocessed_checkpoints.shrink_to_fit();
-        self.sequence_number_to_digest
-            .retain(|&s, _digest| s > sequence_number);
-        self.sequence_number_to_digest.shrink_to_fit();
+        self.unprocessed_checkpoints = match sequence_number.checked_add(1) {
+            Some(first_kept) => self.unprocessed_checkpoints.split_off(&first_kept),
+            None => BTreeMap::new(),
+        };
     }
 
     /// Drops cached summaries above `sequence_number`. Peers push their
@@ -288,51 +379,112 @@ impl PeerHeights {
     /// peer's tip, so without this the ones state sync is not going to
     /// process yet pile up for as long as it holds back.
     pub fn cleanup_checkpoints_above(&mut self, sequence_number: CheckpointSequenceNumber) {
-        if !self
-            .sequence_number_to_digest
-            .keys()
-            .any(|s| *s > sequence_number)
+        if let Some(first_dropped) = sequence_number.checked_add(1) {
+            self.unprocessed_checkpoints.split_off(&first_dropped);
+        }
+    }
+
+    /// Stores a checkpoint summary that `sender` sent. Summaries at or below
+    /// `highest_verified_checkpoint`, more than `max_checkpoint_lookahead`
+    /// above it, or larger than `max_checkpoint_summary_size` are dropped.
+    pub fn insert_peer_checkpoint(
+        &mut self,
+        checkpoint: Checkpoint,
+        sender: PeerId,
+        highest_verified_checkpoint: CheckpointSequenceNumber,
+    ) {
+        let sequence_number = checkpoint.sequence_number();
+        if sequence_number <= highest_verified_checkpoint
+            || sequence_number
+                > highest_verified_checkpoint.saturating_add(self.max_checkpoint_lookahead)
+        {
+            debug!(
+                sequence_number,
+                highest_verified_checkpoint,
+                max_lookahead = self.max_checkpoint_lookahead,
+                "not storing checkpoint summary outside the lookahead window"
+            );
+            return;
+        }
+        if self.is_cache_full() {
+            self.cleanup_old_checkpoints(highest_verified_checkpoint);
+            if self.is_cache_full() {
+                debug!(
+                    sequence_number,
+                    max_lookahead = self.max_checkpoint_lookahead,
+                    "not storing checkpoint summary because the cache is full"
+                );
+                return;
+            }
+        }
+        // `insert_checkpoint` drops a summary at a sequence number that is
+        // already stored, so skip serializing it to measure its size.
+        if !self.unprocessed_checkpoints.contains_key(&sequence_number)
+            && self.exceeds_summary_size_limit(&checkpoint)
         {
             return;
         }
-        // `retain` leaves tombstones that count toward the load factor; see
-        // `cleanup_old_checkpoints`.
-        self.unprocessed_checkpoints
-            .retain(|_digest, checkpoint| checkpoint.sequence_number() <= sequence_number);
-        self.unprocessed_checkpoints.shrink_to_fit();
-        self.sequence_number_to_digest
-            .retain(|&s, _digest| s <= sequence_number);
-        self.sequence_number_to_digest.shrink_to_fit();
+        self.insert_checkpoint(checkpoint, sender);
     }
 
-    // TODO: also record who gives this checkpoint info for peer quality
-    // measurement?
-    pub fn insert_checkpoint(&mut self, checkpoint: Checkpoint) {
-        let digest = *checkpoint.digest();
-        let sequence_number = checkpoint.sequence_number();
-        self.unprocessed_checkpoints.insert(digest, checkpoint);
-        self.sequence_number_to_digest
-            .insert(sequence_number, digest);
+    /// Returns whether the cache holds `max_checkpoint_lookahead` summaries.
+    fn is_cache_full(&self) -> bool {
+        u64::try_from(self.unprocessed_checkpoints.len()).unwrap_or(u64::MAX)
+            >= self.max_checkpoint_lookahead
     }
 
-    pub fn remove_checkpoint(&mut self, digest: &CheckpointDigest) {
-        if let Some(checkpoint) = self.unprocessed_checkpoints.remove(digest) {
-            self.sequence_number_to_digest
-                .remove(&checkpoint.sequence_number());
+    /// Returns whether `checkpoint` is larger than
+    /// `max_checkpoint_summary_size` when serialized.
+    pub fn exceeds_summary_size_limit(&self, checkpoint: &Checkpoint) -> bool {
+        // Requests are size-checked while still compressed, so a summary that
+        // passed that check can still be much larger here.
+        let size = bcs::serialized_size(checkpoint).unwrap_or(usize::MAX);
+        if size <= self.max_checkpoint_summary_size {
+            return false;
+        }
+        debug!(
+            sequence_number = checkpoint.sequence_number(),
+            size,
+            max_size = self.max_checkpoint_summary_size,
+            "checkpoint summary exceeds the size limit"
+        );
+        true
+    }
+
+    /// Stores a checkpoint that `sender` sent, at most one per sequence
+    /// number: a checkpoint with the same sequence number as a stored one is
+    /// dropped.
+    pub fn insert_checkpoint(&mut self, checkpoint: Checkpoint, sender: PeerId) {
+        match self
+            .unprocessed_checkpoints
+            .entry(checkpoint.sequence_number())
+        {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert((checkpoint, sender));
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => trace!(
+                sequence_number = entry.key(),
+                "dropping checkpoint summary at a sequence number that is already stored"
+            ),
         }
     }
 
+    /// Drops every cached summary that `sender` sent.
+    pub fn remove_checkpoints_from(&mut self, sender: PeerId) {
+        self.unprocessed_checkpoints.retain(
+            |_sequence_number, (_checkpoint, checkpoint_sender)| *checkpoint_sender != sender,
+        );
+    }
+
+    /// Returns the cached summary at `sequence_number` and the peer that sent
+    /// it.
     pub fn get_checkpoint_by_sequence_number(
         &self,
         sequence_number: CheckpointSequenceNumber,
-    ) -> Option<&Checkpoint> {
-        self.sequence_number_to_digest
+    ) -> Option<(&Checkpoint, PeerId)> {
+        self.unprocessed_checkpoints
             .get(&sequence_number)
-            .and_then(|digest| self.get_checkpoint_by_digest(digest))
-    }
-
-    pub fn get_checkpoint_by_digest(&self, digest: &CheckpointDigest) -> Option<&Checkpoint> {
-        self.unprocessed_checkpoints.get(digest)
+            .map(|(checkpoint, sender)| (checkpoint, *sender))
     }
 
     #[cfg(test)]
@@ -491,6 +643,12 @@ struct StateSyncEventLoop<S> {
     checkpoint_archive_config: Option<CheckpointArchiveConfig>,
     /// Cached genesis checkpoint, shared with the RPC server.
     genesis_checkpoint: Arc<VerifiedCheckpoint>,
+    /// The highest checkpoint received from consensus, or found by
+    /// [`Self::note_stored_contents_above_synced`]. Until the content sync
+    /// task marks it synced, it is a reason to run that task whatever the
+    /// peers report.
+    highest_checkpoint_from_consensus: Option<CheckpointSequenceNumber>,
+    sync_summaries_to_epoch_end: Arc<AtomicBool>,
 }
 
 impl<S> StateSyncEventLoop<S>
@@ -506,6 +664,9 @@ where
         info!("State-Synchronizer started");
 
         self.config.pinned_checkpoints.sort();
+        if self.sync_summaries_to_epoch_end.load(Ordering::Relaxed) {
+            self.verify_stored_checkpoints_above_watermark();
+        }
 
         let mut interval = tokio::time::interval(self.config.interval_period());
         let mut peer_events = {
@@ -555,6 +716,7 @@ where
             self.network.clone(),
             self.checkpoint_archive_config.clone(),
             self.config.max_checkpoints_ahead_of_execution(),
+            self.config.pinned_checkpoints.clone(),
             self.store.clone(),
             self.peer_heights.clone(),
             self.metrics.clone(),
@@ -707,31 +869,7 @@ where
                 .collect::<Vec<_>>();
         }
 
-        // If this is the last checkpoint of an epoch, we need to make sure
-        // new committee is in store before we verify newer checkpoints in next epoch.
-        // This could happen before this validator's reconfiguration finishes, because
-        // state sync does not reconfig.
-        // TODO: make CheckpointAggregator use WriteStore so we don't need to do this
-        // committee insertion in two places (only in `insert_checkpoint`).
-        if let Some(EndOfEpochData {
-            next_epoch_committee,
-            ..
-        }) = checkpoint.end_of_epoch_data.as_ref()
-        {
-            let _span = tracing::trace_span!(
-                "store_next_committee",
-                sequence_number = checkpoint.sequence_number(),
-            )
-            .entered();
-
-            let committee = Committee::from_committee_members(
-                checkpoint.epoch().checked_add(1).unwrap(),
-                next_epoch_committee,
-            );
-            self.store
-                .try_insert_committee(committee)
-                .expect("store operation should not fail");
-        }
+        self.insert_next_epoch_committee(&checkpoint);
 
         {
             let _span = tracing::trace_span!(
@@ -743,13 +881,33 @@ where
             self.store
                 .try_update_highest_verified_checkpoint(&checkpoint)
                 .expect("store operation should not fail");
+            self.highest_checkpoint_from_consensus = self
+                .highest_checkpoint_from_consensus
+                .max(Some(checkpoint.sequence_number()));
 
             // INVARIANT: checkpoint contents must exist in the store for
             // every checkpoint up to the synced watermark. The checkpoint
             // executor will panic if it encounters missing contents.
-            self.store
+            //
+            // State sync may have verified the checkpoints before this one
+            // and still be downloading their contents. The store then leaves
+            // the watermark where it is, and the content sync task marks this
+            // checkpoint synced once it gets past them, finding its contents
+            // in the store.
+            let synced = self
+                .store
                 .try_update_highest_synced_checkpoint(&checkpoint)
                 .expect("store operation should not fail");
+            if !synced {
+                debug!(
+                    "checkpoint {} from consensus waits for the contents of the checkpoints before it",
+                    checkpoint.sequence_number(),
+                );
+                return;
+            }
+            if checkpoint.next_epoch_committee().is_some() {
+                fail_point!("synced-end-of-epoch-checkpoint");
+            }
         }
 
         // We don't care if no one is listening as this is a broadcast channel
@@ -757,6 +915,88 @@ where
 
         // Notify connected peers of the new checkpoint
         self.spawn_notify_peers_of_checkpoint(checkpoint);
+    }
+
+    /// If `checkpoint` is the last checkpoint of an epoch, stores the next
+    /// epoch's committee, which verifying that epoch's checkpoints needs. This
+    /// can happen before this validator's reconfiguration finishes, because
+    /// state sync does not reconfigure.
+    // TODO: make CheckpointAggregator use WriteStore so we don't need to do this
+    // committee insertion in two places (only in `insert_checkpoint`).
+    fn insert_next_epoch_committee(&self, checkpoint: &VerifiedCheckpoint) {
+        let Some(EndOfEpochData {
+            next_epoch_committee,
+            ..
+        }) = checkpoint.end_of_epoch_data.as_ref()
+        else {
+            return;
+        };
+        let _span = tracing::trace_span!(
+            "store_next_committee",
+            sequence_number = checkpoint.sequence_number(),
+        )
+        .entered();
+
+        let committee = Committee::from_committee_members(
+            checkpoint.epoch().checked_add(1).unwrap(),
+            next_epoch_committee,
+        );
+        self.store
+            .try_insert_committee(committee)
+            .expect("store operation should not fail");
+    }
+
+    /// Moves the verified watermark over the checkpoints stored right above
+    /// it, which have all been verified: the checkpoint aggregator stores a
+    /// checkpoint it certified, and summary sync one it verified, before the
+    /// watermark moves.
+    ///
+    /// A node that stopped in between keeps such a checkpoint above the
+    /// watermark. After a restart the aggregator certifies only the
+    /// checkpoints after the highest one stored, so it does not send that
+    /// checkpoint again, and when it is the last checkpoint of an epoch no
+    /// later checkpoint moves the watermark past it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the store cannot be read or written, or if a stored
+    /// checkpoint's `previous_digest` is not the digest of the checkpoint
+    /// below it. Every stored checkpoint is certified, and certified
+    /// checkpoints form a single chain, so a mismatch means the local store
+    /// is corrupt and the node must not go on from it.
+    fn verify_stored_checkpoints_above_watermark(&self) {
+        let mut highest_verified = self
+            .store
+            .try_get_highest_verified_checkpoint()
+            .expect("reading the verified watermark from the store should succeed");
+        let previously_verified = highest_verified.sequence_number();
+        while let Some(checkpoint) = self.store.get_checkpoint_by_sequence_number(
+            highest_verified
+                .sequence_number()
+                .checked_add(1)
+                .expect("the verified checkpoint is below the highest sequence number"),
+        ) {
+            if checkpoint.previous_digest != Some(*highest_verified.digest()) {
+                panic!(
+                    "Stored checkpoint {} has mismatched previous_digest, expected: {:?}, actual: {:?}",
+                    checkpoint.sequence_number(),
+                    Some(*highest_verified.digest()),
+                    checkpoint.previous_digest
+                );
+            }
+            self.insert_next_epoch_committee(&checkpoint);
+            self.store
+                .try_update_highest_verified_checkpoint(&checkpoint)
+                .expect("updating the verified watermark in the store should succeed");
+            highest_verified = checkpoint;
+        }
+        if highest_verified.sequence_number() > previously_verified {
+            info!(
+                "Verified the stored checkpoints {}..={} above the verified watermark",
+                previously_verified + 1,
+                highest_verified.sequence_number(),
+            );
+        }
     }
 
     fn handle_peer_event(
@@ -770,7 +1010,7 @@ where
                 self.exchange_handshake_with_peer(peer_id);
             }
             Ok(PeerEvent::LostPeer(peer_id, _)) => {
-                self.peer_heights.write().unwrap().peers.remove(&peer_id);
+                self.peer_heights.write().unwrap().remove_peer(peer_id);
             }
 
             Err(RecvError::Closed) => {
@@ -809,6 +1049,8 @@ where
             let timeout = self.config.timeout();
             let peer_heights = self.peer_heights.clone();
             let weak_sender = self.weak_sender.clone();
+            let store = self.store.clone();
+            let network = self.network.clone();
             self.tasks.spawn(async move {
                 let mut client = StateSyncClient::new(peer);
                 // Retry with exponential backoff (100ms, 200ms, 400ms, 800ms,
@@ -823,25 +1065,30 @@ where
                             // that subsequent checkpoint pushes from them are
                             // accepted immediately.
                             let their = response.into_inner();
-                            let on_same_chain =
-                                *their.genesis_checkpoint.digest() == our_genesis_digest;
-                            {
-                                let mut guard = peer_heights.write().unwrap();
-                                guard.insert_peer_info(
-                                    peer_id,
-                                    PeerStateSyncInfo {
-                                        genesis_checkpoint_digest: *their
-                                            .genesis_checkpoint
-                                            .digest(),
-                                        on_same_chain_as_us: on_same_chain,
-                                        height: their.highest_synced_checkpoint.sequence_number(),
-                                        lowest: their.lowest_available_checkpoint,
-                                    },
-                                );
-                                if on_same_chain {
-                                    guard.insert_checkpoint(their.highest_synced_checkpoint);
-                                }
-                            }
+                            let may_store = peer_heights.read().unwrap().may_store_from_handshake(
+                                &peer_id,
+                                their.genesis_checkpoint.digest(),
+                                &our_genesis_digest,
+                            );
+                            let highest_verified_checkpoint = may_store.then(|| {
+                                store
+                                    .try_get_highest_verified_checkpoint_seq_number()
+                                    .expect("store operation should not fail")
+                            });
+                            let on_same_chain = {
+                                let mut peer_heights = peer_heights.write().unwrap();
+                                // anemo drops the connection before it reports
+                                // the peer as lost, so a peer that is still
+                                // connected here is removed again when that
+                                // report comes.
+                                network.peer(peer_id).is_some()
+                                    && peer_heights.insert_peer_from_handshake(
+                                        peer_id,
+                                        their,
+                                        &our_genesis_digest,
+                                        highest_verified_checkpoint,
+                                    )
+                            };
                             // Kick the event loop so it can start syncing.
                             if on_same_chain {
                                 if let Some(sender) = weak_sender.upgrade() {
@@ -869,6 +1116,7 @@ where
             self.peer_heights.clone(),
             self.weak_sender.clone(),
             self.config.timeout(),
+            self.store.clone(),
         );
         self.tasks.spawn(task);
 
@@ -893,15 +1141,71 @@ where
                 .unwrap()
                 .cleanup_checkpoints_above(highest_checkpoint_to_sync);
         }
+        // Otherwise only a summary sync task drops summaries at or below the
+        // highest verified checkpoint, and that checkpoint can also advance
+        // through consensus or the checkpoint archive, with no such task.
+        let highest_verified_checkpoint = self
+            .store
+            .try_get_highest_verified_checkpoint_seq_number()
+            .expect("store operation should not fail");
+        self.peer_heights
+            .write()
+            .unwrap()
+            .cleanup_old_checkpoints(highest_verified_checkpoint);
 
         if let Some(layer) = self.download_limit_layer.as_ref() {
             layer.maybe_prune_map();
         }
+
+        if self.sync_summaries_to_epoch_end.load(Ordering::Relaxed) {
+            self.note_stored_contents_above_synced();
+        }
+    }
+
+    /// Counts the checkpoint right above the synced watermark as a reason to
+    /// run the content sync task when its contents are in the store, as for a
+    /// checkpoint from consensus.
+    ///
+    /// After a restart a node can hold checkpoints it verified whose contents
+    /// only it can provide, such as the last checkpoint of an epoch that no
+    /// node executed: no checkpoint comes from consensus after it, and no peer
+    /// reports it. The node's own replay puts their contents in the store.
+    fn note_stored_contents_above_synced(&mut self) {
+        let highest_synced = self
+            .store
+            .try_get_highest_synced_checkpoint_seq_number()
+            .expect("store operation should not fail");
+        if self.highest_checkpoint_from_consensus > Some(highest_synced)
+            || self
+                .peer_heights
+                .read()
+                .unwrap()
+                .highest_known_checkpoint_sequence_number()
+                > Some(highest_synced)
+        {
+            return;
+        }
+        let next = highest_synced
+            .checked_add(1)
+            .expect("the synced checkpoint is below the highest sequence number");
+        let Some(checkpoint) = self.store.get_checkpoint_by_sequence_number(next) else {
+            return;
+        };
+        if self
+            .store
+            .get_full_checkpoint_contents_by_sequence_number(next)
+            .or_else(|| {
+                self.store
+                    .get_full_checkpoint_contents(&checkpoint.contents_digest)
+            })
+            .is_some()
+        {
+            self.highest_checkpoint_from_consensus = Some(next);
+        }
     }
 
     /// The highest checkpoint state sync may take on right now: the highest
-    /// one known to be on peers, held back to
-    /// `max_checkpoints_ahead_of_execution` above the executed watermark.
+    /// one known to be on peers, held back by `summary_sync_target`.
     /// `None` when no peer on our chain is known.
     fn highest_checkpoint_to_sync(&self) -> Option<CheckpointSequenceNumber> {
         let highest_known_checkpoint = self
@@ -913,11 +1217,47 @@ where
             .store
             .try_get_highest_executed_checkpoint_seq_number()
             .expect("store operation should not fail");
-        Some(checkpoint_sync_target(
+        if !self.sync_summaries_to_epoch_end.load(Ordering::Relaxed) {
+            return Some(checkpoint_sync_target(
+                highest_known_checkpoint,
+                highest_executed_checkpoint,
+                self.config.max_checkpoints_ahead_of_execution(),
+            ));
+        }
+        let highest_verified_checkpoint = self
+            .store
+            .try_get_highest_verified_checkpoint()
+            .expect("store operation should not fail");
+        Some(summary_sync_target(
             highest_known_checkpoint,
             highest_executed_checkpoint,
+            highest_verified_checkpoint.sequence_number(),
             self.config.max_checkpoints_ahead_of_execution(),
+            self.epoch_end_pending(highest_executed_checkpoint, &highest_verified_checkpoint),
         ))
+    }
+
+    /// Whether the summary that ends the epoch being executed is not verified
+    /// yet.
+    fn epoch_end_pending(
+        &self,
+        highest_executed_checkpoint: Option<CheckpointSequenceNumber>,
+        highest_verified_checkpoint: &VerifiedCheckpoint,
+    ) -> bool {
+        let executing_epoch = match highest_executed_checkpoint {
+            Some(seq) => {
+                let executed = self
+                    .store
+                    .try_get_checkpoint_by_sequence_number(seq)
+                    .expect("store operation should not fail")
+                    .expect("executed checkpoint should be in the store");
+                executed.epoch() + u64::from(executed.next_epoch_committee().is_some())
+            }
+            None => 0,
+        };
+        highest_verified_checkpoint.epoch() < executing_epoch
+            || (highest_verified_checkpoint.epoch() == executing_epoch
+                && highest_verified_checkpoint.next_epoch_committee().is_none())
     }
 
     /// Starts syncing checkpoint summaries if there are peers that have a
@@ -991,13 +1331,16 @@ where
         );
 
         if target > highest_synced_checkpoint
-            // Skip if we aren't connected to any peers that can help
-            && self
+            // Skip if we aren't connected to any peers that can help, unless a
+            // checkpoint from consensus waits for the task: its contents are
+            // in the store already.
+            && (self
                 .peer_heights
                 .read()
                 .unwrap()
                 .highest_known_checkpoint_sequence_number()
                 > Some(highest_synced_checkpoint)
+                || self.highest_checkpoint_from_consensus > Some(highest_synced_checkpoint))
         {
             let _ = target_sequence_channel.send_if_modified(|num| {
                 let new_num = target;
@@ -1077,13 +1420,17 @@ async fn query_peer_for_latest_info(
 /// than the current one, we will start syncing via
 /// StateSyncMessage::StartSyncJob.
 #[instrument(level = "debug", skip_all)]
-async fn query_peers_for_their_latest_checkpoint(
+async fn query_peers_for_their_latest_checkpoint<S>(
     network: anemo::Network,
     peer_heights: Arc<RwLock<PeerHeights>>,
     sender: mpsc::WeakSender<StateSyncMessage>,
     timeout: Duration,
-) {
+    store: S,
+) where
+    S: WriteStore,
+{
     let peer_heights = &peer_heights;
+    let store = &store;
     let futs = peer_heights
         .read()
         .unwrap()
@@ -1095,46 +1442,86 @@ async fn query_peers_for_their_latest_checkpoint(
             let mut client = StateSyncClient::new(peer);
 
             async move {
-                let response = query_peer_for_latest_info(&mut client, timeout).await;
-                match response {
-                    Some((highest_checkpoint, low_watermark)) => peer_heights
-                        .write()
-                        .unwrap()
-                        .update_peer_info(peer_id, highest_checkpoint.clone(), Some(low_watermark))
-                        .then_some(highest_checkpoint),
-                    None => None,
-                }
+                let (highest_checkpoint, low_watermark) =
+                    query_peer_for_latest_info(&mut client, timeout).await?;
+                let highest_verified_checkpoint = store
+                    .try_get_highest_verified_checkpoint_seq_number()
+                    .expect("store operation should not fail");
+                let highest_checkpoint_seq = highest_checkpoint.sequence_number();
+                peer_heights
+                    .write()
+                    .unwrap()
+                    .update_peer_info(
+                        peer_id,
+                        highest_checkpoint,
+                        Some(low_watermark),
+                        highest_verified_checkpoint,
+                    )
+                    .then_some(highest_checkpoint_seq)
             }
         })
         .collect::<Vec<_>>();
 
     debug!("Query {} peers for latest checkpoint", futs.len());
 
-    let checkpoints = futures::future::join_all(futs).await.into_iter().flatten();
+    let highest_checkpoint_seq = futures::future::join_all(futs)
+        .await
+        .into_iter()
+        .flatten()
+        .max();
 
-    let highest_checkpoint = checkpoints.max_by_key(|checkpoint| checkpoint.sequence_number());
-
-    let our_highest_checkpoint = peer_heights
+    let our_highest_seq = peer_heights
         .read()
         .unwrap()
-        .highest_known_checkpoint()
-        .cloned();
+        .highest_known_checkpoint_sequence_number();
 
     debug!(
-        "Our highest checkpoint {:?}, peers highest checkpoint {:?}",
-        our_highest_checkpoint.as_ref().map(|c| c.sequence_number()),
-        highest_checkpoint.as_ref().map(|c| c.sequence_number())
+        "Our highest checkpoint {our_highest_seq:?}, peers' highest checkpoint {highest_checkpoint_seq:?}"
     );
 
-    let _new_checkpoint = match (highest_checkpoint, our_highest_checkpoint) {
+    let _new_checkpoint = match (highest_checkpoint_seq, our_highest_seq) {
         (Some(theirs), None) => theirs,
-        (Some(theirs), Some(ours)) if theirs.sequence_number() > ours.sequence_number() => theirs,
+        (Some(theirs), Some(ours)) if theirs > ours => theirs,
         _ => return,
     };
 
     if let Some(sender) = sender.upgrade() {
         let _ = sender.send(StateSyncMessage::StartSyncJob).await;
     }
+}
+
+/// `pinned_checkpoints` must be sorted by sequence number.
+fn pinned_checkpoint_digest(
+    pinned_checkpoints: &[(CheckpointSequenceNumber, CheckpointDigest)],
+    sequence_number: CheckpointSequenceNumber,
+) -> Option<CheckpointDigest> {
+    pinned_checkpoints
+        .binary_search_by_key(&sequence_number, |(seq_num, _digest)| *seq_num)
+        .ok()
+        .map(|index| pinned_checkpoints[index].1)
+}
+
+/// Returns whether `checkpoint` is the checkpoint pinned at its sequence
+/// number. Returns an error if another digest is pinned at that sequence
+/// number.
+///
+/// `pinned_checkpoints` must be sorted by sequence number.
+fn is_pinned_checkpoint(
+    pinned_checkpoints: &[(CheckpointSequenceNumber, CheckpointDigest)],
+    checkpoint: &Checkpoint,
+) -> Result<bool> {
+    let Some(pinned_digest) =
+        pinned_checkpoint_digest(pinned_checkpoints, checkpoint.sequence_number())
+    else {
+        return Ok(false);
+    };
+    ensure!(
+        *checkpoint.digest() == pinned_digest,
+        "checkpoint {} has digest {}, not the pinned digest {pinned_digest}",
+        checkpoint.sequence_number(),
+        checkpoint.digest()
+    );
+    Ok(true)
 }
 
 /// Queries connected peers for the checkpoint summaries from the highest
@@ -1171,76 +1558,48 @@ where
         peer_heights.clone(),
         PeerCheckpointRequestType::Summary,
     );
+    // A retry skips the cache and asks the peers again, after the cached
+    // summary failed verification.
+    let fetch_summary = |next: CheckpointSequenceNumber, is_retry: bool| {
+        let peers = peer_balancer.clone().with_checkpoint(next);
+        let pinned_digest = pinned_checkpoint_digest(&pinned_checkpoints, next);
+        let peer_heights = &peer_heights;
+        async move {
+            let maybe_checkpoint = if is_retry {
+                request_checkpoint_summary_from_peers(
+                    peer_heights,
+                    peers,
+                    next,
+                    pinned_digest,
+                    timeout,
+                )
+                .await
+            } else {
+                get_or_fetch_checkpoint_summary(peer_heights, peers, next, pinned_digest, timeout)
+                    .await
+            };
+            (next, is_retry, maybe_checkpoint)
+        }
+    };
     // Range of the next sequence_numbers to fetch
-    let mut request_stream = (current.sequence_number().checked_add(1).unwrap()
-        ..=highest_checkpoint_to_sync)
-        .map(|next| {
-            let peers = peer_balancer.clone().with_checkpoint(next);
-            let peer_heights = peer_heights.clone();
-            let pinned_checkpoints = &pinned_checkpoints;
-            async move {
-                if let Some(checkpoint) = peer_heights
-                    .read()
-                    .unwrap()
-                    .get_checkpoint_by_sequence_number(next)
-                {
-                    return (Some(checkpoint.to_owned()), next, None);
-                }
-
-                // Iterate through peers trying each one in turn until we're able to
-                // successfully get the target checkpoint
-                for mut peer in peers {
-                    let request = Request::new(GetCheckpointSummaryRequest::BySequenceNumber(next))
-                        .with_timeout(timeout);
-                    if let Some(checkpoint) = peer
-                        .get_checkpoint_summary(request)
-                        .await
-                        .tap_err(|e| trace!("{e:?}"))
-                        .ok()
-                        .and_then(Response::into_inner)
-                        .tap_none(|| trace!("peer unable to help sync"))
-                    {
-                        // Peer didn't give us a checkpoint with the height that we requested
-                        if checkpoint.sequence_number() != next {
-                            tracing::debug!(
-                                "peer returned checkpoint with wrong sequence number: expected {next}, got {}",
-                                checkpoint.sequence_number()
-                            );
-                            continue;
-                        }
-
-                        // Peer gave us a checkpoint whose digest does not match pinned digest
-                        let checkpoint_digest = checkpoint.digest();
-                        if let Ok(pinned_digest_index) = pinned_checkpoints.binary_search_by_key(
-                            &checkpoint.sequence_number(),
-                            |(seq_num, _digest)| *seq_num
-                        ) {
-                            if pinned_checkpoints[pinned_digest_index].1 != *checkpoint_digest {
-                                tracing::debug!(
-                                    "peer returned checkpoint with digest that does not match pinned digest: expected {:?}, got {:?}",
-                                    pinned_checkpoints[pinned_digest_index].1,
-                                    checkpoint_digest
-                                );
-                                continue;
-                            }
-                        }
-
-                        // Insert in our store in the event that things fail and we need to retry
-                        peer_heights
-                            .write()
-                            .unwrap()
-                            .insert_checkpoint(checkpoint.clone());
-                        return (Some(checkpoint), next, Some(peer.inner().peer_id()));
-                    }
-                }
-                (None, next, None)
-            }
-        })
-        .pipe(futures::stream::iter)
-        .buffered(checkpoint_header_download_concurrency.into());
-
+    let mut sequence_numbers_to_fetch =
+        current.sequence_number().checked_add(1).unwrap()..=highest_checkpoint_to_sync;
+    let mut requests = FuturesOrdered::new();
+    // Often enough that verified summaries do not fill the cache, without
+    // taking the write lock for every checkpoint.
+    let cleanup_interval = (peer_heights.read().unwrap().max_checkpoint_lookahead / 4).max(1);
     let mut last_cleaned = current.sequence_number();
-    while let Some((maybe_checkpoint, next, maybe_peer_id)) = request_stream.next().await {
+
+    loop {
+        while requests.len() < checkpoint_header_download_concurrency.get() {
+            let Some(next) = sequence_numbers_to_fetch.next() else {
+                break;
+            };
+            requests.push_back(fetch_summary(next, false));
+        }
+        let Some((next, is_retry, maybe_checkpoint)) = requests.next().await else {
+            break;
+        };
         // Don't redo work: the archive sync advances the same watermark, and
         // may already have passed the range this task fixed when it started.
         let highest_verified = store
@@ -1268,43 +1627,44 @@ where
             next
         );
 
-        // Verify the checkpoint
-        let checkpoint = 'cp: {
-            let checkpoint = maybe_checkpoint.ok_or_else(|| {
-                let guard = peer_heights.read().unwrap();
-                let known = guard.peers_on_same_chain().count();
-                let connected = guard
-                    .peers_on_same_chain()
-                    .filter(|(peer_id, _)| network.peer(**peer_id).is_some())
-                    .count();
-                anyhow!(
-                    "no peers were able to help sync checkpoint summary {next} \
-                     ({connected}/{known} peers connected)"
-                )
-            })?;
-            // Skip verification for manually pinned checkpoints.
-            if pinned_checkpoints
-                .binary_search_by_key(&checkpoint.sequence_number(), |(seq_num, _digest)| *seq_num)
-                .is_ok()
-            {
-                break 'cp VerifiedCheckpoint::new_unchecked(checkpoint);
+        let Some((checkpoint, peer_id)) = maybe_checkpoint else {
+            let guard = peer_heights.read().unwrap();
+            let known = guard.peers_on_same_chain().count();
+            let connected = guard
+                .peers_on_same_chain()
+                .filter(|(peer_id, _)| network.peer(**peer_id).is_some())
+                .count();
+            bail!(
+                "no peers were able to help sync checkpoint summary {next} \
+                 ({connected}/{known} peers connected)"
+            );
+        };
+        let checkpoint = match verify_checkpoint_summary(
+            &current,
+            &store,
+            &peer_heights,
+            &pinned_checkpoints,
+            checkpoint,
+            peer_id,
+        ) {
+            Ok(checkpoint) => checkpoint,
+            // The sender is marked now, and its cached summaries dropped. Ask
+            // the other peers for this checkpoint. Only once: if that summary
+            // fails too, our node may be the one on another chain, and asking
+            // on would mark every peer.
+            Err(e) if !is_retry => {
+                debug!("checkpoint summary {next} failed verification, asking other peers: {e}");
+                // Queued requests can hold more summaries from the sender,
+                // taken from the cache before it was marked. Request them
+                // again; summaries already fetched from other peers are
+                // read from the cache if it had room for them.
+                requests = FuturesOrdered::new();
+                requests.push_back(fetch_summary(next, true));
+                sequence_numbers_to_fetch =
+                    next.checked_add(1).unwrap()..=highest_checkpoint_to_sync;
+                continue;
             }
-            match verify_checkpoint(&current, &store, checkpoint) {
-                Ok(verified_checkpoint) => verified_checkpoint,
-                Err(checkpoint) => {
-                    let mut peer_heights = peer_heights.write().unwrap();
-                    // Remove the checkpoint from our temporary store so that we can try querying
-                    // another peer for a different one
-                    peer_heights.remove_checkpoint(checkpoint.digest());
-
-                    // Mark peer as not on the same chain as us
-                    if let Some(peer_id) = maybe_peer_id {
-                        peer_heights.mark_peer_as_not_on_same_chain(peer_id);
-                    }
-
-                    bail!("unable to verify checkpoint {checkpoint:?}");
-                }
-            }
+            Err(e) => return Err(e),
         };
 
         debug!(checkpoint_seq = ?checkpoint.sequence_number(), "verified checkpoint summary");
@@ -1327,7 +1687,7 @@ where
             .expect("store operation should not fail");
 
         let seq = checkpoint.sequence_number();
-        if seq.saturating_sub(last_cleaned) >= PEER_HEIGHTS_CLEANUP_CHECKPOINT_INTERVAL {
+        if seq - last_cleaned >= cleanup_interval {
             peer_heights.write().unwrap().cleanup_old_checkpoints(seq);
             last_cleaned = seq;
         }
@@ -1339,6 +1699,164 @@ where
         .cleanup_old_checkpoints(highest_checkpoint_to_sync);
 
     Ok(())
+}
+
+/// Returns the summary of checkpoint `sequence_number` from the cache, or else
+/// from the first of `peers` that has it, together with the peer that sent it.
+/// A summary from a peer is also put in the cache while it has room and the
+/// peer is still on our chain. If `pinned_digest` is set, returns only a
+/// summary with that digest.
+async fn get_or_fetch_checkpoint_summary(
+    peer_heights: &RwLock<PeerHeights>,
+    peers: PeerBalancer,
+    sequence_number: CheckpointSequenceNumber,
+    pinned_digest: Option<CheckpointDigest>,
+    timeout: Duration,
+) -> Option<(Checkpoint, PeerId)> {
+    {
+        let peer_heights = peer_heights.read().unwrap();
+        let cached_checkpoint = peer_heights
+            .get_checkpoint_by_sequence_number(sequence_number)
+            .filter(|(checkpoint, _sender)| {
+                pinned_digest.is_none_or(|pinned_digest| *checkpoint.digest() == pinned_digest)
+            });
+        if let Some((checkpoint, sender)) = cached_checkpoint {
+            return Some((checkpoint.clone(), sender));
+        }
+    }
+
+    let (checkpoint, peer_id) = request_checkpoint_summary_from_peers(
+        peer_heights,
+        peers,
+        sequence_number,
+        pinned_digest,
+        timeout,
+    )
+    .await?;
+    {
+        // Cached for the next sync task, in case this one stops before
+        // verifying it.
+        let mut peer_heights = peer_heights.write().unwrap();
+        if peer_heights.is_on_same_chain(&peer_id) && !peer_heights.is_cache_full() {
+            peer_heights.insert_checkpoint(checkpoint.clone(), peer_id);
+        }
+    }
+    Some((checkpoint, peer_id))
+}
+
+/// Asks `peers` in turn for the summary of checkpoint `sequence_number`, and
+/// returns the first summary at that sequence number together with the peer
+/// that sent it. If `pinned_digest` is set, skips summaries with another digest.
+/// Skips summaries larger than the size limit in `peer_heights`, and peers
+/// marked in `peer_heights` as not on our chain.
+/// A peer that sends a summary at another sequence number is marked in
+/// `peer_heights` as not on our chain.
+async fn request_checkpoint_summary_from_peers(
+    peer_heights: &RwLock<PeerHeights>,
+    peers: PeerBalancer,
+    sequence_number: CheckpointSequenceNumber,
+    pinned_digest: Option<CheckpointDigest>,
+    timeout: Duration,
+) -> Option<(Checkpoint, PeerId)> {
+    for mut peer in peers {
+        if !peer_heights
+            .read()
+            .unwrap()
+            .is_on_same_chain(&peer.inner().peer_id())
+        {
+            continue;
+        }
+        let request = Request::new(GetCheckpointSummaryRequest::BySequenceNumber(
+            sequence_number,
+        ))
+        .with_timeout(timeout);
+        let Some(checkpoint) = peer
+            .get_checkpoint_summary(request)
+            .await
+            .tap_err(|e| trace!("{e:?}"))
+            .ok()
+            .and_then(Response::into_inner)
+            .tap_none(|| trace!("peer unable to help sync"))
+        else {
+            continue;
+        };
+
+        // Peer didn't give us a checkpoint with the height that we requested
+        if checkpoint.sequence_number() != sequence_number {
+            tracing::debug!(
+                "peer returned checkpoint with wrong sequence number: expected {sequence_number}, got {}",
+                checkpoint.sequence_number()
+            );
+            peer_heights
+                .write()
+                .unwrap()
+                .mark_peer_as_not_on_same_chain(peer.inner().peer_id());
+            continue;
+        }
+
+        if peer_heights
+            .read()
+            .unwrap()
+            .exceeds_summary_size_limit(&checkpoint)
+        {
+            continue;
+        }
+
+        // This call must stay here, before the summary is cloned and outside the
+        // `if`: `digest()` stores its result in the summary, and each clone made
+        // before the call computes the digest again.
+        let checkpoint_digest = checkpoint.digest();
+        // Peer gave us a checkpoint whose digest does not match pinned digest
+        if let Some(pinned_digest) = pinned_digest {
+            if pinned_digest != *checkpoint_digest {
+                tracing::debug!(
+                    "peer returned checkpoint with digest that does not match pinned digest: expected {:?}, got {:?}",
+                    pinned_digest,
+                    checkpoint_digest
+                );
+                continue;
+            }
+        }
+
+        return Some((checkpoint, peer.inner().peer_id()));
+    }
+    None
+}
+
+/// Verifies `checkpoint` as the checkpoint after `current`. At a pinned
+/// sequence number, takes only a checkpoint with the pinned digest, and
+/// without verification. If verification fails, marks `peer_id` as not on
+/// our chain, which drops every summary it sent from `peer_heights`.
+fn verify_checkpoint_summary<S>(
+    current: &VerifiedCheckpoint,
+    store: &S,
+    peer_heights: &RwLock<PeerHeights>,
+    pinned_checkpoints: &[(CheckpointSequenceNumber, CheckpointDigest)],
+    checkpoint: Checkpoint,
+    peer_id: PeerId,
+) -> Result<VerifiedCheckpoint>
+where
+    S: WriteStore,
+{
+    // Skip verification for manually pinned checkpoints.
+    if is_pinned_checkpoint(pinned_checkpoints, &checkpoint)? {
+        return Ok(VerifiedCheckpoint::new_unchecked(checkpoint));
+    }
+    match verify_checkpoint(current, store, checkpoint) {
+        Ok(verified_checkpoint) => Ok(verified_checkpoint),
+        Err(checkpoint) => {
+            peer_heights
+                .write()
+                .unwrap()
+                .mark_peer_as_not_on_same_chain(peer_id);
+
+            bail!(
+                "unable to verify checkpoint {} with digest {}",
+                checkpoint.sequence_number(),
+                checkpoint.digest()
+            );
+        }
+    }
 }
 
 async fn setup_data_ingestion_executor<W: Worker + 'static>(
@@ -1376,6 +1894,7 @@ async fn sync_checkpoint_contents_from_checkpoint_archive<S>(
     network: anemo::Network,
     checkpoint_archive_config: Option<CheckpointArchiveConfig>,
     max_checkpoints_ahead_of_execution: u64,
+    pinned_checkpoints: Vec<(CheckpointSequenceNumber, CheckpointDigest)>,
     store: S,
     peer_heights: Arc<RwLock<PeerHeights>>,
     metrics: Metrics,
@@ -1387,6 +1906,7 @@ async fn sync_checkpoint_contents_from_checkpoint_archive<S>(
             &network,
             &checkpoint_archive_config,
             max_checkpoints_ahead_of_execution,
+            &pinned_checkpoints,
             store.clone(),
             peer_heights.clone(),
             metrics.clone(),
@@ -1400,6 +1920,7 @@ async fn sync_checkpoint_contents_from_checkpoint_archive_iteration<S>(
     network: &anemo::Network,
     checkpoint_archive_config: &Option<CheckpointArchiveConfig>,
     max_checkpoints_ahead_of_execution: u64,
+    pinned_checkpoints: &[(CheckpointSequenceNumber, CheckpointDigest)],
     store: S,
     peer_heights: Arc<RwLock<PeerHeights>>,
     metrics: Metrics,
@@ -1465,7 +1986,10 @@ async fn sync_checkpoint_contents_from_checkpoint_archive_iteration<S>(
         // Workers verify signatures and content digests in parallel; the
         // reducer chain-checks and inserts the results in sequence order.
         let worker_pool = WorkerPool::new_with_reducer(
-            StateSyncWorker(store.clone()),
+            StateSyncWorker {
+                store: store.clone(),
+                pinned_checkpoints: pinned_checkpoints.to_vec(),
+            },
             "data_ingestion_executor".to_string(),
             checkpoint_archive_config.verify_concurrency.get(),
             Default::default(),
@@ -1536,6 +2060,27 @@ fn checkpoint_sync_target(
     )
 }
 
+/// The highest checkpoint summary state sync may verify right now. Normally
+/// the bound above execution from `checkpoint_sync_target`. While
+/// `epoch_end_pending`, the bound counts from the highest verified summary
+/// instead, so summaries keep coming while execution stands still, until the
+/// summary that ends the epoch being executed arrives.
+fn summary_sync_target(
+    highest_available: CheckpointSequenceNumber,
+    highest_executed: Option<CheckpointSequenceNumber>,
+    highest_verified: CheckpointSequenceNumber,
+    max_ahead_of_execution: u64,
+    epoch_end_pending: bool,
+) -> CheckpointSequenceNumber {
+    let target =
+        checkpoint_sync_target(highest_available, highest_executed, max_ahead_of_execution);
+    if epoch_end_pending {
+        target.max(highest_available.min(highest_verified.saturating_add(max_ahead_of_execution)))
+    } else {
+        target
+    }
+}
+
 /// Syncs checkpoint contents from peers if the target sequence cursor, which is
 /// changed via target_sequence_channel, is greater than the current one. The
 /// requesting checkpoint range is from current_sequence+1 to
@@ -1563,7 +2108,9 @@ async fn sync_checkpoint_contents<S>(
     let mut highest_started_network_total_transactions = highest_synced.network_total_transactions;
     let mut checkpoint_contents_tasks = FuturesOrdered::new();
 
-    let mut tx_concurrency_remaining = checkpoint_content_download_tx_concurrency;
+    // Transactions in checkpoints whose contents download has started but not finished;
+    // limited by `checkpoint_content_download_tx_concurrency` to bound memory use.
+    let mut tx_in_flight: u64 = 0;
 
     // Batched logging state for pruned checkpoint failures.
     // (lowest_failed_seq, highest_failed_seq) range of checkpoint sequence
@@ -1594,12 +2141,20 @@ async fn sync_checkpoint_contents<S>(
                         // for every checkpoint up to the synced watermark. The
                         // checkpoint executor will panic if it encounters missing
                         // contents.
-                        store
+                        let synced = store
                             .try_update_highest_synced_checkpoint(&checkpoint)
                             .expect("store operation should not fail");
+                        if synced && checkpoint.next_epoch_committee().is_some() {
+                            fail_point!("synced-end-of-epoch-checkpoint");
+                        }
                         // We don't care if no one is listening as this is a broadcast channel
                         let _ = checkpoint_event_sender.send(checkpoint.clone());
-                        tx_concurrency_remaining += checkpoint.network_total_transactions - highest_synced.network_total_transactions;
+                        // Checkpoints complete in the order they were started, so this is the
+                        // count added to `tx_in_flight` when this download started.
+                        let tx_count = checkpoint.network_total_transactions - highest_synced.network_total_transactions;
+                        tx_in_flight = tx_in_flight
+                            .checked_sub(tx_count)
+                            .expect("BUG: a finished download should not count more transactions than are in flight");
                         highest_synced = checkpoint;
 
                     }
@@ -1699,13 +2254,20 @@ async fn sync_checkpoint_contents<S>(
                     "BUG: store should have all checkpoints older than highest_verified_checkpoint",
                 );
 
-            // Enforce transaction count concurrency limit.
+            // Enforce transaction count concurrency limit. A checkpoint is always started when no
+            // other contents download is running, so a checkpoint with more transactions than the
+            // limit is still downloaded.
+            //
+            // Summaries only carry the running total of transactions, so a checkpoint's own count
+            // is the difference from the previous checkpoint's total.
             let tx_count = next_checkpoint.network_total_transactions
                 - highest_started_network_total_transactions;
-            if tx_count > tx_concurrency_remaining {
+            if !checkpoint_contents_tasks.is_empty()
+                && tx_in_flight + tx_count > checkpoint_content_download_tx_concurrency
+            {
                 break;
             }
-            tx_concurrency_remaining -= tx_count;
+            tx_in_flight += tx_count;
 
             highest_started_network_total_transactions = next_checkpoint.network_total_transactions;
             current_sequence += 1;

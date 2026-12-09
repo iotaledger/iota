@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    iter::Peekable,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::Arc,
@@ -20,7 +21,7 @@ use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
 use tap::Pipe;
 use tokio::{
-    sync::mpsc::{self},
+    sync::{Mutex, mpsc, watch},
     task::JoinHandle,
     time::timeout,
 };
@@ -33,12 +34,16 @@ use crate::{
     IngestionError, IngestionResult, MAX_CHECKPOINTS_IN_PROGRESS,
     config::CheckpointReaderConfigExt,
     create_remote_store_client,
-    history::reader::{HistoricalReader, HistoricalReaderConfig},
+    history::{
+        manifest::FileMetadata,
+        reader::{HistoricalReader, HistoricalReaderConfig},
+    },
     reader::{
         ReaderOptions,
         common::DataLimiter,
         fetch::{
-            GRPC_MAX_DECODING_MESSAGE_SIZE_BYTES, LocalRead, ReadSource, fetch_from_object_store,
+            GRPC_MAX_DECODING_MESSAGE_SIZE_BYTES, LocalCheckpoints, LocalRead, ReadSource,
+            fetch_from_object_store,
         },
         filters::fullnode::TransactionFilter,
     },
@@ -194,9 +199,9 @@ struct CheckpointReaderActor {
     last_pruned_watermark: CheckpointSequenceNumber,
     /// Channel for sending checkpoints to WorkerPools.
     checkpoint_tx: mpsc::Sender<Arc<CheckpointData>>,
-    /// Sends a garbage collection (GC) signal to prune checkpoint files below
+    /// Receives the latest garbage collection (GC) signal to prune checkpoint files below
     /// the specified watermark.
-    gc_signal_rx: mpsc::Receiver<CheckpointSequenceNumber>,
+    gc_signal_rx: watch::Receiver<CheckpointSequenceNumber>,
     /// Remote checkpoint reader for fetching checkpoints from the network.
     remote_store: Option<Arc<RemoteStore>>,
     /// Shutdown signal for the actor.
@@ -207,6 +212,16 @@ struct CheckpointReaderActor {
     data_limiter: DataLimiter,
     /// Filter applied to transactions within a checkpoint.
     fullnode_transaction_filter: Option<TransactionFilter>,
+    /// Downloaded historical file that has not been relayed completely.
+    in_flight_historical: Option<Mutex<HistoricalFile>>,
+}
+
+/// A downloaded historical checkpoint file, with the checkpoints that the reader did not send yet.
+struct HistoricalFile {
+    /// Checkpoints of the file that the reader did not send yet.
+    checkpoints: Peekable<Box<dyn Iterator<Item = CheckpointData> + Send>>,
+    /// Metadata of the file from the manifest.
+    metadata: FileMetadata,
 }
 
 impl LocalRead for CheckpointReaderActor {
@@ -229,18 +244,93 @@ impl LocalRead for CheckpointReaderActor {
 }
 
 impl CheckpointReaderActor {
-    fn should_fetch_from_remote(&self, checkpoints: &[Arc<CheckpointData>]) -> bool {
-        self.remote_store.is_some()
-            && (checkpoints.is_empty()
-                || self.is_checkpoint_ahead(&checkpoints[0], self.current_checkpoint_number))
+    fn should_fetch_from_remote(&self, checkpoints: &LocalCheckpoints) -> bool {
+        self.remote_store.is_some() && checkpoints.is_empty()
+    }
+
+    /// Verifies that the current checkpoint number in the reader
+    /// matches the next checkpoint number from the source.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the two values don't match.
+    fn verify_current_checkpoint_number(&self, next_from_source: u64) -> IngestionResult<()> {
+        if next_from_source != self.current_checkpoint_number {
+            return Err(IngestionError::Verification(format!(
+                "expected checkpoint {}, the remote source sent {next_from_source}",
+                self.current_checkpoint_number
+            )));
+        }
+        Ok(())
+    }
+
+    /// Sends the checkpoints of a historical file to the channel, from the current checkpoint
+    /// number to the end of the file.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file does not give the checkpoint that the reader expects next, or if the
+    /// capacity is full. Also fails if a checkpoint cannot go to the channel, or if the file ends
+    /// at a checkpoint that doesn't match the last expected checkpoint as recorded in its metadata.
+    ///
+    /// After a failure, `file` keeps the checkpoints that the reader did not send. The exception
+    /// is a checkpoint that cannot go to the channel.
+    async fn relay_historical_file(&mut self, file: &mut HistoricalFile) -> IngestionResult<()> {
+        let HistoricalFile {
+            checkpoints,
+            metadata,
+        } = file;
+        while checkpoints
+            .next_if(|checkpoint| {
+                checkpoint.checkpoint_summary.sequence_number < self.current_checkpoint_number
+            })
+            .is_some()
+        {}
+
+        while let Some(checkpoint) = checkpoints.peek() {
+            self.verify_current_checkpoint_number(checkpoint.checkpoint_summary.sequence_number)?;
+            let Some(checkpoint) =
+                checkpoints.next_if(|_| !self.exceeds_capacity(self.current_checkpoint_number))
+            else {
+                return Err(IngestionError::MaxCheckpointsCapacityReached);
+            };
+            let size = bcs::serialized_size(&checkpoint)?;
+            self.data_limiter.add(&checkpoint, size);
+            self.send_checkpoint_to_channel(Arc::new(checkpoint))
+                .await?;
+        }
+
+        if self.current_checkpoint_number != metadata.checkpoint_seq_range.end {
+            return Err(IngestionError::HistoryRead(format!(
+                "checkpoint file {} does not end at the last expected checkpoint {}",
+                metadata.file_path(),
+                metadata.checkpoint_seq_range.end.saturating_sub(1),
+            )));
+        }
+        Ok(())
     }
 
     /// Fetches checkpoints from the historical object store and streams them to
     /// a channel.
+    ///
+    /// If a previous call stopped on full capacity while reading a file, this call
+    /// first sends the rest of that file, and does not download it again.
     async fn relay_from_historical(
         &mut self,
         historical_reader: &HistoricalReader,
     ) -> IngestionResult<()> {
+        if let Some(mut in_flight) = self.in_flight_historical.take() {
+            let file = in_flight.get_mut();
+            // Reading local checkpoint files can move the current checkpoint number
+            // past the end of the file.
+            if self.current_checkpoint_number < file.metadata.checkpoint_seq_range.end {
+                self.relay_historical_file(file).await.inspect_err(|e| {
+                    if matches!(e, IngestionError::MaxCheckpointsCapacityReached) {
+                        self.in_flight_historical = Some(in_flight);
+                    }
+                })?;
+            }
+        }
         // Only sync the manifest when needed to avoid unnecessary network calls.
         // If the requested checkpoint is beyond what's currently available in our
         // cached manifest, we need to refresh it to check for newer checkpoints.
@@ -279,6 +369,12 @@ impl CheckpointReaderActor {
             .enumerate()
             .filter_map(|(index, metadata)| (index >= start_index).then_some(metadata))
         {
+            // We check capacity before downloading the file, to avoid the operation
+            // on full capacity.
+            if self.exceeds_capacity(self.current_checkpoint_number) {
+                return Err(IngestionError::MaxCheckpointsCapacityReached);
+            }
+
             let checkpoints = timeout(
                 Duration::from_secs(self.reader_options.timeout_secs),
                 historical_reader.iter_for_file(metadata.file_path()),
@@ -289,15 +385,21 @@ impl CheckpointReaderActor {
                     "reading checkpoint {} exceeded the timeout",
                     metadata.file_path()
                 ))
-            })??
-            .filter(|c| c.checkpoint_summary.sequence_number >= self.current_checkpoint_number)
-            .collect::<Vec<CheckpointData>>();
+            })??;
+            let checkpoints: Box<dyn Iterator<Item = CheckpointData> + Send> =
+                Box::new(checkpoints);
+            let mut in_flight = HistoricalFile {
+                checkpoints: checkpoints.peekable(),
+                metadata,
+            };
 
-            for checkpoint in checkpoints {
-                let size = bcs::serialized_size(&checkpoint)?;
-                self.send_remote_checkpoint_with_capacity_check(Arc::new(checkpoint), size)
-                    .await?;
-            }
+            self.relay_historical_file(&mut in_flight)
+                .await
+                .inspect_err(|e| {
+                    if matches!(e, IngestionError::MaxCheckpointsCapacityReached) {
+                        self.in_flight_historical = Some(Mutex::new(in_flight));
+                    }
+                })?;
         }
 
         Ok(())
@@ -330,14 +432,14 @@ impl CheckpointReaderActor {
     /// Fetches checkpoints from the fullnode through a gRPC streaming
     /// connection and streams them to a channel.
     async fn relay_from_fullnode(&mut self, client: &mut GrpcClient) -> IngestionResult<()> {
-        let mut checkpoints_stream = client
-            .checkpoints_stream(
-                Some(self.current_checkpoint_number),
-                None,
-                self.fullnode_transaction_filter.clone().map(Into::into),
-                None,
-                iota_grpc_client::CHECKPOINT_RESPONSE_CHECKPOINT_DATA,
-            )
+        let mut query = client
+            .checkpoints_stream()
+            .start_sequence_number(self.current_checkpoint_number)
+            .read_mask(iota_grpc_client::CHECKPOINT_RESPONSE_CHECKPOINT_DATA);
+        if let Some(filter) = self.fullnode_transaction_filter.clone() {
+            query = query.transactions_filter(filter.into());
+        }
+        let mut checkpoints_stream = query
             .await
             .map_err(|e| {
                 IngestionError::Grpc(format!("failed to initialize the checkpoint stream: {e}"))
@@ -435,19 +537,26 @@ impl CheckpointReaderActor {
         }
     }
 
-    /// Attempts to send a checkpoint from remote source to the channel if
-    /// capacity allows.
+    /// Attempts to send a remote checkpoint to the channel and registers it with the data limiter.
     ///
-    /// If the checkpoint's sequence number would exceed the allowed capacity,
-    /// returns `IngestionError::MaxCheckpointsCapacityReached` and does not
-    /// send. Otherwise, adds the checkpoint to the data limiter and sends
-    /// it to the channel.
+    /// The sequence number of the received checkpoint must match the one the reader expects next.
+    /// The reader advances its current checkpoint number by one for every checkpoint it sends, so
+    /// this keeps the checkpoints it sends in order and without gaps.
+    ///
+    /// # Errors
+    ///
+    /// - [`IngestionError::Verification`] if the checkpoint's sequence number is not the one the
+    ///   reader expects next.
+    /// - [`IngestionError::MaxCheckpointsCapacityReached`] if the capacity limit is exceeded.
+    /// - [`IngestionError::Channel`] if the receiver channel is closed.
     async fn send_remote_checkpoint_with_capacity_check(
         &mut self,
         checkpoint: Arc<CheckpointData>,
         size: usize,
     ) -> IngestionResult<()> {
-        if self.exceeds_capacity(checkpoint.checkpoint_summary.sequence_number) {
+        let sequence_number = checkpoint.checkpoint_summary.sequence_number;
+        self.verify_current_checkpoint_number(sequence_number)?;
+        if self.exceeds_capacity(sequence_number) {
             return Err(IngestionError::MaxCheckpointsCapacityReached);
         }
         self.data_limiter.add(&checkpoint, size);
@@ -456,18 +565,14 @@ impl CheckpointReaderActor {
 
     /// Sends a batch of local checkpoints to the channel in order.
     ///
-    /// Each checkpoint is sent sequentially until a gap is detected (i.e., a
-    /// checkpoint with a sequence number greater than the current
-    /// checkpoint number). If a gap is found, the function breaks early. If
-    /// sending fails, returns the error immediately.
+    /// # Errors
+    ///
+    /// Fails if sending to the channel fails.
     async fn send_local_checkpoints_to_channel(
         &mut self,
-        checkpoints: Vec<Arc<CheckpointData>>,
+        checkpoints: LocalCheckpoints,
     ) -> IngestionResult<()> {
-        for checkpoint in checkpoints {
-            if self.is_checkpoint_ahead(&checkpoint, self.current_checkpoint_number) {
-                break;
-            }
+        for checkpoint in checkpoints.into_iter() {
             self.send_checkpoint_to_channel(checkpoint).await?;
         }
         Ok(())
@@ -475,18 +580,10 @@ impl CheckpointReaderActor {
 
     /// Sends a single checkpoint to the channel and advances the current
     /// checkpoint number.
-    ///
-    /// Asserts that the checkpoint's sequence number matches the expected
-    /// current number. Increments the current checkpoint number after
-    /// sending.
     async fn send_checkpoint_to_channel(
         &mut self,
         checkpoint: Arc<CheckpointData>,
     ) -> IngestionResult<()> {
-        assert_eq!(
-            checkpoint.checkpoint_summary.sequence_number,
-            self.current_checkpoint_number
-        );
         self.checkpoint_tx.send(checkpoint).await.map_err(|_| {
             IngestionError::Channel(
                 "unable to send checkpoint to executor, receiver half closed".to_owned(),
@@ -498,6 +595,11 @@ impl CheckpointReaderActor {
 
     /// Sync from either local or remote source new checkpoints to be processed
     /// by the executor.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the local files can't be read or sending to the channel fails. Errors from a remote
+    /// source are treated as transient, so they are retried and never returned.
     async fn sync(&mut self) -> IngestionResult<()> {
         let mut remote_source = ReadSource::Local;
         let checkpoints = self.read_local_files_with_retry().await?;
@@ -533,12 +635,15 @@ impl CheckpointReaderActor {
         loop {
             tokio::select! {
                 _ = self.token.cancelled() => break,
-                Some(watermark) = self.gc_signal_rx.recv() => {
+                Ok(()) = self.gc_signal_rx.changed() => {
+                    let watermark = *self.gc_signal_rx.borrow_and_update();
                     self.data_limiter.gc(watermark);
                     self.gc_processed_files(watermark).expect("failed to clean the directory");
                 }
                 Ok(Some(_)) | Err(_) = timeout(Duration::from_millis(self.reader_options.tick_interval_ms), inotify_rx.recv())  => {
-                    self.sync().await.expect("failed to read checkpoint files");
+                    if let Err(err) = self.sync().await {
+                        break error!("checkpoint reader stopped: {err}");
+                    }
                 }
             }
         }
@@ -553,7 +658,7 @@ impl CheckpointReaderActor {
 /// the actual checkpoint fetching and streaming logic.
 pub(crate) struct CheckpointReader {
     handle: JoinHandle<()>,
-    gc_signal_tx: mpsc::Sender<CheckpointSequenceNumber>,
+    gc_signal_tx: watch::Sender<CheckpointSequenceNumber>,
     checkpoint_rx: mpsc::Receiver<Arc<CheckpointData>>,
     token: CancellationToken,
 }
@@ -572,7 +677,7 @@ impl CheckpointReader {
         }
 
         let (checkpoint_tx, checkpoint_rx) = mpsc::channel(MAX_CHECKPOINTS_IN_PROGRESS);
-        let (gc_signal_tx, gc_signal_rx) = mpsc::channel(MAX_CHECKPOINTS_IN_PROGRESS);
+        let (gc_signal_tx, gc_signal_rx) = watch::channel(starting_checkpoint_number);
 
         let remote_store = if let Some(url) = config.base.remote_store_url {
             Some(Arc::new(
@@ -603,6 +708,7 @@ impl CheckpointReader {
             data_limiter: DataLimiter::new(config.base.reader_options.data_limit),
             reader_options: config.base.reader_options,
             fullnode_transaction_filter: config.fullnode_transaction_filter,
+            in_flight_historical: None,
         };
 
         let handle = spawn_monitored_task!(reader.run());
@@ -624,13 +730,17 @@ impl CheckpointReader {
     ///
     /// Transmits a watermark to the checkpoint reader, indicating that all
     /// checkpoints below this watermark can be safely pruned or cleaned up.
-    /// The signal is sent over an internal channel to the checkpoint reader
-    /// task.
-    pub(crate) async fn send_gc_signal(
+    /// The new watermark replaces the previous one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IngestionError::Channel`] if the checkpoint reader task
+    /// stopped.
+    pub(crate) fn send_gc_signal(
         &self,
         watermark: CheckpointSequenceNumber,
     ) -> IngestionResult<()> {
-        self.gc_signal_tx.send(watermark).await.map_err(|_| {
+        self.gc_signal_tx.send(watermark).map_err(|_| {
             IngestionError::Channel(
                 "unable to send GC operation to checkpoint reader, receiver half closed".into(),
             )

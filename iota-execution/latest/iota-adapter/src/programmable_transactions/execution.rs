@@ -16,6 +16,7 @@ mod checked {
 
     use iota_move_natives::object_runtime::ObjectRuntime;
     use iota_protocol_config::ProtocolConfig;
+    use iota_sdk_move_types::iota_framework::package::UpgradeTicket;
     use iota_sdk_types::{
         Address, Command, CommandArgumentError, Identifier, MovePackage, ObjectId,
         PackageUpgradeError, ProgrammableTransaction, StructTag, TypeTag,
@@ -23,23 +24,23 @@ mod checked {
     use iota_types::{
         auth_context,
         base_types::{
-            MoveLegacyTxContext, RESOLVED_ASCII_STR, RESOLVED_STD_OPTION, RESOLVED_UTF8_STR,
-            TxContext, TxContextKind,
+            MoveLegacyTxContext, RESOLVED_ASCII_STR, RESOLVED_IOTA_ID, RESOLVED_STD_OPTION,
+            RESOLVED_UTF8_STR, TxContext, TxContextKind,
         },
         coin::Coin,
         error::{ExecutionError, ExecutionErrorKind, IotaError, command_argument_error},
         execution::{ExecutionTiming, ResultWithTimings},
         execution_config_utils::to_binary_config,
-        id::RESOLVED_IOTA_ID,
         iota_sdk_types_conversions::type_tag_core_to_sdk,
         metrics::LimitsMetrics,
         move_package::{
             IotaAttributeV2, MovePackageExt, ProtocolBuildConfig, RuntimeModuleMetadata,
-            UpgradeCap, UpgradePolicy, UpgradeReceipt, UpgradeTicket,
+            UpgradeCap, UpgradePolicy, UpgradeReceipt,
             normalize_deserialized_modules_with_metadata, normalize_modules_with_metadata,
         },
         object::OBJECT_START_VERSION,
         storage::{PackageObject, get_package_objects},
+        transaction::ProgrammableTransactionExt,
         transfer::RESOLVED_RECEIVING_STRUCT,
     };
     use iota_verifier::{
@@ -137,6 +138,13 @@ mod checked {
         pt: ProgrammableTransaction,
         trace_builder_opt: &mut Option<MoveTraceBuilder>,
     ) -> Result<Mode::ExecutionResults, ExecutionError> {
+        if protocol_config.validate_ptb_argument_indices() {
+            if let Err(err) = pt.validate_argument_indices() {
+                invariant_violation!(
+                    "PTB argument indices are checked at signing -- this should be impossible: {err}"
+                );
+            }
+        }
         let ProgrammableTransaction { inputs, commands } = pt;
         let mut context = ExecutionContext::new(
             protocol_config,
@@ -1338,6 +1346,14 @@ mod checked {
             (Visibility::Private | Visibility::Friend, false)
                 if Mode::allow_arbitrary_function_calls() =>
             {
+                // A non-public native trusts its Move callers to check its
+                // arguments.
+                if fdef.is_native() && !Mode::allow_non_public_native_calls() {
+                    return Err(ExecutionError::new_with_source(
+                        ExecutionErrorKind::NonEntryFunctionInvoked,
+                        "Cannot call a non-public native function directly",
+                    ));
+                }
                 FunctionKind::NonEntry
             }
             (Visibility::Private | Visibility::Friend, false) => {
@@ -1598,6 +1614,7 @@ mod checked {
             let bcs_true_value = bcs::to_bytes(&true).unwrap();
             serialized_args.push(bcs_true_value)
         }
+        let mut call_argument_nodes = context.new_call_argument_node_budget();
         for ((idx, arg), param_ty) in args.iter().copied().enumerate().zip(parameters) {
             let (value, non_ref_param_ty): (Value, &Type) = match param_ty {
                 Type::MutableReference(inner) => {
@@ -1642,8 +1659,15 @@ mod checked {
                 value.write_bcs_bytes(&mut v, None)?;
                 v
             };
+            context.count_argument_nodes(
+                &mut call_argument_nodes,
+                idx,
+                non_ref_param_ty,
+                &bytes,
+            )?;
             serialized_args.push(bytes);
         }
+        context.record_call_argument_nodes(call_argument_nodes);
         Ok((tx_ctx_kind, has_auth_context, by_mut_ref, serialized_args))
     }
 

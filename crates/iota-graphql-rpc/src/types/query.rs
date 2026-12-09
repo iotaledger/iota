@@ -19,32 +19,35 @@ use serde::de::DeserializeOwned;
 
 use crate::{
     config::{DEFAULT_PAGE_SIZE, ServiceConfig},
-    connection::ScanConnection,
     error::Error,
     mutation::Mutation,
     server::{builder::get_write_api, watermark_task::Watermark},
     types::{
         address::Address,
-        available_range::AvailableRange,
         chain_identifier::ChainIdentifierCache,
-        checkpoint::{self, Checkpoint, CheckpointId},
+        checkpoint::{self, Checkpoint, CheckpointConnection, CheckpointId},
         coin::Coin,
         coin_metadata::CoinMetadata,
         cursor::Page,
         digest::Digest,
         dry_run_result::DryRunResult,
         epoch::Epoch,
-        event::{self, Event, EventFilter},
+        event::{self, Event, EventConnection, EventFilter},
         iota_address::IotaAddress,
         iota_names_registration::{IotaNames, Name},
+        ledger_view::{AvailableRange, LedgerView},
+        move_object::MoveObject,
         move_package::{self, MovePackage, MovePackageCheckpointFilter, MovePackageVersionFilter},
         move_type::MoveType,
         move_view_result::MoveViewResult,
         object::{self, Object, ObjectFilter},
         owner::Owner,
         protocol_config::ProtocolConfigs,
+        smart_account::{self, SmartAccountFilter},
         subscription::Subscription,
-        transaction_block::{self, TransactionBlock, TransactionBlockFilter},
+        transaction_block::{
+            self, TransactionBlock, TransactionBlockConnection, TransactionBlockFilter,
+        },
         transaction_metadata::TransactionMetadata,
         type_filter::ExactTypeFilter,
         uint53::UInt53,
@@ -70,11 +73,35 @@ impl Query {
             .extend()
     }
 
-    /// Range of checkpoints that the RPC has data available for (for data
-    /// that can be tied to a particular checkpoint).
+    /// Range of checkpoints that object queries (objects, coins, balances, dynamic fields and name
+    /// registrations) can be viewed at.
+    ///
+    /// For consistent view, a query paginated with a cursor is viewed at the checkpoint the cursor
+    /// was issued at, so the cursor expires once that checkpoint leaves the range.
+    ///
+    /// For live views, the range resolves into the latest checkpoint with fully indexed data in
+    /// the database.
+    #[graphql(deprecation = "Use `ledgerView` instead. Will be removed in v1.50.")]
     async fn available_range(&self, ctx: &Context<'_>) -> Result<AvailableRange> {
         let Watermark { checkpoint, .. } = *ctx.data()?;
         AvailableRange::query(ctx.data_unchecked(), checkpoint)
+            .await
+            .extend()
+    }
+
+    /// View on the ledger that object queries read.
+    ///
+    /// This applies to objects, coins, balances, dynamic fields and name registrations.
+    ///
+    /// A `LIVE` view always reads the latest state of objects. In this case `max` represents the
+    /// latest fully indexed checkpoint in the database. This implies that two consecutive pages
+    /// of results might not reflect the same state of the ledger.
+    ///
+    /// A `CONSISTENT` view reads a pinned snapshot of objects at any checkpoint
+    /// from `min` to `max`.
+    async fn ledger_view(&self, ctx: &Context<'_>) -> Result<LedgerView> {
+        let Watermark { checkpoint, .. } = *ctx.data()?;
+        LedgerView::query(ctx.data_unchecked(), checkpoint)
             .await
             .extend()
     }
@@ -360,36 +387,6 @@ impl Query {
     }
 
     /// Fetch multiple transaction blocks by their digests.
-    /// This includes all transactions, even if they are not checkpointed yet.
-    #[graphql(deprecation = "Use `transactionsByDigests` instead. Will be removed in v1.38.")]
-    async fn transaction_blocks_by_digests(
-        &self,
-        ctx: &Context<'_>,
-        digests: Vec<Digest>,
-    ) -> Result<Vec<Option<TransactionBlock>>> {
-        let limits = &ctx.data_unchecked::<ServiceConfig>().limits;
-        if digests.len() > limits.max_transaction_ids as usize {
-            return Err(Error::Client(format!(
-                "Transaction IDs exceed max limit of '{}'",
-                limits.max_transaction_ids
-            ))
-            .into());
-        }
-
-        let Watermark { checkpoint, .. } = *ctx.data()?;
-        let mut result = TransactionBlock::multi_query(ctx, digests.clone(), checkpoint)
-            .await
-            .extend()?;
-
-        // Map each input digest to Some(transaction) if found, None otherwise
-        // This maintains the same order and length as the input vector
-        Ok(digests
-            .into_iter()
-            .map(|digest| result.remove(&digest))
-            .collect())
-    }
-
-    /// Fetch multiple transaction blocks by their digests.
     ///
     /// Unlike `transactionBlocks(filter: { transactionIds })`, this includes
     /// all transactions, even if they are not checkpointed yet.
@@ -458,7 +455,7 @@ impl Query {
         after: Option<checkpoint::Cursor>,
         last: Option<u64>,
         before: Option<checkpoint::Cursor>,
-    ) -> Result<Connection<String, Checkpoint>> {
+    ) -> Result<CheckpointConnection> {
         let Watermark { checkpoint, .. } = *ctx.data()?;
 
         let page = Page::from_params(ctx.data_unchecked(), first, after, last, before)?;
@@ -474,36 +471,6 @@ impl Query {
     }
 
     /// The transaction blocks that exist in the network.
-    ///
-    /// `scanLimit` restricts the number of candidate transactions scanned when
-    /// gathering a page of results. It is required for queries that apply two
-    /// or more complex filters (on function, affected address, recipient, input
-    /// object, changed object, or wrapped or deleted object), and can be at
-    /// most `serviceConfig.maxScanLimit`. A `kind` filter cannot be
-    /// combined with any of them.
-    ///
-    /// When the scan limit is reached the page will be returned even if it has
-    /// fewer than `first` results when paginating forward (`last` when
-    /// paginating backwards). If there are more transactions to scan,
-    /// `pageInfo.hasNextPage` (or `pageInfo.hasPreviousPage`) will be set to
-    /// `true`, and `PageInfo.endCursor` (or `PageInfo.startCursor`) will be set
-    /// to the last transaction that was scanned as opposed to the last (or
-    /// first) transaction in the page.
-    ///
-    /// Requesting the next (or previous) page after this cursor will resume the
-    /// search, scanning the next `scanLimit` many transactions in the
-    /// direction of pagination, and so on until all transactions in the
-    /// scanning range have been visited.
-    ///
-    /// By default, the scanning range includes all checkpointed transactions
-    /// known to GraphQL, but it can be restricted by the `after` and `before`
-    /// cursors, and the `beforeCheckpoint`, `afterCheckpoint` and
-    /// `atCheckpoint` filters. Transactions that don't have a checkpoint yet
-    /// are always omitted.
-    ///
-    /// DEPRECATION NOTICE: Support for the combination of two or more complex
-    /// filters as discussed above will stop with the v1.38 release. `scanLimit`
-    /// will thus become obsolete and will be removed as well.
     #[graphql(
         complexity = "first.or(last).unwrap_or(DEFAULT_PAGE_SIZE as u64) as usize * child_complexity"
     )]
@@ -515,24 +482,14 @@ impl Query {
         last: Option<u64>,
         before: Option<transaction_block::Cursor>,
         filter: Option<TransactionBlockFilter>,
-        #[graphql(
-            deprecation = "`scanLimit` will be removed with v1.38, along with the support for combining complex filters."
-        )]
-        scan_limit: Option<u64>,
-    ) -> Result<ScanConnection<String, TransactionBlock>> {
+    ) -> Result<TransactionBlockConnection> {
         let Watermark { checkpoint, .. } = *ctx.data()?;
 
         let page = Page::from_params(ctx.data_unchecked(), first, after, last, before)?;
 
-        TransactionBlock::paginate(
-            ctx,
-            page,
-            filter.unwrap_or_default(),
-            checkpoint,
-            scan_limit,
-        )
-        .await
-        .extend()
+        TransactionBlock::paginate(ctx, page, filter.unwrap_or_default(), checkpoint)
+            .await
+            .extend()
     }
 
     /// Query events that are emitted in the network.
@@ -550,7 +507,7 @@ impl Query {
         last: Option<u64>,
         before: Option<event::Cursor>,
         filter: Option<EventFilter>,
-    ) -> Result<Connection<String, Event>> {
+    ) -> Result<EventConnection> {
         let Watermark { checkpoint, .. } = *ctx.data()?;
 
         let page = Page::from_params(ctx.data_unchecked(), first, after, last, before)?;
@@ -585,6 +542,26 @@ impl Query {
         )
         .await
         .extend()
+    }
+
+    /// The live `SmartAccount` objects that can be controlled by the public key
+    /// whose hash is given in `filter`. Pages are not a snapshot, every page
+    /// serves the current live data.
+    async fn smart_accounts(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<u64>,
+        after: Option<smart_account::Cursor>,
+        last: Option<u64>,
+        before: Option<smart_account::Cursor>,
+        filter: SmartAccountFilter,
+    ) -> Result<Connection<String, MoveObject>> {
+        let Watermark { checkpoint, .. } = *ctx.data()?;
+
+        let page = Page::from_params(ctx.data_unchecked(), first, after, last, before)?;
+        smart_account::paginate(ctx, page, filter, checkpoint)
+            .await
+            .extend()
     }
 
     /// The Move packages that exist in the network, optionally filtered to be

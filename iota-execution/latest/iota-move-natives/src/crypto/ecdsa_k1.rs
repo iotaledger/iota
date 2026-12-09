@@ -14,8 +14,8 @@ use fastcrypto::{
     traits::{RecoverableSignature, RecoverableSigner, ToFromBytes},
 };
 use iota_types::crypto::KeypairTraits;
-use move_binary_format::errors::PartialVMResult;
-use move_core_types::gas_algebra::InternalGas;
+use move_binary_format::errors::{PartialVMError, PartialVMResult};
+use move_core_types::{gas_algebra::InternalGas, vm_status::StatusCode};
 use move_vm_runtime::{native_charge_gas_early_exit, native_functions::NativeContext};
 use move_vm_types::{
     loaded_data::runtime_types::Type,
@@ -71,10 +71,10 @@ pub struct EcdsaK1EcrecoverCostParams {
 /// `keccak256` cost constants, otherwise we use the `sha256` cost constants.
 ///   gas cost: ecdsa_k1_ecrecover_cost_base                    | covers various
 /// fixed costs in the oper
-///              + ecdsa_k1_ecrecover_msg_cost_per_byte    * size_of(msg) |
-///                covers cost of operating on each byte of `msg`
-///              + ecdsa_k1_ecrecover_msg_cost_per_block   * num_blocks(msg) |
-///                covers cost of operating on each block in `msg`
+///              + ecdsa_k1_ecrecover_msg_cost_per_byte    * size_of(msg) | covers cost of operating
+///                on each byte of `msg`
+///              + ecdsa_k1_ecrecover_msg_cost_per_block   * num_blocks(msg) | covers cost of
+///                operating on each block in `msg`
 /// Note: each block is of size `KECCAK256_BLOCK_SIZE` bytes for `keccak256` and
 /// `SHA256_BLOCK_SIZE` for `sha256`, and we round up.       `signature` is
 /// fixed size, so the cost is included in the base cost. **********************
@@ -200,6 +200,46 @@ pub fn decompress_pubkey(
 }
 
 #[derive(Clone)]
+pub struct EcdsaK1Secp256k1ValidatePubkeyCostParams {
+    pub ecdsa_k1_secp256k1_validate_pubkey_cost_base: Option<InternalGas>,
+}
+
+/// Implementation of the Move native function
+/// `ecdsa_k1::secp256k1_validate_pubkey(public_key: &vector<u8>): bool`
+///
+/// Returns `true` if `public_key` is a valid point on the secp256k1 curve in
+/// SEC1 form, compressed (33 bytes), uncompressed (65 bytes) or hybrid (65
+/// bytes), `false` otherwise.
+///
+/// gas cost: ecdsa_k1_secp256k1_validate_pubkey_cost_base
+pub fn secp256k1_validate_pubkey(
+    context: &mut NativeContext,
+    ty_args: Vec<Type>,
+    mut args: VecDeque<Value>,
+) -> PartialVMResult<NativeResult> {
+    debug_assert!(ty_args.is_empty());
+    debug_assert!(args.len() == 1);
+
+    let cost_base = context
+        .extensions()
+        .get::<NativesCostTable>()?
+        .ecdsa_k1_secp256k1_validate_pubkey_cost_params
+        .ecdsa_k1_secp256k1_validate_pubkey_cost_base
+        .ok_or_else(|| {
+            PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+                .with_message("Gas cost for secp256k1_validate_pubkey not available".to_string())
+        })?;
+    native_charge_gas_early_exit!(context, cost_base);
+
+    let pubkey = pop_arg!(args, VectorRef);
+    let pubkey_ref = pubkey.as_bytes_ref();
+    let cost = context.gas_used();
+
+    let is_valid = Secp256k1PublicKey::from_bytes(&pubkey_ref).is_ok();
+    Ok(NativeResult::ok(cost, smallvec![Value::bool(is_valid)]))
+}
+
+#[derive(Clone)]
 pub struct EcdsaK1Secp256k1VerifyCostParams {
     /// Base cost for invoking the `secp256k1_verify` function with `hash=0`
     /// implying KECCAK256
@@ -228,11 +268,10 @@ pub struct EcdsaK1Secp256k1VerifyCostParams {
 /// hash = 0, we use the `keccak256` cost constants, otherwise we use the
 /// `sha256` cost constants.   gas cost: ecdsa_k1_secp256k1_verify_cost_base
 /// | covers various fixed costs in the oper
-///              + ecdsa_k1_secp256k1_verify_msg_cost_per_byte    * size_of(msg)
-///                | covers cost of operating on each byte of `msg`
-///              + ecdsa_k1_secp256k1_verify_msg_cost_per_block   *
-///                num_blocks(msg)     | covers cost of operating on each block
-///                in `msg`
+///              + ecdsa_k1_secp256k1_verify_msg_cost_per_byte    * size_of(msg) | covers cost of
+///                operating on each byte of `msg`
+///              + ecdsa_k1_secp256k1_verify_msg_cost_per_block   * num_blocks(msg)     | covers
+///                cost of operating on each block in `msg`
 /// Note: each block is of size `KECCAK256_BLOCK_SIZE` bytes for `keccak256` and
 /// `SHA256_BLOCK_SIZE` for `sha256`, and we round up.       `signature` and
 /// `public_key` are fixed size, so their costs are included in the base cost.

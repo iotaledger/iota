@@ -2,6 +2,10 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
+//! Writing, uploading and restoring state snapshots, also called formal
+//! snapshots: the live object set as an epoch ended, published as files to an
+//! object store.
+
 #![allow(dead_code)]
 
 #[cfg(test)]
@@ -82,20 +86,17 @@ use crate::{
 /// directory.
 ///
 /// Snapshot-format V2 additions over V1:
-/// - OBJECT file magic is `0x00B7EC76` (V1 was `0x00B7EC75`); a V2 reader fails
-///   fast on a V1 magic and vice versa. Encoded records are BCS-serialized
-///   `SnapshotLiveObject` carrying the per-object
-///   `previous_transaction_checkpoint` inline. The writer rejects rows whose
-///   checkpoint is `None` (lifted from pre-V2 store rows) at the publish
-///   boundary, so any record present in a published `.obj` file carries a
-///   concrete checkpoint sequence number.
+/// - OBJECT file magic is `0x00B7EC76` (V1 was `0x00B7EC75`); a V2 reader fails fast on a V1 magic
+///   and vice versa. Encoded records are BCS-serialized `SnapshotLiveObject` carrying the
+///   per-object `previous_transaction_checkpoint` inline. The writer rejects rows whose checkpoint
+///   is `None` (lifted from pre-V2 store rows) at the publish boundary, so any record present in a
+///   published `.obj` file carries a concrete checkpoint sequence number.
 /// - REFERENCE file format is unchanged from V1.
-/// - A per-snapshot `EPOCH_INFO` file carries one [`EpochInfoV1Entry`] per
-///   epoch in `[0, snapshot_epoch]` from the CheckpointStore's `epoch_info`
-///   table. The writer refuses to publish unless that table's completeness
-///   watermark covers `snapshot_epoch`.
-/// - `MANIFEST` is now [`ManifestV2`], adding a `chain_id` field so a restore
-///   can reject a foreign-chain snapshot.
+/// - A per-snapshot `EPOCH_INFO` file carries one [`EpochInfoV1Entry`] per epoch in `[0,
+///   snapshot_epoch]` from the CheckpointStore's `epoch_info` table. The writer refuses to publish
+///   unless that table's completeness watermark covers `snapshot_epoch`.
+/// - `MANIFEST` is now [`ManifestV2`], adding a `chain_id` field so a restore can reject a
+///   foreign-chain snapshot.
 ///
 /// State Snapshot Directory Layout
 ///  - snapshot/
@@ -191,9 +192,27 @@ const FILE_METADATA_BYTES: usize =
 
 pub fn default_download_concurrency() -> NonZeroUsize {
     const MAX_PARALLEL_DOWNLOADS: usize = 8;
-    let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    NonZeroUsize::new(cores.saturating_sub(1).clamp(1, MAX_PARALLEL_DOWNLOADS))
-        .unwrap_or(NonZeroUsize::MIN)
+    cores_minus_one_capped_at(logical_cores(), MAX_PARALLEL_DOWNLOADS)
+}
+
+/// How many partitions to insert at the same time by default.
+pub fn default_insert_concurrency() -> NonZeroUsize {
+    default_insert_concurrency_for_cores(logical_cores())
+}
+
+/// How many partitions to insert at the same time by default on a host with
+/// `cores` logical cores.
+fn default_insert_concurrency_for_cores(cores: usize) -> NonZeroUsize {
+    const MAX_PARALLEL_INSERTS: usize = 4;
+    cores_minus_one_capped_at(cores, MAX_PARALLEL_INSERTS)
+}
+
+fn logical_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
+}
+
+fn cores_minus_one_capped_at(cores: usize, max: usize) -> NonZeroUsize {
+    NonZeroUsize::new(cores.saturating_sub(1).min(max)).unwrap_or(NonZeroUsize::MIN)
 }
 
 #[derive(
@@ -220,15 +239,15 @@ pub struct FileMetadata {
 impl FileMetadata {
     pub fn file_path(&self, dir_path: &Path) -> Path {
         match self.file_type {
-            FileType::Object => {
-                dir_path.child(&*format!("{}_{}.obj", self.bucket_num, self.part_num))
-            }
-            FileType::Reference => {
-                dir_path.child(&*format!("{}_{}.ref", self.bucket_num, self.part_num))
-            }
+            FileType::Object => dir_path
+                .clone()
+                .join(&*format!("{}_{}.obj", self.bucket_num, self.part_num)),
+            FileType::Reference => dir_path
+                .clone()
+                .join(&*format!("{}_{}.ref", self.bucket_num, self.part_num)),
             // EPOCH_INFO is a singleton per snapshot, so bucket/part numbers
             // do not contribute to the filename.
-            FileType::EpochInfo => dir_path.child("EPOCH_INFO"),
+            FileType::EpochInfo => dir_path.clone().join("EPOCH_INFO"),
         }
     }
     pub fn local_file_path(&self, root_path: &std::path::Path, dir_path: &Path) -> Result<PathBuf> {
@@ -636,15 +655,16 @@ pub async fn setup_db_state(
     .unwrap();
     perpetual_db.set_epoch_start_configuration(&epoch_start_configuration)?;
     perpetual_db.insert_root_state_hash(epoch, last_checkpoint.sequence_number, state_hash)?;
-    perpetual_db.set_highest_pruned_checkpoint_without_wb(last_checkpoint.sequence_number)?;
     committee_store.insert_new_committee(&next_epoch_committee)?;
     checkpoint_store.update_highest_executed_checkpoint(&last_checkpoint)?;
 
     if verify {
-        let iter = perpetual_db.iter_live_object_set();
+        let iter = perpetual_db
+            .iter_live_object_set()
+            .map(|live_object| live_object.map_err(Into::into));
         let local_digest = ECMHLiveObjectSetDigest::from(
             accumulate_live_object_iter(Box::new(iter), m.clone(), num_live_objects)
-                .await
+                .await?
                 .digest(),
         );
         assert_eq!(
@@ -660,10 +680,10 @@ pub async fn setup_db_state(
 }
 
 pub async fn accumulate_live_object_iter(
-    iter: Box<dyn Iterator<Item = LiveObject> + '_>,
+    iter: Box<dyn Iterator<Item = Result<LiveObject>> + '_>,
     m: MultiProgress,
     num_live_objects: u64,
-) -> GlobalStateHash {
+) -> Result<GlobalStateHash> {
     // Monitor progress of live object accumulation, whose position the ticker
     // takes from the counter the loop below advances
     let accum_counter = Arc::new(AtomicU64::new(0));
@@ -685,7 +705,7 @@ pub async fn accumulate_live_object_iter(
     // Accumulate live objects
     let mut acc = GlobalStateHash::default();
     for live_object in iter {
-        GlobalStateHasher::accumulate_live_object(&mut acc, &live_object);
+        GlobalStateHasher::accumulate_live_object(&mut acc, &live_object?);
         accum_counter.fetch_add(1, Ordering::Relaxed);
     }
     let num_accumulated = accum_counter.load(Ordering::Relaxed);
@@ -694,5 +714,5 @@ pub async fn accumulate_live_object_iter(
         "Accumulated more objects ({num_accumulated}) than expected ({num_live_objects})"
     );
     accum_ticker.finish_with_message("DB live object accumulation completed");
-    acc
+    Ok(acc)
 }

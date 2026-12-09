@@ -29,13 +29,19 @@ use crate::{
     header_synchronizer::MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER,
     network::{BlockBundle, SerializedBlockBundleParts},
     peer_responsiveness::ShardPeerSelection,
-    transaction_ref::{GenericTransactionRef, GenericTransactionRefAPI as _},
+    transaction_ref::TransactionRef,
 };
 
 /// Maximum round gap to consider a peer's useful shards/headers as still
 /// relevant. 40 rounds correspond to at least 2 second due to the minimum block
 /// delay
 pub(crate) const MAX_ROUND_GAP_FOR_USEFUL_PARTS: Round = 40;
+/// Round gap within which a peer that reported an author's headers useful
+/// still receives that author's headers with a block of ours that votes for
+/// the author's leader block. Ordinary reports expire after
+/// `MAX_ROUND_GAP_FOR_USEFUL_PARTS`, before the author leads again, and a peer
+/// that is late on the leader block loses the round.
+pub(crate) const MAX_ROUND_GAP_FOR_LEADER_HEADERS: Round = 500;
 /// Capacity of the cordial knowledge channel. For normal operation with
 /// 100 authorities, this allows buffering up to 5 seconds of headers at 20
 /// blocks/sec. When the channel is full, the sender will skip sending new
@@ -88,6 +94,10 @@ pub(crate) struct CordialKnowledge {
     /// author][block_ref.round][block_ref.digest]`. The provided value is a
     /// tuple of (ancestors, who knows the block header).
     cordial_knowledge: Vec<BTreeMap<Round, AHashMap<BlockHeaderDigest, (Ancestors, AuthoritySet)>>>,
+    /// Own shard chosen for each slot, shared by all connections.
+    chosen_own_shards: BTreeMap<(Round, AuthorityIndex), TransactionRef>,
+    /// Own shards at or below this round must not be disseminated.
+    own_shard_floor: Round,
     /// Each Connection Knowledge corresponds to one peer. Upon reception of a
     /// message from CordialKnowledge, we propagate the respected
     /// information for each connection.
@@ -118,7 +128,7 @@ pub enum CordialKnowledgeMessage {
         ack_transactions_commitments: Vec<Option<TransactionsCommitment>>,
     },
     /// A new verified own shard to integrate into cordial knowledge.
-    NewShard(GenericTransactionRef),
+    NewShard(TransactionRef),
     /// Update internal state about shards from which authorities are useful for
     /// the local node
     UsefulShardsFromPeers(BTreeMap<AuthorityIndex, Round>),
@@ -276,6 +286,16 @@ impl CordialKnowledge {
         tokio::sync::watch::Sender<EvictionRounds>,
     ) {
         let num_authorities = context.committee.size();
+        // A shard travels in a later-round own-block bundle whose block is flushed
+        // before broadcast, so shards relayed before a restart are at or below the
+        // recovered round.
+        let own_shard_floor = {
+            let dag_state = dag_state.read();
+            max(
+                dag_state.highest_accepted_round(),
+                dag_state.last_commit_round(),
+            )
+        };
 
         // Main bounded channel for high-level DAG updates (monitored for metrics)
         let (cordial_knowledge_sender, cordial_knowledge_receiver): (
@@ -301,6 +321,8 @@ impl CordialKnowledge {
                 cordial_knowledge_receiver,
                 eviction_rounds_receiver,
                 cordial_knowledge: vec![BTreeMap::new(); num_authorities],
+                chosen_own_shards: BTreeMap::new(),
+                own_shard_floor,
                 last_useful_shards_from_peer_round: vec![None; num_authorities],
                 connection_knowledges: connection_knowledges.clone(),
                 missing_authors: vec![None; num_authorities],
@@ -477,9 +499,7 @@ impl CordialKnowledge {
                 header,
                 ack_transactions_commitments,
             } => self.update_cordial_knowledge(&header, &ack_transactions_commitments),
-            CordialKnowledgeMessage::NewShard(gen_tx_ref) => {
-                self.prepare_new_shard_msgs(gen_tx_ref)
-            }
+            CordialKnowledgeMessage::NewShard(tx_ref) => self.prepare_new_shard_msgs(tx_ref),
             CordialKnowledgeMessage::UsefulShardsFromPeers(useful_shards_from_peer) => {
                 self.handle_useful_shards_from(useful_shards_from_peer);
                 None
@@ -820,23 +840,37 @@ impl CordialKnowledge {
             .set(selection.map_or(0.0, |selection| selection.required_latency_ms));
     }
 
-    /// Called when a new own shard (created locally) is added to dag state.
+    /// Disseminates an own shard only if its round is above the floor and its slot
+    /// has no own shard chosen. Repeated notifications are ignored.
     fn prepare_new_shard_msgs(
         &mut self,
-        gen_transaction_ref: GenericTransactionRef,
+        transaction_ref: TransactionRef,
     ) -> Option<Vec<Vec<ConnectionKnowledgeMessage>>> {
+        let slot = (transaction_ref.round, transaction_ref.author);
+        let chosen_ref = self.chosen_own_shards.get(&slot);
+        if transaction_ref.round <= self.own_shard_floor || chosen_ref == Some(&transaction_ref) {
+            return None;
+        }
+        if chosen_ref.is_some() {
+            self.context
+                .metrics
+                .node_metrics
+                .cordial_knowledge_second_own_shards_for_slot
+                .inc();
+            return None;
+        }
+        self.chosen_own_shards.insert(slot, transaction_ref);
+
         let mut vec_msgs: Vec<Vec<ConnectionKnowledgeMessage>> =
             Vec::with_capacity(self.cordial_knowledge.len());
         for index in 0..self.cordial_knowledge.len() {
             // Don't send own shard to the author of the block and local node
-            if index == gen_transaction_ref.author().value()
-                || index == self.context.own_index.value()
-            {
+            if index == transaction_ref.author.value() || index == self.context.own_index.value() {
                 vec_msgs.push(vec![]);
                 continue;
             }
             let msg = ConnectionKnowledgeMessage::NewShard {
-                gen_tx_ref: gen_transaction_ref,
+                tx_ref: transaction_ref,
             };
             vec_msgs.push(vec![msg]);
         }
@@ -855,6 +889,10 @@ impl CordialKnowledge {
             // Remove everything strictly below this round
             *btree_map = btree_map.split_off(&split_round);
         }
+        self.own_shard_floor = max(self.own_shard_floor, evicted_rounds.shards);
+        self.chosen_own_shards = self
+            .chosen_own_shards
+            .split_off(&(self.own_shard_floor + 1, AuthorityIndex::MIN));
 
         // Prepare message for per-connection knowledge about eviction
         self.prepare_evict_msgs(evicted_rounds)
@@ -943,8 +981,7 @@ impl CordialKnowledge {
         let who_knows_this_block = AuthoritySet::new_with(block_ref.author, self.context.own_index);
         round_map.insert(block_digest, (ancestors, who_knows_this_block));
 
-        // 2) Notify all *other* authorities (except self and block_author) about new
-        //    header
+        // 2) Notify all *other* authorities (except self and block_author) about new header
         for (authority, msgs) in vec_knowledge_msgs.iter_mut().enumerate() {
             // don't send shard to self nor to the author of the block
             if authority == block_author || authority == own_index {
@@ -963,15 +1000,14 @@ impl CordialKnowledge {
             let Some(transactions_commitment) = transactions_commitment else {
                 continue;
             };
-            let gen_tx_ref =
-                GenericTransactionRef::TransactionRef(crate::transaction_ref::TransactionRef {
-                    round: acknowledgment.round,
-                    author: acknowledgment.author,
-                    transactions_commitment,
-                });
+            let tx_ref = crate::transaction_ref::TransactionRef {
+                round: acknowledgment.round,
+                author: acknowledgment.author,
+                transactions_commitment,
+            };
 
             vec_knowledge_msgs[block_author]
-                .push(ConnectionKnowledgeMessage::RemoveShard { gen_tx_ref });
+                .push(ConnectionKnowledgeMessage::RemoveShard { tx_ref });
         }
 
         // 4) Traversing back and marking the causal past as known by block_author
@@ -1028,9 +1064,9 @@ pub enum ConnectionKnowledgeMessage {
     /// Remove a block header from the "unknown" set .
     RemoveHeader { block_ref: BlockRef },
     /// A new shard was added globally.
-    NewShard { gen_tx_ref: GenericTransactionRef },
+    NewShard { tx_ref: TransactionRef },
     /// Remove a header from the "unknown" set.
-    RemoveShard { gen_tx_ref: GenericTransactionRef },
+    RemoveShard { tx_ref: TransactionRef },
     /// Replace the authors this peer is asked to push headers of. The cordial
     /// knowledge task is their only source.
     SetUsefulHeadersFromPeer(BTreeMap<AuthorityIndex, Round>),
@@ -1059,10 +1095,11 @@ pub struct EvictionRounds {
 pub struct ConnectionKnowledge {
     context: Arc<Context>,
     dag_state: Arc<RwLock<DagState>>,
-    /// Keeps track of which headers are not known by the peer yet.
-    headers_not_known: Vec<BTreeMap<Round, AHashSet<BlockRef>>>,
+    /// Keeps track of which headers are not known by the peer yet, at most one
+    /// per slot.
+    headers_not_known: Vec<BTreeMap<Round, BlockRef>>,
     /// Keeps track of which shards are not known by the peer yet.
-    shards_not_known: Vec<BTreeMap<Round, AHashSet<GenericTransactionRef>>>,
+    shards_not_known: Vec<BTreeMap<Round, AHashSet<TransactionRef>>>,
     /// Last rounds for (potentially) useful shards that can be sent to this
     /// peer
     last_useful_shards_to_peer_round: Vec<Option<Round>>,
@@ -1101,9 +1138,9 @@ impl ConnectionKnowledge {
     /// Take useful refs (headers or shards) for the given authorities
     /// up to the given round (exclusive), up to max_take total.
     /// Generic function that works with both BlockRef and
-    /// GenericTransactionRef.
-    fn take_useful_refs_round<T>(
-        maps: &mut [BTreeMap<Round, AHashSet<T>>],
+    /// TransactionRef.
+    fn take_useful_refs_round<T, S>(
+        maps: &mut [BTreeMap<Round, S>],
         round_upper_bound_exclusive: Round,
         useful_authorities: &[usize],
         max_take: usize,
@@ -1111,7 +1148,8 @@ impl ConnectionKnowledge {
         get_round: impl Fn(&T) -> Round,
     ) -> Vec<T>
     where
-        T: Copy + Eq + std::hash::Hash,
+        T: Copy,
+        S: SlotRefs<T>,
     {
         if useful_authorities.is_empty() || max_take == 0 {
             return Vec::new();
@@ -1133,7 +1171,7 @@ impl ConnectionKnowledge {
             for &authority in useful_authorities {
                 let map = &maps[authority];
                 if let Some(refs_from_authority_in_round) = map.get(&current_round) {
-                    for &item_ref in refs_from_authority_in_round {
+                    for item_ref in refs_from_authority_in_round.refs() {
                         taken.push(item_ref);
                         if taken.len() >= max_take {
                             break 'outer;
@@ -1146,28 +1184,24 @@ impl ConnectionKnowledge {
 
         // Remove the taken refs from the corresponding authorities
         for item_ref in &taken {
-            let authority = get_author(item_ref);
-            let round = get_round(item_ref);
-            if let Some(refs_from_authority_in_round) = maps[authority].get_mut(&round) {
-                refs_from_authority_in_round.remove(item_ref);
-                // Remove empty rounds to keep map small
-                if refs_from_authority_in_round.is_empty() {
-                    maps[authority].remove(&round);
-                }
-            }
+            S::remove_ref(
+                &mut maps[get_author(item_ref)],
+                get_round(item_ref),
+                item_ref,
+            );
         }
 
         taken
     }
 
-    /// Take useful header block refs from the given authorities up to the given
-    /// round (exclusive).
+    /// Take at most `max_take` useful header block refs from the given
+    /// authorities up to the given round (exclusive).
     fn take_useful_header_block_refs_round(
         &mut self,
         round_upper_bound_exclusive: Round,
         useful_authorities: &[usize],
+        max_take: usize,
     ) -> Vec<BlockRef> {
-        let max_take = self.context.parameters.max_headers_per_bundle;
         Self::take_useful_refs_round(
             &mut self.headers_not_known,
             round_upper_bound_exclusive,
@@ -1184,15 +1218,15 @@ impl ConnectionKnowledge {
         &mut self,
         round_upper_bound_exclusive: Round,
         useful_authorities: &[usize],
-    ) -> Vec<GenericTransactionRef> {
+    ) -> Vec<TransactionRef> {
         let max_take = self.context.parameters.max_shards_per_bundle;
         Self::take_useful_refs_round(
             &mut self.shards_not_known,
             round_upper_bound_exclusive,
             useful_authorities,
             max_take,
-            |gen_tx_ref| gen_tx_ref.author().value(),
-            |gen_tx_ref| gen_tx_ref.round(),
+            |tx_ref| tx_ref.author.value(),
+            |tx_ref| tx_ref.round,
         )
     }
 
@@ -1221,11 +1255,11 @@ impl ConnectionKnowledge {
             ConnectionKnowledgeMessage::RemoveHeader { block_ref } => {
                 self.handle_remove_header(block_ref);
             }
-            ConnectionKnowledgeMessage::NewShard { gen_tx_ref } => {
-                self.handle_new_shard(gen_tx_ref);
+            ConnectionKnowledgeMessage::NewShard { tx_ref } => {
+                self.handle_new_shard(tx_ref);
             }
-            ConnectionKnowledgeMessage::RemoveShard { gen_tx_ref } => {
-                self.handle_remove_shard(gen_tx_ref);
+            ConnectionKnowledgeMessage::RemoveShard { tx_ref } => {
+                self.handle_remove_shard(tx_ref);
             }
             ConnectionKnowledgeMessage::EvictBelow(rounds) => {
                 self.evict_below(rounds.headers);
@@ -1310,16 +1344,16 @@ impl ConnectionKnowledge {
         for ancestor_block_ref in block.ancestors() {
             self.set_referenced_header(*ancestor_block_ref);
         }
-        // 1. Own headers and shards for round up to round_upper_bound_exclusive should
-        //    be marked as known
+        // 1. Own headers and shards for round up to round_upper_bound_exclusive should be marked as
+        //    known
         let own_index = self.context.own_index;
         let mut rounds = vec![Round::MIN; self.context.committee.size()];
         rounds[own_index] = block_round; // We are supposed to send own block of this round in a bundle when calling this function with this parameter
 
         self.evict_below(rounds);
 
-        // 2. Identify useful authorities for headers and take the corresponding headers
-        //    from the DAG state
+        // 2. Identify useful authorities for headers and take the corresponding headers from the
+        //    DAG state
         let useful_headers_authors_to_peer: Vec<usize> = self
             .last_useful_headers_to_peer_round
             .iter()
@@ -1334,8 +1368,23 @@ impl ConnectionKnowledge {
             .map(|(authority_index, _opt_round)| authority_index)
             .collect();
 
-        let useful_headers_block_refs_to_peer =
-            self.take_useful_header_block_refs_round(block_round, &useful_headers_authors_to_peer);
+        // The headers of the author of the leader our block votes for go
+        // first, as the receiver drops the headers beyond its cap: the leader
+        // block is the one whose late delivery costs the peer the round, and
+        // its own ancestors go with it.
+        let max_take = self.context.parameters.max_headers_per_bundle;
+        let mut useful_headers_block_refs_to_peer = match self.voted_leader_author(&block) {
+            Some(leader) => {
+                self.take_useful_header_block_refs_round(block_round, &[leader.value()], max_take)
+            }
+            None => Vec::new(),
+        };
+        let ordinary_headers_block_refs_to_peer = self.take_useful_header_block_refs_round(
+            block_round,
+            &useful_headers_authors_to_peer,
+            max_take - useful_headers_block_refs_to_peer.len(),
+        );
+        useful_headers_block_refs_to_peer.extend(ordinary_headers_block_refs_to_peer);
 
         let useful_headers_to_peer: Vec<VerifiedBlockHeader> = {
             let dag_state_read = self.dag_state.read();
@@ -1346,8 +1395,8 @@ impl ConnectionKnowledge {
                 .collect()
         };
 
-        // 3. Identify useful authorities for shards and take the corresponding shards
-        //    from the DAG state
+        // 3. Identify useful authorities for shards and take the corresponding shards from the DAG
+        //    state
         let useful_shards_authors_to_peer: Vec<usize> = self
             .last_useful_shards_to_peer_round
             .iter()
@@ -1415,49 +1464,47 @@ impl ConnectionKnowledge {
         }
     }
 
+    /// The author of the leader block that `block` votes for, for a peer that
+    /// reported that author's headers useful within
+    /// `MAX_ROUND_GAP_FOR_LEADER_HEADERS` rounds.
+    fn voted_leader_author(&self, block: &VerifiedBlock) -> Option<AuthorityIndex> {
+        let leader = block.strong_vote_leader()?;
+        let reported_round = self.last_useful_headers_to_peer_round[leader.value()]?;
+        (reported_round.saturating_add(MAX_ROUND_GAP_FOR_LEADER_HEADERS) >= block.round())
+            .then_some(leader)
+    }
+
     /// Handles adding a new header to the set of potentially unknown headers.
     /// Keeps at most one header per slot, since a bundle carries only one: the
     /// receiver drops additional headers of a slot as spam protection. An
     /// equivocating header a peer needs is obtained by reference instead.
     fn handle_new_header(&mut self, block_ref: BlockRef) {
-        let round = block_ref.round;
-        let authority = block_ref.author.value();
-
-        let refs_at_slot = self.headers_not_known[authority].entry(round).or_default();
-        if refs_at_slot.is_empty() {
-            refs_at_slot.insert(block_ref);
-        }
+        self.headers_not_known[block_ref.author.value()]
+            .entry(block_ref.round)
+            .or_insert(block_ref);
     }
 
     /// Records `block_ref` as the header to offer for its slot, replacing any
     /// header tracked there. Used for the ancestors of a block we are about to
     /// send: the peer needs them to accept it.
     fn set_referenced_header(&mut self, block_ref: BlockRef) {
-        let refs_at_slot = self.headers_not_known[block_ref.author.value()]
-            .entry(block_ref.round)
-            .or_default();
-        refs_at_slot.clear();
-        refs_at_slot.insert(block_ref);
+        self.headers_not_known[block_ref.author.value()].insert(block_ref.round, block_ref);
     }
 
     /// Handles adding a new shard to the set of potentially unknown shards.
-    fn handle_new_shard(&mut self, gen_tx_ref: GenericTransactionRef) {
-        let round = gen_tx_ref.round();
-        let authority = gen_tx_ref.author().value();
+    fn handle_new_shard(&mut self, tx_ref: TransactionRef) {
+        let round = tx_ref.round;
+        let authority = tx_ref.author.value();
 
         self.shards_not_known[authority]
             .entry(round)
             .or_default()
-            .insert(gen_tx_ref);
+            .insert(tx_ref);
     }
 
     /// Returns (total_headers_not_known, total_shards_not_known) entry counts.
     fn sizes(&self) -> (usize, usize) {
-        let headers: usize = self
-            .headers_not_known
-            .iter()
-            .map(|m| m.values().map(|s| s.len()).sum::<usize>())
-            .sum();
+        let headers: usize = self.headers_not_known.iter().map(BTreeMap::len).sum();
         let shards: usize = self
             .shards_not_known
             .iter()
@@ -1468,27 +1515,55 @@ impl ConnectionKnowledge {
 
     /// Handles removing a header that this peer now knows.
     fn handle_remove_header(&mut self, block_ref: BlockRef) {
-        let authority = block_ref.author.value();
-        let round = block_ref.round;
-
-        if let Some(set) = self.headers_not_known[authority].get_mut(&round) {
-            set.remove(&block_ref);
-            // Optional: remove empty round entries to keep map clean
-            if set.is_empty() {
-                self.headers_not_known[authority].remove(&round);
-            }
-        }
+        SlotRefs::remove_ref(
+            &mut self.headers_not_known[block_ref.author.value()],
+            block_ref.round,
+            &block_ref,
+        );
     }
 
     /// Handles removing a shard that this peer now knows.
-    fn handle_remove_shard(&mut self, gen_tx_ref: GenericTransactionRef) {
-        let authority = gen_tx_ref.author().value();
-        let round = gen_tx_ref.round();
+    fn handle_remove_shard(&mut self, tx_ref: TransactionRef) {
+        SlotRefs::remove_ref(
+            &mut self.shards_not_known[tx_ref.author.value()],
+            tx_ref.round,
+            &tx_ref,
+        );
+    }
+}
 
-        if let Some(set) = self.shards_not_known[authority].get_mut(&round) {
-            set.remove(&gen_tx_ref);
-            if set.is_empty() {
-                self.shards_not_known[authority].remove(&round);
+/// The refs a `ConnectionKnowledge` slot holds: a single header, or a set of
+/// shards.
+trait SlotRefs<T>: Sized {
+    fn refs(&self) -> impl Iterator<Item = T> + '_;
+
+    /// Removes `item_ref` from the slot at `round`, and drops the slot once it
+    /// holds no refs.
+    fn remove_ref(slots: &mut BTreeMap<Round, Self>, round: Round, item_ref: &T);
+}
+
+impl SlotRefs<BlockRef> for BlockRef {
+    fn refs(&self) -> impl Iterator<Item = BlockRef> + '_ {
+        std::iter::once(*self)
+    }
+
+    fn remove_ref(slots: &mut BTreeMap<Round, Self>, round: Round, item_ref: &BlockRef) {
+        if slots.get(&round) == Some(item_ref) {
+            slots.remove(&round);
+        }
+    }
+}
+
+impl<T: Copy + Eq + std::hash::Hash> SlotRefs<T> for AHashSet<T> {
+    fn refs(&self) -> impl Iterator<Item = T> + '_ {
+        self.iter().copied()
+    }
+
+    fn remove_ref(slots: &mut BTreeMap<Round, Self>, round: Round, item_ref: &T) {
+        if let Some(refs) = slots.get_mut(&round) {
+            refs.remove(item_ref);
+            if refs.is_empty() {
+                slots.remove(&round);
             }
         }
     }
@@ -1499,13 +1574,16 @@ mod tests {
     use std::sync::Arc;
 
     use parking_lot::RwLock;
+    use rstest::rstest;
     use starfish_config::Parameters;
     use tokio::time::sleep;
 
     use super::*;
     use crate::{
         TestBlockHeader,
-        block_header::{GENESIS_ROUND, VerifiedBlock, VerifiedOwnShard},
+        block_header::{
+            GENESIS_ROUND, StrongVote, TestBlockHeaderVersion, VerifiedBlock, VerifiedOwnShard,
+        },
         context::Context,
         dag_state::{DagState, DataSource},
         storage::mem_store::MemStore,
@@ -1528,11 +1606,11 @@ mod tests {
         let author = AuthorityIndex::new_for_test(1);
         for round in [3, 14, 15, 20] {
             connection_knowledge.process_one_message(ConnectionKnowledgeMessage::NewShard {
-                gen_tx_ref: GenericTransactionRef::TransactionRef(TransactionRef {
+                tx_ref: TransactionRef {
                     round,
                     author,
                     transactions_commitment: TransactionsCommitment::MIN,
-                }),
+                },
             });
         }
 
@@ -1550,47 +1628,145 @@ mod tests {
         assert_eq!(remaining, vec![15, 20]);
     }
 
+    /// A worker with the test parameters, adjusted by `configure`.
     fn cordial_knowledge_for_test(
         validators: usize,
-    ) -> (CordialKnowledge, Vec<Arc<RwLock<ConnectionKnowledge>>>) {
-        let (context, _key_pairs) = Context::new_for_test(validators);
-        let context = Arc::new(context);
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        CordialKnowledge::new_for_test(context, dag_state)
-    }
-
-    /// A worker with shard peer selection.
-    fn shard_selection_cordial_knowledge_for_test(
-        validators: usize,
+        configure: impl FnOnce(&mut Parameters),
     ) -> (CordialKnowledge, Vec<Arc<RwLock<ConnectionKnowledge>>>) {
         let (mut context, _key_pairs) = Context::new_for_test(validators);
-        context.parameters.enable_shard_peer_selection = true;
+        configure(&mut context.parameters);
         let context = Arc::new(context);
         let store = Arc::new(MemStore::new());
         let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
         CordialKnowledge::new_for_test(context, dag_state)
     }
 
-    /// Runs one recompute and returns the per-connection messages it prepared.
-    fn recompute(cordial_knowledge: &mut CordialKnowledge) -> Vec<Vec<ConnectionKnowledgeMessage>> {
-        let mut batch: Vec<Vec<ConnectionKnowledgeMessage>> =
-            (0..cordial_knowledge.context.committee.size())
-                .map(|_| Vec::new())
-                .collect();
-        cordial_knowledge.append_useful_headers_from_peer_msgs(&mut batch);
-        batch
+    /// Connections bundle the first own shard for a slot only once.
+    #[tokio::test]
+    async fn only_first_own_shard_for_slot_is_bundled() {
+        let (mut cordial_knowledge, connections) = cordial_knowledge_for_test(4, |_| {});
+        let author = AuthorityIndex::new_for_test(1);
+        let [first, second] = [0, 1].map(|byte| TransactionRef {
+            round: 10,
+            author,
+            transactions_commitment: TransactionsCommitment([byte; 32]),
+        });
+        let dag_state = connections[2].read().dag_state.clone();
+        for (transaction_ref, serialized_shard) in [
+            (first, Bytes::from_static(b"first")),
+            (second, Bytes::from_static(b"second")),
+        ] {
+            dag_state.write().add_shard(VerifiedOwnShard {
+                serialized_shard,
+                transaction_ref,
+            });
+        }
+
+        let batch = cordial_knowledge.prepare_new_shard_msgs(first).unwrap();
+        assert!(cordial_knowledge.prepare_new_shard_msgs(second).is_none());
+        // Only peers other than this node (0) and the shard's author (1) receive the shard.
+        for (connection, messages) in connections.iter().zip(batch).skip(2) {
+            let mut connection = connection.write();
+            connection.process_vec_messages(messages);
+            connection.handle_useful_shards_to(BTreeMap::from([(author, 10)]));
+            let bundle = connection.create_bundle(VerifiedBlock::new_for_test(
+                TestBlockHeader::new(11, 0).build(),
+            ));
+            assert_eq!(bundle.serialized_shards, vec![Bytes::from_static(b"first")]);
+        }
+        for shard_ref in [first, second] {
+            assert!(
+                cordial_knowledge
+                    .prepare_new_shard_msgs(shard_ref)
+                    .is_none()
+            );
+        }
+        let metrics = &cordial_knowledge.context.metrics.node_metrics;
+        assert_eq!(
+            metrics.cordial_knowledge_second_own_shards_for_slot.get(),
+            2
+        );
     }
 
-    /// Refreshes the shard requests once and returns the per-connection
-    /// messages it prepared.
-    fn refresh_shard_requests(
+    /// Evicted slots stay closed to late own shard notifications.
+    #[tokio::test]
+    async fn own_shards_at_or_below_eviction_floor_are_not_disseminated() {
+        let (mut cordial_knowledge, _) = cordial_knowledge_for_test(4, |_| {});
+        let shard_ref = TransactionRef {
+            round: 10,
+            author: AuthorityIndex::new_for_test(1),
+            transactions_commitment: TransactionsCommitment::MIN,
+        };
+        assert!(
+            cordial_knowledge
+                .prepare_new_shard_msgs(shard_ref)
+                .is_some()
+        );
+        for shards in [10, 9] {
+            cordial_knowledge.handle_evict_below(EvictionRounds {
+                headers: vec![GENESIS_ROUND; 4],
+                shards,
+            });
+        }
+        for round in [9, 10, 11] {
+            let messages = cordial_knowledge.prepare_new_shard_msgs(TransactionRef {
+                round,
+                transactions_commitment: TransactionsCommitment([1; 32]),
+                ..shard_ref
+            });
+            assert_eq!(messages.is_some(), round > 10);
+        }
+        let metrics = &cordial_knowledge.context.metrics.node_metrics;
+        assert_eq!(
+            metrics.cordial_knowledge_second_own_shards_for_slot.get(),
+            0
+        );
+    }
+
+    /// Recovery suppresses own shards through the highest recovered round.
+    #[tokio::test]
+    async fn recovered_round_is_own_shard_floor_for_every_author() {
+        let (context, _) = Context::new_for_test(4);
+        let context = Arc::new(context);
+        let store = Arc::new(MemStore::new());
+        let mut dag_state = DagState::new(context.clone(), store.clone());
+        let recovered_round = 10;
+        dag_state.accept_block_header(
+            VerifiedBlockHeader::new_for_test(TestBlockHeader::new(recovered_round, 0).build()),
+            DataSource::Test,
+        );
+        dag_state.flush();
+        let recovered = DagState::new(context.clone(), store);
+        let (mut cordial_knowledge, _) =
+            CordialKnowledge::new_for_test(context, Arc::new(RwLock::new(recovered)));
+
+        for author in (0..4).map(AuthorityIndex::new_for_test) {
+            for round in [recovered_round - 1, recovered_round, recovered_round + 1] {
+                let messages = cordial_knowledge.prepare_new_shard_msgs(TransactionRef {
+                    round,
+                    author,
+                    transactions_commitment: TransactionsCommitment::MIN,
+                });
+                assert_eq!(messages.is_some(), round > recovered_round);
+            }
+        }
+        let metrics = &cordial_knowledge.context.metrics.node_metrics;
+        assert_eq!(
+            metrics.cordial_knowledge_second_own_shards_for_slot.get(),
+            0
+        );
+    }
+
+    /// Refreshes the header and shard requests once, as a newer own block does,
+    /// and returns the per-connection messages it prepared.
+    fn refresh_requests(
         cordial_knowledge: &mut CordialKnowledge,
     ) -> Vec<Vec<ConnectionKnowledgeMessage>> {
         let mut batch: Vec<Vec<ConnectionKnowledgeMessage>> =
             (0..cordial_knowledge.context.committee.size())
                 .map(|_| Vec::new())
                 .collect();
+        cordial_knowledge.append_useful_headers_from_peer_msgs(&mut batch);
         cordial_knowledge.append_useful_shards_from_peer_msgs(&mut batch);
         batch
     }
@@ -1622,36 +1798,6 @@ mod tests {
             AuthorityIndex::new_for_test(peer),
             BTreeSet::from([AuthorityIndex::new_for_test(missing_author)]),
         );
-    }
-
-    /// A worker with bounded peer selection.
-    fn bounded_cordial_knowledge_for_test(
-        validators: usize,
-    ) -> (CordialKnowledge, Vec<Arc<RwLock<ConnectionKnowledge>>>) {
-        let (context, _key_pairs) = Context::new_for_test(validators);
-        let parameters = Parameters {
-            enable_bounded_header_advertisement: true,
-            ..context.parameters.clone()
-        };
-        let context = Arc::new(context.with_parameters(parameters));
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        CordialKnowledge::new_for_test(context, dag_state)
-    }
-
-    fn ranked_cordial_knowledge_for_test(
-        validators: usize,
-    ) -> (CordialKnowledge, Vec<Arc<RwLock<ConnectionKnowledge>>>) {
-        let (context, _key_pairs) = Context::new_for_test(validators);
-        let parameters = Parameters {
-            enable_bounded_header_advertisement: true,
-            enable_peer_responsiveness_ranking: true,
-            ..context.parameters.clone()
-        };
-        let context = Arc::new(context.with_parameters(parameters));
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        CordialKnowledge::new_for_test(context, dag_state)
     }
 
     fn selected_peers_gauge(cordial_knowledge: &CordialKnowledge, author: AuthorityIndex) -> i64 {
@@ -1698,7 +1844,9 @@ mod tests {
     #[tokio::test]
     async fn test_shards_are_requested_from_fastest_sufficient_peers() {
         let (mut cordial_knowledge, _connection_knowledges) =
-            shard_selection_cordial_knowledge_for_test(7);
+            cordial_knowledge_for_test(7, |parameters| {
+                parameters.enable_shard_peer_selection = true
+            });
         let author = AuthorityIndex::new_for_test(6);
         cordial_knowledge.latest_own_block_round = 10;
         for peer in 1..=5u8 {
@@ -1713,7 +1861,7 @@ mod tests {
         }
         cordial_knowledge.handle_useful_shards_from(BTreeMap::from([(author, 10)]));
 
-        let batch = refresh_shard_requests(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         for msgs in &batch[1..=3] {
             assert_eq!(asked_shard_authors(msgs), Some(BTreeSet::from([author])));
@@ -1731,7 +1879,9 @@ mod tests {
     #[tokio::test]
     async fn test_shard_requests_wait_for_enough_latency_samples() {
         let (mut cordial_knowledge, _connection_knowledges) =
-            shard_selection_cordial_knowledge_for_test(7);
+            cordial_knowledge_for_test(7, |parameters| {
+                parameters.enable_shard_peer_selection = true
+            });
         let author = AuthorityIndex::new_for_test(6);
         cordial_knowledge.latest_own_block_round = 10;
         for peer in 1..=2u8 {
@@ -1746,7 +1896,7 @@ mod tests {
         }
         cordial_knowledge.handle_useful_shards_from(BTreeMap::from([(author, 10)]));
 
-        let batch = refresh_shard_requests(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         assert!(batch.iter().all(Vec::is_empty));
         let metrics = &cordial_knowledge.context.metrics.node_metrics;
@@ -1755,12 +1905,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_disabling_shard_peer_selection_asks_every_peer() {
-        let (mut cordial_knowledge, _connection_knowledges) = cordial_knowledge_for_test(7);
+        let (mut cordial_knowledge, _connection_knowledges) = cordial_knowledge_for_test(7, |_| {});
         let author = AuthorityIndex::new_for_test(6);
         cordial_knowledge.latest_own_block_round = 10;
         cordial_knowledge.handle_useful_shards_from(BTreeMap::from([(author, 10)]));
 
-        let batch = refresh_shard_requests(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         for msgs in &batch[1..=6] {
             assert_eq!(asked_shard_authors(msgs), Some(BTreeSet::from([author])));
@@ -1770,7 +1920,9 @@ mod tests {
     #[tokio::test]
     async fn test_expired_shard_requests_are_cleared() {
         let (mut cordial_knowledge, _connection_knowledges) =
-            shard_selection_cordial_knowledge_for_test(7);
+            cordial_knowledge_for_test(7, |parameters| {
+                parameters.enable_shard_peer_selection = true
+            });
         let author = AuthorityIndex::new_for_test(6);
         cordial_knowledge.latest_own_block_round = 10;
         for peer in 1..=5u8 {
@@ -1784,10 +1936,10 @@ mod tests {
                 );
         }
         cordial_knowledge.handle_useful_shards_from(BTreeMap::from([(author, 10)]));
-        refresh_shard_requests(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
 
         cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS + 1;
-        let batch = refresh_shard_requests(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         for msgs in &batch[1..=3] {
             assert_eq!(asked_shard_authors(msgs), Some(BTreeSet::new()));
@@ -1808,7 +1960,7 @@ mod tests {
     /// connection.
     #[tokio::test]
     async fn test_referencing_a_missing_block_asks_the_peer() {
-        let (mut cordial_knowledge, connection_knowledges) = cordial_knowledge_for_test(6);
+        let (mut cordial_knowledge, connection_knowledges) = cordial_knowledge_for_test(6, |_| {});
         cordial_knowledge.latest_own_block_round = 10;
         let author = AuthorityIndex::new_for_test(5);
 
@@ -1816,7 +1968,7 @@ mod tests {
         report_missing(&mut cordial_knowledge, 4, 5);
         assert!(connection_knowledges.iter().all(asks_nothing));
 
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         assert_eq!(asked_authors(&batch[1]), Some(BTreeSet::from([author])));
         assert_eq!(asked_authors(&batch[4]), Some(BTreeSet::from([author])));
@@ -1861,7 +2013,7 @@ mod tests {
             peer.value() as u8,
             author.value() as u8,
         );
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
 
         cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS;
         let accepted = VerifiedBlockHeader::new_for_test(
@@ -1889,7 +2041,7 @@ mod tests {
         }
 
         cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS + 1;
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
         assert_eq!(asked_authors(&batch[peer]), Some(BTreeSet::from([author])));
     }
 
@@ -1943,7 +2095,7 @@ mod tests {
             cordial_knowledge.last_useful_shards_from_peer_round[author],
             Some(10)
         );
-        let batch = refresh_shard_requests(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
         assert_eq!(
             asked_shard_authors(&batch[peer]),
             Some(BTreeSet::from([author]))
@@ -1954,7 +2106,7 @@ mod tests {
     /// peer, so neither is ever asked.
     #[tokio::test]
     async fn test_author_and_own_index_are_never_asked() {
-        let (mut cordial_knowledge, _connection_knowledges) = cordial_knowledge_for_test(5);
+        let (mut cordial_knowledge, _connection_knowledges) = cordial_knowledge_for_test(5, |_| {});
         let own_index = cordial_knowledge.context.own_index;
         cordial_knowledge.latest_own_block_round = 10;
         let author = AuthorityIndex::new_for_test(3);
@@ -1967,7 +2119,7 @@ mod tests {
         assert!(cordial_knowledge.missing_authors[own_index].is_none());
         let missing_author = cordial_knowledge.missing_authors[author].as_ref().unwrap();
         assert!(!missing_author.useful_peers.contains_key(&author));
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
         assert!(batch.iter().all(|msgs| msgs.is_empty()));
     }
 
@@ -1975,13 +2127,13 @@ mod tests {
     /// every connection that was asking is cleared exactly once.
     #[tokio::test]
     async fn test_asking_stops_without_useful_header_input() {
-        let (mut cordial_knowledge, connection_knowledges) = cordial_knowledge_for_test(6);
+        let (mut cordial_knowledge, connection_knowledges) = cordial_knowledge_for_test(6, |_| {});
         cordial_knowledge.latest_own_block_round = 10;
         let author = AuthorityIndex::new_for_test(5);
 
         report_missing(&mut cordial_knowledge, 1, 5);
         report_missing(&mut cordial_knowledge, 2, 5);
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
         for (index, msgs) in batch.into_iter().enumerate() {
             connection_knowledges[index]
                 .write()
@@ -1991,7 +2143,7 @@ mod tests {
         assert_eq!(selected_peers_gauge(&cordial_knowledge, author), 2);
 
         cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS + 1;
-        let mut batch = recompute(&mut cordial_knowledge);
+        let mut batch = refresh_requests(&mut cordial_knowledge);
 
         assert!(cordial_knowledge.missing_authors[author].is_none());
         assert_eq!(selected_peers_gauge(&cordial_knowledge, author), 0);
@@ -2005,8 +2157,8 @@ mod tests {
             assert!(asks_nothing(&connection_knowledges[index]));
         }
 
-        // Nothing left to clear, so a further recompute says nothing.
-        let batch = recompute(&mut cordial_knowledge);
+        // Nothing left to clear, so a further refresh says nothing.
+        let batch = refresh_requests(&mut cordial_knowledge);
         assert!(batch.iter().all(|msgs| msgs.is_empty()));
     }
 
@@ -2014,17 +2166,17 @@ mod tests {
     /// another peer keeps the author active.
     #[tokio::test]
     async fn test_asking_stops_when_one_peer_input_ages() {
-        let (mut cordial_knowledge, _connection_knowledges) = cordial_knowledge_for_test(6);
+        let (mut cordial_knowledge, _connection_knowledges) = cordial_knowledge_for_test(6, |_| {});
         let author = AuthorityIndex::new_for_test(5);
 
         cordial_knowledge.latest_own_block_round = 10;
         report_missing(&mut cordial_knowledge, 1, 5);
         cordial_knowledge.latest_own_block_round = 30;
         report_missing(&mut cordial_knowledge, 2, 5);
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
 
         cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS + 1;
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         assert_eq!(asked_authors(&batch[1]), Some(BTreeSet::new()));
         assert_eq!(asked_authors(&batch[2]), Some(BTreeSet::from([author])));
@@ -2034,7 +2186,7 @@ mod tests {
     /// the round of the peer's block that reported it.
     #[tokio::test]
     async fn test_rounds_are_stamped_from_the_local_clock() {
-        let (mut cordial_knowledge, _connection_knowledges) = cordial_knowledge_for_test(5);
+        let (mut cordial_knowledge, _connection_knowledges) = cordial_knowledge_for_test(5, |_| {});
         cordial_knowledge.latest_own_block_round = 42;
         let author = AuthorityIndex::new_for_test(4);
 
@@ -2046,7 +2198,7 @@ mod tests {
             missing_author.useful_peers[&AuthorityIndex::new_for_test(1)],
             42
         );
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
         match &batch[1][..] {
             [ConnectionKnowledgeMessage::SetUsefulHeadersFromPeer(set)] => {
                 assert_eq!(set[&author], 42);
@@ -2056,35 +2208,34 @@ mod tests {
     }
 
     /// At most MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER useful peers are asked
-    /// for one author.
+    /// for one author, and peers that are not useful are never selected.
     #[tokio::test]
     async fn test_at_most_three_peers_are_asked_for_one_author() {
         let (mut cordial_knowledge, _connection_knowledges) =
-            bounded_cordial_knowledge_for_test(10);
+            cordial_knowledge_for_test(10, |parameters| {
+                parameters.enable_bounded_header_advertisement = true
+            });
         cordial_knowledge.latest_own_block_round = 10;
         let author = AuthorityIndex::new_for_test(9);
 
-        for peer in 1..9 {
+        let useful_peers = [2, 4, 6, 8];
+        for peer in useful_peers {
             report_missing(&mut cordial_knowledge, peer, 9);
         }
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
-        let missing_author = cordial_knowledge.missing_authors[author].as_ref().unwrap();
-        assert_eq!(
-            missing_author.selected_peers.len(),
-            MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER
-        );
+        let selected = selected_peers(&cordial_knowledge, author);
+        assert_eq!(selected.len(), MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER);
         assert!(
-            missing_author
-                .selected_peers
+            selected
                 .iter()
-                .all(|peer| missing_author.useful_peers.contains_key(peer))
+                .all(|peer| useful_peers.contains(&(peer.value() as u8)))
         );
         assert_eq!(
             selected_peers_gauge(&cordial_knowledge, author),
             MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER as i64
         );
-        assert_eq!(unselected_useful_peers_gauge(&cordial_knowledge, author), 5);
+        assert_eq!(unselected_useful_peers_gauge(&cordial_knowledge, author), 1);
         let asked = batch
             .iter()
             .filter(|msgs| asked_authors(msgs).is_some_and(|set| set.contains(&author)))
@@ -2095,14 +2246,15 @@ mod tests {
     /// Without the bound every referencing peer is asked, as before.
     #[tokio::test]
     async fn test_every_referencing_peer_is_asked_when_unbounded() {
-        let (mut cordial_knowledge, _connection_knowledges) = cordial_knowledge_for_test(10);
+        let (mut cordial_knowledge, _connection_knowledges) =
+            cordial_knowledge_for_test(10, |_| {});
         cordial_knowledge.latest_own_block_round = 10;
         let author = AuthorityIndex::new_for_test(9);
 
         for peer in 1..9 {
             report_missing(&mut cordial_knowledge, peer, 9);
         }
-        let batch = recompute(&mut cordial_knowledge);
+        let batch = refresh_requests(&mut cordial_knowledge);
 
         assert!(selected_peers(&cordial_knowledge, author).is_empty());
         assert_eq!(selected_peers_gauge(&cordial_knowledge, author), 8);
@@ -2118,49 +2270,37 @@ mod tests {
     #[tokio::test]
     async fn test_only_useful_peers_are_selected() {
         let (mut cordial_knowledge, _connection_knowledges) =
-            bounded_cordial_knowledge_for_test(10);
+            cordial_knowledge_for_test(10, |parameters| {
+                parameters.enable_bounded_header_advertisement = true
+            });
         cordial_knowledge.latest_own_block_round = 10;
         let author = AuthorityIndex::new_for_test(9);
 
         report_missing(&mut cordial_knowledge, 4, 9);
         report_missing(&mut cordial_knowledge, 6, 9);
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
 
         assert_eq!(
             selected_peers(&cordial_knowledge, author),
             [4, 6].map(AuthorityIndex::new_for_test)
         );
         assert_eq!(unselected_useful_peers_gauge(&cordial_knowledge, author), 0);
-
-        let (mut cordial_knowledge, _connection_knowledges) =
-            bounded_cordial_knowledge_for_test(10);
-        cordial_knowledge.latest_own_block_round = 10;
-        for peer in [2, 4, 6, 8] {
-            report_missing(&mut cordial_knowledge, peer, 9);
-        }
-        recompute(&mut cordial_knowledge);
-
-        let chosen = selected_peers(&cordial_knowledge, author);
-        assert_eq!(chosen.len(), MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER);
-        assert!(
-            chosen
-                .iter()
-                .all(|peer| [2, 4, 6, 8].contains(&(peer.value() as u8)))
-        );
-        assert_eq!(unselected_useful_peers_gauge(&cordial_knowledge, author), 1);
     }
 
     /// A selected peer is removed when it is no longer useful.
     #[tokio::test]
     async fn test_selected_peer_is_replaced_after_usefulness_expires() {
-        let (mut cordial_knowledge, _connection_knowledges) = bounded_cordial_knowledge_for_test(6);
+        let (mut cordial_knowledge, _connection_knowledges) =
+            cordial_knowledge_for_test(6, |parameters| {
+                parameters.enable_bounded_header_advertisement = true
+            });
         cordial_knowledge.latest_own_block_round = 10;
         let author = AuthorityIndex::new_for_test(5);
 
         report_missing(&mut cordial_knowledge, 1, 5);
         report_missing(&mut cordial_knowledge, 2, 5);
         report_missing(&mut cordial_knowledge, 3, 5);
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
         assert_eq!(
             selected_peers(&cordial_knowledge, author),
             [1, 2, 3].map(AuthorityIndex::new_for_test)
@@ -2171,7 +2311,7 @@ mod tests {
         report_missing(&mut cordial_knowledge, 3, 5);
         report_missing(&mut cordial_knowledge, 4, 5);
         cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS + 1;
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
 
         assert_eq!(
             selected_peers(&cordial_knowledge, author),
@@ -2182,14 +2322,17 @@ mod tests {
     /// Selected useful peers are not redrawn from one own block to the next.
     #[tokio::test]
     async fn test_a_healthy_choice_is_not_redrawn() {
-        let (mut cordial_knowledge, _connection_knowledges) = bounded_cordial_knowledge_for_test(8);
+        let (mut cordial_knowledge, _connection_knowledges) =
+            cordial_knowledge_for_test(8, |parameters| {
+                parameters.enable_bounded_header_advertisement = true
+            });
         cordial_knowledge.latest_own_block_round = 10;
         let author = AuthorityIndex::new_for_test(7);
 
         for peer in 1..=4 {
             report_missing(&mut cordial_knowledge, peer, 7);
         }
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
         let chosen = selected_peers(&cordial_knowledge, author);
 
         for round in 11..=20 {
@@ -2197,7 +2340,7 @@ mod tests {
             for peer in 1..=4 {
                 report_missing(&mut cordial_knowledge, peer, 7);
             }
-            let batch = recompute(&mut cordial_knowledge);
+            let batch = refresh_requests(&mut cordial_knowledge);
             assert_eq!(selected_peers(&cordial_knowledge, author), chosen);
             for peer in &chosen {
                 assert_eq!(
@@ -2210,7 +2353,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_full_selection_explores_another_peer() {
-        let (mut cordial_knowledge, _connection_knowledges) = ranked_cordial_knowledge_for_test(8);
+        let (mut cordial_knowledge, _connection_knowledges) =
+            cordial_knowledge_for_test(8, |parameters| {
+                parameters.enable_bounded_header_advertisement = true;
+                parameters.enable_peer_responsiveness_ranking = true;
+            });
         let context = cordial_knowledge.context.clone();
         let author = AuthorityIndex::new_for_test(7);
         for (peer, latency_ms) in [(1, 10), (2, 20), (3, 30), (4, 40)] {
@@ -2224,7 +2371,7 @@ mod tests {
             report_missing(&mut cordial_knowledge, peer, 7);
         }
         cordial_knowledge.latest_own_block_round = 10;
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
         let initial = selected_peers(&cordial_knowledge, author);
         assert_eq!(initial, [1, 2, 3].map(AuthorityIndex::new_for_test));
 
@@ -2234,7 +2381,7 @@ mod tests {
             for peer in 1..=4 {
                 report_missing(&mut cordial_knowledge, peer, 7);
             }
-            recompute(&mut cordial_knowledge);
+            refresh_requests(&mut cordial_knowledge);
             let selected = selected_peers(&cordial_knowledge, author);
             if selected != initial {
                 assert_eq!(selected.len(), MAX_AUTHORITIES_TO_FETCH_PER_BLOCK_HEADER);
@@ -2251,35 +2398,21 @@ mod tests {
         assert!(explored);
     }
 
+    /// A new useful peer replaces the slowest selected peer only when it is the
+    /// fastest useful peer.
+    #[rstest]
+    #[case::fastest(10, [1, 2, 4])]
+    #[case::faster_than_slowest_but_not_fastest(250, [1, 2, 3])]
     #[tokio::test]
-    async fn test_fastest_useful_peer_is_selected() {
-        let (mut cordial_knowledge, _connection_knowledges) = ranked_cordial_knowledge_for_test(8);
-        let context = cordial_knowledge.context.clone();
-        let author = AuthorityIndex::new_for_test(7);
-        let fastest_peer = AuthorityIndex::new_for_test(1);
-        for peer in 1..=6u8 {
-            let latency_ms = if peer == 1 { 10 } else { 1_000 };
-            context
-                .peer_responsiveness
-                .record_streaming_header_deliveries(
-                    AuthorityIndex::new_for_test(peer),
-                    latency_ms,
-                    [(author, 1, 0)],
-                );
-        }
-
-        cordial_knowledge.latest_own_block_round = 10;
-        for peer in 1..=6 {
-            report_missing(&mut cordial_knowledge, peer, 7);
-        }
-        recompute(&mut cordial_knowledge);
-
-        assert!(selected_peers(&cordial_knowledge, author).contains(&fastest_peer));
-    }
-
-    #[tokio::test]
-    async fn test_faster_useful_peer_replaces_slowest_selected_peer() {
-        let (mut cordial_knowledge, _connection_knowledges) = ranked_cordial_knowledge_for_test(8);
+    async fn test_useful_peer_replaces_slowest_selected_peer_only_if_fastest(
+        #[case] new_peer_latency_ms: u64,
+        #[case] selected: [u8; 3],
+    ) {
+        let (mut cordial_knowledge, _connection_knowledges) =
+            cordial_knowledge_for_test(8, |parameters| {
+                parameters.enable_bounded_header_advertisement = true;
+                parameters.enable_peer_responsiveness_ranking = true;
+            });
         let context = cordial_knowledge.context.clone();
         let author = AuthorityIndex::new_for_test(7);
         for (peer, latency_ms) in [(1, 100), (2, 200), (3, 300)] {
@@ -2295,54 +2428,27 @@ mod tests {
         for peer in 1..=3 {
             report_missing(&mut cordial_knowledge, peer, 7);
         }
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
         assert_eq!(
             selected_peers(&cordial_knowledge, author),
             [1, 2, 3].map(AuthorityIndex::new_for_test)
         );
 
-        let faster_peer = AuthorityIndex::new_for_test(4);
         context
             .peer_responsiveness
-            .record_streaming_header_deliveries(faster_peer, 10, [(author, 1, 0)]);
+            .record_streaming_header_deliveries(
+                AuthorityIndex::new_for_test(4),
+                new_peer_latency_ms,
+                [(author, 1, 0)],
+            );
         cordial_knowledge.latest_own_block_round = 11;
         report_missing(&mut cordial_knowledge, 4, 7);
-        recompute(&mut cordial_knowledge);
+        refresh_requests(&mut cordial_knowledge);
 
-        let selected = selected_peers(&cordial_knowledge, author);
-        assert!(selected.contains(&faster_peer));
-        assert!(!selected.contains(&AuthorityIndex::new_for_test(3)));
-    }
-
-    #[tokio::test]
-    async fn test_slower_useful_peer_does_not_replace_selected_peer() {
-        let (mut cordial_knowledge, _connection_knowledges) = ranked_cordial_knowledge_for_test(8);
-        let context = cordial_knowledge.context.clone();
-        let author = AuthorityIndex::new_for_test(7);
-        for (peer, latency_ms) in [(1, 10), (2, 20), (3, 30), (4, 100)] {
-            context
-                .peer_responsiveness
-                .record_streaming_header_deliveries(
-                    AuthorityIndex::new_for_test(peer),
-                    latency_ms,
-                    [(author, 1, 0)],
-                );
-        }
-        cordial_knowledge.latest_own_block_round = 10;
-        for peer in 1..=3 {
-            report_missing(&mut cordial_knowledge, peer, 7);
-        }
-        recompute(&mut cordial_knowledge);
-        let selected = selected_peers(&cordial_knowledge, author);
-
-        cordial_knowledge.latest_own_block_round = 51;
-        for peer in &selected {
-            report_missing(&mut cordial_knowledge, peer.value() as u8, 7);
-        }
-        report_missing(&mut cordial_knowledge, 4, 7);
-        recompute(&mut cordial_knowledge);
-
-        assert_eq!(selected_peers(&cordial_knowledge, author), selected);
+        assert_eq!(
+            selected_peers(&cordial_knowledge, author),
+            selected.map(AuthorityIndex::new_for_test)
+        );
     }
 
     /// Test that cordial knowledge correctly tracks blocks from a byzantine
@@ -2400,7 +2506,7 @@ mod tests {
                 Round 7 : { * },
              }";
         let final_round = 6;
-        let result = parse_dag(dag_str, false);
+        let result = parse_dag(dag_str);
         assert!(result.is_ok());
 
         let dag_builder = result.unwrap();
@@ -2461,13 +2567,11 @@ mod tests {
                     dag_state
                         .write()
                         .accept_block_header(verified_block_header, DataSource::Test);
-                    let gen_transaction_ref = GenericTransactionRef::TransactionRef(
-                        verified_transactions.transaction_ref(),
-                    );
+                    let transaction_ref = verified_transactions.transaction_ref();
                     let shard_for_core = VerifiedOwnShard {
                         serialized_shard: Bytes::from([0u8; 32].to_vec()), /* put some dummy
                                                                             * shard data */
-                        gen_transaction_ref,
+                        transaction_ref,
                     };
                     dag_state.write().add_shard(shard_for_core);
                 }
@@ -2485,11 +2589,10 @@ mod tests {
                 dag_state
                     .write()
                     .accept_block_header(verified_block_header, DataSource::Test);
-                let gen_transaction_ref =
-                    GenericTransactionRef::TransactionRef(verified_transactions.transaction_ref());
+                let transaction_ref = verified_transactions.transaction_ref();
                 let shard_for_core = VerifiedOwnShard {
                     serialized_shard: Bytes::from([0u8; 32].to_vec()), // put some dummy shard data
-                    gen_transaction_ref,
+                    transaction_ref,
                 };
                 dag_state.write().add_shard(shard_for_core);
             }
@@ -2744,5 +2847,166 @@ mod tests {
         assert!(shards.is_empty());
         assert!(useful_headers_authors_from_peer.is_empty());
         assert!(useful_shards_authors_from_peer.is_empty());
+    }
+
+    /// A peer that reported the leader's headers useful long before, past the
+    /// ordinary window, still receives the leader block our block votes for.
+    #[tokio::test]
+    async fn test_voted_leader_header_sent_within_long_window() {
+        telemetry_subscribers::init_for_testing();
+        let our_index = AuthorityIndex::new_for_test(0);
+        let peer_index = AuthorityIndex::new_for_test(1);
+        let leader_index = AuthorityIndex::new_for_test(2);
+        let (context, _) = Context::new_for_test(4);
+        let context = Arc::new(context);
+        let dag_state = Arc::new(RwLock::new(DagState::new(
+            context.clone(),
+            Arc::new(MemStore::new()),
+        )));
+        let cordial_knowledge = CordialKnowledge::start(context, dag_state.clone());
+        let connection_knowledge = cordial_knowledge.connection_knowledges[peer_index].clone();
+
+        // The peer reported the leader's headers useful at round 1.
+        connection_knowledge.write().process_one_message(
+            ConnectionKnowledgeMessage::UsefulAuthors {
+                useful_headers_to_peer: BTreeMap::from([(leader_index, 1)]),
+                useful_shards_to_peer: BTreeMap::new(),
+            },
+        );
+
+        // Headers in the bundle for our block of the round after
+        // `leader_round`, which references the leader block of that round and
+        // votes for it or not.
+        let headers_sent = |leader_round: Round, votes: bool| {
+            let leader = VerifiedBlockHeader::new_for_test(
+                TestBlockHeader::new(leader_round, leader_index.value() as u8).build(),
+            );
+            dag_state
+                .write()
+                .accept_block_header(leader.clone(), DataSource::Test);
+            let strong_vote = votes.then(|| StrongVote {
+                leader_authority: leader_index,
+                missing: AuthoritySet::new(),
+            });
+            let own_block = VerifiedBlock::new_for_test(
+                TestBlockHeader::new(leader_round + 1, our_index.value() as u8)
+                    .set_version(TestBlockHeaderVersion::V2)
+                    .set_ancestors(vec![leader.reference()])
+                    .set_strong_vote(strong_vote)
+                    .build(),
+            );
+            let bundle = connection_knowledge.write().create_bundle(own_block);
+            bundle
+                .verified_headers
+                .iter()
+                .map(|header| (header.round(), header.author()))
+                .collect::<Vec<_>>()
+        };
+
+        // Within the ordinary window the leader header is sent once.
+        assert_eq!(headers_sent(10, true), vec![(10, leader_index)]);
+        // Past it, the leader block still goes out when our block votes for
+        // it, and only then.
+        let past_window = MAX_ROUND_GAP_FOR_USEFUL_PARTS + 5;
+        assert_eq!(
+            headers_sent(past_window, true),
+            vec![(past_window, leader_index)]
+        );
+        assert!(headers_sent(past_window + 2, false).is_empty());
+        // Past the long window nothing is sent.
+        assert!(headers_sent(MAX_ROUND_GAP_FOR_LEADER_HEADERS + 5, true).is_empty());
+    }
+
+    /// The headers of the author of the leader our block votes for come first,
+    /// oldest to newest, and the ordinary headers fill the rest of the bundle
+    /// cap in round order; the ordinary header that no longer fits goes out
+    /// with the next bundle. This holds whether the peer reported the leader's
+    /// headers useful only past the ordinary window or within it.
+    #[tokio::test]
+    async fn test_voted_leader_headers_come_first_within_bundle_cap() {
+        telemetry_subscribers::init_for_testing();
+        let [our_index, leader_index, ordinary_a, ordinary_b] =
+            [0, 2, 3, 4].map(AuthorityIndex::new_for_test);
+        let leader_round = MAX_ROUND_GAP_FOR_USEFUL_PARTS + 5;
+        let header = |round: Round, author: AuthorityIndex| {
+            VerifiedBlockHeader::new_for_test(
+                TestBlockHeader::new(round, author.value() as u8).build(),
+            )
+        };
+        for leader_reported_round in [1, leader_round] {
+            let (mut context, _) = Context::new_for_test(5);
+            context.parameters.max_headers_per_bundle = 3;
+            let context = Arc::new(context);
+            let dag_state = Arc::new(RwLock::new(DagState::new(
+                context.clone(),
+                Arc::new(MemStore::new()),
+            )));
+            let mut connection_knowledge = ConnectionKnowledge::new(context, dag_state.clone());
+
+            // The peer reported the ordinary authors useful just now.
+            connection_knowledge.process_one_message(ConnectionKnowledgeMessage::UsefulAuthors {
+                useful_headers_to_peer: BTreeMap::from([
+                    (leader_index, leader_reported_round),
+                    (ordinary_a, leader_round),
+                    (ordinary_b, leader_round),
+                ]),
+                useful_shards_to_peer: BTreeMap::new(),
+            });
+
+            // The peer also lacks an older header of the leader's author, and
+            // the ordinary headers are older than the leader block.
+            let older_leader_header = header(leader_round - 2, leader_index);
+            let ancestors = [
+                header(leader_round, leader_index),
+                header(leader_round - 1, ordinary_a),
+                header(leader_round - 1, ordinary_b),
+            ];
+            dag_state.write().accept_block_headers(
+                ancestors
+                    .iter()
+                    .chain([&older_leader_header])
+                    .cloned()
+                    .collect(),
+                DataSource::Test,
+            );
+            connection_knowledge.process_one_message(ConnectionKnowledgeMessage::NewHeader {
+                block_ref: older_leader_header.reference(),
+            });
+            let mut headers_sent = |own_block: VerifiedBlock| {
+                connection_knowledge
+                    .create_bundle(own_block)
+                    .verified_headers
+                    .iter()
+                    .map(|header| (header.round(), header.author()))
+                    .collect::<Vec<_>>()
+            };
+
+            let voting_block = VerifiedBlock::new_for_test(
+                TestBlockHeader::new(leader_round + 1, our_index.value() as u8)
+                    .set_version(TestBlockHeaderVersion::V2)
+                    .set_ancestors(ancestors.iter().map(|header| header.reference()).collect())
+                    .set_strong_vote(Some(StrongVote {
+                        leader_authority: leader_index,
+                        missing: AuthoritySet::new(),
+                    }))
+                    .build(),
+            );
+            assert_eq!(
+                headers_sent(voting_block),
+                vec![
+                    (leader_round - 2, leader_index),
+                    (leader_round, leader_index),
+                    (leader_round - 1, ordinary_a),
+                ]
+            );
+
+            let next_block = VerifiedBlock::new_for_test(
+                TestBlockHeader::new(leader_round + 2, our_index.value() as u8).build(),
+            );
+            assert_eq!(
+                headers_sent(next_block),
+                vec![(leader_round - 1, ordinary_b)]
+            );
+        }
     }
 }

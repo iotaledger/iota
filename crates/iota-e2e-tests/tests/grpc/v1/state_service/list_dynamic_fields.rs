@@ -33,26 +33,64 @@ async fn list_dynamic_fields_readmask_scenarios() {
 
     // System state object (0x5) wraps `IotaSystemStateInnerV1` as a dynamic
     // field, so it always has at least one dynamic field after genesis.
-    type TestCase<'a> = (&'a str, Option<FieldMask>, Vec<&'a str>);
+    //
+    // Each case lists the fields expected present and the fields to ignore
+    // (whose presence depends on the field's variant, e.g. `child_id` only
+    // appears for dynamic object fields). Fields that are neither expected nor
+    // ignored are asserted absent.
+    type TestCase<'a> = (&'a str, Option<FieldMask>, Vec<&'a str>, Vec<&'a str>);
     let test_cases: Vec<TestCase> = vec![
         (
             "default readmask",
             None,
             comma_separated_field_mask_to_paths(LIST_DYNAMIC_FIELDS_READ_MASK),
+            vec![],
         ),
         (
             "empty readmask",
             Some(FieldMask::from_paths(&[] as &[&str])),
+            vec![],
             vec![],
         ),
         (
             "partial readmask (kind only)",
             Some(FieldMask::from_paths(["kind"])),
             vec!["kind"],
+            vec![],
+        ),
+        (
+            "json_name requires explicit mask",
+            Some(FieldMask::from_paths(["field_id", "json_name"])),
+            vec!["field_id", "json_name"],
+            vec![],
+        ),
+        (
+            // `*` selects every field that is not gated on explicit naming.
+            // `json_name` is rendered from the Move type layout and is pulled in
+            // only when named explicitly, so a wildcard must leave it absent.
+            "wildcard excludes json_name",
+            Some(FieldMask::from_paths(["*"])),
+            vec!["parent", "field_id", "kind", "name", "value"],
+            // Variant-dependent fields: present for some dynamic fields but not
+            // others. The point of this case is that `json_name` is absent.
+            vec!["value_type", "child_id", "child_object", "field_object"],
+        ),
+        (
+            // `field_object.json` alongside a decoded field (`name`) exercises
+            // the path that resolves the `Field<Name, Value>` layout once and
+            // reuses it to render the wrapper object's own json.
+            "field_object json with a decoded field",
+            Some(FieldMask::from_paths([
+                "field_id",
+                "name",
+                "field_object.json",
+            ])),
+            vec!["field_id", "name", "field_object.json"],
+            vec![],
         ),
     ];
 
-    for (scenario, mask, expected_paths) in test_cases {
+    for (scenario, mask, expected_paths, ignored_paths) in test_cases {
         let mut request =
             ListDynamicFieldsRequest::default().with_parent(object_id_from_hex("0x5"));
         if let Some(mask) = mask {
@@ -74,7 +112,7 @@ async fn list_dynamic_fields_readmask_scenarios() {
             assert_field_presence(
                 field,
                 &expected_paths,
-                &[],
+                &ignored_paths,
                 &format!("{scenario} (field {idx})"),
             );
         }

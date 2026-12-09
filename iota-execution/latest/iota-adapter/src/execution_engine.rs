@@ -17,28 +17,35 @@ mod checked {
     use iota_move_natives::all_natives;
     use iota_protocol_config::{LimitThresholdCrossed, ProtocolConfig, check_limit_by_meter};
     use iota_sdk_types::{
-        Address, Argument, ChangeEpoch, ChangeEpochV2, ChangeEpochV3, ChangeEpochV4, Command,
-        EndOfEpochTransactionKind, ExecutionStatus, GasCostSummary, GasPayment, GenesisTransaction,
-        Identifier, MoveAuthenticator, ObjectId, ProgrammableTransaction, RandomnessStateUpdate,
+        AccountClaimKind, Address, Argument, ChangeEpoch, ChangeEpochV2, ChangeEpochV3,
+        ChangeEpochV4, ClaimAccountTransaction, Command, EndOfEpochTransactionKind,
+        ExecutionStatus, GasCostSummary, GasPayment, GenesisTransaction, Identifier,
+        MoveAuthenticator, ObjectId, ProgrammableTransaction, RandomnessStateUpdate,
         SharedObjectReference, StructTag, SystemPackage, TransactionDenyRulesUpdate,
         TransactionDigest, TransactionEffects, TransactionKind, TypeTag, Version,
     };
     #[cfg(msim)]
     use iota_types::iota_system_state::advance_epoch_result_injection::maybe_modify_result;
     use iota_types::{
-        account_abstraction::authenticator_function::{
-            AuthenticatorFunctionRef, AuthenticatorFunctionRefForExecution,
-            AuthenticatorFunctionRefV1,
+        account_abstraction::{
+            authenticator_function::{
+                AuthenticatorFunctionRef, AuthenticatorFunctionRefForExecution,
+                AuthenticatorFunctionRefV1, MoveAuthenticatorForExecution,
+                MoveAuthenticatorsForExecution,
+            },
+            builtin_authenticator_functions,
         },
         auth_context::{AuthContext, AuthContextData},
         balance::{BALANCE_CREATE_REWARDS_FUNCTION_NAME, BALANCE_DESTROY_REBATES_FUNCTION_NAME},
         base_types::TxContext,
         clock::CONSENSUS_COMMIT_PROLOGUE_FUNCTION_NAME,
         committee::EpochId,
+        digests::ChainIdentifier,
         error::{ExecutionError, ExecutionErrorKind},
         execution::{
-            ExecutionResults, ExecutionResultsV1, ExecutionTiming, ResultWithTimings, SharedInput,
-            is_certificate_denied,
+            AuthenticateThenExecuteOutput, ExecutionResults, ExecutionResultsV1, ExecutionTiming,
+            ResultWithTimings, SharedInput, is_any_invariant_violation, is_cancellation,
+            is_certificate_denied, unwrap_move_authentication_error,
         },
         execution_config_utils::to_binary_config,
         gas::{IotaGasStatus, IotaGasStatusAPI},
@@ -94,6 +101,7 @@ mod checked {
         transaction_signer: Address,
         transaction_digest: TransactionDigest,
         move_vm: &Arc<MoveVM>,
+        chain_identifier: ChainIdentifier,
         epoch_id: &EpochId,
         epoch_timestamp_ms: u64,
         protocol_config: &ProtocolConfig,
@@ -119,6 +127,7 @@ mod checked {
         let transaction_dependencies = input_objects.transaction_dependencies();
         let contains_deleted_input = input_objects.contains_deleted_objects();
         let cancelled_objects = input_objects.get_cancelled_objects();
+        let failed_dependency = input_objects.failed_transaction_dependency();
 
         let temporary_store = TemporaryStore::new(
             store,
@@ -130,6 +139,7 @@ mod checked {
         );
 
         let sponsor = resolve_sponsor(&gas_data, &transaction_signer);
+        let nonce = gas_data.nonce();
         let gas_price = gas_status.gas_price();
         let rgp = gas_status.reference_gas_price();
         let gas_charger = GasCharger::new(
@@ -148,6 +158,8 @@ mod checked {
             gas_price,
             gas_data.budget,
             sponsor,
+            chain_identifier,
+            nonce,
             protocol_config,
         );
         let tx_ctx = Rc::new(RefCell::new(tx_ctx));
@@ -161,6 +173,7 @@ mod checked {
             transaction_dependencies,
             contains_deleted_input,
             cancelled_objects,
+            failed_dependency,
             transaction_kind,
             transaction_signer,
             transaction_digest,
@@ -187,6 +200,7 @@ mod checked {
         mut transaction_dependencies: BTreeSet<TransactionDigest>,
         contains_deleted_input: bool,
         cancelled_objects: Option<(CancelledObjects, Version)>,
+        failed_dependency: Option<TransactionDigest>,
         transaction_kind: TransactionKind,
         transaction_signer: Address,
         transaction_digest: TransactionDigest,
@@ -225,6 +239,7 @@ mod checked {
             deny_cert,
             contains_deleted_input,
             cancelled_objects,
+            failed_dependency,
             trace_builder_opt,
             pre_execution_result_opt,
         );
@@ -286,14 +301,29 @@ mod checked {
     /// It creates a temporary store, gas charger, and transaction context for
     /// the authentication execution and then reuses these for the normal
     /// transaction execution.
-    /// Running the Move authentication can have two outcomes:
-    ///   - If it fails, then it charges gas for the failed execution of the
-    ///     authentication and produces transaction effects with the appropriate
-    ///     error status.
-    ///   - Else, if the authentication is successful, it continues with the
-    ///     normal transaction execution.
+    /// When consensus cancelled the transaction, no authenticator runs and
+    /// the effects carry the cancellation; with the P-COOL flow on, a gas
+    /// owner that is a Move account is then not charged. Otherwise, running
+    /// the Move authentication can have two outcomes:
+    ///   - If it fails, then it charges gas for the failed execution of the authentication and
+    ///     produces transaction effects with the appropriate error status. With the P-COOL flow on,
+    ///     nobody is charged when `charge_gas_owner` finds that the gas owner does not pay; see
+    ///     `execute_without_gas_charge_to_effects`. Every owned input moves to its next version.
+    ///   - Else, if the authentication is successful, it continues with the normal transaction
+    ///     execution.
+    /// Unlike a transaction cancelled at sequencing, one whose transaction
+    /// dependency did not succeed is authenticated, and its effects carry
+    /// `TransactionDependencyFailed` from the checks on its inputs, as for a
+    /// deleted input.
     /// It combines the input objects from both the authentication and
     /// transaction.
+    ///
+    /// The authenticators and the body are metered on `gas_status`. With
+    /// validator attestation (`enable_validator_attestation`), the
+    /// authenticators share at most `max_auth_gas` of it, as before consensus.
+    /// When they run out of it, the status is `InsufficientGas`, as when the
+    /// budget runs out, and the source of the error returned names
+    /// `max_auth_gas`.
     #[instrument(
         name = "tx_authenticate_then_execute_to_effects",
         level = "debug",
@@ -306,6 +336,8 @@ mod checked {
         metrics: Arc<LimitsMetrics>,
         enable_expensive_checks: bool,
         certificate_deny_set: &HashSet<TransactionDigest>,
+        // Chain
+        chain_identifier: ChainIdentifier,
         // Epoch
         epoch_id: &EpochId,
         epoch_timestamp_ms: u64,
@@ -313,12 +345,9 @@ mod checked {
         gas_data: GasPayment,
         gas_status: IotaGasStatus,
         // Authentication
-        authenticators: Vec<(
-            MoveAuthenticator,
-            AuthenticatorFunctionRefForExecution,
-            CheckedInputObjects,
-        )>,
+        authenticators: MoveAuthenticatorsForExecution,
         authenticator_and_transaction_input_objects: CheckedInputObjects,
+        gas_owner_pays: Option<&dyn Fn(&ExecutionErrorKind) -> bool>,
         // Transaction
         transaction_kind: TransactionKind,
         transaction_signer: Address,
@@ -328,13 +357,7 @@ mod checked {
         trace_builder_opt: &mut Option<MoveTraceBuilder>,
         // VM
         move_vm: &Arc<MoveVM>,
-    ) -> (
-        InnerTemporaryStore,
-        IotaGasStatus,
-        TransactionEffects,
-        Vec<ExecutionTiming>,
-        Result<Mode::ExecutionResults, ExecutionError>,
-    ) {
+    ) -> AuthenticateThenExecuteOutput<Mode::ExecutionResults> {
         // Preparation
         // It involves setting up the TemporaryStore, GasCharger, and TxContext, that
         // will be common for both the authentication and transaction execution.
@@ -356,7 +379,8 @@ mod checked {
         // Deleted and cancelled objects come from both authentication and transaction
         // inputs
         let contains_deleted_input = input_objects.contains_deleted_objects();
-        let cancelled_objects = input_objects.get_cancelled_objects();
+        let mut cancelled_objects = input_objects.get_cancelled_objects();
+        let failed_dependency = input_objects.failed_transaction_dependency();
 
         // Prepare the temporary store.
         let mut temporary_store = TemporaryStore::new(
@@ -370,6 +394,8 @@ mod checked {
 
         // Prepare the gas charger.
         let sponsor = resolve_sponsor(&gas_data, &transaction_signer);
+        let gas_owner = gas_data.owner;
+        let nonce = gas_data.nonce();
         let gas_price = gas_status.gas_price();
         let rgp = gas_status.reference_gas_price();
         let mut gas_charger = GasCharger::new(
@@ -379,7 +405,8 @@ mod checked {
             protocol_config,
         );
 
-        // Prepare the transaction context.
+        // Prepare the transaction context. The authenticators and the
+        // transaction body share it, so they read the same nonce.
         let tx_ctx = TxContext::new_from_components(
             &transaction_signer,
             &transaction_digest,
@@ -389,59 +416,27 @@ mod checked {
             gas_price,
             gas_data.budget,
             sponsor,
+            chain_identifier,
+            nonce,
             protocol_config,
         );
         let tx_ctx = Rc::new(RefCell::new(tx_ctx));
 
-        // Prepare the authenticators for execution.
-        // Store the loaded object metadata in the `TemporaryStore` before the
-        // authenticators are executed.
-        // The temporary store must contain all the required information at this
-        // point.
-        let authenticators = authenticators
-            .into_iter()
-            .map(
-                |(
-                    authenticator,
-                    authenticator_function_ref_for_execution,
-                    authenticator_input_objects,
-                )| {
-                    let AuthenticatorFunctionRefForExecution {
-                        authenticator_function_ref,
-                        loaded_object_id,
-                        loaded_object_metadata,
-                    } = authenticator_function_ref_for_execution;
-
-                    // Save the loaded object metadata, i.e., the field object containing the
-                    // AuthenticatorFunctionRef, in the temporary store.
-                    temporary_store.save_loaded_runtime_objects(BTreeMap::from([(
-                        loaded_object_id,
-                        loaded_object_metadata,
-                    )]));
-
-                    (
-                        authenticator,
-                        authenticator_function_ref,
-                        authenticator_input_objects,
-                    )
-                },
-            )
-            .collect::<Vec<_>>();
-
-        // Authentication execution.
-        // It does not alter the state, if not for command execution gas charging, and
-        // produces no effects other than possible errors.
-
-        // Run each authenticator in sequence; the first failure aborts the chain.
-        let authentication_execution_result = authenticators.into_iter().try_for_each(
-            |(authenticator, authenticator_function_ref, authenticator_input_objects)| {
+        let enable_pcool = protocol_config.enable_pcool_flow();
+        let run_authenticator =
+            |temporary_store: &mut TemporaryStore<'_>,
+             gas_charger: &mut GasCharger,
+             trace_builder_opt: &mut Option<MoveTraceBuilder>,
+             authenticator: MoveAuthenticator,
+             authenticator_function_ref: AuthenticatorFunctionRef,
+             authenticator_input_objects: CheckedInputObjects| {
                 match authenticator_function_ref {
                     AuthenticatorFunctionRef::V1(authenticator_function_ref_v1) => {
                         authenticate_transaction_inner(
-                            &mut temporary_store,
+                            temporary_store,
                             protocol_config,
                             metrics.clone(),
-                            &mut gas_charger,
+                            gas_charger,
                             authenticator,
                             authenticator_function_ref_v1,
                             &authenticator_input_objects.into_inner(),
@@ -454,12 +449,126 @@ mod checked {
                         )
                     }
                 }
-            },
+            };
+
+        // A cancelled transaction fails with its cancellation: its
+        // authenticators are not run, and a failure to resolve them is not
+        // reported. The cancellation is reported as is, not as an
+        // authentication failure, and only once: the transaction execution
+        // gets no cancelled objects to check. A failed transaction dependency
+        // is left to the input checks after authentication: only an
+        // authenticator that ran shows whether a Move account authorized
+        // paying for the transaction.
+        let cancellation_check = run_inputs_checks(
+            protocol_config,
+            false,
+            false,
+            cancelled_objects.take(),
+            None,
         );
 
-        let authentication_execution_result =
-            report_authentication_error(authentication_execution_result, protocol_config);
+        // Next to the result, whether the gas owner authorized the transaction.
+        // An owner that signed it did, as its signature is checked before
+        // consensus. A Move account did only if its authenticator ran and
+        // succeeded.
+        //
+        // Under the P-COOL flow the gas owner's authenticator runs first, and
+        // also after another account failed to resolve, so whether
+        // the gas owner authorized does not depend on the order of the
+        // signatures. When it fails, its failure is the one reported.
+        //
+        // Otherwise a resolution failure skips the authenticators entirely, so
+        // the objects holding their function references are neither recorded as
+        // loaded nor charged for.
+        let (authentication_execution_result, gas_owner_authorized) = match cancellation_check {
+            // No authenticator ran, so a gas owner that is a Move account did
+            // not authorize the transaction.
+            Err(error) => {
+                let gas_owner_authorized = match &authenticators {
+                    MoveAuthenticatorsForExecution::ResolutionFailed { accounts, .. } => {
+                        !accounts.contains(&gas_owner)
+                    }
+                    MoveAuthenticatorsForExecution::Resolved(authenticators) => !authenticators
+                        .iter()
+                        .any(|authenticator| authenticator.authenticator.address() == gas_owner),
+                };
+                (Err(error), gas_owner_authorized)
+            }
+            Ok(()) => {
+                // The authenticators share at most `max_auth_gas`, as before
+                // consensus; the rest of the budget is there again to charge
+                // for a failure or to run the body.
+                let (authentication_result, gas_owner_authorized) =
+                    with_max_auth_gas(protocol_config, &mut gas_charger, |gas_charger| {
+                        run_move_authenticators(
+                            &mut temporary_store,
+                            gas_charger,
+                            trace_builder_opt,
+                            authenticators,
+                            gas_owner,
+                            enable_pcool,
+                            run_authenticator,
+                        )
+                    });
 
+                // A resolution failure goes through the same reporting as an
+                // authenticator that fails, so a client sees `MoveAuthentication` for
+                // both.
+                (
+                    report_authentication_error(authentication_result, protocol_config),
+                    gas_owner_authorized,
+                )
+            }
+        };
+
+        // The body's own checks may replace this error in the effects, so its
+        // kind is reported alongside.
+        let authentication_error = authentication_execution_result
+            .as_ref()
+            .err()
+            .map(|error| error.kind().clone());
+
+        // Under the P-COOL flow, the gas owner's authenticator runs for the
+        // first time here, so a transaction it did not authorize can reach
+        // execution. Nobody pays when the gas owner does not.
+        let authentication_execution_result = match authentication_execution_result {
+            Err(error)
+                if protocol_config.enable_pcool_flow()
+                    && !charge_gas_owner(
+                        protocol_config,
+                        &error,
+                        gas_owner_authorized,
+                        gas_owner_pays,
+                    ) =>
+            {
+                let (inner_temp_store, gas_status, effects, timings, execution_result) =
+                    execute_without_gas_charge_to_effects::<Mode>(
+                        temporary_store,
+                        gas_charger,
+                        shared_object_refs,
+                        transaction_dependencies,
+                        contains_deleted_input,
+                        cancelled_objects,
+                        failed_dependency,
+                        transaction_digest,
+                        epoch_id,
+                        protocol_config,
+                        certificate_deny_set,
+                        error,
+                    );
+
+                return (
+                    inner_temp_store,
+                    gas_status,
+                    effects,
+                    timings,
+                    execution_result,
+                    authentication_error,
+                );
+            }
+            // The gas owner pays, as for any failed transaction.
+            result => result,
+        };
         // Transaction execution.
         // At this stage we arrive with gas charged for the execution of the
         // authenticate function and a result which is either empty or an error.
@@ -467,39 +576,358 @@ mod checked {
         // authentication failure or for a normal execution of the transaction.
 
         // Run the transaction execution and return the effects.
-        execute_transaction_to_effects_inner::<Mode>(
-            temporary_store,
-            gas_charger,
-            tx_ctx,
-            &mutable_inputs,
-            shared_object_refs,
-            transaction_dependencies,
+        let (inner_temp_store, gas_status, effects, timings, execution_result) =
+            execute_transaction_to_effects_inner::<Mode>(
+                temporary_store,
+                gas_charger,
+                tx_ctx,
+                &mutable_inputs,
+                shared_object_refs,
+                transaction_dependencies,
+                contains_deleted_input,
+                cancelled_objects,
+                failed_dependency,
+                transaction_kind,
+                transaction_signer,
+                transaction_digest,
+                move_vm,
+                epoch_id,
+                protocol_config,
+                metrics,
+                enable_expensive_checks,
+                certificate_deny_set,
+                trace_builder_opt,
+                Some(authentication_execution_result),
+            );
+        (
+            inner_temp_store,
+            gas_status,
+            effects,
+            timings,
+            execution_result,
+            authentication_error,
+        )
+    }
+
+    /// Runs the Move authenticators of a transaction bound for execution, each
+    /// through `run_authenticator`, and returns the result next to whether the
+    /// gas owner authorized the transaction. Before an authenticator runs, the
+    /// object holding its function reference is recorded as loaded in
+    /// `temporary_store`.
+    fn run_move_authenticators<'s>(
+        temporary_store: &mut TemporaryStore<'s>,
+        gas_charger: &mut GasCharger,
+        trace_builder_opt: &mut Option<MoveTraceBuilder>,
+        authenticators: MoveAuthenticatorsForExecution,
+        gas_owner: Address,
+        enable_pcool: bool,
+        run_authenticator: impl Fn(
+            &mut TemporaryStore<'s>,
+            &mut GasCharger,
+            &mut Option<MoveTraceBuilder>,
+            MoveAuthenticator,
+            AuthenticatorFunctionRef,
+            CheckedInputObjects,
+        ) -> Result<(), ExecutionError>,
+    ) -> (Result<(), ExecutionError>, bool) {
+        match authenticators {
+            MoveAuthenticatorsForExecution::ResolutionFailed {
+                error,
+                accounts,
+                gas_owner: gas_owner_authenticator,
+            } => {
+                if !accounts.contains(&gas_owner) {
+                    (Err(error), true)
+                } else {
+                    match gas_owner_authenticator
+                        .filter(|_| enable_pcool)
+                        .map(|gas_owner_authenticator| *gas_owner_authenticator)
+                    {
+                        Some(MoveAuthenticatorForExecution {
+                            authenticator,
+                            function_ref,
+                            input_objects: authenticator_input_objects,
+                        }) => {
+                            let AuthenticatorFunctionRefForExecution {
+                                authenticator_function_ref,
+                                loaded_object_id,
+                                loaded_object_metadata,
+                            } = function_ref;
+                            temporary_store.save_loaded_runtime_objects(BTreeMap::from([(
+                                loaded_object_id,
+                                loaded_object_metadata,
+                            )]));
+                            match run_authenticator(
+                                temporary_store,
+                                gas_charger,
+                                trace_builder_opt,
+                                authenticator,
+                                authenticator_function_ref,
+                                authenticator_input_objects,
+                            ) {
+                                Ok(()) => (Err(error), true),
+                                Err(gas_owner_error) => (Err(gas_owner_error), false),
+                            }
+                        }
+                        None => (Err(error), false),
+                    }
+                }
+            }
+            MoveAuthenticatorsForExecution::Resolved(authenticators) => {
+                // Prepare the authenticators for execution.
+                // Store the loaded object metadata in the `TemporaryStore` before the
+                // authenticators are executed.
+                // The temporary store must contain all the required information at this
+                // point.
+                let mut authenticators = authenticators
+                    .into_iter()
+                    .map(
+                        |MoveAuthenticatorForExecution {
+                             authenticator,
+                             function_ref,
+                             input_objects: authenticator_input_objects,
+                         }| {
+                            let AuthenticatorFunctionRefForExecution {
+                                authenticator_function_ref,
+                                loaded_object_id,
+                                loaded_object_metadata,
+                            } = function_ref;
+
+                            // Save the loaded object metadata, i.e., the field object
+                            // containing the AuthenticatorFunctionRef, in the temporary
+                            // store.
+                            temporary_store.save_loaded_runtime_objects(BTreeMap::from([(
+                                loaded_object_id,
+                                loaded_object_metadata,
+                            )]));
+
+                            (
+                                authenticator,
+                                authenticator_function_ref,
+                                authenticator_input_objects,
+                            )
+                        },
+                    )
+                    .collect::<Vec<_>>();
+
+                if enable_pcool {
+                    move_gas_owner_authenticator_first(&mut authenticators, gas_owner);
+                }
+
+                let mut gas_owner_authorized = !authenticators
+                    .iter()
+                    .any(|(authenticator, ..)| authenticator.address() == gas_owner);
+
+                // Authentication execution.
+                // It does not alter the state, if not for command execution gas charging,
+                // and produces no effects other than possible errors.
+
+                // Run each authenticator in sequence; the first failure aborts the chain.
+                let result = authenticators.into_iter().try_for_each(
+                    |(authenticator, authenticator_function_ref, authenticator_input_objects)| {
+                        let account = authenticator.address();
+                        let result = run_authenticator(
+                            temporary_store,
+                            gas_charger,
+                            trace_builder_opt,
+                            authenticator,
+                            authenticator_function_ref,
+                            authenticator_input_objects,
+                        );
+                        if result.is_ok() && account == gas_owner {
+                            gas_owner_authorized = true;
+                        }
+                        result
+                    },
+                );
+                (result, gas_owner_authorized)
+            }
+        }
+    }
+
+    /// Moves the gas owner's authenticator, when it has one, in front of the
+    /// others, which keep their order.
+    fn move_gas_owner_authenticator_first(
+        authenticators: &mut Vec<(
+            MoveAuthenticator,
+            AuthenticatorFunctionRef,
+            CheckedInputObjects,
+        )>,
+        gas_owner: Address,
+    ) {
+        if let Some(position) = authenticators
+            .iter()
+            .position(|(authenticator, ..)| authenticator.address() == gas_owner)
+        {
+            let gas_owner_authenticator = authenticators.remove(position);
+            authenticators.insert(0, gas_owner_authenticator);
+        }
+    }
+
+    /// Runs the Move authenticators through `run`. With validator attestation
+    /// (`enable_validator_attestation`) they share at most `max_auth_gas` of
+    /// the gas left; the rest is there again once `run`
+    /// returns. When they run out of `max_auth_gas`, the source of the error
+    /// names it.
+    fn with_max_auth_gas<T>(
+        protocol_config: &ProtocolConfig,
+        gas_charger: &mut GasCharger,
+        run: impl FnOnce(&mut GasCharger) -> (Result<(), ExecutionError>, T),
+    ) -> (Result<(), ExecutionError>, T) {
+        let max_auth_gas = protocol_config
+            .enable_validator_attestation()
+            .then(|| protocol_config.max_auth_gas());
+        let ((result, output), gas_limited) = gas_charger.with_gas_limit(max_auth_gas, run);
+        let result = result.map_err(|error| match max_auth_gas {
+            Some(max_auth_gas) if gas_limited => {
+                name_max_auth_gas_when_out_of_gas(error, max_auth_gas)
+            }
+            _ => error,
+        });
+        (result, output)
+    }
+
+    /// Says in the source of `error` that the Move authenticators ran out of
+    /// `max_auth_gas`, when `error` is them running out of gas while limited to
+    /// it. The status is that of running out of the gas budget, but a larger
+    /// budget does not give the authenticators more gas.
+    fn name_max_auth_gas_when_out_of_gas(
+        error: ExecutionError,
+        max_auth_gas: u64,
+    ) -> ExecutionError {
+        if !matches!(error.kind(), ExecutionErrorKind::InsufficientGas) {
+            return error;
+        }
+        let message = format!(
+            "the Move authenticators ran out of max_auth_gas ({max_auth_gas}), which a larger gas budget does not raise"
+        );
+        let message = match error.source() {
+            Some(source) => format!("{message}: {source}"),
+            None => message,
+        };
+        let out_of_max_auth_gas =
+            ExecutionError::new_with_source(ExecutionErrorKind::InsufficientGas, message);
+        match error.command() {
+            Some(command) => out_of_max_auth_gas.with_command_index(command),
+            None => out_of_max_auth_gas,
+        }
+    }
+
+    /// Whether the gas owner pays for a failed authentication. `gas_owner_pays`
+    /// decides under `enable_validator_attestation`, except for a cancellation
+    /// or an invariant violation, and for a gas owner that authorized the
+    /// transaction only under `refuted_attestation_charges_nobody`. Otherwise
+    /// a gas owner pays only if it authorized the transaction.
+    fn charge_gas_owner(
+        protocol_config: &ProtocolConfig,
+        error: &ExecutionError,
+        gas_owner_authorized: bool,
+        gas_owner_pays: Option<&dyn Fn(&ExecutionErrorKind) -> bool>,
+    ) -> bool {
+        let kind = unwrap_move_authentication_error(error.kind());
+
+        let asked = protocol_config.enable_validator_attestation()
+            && !is_cancellation(kind)
+            && !is_any_invariant_violation(kind)
+            && (!gas_owner_authorized || protocol_config.refuted_attestation_charges_nobody());
+        match gas_owner_pays {
+            Some(pays) if asked => pays(kind),
+            _ => gas_owner_authorized,
+        }
+    }
+
+    /// Produces the effects of a transaction whose authentication failed and
+    /// whose gas owner does not pay for it, so nobody is charged:
+    ///   - owned inputs, gas coins included, move to their next versions with their contents,
+    ///     owners and storage rebates unchanged;
+    ///   - mutable shared inputs move to the version consensus assigned, with their contents and
+    ///     storage rebates unchanged, so later transactions find them at the versions consensus
+    ///     gave those transactions.
+    ///
+    /// The effects name the first gas coin, at its next version, as the gas
+    /// object, with a zero gas cost; no other gas coin is merged into it.
+    ///
+    /// The checks every transaction runs on its inputs come first, as when gas
+    /// is charged, so a deleted or cancelled input, or a transaction
+    /// dependency that did not succeed, is reported the same way whoever pays.
+    fn execute_without_gas_charge_to_effects<Mode: ExecutionMode>(
+        mut temporary_store: TemporaryStore,
+        mut gas_charger: GasCharger,
+        shared_object_refs: Vec<SharedInput>,
+        mut transaction_dependencies: BTreeSet<TransactionDigest>,
+        contains_deleted_input: bool,
+        cancelled_objects: Option<(CancelledObjects, Version)>,
+        failed_dependency: Option<TransactionDigest>,
+        transaction_digest: TransactionDigest,
+        epoch_id: &EpochId,
+        protocol_config: &ProtocolConfig,
+        certificate_deny_set: &HashSet<TransactionDigest>,
+        authentication_error: ExecutionError,
+    ) -> (
+        InnerTemporaryStore,
+        IotaGasStatus,
+        TransactionEffects,
+        Vec<ExecutionTiming>,
+        Result<Mode::ExecutionResults, ExecutionError>,
+    ) {
+        let deny_cert = is_certificate_denied(&transaction_digest, certificate_deny_set);
+        let error = run_inputs_checks(
+            protocol_config,
+            deny_cert,
             contains_deleted_input,
             cancelled_objects,
-            transaction_kind,
-            transaction_signer,
-            transaction_digest,
-            move_vm,
-            epoch_id,
-            protocol_config,
-            metrics,
-            enable_expensive_checks,
-            certificate_deny_set,
-            trace_builder_opt,
-            Some(authentication_execution_result),
+            failed_dependency,
+        )
+        .err()
+        .unwrap_or(authentication_error);
+        let status = elaborate_error_logs(&error, transaction_digest);
+
+        temporary_store.drop_writes();
+        temporary_store.ensure_active_inputs_mutated();
+
+        // Genesis writes a special digest to indicate that an object was created during
+        // genesis and not written by any normal transaction - remove that from the
+        // dependencies
+        transaction_dependencies.remove(&TransactionDigest::GENESIS_MARKER);
+
+        gas_charger.set_gas_coin_without_smashing();
+        let (inner, effects) = temporary_store.into_effects(
+            shared_object_refs,
+            &transaction_digest,
+            transaction_dependencies,
+            GasCostSummary::default(),
+            status,
+            &mut gas_charger,
+            *epoch_id,
+        );
+
+        (
+            inner,
+            gas_charger.into_gas_status(),
+            effects,
+            vec![],
+            Err(error),
         )
     }
 
     /// This function checks the authentication of a transaction without
     /// returning effects. It executes an authenticate function using the
     /// information of an authenticator. If the execution fails, it returns
-    /// an execution error; otherwise it returns an empty value.
+    /// an execution error; otherwise it returns an empty value. The gas
+    /// status the authentication was metered on is returned alongside.
+    ///
+    /// With validator attestation (`enable_validator_attestation`) the
+    /// authenticators are metered as at execution, whatever `gas_status`
+    /// holds: they share at most `max_auth_gas`, and the gas owner's runs
+    /// first.
     #[instrument(name = "tx_validate", level = "debug", skip_all)]
     pub fn authenticate_transaction(
         store: &dyn BackingStore,
         // Configuration
         protocol_config: &ProtocolConfig,
         metrics: Arc<LimitsMetrics>,
+        // Chain
+        chain_identifier: ChainIdentifier,
         // Epoch
         epoch_id: &EpochId,
         epoch_timestamp_ms: u64,
@@ -522,8 +950,10 @@ mod checked {
         trace_builder_opt: &mut Option<MoveTraceBuilder>,
         // VM
         move_vm: &Arc<MoveVM>,
-    ) -> Result<<execution_mode::Authentication as ExecutionMode>::ExecutionResults, ExecutionError>
-    {
+    ) -> (
+        IotaGasStatus,
+        Result<<execution_mode::Authentication as ExecutionMode>::ExecutionResults, ExecutionError>,
+    ) {
         // Prepare the gas charger for authentication execution.
         let sponsor = resolve_sponsor(&gas_data, &transaction_signer);
         let gas_price = gas_status.gas_price();
@@ -532,7 +962,7 @@ mod checked {
             GasCharger::new(transaction_digest, vec![], gas_status, protocol_config);
 
         // Prepare the transaction context, equal for both authentication and
-        // transaction execution.
+        // transaction execution, nonce included.
         let tx_ctx = TxContext::new_from_components(
             &transaction_signer,
             &transaction_digest,
@@ -542,6 +972,8 @@ mod checked {
             gas_price,
             gas_data.budget,
             sponsor,
+            chain_identifier,
+            gas_data.nonce(),
             protocol_config,
         );
         let tx_ctx = Rc::new(RefCell::new(tx_ctx));
@@ -555,43 +987,53 @@ mod checked {
             *epoch_id,
         );
 
-        // Run each authenticator in sequence; return on first failure.
-        let authentication_execution_result = authenticators.into_iter().try_for_each(
-            |(authenticator, authenticator_function_ref, authenticator_input_objects)| {
-                match authenticator_function_ref {
-                    AuthenticatorFunctionRef::V1(authenticator_function_ref_v1) => {
-                        authenticate_transaction_inner(
-                            &mut temporary_store,
-                            protocol_config,
-                            metrics.clone(),
-                            &mut gas_charger,
-                            authenticator,
-                            authenticator_function_ref_v1,
-                            &authenticator_input_objects.into_inner(),
-                            transaction_kind.clone(),
-                            transaction_digest,
-                            auth_context_data.clone(),
-                            tx_ctx.clone(),
-                            trace_builder_opt,
-                            move_vm,
-                        )
-                    }
-                }
-            },
-        );
+        // The authenticators share one gas limit, so what each of them finds
+        // left depends on the order they run in.
+        let mut authenticators = authenticators;
+        if protocol_config.enable_validator_attestation() {
+            move_gas_owner_authenticator_first(&mut authenticators, gas_data.owner);
+        }
 
-        report_authentication_error(authentication_execution_result, protocol_config)
+        // Run each authenticator in sequence; return on first failure.
+        let (authentication_execution_result, ()) =
+            with_max_auth_gas(protocol_config, &mut gas_charger, |gas_charger| {
+                let result = authenticators.into_iter().try_for_each(
+                    |(authenticator, authenticator_function_ref, authenticator_input_objects)| {
+                        match authenticator_function_ref {
+                            AuthenticatorFunctionRef::V1(authenticator_function_ref_v1) => {
+                                authenticate_transaction_inner(
+                                    &mut temporary_store,
+                                    protocol_config,
+                                    metrics.clone(),
+                                    gas_charger,
+                                    authenticator,
+                                    authenticator_function_ref_v1,
+                                    &authenticator_input_objects.into_inner(),
+                                    transaction_kind.clone(),
+                                    transaction_digest,
+                                    auth_context_data.clone(),
+                                    tx_ctx.clone(),
+                                    trace_builder_opt,
+                                    move_vm,
+                                )
+                            }
+                        }
+                    },
+                );
+                (result, ())
+            });
+
+        let result = report_authentication_error(authentication_execution_result, protocol_config);
+        (gas_charger.into_gas_status(), result)
     }
 
-    // This function implements the authentication execution. It checks that the
-    // authentication method used by the authenticator is valid. It prepares a
-    /// `MoveAuthenticator` PTB with a single move call for execution, then
-    /// executes it through an inner execution method. The
-    /// `MoveAuthenticator` provides the inputs to use for the
-    /// authentication function found in `AuthenticatorFunctionRef`,
-    /// that is retrieved from an account.
-    /// If the execution fails, it returns an execution error; otherwise it
-    /// returns an empty value.
+    /// Executes a single authenticator against the transaction.
+    ///
+    /// A built-in authenticator is executed as a call to its private Move
+    /// function, in the `PrivateCall` execution mode; a custom one as a Move
+    /// call to its `#[authenticator]` function.
+    ///
+    /// Returns an error on the first failure; an empty value on success.
     #[instrument(name = "tx_validate", level = "debug", skip_all)]
     pub fn authenticate_transaction_inner(
         temporary_store: &mut TemporaryStore<'_>,
@@ -664,20 +1106,39 @@ mod checked {
         temporary_store.store_auth_context(auth_ctx);
 
         // Execute the authentication.
-        let authentication_execution_result = execute_authenticator_move_call(
-            temporary_store,
-            authenticator,
-            authenticator_function_ref,
-            gas_charger,
-            tx_ctx,
-            move_vm,
-            protocol_config,
-            metrics,
-            false,
-            contains_deleted_input,
-            cancelled_objects,
-            trace_builder_opt,
-        );
+        let authentication_execution_result =
+            if builtin_authenticator_functions::is_builtin_authenticator_function_ref(
+                &authenticator_function_ref,
+            ) {
+                execute_builtin_authenticator_call(
+                    temporary_store,
+                    authenticator,
+                    authenticator_function_ref,
+                    gas_charger,
+                    tx_ctx,
+                    move_vm,
+                    protocol_config,
+                    metrics,
+                    contains_deleted_input,
+                    cancelled_objects,
+                    trace_builder_opt,
+                )
+            } else {
+                execute_authenticator_move_call(
+                    temporary_store,
+                    authenticator,
+                    authenticator_function_ref,
+                    gas_charger,
+                    tx_ctx,
+                    move_vm,
+                    protocol_config,
+                    metrics,
+                    false,
+                    contains_deleted_input,
+                    cancelled_objects,
+                    trace_builder_opt,
+                )
+            };
 
         // Check the authentication result.
         let authentication_execution_status = if let Err(error) = &authentication_execution_result {
@@ -695,6 +1156,64 @@ mod checked {
         );
 
         authentication_execution_result
+    }
+
+    /// Executes a built-in authenticator as a call to its private Move
+    /// function in `builtin_authenticator_functions`, in the `PrivateCall`
+    /// execution mode.
+    ///
+    /// Like [`execute_authenticator_move_call`], it charges gas only for the
+    /// Move function execution and returns only the execution results.
+    #[instrument(name = "auth_builtin_execute", level = "debug", skip_all)]
+    fn execute_builtin_authenticator_call(
+        temporary_store: &mut TemporaryStore<'_>,
+        authenticator: MoveAuthenticator,
+        authenticator_function_ref: AuthenticatorFunctionRefV1,
+        gas_charger: &mut GasCharger,
+        tx_ctx: Rc<RefCell<TxContext>>,
+        move_vm: &Arc<MoveVM>,
+        protocol_config: &ProtocolConfig,
+        metrics: Arc<LimitsMetrics>,
+        contains_deleted_input: bool,
+        cancelled_objects: Option<(CancelledObjects, Version)>,
+        trace_builder_opt: &mut Option<MoveTraceBuilder>,
+    ) -> Result<<execution_mode::Authentication as ExecutionMode>::ExecutionResults, ExecutionError>
+    {
+        // It must NOT charge gas for reading the Move authenticator input objects from
+        // the storage. It will be done later during the transaction execution.
+        // A failed transaction dependency is checked with the transaction's
+        // inputs after authentication, so none is checked here.
+        run_inputs_checks(
+            protocol_config,
+            false,
+            contains_deleted_input,
+            cancelled_objects,
+            None,
+        )
+        .and_then(|()| {
+            let builtin_authenticator_call = setup_builtin_authenticator_call(
+                temporary_store,
+                authenticator,
+                authenticator_function_ref,
+            )?;
+            // The built-in authenticator function is private, so it is called
+            // in the `PrivateCall` mode.
+            programmable_transactions::execution::execute::<execution_mode::PrivateCall>(
+                protocol_config,
+                metrics,
+                move_vm,
+                temporary_store,
+                tx_ctx,
+                gas_charger,
+                builtin_authenticator_call,
+                trace_builder_opt,
+            )
+            .map_err(|(e, _)| e)
+            .and_then(|(ok_result, _timings)| {
+                temporary_store.check_move_authenticator_results_consistency()?;
+                Ok(ok_result)
+            })
+        })
     }
 
     /// Executes an authentication move call by processing the specified
@@ -726,11 +1245,14 @@ mod checked {
         // It must NOT charge gas for reading the Move authenticator input objects from
         // the storage. It will be done later during the transaction execution.
         // Then execute the authentication.
+        // A failed transaction dependency is checked with the transaction's
+        // inputs after authentication, so none is checked here.
         run_inputs_checks(
             protocol_config,
             deny_cert,
             contains_deleted_input,
             cancelled_objects,
+            None,
         )
         .and_then(|()| {
             let authenticator_move_call =
@@ -810,6 +1332,7 @@ mod checked {
         deny_cert: bool,
         contains_deleted_input: bool,
         cancelled_objects: Option<(CancelledObjects, Version)>,
+        failed_dependency: Option<TransactionDigest>,
         trace_builder_opt: &mut Option<MoveTraceBuilder>,
         pre_execution_result_opt: Option<
             Result<
@@ -850,6 +1373,7 @@ mod checked {
                         deny_cert,
                         contains_deleted_input,
                         cancelled_objects,
+                        failed_dependency,
                     )
                     .map_err(|e| (e, vec![]))?;
 
@@ -1041,25 +1565,24 @@ mod checked {
                 gas_charger.reset(temporary_store);
                 gas_charger.charge_gas(temporary_store, &mut result);
                 // check conservation once more
-                if let Err(recovery_err) = {
-                    temporary_store
-                        .check_iota_conserved(cost_summary)
-                        .and_then(|()| {
-                            if enable_expensive_checks {
-                                // ensure that this transaction did not create or destroy IOTA, try
-                                // to recover if the check fails
-                                let mut layout_resolver =
-                                    TypeLayoutResolver::new(move_vm, Box::new(&*temporary_store));
-                                temporary_store.check_iota_conserved_expensive(
-                                    cost_summary,
-                                    advance_epoch_gas_summary,
-                                    &mut layout_resolver,
-                                )
-                            } else {
-                                Ok(())
-                            }
-                        })
-                } {
+                if let Err(recovery_err) = temporary_store
+                    .check_iota_conserved(cost_summary)
+                    .and_then(|()| {
+                        if enable_expensive_checks {
+                            // ensure that this transaction did not create or destroy IOTA, try
+                            // to recover if the check fails
+                            let mut layout_resolver =
+                                TypeLayoutResolver::new(move_vm, Box::new(&*temporary_store));
+                            temporary_store.check_iota_conserved_expensive(
+                                cost_summary,
+                                advance_epoch_gas_summary,
+                                &mut layout_resolver,
+                            )
+                        } else {
+                            Ok(())
+                        }
+                    })
+                {
                     // if we still fail, it's a problem with gas
                     // charging that happens even in the "aborted" case--no other option but panic.
                     // we will create or destroy IOTA otherwise
@@ -1093,6 +1616,7 @@ mod checked {
         deny_cert: bool,
         contains_deleted_input: bool,
         cancelled_objects: Option<(CancelledObjects, Version)>,
+        failed_dependency: Option<TransactionDigest>,
     ) -> Result<(), ExecutionError> {
         if deny_cert {
             Err(ExecutionError::new(
@@ -1148,6 +1672,11 @@ mod checked {
                 )),
                 _ => panic!("invalid cancellation reason Version: {reason}"),
             }
+        } else if let Some(dependency) = failed_dependency {
+            Err(ExecutionError::new(
+                ExecutionErrorKind::TransactionDependencyFailed { dependency },
+                None,
+            ))
         } else {
             Ok(())
         }
@@ -1386,7 +1915,7 @@ mod checked {
                         }
                         EndOfEpochTransactionKind::TransactionDenyRulesCreate => {
                             assert!(
-                                protocol_config.deny_rule_governance_on_chain(),
+                                protocol_config.enable_pcool_flow(),
                                 "unexpected TransactionDenyRulesCreate: on-chain deny rule governance is not enabled"
                             );
                             builder = setup_transaction_deny_rules_create(builder)
@@ -1430,11 +1959,25 @@ mod checked {
             }
             TransactionKind::TransactionDenyRulesUpdate(update) => {
                 assert!(
-                    protocol_config.deny_rule_governance_on_chain(),
+                    protocol_config.enable_pcool_flow(),
                     "unexpected TransactionDenyRulesUpdate: on-chain deny rule governance is not enabled"
                 );
                 setup_transaction_deny_rules_update(
                     update,
+                    temporary_store,
+                    tx_ctx,
+                    move_vm,
+                    gas_charger,
+                    protocol_config,
+                    metrics,
+                    trace_builder_opt,
+                )
+                .map_err(|e| (e, vec![]))?;
+                Ok((Mode::empty_results(), vec![]))
+            }
+            TransactionKind::ClaimAccount(claim_tx) => {
+                setup_claim_account(
+                    &claim_tx,
                     temporary_store,
                     tx_ctx,
                     move_vm,
@@ -1969,8 +2512,8 @@ mod checked {
     /// Perform metadata updates in preparation for the transactions in the
     /// upcoming checkpoint:
     ///
-    /// - Set the timestamp for the `Clock` shared object from the timestamp in
-    ///   the header from consensus.
+    /// - Set the timestamp for the `Clock` shared object from the timestamp in the header from
+    ///   consensus.
     fn setup_consensus_commit(
         consensus_commit_timestamp_ms: CheckpointTimestamp,
         temporary_store: &mut TemporaryStore<'_>,
@@ -2000,6 +2543,81 @@ mod checked {
             builder.finish()
         };
         programmable_transactions::execution::execute::<execution_mode::System>(
+            protocol_config,
+            metrics,
+            move_vm,
+            temporary_store,
+            tx_ctx,
+            gas_charger,
+            pt,
+            trace_builder_opt,
+        )
+        .map_err(|(e, _)| e)?;
+        Ok(())
+    }
+
+    /// Executes a [`ClaimAccountTransaction`] by calling the framework's
+    /// private `claim_account_v1` function.
+    ///
+    /// This runs in [`execution_mode::PrivateCall`] because that function is
+    /// private on purpose: a claimed account object has an id equal to a
+    /// signature-derivable address, and the `ClaimAccount` transaction kind
+    /// must stay the only way such an object can be created.
+    #[allow(clippy::too_many_arguments)]
+    fn setup_claim_account(
+        claim_tx: &ClaimAccountTransaction,
+        temporary_store: &mut TemporaryStore<'_>,
+        tx_ctx: Rc<RefCell<TxContext>>,
+        move_vm: &Arc<MoveVM>,
+        gas_charger: &mut GasCharger,
+        protocol_config: &ProtocolConfig,
+        metrics: Arc<LimitsMetrics>,
+        trace_builder_opt: &mut Option<MoveTraceBuilder>,
+    ) -> Result<(), ExecutionError> {
+        let claim = match &claim_tx.kind {
+            AccountClaimKind::SmartAccount(claim) => claim,
+            // `TransactionKind::validity_check` rejects an unknown
+            // `AccountClaimKind` before the transaction is signed.
+            _ => invariant_violation!("unknown claim account kind in a `ClaimAccount` transaction"),
+        };
+
+        let pt = {
+            let mut builder = ProgrammableTransactionBuilder::new();
+            // `TransactionKind::validity_check` already checked that the claimed
+            // public key is valid, which `public_key::create` checks again.
+            let (Ok(scheme), Ok(raw_bytes)) = (
+                builder.pure(claim.public_key_scheme),
+                builder.pure(&claim.public_key_raw_bytes),
+            ) else {
+                invariant_violation!(
+                    "Unable to serialize the claimed public key's scheme flag and raw bytes as \
+                     pure inputs of the `ClaimAccount` call"
+                )
+            };
+            let scheme = builder.programmable_move_call(
+                ObjectId::FRAMEWORK,
+                Identifier::from_static("signature_scheme"),
+                Identifier::from_static("from_flag"),
+                vec![],
+                vec![scheme],
+            );
+            let public_key = builder.programmable_move_call(
+                ObjectId::FRAMEWORK,
+                Identifier::from_static("public_key"),
+                Identifier::from_static("create"),
+                vec![],
+                vec![scheme, raw_bytes],
+            );
+            builder.programmable_move_call(
+                ObjectId::FRAMEWORK,
+                Identifier::from_static("smart_account_builtin_authenticator"),
+                Identifier::from_static("claim_account_v1"),
+                vec![],
+                vec![public_key],
+            );
+            builder.finish()
+        };
+        programmable_transactions::execution::execute::<execution_mode::PrivateCall>(
             protocol_config,
             metrics,
             move_vm,
@@ -2180,6 +2798,56 @@ mod checked {
         assert_invariant!(
             res.is_ok(),
             "Unable to generate an account authenticator call transaction!"
+        );
+
+        Ok(builder.finish())
+    }
+
+    /// Construct a PTB with a single call to the built-in authenticator
+    /// function found in `AuthenticatorFunctionRef`, instantiated with the
+    /// type of `MoveAuthenticator::object_to_authenticate` followed by
+    /// `MoveAuthenticator::type_args`. As in `setup_authenticator_move_call`,
+    /// `MoveAuthenticator::object_to_authenticate` is the first argument,
+    /// followed by all arguments in `MoveAuthenticator::call_args`.
+    fn setup_builtin_authenticator_call(
+        temporary_store: &TemporaryStore<'_>,
+        authenticator: MoveAuthenticator,
+        authenticator_function_ref: AuthenticatorFunctionRefV1,
+    ) -> Result<ProgrammableTransaction, ExecutionError> {
+        let account_type = authenticator
+            .object_to_authenticate_components()
+            .ok()
+            .and_then(|(account_id, _, _)| temporary_store.read_object(&account_id))
+            .and_then(|account| account.struct_tag());
+        let Some(account_type) = account_type else {
+            invariant_violation!(
+                "the account object to authenticate should be a loaded Move object"
+            )
+        };
+
+        let mut builder = ProgrammableTransactionBuilder::new();
+
+        let mut type_args = vec![TypeTag::Struct(Box::new(account_type))];
+        type_args.extend(authenticator.type_args().to_owned());
+
+        let mut args = vec![authenticator.object_to_authenticate().to_owned()];
+        args.extend(authenticator.call_args().to_owned());
+
+        let res = builder.move_call(
+            authenticator_function_ref.package,
+            Identifier::new(authenticator_function_ref.module).expect(
+                "`AuthenticatorFunctionRefV1::module` is expected to be a valid `Identifier`",
+            ),
+            Identifier::new(authenticator_function_ref.function).expect(
+                "`AuthenticatorFunctionRefV1::function` is expected to be a valid `Identifier`",
+            ),
+            type_args,
+            args,
+        );
+
+        assert_invariant!(
+            res.is_ok(),
+            "Unable to generate a built-in authenticator call transaction!"
         );
 
         Ok(builder.finish())

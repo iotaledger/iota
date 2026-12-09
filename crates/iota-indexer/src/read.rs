@@ -30,20 +30,20 @@ use iota_json_rpc_types::{
     AddressMetrics, Balance, CheckpointId, Coin as IotaCoin, DisplayFieldsResponse, EpochInfo,
     EventFilter, IotaCoinMetadata, IotaEvent, IotaMoveValue, IotaObjectDataFilter,
     IotaObjectDataOptions, IotaObjectResponse, IotaTransactionBlockResponse, IotaTransactionKind,
-    MoveCallMetrics, MoveFunctionName, NetworkMetrics, ParticipationMetrics, TransactionFilter,
-    TransactionFilterV2,
+    MoveCallMetrics, MoveFunctionName, NetworkMetrics, OwnedObjectCursor, ParticipationMetrics,
+    TransactionFilter, TransactionFilterV2,
 };
 use iota_package_resolver::{
-    Package, PackageStore, PackageStoreWithLruCache, Resolver, error::Error as PackageResolverError,
+    Limits, Package, PackageStore, PackageStoreWithLruCache, Resolver,
+    error::Error as PackageResolverError,
 };
-use iota_sdk_move_types::iota_framework::vec_map::VecMap;
+use iota_sdk_move_types::iota_framework::{balance::Supply, vec_map::VecMap};
 use iota_sdk_types::{
-    Address, CheckpointDigest, ObjectId, StructTag, TransactionDigest, TransactionEvents, TypeTag,
-    Version,
+    Address, CheckpointDigest, Digest, ObjectId, StructTag, TransactionDigest, TransactionEvents,
+    TypeTag, Version,
 };
 use iota_transaction_builder::DataReader;
 use iota_types::{
-    balance::Supply,
     base_types::VersionNumber,
     coin::TreasuryCap,
     coin_manager::CoinManager,
@@ -88,11 +88,13 @@ use crate::{
         },
         tx_indices::TxSequenceNumber,
     },
-    pruning::watermark_task::WatermarkCache,
+    pruning::{
+        oldest_available_checkpoint::OldestAvailableCheckpoint, watermark_task::WatermarkCache,
+    },
     schema::{
         address_metrics, addresses, chain_identifier, checkpoints, display, epochs, events,
         objects, objects_version, optimistic_transactions, packages, pruner_cp_watermark,
-        transactions, tx_global_order,
+        smart_account_keys, transactions, tx_global_order,
     },
     store::{diesel_macro::*, package_resolver::IndexerStorePackageResolver},
     types::{IndexerResult, OwnerType},
@@ -149,6 +151,26 @@ fn escape_like(value: &str) -> String {
         .replace('%', r"\%")
 }
 
+/// The `tx_kind` condition that matches every system transaction, and the
+/// transactions of the `requested` kinds.
+///
+/// Every kind outside `IotaTransactionKind::NON_SYSTEM_KINDS` is a system
+/// kind, so the condition excludes the non-system kinds that were not
+/// requested.
+fn system_tx_kind_condition(requested: &[IotaTransactionKind]) -> String {
+    let excluded = IotaTransactionKind::NON_SYSTEM_KINDS
+        .iter()
+        .filter(|kind| !requested.contains(kind))
+        .map(|kind| *kind as u8)
+        .join(", ");
+
+    if excluded.is_empty() {
+        "1 = 1".to_string()
+    } else {
+        format!("tx_kind NOT IN ({excluded})")
+    }
+}
+
 /// A condition on the type of an object in the `objects` table.
 type ObjectTypeFilter = Box<dyn BoxableExpression<objects::table, Pg, SqlType = Nullable<Bool>>>;
 
@@ -176,21 +198,11 @@ fn object_type_filter(struct_tag: &StructTag) -> ObjectTypeFilter {
 
 // Impl for common initialization and utilities
 impl IndexerReader {
-    /// Tables consulted by the `FromOrToAddress` query path.
-    ///
-    /// The reader raises [`IndexerError::DataPruned`] when a requested
-    /// `tx_sequence_number` is below the `min_available_tx` across these
-    /// tables.
-    const TRANSACTIONS_BY_ADDRESS_TABLES: &[CommitterTables] = &[
-        CommitterTables::TxSenders,
-        CommitterTables::TxRecipients,
-        CommitterTables::Transactions,
-    ];
-
     pub fn new(pool: ConnectionPool, watermark_cache: WatermarkCache) -> Self {
         let indexer_store_pkg_resolver = IndexerStorePackageResolver::new(pool.clone());
         let package_cache = PackageStoreWithLruCache::new(indexer_store_pkg_resolver);
-        let package_resolver = Arc::new(Resolver::new(package_cache));
+        let package_resolver =
+            Arc::new(Resolver::new_with_limits(package_cache, Limits::default()));
         let obj_type_cache = Arc::new(Mutex::new(SizedCache::with_size(10000)));
         Self {
             pool,
@@ -260,57 +272,15 @@ impl IndexerReader {
         &self.watermark_cache
     }
 
-    /// Ensures that the specified tables have data available for the given
-    /// checkpoint. Returns an error if any of the tables have been pruned
-    /// for this checkpoint.
-    pub fn ensure_data_not_pruned_for_checkpoint(
-        &self,
-        checkpoint_seq: u64,
-        tables: &[CommitterTables],
-    ) -> IndexerResult<()> {
-        if let Some(min_available_cp) = self
-            .watermark_cache
-            .get_lowest_available_cp_for_tables(tables)
-        {
-            if (checkpoint_seq as i64) < min_available_cp {
-                return Err(IndexerError::DataPruned(format!(
-                    "checkpoint {checkpoint_seq} has been pruned (min available: {min_available_cp})"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// Ensures that the specified tables have data available for the given
-    /// transaction. Returns an error if any of the tables have been pruned
-    /// for this transaction.
-    pub fn ensure_data_not_pruned_for_tx(
-        &self,
-        tx_seq: i64,
-        tables: &[CommitterTables],
-    ) -> IndexerResult<()> {
-        if let Some(min_available_tx) = self
-            .watermark_cache
-            .get_lowest_available_tx_for_tables(tables)
-        {
-            if tx_seq < min_available_tx {
-                return Err(IndexerError::DataPruned(format!(
-                    "transaction {tx_seq} has been pruned (min available: {min_available_tx})"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// Returns the lowest transaction sequence number that is available across
-    /// the tables consulted by the affected-addresses query path.
+    /// Whether rows of `table` have been pruned.
     ///
-    /// Returns `0` when no watermarks have been populated yet (treat as "no
-    /// pruning observed").
-    pub(crate) fn affected_addresses_tx_watermark(&self) -> i64 {
-        self.watermark_cache()
-            .get_lowest_available_tx_for_tables(Self::TRANSACTIONS_BY_ADDRESS_TABLES)
-            .unwrap_or(0)
+    /// A table absent from the cache has not been written yet, and so has not
+    /// been pruned either. This relies on the cache being filled before the RPC
+    /// server starts serving.
+    pub fn is_pruned(&self, table: CommitterTables) -> bool {
+        self.watermark_cache
+            .get_lowest_available_cp_for_tables(&[table])
+            .is_some_and(|cp| cp > 0)
     }
 
     pub async fn spawn_blocking<F, R, E>(&self, f: F) -> Result<R, E>
@@ -486,11 +456,50 @@ impl IndexerReader {
 
         match history_object {
             Some(obj) => obj.try_into_past_object_read(&self.package_resolver).await,
-            None => Err(IndexerError::DataPruned(format!(
-                "Object version {} not found in checkpointed_objects or objects_backward_history for object {object_id}",
-                object_version_info.object_version
-            ))),
+            None => Err(IndexerError::DataPruned {
+                message: format!(
+                    "Object version {} not found in checkpointed_objects or objects_backward_history for object {object_id}",
+                    object_version_info.object_version
+                ),
+                oldest_available_checkpoint: OldestAvailableCheckpoint::past_object_content(self),
+            }),
         }
+    }
+
+    /// Fetches a past object, failing with [`IndexerError::DataPruned`] when
+    /// the lookup cannot tell an object that is missing apart from one that
+    /// was pruned.
+    ///
+    /// [`Self::get_past_object_read_with_fallback`] returns `ObjectNotExists`
+    /// or `VersionNotFound` in that case instead of failing.
+    pub(crate) async fn get_past_object_read_with_fallback_or_data_pruned(
+        &self,
+        object_id: ObjectId,
+        object_version: Version,
+        before_version: bool,
+    ) -> IndexerResult<PastObjectRead> {
+        let past_object_read = self
+            .get_past_object_read_with_fallback(object_id, object_version, before_version)
+            .await?;
+
+        let object_missing_from_versions = matches!(
+            past_object_read,
+            PastObjectRead::ObjectNotExists(_) | PastObjectRead::VersionNotFound(..)
+        );
+        // If we have full versions history then the answer is final. Otherwise the
+        // object may have been pruned.
+        let versions = OldestAvailableCheckpoint::past_object_version(self);
+        if object_missing_from_versions && !versions.has_full_history() {
+            // We reach this place only when the fallback is disabled, meaning that data needs to be
+            // read from both DB tables: `objects_version` and `objects_backward_history`
+            return Err(IndexerError::DataPruned {
+                message: format!("object {object_id} version {object_version} not found"),
+                oldest_available_checkpoint: versions
+                    .max(OldestAvailableCheckpoint::past_object_content(self)),
+            });
+        }
+
+        Ok(past_object_read)
     }
 
     /// Fetches a past object by its ID and version.
@@ -516,12 +525,18 @@ impl IndexerReader {
             .get_past_object_read(object_id, object_version, before_version)
             .await;
 
-        let Some(fallback) = self.fallback_reader().filter(|_| {
-            matches!(
-                past_object_read_result,
-                Err(IndexerError::DataPruned(_)) | Ok(PastObjectRead::ObjectNotExists(_))
-            )
-        }) else {
+        let Some(fallback) = self
+            .fallback_reader()
+            .filter(|_| match &past_object_read_result {
+                Err(IndexerError::DataPruned { .. }) => true,
+                Ok(PastObjectRead::ObjectNotExists(_) | PastObjectRead::VersionNotFound(..)) => {
+                    // we need to consult fallback only if objects_version is pruned, otherwise the
+                    // "not found" answer is definitive
+                    self.is_pruned(CommitterTables::ObjectsVersion)
+                }
+                _ => false,
+            })
+        else {
             return past_object_read_result;
         };
 
@@ -750,22 +765,22 @@ impl IndexerReader {
     ) -> IndexerResult<Option<iota_json_rpc_types::Checkpoint>> {
         let stored_checkpoint = match self.db().get_checkpoint(checkpoint_id).await {
             Ok(res) => res,
-            Err(IndexerError::DataPruned(_)) => {
-                // Data is pruned, fallback to historical storage
+            Err(IndexerError::DataPruned {
+                oldest_available_checkpoint,
+                ..
+            }) => {
+                // Data is pruned, fallback to historical storage. The fallback
+                // holds the full history, so nothing found there means the
+                // checkpoint does not exist rather than that it was pruned.
                 self.fallback_reader()
-                    .ok_or_else(|| {
-                        IndexerError::DataPruned(format!(
+                    .ok_or_else(|| IndexerError::DataPruned {
+                        message: format!(
                             "checkpoint {checkpoint_id:?} has been pruned and fallback storage is not available"
-                        ))
+                        ),
+                        oldest_available_checkpoint,
                     })?
                     .checkpoint(checkpoint_id)
                     .await?
-                    .ok_or_else(|| {
-                        IndexerError::DataPruned(format!(
-                            "checkpoint {checkpoint_id:?} has been pruned and is not available in fallback storage"
-                        ))
-                    })
-                    .map(Some)?
             }
             Err(e) => return Err(e),
         };
@@ -800,13 +815,11 @@ impl IndexerReader {
     /// Depending on the sort type (`descending_order`) we identify the
     /// following cases:
     ///
-    /// * Ascending: Should use fallback only when the lowest found checkpoint
-    ///   in a partial or full page does not match the cursor + 1, or genesis.
-    ///   We always expect checkpoint data to be available in the database, so
-    ///   an empty page indicates that the given cursor is too high.
-    /// * Descending: Should use fallback when a partial page does not reach
-    ///   genesis, or when the page is empty and the cursor is not the genesis
-    ///   checkpoint.
+    /// * Ascending: Should use fallback only when the lowest found checkpoint in a partial or full
+    ///   page does not match the cursor + 1, or genesis. We always expect checkpoint data to be
+    ///   available in the database, so an empty page indicates that the given cursor is too high.
+    /// * Descending: Should use fallback when a partial page does not reach genesis, or when the
+    ///   page is empty and the cursor is not the genesis checkpoint.
     ///
     /// Note that `db_checkpoints` is expected to follow the sorting
     /// order implied by `descending_order`. That is, smallest sequence numbers
@@ -827,7 +840,8 @@ impl IndexerReader {
         }
     }
 
-    /// Fetches checkpoints from the indexer storage.
+    /// Fetches checkpoints from the indexer storage, along with the oldest
+    /// checkpoint the result can contain data from.
     ///
     /// Retrieval order:
     /// 1. Postgres database
@@ -840,14 +854,28 @@ impl IndexerReader {
         cursor: Option<u64>,
         limit: NonZeroUsize,
         descending_order: bool,
-    ) -> Result<Vec<iota_json_rpc_types::Checkpoint>, IndexerError> {
-        let checkpoints = self
+    ) -> IndexerResult<(
+        Vec<iota_json_rpc_types::Checkpoint>,
+        CheckpointSequenceNumber,
+    )> {
+        let oldest_available = OldestAvailableCheckpoint::checkpoint(self);
+
+        let stored_checkpoints = self
             .db()
-            .get_checkpoints(cursor, limit.get(), descending_order)
-            .await?
+            .get_checkpoints(
+                cursor,
+                limit.get(),
+                descending_order,
+                oldest_available.db_checkpoint() as i64,
+            )
+            .await?;
+
+        let checkpoints = stored_checkpoints
             .into_iter()
             .map(iota_json_rpc_types::Checkpoint::try_from)
             .collect::<IndexerResult<Vec<_>>>()?;
+
+        let oldest_available_cp = oldest_available.into();
 
         if !Self::should_fetch_checkpoints_from_fallback(
             cursor,
@@ -855,7 +883,7 @@ impl IndexerReader {
             limit,
             &checkpoints,
         ) {
-            return Ok(checkpoints);
+            return Ok((checkpoints, oldest_available_cp));
         }
 
         // resolve the expected range of checkpoint sequence numbers
@@ -881,7 +909,7 @@ impl IndexerReader {
             (None, true) => {
                 let Some(latest_checkpoint) = checkpoints.first() else {
                     // checkpoints not synced yet.
-                    return Ok(vec![]);
+                    return Ok((vec![], oldest_available_cp));
                 };
                 let start = latest_checkpoint
                     .sequence_number
@@ -892,18 +920,21 @@ impl IndexerReader {
 
         // fallback to historical storage
         let Some(fallback) = self.fallback_reader() else {
-            return Err(IndexerError::DataPruned(
-                "requested checkpoint range not available".into(),
-            ));
+            return Err(IndexerError::DataPruned {
+                message: "requested checkpoint range not available".into(),
+                oldest_available_checkpoint: oldest_available,
+            });
         };
 
-        fallback
+        let checkpoints = fallback
             .checkpoints(checkpoints_keys)
             .await?
             .into_iter()
             .flatten()
             .map(iota_json_rpc_types::Checkpoint::try_from)
-            .collect()
+            .collect::<IndexerResult<Vec<_>>>()?;
+
+        Ok((checkpoints, oldest_available_cp))
     }
 
     /// Fetches a batch of checkpoints by sequence number. Each requested seq
@@ -1293,7 +1324,7 @@ impl IndexerReader {
         cursor: Option<TransactionDigest>,
         limit: usize,
         is_descending: bool,
-    ) -> IndexerResult<Vec<IotaTransactionBlockResponse>> {
+    ) -> IndexerResult<(Vec<IotaTransactionBlockResponse>, CheckpointSequenceNumber)> {
         self.query_transaction_blocks_impl_with_checkpointed_data_only(
             filter.map(TransactionFilterKind::V1),
             options,
@@ -1311,7 +1342,7 @@ impl IndexerReader {
         cursor: Option<TransactionDigest>,
         limit: usize,
         is_descending: bool,
-    ) -> IndexerResult<Vec<IotaTransactionBlockResponse>> {
+    ) -> IndexerResult<(Vec<IotaTransactionBlockResponse>, CheckpointSequenceNumber)> {
         self.query_transaction_blocks_impl_with_checkpointed_data_only(
             filter.map(TransactionFilterKind::V2),
             options,
@@ -1329,23 +1360,30 @@ impl IndexerReader {
         limit: usize,
         is_descending: bool,
         options: iota_json_rpc_types::IotaTransactionBlockResponseOptions,
-    ) -> IndexerResult<Vec<IotaTransactionBlockResponse>> {
+    ) -> IndexerResult<(Vec<IotaTransactionBlockResponse>, CheckpointSequenceNumber)> {
+        let oldest_available_cp =
+            OldestAvailableCheckpoint::transactions_by_checkpoint(self).into();
+
         let db_res = self
             .db()
             .query_transactions_by_checkpoint_seq(checkpoint_seq, cursor, limit, is_descending)
             .await;
-        let stored_txs = if let (Err(IndexerError::DataPruned(err)), Some(kv_reader)) =
-            (db_res.as_ref(), self.fallback_reader())
-        {
-            kv_reader
-                .checkpoint_transactions(cursor, checkpoint_seq, limit, is_descending)
-                .await
-                .context(&format!("fallback triggered by {err}"))?
-        } else {
-            db_res?
-        };
-        self.stored_transaction_to_transaction_block(stored_txs, options)
-            .await
+        let stored_txs =
+            if let (Err(IndexerError::DataPruned { message: err, .. }), Some(kv_reader)) =
+                (db_res.as_ref(), self.fallback_reader())
+            {
+                kv_reader
+                    .checkpoint_transactions(cursor, checkpoint_seq, limit, is_descending)
+                    .await
+                    .context(&format!("fallback triggered by {err}"))?
+            } else {
+                db_res?
+            };
+        let transactions = self
+            .stored_transaction_to_transaction_block(stored_txs, options)
+            .await?;
+
+        Ok((transactions, oldest_available_cp))
     }
 
     /// Fetches transactions belonging to a checkpoint whose
@@ -1368,7 +1406,7 @@ impl IndexerReader {
                 is_descending,
             )
             .await;
-        if let (Err(IndexerError::DataPruned(err)), Some(kv_reader)) =
+        if let (Err(IndexerError::DataPruned { message: err, .. }), Some(kv_reader)) =
             (db_res.as_ref(), self.fallback_reader())
         {
             return kv_reader
@@ -1393,7 +1431,7 @@ impl IndexerReader {
         limit: usize,
         is_descending: bool,
     ) -> IndexerResult<Vec<StoredTransaction>> {
-        let watermark = self.affected_addresses_tx_watermark();
+        let watermark = OldestAvailableCheckpoint::transactions_by_address(self).db_tx();
 
         // fast path: the cursor is in pruned territory (below the watermark).
         // Serve directly from KV until pagination crosses into the unpruned
@@ -1420,7 +1458,7 @@ impl IndexerReader {
         };
 
         let (mut rows, id_db_pruned) = match db_res {
-            Err(IndexerError::DataPruned(_)) => (vec![], true),
+            Err(IndexerError::DataPruned { .. }) => (vec![], true),
             res => (res?, false),
         };
 
@@ -1456,7 +1494,9 @@ impl IndexerReader {
         limit: usize,
         is_descending: bool,
         options: iota_json_rpc_types::IotaTransactionBlockResponseOptions,
-    ) -> IndexerResult<Vec<IotaTransactionBlockResponse>> {
+    ) -> IndexerResult<(Vec<IotaTransactionBlockResponse>, CheckpointSequenceNumber)> {
+        let oldest_available = OldestAvailableCheckpoint::transactions_by_address(self);
+
         let cursor_tx_seq = match cursor {
             None => None,
             Some(digest) => {
@@ -1473,10 +1513,13 @@ impl IndexerReader {
                             Some(kv_reader) => {
                                 kv_reader.resolve_cursor_tx_sequence_number(digest).await?
                             }
-                            None if self.affected_addresses_tx_watermark() > 0 => {
-                                return Err(IndexerError::DataPruned(format!(
-                                    "unable to resolve cursor digest: {digest} potentially pruned"
-                                )));
+                            None if self.is_pruned(CommitterTables::TxGlobalOrder) => {
+                                return Err(IndexerError::DataPruned {
+                                    message: format!(
+                                        "unable to resolve cursor digest: {digest} potentially pruned"
+                                    ),
+                                    oldest_available_checkpoint: oldest_available,
+                                });
                             }
                             None => {
                                 return Err(IndexerError::InvalidArgument(format!(
@@ -1498,8 +1541,11 @@ impl IndexerReader {
             )
             .await?;
 
-        self.stored_transaction_to_transaction_block(rows, options)
-            .await
+        let transactions = self
+            .stored_transaction_to_transaction_block(rows, options)
+            .await?;
+
+        Ok((transactions, oldest_available.into()))
     }
 
     async fn query_transaction_blocks_impl_with_checkpointed_data_only(
@@ -1509,7 +1555,7 @@ impl IndexerReader {
         cursor: Option<TransactionDigest>,
         limit: usize,
         is_descending: bool,
-    ) -> IndexerResult<Vec<IotaTransactionBlockResponse>> {
+    ) -> IndexerResult<(Vec<IotaTransactionBlockResponse>, CheckpointSequenceNumber)> {
         if let Some(TransactionFilterKind::V1(TransactionFilter::Checkpoint(seq)))
         | Some(TransactionFilterKind::V2(TransactionFilterV2::Checkpoint(seq))) = filter
         {
@@ -1538,20 +1584,16 @@ impl IndexerReader {
                 .await;
         };
 
-        // scope the watermark and the cursor pruning check to only the tables this
-        // filter reads.
-        let tx_tables = self.tx_tables_for_filter(filter.as_ref())?;
-        let min_available_tx = self
-            .watermark_cache
-            .get_lowest_available_tx_for_tables(tx_tables)
-            .unwrap_or(0);
+        let oldest_available =
+            OldestAvailableCheckpoint::transactions_by_filter(self, filter.as_ref())?;
+        let min_available_tx = oldest_available.db_tx();
 
         let cursor_tx_seq = if let Some(cursor) = cursor {
             let tx_seq = self
                 .db()
-                .resolve_cursor_tx_digest_to_seq_num(cursor)
+                .resolve_cursor_tx_digest_to_seq_num(cursor, oldest_available)
                 .await?;
-            self.ensure_data_not_pruned_for_tx(tx_seq, tx_tables)?;
+            oldest_available.ensure_db_serves_tx(tx_seq)?;
             Some(tx_seq)
         } else {
             None
@@ -1689,7 +1731,7 @@ impl IndexerReader {
                 // The `SystemTransaction` variant can be used to filter for all types of system
                 // transactions.
                 if kind == IotaTransactionKind::SystemTransaction {
-                    ("tx_kinds".into(), "tx_kind != 1".to_string())
+                    ("tx_kinds".into(), system_tx_kind_condition(&[]))
                 } else {
                     ("tx_kinds".into(), format!("tx_kind = {}", kind as u8))
                 }
@@ -1702,52 +1744,14 @@ impl IndexerReader {
                     ));
                 }
 
-                let mut has_system_transaction = false;
-                let mut has_programmable_transaction = false;
-                let mut other_kinds = HashSet::new();
-
-                for kind in kind_vec.iter() {
-                    match kind {
-                        IotaTransactionKind::SystemTransaction => has_system_transaction = true,
-                        IotaTransactionKind::ProgrammableTransaction => {
-                            has_programmable_transaction = true
-                        }
-                        other => {
-                            other_kinds.insert(*other as u8);
-                        }
-                    }
-                }
-
-                let query = if has_system_transaction {
-                    // Case: If `SystemTransaction` is present but `ProgrammableTransaction` is not,
-                    // we need to filter out `ProgrammableTransaction`.
-                    if !has_programmable_transaction {
-                        "tx_kind != 1".to_string()
-                    } else {
-                        // No filter applied if both exist
-                        "1 = 1".to_string()
-                    }
+                let query = if kind_vec.contains(&IotaTransactionKind::SystemTransaction) {
+                    // `SystemTransaction` stands for every system kind.
+                    system_tx_kind_condition(&kind_vec)
                 } else {
-                    // Case: `ProgrammableTransaction` is present
-                    if has_programmable_transaction {
-                        other_kinds.insert(IotaTransactionKind::ProgrammableTransaction as u8);
-                    }
-
-                    if other_kinds.is_empty() {
-                        // If there's nothing to filter on, return an empty query
-                        "1 = 1".to_string()
-                    } else {
-                        let mut query = String::from("tx_kind IN (");
-                        query.push_str(
-                            &other_kinds
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                        );
-                        query.push(')');
-                        query
-                    }
+                    format!(
+                        "tx_kind IN ({})",
+                        kind_vec.iter().map(|kind| *kind as u8).unique().join(", ")
+                    )
                 };
 
                 ("tx_kinds".into(), query)
@@ -1775,94 +1779,15 @@ impl IndexerReader {
         .into_iter()
         .map(|tsn| tsn.tx_sequence_number)
         .collect::<Vec<i64>>();
-        self.multi_get_transaction_block_response_by_sequence_numbers_with_fallback(
-            tx_sequence_numbers,
-            options,
-            Some(is_descending),
-        )
-        .await
-    }
+        let transactions = self
+            .multi_get_transaction_block_response_by_sequence_numbers_with_fallback(
+                tx_sequence_numbers,
+                options,
+                Some(is_descending),
+            )
+            .await?;
 
-    /// Returns the minimal set of tables read by [`TransactionFilterKind`],
-    /// used to scope both the `min_available_tx` watermark and the cursor
-    /// pruning check.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the filter is not supported.
-    fn tx_tables_for_filter(
-        &self,
-        filter: Option<&TransactionFilterKind>,
-    ) -> IndexerResult<&'static [CommitterTables]> {
-        use CommitterTables::*;
-
-        let Some(filter) = filter else {
-            return Ok(&[Transactions]);
-        };
-        let tables: &'static [CommitterTables] = match filter {
-            TransactionFilterKind::V1(TransactionFilter::MoveFunction {
-                module, function, ..
-            })
-            | TransactionFilterKind::V2(TransactionFilterV2::MoveFunction {
-                module,
-                function,
-                ..
-            }) => match (module, function) {
-                (Some(_), Some(_)) => &[TxCallsFun, TxGlobalOrder],
-                (Some(_), None) => &[TxCallsMod, TxGlobalOrder],
-                (None, Some(_)) => {
-                    return Err(IndexerError::InvalidArgument(
-                        "Function cannot be present without Module.".into(),
-                    ));
-                }
-                (None, None) => &[TxCallsPkg, TxGlobalOrder],
-            },
-            TransactionFilterKind::V1(TransactionFilter::InputObject(_))
-            | TransactionFilterKind::V2(TransactionFilterV2::InputObject(_)) => {
-                &[TxInputObjects, TxGlobalOrder]
-            }
-            TransactionFilterKind::V1(TransactionFilter::ChangedObject(_))
-            | TransactionFilterKind::V2(TransactionFilterV2::ChangedObject(_)) => {
-                &[TxChangedObjects, TxGlobalOrder]
-            }
-            TransactionFilterKind::V2(TransactionFilterV2::WrappedOrDeletedObject(_)) => {
-                &[TxWrappedOrDeletedObjects, TxGlobalOrder]
-            }
-            TransactionFilterKind::V1(TransactionFilter::FromAddress(_))
-            | TransactionFilterKind::V2(TransactionFilterV2::FromAddress(_)) => {
-                &[TxSenders, TxGlobalOrder]
-            }
-            TransactionFilterKind::V1(TransactionFilter::ToAddress(_))
-            | TransactionFilterKind::V2(TransactionFilterV2::ToAddress(_)) => {
-                &[TxRecipients, TxGlobalOrder]
-            }
-            TransactionFilterKind::V1(TransactionFilter::FromAndToAddress { .. })
-            | TransactionFilterKind::V2(TransactionFilterV2::FromAndToAddress { .. }) => {
-                &[TxSenders, TxRecipients, TxGlobalOrder]
-            }
-            TransactionFilterKind::V1(TransactionFilter::TransactionKind(_))
-            | TransactionFilterKind::V2(TransactionFilterV2::TransactionKind(_))
-            | TransactionFilterKind::V1(TransactionFilter::TransactionKindIn(_))
-            | TransactionFilterKind::V2(TransactionFilterV2::TransactionKindIn(_)) => {
-                &[TxKinds, TxGlobalOrder]
-            }
-            // Served by dedicated fallback paths
-            TransactionFilterKind::V1(TransactionFilter::Checkpoint(_))
-            | TransactionFilterKind::V2(TransactionFilterV2::Checkpoint(_)) => {
-                &[Transactions, PrunerCpWatermark, TxGlobalOrder]
-            }
-            TransactionFilterKind::V1(TransactionFilter::FromOrToAddress { .. })
-            | TransactionFilterKind::V2(TransactionFilterV2::FromOrToAddress { .. }) => {
-                &[TxSenders, TxRecipients, TxGlobalOrder]
-            }
-            // Unsupported V2-only filters error out in the query match.
-            TransactionFilterKind::V2(_) => {
-                return Err(IndexerError::InvalidArgument(
-                    "transaction filter is not supported".into(),
-                ));
-            }
-        };
-        Ok(tables)
+        Ok((transactions, oldest_available.into()))
     }
 
     async fn multi_get_transaction_block_response_in_blocking_task_impl(
@@ -1892,13 +1817,21 @@ impl IndexerReader {
     ) -> IndexerResult<Option<IotaTransactionBlockResponse>> {
         let stored_tx = match self.db().get_single_transaction(digest).await? {
             Some(tx) => Some(tx),
-            None => {
-                // fallback to historical storage
-                let Some(fallback) = self.fallback_reader() else {
-                    return Ok(None);
-                };
-                fallback.transactions(&[digest]).await?.pop().flatten()
-            }
+            None => match self.fallback_reader() {
+                Some(fallback) => fallback.transactions(&[digest]).await?.pop().flatten(),
+                None => {
+                    // Missing data means that it may have been pruned.
+                    // Unless pruning is disabled, then we can return `None`
+                    let oldest_available = OldestAvailableCheckpoint::transaction_by_digest(self);
+                    if !oldest_available.db_has_full_history() {
+                        return Err(IndexerError::DataPruned {
+                            message: format!("Transaction {digest} not found"),
+                            oldest_available_checkpoint: oldest_available,
+                        });
+                    }
+                    None
+                }
+            },
         };
 
         let Some(stored_tx) = stored_tx else {
@@ -1980,11 +1913,10 @@ impl IndexerReader {
     /// displays, etc.) has been persisted by either the checkpoint or
     /// optimistic path.
     ///
-    /// - Optimistic transactions: `optimistic_sequence_number > 0` (objects are
-    ///   committed atomically with the tx)
-    /// - Checkpoint transactions: the latest indexed checkpoint's
-    ///   `max_tx_sequence_number >= tx_sequence_number`, meaning the checkpoint
-    ///   containing this tx has been fully persisted
+    /// - Optimistic transactions: `optimistic_sequence_number > 0` (objects are committed
+    ///   atomically with the tx)
+    /// - Checkpoint transactions: the latest indexed checkpoint's `max_tx_sequence_number >=
+    ///   tx_sequence_number`, meaning the checkpoint containing this tx has been fully persisted
     pub(crate) async fn is_transaction_fully_indexed(
         &self,
         digest: TransactionDigest,
@@ -2082,9 +2014,18 @@ impl IndexerReader {
             return fallback.all_events(digest).await;
         }
 
-        Err(IndexerError::DataPruned(
-            "requested events not available".into(),
-        ))
+        // If nothing has been pruned yet then the transaction does not exist.
+        // Otherwise it may have been pruned.
+        let oldest_available = OldestAvailableCheckpoint::transaction_by_digest(self);
+        if !oldest_available.db_has_full_history() {
+            return Err(IndexerError::DataPruned {
+                message: "requested events not available".into(),
+                oldest_available_checkpoint: oldest_available,
+            });
+        }
+        Err(IndexerError::InvalidArgument(format!(
+            "Transaction {digest} not found"
+        )))
     }
 
     /// Converts [`StoredTransactionEvents`] into
@@ -2117,7 +2058,7 @@ impl IndexerReader {
             .query_events_by_tx_digest(tx_digest, cursor, limit, descending_order)
             .await;
 
-        if let (Err(IndexerError::DataPruned(err)), Some(kv_reader)) =
+        if let (Err(IndexerError::DataPruned { message: err, .. }), Some(kv_reader)) =
             (db_res.as_ref(), self.fallback_reader())
         {
             return kv_reader
@@ -2128,13 +2069,17 @@ impl IndexerReader {
         db_res
     }
 
+    /// Returns a transaction's events, along with the oldest checkpoint whose
+    /// events this lookup can serve.
     async fn query_events_by_tx_digest_with_fallback(
         &self,
         tx_digest: TransactionDigest,
         cursor: Option<EventID>,
         limit: usize,
         descending_order: bool,
-    ) -> IndexerResult<Vec<IotaEvent>> {
+    ) -> IndexerResult<(Vec<IotaEvent>, CheckpointSequenceNumber)> {
+        let oldest_available_cp = OldestAvailableCheckpoint::events_by_tx_digest(self).into();
+
         let stored_events = self
             .query_stored_events_by_tx_digest_with_fallback(
                 tx_digest,
@@ -2151,45 +2096,35 @@ impl IndexerReader {
             ));
         }
 
-        futures::future::join_all(iota_event_futures)
+        let events = futures::future::join_all(iota_event_futures)
             .await
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
             .tap_err(|e| tracing::error!("failed to join iota event futures: {e}"))?
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
-            .tap_err(|e| tracing::error!("failed to collect iota event futures: {e}"))
+            .tap_err(|e| tracing::error!("failed to collect iota event futures: {e}"))?;
+
+        Ok((events, oldest_available_cp))
     }
 
+    /// Returns a page of events, along with the oldest checkpoint the page can
+    /// contain data from.
     pub(crate) async fn query_only_checkpointed_events_in_blocking_task(
         &self,
         filter: EventFilter,
         cursor: Option<EventID>,
         limit: usize,
         descending_order: bool,
-    ) -> IndexerResult<Vec<IotaEvent>> {
+    ) -> IndexerResult<(Vec<IotaEvent>, CheckpointSequenceNumber)> {
         if let EventFilter::Transaction(tx_digest) = filter {
             return self
                 .query_events_by_tx_digest_with_fallback(tx_digest, cursor, limit, descending_order)
                 .await;
         }
 
-        // All event-related tables that could be used by any filter
-        let event_tables = [
-            CommitterTables::Events,
-            CommitterTables::EventEmitPackage,
-            CommitterTables::EventEmitModule,
-            CommitterTables::EventSenders,
-            CommitterTables::EventStructPackage,
-            CommitterTables::EventStructModule,
-            CommitterTables::EventStructName,
-            CommitterTables::EventStructInstantiation,
-            CommitterTables::TxSenders,
-        ];
-        let min_available_tx = self
-            .watermark_cache
-            .get_lowest_available_tx_for_tables(&event_tables)
-            .unwrap_or(0);
+        let oldest_available = OldestAvailableCheckpoint::events_by_filter(self, &filter)?;
+        let min_available_tx = oldest_available.db_tx();
 
         let (tx_seq, event_seq) = if let Some(cursor) = cursor {
             let EventID {
@@ -2198,9 +2133,9 @@ impl IndexerReader {
             } = cursor;
             let tx_seq: i64 = self
                 .db()
-                .resolve_cursor_tx_digest_to_seq_num(tx_digest)
+                .resolve_cursor_tx_digest_to_seq_num(tx_digest, oldest_available)
                 .await?;
-            self.ensure_data_not_pruned_for_tx(tx_seq, &event_tables)?;
+            oldest_available.ensure_db_serves_tx(tx_seq)?;
             (tx_seq, event_seq as i64)
         } else if descending_order {
             let max_tx_seq = i64::MAX;
@@ -2328,7 +2263,8 @@ impl IndexerReader {
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
             .tap_err(|e| tracing::error!("failed to collect iota event futures: {e}"))?;
-        Ok(iota_events)
+
+        Ok((iota_events, oldest_available.into()))
     }
 
     pub async fn get_dynamic_fields_in_blocking_task(
@@ -2377,6 +2313,46 @@ impl IndexerReader {
             this.get_dynamic_fields_raw(parent_object_id, cursor, limit)
         })
         .await
+    }
+
+    pub async fn get_smart_accounts_in_blocking_task(
+        &self,
+        key_id: Digest,
+        cursor: Option<ObjectId>,
+        limit: usize,
+    ) -> Result<Vec<ObjectId>, IndexerError> {
+        self.spawn_blocking(move |this| this.get_smart_accounts(key_id, cursor, limit))
+            .await
+    }
+
+    fn get_smart_accounts(
+        &self,
+        key_id: Digest,
+        cursor: Option<ObjectId>,
+        limit: usize,
+    ) -> Result<Vec<ObjectId>, IndexerError> {
+        let account_ids: Vec<Vec<u8>> = read_only_blocking!(&self.pool, |conn| {
+            let mut query = smart_account_keys::table
+                .filter(smart_account_keys::key_id.eq(key_id.into_bytes().to_vec()))
+                .select(smart_account_keys::account_id)
+                .order(smart_account_keys::account_id.asc())
+                .limit(limit as i64)
+                .into_boxed();
+            if let Some(cursor) = cursor {
+                query = query.filter(smart_account_keys::account_id.gt(cursor.as_bytes().to_vec()));
+            }
+            query.load::<Vec<u8>>(conn)
+        })?;
+        account_ids
+            .into_iter()
+            .map(|id| {
+                ObjectId::from_bytes(&id).map_err(|e| {
+                    IndexerError::PersistentStorageDataCorruption(format!(
+                        "failed to convert {id:?} to account_id for smart_account_keys with key_id {key_id}: {e}"
+                    ))
+                })
+            })
+            .collect()
     }
 
     fn get_dynamic_fields_raw(
@@ -2826,12 +2802,12 @@ impl IndexerReader {
     pub async fn get_total_supply_in_blocking_task(
         &self,
         coin_struct: StructTag,
-    ) -> Result<Supply, IndexerError> {
+    ) -> Result<Supply<()>, IndexerError> {
         self.spawn_blocking(move |this| this.get_total_supply(coin_struct))
             .await
     }
 
-    fn get_total_supply(&self, coin_struct: StructTag) -> Result<Supply, IndexerError> {
+    fn get_total_supply(&self, coin_struct: StructTag) -> Result<Supply<()>, IndexerError> {
         if let Some(supply) = self.get_treasury_cap_total_supply(&coin_struct)? {
             return Ok(supply);
         }
@@ -2847,7 +2823,7 @@ impl IndexerReader {
     fn get_treasury_cap_total_supply(
         &self,
         coin_struct: &StructTag,
-    ) -> Result<Option<Supply>, IndexerError> {
+    ) -> Result<Option<Supply<()>>, IndexerError> {
         let tag = StructTag::new_treasury_cap(coin_struct.clone());
         Ok(self
             .get_object_as::<TreasuryCap>(tag)?
@@ -2857,7 +2833,7 @@ impl IndexerReader {
     fn get_coin_manager_total_supply(
         &self,
         coin_struct: &StructTag,
-    ) -> Result<Option<Supply>, IndexerError> {
+    ) -> Result<Option<Supply<()>>, IndexerError> {
         let tag = StructTag::new_coin_manager(coin_struct.clone());
         Ok(self
             .get_object_as::<CoinManager>(tag)?
@@ -2940,7 +2916,7 @@ impl DataReader for IndexerReader {
         &self,
         address: Address,
         object_type: StructTag,
-        cursor: Option<ObjectId>,
+        cursor: Option<OwnedObjectCursor>,
         limit: Option<usize>,
         options: IotaObjectDataOptions,
     ) -> Result<iota_json_rpc_types::ObjectsPage, anyhow::Error> {
@@ -2949,7 +2925,9 @@ impl DataReader for IndexerReader {
             .get_owned_objects_in_blocking_task(
                 address,
                 Some(IotaObjectDataFilter::StructType(object_type)),
-                cursor,
+                cursor
+                    .map(crate::apis::common::resolve_object_id_cursor)
+                    .transpose()?,
                 limit + 1,
             )
             .await?;
@@ -2960,11 +2938,13 @@ impl DataReader for IndexerReader {
         if stored_objects.len() > limit && limit > 0 {
             // Here the cursor is the last object id in the previous page
             stored_objects.pop().unwrap();
-            next_cursor = Some(if let Some(last_object) = stored_objects.last() {
-                last_object.get_object_ref()?.object_id
-            } else {
-                ObjectId::ZERO
-            });
+            next_cursor = Some(OwnedObjectCursor::from_object_id(
+                if let Some(last_object) = stored_objects.last() {
+                    last_object.get_object_ref()?.object_id
+                } else {
+                    ObjectId::ZERO
+                },
+            ));
         }
 
         for stored_object in stored_objects {
@@ -2980,6 +2960,7 @@ impl DataReader for IndexerReader {
             data: res,
             next_cursor,
             has_next_page: next_cursor.is_some(),
+            oldest_available_checkpoint: None,
         })
     }
 
@@ -3020,7 +3001,12 @@ impl<'a> DBReader<'a> {
     ) -> IndexerResult<Vec<StoredTransaction>> {
         let tx_seq_range = match cursor {
             Some(cursor) => {
-                let cursor_tx_seq = self.resolve_cursor_tx_digest_to_seq_num(cursor).await? as u64;
+                let cursor_tx_seq = self
+                    .resolve_cursor_tx_digest_to_seq_num(
+                        cursor,
+                        OldestAvailableCheckpoint::transactions_by_checkpoint(self.main_reader),
+                    )
+                    .await? as u64;
                 if is_descending {
                     (Bound::Unbounded, Bound::Excluded(cursor_tx_seq))
                 } else {
@@ -3047,13 +3033,8 @@ impl<'a> DBReader<'a> {
         limit: usize,
         is_descending: bool,
     ) -> IndexerResult<Vec<StoredTransaction>> {
-        self.main_reader.ensure_data_not_pruned_for_checkpoint(
-            checkpoint_seq,
-            &[
-                CommitterTables::Transactions,
-                CommitterTables::PrunerCpWatermark,
-            ],
-        )?;
+        OldestAvailableCheckpoint::transactions_by_checkpoint(self.main_reader)
+            .ensure_db_serves_checkpoint(checkpoint_seq)?;
 
         // After watermark checks, we can safely assume data is present in all tables
         let pool = self.main_reader.get_pool();
@@ -3152,9 +3133,12 @@ impl<'a> DBReader<'a> {
         let query = query.limit(limit as i64);
         let db_events = run_query_async!(&pool, move |conn| { query.load::<StoredEvent>(conn) })?;
         if db_events.is_empty() && self.check_tx_pruned(tx_digest).await? {
-            return Err(IndexerError::DataPruned(format!(
-                "data for tx {tx_digest} potentially pruned"
-            )));
+            return Err(IndexerError::DataPruned {
+                message: format!("data for tx {tx_digest} potentially pruned"),
+                oldest_available_checkpoint: OldestAvailableCheckpoint::events_by_tx_digest(
+                    self.main_reader,
+                ),
+            });
         }
 
         Ok(db_events)
@@ -3167,18 +3151,36 @@ impl<'a> DBReader<'a> {
             .map(|seq| seq.is_none())
     }
 
+    /// Resolves a cursor digest to its transaction sequence number.
+    ///
+    /// A digest missing from `tx_global_order` fails with [`IndexerError::InvalidArgument`] if the
+    /// table is complete or with [`IndexerError::DataPruned`] if the table has been pruned. The
+    /// error reports `oldest_available` that should be computed according to the caller logic.
     pub async fn resolve_cursor_tx_digest_to_seq_num(
         &self,
         cursor: TransactionDigest,
+        oldest_available: OldestAvailableCheckpoint,
     ) -> IndexerResult<i64> {
-        self.resolve_cursor_tx_digest_to_seq_num_maybe(cursor)
+        if let Some(tx_seq) = self
+            .resolve_cursor_tx_digest_to_seq_num_maybe(cursor)
             .await?
-            .ok_or_else(|| {
-                IndexerError::InvalidArgument(format!("transaction with digest {cursor} not found"))
-            })
+        {
+            return Ok(tx_seq);
+        }
+        if self.main_reader.is_pruned(CommitterTables::TxGlobalOrder) {
+            return Err(IndexerError::DataPruned {
+                message: format!("cursor digest {cursor} not found, potentially pruned"),
+                oldest_available_checkpoint: oldest_available,
+            });
+        }
+        Err(IndexerError::InvalidArgument(format!(
+            "transaction with digest {cursor} not found"
+        )))
     }
 
-    async fn resolve_cursor_tx_digest_to_seq_num_maybe(
+    /// Resolves a cursor digest to its transaction sequence number, `None` when
+    /// `tx_global_order` has no row for it.
+    pub async fn resolve_cursor_tx_digest_to_seq_num_maybe(
         &self,
         cursor: TransactionDigest,
     ) -> IndexerResult<Option<i64>> {
@@ -3243,10 +3245,10 @@ impl<'a> DBReader<'a> {
         &self,
         checkpoint_id: CheckpointId,
     ) -> IndexerResult<Option<StoredCheckpoint>> {
+        let oldest_available = OldestAvailableCheckpoint::checkpoint(self.main_reader);
         // Check if checkpoint is pruned when querying by sequence number
         if let CheckpointId::SequenceNumber(seq) = checkpoint_id {
-            self.main_reader
-                .ensure_data_not_pruned_for_checkpoint(seq, &[CommitterTables::Checkpoints])?;
+            oldest_available.ensure_db_serves_checkpoint(seq)?;
         }
 
         let pool = self.main_reader.get_pool();
@@ -3263,14 +3265,23 @@ impl<'a> DBReader<'a> {
             }
         })?;
 
-        // When querying by digest, check if the returned checkpoint is in the pruned
-        // range
+        // A digest cannot be checked against the watermark before the query, the way
+        // a sequence number can, so the check happens here instead.
         if let CheckpointId::Digest(_) = checkpoint_id {
-            if let Some(ref cp) = checkpoint {
-                self.main_reader.ensure_data_not_pruned_for_checkpoint(
-                    cp.sequence_number as u64,
-                    &[CommitterTables::Checkpoints],
-                )?;
+            match &checkpoint {
+                Some(cp) => {
+                    oldest_available.ensure_db_serves_checkpoint(cp.sequence_number as u64)?
+                }
+                // If nothing has been pruned yet then a missing checkpoint does not
+                // exist. Otherwise it may have been pruned.
+                None => {
+                    if !oldest_available.db_has_full_history() {
+                        return Err(IndexerError::DataPruned {
+                            message: format!("checkpoint {checkpoint_id:?} not found"),
+                            oldest_available_checkpoint: oldest_available,
+                        });
+                    }
+                }
             }
         }
 
@@ -3313,21 +3324,20 @@ impl<'a> DBReader<'a> {
         })
     }
 
+    /// Returns the checkpoints matching the query, along with the oldest
+    /// checkpoint they can come from.
+    ///
+    /// Rows below that checkpoint are filtered out because they are either
+    /// already pruned or scheduled for pruning.
     async fn get_checkpoints(
         &self,
         cursor: Option<u64>,
         limit: usize,
         descending_order: bool,
+        min_available_cp: i64,
     ) -> IndexerResult<Vec<StoredCheckpoint>> {
-        // Get min available checkpoint to filter out pruned data
-        let min_available_cp = self
-            .main_reader
-            .watermark_cache
-            .get_lowest_available_cp_for_tables(&[CommitterTables::Checkpoints])
-            .unwrap_or(0);
-
         let pool = self.main_reader.get_pool();
-        run_query_async!(&pool, |conn| {
+        let checkpoints = run_query_async!(&pool, |conn| {
             let mut boxed_query = checkpoints::table.into_boxed();
             boxed_query = boxed_query.filter(checkpoints::sequence_number.ge(min_available_cp));
 
@@ -3349,7 +3359,9 @@ impl<'a> DBReader<'a> {
             boxed_query
                 .limit(limit as i64)
                 .load::<StoredCheckpoint>(conn)
-        })
+        })?;
+
+        Ok(checkpoints)
     }
 
     async fn get_object_version(
@@ -3593,6 +3605,36 @@ impl<'a> DBReader<'a> {
         .map(Option::flatten)
     }
 
+    /// Returns the number of checkpoints the transaction with `tx_sequence_number`
+    /// is behind the latest transaction in the database.
+    ///
+    /// Returns `None` when the transaction is not in the database, either pruned
+    /// or not indexed yet.
+    pub async fn checkpoints_behind_latest(
+        &self,
+        tx_sequence_number: i64,
+    ) -> Result<Option<i64>, IndexerError> {
+        let pool = self.main_reader.get_pool();
+
+        run_query_async!(&pool, move |conn| {
+            let tx_checkpoint = transactions::table
+                .filter(transactions::tx_sequence_number.eq(tx_sequence_number))
+                .select(transactions::checkpoint_sequence_number)
+                .first::<i64>(conn)
+                .optional()?;
+            let latest_checkpoint = transactions::table
+                .select(transactions::checkpoint_sequence_number)
+                .order(transactions::tx_sequence_number.desc())
+                .first::<i64>(conn)
+                .optional()?;
+            Ok::<_, diesel::result::Error>(
+                tx_checkpoint
+                    .zip(latest_checkpoint)
+                    .map(|(tx, latest)| latest - tx),
+            )
+        })
+    }
+
     /// Resolve transaction sequence numbers to their corresponding digests.
     async fn resolve_tx_sequence_numbers_to_digests(
         &self,
@@ -3627,8 +3669,7 @@ impl<'a> DBReader<'a> {
     /// `is_descending` controls the result order by `tx_sequence_number`:
     /// - `true` or `Some(true)` for DESC.
     /// - `false` or `Some(false)` for ASC.
-    /// - `None` for unspecified order (rows returned in whatever order the DB
-    ///   yields).
+    /// - `None` for unspecified order (rows returned in whatever order the DB yields).
     async fn get_transactions_by_sequence_numbers<I>(
         &self,
         tx_sequence_numbers: I,
@@ -3665,10 +3706,9 @@ impl<'a> DBReader<'a> {
     ///
     /// [`IndexerError::DataPruned`] — signals the caller to fall back to the
     /// historical store. Two triggers:
-    /// * the first transaction of the page is below the pruning
-    ///   min_available_tx.
-    /// * `cursor_tx_seq = None && is_descending = false && min_available_tx >
-    ///   0`: the DB cannot tell whether the address has pre-watermark history.
+    /// * the first transaction of the page is below the pruning min_available_tx.
+    /// * `cursor_tx_seq = None && is_descending = false && min_available_tx > 0`: the DB cannot
+    ///   tell whether the address has pre-watermark history.
     async fn query_transactions_by_affected_addresses(
         &self,
         addr: Address,
@@ -3676,7 +3716,8 @@ impl<'a> DBReader<'a> {
         limit: usize,
         is_descending: bool,
     ) -> IndexerResult<Vec<StoredTransaction>> {
-        let min_available_tx = self.main_reader.affected_addresses_tx_watermark();
+        let oldest_available = OldestAvailableCheckpoint::transactions_by_address(self.main_reader);
+        let min_available_tx = oldest_available.db_tx();
 
         if let Some(cursor_tx_seq) = cursor_tx_seq {
             // The page starts right after/before cursor in the pagination direction.
@@ -3686,16 +3727,16 @@ impl<'a> DBReader<'a> {
             } else {
                 cursor_tx_seq.saturating_add(1)
             };
-            self.main_reader.ensure_data_not_pruned_for_tx(
-                page_start as i64,
-                IndexerReader::TRANSACTIONS_BY_ADDRESS_TABLES,
-            )?;
+            oldest_available.ensure_db_serves_tx(page_start as i64)?;
         }
 
-        if !is_descending && cursor_tx_seq.is_none() && min_available_tx > 0 {
-            return Err(IndexerError::DataPruned(format!(
-                "DB may be missing earliest history for address {addr} due to pruning"
-            )));
+        if !is_descending && cursor_tx_seq.is_none() && !oldest_available.db_has_full_history() {
+            return Err(IndexerError::DataPruned {
+                message: format!(
+                    "DB may be missing earliest history for address {addr} due to pruning"
+                ),
+                oldest_available_checkpoint: oldest_available,
+            });
         }
 
         let address_hex = Hex::encode(addr.as_bytes());
@@ -3753,7 +3794,7 @@ impl<'a> DBReader<'a> {
     }
 }
 
-enum TransactionFilterKind {
+pub(crate) enum TransactionFilterKind {
     V1(TransactionFilter),
     V2(TransactionFilterV2),
 }
@@ -3762,9 +3803,9 @@ enum TransactionFilterKind {
 mod tests {
     use std::num::NonZeroUsize;
 
-    use iota_json_rpc_types::Checkpoint;
+    use iota_json_rpc_types::{Checkpoint, IotaTransactionKind};
 
-    use super::{IndexerReader, escape_like};
+    use super::{IndexerReader, escape_like, system_tx_kind_condition};
 
     #[test]
     fn escape_like_escapes_wildcards() {
@@ -3772,6 +3813,29 @@ mod tests {
         assert_eq!(escape_like("100%"), r"100\%");
         assert_eq!(escape_like(r"back\slash"), r"back\\slash");
         assert_eq!(escape_like("plain"), "plain");
+    }
+
+    #[test]
+    fn system_tx_kind_condition_excludes_the_non_system_kinds_not_requested() {
+        use IotaTransactionKind::*;
+
+        assert_eq!(system_tx_kind_condition(&[]), "tx_kind NOT IN (1, 8)");
+        assert_eq!(
+            system_tx_kind_condition(&[SystemTransaction, Genesis]),
+            "tx_kind NOT IN (1, 8)"
+        );
+        assert_eq!(
+            system_tx_kind_condition(&[SystemTransaction, ProgrammableTransaction]),
+            "tx_kind NOT IN (8)"
+        );
+        assert_eq!(
+            system_tx_kind_condition(&[SystemTransaction, ClaimAccount]),
+            "tx_kind NOT IN (1)"
+        );
+        assert_eq!(
+            system_tx_kind_condition(&[SystemTransaction, ProgrammableTransaction, ClaimAccount]),
+            "1 = 1"
+        );
     }
 
     fn dummy_checkpoint(sequence_number: u64) -> Checkpoint {

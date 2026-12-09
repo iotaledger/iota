@@ -40,9 +40,15 @@ use move_core_types::{
     language_storage::ModuleId,
 };
 
-use crate::error::Error;
+use crate::{
+    error::Error,
+    limits::{LayoutBudget, LayoutMeter, TagBudget},
+};
 
 pub mod error;
+mod limits;
+
+pub use limits::{DEFAULT_MAX_TYPE_RESOLUTION_WORK, Limits};
 
 // TODO Move to ServiceConfig
 
@@ -59,18 +65,27 @@ pub struct Resolver<S> {
     limits: Option<Limits>,
 }
 
-/// Optional configuration that imposes limits on the work that the resolver can
-/// do for each request.
-#[derive(Debug)]
-pub struct Limits {
-    /// Maximum recursion depth through type parameters.
-    pub max_type_argument_depth: usize,
-    /// Maximum number of type arguments in a single type instantiation.
-    pub max_type_argument_width: usize,
-    /// Maximum size for the resolution context.
-    pub max_type_nodes: usize,
-    /// Maximum recursion depth through struct fields.
-    pub max_move_value_depth: usize,
+/// A resolved layout with cached size and depth information for substitution and copying.
+struct ResolvedLayout {
+    /// The annotated layout contains canonical struct and enum tags.
+    layout: MoveTypeLayout,
+    /// The maximum value-layout depth includes the root, but excludes embedded tag nesting.
+    depth: usize,
+    /// Layout nodes and embedded type-tag nodes copied when cloning the layout.
+    work: usize,
+    /// Number of nodes in `TypeTag::from(&layout)`, excluding tags in field layouts.
+    root_tag_nodes: usize,
+}
+
+impl ResolvedLayout {
+    fn leaf(layout: MoveTypeLayout) -> Self {
+        Self {
+            layout,
+            depth: 1,
+            work: 1,
+            root_tag_nodes: 1,
+        }
+    }
 }
 
 /// Store which fetches package for the given address from the backend db and
@@ -129,12 +144,11 @@ pub struct CleverError {
 /// information that can be returned from a clever error when looking at the
 /// constant values for the clever error. These values are either:
 /// * `None` - No constant information is available, only a line number.
-/// * `Rendered` - The error is a complete error, with an error identifier and
-///   constant that can be rendered in a human-readable format (see in-line doc
-///   comments for exact types of values supported).
-/// * `Raw` - If there is an error constant value, but it is not a renderable
-///   type (e.g., a `vector<address>`), then it is treated as opaque and the
-///   bytes are returned.
+/// * `Rendered` - The error is a complete error, with an error identifier and constant that can be
+///   rendered in a human-readable format (see in-line doc comments for exact types of values
+///   supported).
+/// * `Raw` - If there is an error constant value, but it is not a renderable type (e.g., a
+///   `vector<address>`), then it is treated as opaque and the bytes are returned.
 #[derive(Clone, Debug)]
 pub enum ErrorConstants {
     /// No constant information is available, only a line number.
@@ -403,7 +417,20 @@ impl<S: PackageStore> Resolver<S> {
     /// Return the type layout corresponding to the given type tag.  The layout
     /// always refers to structs in terms of their defining ID (i.e. their
     /// package ID always points to the first package that introduced them).
-    pub async fn type_layout(&self, mut tag: TypeTag) -> Result<MoveTypeLayout> {
+    pub async fn type_layout(&self, tag: TypeTag) -> Result<MoveTypeLayout> {
+        let mut budget = self
+            .limits
+            .as_ref()
+            .map_or_else(LayoutBudget::unlimited, Limits::layout_budget);
+        Ok(self.type_layout_with_budget(tag, &mut budget).await?.layout)
+    }
+
+    /// Resolves a layout using the caller's cumulative work budget.
+    async fn type_layout_with_budget(
+        &self,
+        mut tag: TypeTag,
+        budget: &mut LayoutBudget,
+    ) -> Result<ResolvedLayout> {
         let mut context = ResolutionContext::new(self.limits.as_ref());
 
         // (1). Fetch all the information from this store that is necessary to resolve
@@ -423,9 +450,10 @@ impl<S: PackageStore> Resolver<S> {
         let max_depth = self
             .limits
             .as_ref()
-            .map_or(usize::MAX, |l| l.max_move_value_depth);
+            .map(|limits| limits.max_move_value_depth);
+        let mut meter = LayoutMeter::new(max_depth, budget);
 
-        Ok(context.resolve_type_layout(&tag, max_depth)?.0)
+        context.resolve_type_layout(&tag, &mut meter)
     }
 
     /// Return the abilities of a concrete type, based on the abilities in its
@@ -510,31 +538,39 @@ impl<S: PackageStore> Resolver<S> {
         &self,
         tx: &ProgrammableTransaction,
     ) -> Result<Vec<Option<MoveTypeLayout>>> {
+        let mut budget = self
+            .limits
+            .as_ref()
+            .map_or_else(LayoutBudget::unlimited, Limits::layout_budget);
         let mut tags = vec![None; tx.inputs.len()];
-        let mut register_type = |arg: &Argument, tag: &TypeTag| {
-            let &Argument::Input(ix) = arg else {
-                return Ok(());
-            };
+        let mut register_type =
+            |arg: &Argument, tag: &TypeTag, budget: &mut LayoutBudget| -> Result<()> {
+                let &Argument::Input(ix) = arg else {
+                    return Ok(());
+                };
 
-            if !matches!(tx.inputs.get(ix as usize), Some(CallArg::Pure(_))) {
-                return Ok(());
-            }
+                if !matches!(tx.inputs.get(ix as usize), Some(CallArg::Pure(_))) {
+                    return Ok(());
+                }
 
-            let Some(type_) = tags.get_mut(ix as usize) else {
-                return Ok(());
-            };
+                let Some(type_) = tags.get_mut(ix as usize) else {
+                    return Ok(());
+                };
 
-            match type_ {
-                None => *type_ = Some(tag.clone()),
-                Some(prev) => {
-                    if prev != tag {
-                        return Err(Error::InputTypeConflict(ix, prev.clone(), tag.clone()));
+                match type_ {
+                    None => {
+                        budget.charge_tag(tag)?;
+                        *type_ = Some(tag.clone());
+                    }
+                    Some(prev) => {
+                        if prev != tag {
+                            return Err(Error::InputTypeConflict(ix, prev.clone(), tag.clone()));
+                        }
                     }
                 }
-            }
 
-            Ok(())
-        };
+                Ok(())
+            };
 
         // (1). Infer type tags for pure inputs from their uses.
         for cmd in &tx.commands {
@@ -552,22 +588,29 @@ impl<S: PackageStore> Resolver<S> {
                     };
 
                     for (open_sig, arg) in signature.parameters.iter().zip(cmd.arguments.iter()) {
-                        let sig = open_sig.instantiate(&cmd.type_arguments)?;
-                        register_type(arg, &sig.body)?;
+                        let sig =
+                            open_sig.instantiate_with_budget(&cmd.type_arguments, &mut budget)?;
+                        register_type(arg, &sig.body, &mut budget)?;
                     }
                 }
-                Command::TransferObjects(cmd) => register_type(&cmd.address, &TypeTag::Address)?,
+                Command::TransferObjects(cmd) => {
+                    register_type(&cmd.address, &TypeTag::Address, &mut budget)?
+                }
                 Command::SplitCoins(cmd) => {
                     for amount in &cmd.amounts {
-                        register_type(amount, &TypeTag::U64)?;
+                        register_type(amount, &TypeTag::U64, &mut budget)?;
                     }
                 }
                 Command::MakeMoveVector(MakeMoveVector {
                     type_tag: Some(tag),
                     elements,
-                }) if is_primitive_type_tag(tag) => {
-                    for elem in elements {
-                        register_type(elem, tag)?;
+                }) => {
+                    let mut tag_budget = budget.tag_budget();
+                    let tag = as_type_tag_with_budget(tag, &mut budget, &mut tag_budget)?;
+                    if is_primitive_type_tag(&tag) {
+                        for elem in elements {
+                            register_type(elem, &tag, &mut budget)?;
+                        }
                     }
                 }
                 _ => { /* nop */ }
@@ -577,30 +620,36 @@ impl<S: PackageStore> Resolver<S> {
         // (2). Gather all the unique type tags to convert into layouts. There are
         // relatively few primitive types so this is worth doing to avoid
         // redundant work.
-        let unique_tags: BTreeSet<_> = tags.iter().filter_map(|t| t.clone()).collect();
+        let unique_tags: BTreeSet<_> = tags.iter().flatten().collect();
 
         // (3). Convert the type tags into layouts.
         let mut layouts = BTreeMap::new();
         for tag in unique_tags {
-            let layout = self.type_layout(tag.clone()).await?;
-            layouts.insert(tag, layout);
+            budget.charge_tag(tag)?;
+            let resolved = self
+                .type_layout_with_budget(tag.clone(), &mut budget)
+                .await?;
+            layouts.insert(tag, resolved);
         }
 
         // (4) Prepare the result vector.
-        Ok(tags
-            .iter()
-            .map(|t| t.as_ref().and_then(|t| layouts.get(t).cloned()))
-            .collect())
+        let mut result = Vec::with_capacity(tags.len());
+        for tag in &tags {
+            let resolved = tag.as_ref().and_then(|t| layouts.get(t));
+            if let Some(resolved) = resolved {
+                budget.charge_nodes(resolved.work)?;
+            }
+            result.push(resolved.map(|resolved| resolved.layout.clone()));
+        }
+        Ok(result)
     }
 
     /// Resolves a runtime address in a `ModuleId` to a storage `ModuleId`
     /// according to the linkage table in the `context` which must refer to
     /// a package.
-    /// * Will fail if the wrong context is provided, i.e., is not a package, or
-    ///   does not exist.
-    /// * Will fail if an invalid `context` is provided for the `location`,
-    ///   i.e., the package at `context` does not contain the module that
-    ///   `location` refers to.
+    /// * Will fail if the wrong context is provided, i.e., is not a package, or does not exist.
+    /// * Will fail if an invalid `context` is provided for the `location`, i.e., the package at
+    ///   `context` does not contain the module that `location` refers to.
     pub async fn resolve_module_id(
         &self,
         module_id: ModuleId,
@@ -1112,16 +1161,17 @@ impl OpenSignature {
         })
     }
 
-    /// Return a specific instantiation of this signature, with `type_params` as
-    /// the actual type parameters. This function does not check that the
-    /// supplied type parameters are valid (meet the ability constraints of
-    /// the struct or function this signature is part of), but will
-    /// produce an error if the signature references a type parameter that is
-    /// out of bounds.
-    pub fn instantiate(&self, type_params: &[TypeTag]) -> Result<Signature> {
+    fn instantiate_with_budget(
+        &self,
+        type_params: &[TypeTag],
+        budget: &mut LayoutBudget,
+    ) -> Result<Signature> {
+        let mut tag_budget = budget.tag_budget();
         Ok(Signature {
             ref_: self.ref_,
-            body: self.body.instantiate(type_params)?,
+            body: self
+                .body
+                .instantiate_with_budget(type_params, budget, &mut tag_budget)?,
         })
     }
 }
@@ -1161,10 +1211,19 @@ impl OpenSignatureBody {
         })
     }
 
-    fn instantiate(&self, type_params: &[TypeTag]) -> Result<TypeTag> {
+    fn instantiate_with_budget(
+        &self,
+        type_params: &[TypeTag],
+        budget: &mut LayoutBudget,
+        tag_budget: &mut TagBudget,
+    ) -> Result<TypeTag> {
         use OpenSignatureBody as O;
         use TypeTag as T;
 
+        if !matches!(self, O::TypeParameter(_)) {
+            tag_budget.charge_nodes(1)?;
+            budget.charge_node()?;
+        }
         Ok(match self {
             O::Address => T::Address,
             O::Bool => T::Bool,
@@ -1174,7 +1233,11 @@ impl OpenSignatureBody {
             O::U64 => T::U64,
             O::U128 => T::U128,
             O::U256 => T::U256,
-            O::Vector(s) => T::Vector(Box::new(s.instantiate(type_params)?)),
+            O::Vector(s) => T::Vector(Box::new(s.instantiate_with_budget(
+                type_params,
+                budget,
+                tag_budget,
+            )?)),
 
             O::Datatype(key, dty_params) => T::Struct(Box::new(StructTag::new(
                 key.package,
@@ -1182,14 +1245,17 @@ impl OpenSignatureBody {
                 ident(&key.name)?,
                 dty_params
                     .iter()
-                    .map(|p| p.instantiate(type_params))
+                    .map(|p| p.instantiate_with_budget(type_params, budget, tag_budget))
                     .collect::<Result<_>>()?,
             ))),
 
-            O::TypeParameter(ix) => type_params
-                .get(*ix as usize)
-                .ok_or_else(|| Error::TypeParamOOB(*ix, type_params.len()))?
-                .clone(),
+            O::TypeParameter(ix) => as_type_tag_with_budget(
+                type_params
+                    .get(*ix as usize)
+                    .ok_or_else(|| Error::TypeParamOOB(*ix, type_params.len()))?,
+                budget,
+                tag_budget,
+            )?,
         })
     }
 }
@@ -1257,8 +1323,14 @@ impl<'l> ResolutionContext<'l> {
             depth: usize,
         }
 
+        let mut tag_budget = TagBudget::new(
+            self.limits
+                .filter(|_| visit_phantoms)
+                .map(|limits| limits.max_type_nodes),
+        );
         let mut frontier = vec![ToVisit { tag, depth: 0 }];
         while let Some(ToVisit { tag, depth }) = frontier.pop() {
+            tag_budget.charge_nodes(1)?;
             macro_rules! push_ty_param {
                 ($tag:expr) => {{
                     check_max_limit!(
@@ -1484,38 +1556,42 @@ impl<'l> ResolutionContext<'l> {
     /// was added to the context through calls to `add_type_tag` and
     /// `add_signature` before being called.
     ///
-    /// `max_depth` controls how deep the layout is allowed to grow to. The
-    /// actual depth reached is returned alongside the layout (assuming it
-    /// does not exceed `max_depth`).
+    /// `meter` controls how deep/large the layout is allowed to grow to. The actual depth/node
+    /// count reached is returned alongside the layout (assuming it does not exceed `meter`).
     fn resolve_type_layout(
         &self,
         tag: &TypeTag,
-        max_depth: usize,
-    ) -> Result<(MoveTypeLayout, usize)> {
+        meter: &mut LayoutMeter,
+    ) -> Result<ResolvedLayout> {
         use MoveTypeLayout as L;
         use TypeTag as T;
 
-        if max_depth == 0 {
-            return Err(Error::ValueNesting(
-                self.limits.map_or(0, |l| l.max_move_value_depth),
-            ));
-        }
+        meter.check_depth()?;
+        meter.charge_node()?;
 
         Ok(match tag {
             T::Signer => return Err(Error::UnexpectedSigner),
 
-            T::Address => (L::Address, 1),
-            T::Bool => (L::Bool, 1),
-            T::U8 => (L::U8, 1),
-            T::U16 => (L::U16, 1),
-            T::U32 => (L::U32, 1),
-            T::U64 => (L::U64, 1),
-            T::U128 => (L::U128, 1),
-            T::U256 => (L::U256, 1),
+            T::Address => ResolvedLayout::leaf(L::Address),
+            T::Bool => ResolvedLayout::leaf(L::Bool),
+            T::U8 => ResolvedLayout::leaf(L::U8),
+            T::U16 => ResolvedLayout::leaf(L::U16),
+            T::U32 => ResolvedLayout::leaf(L::U32),
+            T::U64 => ResolvedLayout::leaf(L::U64),
+            T::U128 => ResolvedLayout::leaf(L::U128),
+            T::U256 => ResolvedLayout::leaf(L::U256),
 
             T::Vector(tag) => {
-                let (layout, depth) = self.resolve_type_layout(tag, max_depth - 1)?;
-                (L::Vector(Box::new(layout)), depth + 1)
+                let mut child = meter.nest()?;
+                let element = self.resolve_type_layout(tag, &mut child)?;
+                let root_tag_nodes = element.root_tag_nodes.saturating_add(1);
+                meter.budget().tag_budget().charge_nodes(root_tag_nodes)?;
+                ResolvedLayout {
+                    layout: L::Vector(Box::new(element.layout)),
+                    depth: element.depth.saturating_add(1),
+                    work: element.work.saturating_add(1),
+                    root_tag_nodes,
+                }
             }
 
             T::Struct(s) => {
@@ -1526,34 +1602,36 @@ impl<'l> ResolutionContext<'l> {
                 // these layouts are naturally keyed based on defining ID, but during
                 // resolution, they are keyed by runtime IDs.
 
-                // TODO (optimization): This could be made more efficient by only generating
-                // layouts for non-phantom types.  This efficiency could be
-                // extended to the exploration phase (i.e. only explore layouts
-                // of non-phantom types). But this optimisation is complicated
-                // by the fact that we still need to create a correct type tag for a
-                // phantom parameter, which is currently done by converting a type layout into a
-                // tag.
+                // Only non-phantom parameters contribute to the layout, but all parameters must
+                // remain in the canonical type tag.
+                // SAFETY: `add_type_tag` ensures `datatypes` has an element with this key.
+                let key = DatatypeRef::from(s.as_ref());
+                let def = &self.datatypes[&key];
+
+                meter.charge_node()?;
+                let param_tag_nodes = s
+                    .type_params()
+                    .iter()
+                    .map(|tag| meter.budget().charge_tag(tag))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut type_params = s.type_params().to_vec();
+                for type_param in &mut type_params {
+                    self.canonicalize_type(type_param)?;
+                }
+
                 let param_layouts = s
                     .type_params()
                     .iter()
-                    // Reduce the max depth because we know these type parameters will be nested
-                    // within this struct.
-                    .map(|tag| self.resolve_type_layout(tag, max_depth - 1))
+                    .zip(def.type_params.iter())
+                    .map(|(tag, param)| {
+                        if param.is_phantom {
+                            return Ok(None);
+                        }
+
+                        let mut child = meter.nest()?;
+                        Ok(Some(self.resolve_type_layout(tag, &mut child)?))
+                    })
                     .collect::<Result<Vec<_>>>()?;
-
-                // SAFETY: `param_layouts` contains `MoveTypeLayout`-s that are generated by
-                // this `ResolutionContext`, which guarantees that struct
-                // layouts come with types, which is necessary to avoid errors
-                // when converting layouts into type tags.
-                let type_params = param_layouts
-                    .iter()
-                    .map(|l| move_core_types::language_storage::TypeTag::from(&l.0))
-                    .map(|tt| type_tag_core_to_sdk(&tt))
-                    .collect();
-
-                // SAFETY: `add_type_tag` ensures `datatyps` has an element with this key.
-                let key = DatatypeRef::from(s.as_ref());
-                let def = &self.datatypes[&key];
 
                 let type_ = StructTag::new(
                     def.defining_id,
@@ -1562,66 +1640,163 @@ impl<'l> ResolutionContext<'l> {
                     type_params,
                 );
 
-                self.resolve_datatype_signature(def, type_, param_layouts, max_depth)?
+                self.resolve_datatype_signature(def, type_, param_tag_nodes, param_layouts, meter)?
             }
         })
     }
 
-    /// Translates a datatype definition into a type layout.  Needs to be
-    /// provided the layouts of type parameters which are substituted when a
-    /// type parameter is encountered.
+    /// Resolve a signature to its canonical type tag and node count without producing a layout.
     ///
-    /// `max_depth` controls how deep the layout is allowed to grow to. The
-    /// actual depth reached is returned alongside the layout (assuming it
-    /// does not exceed `max_depth`).
+    /// Phantom type parameters do not affect runtime layout, so their layouts are skipped. They
+    /// must still be retained in enclosing `StructTag`s, so this resolves their tags from the
+    /// signature and canonical parameter tags.
+    fn resolve_signature_type_tag(
+        &self,
+        sig: &OpenSignatureBody,
+        param_type_tags: &[TypeTag],
+        param_tag_nodes: &[usize],
+        budget: &mut LayoutBudget,
+        tag_budget: &mut TagBudget,
+    ) -> Result<(TypeTag, usize)> {
+        use OpenSignatureBody as O;
+
+        if !matches!(sig, O::TypeParameter(_)) {
+            tag_budget.charge_nodes(1)?;
+            budget.charge_node()?;
+        }
+        Ok(match sig {
+            O::Address => (TypeTag::Address, 1),
+            O::Bool => (TypeTag::Bool, 1),
+            O::U8 => (TypeTag::U8, 1),
+            O::U16 => (TypeTag::U16, 1),
+            O::U32 => (TypeTag::U32, 1),
+            O::U64 => (TypeTag::U64, 1),
+            O::U128 => (TypeTag::U128, 1),
+            O::U256 => (TypeTag::U256, 1),
+            O::TypeParameter(ix) => {
+                let tag = param_type_tags
+                    .get(*ix as usize)
+                    .ok_or_else(|| Error::TypeParamOOB(*ix, param_type_tags.len()))?;
+                let nodes = *param_tag_nodes
+                    .get(*ix as usize)
+                    .ok_or_else(|| Error::TypeParamOOB(*ix, param_tag_nodes.len()))?;
+                tag_budget.charge_nodes(nodes)?;
+                budget.charge_nodes(nodes)?;
+                (tag.clone(), nodes)
+            }
+            O::Vector(sig) => {
+                let (tag, nodes) = self.resolve_signature_type_tag(
+                    sig,
+                    param_type_tags,
+                    param_tag_nodes,
+                    budget,
+                    tag_budget,
+                )?;
+                (TypeTag::Vector(Box::new(tag)), nodes.saturating_add(1))
+            }
+            O::Datatype(key, params) => {
+                // SAFETY: `add_signature` ensures `datatypes` has an element with this key.
+                let def = &self.datatypes[key];
+                let mut nodes = 1usize;
+                let mut type_params = Vec::with_capacity(params.len());
+                for param in params {
+                    let (tag, tag_nodes) = self.resolve_signature_type_tag(
+                        param,
+                        param_type_tags,
+                        param_tag_nodes,
+                        budget,
+                        tag_budget,
+                    )?;
+                    nodes = nodes.saturating_add(tag_nodes);
+                    type_params.push(tag);
+                }
+
+                (
+                    TypeTag::Struct(Box::new(StructTag::new(
+                        def.defining_id,
+                        ident(&key.module)?,
+                        ident(&key.name)?,
+                        type_params,
+                    ))),
+                    nodes,
+                )
+            }
+        })
+    }
+
+    /// Translates a datatype definition into a type layout. Needs to be provided the layouts of
+    /// type parameters which are substituted when a type parameter is encountered.
     fn resolve_datatype_signature(
         &self,
         data_def: &DataDef,
         type_: StructTag,
-        param_layouts: Vec<(MoveTypeLayout, usize)>,
-        max_depth: usize,
-    ) -> Result<(MoveTypeLayout, usize)> {
+        param_tag_nodes: Vec<usize>,
+        param_layouts: Vec<Option<ResolvedLayout>>,
+        meter: &mut LayoutMeter,
+    ) -> Result<ResolvedLayout> {
+        let root_tag_nodes = param_tag_nodes
+            .iter()
+            .fold(1usize, |sum, nodes| sum.saturating_add(*nodes));
         Ok(match &data_def.data {
             MoveData::Struct(fields) => {
                 let mut resolved_fields = Vec::with_capacity(fields.len());
                 let mut field_depth = 0;
+                let mut field_work = 0usize;
 
                 for (name, sig) in fields {
-                    let (layout, depth) =
-                        self.resolve_signature_layout(sig, &param_layouts, max_depth - 1)?;
+                    let mut child = meter.nest()?;
+                    let resolved = self.resolve_signature_layout(
+                        sig,
+                        &param_layouts,
+                        type_.type_params(),
+                        &param_tag_nodes,
+                        &mut child,
+                    )?;
 
-                    field_depth = field_depth.max(depth);
+                    field_depth = field_depth.max(resolved.depth);
+                    field_work = field_work.saturating_add(resolved.work);
                     resolved_fields.push(MoveFieldLayout {
                         name: move_core_types::identifier::Identifier::new(name.as_str())
                             .map_err(|_| Error::NotAnIdentifier(name.to_string()))?,
-                        layout,
+                        layout: resolved.layout,
                     })
                 }
 
-                (
-                    MoveTypeLayout::Struct(Box::new(MoveStructLayout {
+                ResolvedLayout {
+                    layout: MoveTypeLayout::Struct(Box::new(MoveStructLayout {
                         type_: struct_tag_sdk_to_core(&type_),
                         fields: resolved_fields,
                     })),
-                    field_depth + 1,
-                )
+                    depth: field_depth.saturating_add(1),
+                    work: field_work.saturating_add(root_tag_nodes).saturating_add(1),
+                    root_tag_nodes,
+                }
             }
             MoveData::Enum(variants) => {
+                meter.charge_nodes(variants.len())?;
+
                 let mut field_depth = 0;
+                let mut field_work = 0usize;
                 let mut resolved_variants = BTreeMap::new();
 
                 for (tag, variant) in variants.iter().enumerate() {
                     let mut fields = Vec::with_capacity(variant.signatures.len());
                     for (name, sig) in &variant.signatures {
-                        // Note: We decrement the depth here because we're already under the variant
-                        let (layout, depth) =
-                            self.resolve_signature_layout(sig, &param_layouts, max_depth - 1)?;
+                        let mut child = meter.nest()?;
+                        let resolved = self.resolve_signature_layout(
+                            sig,
+                            &param_layouts,
+                            type_.type_params(),
+                            &param_tag_nodes,
+                            &mut child,
+                        )?;
 
-                        field_depth = field_depth.max(depth);
+                        field_depth = field_depth.max(resolved.depth);
+                        field_work = field_work.saturating_add(resolved.work);
                         fields.push(MoveFieldLayout {
                             name: move_core_types::identifier::Identifier::new(name.as_str())
                                 .map_err(|_| Error::NotAnIdentifier(name.to_string()))?,
-                            layout,
+                            layout: resolved.layout,
                         })
                     }
                     resolved_variants.insert(
@@ -1634,93 +1809,139 @@ impl<'l> ResolutionContext<'l> {
                     );
                 }
 
-                (
-                    MoveTypeLayout::Enum(Box::new(MoveEnumLayout {
+                ResolvedLayout {
+                    layout: MoveTypeLayout::Enum(Box::new(MoveEnumLayout {
                         type_: struct_tag_sdk_to_core(&type_),
                         variants: resolved_variants,
                     })),
-                    field_depth + 1,
-                )
+                    depth: field_depth.saturating_add(1),
+                    work: field_work
+                        .saturating_add(root_tag_nodes)
+                        .saturating_add(variants.len())
+                        .saturating_add(1),
+                    root_tag_nodes,
+                }
             }
         })
     }
 
-    /// Like `resolve_type_tag` but for signatures.  Needs to be provided the
-    /// layouts of type parameters which are substituted when a type
-    /// parameter is encountered.
-    ///
-    /// `max_depth` controls how deep the layout is allowed to grow to. The
-    /// actual depth reached is returned alongside the layout (assuming it
-    /// does not exceed `max_depth`).
+    /// Like `resolve_type_tag` but for signatures. Needs to be provided the layouts of type
+    /// parameters which are substituted when a type parameter is encountered.
     fn resolve_signature_layout(
         &self,
         sig: &OpenSignatureBody,
-        param_layouts: &[(MoveTypeLayout, usize)],
-        max_depth: usize,
-    ) -> Result<(MoveTypeLayout, usize)> {
+        param_layouts: &[Option<ResolvedLayout>],
+        param_type_tags: &[TypeTag],
+        param_tag_nodes: &[usize],
+        meter: &mut LayoutMeter,
+    ) -> Result<ResolvedLayout> {
         use MoveTypeLayout as L;
         use OpenSignatureBody as O;
 
-        if max_depth == 0 {
-            return Err(Error::ValueNesting(
-                self.limits.map_or(0, |l| l.max_move_value_depth),
-            ));
+        meter.check_depth()?;
+
+        if !matches!(sig, O::TypeParameter(_)) {
+            meter.charge_node()?;
         }
 
         Ok(match sig {
-            O::Address => (L::Address, 1),
-            O::Bool => (L::Bool, 1),
-            O::U8 => (L::U8, 1),
-            O::U16 => (L::U16, 1),
-            O::U32 => (L::U32, 1),
-            O::U64 => (L::U64, 1),
-            O::U128 => (L::U128, 1),
-            O::U256 => (L::U256, 1),
+            O::Address => ResolvedLayout::leaf(L::Address),
+            O::Bool => ResolvedLayout::leaf(L::Bool),
+            O::U8 => ResolvedLayout::leaf(L::U8),
+            O::U16 => ResolvedLayout::leaf(L::U16),
+            O::U32 => ResolvedLayout::leaf(L::U32),
+            O::U64 => ResolvedLayout::leaf(L::U64),
+            O::U128 => ResolvedLayout::leaf(L::U128),
+            O::U256 => ResolvedLayout::leaf(L::U256),
 
             O::TypeParameter(ix) => {
-                let (layout, depth) = param_layouts
+                let resolved = param_layouts
                     .get(*ix as usize)
-                    .ok_or_else(|| Error::TypeParamOOB(*ix, param_layouts.len()))
-                    .cloned()?;
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| Error::TypeParamOOB(*ix, param_layouts.len()))?;
+                meter.charge_nodes(resolved.work)?;
 
                 // We need to re-check the type parameter before we use it because it might have
                 // been fine when it was created, but result in too deep a layout when we use it
                 // at this position.
-                if depth > max_depth {
-                    return Err(Error::ValueNesting(
-                        self.limits.map_or(0, |l| l.max_move_value_depth),
-                    ));
-                }
+                meter.ensure_depth(resolved.depth)?;
 
-                (layout, depth)
+                ResolvedLayout {
+                    layout: resolved.layout.clone(),
+                    depth: resolved.depth,
+                    work: resolved.work,
+                    root_tag_nodes: resolved.root_tag_nodes,
+                }
             }
 
             O::Vector(sig) => {
-                let (layout, depth) =
-                    self.resolve_signature_layout(sig.as_ref(), param_layouts, max_depth - 1)?;
+                let mut child = meter.nest()?;
+                let element = self.resolve_signature_layout(
+                    sig.as_ref(),
+                    param_layouts,
+                    param_type_tags,
+                    param_tag_nodes,
+                    &mut child,
+                )?;
+                let root_tag_nodes = element.root_tag_nodes.saturating_add(1);
+                meter.budget().tag_budget().charge_nodes(root_tag_nodes)?;
 
-                (L::Vector(Box::new(layout)), depth + 1)
+                ResolvedLayout {
+                    layout: L::Vector(Box::new(element.layout)),
+                    depth: element.depth.saturating_add(1),
+                    work: element.work.saturating_add(1),
+                    root_tag_nodes,
+                }
             }
 
             O::Datatype(key, params) => {
                 // SAFETY: `add_signature` ensures `datatypes` has an element with this key.
                 let def = &self.datatypes[key];
+                if def.type_params.len() != params.len() {
+                    return Err(Error::TypeArityMismatch(
+                        def.type_params.len(),
+                        params.len(),
+                    ));
+                }
 
-                let param_layouts = params
-                    .iter()
-                    .map(|sig| self.resolve_signature_layout(sig, param_layouts, max_depth - 1))
-                    .collect::<Result<Vec<_>>>()?;
+                let mut tag_budget = meter.budget().tag_budget();
+                tag_budget.charge_nodes(1)?;
+                let mut type_params = Vec::with_capacity(params.len());
+                let mut type_param_nodes = Vec::with_capacity(params.len());
+                let mut resolved_params = Vec::with_capacity(params.len());
+                for (sig, param) in params.iter().zip(def.type_params.iter()) {
+                    if param.is_phantom {
+                        let (tag, nodes) = self.resolve_signature_type_tag(
+                            sig,
+                            param_type_tags,
+                            param_tag_nodes,
+                            meter.budget(),
+                            &mut tag_budget,
+                        )?;
+                        type_params.push(tag);
+                        type_param_nodes.push(nodes);
+                        resolved_params.push(None);
+                    } else {
+                        let mut child = meter.nest()?;
+                        let resolved = self.resolve_signature_layout(
+                            sig,
+                            param_layouts,
+                            param_type_tags,
+                            param_tag_nodes,
+                            &mut child,
+                        )?;
+                        // SAFETY: layouts generated by this context have canonical type tags.
+                        tag_budget.charge_nodes(resolved.root_tag_nodes)?;
+                        meter.charge_nodes(resolved.root_tag_nodes)?;
+                        type_params.push(type_tag_core_to_sdk(
+                            &move_core_types::language_storage::TypeTag::from(&resolved.layout),
+                        ));
+                        type_param_nodes.push(resolved.root_tag_nodes);
+                        resolved_params.push(Some(resolved));
+                    }
+                }
 
-                // SAFETY: `param_layouts` contains `MoveTypeLayout`-s that are generated by
-                // this `ResolutionContext`, which guarantees that struct
-                // layouts come with types, which is necessary to avoid errors
-                // when converting layouts into type tags.
-                let type_params: Vec<TypeTag> = param_layouts
-                    .iter()
-                    .map(|l| move_core_types::language_storage::TypeTag::from(&l.0))
-                    .map(|tt| type_tag_core_to_sdk(&tt))
-                    .collect();
-
+                meter.charge_node()?;
                 let type_ = StructTag::new(
                     def.defining_id,
                     ident(&key.module)?,
@@ -1728,7 +1949,13 @@ impl<'l> ResolutionContext<'l> {
                     type_params,
                 );
 
-                self.resolve_datatype_signature(def, type_, param_layouts, max_depth)?
+                self.resolve_datatype_signature(
+                    def,
+                    type_,
+                    type_param_nodes,
+                    resolved_params,
+                    meter,
+                )?
             }
         })
     }
@@ -1829,6 +2056,34 @@ impl<'s> From<&'s StructTag> for DatatypeRef<'s, 's> {
 /// module's error type.
 fn ident(s: &str) -> Result<Identifier> {
     Identifier::new(s).map_err(|_| Error::NotAnIdentifier(s.to_string()))
+}
+
+fn as_type_tag_with_budget(
+    type_tag: &TypeTag,
+    budget: &mut LayoutBudget,
+    tag_budget: &mut TagBudget,
+) -> Result<TypeTag> {
+    use TypeTag as T;
+
+    tag_budget.charge_nodes(1)?;
+    budget.charge_node()?;
+    Ok(match type_tag {
+        T::Vector(t) => T::Vector(Box::new(as_type_tag_with_budget(t, budget, tag_budget)?)),
+        T::Struct(s) => {
+            let type_params = s
+                .type_params()
+                .iter()
+                .map(|param| as_type_tag_with_budget(param, budget, tag_budget))
+                .collect::<Result<_>>()?;
+            T::Struct(Box::new(StructTag::new(
+                s.address(),
+                s.module().clone(),
+                s.name().clone(),
+                type_params,
+            )))
+        }
+        _ => type_tag.clone(),
+    })
 }
 
 /// Read and deserialize a signature index (from function parameter or return
@@ -2077,6 +2332,7 @@ mod tests {
                 max_type_argument_depth: 100,
                 max_type_nodes: 100,
                 max_move_value_depth: 3,
+                max_type_resolution_work: usize::MAX,
             },
         );
 
@@ -2103,6 +2359,7 @@ mod tests {
                 max_type_argument_depth: 100,
                 max_type_nodes: 100,
                 max_move_value_depth: 2,
+                max_type_resolution_work: usize::MAX,
             },
         );
 
@@ -2130,6 +2387,7 @@ mod tests {
                 max_type_argument_depth: 100,
                 max_type_nodes: 100,
                 max_move_value_depth: 3,
+                max_type_resolution_work: usize::MAX,
             },
         );
 
@@ -2149,7 +2407,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_err_value_nesting_big_phantom_type_param_layout() {
+    async fn test_big_phantom_type_param_layout() {
         let (_, cache) = package_cache([
             (1, build_package("iota").unwrap(), iota_types()),
             (1, build_package("d0").unwrap(), d0_types()),
@@ -2162,6 +2420,7 @@ mod tests {
                 max_type_argument_depth: 100,
                 max_type_nodes: 100,
                 max_move_value_depth: 3,
+                max_type_resolution_work: usize::MAX,
             },
         );
 
@@ -2175,20 +2434,28 @@ mod tests {
             .await
             .unwrap();
 
-        // But this one fails, even though the big layout is for a phantom type
-        // parameter. This may change in future if we optimise the way we handle
-        // phantom type parameters to not calculate their full layout, just
-        // their type tag.
-        let struct_err = resolver
+        // The large phantom parameter does not contribute to the layout depth, but is retained
+        // in the layout's type tag.
+        let struct_layout = resolver
             .type_layout(type_("0xd0::m::O<u8, vector<vector<u8>>>"))
             .await
-            .unwrap_err();
-        let enum_err = resolver
+            .unwrap();
+        let enum_layout = resolver
             .type_layout(type_("0xd0::m::EO<u8, vector<vector<u8>>>"))
             .await
-            .unwrap_err();
-        assert!(matches!(struct_err, Error::ValueNesting(3)));
-        assert!(matches!(enum_err, Error::ValueNesting(3)));
+            .unwrap();
+        assert_eq!(
+            type_tag_core_to_sdk(&move_core_types::language_storage::TypeTag::from(
+                &struct_layout
+            )),
+            type_("0xd0::m::O<u8, vector<vector<u8>>>")
+        );
+        assert_eq!(
+            type_tag_core_to_sdk(&move_core_types::language_storage::TypeTag::from(
+                &enum_layout
+            )),
+            type_("0xd0::m::EO<u8, vector<vector<u8>>>")
+        );
     }
 
     #[tokio::test]
@@ -2205,6 +2472,7 @@ mod tests {
                 max_type_argument_depth: 100,
                 max_type_nodes: 100,
                 max_move_value_depth: 3,
+                max_type_resolution_work: usize::MAX,
             },
         );
 
@@ -2519,7 +2787,12 @@ mod tests {
             ],
         );
 
-        insta::assert_debug_snapshot!(sig.instantiate(&[T::U64, T::Bool]).unwrap());
+        let mut budget = LayoutBudget::unlimited();
+        let mut tag_budget = budget.tag_budget();
+        insta::assert_debug_snapshot!(
+            sig.instantiate_with_budget(&[T::U64, T::Bool], &mut budget, &mut tag_budget)
+                .unwrap()
+        );
     }
 
     #[tokio::test]
@@ -2538,8 +2811,11 @@ mod tests {
             ],
         );
 
+        let mut budget = LayoutBudget::unlimited();
+        let mut tag_budget = budget.tag_budget();
         insta::assert_snapshot!(
-            sig.instantiate(&[T::U64, T::Bool]).unwrap_err(),
+            sig.instantiate_with_budget(&[T::U64, T::Bool], &mut budget, &mut tag_budget)
+                .unwrap_err(),
             @"Type Parameter 99 out of bounds (2)"
         );
     }
@@ -2724,6 +3000,7 @@ mod tests {
                 max_type_argument_depth: 100,
                 max_type_nodes: 100,
                 max_move_value_depth: 100,
+                max_type_resolution_work: usize::MAX,
             },
         );
 
@@ -2751,6 +3028,7 @@ mod tests {
                 max_type_argument_depth: 100,
                 max_type_nodes: 2,
                 max_move_value_depth: 100,
+                max_type_resolution_work: usize::MAX,
             },
         );
 
@@ -2771,6 +3049,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_err_type_tag_too_many_nodes() {
+        let (_, cache) = package_cache([]);
+        let resolver = Resolver::new_with_limits(
+            cache,
+            Limits {
+                max_type_argument_width: 100,
+                max_type_argument_depth: 100,
+                max_type_nodes: 2,
+                max_move_value_depth: 100,
+                max_type_resolution_work: usize::MAX,
+            },
+        );
+
+        let err = resolver
+            .type_layout(type_("vector<vector<u8>>"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::TooManyTypeNodes(2, 3)));
+    }
+
+    #[tokio::test]
+    async fn test_err_type_layout_work_budget() {
+        let (_, cache) = package_cache([]);
+        let resolver = Resolver::new_with_limits(
+            cache,
+            Limits {
+                max_type_argument_width: 100,
+                max_type_argument_depth: 100,
+                max_type_nodes: 100,
+                max_move_value_depth: 100,
+                max_type_resolution_work: 1,
+            },
+        );
+
+        let err = resolver.type_layout(type_("vector<u8>")).await.unwrap_err();
+        assert!(matches!(err, Error::TooManyTypeNodes(1, 2)));
+    }
+
+    #[tokio::test]
     async fn test_err_type_param_nesting() {
         use Ability as A;
         use AbilitySet as S;
@@ -2787,6 +3104,7 @@ mod tests {
                 max_type_argument_depth: 2,
                 max_type_nodes: 100,
                 max_move_value_depth: 100,
+                max_type_resolution_work: usize::MAX,
             },
         );
 
@@ -2943,6 +3261,38 @@ mod tests {
 
         insta::assert_snapshot!(output);
     }
+
+    #[tokio::test]
+    async fn test_err_pure_input_layout_copy_work_budget() {
+        use CallArg as I;
+        use TypeTag as T;
+
+        let (_, cache) = package_cache([]);
+        let resolver = Resolver::new_with_limits(
+            cache,
+            Limits {
+                max_type_argument_width: 100,
+                max_type_argument_depth: 100,
+                max_type_nodes: 100,
+                max_move_value_depth: 100,
+                max_type_resolution_work: 5,
+            },
+        );
+        let ptb = ProgrammableTransaction {
+            inputs: vec![
+                I::Pure(bcs::to_bytes(&1u64).unwrap()),
+                I::Pure(bcs::to_bytes(&2u64).unwrap()),
+            ],
+            commands: vec![Command::new_make_move_vector(
+                Some(T::U64),
+                vec![Argument::Input(0), Argument::Input(1)],
+            )],
+        };
+
+        let err = resolver.pure_input_layouts(&ptb).await.unwrap_err();
+        assert!(matches!(err, Error::TooManyTypeNodes(5, 6)));
+    }
+
     #[tokio::test]
     async fn test_pure_input_layouts_conflicting() {
         use CallArg as I;
@@ -3002,6 +3352,7 @@ mod tests {
             datakey("0xa0", "m", "E2"),
             datakey("0xa0", "n", "T0"),
             datakey("0xa0", "n", "E0"),
+            datakey("0xa0", "z", "E0"),
         ]
     }
 

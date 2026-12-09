@@ -20,8 +20,10 @@ tracing.workspace = true
 
 # internal dependencies
 iota-network-stack.workspace = true
-iota-sdk-types.workspace = true
+iota-sdk-crypto = { workspace = true, features = ["ed25519"] }
+iota-sdk-types = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 insta.workspace = true
+rstest.workspace = true
 serde_yaml.workspace = true

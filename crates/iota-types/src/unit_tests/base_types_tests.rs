@@ -55,7 +55,7 @@ fn test_signatures() {
     let foox = IntentMessage::new(Intent::iota_transaction(), Foo("hellox".into()));
     let bar = IntentMessage::new(Intent::iota_transaction(), Bar("hello".into()));
 
-    let aux = VerifyParams::default();
+    let aux = VerifyParams::from_protocol_config(&ProtocolConfig::get_for_max_version_UNSAFE());
     let s: SimpleSignature = sec1.sign(&foo.signing_digest());
     assert!(s.verify_claims(&foo, addr1, &aux).is_ok());
     assert!(s.verify_claims(&foo, addr2, &aux).is_err());
@@ -485,5 +485,29 @@ fn next_lexicographical_digest() {
     assert_eq!(
         Digest::from(input).next_lexicographical(),
         Digest::from(output)
+    );
+}
+
+/// Validators compute the nonce of a transaction with the SDK's
+/// `GasPayment::nonce` to check key proofs, so its bytes for a given gas coin
+/// must never change. The expected bytes are the Blake2b256 hash of
+/// 0x00 || 0x11 * 32 || 42u64 (little-endian) || 0x20 || 0x22 * 32, the same
+/// value the SDK tests. An SDK bump that changes them fails here.
+#[test]
+fn tx_nonce_of_a_fixed_gas_coin_never_changes() {
+    let gas_payment = iota_sdk_types::GasPayment {
+        objects: vec![ObjectReference::new(
+            ObjectId::new([0x11; 32]),
+            Version::from_u64(42),
+            ObjectDigest::new([0x22; 32]),
+        )],
+        owner: Address::ZERO,
+        price: 1000,
+        budget: 1_000_000,
+    };
+
+    assert_eq!(
+        gas_payment.nonce().map(hex::encode).as_deref(),
+        Some("39d2ed96b7a160ff74b50a57de17a67b61053a9cead0ec25191d7231bcf08cbd"),
     );
 }

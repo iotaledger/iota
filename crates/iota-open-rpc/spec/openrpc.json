@@ -12,7 +12,7 @@
       "name": "Apache-2.0",
       "url": "https://raw.githubusercontent.com/iotaledger/iota/main/LICENSE"
     },
-    "version": "1.34.0-alpha"
+    "version": "1.39.0-alpha"
   },
   "methods": [
     {
@@ -313,7 +313,7 @@
           "name": "Write API"
         }
       ],
-      "description": "Execute the transaction and wait for results if desired. Request types: 1. WaitForEffectsCert: waits for TransactionEffectsCert and then return to    client. This mode is a proxy for transaction finality. 2. WaitForLocalExecution: waits for TransactionEffectsCert and make sure the    node executed the transaction locally before returning the client. The    local execution makes sure this node is aware of this transaction when    client fires subsequent queries. However if the node fails to execute the    transaction locally in a timely manner, a bool type in the response is    set to false to indicated the case. request_type defaults to `WaitForEffectsCert` when omitted.",
+      "description": "Execute the transaction and wait for results if desired. Request types: 1. WaitForEffectsCert: waits for TransactionEffectsCert and then return to client. This mode    is a proxy for transaction finality. 2. WaitForLocalExecution: waits for TransactionEffectsCert and make sure the node executed    the transaction locally before returning the client. The local execution makes sure this    node is aware of this transaction when client fires subsequent queries. However if the    node fails to execute the transaction locally in a timely manner, a bool type in the    response is set to false to indicated the case. request_type defaults to `WaitForEffectsCert` when omitted.",
       "params": [
         {
           "name": "tx_bytes",
@@ -741,7 +741,8 @@
                 }
               ],
               "nextCursor": "1008",
-              "hasNextPage": true
+              "hasNextPage": true,
+              "oldestAvailableCheckpoint": "0"
             }
           }
         }
@@ -1287,31 +1288,35 @@
           "params": [
             {
               "name": "version",
-              "value": 38
+              "value": 42
             }
           ],
           "result": {
             "name": "Result",
             "value": {
               "minSupportedProtocolVersion": "1",
-              "maxSupportedProtocolVersion": "38",
-              "protocolVersion": "38",
+              "maxSupportedProtocolVersion": "42",
+              "protocolVersion": "42",
               "featureFlags": {
                 "accept_passkey_in_multisig": true,
                 "additional_borrow_checks": true,
                 "additional_multisig_checks": true,
                 "adjust_rewards_by_score": true,
+                "allow_dkg_completion_after_timeout": true,
                 "allow_unbounded_system_objects": true,
                 "always_advance_dkg_to_resolution": true,
                 "calculate_validator_scores": true,
                 "check_canonical_module_version_header": true,
                 "check_cyclic_dependencies": true,
+                "check_groth16_pvk_length": true,
                 "congestion_control_gas_price_feedback_mechanism": true,
                 "congestion_control_min_free_execution_slot": true,
                 "congestion_limit_overshoot_in_gas_price_feedback_mechanism": true,
                 "consensus_batched_block_sync": true,
                 "consensus_block_restrictions": true,
+                "consensus_commit_transactions_once_traversed": true,
                 "consensus_commit_transactions_only_for_traversed_headers": true,
+                "consensus_dedup_only_recorded_messages": true,
                 "consensus_distributed_vote_scoring_strategy": true,
                 "consensus_enable_absolute_score_leader_schedule": true,
                 "consensus_enable_sliding_window_leader_schedule": true,
@@ -1325,24 +1330,32 @@
                 "consensus_zstd_compression": true,
                 "convert_type_argument_error": true,
                 "deny_authenticator_packages": true,
-                "deny_rule_governance": false,
-                "deny_rule_governance_on_chain": false,
                 "dependency_linkage_error": true,
-                "deprecate_global_storage_ops_during_deserialization": false,
+                "deprecate_global_storage_ops": true,
                 "disable_invariant_violation_check_in_swap_loc": true,
                 "disallow_new_modules_in_deps_only_packages": true,
                 "disallow_randomness_in_move_authenticator": true,
                 "disallow_self_identifier": true,
+                "disallow_self_identifier_in_transactions": true,
+                "enable_builtin_move_authenticators": true,
+                "enable_claim_account_transaction": true,
                 "enable_group_ops_native_function_msm": true,
                 "enable_move_authentication": true,
                 "enable_move_authentication_for_sponsor": true,
                 "enable_pcool_flow": true,
                 "enable_poseidon": true,
+                "enable_smart_accounts": true,
+                "enable_transaction_dependencies": true,
+                "enable_validator_attestation": true,
                 "enable_vdf": true,
                 "hardened_otw_check": true,
+                "limit_groth16_pvk_inputs": true,
                 "max_ptb_value_size_v2": true,
                 "metadata_in_module_bytes": true,
+                "meter_instantiation_loops": true,
+                "meter_packages_of_attested_transactions": true,
                 "minimize_child_object_mutations": true,
+                "move_authenticator_type_arg_packages_as_inputs": true,
                 "move_native_tx_context": true,
                 "native_charging_v2": true,
                 "no_extraneous_module_bytes": true,
@@ -1356,18 +1369,25 @@
                 "pre_consensus_sponsor_only_move_authentication": false,
                 "protocol_defined_base_fee": true,
                 "publish_package_metadata": true,
+                "refuted_attestation_charges_nobody": true,
                 "reject_immutable_account_creation": true,
                 "reject_immutable_account_objects": true,
+                "reject_partially_signed_mixed_ed25519_multisig": true,
+                "reject_plain_signatures_for_explicit_accounts": true,
                 "relocate_event_module": true,
                 "report_move_authentication_error": true,
                 "rethrow_serialization_type_layout_errors": true,
+                "secp256r1_ecrecover_checks_x_below_p": true,
+                "secp256r1_strict_public_keys": true,
                 "select_committee_from_eligible_validators": true,
                 "select_committee_supporting_next_epoch_version": true,
                 "separate_gas_price_feedback_mechanism_for_randomness": true,
                 "track_non_committee_eligible_validators": true,
+                "type_layout_cache_v2": true,
                 "uncompressed_g1_group_elements": true,
                 "validate_identifier_inputs": true,
                 "validate_input_object_versions": true,
+                "validate_ptb_argument_indices": true,
                 "validator_metadata_verify_v2": true,
                 "variant_nodes": true
               },
@@ -1381,6 +1401,13 @@
                 "address_to_u256_cost_base": {
                   "u64": "52"
                 },
+                "attestation_freshness_window_commits": {
+                  "u64": "12000"
+                },
+                "attestation_max_refuted_units_squared": {
+                  "u64": "100000000"
+                },
+                "attestor_accuracy_tolerance_percentage": null,
                 "auth_context_authenticator_function_info_v1_cost_base": {
                   "u64": "270"
                 },
@@ -1429,14 +1456,21 @@
                 "bcs_per_byte_serialized_cost": {
                   "u64": "2"
                 },
+                "bcs_per_input_abstract_unit_cost": {
+                  "u64": "20"
+                },
                 "binary_address_identifiers": {
                   "u16": "100"
                 },
                 "binary_constant_pool": {
                   "u16": "4000"
                 },
-                "binary_enum_def_instantiations": null,
-                "binary_enum_defs": null,
+                "binary_enum_def_instantiations": {
+                  "u16": "100"
+                },
+                "binary_enum_defs": {
+                  "u16": "200"
+                },
                 "binary_field_handles": {
                   "u16": "500"
                 },
@@ -1503,13 +1537,22 @@
                   "u64": "20"
                 },
                 "checkpoint_summary_version_specific_data": {
-                  "u64": "1"
+                  "u64": "2"
+                },
+                "claim_account_max_computation_units": {
+                  "u64": "5000"
+                },
+                "claim_account_storage_bytes_bound": {
+                  "u64": "2000"
                 },
                 "config_read_setting_impl_cost_base": {
                   "u64": "100"
                 },
                 "config_read_setting_impl_cost_per_byte": {
                   "u64": "40"
+                },
+                "consensus_absent_rounds_min_gap": {
+                  "u64": "60"
                 },
                 "consensus_bad_nodes_stake_threshold": {
                   "u64": "20"
@@ -1538,8 +1581,9 @@
                 "debug_print_stack_trace_base_cost": {
                   "u64": "52"
                 },
-                "deny_rule_removal_grace_round_floor": null,
-                "deny_rule_update_max_entries_per_tx": null,
+                "deny_rule_update_max_entries_per_tx": {
+                  "u64": "1000"
+                },
                 "dynamic_field_add_child_object_cost_base": {
                   "u64": "100"
                 },
@@ -1615,6 +1659,9 @@
                 "ecdsa_k1_ecrecover_sha256_msg_cost_per_byte": {
                   "u64": "2"
                 },
+                "ecdsa_k1_secp256k1_validate_pubkey_cost_base": {
+                  "u64": "176"
+                },
                 "ecdsa_k1_secp256k1_verify_keccak256_cost_base": {
                   "u64": "1470"
                 },
@@ -1651,6 +1698,9 @@
                 "ecdsa_r1_ecrecover_sha256_msg_cost_per_byte": {
                   "u64": "2"
                 },
+                "ecdsa_r1_secp256r1_validate_pubkey_cost_base": {
+                  "u64": "325"
+                },
                 "ecdsa_r1_secp256r1_verify_keccak256_cost_base": {
                   "u64": "4225"
                 },
@@ -1678,6 +1728,9 @@
                 "ecvrf_ecvrf_verify_cost_base": {
                   "u64": "4848"
                 },
+                "ed25519_ed25519_validate_pubkey_cost_base": {
+                  "u64": "170"
+                },
                 "ed25519_ed25519_verify_cost_base": {
                   "u64": "1802"
                 },
@@ -1703,7 +1756,7 @@
                   "u64": "1"
                 },
                 "gas_model_version": {
-                  "u64": "2"
+                  "u64": "3"
                 },
                 "gas_rounding_step": {
                   "u64": "1000"
@@ -1887,7 +1940,7 @@
                   "u32": "512"
                 },
                 "max_auth_gas": {
-                  "u64": "250000"
+                  "u64": "1000000"
                 },
                 "max_back_edges_per_function": {
                   "u64": "10000"
@@ -1941,8 +1994,17 @@
                 "max_generic_instantiation_length": {
                   "u64": "32"
                 },
+                "max_generic_instantiation_type_nodes_per_function": {
+                  "u64": "10000"
+                },
+                "max_generic_instantiation_type_nodes_per_module": {
+                  "u64": "500000"
+                },
                 "max_input_objects": {
                   "u64": "2048"
+                },
+                "max_instantiation_loop_graph_edges": {
+                  "u64": "100000"
                 },
                 "max_jwk_votes_per_validator_per_epoch": null,
                 "max_loop_depth": {
@@ -1959,6 +2021,12 @@
                 },
                 "max_modules_in_publish": {
                   "u32": "64"
+                },
+                "max_move_call_argument_nodes": {
+                  "u64": "2097152"
+                },
+                "max_move_call_argument_nodes_total": {
+                  "u64": "16777216"
                 },
                 "max_move_enum_variants": {
                   "u64": "127"
@@ -2078,10 +2146,13 @@
                   "u64": "4"
                 },
                 "min_validator_joining_stake": {
-                  "u64": "2000000000000000"
+                  "u64": "6000000000000000"
                 },
                 "move_binary_format_version": {
                   "u32": "7"
+                },
+                "multisig_multisig_validate_pubkey_cost_base": {
+                  "u64": "72"
                 },
                 "obj_access_cost_delete_per_byte": {
                   "u64": "40"
@@ -2110,6 +2181,9 @@
                 "object_record_new_uid_cost_base": {
                   "u64": "52"
                 },
+                "object_runtime_max_loaded_child_value_size": {
+                  "u64": "5000000"
+                },
                 "object_runtime_max_num_cached_objects": {
                   "u64": "1000"
                 },
@@ -2128,11 +2202,44 @@
                 "package_publish_cost_per_byte": {
                   "u64": "80"
                 },
+                "pcool_deterministic_validation_horizon_distance": {
+                  "u64": "4"
+                },
                 "poseidon_bn254_cost_base": {
                   "u64": "260"
                 },
                 "poseidon_bn254_cost_per_block": {
                   "u64": "388"
+                },
+                "public_key_to_iota_address_impl_cost_base": {
+                  "u64": "341"
+                },
+                "public_key_verify_builtin_authenticator_signature_impl_cost_base": {
+                  "u64": "500"
+                },
+                "public_key_verify_builtin_authenticator_signature_impl_cost_per_byte": {
+                  "u64": "1"
+                },
+                "public_key_verify_builtin_authenticator_signature_impl_ed25519_cost": {
+                  "u64": "2600"
+                },
+                "public_key_verify_builtin_authenticator_signature_impl_passkey_cost": {
+                  "u64": "5000"
+                },
+                "public_key_verify_builtin_authenticator_signature_impl_secp256k1_cost": {
+                  "u64": "2100"
+                },
+                "public_key_verify_builtin_authenticator_signature_impl_secp256r1_cost": {
+                  "u64": "4900"
+                },
+                "public_key_verify_personal_message_signature_impl_cost_base": {
+                  "u64": "4225"
+                },
+                "public_key_verify_personal_message_signature_impl_msg_cost_per_byte": {
+                  "u64": "2"
+                },
+                "public_key_verify_personal_message_signature_impl_sig_cost_per_byte": {
+                  "u64": "2"
                 },
                 "random_beacon_dkg_timeout_round": {
                   "u32": "3000"
@@ -2153,7 +2260,10 @@
                   "u64": "10000"
                 },
                 "scorer_version": {
-                  "u16": "2"
+                  "u16": "3"
+                },
+                "smart_account_builtin_authenticator_key_proof_message_cost_base": {
+                  "u64": "52"
                 },
                 "storage_gas_price": {
                   "u64": "76"
@@ -2197,6 +2307,9 @@
                 "transfer_transfer_internal_cost_base": {
                   "u64": "52"
                 },
+                "tx_context_chain_identifier_cost_base": {
+                  "u64": "30"
+                },
                 "tx_context_derive_id_cost_base": {
                   "u64": "52"
                 },
@@ -2233,6 +2346,9 @@
                 "tx_context_sponsor_cost_base": {
                   "u64": "30"
                 },
+                "tx_context_tx_nonce_cost_base": {
+                  "u64": "30"
+                },
                 "type_name_get_base_cost": {
                   "u64": "52"
                 },
@@ -2252,7 +2368,7 @@
                   "u64": "7"
                 },
                 "validator_low_stake_threshold": {
-                  "u64": "1500000000000000"
+                  "u64": "5500000000000000"
                 },
                 "validator_target_reward": {
                   "u64": "767000000000000"
@@ -2264,7 +2380,7 @@
                   "u64": "2"
                 },
                 "validator_very_low_stake_threshold": {
-                  "u64": "1000000000000000"
+                  "u64": "5000000000000000"
                 },
                 "vdf_hash_to_input_cost": {
                   "u64": "100"
@@ -2336,7 +2452,7 @@
           "name": "Read API"
         }
       ],
-      "description": "Return the transaction response object.",
+      "description": "Return the transaction response object. The method will throw an error if the node does not have the transaction, or its effects when they are needed for the requested fields, or if the requested transaction or effects can't be converted. A requested field that can't be loaded otherwise, such as events or balance changes, is left out and the reason is added to `errors`. `timestampMs` is left out when the node no longer has the checkpoint's summary. Balance and object changes are derived from the object versions the transaction read, so they can only be returned while the node still keeps those versions; by default, nodes keep past object versions for fewer epochs than transactions.",
       "params": [
         {
           "name": "digest",
@@ -2741,7 +2857,7 @@
           "name": "Read API"
         }
       ],
-      "description": "Returns an ordered list of transaction responses The method will throw an error if the input contains any duplicate or the input size exceeds QUERY_MAX_RESULT_LIMIT",
+      "description": "Returns an ordered list of transaction responses The method will throw an error if the input contains any duplicate or the input size exceeds QUERY_MAX_RESULT_LIMIT. On a fullnode, the list has one response per digest, in the order of the input, and data missing for one transaction does not fail the request: if the node does not have a transaction or its effects, or a requested field such as events or balance changes can't be loaded or converted, the response for that digest leaves out the affected fields and the reason is added to its `errors`. Balance and object changes are derived from the object versions the transaction read, so they can only be returned while the node still keeps those versions; by default, nodes keep past object versions for fewer epochs than transactions.",
       "params": [
         {
           "name": "digests",
@@ -3491,7 +3607,7 @@
           "name": "cursor",
           "description": "optional paging cursor",
           "schema": {
-            "$ref": "#/components/schemas/ObjectID"
+            "$ref": "#/components/schemas/OwnedObjectCursor"
           }
         },
         {
@@ -3505,10 +3621,10 @@
         }
       ],
       "result": {
-        "name": "Page<Coin,ObjectIdSchema>",
+        "name": "Page<Coin,OwnedObjectCursor>",
         "required": true,
         "schema": {
-          "$ref": "#/components/schemas/Page_for_Coin_and_ObjectID"
+          "$ref": "#/components/schemas/Page_for_Coin_and_OwnedObjectCursor"
         }
       },
       "examples": [
@@ -3766,7 +3882,7 @@
           "name": "cursor",
           "description": "optional paging cursor",
           "schema": {
-            "$ref": "#/components/schemas/ObjectID"
+            "$ref": "#/components/schemas/OwnedObjectCursor"
           }
         },
         {
@@ -3780,10 +3896,10 @@
         }
       ],
       "result": {
-        "name": "Page<Coin,ObjectIdSchema>",
+        "name": "Page<Coin,OwnedObjectCursor>",
         "required": true,
         "schema": {
-          "$ref": "#/components/schemas/Page_for_Coin_and_ObjectID"
+          "$ref": "#/components/schemas/Page_for_Coin_and_OwnedObjectCursor"
         }
       },
       "examples": [
@@ -4271,7 +4387,8 @@
             "value": "some_system_state"
           }
         }
-      ]
+      ],
+      "deprecated": true
     },
     {
       "name": "iotax_getLatestIotaSystemStateV2",
@@ -4331,7 +4448,7 @@
           "name": "Extended API"
         }
       ],
-      "description": "Return the list of objects owned by an address. Note that if the address owns more than `QUERY_MAX_RESULT_LIMIT` objects, the pagination is not accurate, because previous page may have been updated when the next page is fetched. Please use iotax_queryObjects if this is a concern.",
+      "description": "Return the list of objects owned by an address. Note that if the address owns more than `QUERY_MAX_RESULT_LIMIT` objects, the pagination is not accurate, because previous page may have been updated when the next page is fetched. Please use iotax_queryObjects if this is a concern.\n\nA full node reads a limited number of objects per page, so a page can hold fewer objects than `limit`, even none, while `hasNextPage` is true: keep fetching pages until `hasNextPage` is false. A full node also refuses filters with more than 10 nested levels or more than 64 filters, counting each object ID of `ObjectIds`.",
       "params": [
         {
           "name": "address",
@@ -4352,7 +4469,7 @@
           "name": "cursor",
           "description": "An optional paging cursor. If provided, the query will start from the next item after the specified cursor. Default to start from the first item if not specified.",
           "schema": {
-            "$ref": "#/components/schemas/ObjectID"
+            "$ref": "#/components/schemas/OwnedObjectCursor"
           }
         },
         {
@@ -4366,10 +4483,10 @@
         }
       ],
       "result": {
-        "name": "Page<IotaObjectResponse,ObjectIdSchema>",
+        "name": "Page<IotaObjectResponse,OwnedObjectCursor>",
         "required": true,
         "schema": {
-          "$ref": "#/components/schemas/Page_for_IotaObjectResponse_and_ObjectID"
+          "$ref": "#/components/schemas/Page_for_IotaObjectResponse_and_OwnedObjectCursor"
         }
       },
       "examples": [
@@ -4510,6 +4627,48 @@
           }
         }
       ]
+    },
+    {
+      "name": "iotax_getSmartAccounts",
+      "tags": [
+        {
+          "name": "Extended API"
+        }
+      ],
+      "description": "Return the ids of the `SmartAccount` objects that have the public key with the given `key_id` attached.",
+      "params": [
+        {
+          "name": "key_id",
+          "description": "The hash of the public key: blake2b256(scheme flag || raw public key bytes).",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/Base58"
+          }
+        },
+        {
+          "name": "cursor",
+          "description": "An optional paging cursor. If provided, the query will start from the next item after the specified cursor. Default to start from the first item if not specified.",
+          "schema": {
+            "$ref": "#/components/schemas/ObjectID"
+          }
+        },
+        {
+          "name": "limit",
+          "description": "Maximum item returned per page, default to [QUERY_MAX_RESULT_LIMIT] if not specified.",
+          "schema": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0.0
+          }
+        }
+      ],
+      "result": {
+        "name": "Page<ObjectIdSchema,ObjectIdSchema>",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/Page_for_ObjectID_and_ObjectID"
+        }
+      }
     },
     {
       "name": "iotax_getStakes",
@@ -4839,7 +4998,7 @@
         {
           "name": "cursor",
           "schema": {
-            "$ref": "#/components/schemas/ObjectID"
+            "$ref": "#/components/schemas/OwnedObjectCursor"
           }
         },
         {
@@ -4858,10 +5017,10 @@
         }
       ],
       "result": {
-        "name": "Page<IotaObjectResponse,ObjectIdSchema>",
+        "name": "Page<IotaObjectResponse,OwnedObjectCursor>",
         "required": true,
         "schema": {
-          "$ref": "#/components/schemas/Page_for_IotaObjectResponse_and_ObjectID"
+          "$ref": "#/components/schemas/Page_for_IotaObjectResponse_and_OwnedObjectCursor"
         }
       }
     },
@@ -5053,7 +5212,8 @@
                 "txDigest": "2HyYwpsD5YiiN96i7BBoAyJfTwSvK8MTh42F5777a4ZD",
                 "eventSeq": "1"
               },
-              "hasNextPage": false
+              "hasNextPage": false,
+              "oldestAvailableCheckpoint": "0"
             }
           }
         }
@@ -5151,74 +5311,12 @@
                 }
               ],
               "nextCursor": "EBzDydzw7LpM9r3UFh8JTDQcXt2U4bvW8ZD1qTrPZyqo",
-              "hasNextPage": false
+              "hasNextPage": false,
+              "oldestAvailableCheckpoint": "0"
             }
           }
         }
       ]
-    },
-    {
-      "name": "iotax_subscribeEvent",
-      "tags": [
-        {
-          "name": "Extended API"
-        },
-        {
-          "name": "Websocket"
-        },
-        {
-          "name": "PubSub"
-        }
-      ],
-      "description": "Subscribe to a stream of IOTA event",
-      "params": [
-        {
-          "name": "filter",
-          "description": "The filter criteria of the event stream. See [Event filter](https://docs.iota.org/developer/iota-101/using-events#applying-event-filters) documentation for examples.",
-          "required": true,
-          "schema": {
-            "$ref": "#/components/schemas/EventFilter"
-          }
-        }
-      ],
-      "result": {
-        "name": "IotaEvent",
-        "required": true,
-        "schema": {
-          "$ref": "#/components/schemas/Event"
-        }
-      }
-    },
-    {
-      "name": "iotax_subscribeTransaction",
-      "tags": [
-        {
-          "name": "Extended API"
-        },
-        {
-          "name": "Websocket"
-        },
-        {
-          "name": "PubSub"
-        }
-      ],
-      "description": "Subscribe to a stream of IOTA transaction effects",
-      "params": [
-        {
-          "name": "filter",
-          "required": true,
-          "schema": {
-            "$ref": "#/components/schemas/TransactionFilter"
-          }
-        }
-      ],
-      "result": {
-        "name": "IotaTransactionBlockEffects",
-        "required": true,
-        "schema": {
-          "$ref": "#/components/schemas/TransactionBlockEffects"
-        }
-      }
     },
     {
       "name": "unsafe_batchTransaction",
@@ -5511,7 +5609,7 @@
           "name": "Transaction Builder API"
         }
       ],
-      "description": "Send all IOTA coins to one recipient. This is for IOTA coin only and does not require a separate gas coin object. Specifically, what pay_all_iota does are: 1. accumulate all IOTA from input coins and deposit all IOTA to the first    input coin 2. transfer the updated first coin to the recipient and also use this first    coin as gas coin object. 3. the balance of the first input coin after tx is sum(input_coins) -    actual_gas_cost. 4. all other input coins other than the first are deleted.",
+      "description": "Send all IOTA coins to one recipient. This is for IOTA coin only and does not require a separate gas coin object. Specifically, what pay_all_iota does are: 1. accumulate all IOTA from input coins and deposit all IOTA to the first input coin 2. transfer the updated first coin to the recipient and also use this first coin as gas coin    object. 3. the balance of the first input coin after tx is sum(input_coins) - actual_gas_cost. 4. all other input coins other than the first are deleted.",
       "params": [
         {
           "name": "signer",
@@ -5564,7 +5662,7 @@
           "name": "Transaction Builder API"
         }
       ],
-      "description": "Send IOTA coins to a list of addresses, following a list of amounts. This is for IOTA coin only and does not require a separate gas coin object. Specifically, what pay_iota does are: 1. debit each input_coin to create new coin following the order of amounts and assign it to the corresponding recipient. 2. accumulate all residual IOTA from input coins left and deposit all IOTA    to the first input coin, then use the first input coin as the gas coin object. 3. the balance of the first input coin after tx is sum(input_coins) -    sum(amounts) - actual_gas_cost 4. all other input coints other than the first one are deleted.",
+      "description": "Send IOTA coins to a list of addresses, following a list of amounts. This is for IOTA coin only and does not require a separate gas coin object. Specifically, what pay_iota does are: 1. debit each input_coin to create new coin following the order of amounts and assign it to the corresponding recipient. 2. accumulate all residual IOTA from input coins left and deposit all IOTA to the first input coin, then use the first input coin as the gas coin object. 3. the balance of the first input coin after tx is sum(input_coins) - sum(amounts) -    actual_gas_cost 4. all other input coints other than the first one are deleted.",
       "params": [
         {
           "name": "signer",
@@ -7634,6 +7732,42 @@
           }
         ]
       },
+      "IotaAccountClaimKind": {
+        "description": "The type of account created by an `IotaClaimAccountTransaction`.",
+        "oneOf": [
+          {
+            "description": "Parameters the claimed `SmartAccount` was created with.",
+            "type": "object",
+            "required": [
+              "public_key_raw_bytes",
+              "public_key_scheme",
+              "type"
+            ],
+            "properties": {
+              "public_key_raw_bytes": {
+                "description": "Raw public key bytes of the claimed address, without the scheme flag prefix. For MultiSig this is a BCS-encoded multisig public key.",
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/Base64"
+                  }
+                ]
+              },
+              "public_key_scheme": {
+                "description": "Signature scheme flag of the public key of the claimed address (0=Ed25519, 1=Secp256k1, 2=Secp256r1, 3=MultiSig, 6=Passkey).",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0.0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "smartAccount"
+                ]
+              }
+            }
+          }
+        ]
+      },
       "IotaArgument": {
         "description": "An argument to a transaction in a programmable transaction block",
         "oneOf": [
@@ -7824,6 +7958,25 @@
                   {
                     "type": "null"
                   }
+                ]
+              }
+            }
+          },
+          {
+            "description": "The transaction this transaction depends on: it executes after that transaction, and fails if that transaction failed. Not usable by a command.",
+            "type": "object",
+            "required": [
+              "digest",
+              "type"
+            ],
+            "properties": {
+              "digest": {
+                "$ref": "#/components/schemas/Base58"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "transactionDependency"
                 ]
               }
             }
@@ -9398,7 +9551,7 @@
         ]
       },
       "IotaTransactionKind": {
-        "description": "Represents the type of a transaction. All transactions except `ProgrammableTransaction` are considered system transactions.",
+        "description": "Represents the type of a transaction. All transactions except `ProgrammableTransaction` and `ClaimAccount` are considered system transactions.",
         "oneOf": [
           {
             "type": "string",
@@ -9408,7 +9561,8 @@
               "ConsensusCommitPrologueV1",
               "RandomnessStateUpdate",
               "EndOfEpochTransaction",
-              "TransactionDenyRulesUpdate"
+              "TransactionDenyRulesUpdate",
+              "ClaimAccount"
             ]
           },
           {
@@ -10644,6 +10798,10 @@
           "ByValue"
         ]
       },
+      "OwnedObjectCursor": {
+        "description": "An opaque paging cursor. Pass back the `nextCursor` a page returned to read the page after it; its contents are not part of the API.",
+        "type": "string"
+      },
       "OwnedObjectRef": {
         "type": "object",
         "required": [
@@ -10745,10 +10903,17 @@
               "string",
               "null"
             ]
+          },
+          "oldestAvailableCheckpoint": {
+            "description": "The oldest checkpoint this response can contain data from.\n\nAnything before it has been pruned and may be missing from the response.\n\nAbsent for methods that do not return historical data, and for servers that do not report it.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
-      "Page_for_Coin_and_ObjectID": {
+      "Page_for_Coin_and_OwnedObjectCursor": {
         "description": "`next_cursor` points to the last item in the page; Reading with `next_cursor` will start from the next item after `next_cursor` if `next_cursor` is `Some`, otherwise it will start from the first item.",
         "type": "object",
         "required": [
@@ -10768,11 +10933,18 @@
           "nextCursor": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/ObjectID"
+                "$ref": "#/components/schemas/OwnedObjectCursor"
               },
               {
                 "type": "null"
               }
+            ]
+          },
+          "oldestAvailableCheckpoint": {
+            "description": "The oldest checkpoint this response can contain data from.\n\nAnything before it has been pruned and may be missing from the response.\n\nAbsent for methods that do not return historical data, and for servers that do not report it.",
+            "type": [
+              "string",
+              "null"
             ]
           }
         }
@@ -10803,6 +10975,13 @@
                 "type": "null"
               }
             ]
+          },
+          "oldestAvailableCheckpoint": {
+            "description": "The oldest checkpoint this response can contain data from.\n\nAnything before it has been pruned and may be missing from the response.\n\nAbsent for methods that do not return historical data, and for servers that do not report it.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -10828,6 +11007,13 @@
               "string",
               "null"
             ]
+          },
+          "oldestAvailableCheckpoint": {
+            "description": "The oldest checkpoint this response can contain data from.\n\nAnything before it has been pruned and may be missing from the response.\n\nAbsent for methods that do not return historical data, and for servers that do not report it.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -10849,6 +11035,13 @@
             "type": "boolean"
           },
           "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "oldestAvailableCheckpoint": {
+            "description": "The oldest checkpoint this response can contain data from.\n\nAnything before it has been pruned and may be missing from the response.\n\nAbsent for methods that do not return historical data, and for servers that do not report it.",
             "type": [
               "string",
               "null"
@@ -10882,10 +11075,17 @@
                 "type": "null"
               }
             ]
+          },
+          "oldestAvailableCheckpoint": {
+            "description": "The oldest checkpoint this response can contain data from.\n\nAnything before it has been pruned and may be missing from the response.\n\nAbsent for methods that do not return historical data, and for servers that do not report it.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
-      "Page_for_IotaObjectResponse_and_ObjectID": {
+      "Page_for_IotaObjectResponse_and_OwnedObjectCursor": {
         "description": "`next_cursor` points to the last item in the page; Reading with `next_cursor` will start from the next item after `next_cursor` if `next_cursor` is `Some`, otherwise it will start from the first item.",
         "type": "object",
         "required": [
@@ -10905,11 +11105,54 @@
           "nextCursor": {
             "anyOf": [
               {
+                "$ref": "#/components/schemas/OwnedObjectCursor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "oldestAvailableCheckpoint": {
+            "description": "The oldest checkpoint this response can contain data from.\n\nAnything before it has been pruned and may be missing from the response.\n\nAbsent for methods that do not return historical data, and for servers that do not report it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "Page_for_ObjectID_and_ObjectID": {
+        "description": "`next_cursor` points to the last item in the page; Reading with `next_cursor` will start from the next item after `next_cursor` if `next_cursor` is `Some`, otherwise it will start from the first item.",
+        "type": "object",
+        "required": [
+          "data",
+          "hasNextPage"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ObjectID"
+            }
+          },
+          "hasNextPage": {
+            "type": "boolean"
+          },
+          "nextCursor": {
+            "anyOf": [
+              {
                 "$ref": "#/components/schemas/ObjectID"
               },
               {
                 "type": "null"
               }
+            ]
+          },
+          "oldestAvailableCheckpoint": {
+            "description": "The oldest checkpoint this response can contain data from.\n\nAnything before it has been pruned and may be missing from the response.\n\nAbsent for methods that do not return historical data, and for servers that do not report it.",
+            "type": [
+              "string",
+              "null"
             ]
           }
         }
@@ -10939,6 +11182,13 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "oldestAvailableCheckpoint": {
+            "description": "The oldest checkpoint this response can contain data from.\n\nAnything before it has been pruned and may be missing from the response.\n\nAbsent for methods that do not return historical data, and for servers that do not report it.",
+            "type": [
+              "string",
+              "null"
             ]
           }
         }
@@ -11829,6 +12079,30 @@
                 }
               }
             }
+          },
+          {
+            "description": "A transaction that claims an on-chain account object",
+            "type": "object",
+            "required": [
+              "account_kind",
+              "kind"
+            ],
+            "properties": {
+              "account_kind": {
+                "description": "The type of account created by the claim.",
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/IotaAccountClaimKind"
+                  }
+                ]
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "ClaimAccount"
+                ]
+              }
+            }
           }
         ]
       },
@@ -11874,6 +12148,7 @@
             ]
           },
           "errors": {
+            "description": "Why a requested field could not be filled. In a batch read, an unknown digest carries its not-found error here.",
             "type": "array",
             "items": {
               "type": "string"
@@ -12000,183 +12275,6 @@
             ]
           }
         }
-      },
-      "TransactionFilter": {
-        "oneOf": [
-          {
-            "description": "Query by checkpoint.",
-            "type": "object",
-            "required": [
-              "Checkpoint"
-            ],
-            "properties": {
-              "Checkpoint": {
-                "type": "string"
-              }
-            },
-            "additionalProperties": false
-          },
-          {
-            "description": "Query by move function.",
-            "type": "object",
-            "required": [
-              "MoveFunction"
-            ],
-            "properties": {
-              "MoveFunction": {
-                "type": "object",
-                "required": [
-                  "package"
-                ],
-                "properties": {
-                  "function": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "module": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "package": {
-                    "$ref": "#/components/schemas/ObjectID"
-                  }
-                }
-              }
-            },
-            "additionalProperties": false
-          },
-          {
-            "description": "Query by input object.",
-            "type": "object",
-            "required": [
-              "InputObject"
-            ],
-            "properties": {
-              "InputObject": {
-                "$ref": "#/components/schemas/ObjectID"
-              }
-            },
-            "additionalProperties": false
-          },
-          {
-            "description": "Query by changed object, including created, mutated and unwrapped objects.",
-            "type": "object",
-            "required": [
-              "ChangedObject"
-            ],
-            "properties": {
-              "ChangedObject": {
-                "$ref": "#/components/schemas/ObjectID"
-              }
-            },
-            "additionalProperties": false
-          },
-          {
-            "description": "Query by sender address.",
-            "type": "object",
-            "required": [
-              "FromAddress"
-            ],
-            "properties": {
-              "FromAddress": {
-                "$ref": "#/components/schemas/Address"
-              }
-            },
-            "additionalProperties": false
-          },
-          {
-            "description": "Query by recipient address.",
-            "type": "object",
-            "required": [
-              "ToAddress"
-            ],
-            "properties": {
-              "ToAddress": {
-                "$ref": "#/components/schemas/Address"
-              }
-            },
-            "additionalProperties": false
-          },
-          {
-            "description": "Query by sender and recipient address.",
-            "type": "object",
-            "required": [
-              "FromAndToAddress"
-            ],
-            "properties": {
-              "FromAndToAddress": {
-                "type": "object",
-                "required": [
-                  "from",
-                  "to"
-                ],
-                "properties": {
-                  "from": {
-                    "$ref": "#/components/schemas/Address"
-                  },
-                  "to": {
-                    "$ref": "#/components/schemas/Address"
-                  }
-                }
-              }
-            },
-            "additionalProperties": false
-          },
-          {
-            "description": "Query txs that have a given address as sender or recipient.",
-            "type": "object",
-            "required": [
-              "FromOrToAddress"
-            ],
-            "properties": {
-              "FromOrToAddress": {
-                "type": "object",
-                "required": [
-                  "addr"
-                ],
-                "properties": {
-                  "addr": {
-                    "$ref": "#/components/schemas/Address"
-                  }
-                }
-              }
-            },
-            "additionalProperties": false
-          },
-          {
-            "description": "Query by transaction kind",
-            "type": "object",
-            "required": [
-              "TransactionKind"
-            ],
-            "properties": {
-              "TransactionKind": {
-                "$ref": "#/components/schemas/IotaTransactionKind"
-              }
-            },
-            "additionalProperties": false
-          },
-          {
-            "description": "Query transactions of any given kind in the input.",
-            "type": "object",
-            "required": [
-              "TransactionKindIn"
-            ],
-            "properties": {
-              "TransactionKindIn": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/components/schemas/IotaTransactionKind"
-                }
-              }
-            },
-            "additionalProperties": false
-          }
-        ]
       },
       "TransactionFilterV2": {
         "oneOf": [

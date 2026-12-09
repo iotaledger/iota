@@ -28,7 +28,7 @@ use crate::{
     context::Context,
     encoder::{ShardEncoder, create_encoder_for_committee},
     error::{ConsensusError, ConsensusResult},
-    transaction_ref::{GenericTransactionRef, TransactionRef},
+    transaction_ref::TransactionRef,
 };
 
 /// Round number of a block.
@@ -65,12 +65,12 @@ pub(crate) const fn uleb128_len(mut value: usize) -> usize {
 ///
 /// `BlockHeaderV2` is the largest header variant; its size is dominated by two
 /// committee-sized vectors. Layout:
-/// - 55 fixed bytes: `epoch` (8) + `round` (4) + `author` (1) + `timestamp_ms`
-///   (8) + overlap indices (1 + 1) + `transactions_commitment` (32).
-/// - `references`: at most `3 * committee_size` [`BlockRef`]s (37 bytes each)
-///   plus the sequence-length prefix.
-/// - `commit_votes`: at most `committee_size` `CommitVote`s (36 bytes each:
-///   index (4) + digest (32)) plus the sequence-length prefix.
+/// - 55 fixed bytes: `epoch` (8) + `round` (4) + `author` (1) + `timestamp_ms` (8) + overlap
+///   indices (1 + 1) + `transactions_commitment` (32).
+/// - `references`: at most `3 * committee_size` [`BlockRef`]s (37 bytes each) plus the
+///   sequence-length prefix.
+/// - `commit_votes`: at most `committee_size` `CommitVote`s (36 bytes each: index (4) + digest
+///   (32)) plus the sequence-length prefix.
 /// - 34 bytes for `Option<StrongVote>`: `Some` tag (1) + `leader_authority` (1)
 ///   + `AuthoritySet` bitmask (32).
 ///
@@ -193,8 +193,8 @@ pub struct BlockHeaderV1 {
     // references is a compressed vector that contains both the ancestors and acknowledgments
     // layout: |ancestors|overlap_without_ref0|acknowledgments|ref0?|
     references: Vec<BlockRef>,
-    overlap_start_index: u8, // bounded by committee size <=256
-    overlap_end_index: u8,   // bounded by committee size <=256
+    overlap_start_index: u8, // bounded by committee size <= 255
+    overlap_end_index: u8,   // bounded by committee size <= 255
     transactions_commitment: TransactionsCommitment,
     commit_votes: Vec<CommitVote>,
 }
@@ -356,24 +356,6 @@ impl BlockHeaderV2 {
             transactions_commitment,
             commit_votes,
             strong_vote,
-        }
-    }
-
-    // Will be used when genesis block construction is gated on
-    // consensus_starfish_speed.
-    #[expect(dead_code)]
-    fn genesis_block_header(context: &Context, author: AuthorityIndex) -> Self {
-        Self {
-            epoch: context.committee.epoch(),
-            round: GENESIS_ROUND,
-            author,
-            timestamp_ms: context.epoch_start_timestamp_ms,
-            references: vec![],
-            overlap_start_index: 0,
-            overlap_end_index: 0,
-            commit_votes: vec![],
-            transactions_commitment: TransactionsCommitment::default(),
-            strong_vote: None,
         }
     }
 }
@@ -854,7 +836,7 @@ impl ShardWithProofAPI for ShardWithProofV2 {
 
 pub(crate) struct VerifiedOwnShard {
     pub(crate) serialized_shard: Bytes,
-    pub(crate) gen_transaction_ref: GenericTransactionRef,
+    pub(crate) transaction_ref: TransactionRef,
 }
 
 impl TransactionsCommitment {
@@ -1563,19 +1545,6 @@ pub enum TestBlockHeaderVersion {
     V2,
 }
 
-impl TestBlockHeaderVersion {
-    /// The version `Core` proposes under this context's
-    /// `consensus_starfish_speed` setting.
-    #[cfg(test)]
-    pub(crate) fn from_context(context: &Context) -> Self {
-        if context.protocol_config.consensus_starfish_speed() {
-            Self::V2
-        } else {
-            Self::V1
-        }
-    }
-}
-
 /// This struct is public for testing in other crates.
 #[derive(Clone)]
 pub struct TestBlockHeader {
@@ -1629,7 +1598,7 @@ impl TestBlockHeader {
     /// Commits to `txs` the way a proposer does, so the commitment can be
     /// checked against the transactions.
     #[cfg(test)]
-    fn with_transactions(
+    pub(crate) fn with_transactions(
         round: Round,
         author: u8,
         txs: Vec<Transaction>,
@@ -1722,13 +1691,14 @@ impl TestBlockHeader {
     }
 
     pub fn build(self) -> BlockHeader {
+        let num_ancestors = self.ancestors.len();
         match self.version {
             TestBlockHeaderVersion::V1 => {
                 assert!(
                     self.strong_vote.is_none(),
                     "a V1 header cannot carry a strong vote"
                 );
-                BlockHeader::V1(BlockHeaderV1::new(
+                let mut header = BlockHeaderV1::new(
                     self.epoch,
                     self.round,
                     self.author,
@@ -1737,21 +1707,42 @@ impl TestBlockHeader {
                     self.acknowledgments,
                     self.commit_votes,
                     self.transactions_commitment,
-                ))
+                );
+                sort_acknowledgments_only(&mut header.references, num_ancestors);
+                BlockHeader::V1(header)
             }
-            TestBlockHeaderVersion::V2 => BlockHeader::V2(BlockHeaderV2::new(
-                self.epoch,
-                self.round,
-                self.author,
-                self.timestamp_ms,
-                self.ancestors,
-                self.acknowledgments,
-                self.commit_votes,
-                self.transactions_commitment,
-                self.strong_vote,
-            )),
+            TestBlockHeaderVersion::V2 => {
+                let mut header = BlockHeaderV2::new(
+                    self.epoch,
+                    self.round,
+                    self.author,
+                    self.timestamp_ms,
+                    self.ancestors,
+                    self.acknowledgments,
+                    self.commit_votes,
+                    self.transactions_commitment,
+                    self.strong_vote,
+                );
+                sort_acknowledgments_only(&mut header.references, num_ancestors);
+                BlockHeader::V2(header)
+            }
         }
     }
+}
+
+/// Sorts the references that are only acknowledgments, which
+/// `BlockHeader::compress_references` leaves in hash order when there are
+/// ancestors, so that the same test header always gets the same digest.
+fn sort_acknowledgments_only(references: &mut [BlockRef], num_ancestors: usize) {
+    if num_ancestors == 0 {
+        return;
+    }
+    let mut end = references.len();
+    // A first ancestor that is also acknowledged is repeated at the end.
+    if num_ancestors < end && references.first() == references.last() {
+        end -= 1;
+    }
+    references[num_ancestors..end].sort_unstable();
 }
 
 // TODO: add basic verification for BlockRef and BlockDigest.

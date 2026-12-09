@@ -19,8 +19,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     constants::validate_max_message_size,
     error::RpcError,
-    merge::Merge,
+    metrics::{RequestMetrics, ResponseItemKind},
     types::{GrpcReader, OwnedObjectCursor},
+    utils::shorten_parse_error,
     validation::{
         decode_page_token, encode_page_token, page_token_mismatch, require_address,
         validate_page_size, validate_read_mask,
@@ -37,9 +38,11 @@ struct PageToken {
     cursor: OwnedObjectCursor,
 }
 
-#[tracing::instrument(skip(reader))]
+#[tracing::instrument(skip(reader, metrics))]
 pub(crate) fn list_owned_objects(
     reader: Arc<GrpcReader>,
+    max_json_move_value_size: usize,
+    metrics: &RequestMetrics,
     ListOwnedObjectsRequest {
         owner,
         page_size,
@@ -50,6 +53,7 @@ pub(crate) fn list_owned_objects(
         ..
     }: ListOwnedObjectsRequest,
 ) -> Result<ListOwnedObjectsResponse, RpcError> {
+    metrics.record_requested_max_message_size(max_message_size_bytes);
     let owner_address = require_address(&owner, "owner")?;
 
     let read_mask = validate_read_mask::<Object>(read_mask, LIST_OWNED_OBJECTS_READ_MASK)?;
@@ -60,13 +64,13 @@ pub(crate) fn list_owned_objects(
         .map(|t| {
             iota_types::parse_iota_struct_tag(t).map_err(|e| {
                 FieldViolation::new("object_type")
-                    .with_description(format!("invalid object_type: {e}"))
+                    .with_description(format!("invalid object_type: {}", shorten_parse_error(e)))
                     .with_reason(ErrorReason::FieldInvalid)
             })
         })
         .transpose()?;
 
-    let page_size = validate_page_size(page_size, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
+    let page_size = validate_page_size(page_size, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE)?;
     let max_message_size = validate_max_message_size(max_message_size_bytes)?;
 
     let page_token: Option<PageToken> = decode_page_token(&page_token)?;
@@ -104,10 +108,12 @@ pub(crate) fn list_owned_objects(
             Err(e) => Err(RpcError::from(e))?,
         };
 
-        let merged = Object::merge_from(object, &read_mask)
-            .map_err(|e| e.with_context("failed to merge object"))?;
+        let merged =
+            crate::merge::merge_object(object, &reader, max_json_move_value_size, &read_mask)
+                .map_err(|e| e.with_context("failed to merge object"))?;
 
         let item_size = merged.encoded_len();
+        metrics.record_response_item(ResponseItemKind::OwnedObject, item_size);
 
         if !objects.is_empty() && size_bytes + item_size > max_message_size {
             let response = ListOwnedObjectsResponse::default()

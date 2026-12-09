@@ -15,17 +15,14 @@
 //! The code contains terminology that may be confusing for the uninitiated,
 //! like `Module ID`, `Package ID`, `Storage ID` and `Runtime ID`. For avoidance
 //! of doubt these concepts are defined like so:
-//! - `Package ID` is the [ObjectId] representing the address by which the given
-//!   package may be found in storage.
-//! - `Runtime ID` will always mean the `Package ID`/`Storage ID` of the
-//!   initially published package. For a non upgradeable package this will
-//!   always be equal to `Storage ID`. For an upgradeable package, it will be
-//!   the `Storage ID` of the package's first deployed version.
-//! - `Storage ID` is the `Package ID`, and it is mostly used in to highlight
-//!   that we are talking about the current `Package ID` and not the `Runtime
-//!   ID`
-//! - `Module ID` is the the type
-//!   [ModuleID](move_core_types::language_storage::ModuleId).
+//! - `Package ID` is the [ObjectId] representing the address by which the given package may be
+//!   found in storage.
+//! - `Runtime ID` will always mean the `Package ID`/`Storage ID` of the initially published
+//!   package. For a non upgradeable package this will always be equal to `Storage ID`. For an
+//!   upgradeable package, it will be the `Storage ID` of the package's first deployed version.
+//! - `Storage ID` is the `Package ID`, and it is mostly used in to highlight that we are talking
+//!   about the current `Package ID` and not the `Runtime ID`
+//! - `Module ID` is the the type [ModuleID](move_core_types::language_storage::ModuleId).
 //!
 //! Some of these are redundant and have overlapping meaning, so whenever
 //! reasonable/necessary the possible naming will be listed. From all of these
@@ -41,7 +38,11 @@ use std::{
 
 use derive_more::Display;
 use iota_protocol_config::ProtocolConfig;
-use iota_sdk_move_types::iota_framework::vec_map::{Entry, VecMap};
+use iota_sdk_move_types::iota_framework::{
+    object::{ID, UID},
+    package::UpgradeTicket,
+    vec_map::{Entry, VecMap},
+};
 use iota_sdk_types::{
     Identifier, MovePackage, ObjectId, PackageUpgradeError, StructTag, TypeOrigin, TypeTag,
     UpgradeInfo, Version,
@@ -59,7 +60,6 @@ use serde_with::{Bytes, serde_as};
 use crate::{
     Address,
     error::{ExecutionError, ExecutionErrorKind, IotaError, IotaResult},
-    id::{ID, UID},
     iota_sdk_types_conversions::identifier_core_to_sdk,
     iota_serde::TypeName,
 };
@@ -138,15 +138,6 @@ pub struct UpgradeCap {
     pub package: ID,
     pub version: u64,
     pub policy: u8,
-}
-
-/// Rust representation of `iota::package::UpgradeTicket`.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct UpgradeTicket {
-    pub cap: ID,
-    pub package: ID,
-    pub policy: u8,
-    pub digest: Vec<u8>,
 }
 
 /// Rust representation of `iota::package::UpgradeReceipt`.
@@ -849,7 +840,10 @@ fn build_upgraded_type_origin_table(
 /// Derived from the network's [`ProtocolConfig`], it lets those routines depend
 /// on a small, explicit set of protocol-gated flags rather than the full
 /// [`ProtocolConfig`].
-#[derive(Debug, Clone, Copy, Default)]
+///
+/// The [`Default`] value is meant for builds whose target network is unknown:
+/// it allows view functions, which every public network has enabled.
+#[derive(Debug, Clone, Copy)]
 pub struct ProtocolBuildConfig {
     /// Build the module metadata with view function information and enable the
     /// verifier to check the correctness of the view function attribute.
@@ -864,6 +858,16 @@ pub struct ProtocolBuildConfig {
     /// `max_move_package_size`, while `None` next to an unknown user bound
     /// means the real limit is unknown too.
     pub max_move_system_package_size: Option<u64>,
+}
+
+impl Default for ProtocolBuildConfig {
+    fn default() -> Self {
+        Self {
+            allow_view_function: true,
+            max_move_package_size: None,
+            max_move_system_package_size: None,
+        }
+    }
 }
 
 impl ProtocolBuildConfig {

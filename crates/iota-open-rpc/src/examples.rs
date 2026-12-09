@@ -13,33 +13,33 @@ use iota_json_rpc_types::{
     IotaMoveAbility, IotaMoveAbilitySet, IotaMoveNormalizedFunction, IotaMoveNormalizedModule,
     IotaMoveNormalizedStruct, IotaMoveNormalizedType, IotaMoveVisibility, IotaObjectData,
     IotaObjectDataFilter, IotaObjectDataOptions, IotaObjectResponse, IotaObjectResponseQuery,
-    IotaParsedData, IotaPastObjectResponse, IotaTransactionBlock, IotaTransactionBlockData,
-    IotaTransactionBlockEffects, IotaTransactionBlockEffectsV1, IotaTransactionBlockEvents,
-    IotaTransactionBlockResponse, IotaTransactionBlockResponseOptions,
+    IotaParsedData, IotaPastObjectResponse, IotaSupply, IotaTransactionBlock,
+    IotaTransactionBlockData, IotaTransactionBlockEffects, IotaTransactionBlockEffectsV1,
+    IotaTransactionBlockEvents, IotaTransactionBlockResponse, IotaTransactionBlockResponseOptions,
     IotaTransactionBlockResponseQuery, IotaTypeTag, MoveCallParams, MoveFunctionArgType,
     ObjectChange,
     ObjectValueKind::{ByImmutableReference, ByMutableReference, ByValue},
-    ObjectsPage, OwnedObjectRef, ProtocolConfigResponse, PtbInput, RPCTransactionRequestParams,
-    Stake, StakeStatus, TransactionBlockBytes, TransactionBlocksPage, TransactionFilter,
-    TransferObjectParams, ValidatorApy, ValidatorApys,
+    ObjectsPage, OwnedObjectCursor, OwnedObjectRef, ProtocolConfigResponse, PtbInput,
+    RPCTransactionRequestParams, Stake, StakeStatus, TransactionBlockBytes, TransactionBlocksPage,
+    TransactionFilter, TransferObjectParams, ValidatorApy, ValidatorApys,
 };
 use iota_open_rpc::ExamplePairing;
 use iota_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
+use iota_sdk_move_types::iota_framework::object::UID;
 use iota_sdk_types::{
     Address, CheckpointDigest, GasCostSummary, Identifier, MoveStruct, ObjectDigest, ObjectId,
     ObjectReference, Owner, StructTag, Transaction, TransactionDigest, TransactionEventsDigest,
     TypeTag, UserSignature, Version,
 };
 use iota_types::{
-    balance::Supply,
     base_types::{ObjectType, random_object_ref},
     committee::Committee,
     crypto::{AccountPrivateKey, AggregateAuthoritySignature, get_key_pair_from_rng},
     dynamic_field::{DynamicFieldInfo, DynamicFieldName, DynamicFieldType},
     event::EventID,
     gas_coin::GasCoin,
-    id::UID,
     iota_sdk_types_conversions::struct_tag_sdk_to_core,
+    move_layout::MoveLayout,
     object::MoveStructExt,
     parse_iota_struct_tag,
     programmable_transaction_builder::ProgrammableTransactionBuilder,
@@ -450,6 +450,7 @@ impl RpcExampleProvider {
             data: page,
             next_cursor: Some((seq + pagelen).into()),
             has_next_page: true,
+            oldest_available_checkpoint: Some(0u64.into()),
         };
 
         Examples::new(
@@ -572,6 +573,7 @@ impl RpcExampleProvider {
             data,
             next_cursor,
             has_next_page,
+            oldest_available_checkpoint: Some(0u64.into()),
         };
         Examples::new(
             "iotax_queryTransactionBlocks",
@@ -872,8 +874,9 @@ impl RpcExampleProvider {
             .collect::<Vec<_>>();
         let page = CoinPage {
             data: coins,
-            next_cursor: Some(next),
+            next_cursor: Some(OwnedObjectCursor::from_object_id(next)),
             has_next_page: true,
+            oldest_available_checkpoint: None,
         };
 
         Examples::new(
@@ -963,8 +966,9 @@ impl RpcExampleProvider {
 
         let page = CoinPage {
             data: coins,
-            next_cursor: Some(next_cursor),
+            next_cursor: Some(OwnedObjectCursor::from_object_id(next_cursor)),
             has_next_page: true,
+            oldest_available_checkpoint: None,
         };
 
         Examples::new(
@@ -986,7 +990,7 @@ impl RpcExampleProvider {
         let mut coin = ObjectId::new(self.rng.random()).to_string();
         coin.push_str("::acoin::ACOIN");
 
-        let result = Supply { value: 12023692 };
+        let result = IotaSupply { value: 12023692 };
 
         Examples::new(
             "iotax_getTotalSupply",
@@ -1174,6 +1178,7 @@ impl RpcExampleProvider {
             data: dynamic_fields,
             next_cursor: Some(next_cursor),
             has_next_page: true,
+            oldest_available_checkpoint: None,
         };
 
         Examples::new(
@@ -1199,7 +1204,7 @@ impl RpcExampleProvider {
         };
 
         let struct_tag = parse_iota_struct_tag("0x9::test::TestField").unwrap();
-        let contents = UID::new(parent_object_id).to_bcs_bytes();
+        let contents = bcs::to_bytes(&UID::new(parent_object_id)).unwrap();
         let resp = IotaObjectResponse::new_with_data(IotaObjectData {
             content: Some(
                 IotaParsedData::try_from_object(
@@ -1290,8 +1295,9 @@ impl RpcExampleProvider {
         let next_cursor = items.last().unwrap().object_id();
         let result = ObjectsPage {
             data: items,
-            next_cursor: Some(next_cursor.unwrap()),
+            next_cursor: Some(OwnedObjectCursor::from_object_id(next_cursor.unwrap())),
             has_next_page: true,
+            oldest_available_checkpoint: None,
         };
 
         Examples::new(
@@ -1339,6 +1345,7 @@ impl RpcExampleProvider {
             data,
             next_cursor,
             has_next_page,
+            oldest_available_checkpoint: Some(0u64.into()),
         };
         Examples::new(
             "iotax_queryEvents",

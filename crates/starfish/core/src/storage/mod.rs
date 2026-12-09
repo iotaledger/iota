@@ -17,23 +17,19 @@ use starfish_config::AuthorityIndex;
 use crate::{
     CommitIndex,
     block_header::{
-        BlockRef, CommitmentVerifiedTransactions, Round, TransactionsCommitment, VerifiedBlock,
+        BlockRef, CommitmentVerifiedTransactions, Round, TransactionsCommitment,
         VerifiedBlockHeader,
     },
     commit::{CommitDigest, CommitInfo, CommitRange, CommitRef, TrustedCommit},
     error::ConsensusResult,
     misbehavior_store::MisbehaviorCounts,
-    transaction_ref::{GenericTransactionRef, TransactionRef},
+    transaction_ref::TransactionRef,
 };
 
 /// A common interface for consensus storage.
 pub(crate) trait Store: Send + Sync {
     /// Writes blocks, consensus commits and other data to store atomically.
     fn write(&self, write_batch: WriteBatch) -> ConsensusResult<()>;
-
-    /// Reads complete blocks by combining transactions and headers for the
-    /// given refs.
-    fn read_blocks(&self, refs: &[BlockRef]) -> ConsensusResult<Vec<Option<VerifiedBlock>>>;
 
     /// Read and get verified block headers for the given refs.
     fn read_verified_block_headers(
@@ -50,44 +46,20 @@ pub(crate) trait Store: Send + Sync {
     /// Read and get verified transactions for the given refs.
     fn read_verified_transactions(
         &self,
-        refs: &[GenericTransactionRef],
+        refs: &[TransactionRef],
     ) -> ConsensusResult<Vec<Option<CommitmentVerifiedTransactions>>>;
 
     /// Read and get serialized transactions for the given refs.
     fn read_serialized_transactions(
         &self,
-        refs: &[GenericTransactionRef],
+        refs: &[TransactionRef],
     ) -> ConsensusResult<Vec<Option<Bytes>>>;
 
     /// Checks if transactions exist in the store.
-    fn contains_transactions(&self, refs: &[GenericTransactionRef]) -> ConsensusResult<Vec<bool>>;
+    fn contains_transactions(&self, refs: &[TransactionRef]) -> ConsensusResult<Vec<bool>>;
 
     /// Checks if block headers exist in the store.
     fn contains_block_headers(&self, refs: &[BlockRef]) -> ConsensusResult<Vec<bool>>;
-
-    /// Checks whether there is any block at the given slot
-    #[allow(dead_code)]
-    fn contains_block_at_slot(&self, slot: crate::block_header::Slot) -> ConsensusResult<bool>;
-
-    /// Reads blocks for an authority, from start_round.
-    #[expect(dead_code)]
-    fn scan_blocks_by_author(
-        &self,
-        authority: AuthorityIndex,
-        start_round: Round,
-    ) -> ConsensusResult<Vec<VerifiedBlock>>;
-
-    // The method returns the last `num_of_rounds` rounds blocks by author in round
-    // ascending order. When a `before_round` is defined then the blocks of
-    // round `<=before_round` are returned. If not then the max value for round
-    // will be used as cut off.
-    #[cfg_attr(not(test), expect(dead_code))]
-    fn scan_last_blocks_by_author(
-        &self,
-        author: AuthorityIndex,
-        num_of_rounds: u64,
-        before_round: Option<Round>,
-    ) -> ConsensusResult<Vec<VerifiedBlock>>;
 
     fn scan_block_references_by_author(
         &self,
@@ -109,7 +81,6 @@ pub(crate) trait Store: Send + Sync {
         let refs = self
             .scan_transaction_references_by_author(author, start_round)?
             .into_iter()
-            .map(GenericTransactionRef::from)
             .collect::<Vec<_>>();
         Ok(self
             .read_verified_transactions(&refs)?

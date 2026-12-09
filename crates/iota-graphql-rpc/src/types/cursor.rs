@@ -13,12 +13,15 @@ use diesel::{
     query_dsl::LoadQuery, sql_types::Untyped,
 };
 use fastcrypto::encoding::{Base64, Encoding};
+use iota_indexer::pruning::{
+    CommitterTables, oldest_available_checkpoint::OldestAvailableCheckpoint,
+};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
     config::ServiceConfig,
-    consistency::{Checkpointed, ConsistentIndexCursor},
-    data::{Conn, DbConnection, DieselBackend, DieselConn, Query},
+    consistency::{Checkpointed, ConsistentIndexCursor, LiveCursor, TransactionCursor},
+    data::{Conn, Db, DbConnection, DieselBackend, DieselConn, Query},
     error::Error,
     raw_query::RawQuery,
     types::uint53::UInt53,
@@ -49,6 +52,11 @@ pub(crate) struct Page<C> {
     /// `(after, before)`, this field states whether the entries up to limit
     /// are taken from the `Front` or `Back` of that range.
     end: End,
+
+    /// Whether the page reads a consistent view. In a consistent view, the
+    /// rows at the `after` and `before` cursors must be in the results. In a
+    /// live view, these rows can change or go away between two pages.
+    consistent: bool,
 }
 
 /// Whether the page is extracted from the beginning or the end of the range
@@ -108,22 +116,6 @@ pub(crate) trait Target<C: CursorType> {
     fn cursor(&self, checkpoint_viewed_at: u64) -> C;
 }
 
-/// Interface for dealing with cursors that may come from a scan-limit-ed query.
-pub(crate) trait ScanLimited: Clone + PartialEq {
-    /// Whether the cursor was derived from a scan limit. Only applicable to the
-    /// `startCursor` and `endCursor` returned from a Connection's
-    /// `PageInfo`, and indicates that the cursor may not
-    /// have a corresponding node in the result set.
-    fn is_scan_limited(&self) -> bool {
-        false
-    }
-
-    /// Returns a version of the cursor that is not scan limited.
-    fn unlimited(&self) -> Self {
-        self.clone()
-    }
-}
-
 impl<C> JsonCursor<C> {
     pub(crate) fn new(cursor: C) -> Self {
         JsonCursor(OpaqueCursor(cursor))
@@ -143,12 +135,10 @@ impl<C> Page<C> {
     /// `last`.
     ///
     /// - Setting both is in an error.
-    /// - Setting `first` indicates that the entries are taken from the front of
-    ///   the range.
-    /// - Setting `last` indicates that the entries are taken from the end of
-    ///   the range.
-    /// - Setting neither defaults the limit to the default page size in
-    ///   `config`, taken from the front of the range.
+    /// - Setting `first` indicates that the entries are taken from the front of the range.
+    /// - Setting `last` indicates that the entries are taken from the end of the range.
+    /// - Setting neither defaults the limit to the default page size in `config`, taken from the
+    ///   front of the range.
     ///
     /// It is an error to set a limit on page size that is greater than the
     /// `config`'s max page size.
@@ -168,6 +158,7 @@ impl<C> Page<C> {
                 before,
                 limit: limit.unwrap_or(limits.default_page_size as u64),
                 end: End::Front,
+                consistent: true,
             },
 
             (None, after, Some(limit), before) => Page {
@@ -175,6 +166,7 @@ impl<C> Page<C> {
                 before,
                 limit,
                 end: End::Back,
+                consistent: true,
             },
         };
 
@@ -193,6 +185,7 @@ impl<C> Page<C> {
             before: None,
             limit,
             end: End::Front,
+            consistent: true,
         }
     }
 
@@ -210,10 +203,6 @@ impl<C> Page<C> {
 
     pub(crate) fn is_from_front(&self) -> bool {
         matches!(self.end, End::Front)
-    }
-
-    pub(crate) fn end(&self) -> End {
-        self.end
     }
 }
 
@@ -242,6 +231,120 @@ where
             (Some(cursor), None) | (None, Some(cursor)) => Ok(Some(cursor.checkpoint_viewed_at())),
             (None, None) => Ok(None),
         }
+    }
+
+    /// Fails with `DATA_PRUNED` when the cursors of the page were issued at a
+    /// checkpoint that has been pruned from the `checkpoints` table, or that is
+    /// below `oldest_available_checkpoint`. The error reports
+    /// `oldest_available_checkpoint`, the bound of the data the page reads.
+    pub(crate) fn check_cursor_not_expired(
+        &self,
+        db: &Db,
+        oldest_available_checkpoint: OldestAvailableCheckpoint,
+    ) -> Result<(), Error> {
+        let Some(cursor_viewed_at) = self.validate_cursor_consistency()? else {
+            return Ok(());
+        };
+        let oldest_viewable_checkpoint = oldest_viewable_checkpoint(db);
+        if cursor_viewed_at < oldest_viewable_checkpoint {
+            return Err(pruned_checkpoint_viewed_at_error(
+                oldest_viewable_checkpoint,
+                cursor_viewed_at,
+                oldest_available_checkpoint,
+            ));
+        }
+        let data_available_from = u64::from(oldest_available_checkpoint);
+        if cursor_viewed_at < data_available_from {
+            return Err(Error::DataPruned {
+                message: format!(
+                    "all data up to checkpoint {cursor_viewed_at} the query is viewed at has \
+                     been pruned, data is available from checkpoint {data_available_from}"
+                ),
+                oldest_available_checkpoint,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The oldest checkpoint a query can still be viewed at, which defines how
+/// long cursors stay valid.
+pub(crate) fn oldest_viewable_checkpoint(db: &Db) -> u64 {
+    db.inner
+        .watermark_cache()
+        .get_lowest_available_cp_for_tables(&[CommitterTables::Checkpoints])
+        .unwrap_or(0) as u64
+}
+
+impl<C> Page<C>
+where
+    C: LiveCursor,
+{
+    /// Prepares the page to read a live view at `checkpoint_viewed_at`.
+    ///
+    /// In a live view, the latest checkpoint can change between two pages,
+    /// and the rows at the page cursors can change or go away. This method:
+    ///
+    /// 1. Sets the checkpoint of the page cursors to `checkpoint_viewed_at`, so that they agree
+    ///    with the cursors that the query builds.
+    /// 2. Marks the page as not consistent, so that [`Page::paginate_results`] does not reject the
+    ///    page when the rows at the page cursors are missing.
+    pub(crate) fn set_live_view(&mut self, checkpoint_viewed_at: u64) {
+        for cursor in self.after.iter_mut().chain(self.before.iter_mut()) {
+            cursor.set_checkpoint_viewed_at(checkpoint_viewed_at);
+        }
+        self.consistent = false;
+    }
+}
+
+impl<C> Page<C>
+where
+    C: TransactionCursor,
+{
+    /// Fails with `DATA_PRUNED` when a cursor of the page points at a pruned
+    /// transaction.
+    pub(crate) fn check_cursors_not_pruned(
+        &self,
+        oldest_available_checkpoint: OldestAvailableCheckpoint,
+    ) -> Result<(), Error> {
+        let oldest_available_tx = oldest_available_checkpoint.served_tx() as u64;
+        for (name, cursor) in [("after", self.after()), ("before", self.before())] {
+            let Some(tx_seq) = cursor.map(TransactionCursor::tx_sequence_number) else {
+                continue;
+            };
+            if tx_seq < oldest_available_tx {
+                return Err(Error::DataPruned {
+                    message: format!(
+                        "`{name}` cursor (transaction {tx_seq}) is below the oldest available \
+                         transaction {oldest_available_tx}"
+                    ),
+                    oldest_available_checkpoint,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The `DATA_PRUNED` error for a query viewed at `checkpoint_viewed_at`, when
+/// that checkpoint has been pruned from the `checkpoints` table.
+///
+/// The error reports two values: `oldest_available_checkpoint`, the lower bound
+/// of the data the query reads, and `oldest_viewable_checkpoint`, see
+/// [`oldest_viewable_checkpoint`].
+pub(crate) fn pruned_checkpoint_viewed_at_error(
+    oldest_viewable_checkpoint: u64,
+    checkpoint_viewed_at: u64,
+    oldest_available_checkpoint: OldestAvailableCheckpoint,
+) -> Error {
+    let data_available_from = u64::from(oldest_available_checkpoint);
+    Error::DataPruned {
+        message: format!(
+            "checkpoint {checkpoint_viewed_at} the query is viewed at has been pruned, queries \
+             viewed at checkpoint {oldest_viewable_checkpoint} or later are served, data is \
+             available from checkpoint {data_available_from}"
+        ),
+        oldest_available_checkpoint,
     }
 }
 
@@ -333,7 +436,7 @@ impl Page<JsonCursor<ConsistentIndexCursor>> {
     }
 }
 
-impl<C: CursorType + ScanLimited + Eq + Clone + Send + Sync + 'static> Page<C> {
+impl<C: CursorType + Eq + Clone + Send + Sync + 'static> Page<C> {
     /// Treat the cursors of this page as upper- and lowerbound filters for a
     /// database `query`. Returns two booleans indicating whether there is a
     /// previous or next page in the range, followed by an iterator of
@@ -438,9 +541,7 @@ impl<C: CursorType + ScanLimited + Eq + Clone + Send + Sync + 'static> Page<C> {
 
     /// Given the results of a database query, determine whether the result set
     /// has a previous and next page and is consistent with the provided
-    /// cursors. Slightly different logic applies depending on whether the
-    /// provided cursors stem from either tip of the response, or if they
-    /// were derived from a scan limit.
+    /// cursors.
     ///
     /// Returns two booleans indicating whether there is a previous or next page
     /// in the range, followed by an iterator of values in the page, fetched
@@ -449,7 +550,9 @@ impl<C: CursorType + ScanLimited + Eq + Clone + Send + Sync + 'static> Page<C> {
     ///
     /// `results` must be sorted in ascending cursor order and fetched with
     /// inclusive cursor bounds, so that the rows at the `after`/`before`
-    /// cursors are part of the result set (see [`Page::apply`]).
+    /// cursors are part of the result set (see [`Page::apply`]). For a live
+    /// page (see [`Page::live`]) those rows may be missing, and the results
+    /// then start after the cursor.
     pub(crate) fn paginate_results<T>(
         &self,
         f_cursor: Option<C>,
@@ -470,15 +573,16 @@ impl<C: CursorType + ScanLimited + Eq + Clone + Send + Sync + 'static> Page<C> {
                 }
 
                 // Page drawn from the front, and the cursor for the first element does not match
-                // `after`. If that cursor is not from a scan limit, then it must have appeared in
-                // the previous page, and should also be at the tip of the current page. This
-                // absence implies the bound was invalid, so we return an empty result.
-                (Some(a), Some(f), _, _, End::Front) if f != *a && !a.is_scan_limited() => {
+                // `after`. That cursor must have appeared in the previous page, and should also be
+                // at the tip of the current page. This absence implies the bound was invalid, so
+                // we return an empty result. A live view does not apply this check, because the
+                // row at `after` can change or go away between two pages.
+                (Some(a), Some(f), _, _, End::Front) if self.consistent && f != *a => {
                     return (false, false, vec![].into_iter());
                 }
 
                 // Similar to above case, but for back of results.
-                (_, _, Some(l), Some(b), End::Back) if l != *b && !b.is_scan_limited() => {
+                (_, _, Some(l), Some(b), End::Back) if self.consistent && l != *b => {
                     return (false, false, vec![].into_iter());
                 }
 
@@ -489,13 +593,13 @@ impl<C: CursorType + ScanLimited + Eq + Clone + Send + Sync + 'static> Page<C> {
                 // results than the provided limit, and/ or if the end cursor element appears in the
                 // result set.
                 (after, Some(f), Some(l), before, End::Front) => {
-                    let has_previous_page = after.is_some_and(|a| a.unlimited() == f);
+                    let has_previous_page = after.is_some_and(|a| *a == f);
                     let prefix = has_previous_page as usize;
 
                     // If results end with the before cursor, we will at least need to trim one
                     // element from the suffix and we trim more off the end if
                     // there is more after applying the limit.
-                    let mut suffix = before.is_some_and(|b| b.unlimited() == l) as usize;
+                    let mut suffix = before.is_some_and(|b| *b == l) as usize;
                     suffix += results.len().saturating_sub(self.limit() + prefix + suffix);
                     let has_next_page = suffix > 0;
 
@@ -506,10 +610,10 @@ impl<C: CursorType + ScanLimited + Eq + Clone + Send + Sync + 'static> Page<C> {
                 (after, Some(f), Some(l), before, End::Back) => {
                     // There is a next page if the last element of the results matches the `before`.
                     // This last element will get pruned from the result set.
-                    let has_next_page = before.is_some_and(|b| b.unlimited() == l);
+                    let has_next_page = before.is_some_and(|b| *b == l);
                     let suffix = has_next_page as usize;
 
-                    let mut prefix = after.is_some_and(|a| a.unlimited() == f) as usize;
+                    let mut prefix = after.is_some_and(|a| *a == f) as usize;
                     prefix += results.len().saturating_sub(self.limit() + prefix + suffix);
                     let has_previous_page = prefix > 0;
 
@@ -699,6 +803,7 @@ impl<C: Eq> Eq for BcsCursor<C> {}
 #[cfg(test)]
 mod tests {
     use expect_test::expect;
+    use serde::{Deserialize, Serialize};
 
     use super::*;
     use crate::types::uint53::MAX_UINT53;
@@ -810,6 +915,7 @@ mod tests {
                 before: None,
                 limit: 20,
                 end: Front,
+                consistent: true,
             }"#]];
         expect.assert_eq(&format!("{page:#?}"));
     }
@@ -828,6 +934,7 @@ mod tests {
                 before: None,
                 limit: 20,
                 end: Front,
+                consistent: true,
             }"#]];
         expect.assert_eq(&format!("{page:#?}"));
     }
@@ -846,6 +953,7 @@ mod tests {
                 before: None,
                 limit: 10,
                 end: Front,
+                consistent: true,
             }"#]];
         expect.assert_eq(&format!("{page:#?}"));
     }
@@ -864,6 +972,7 @@ mod tests {
                 ),
                 limit: 20,
                 end: Front,
+                consistent: true,
             }"#]];
         expect.assert_eq(&format!("{page:#?}"));
     }
@@ -882,6 +991,7 @@ mod tests {
                 ),
                 limit: 10,
                 end: Back,
+                consistent: true,
             }"#]];
         expect.assert_eq(&format!("{page:#?}"));
     }
@@ -908,6 +1018,7 @@ mod tests {
                 ),
                 limit: 10,
                 end: Front,
+                consistent: true,
             }"#]];
         expect.assert_eq(&format!("{page:#?}"));
     }
@@ -934,6 +1045,7 @@ mod tests {
                 ),
                 limit: 10,
                 end: Back,
+                consistent: true,
             }"#]];
         expect.assert_eq(&format!("{page:#?}"));
     }
@@ -960,6 +1072,7 @@ mod tests {
                 ),
                 limit: 20,
                 end: Front,
+                consistent: true,
             }"#]];
         expect.assert_eq(&format!("{page:#?}"));
     }
@@ -1007,5 +1120,143 @@ mod tests {
                 ),
             }"#]];
         expect.assert_eq(&format!("{err:#?}"));
+    }
+
+    /// A cursor of a test table: the number of a row and the checkpoint it
+    /// was viewed at.
+    #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+    struct RowCursor {
+        n: u64,
+        c: UInt53,
+    }
+
+    type TestCursor = JsonCursor<RowCursor>;
+
+    impl Checkpointed for TestCursor {
+        fn checkpoint_viewed_at(&self) -> u64 {
+            self.c.into()
+        }
+    }
+
+    impl LiveCursor for TestCursor {
+        fn set_checkpoint_viewed_at(&mut self, checkpoint_viewed_at: u64) {
+            *self = JsonCursor::new(RowCursor {
+                n: self.n,
+                c: UInt53::new_unchecked(checkpoint_viewed_at),
+            });
+        }
+    }
+
+    /// A row of the test table, identified by its number.
+    struct Row(u64);
+
+    impl Target<TestCursor> for Row {
+        fn cursor(&self, checkpoint_viewed_at: u64) -> TestCursor {
+            JsonCursor::new(RowCursor {
+                n: self.0,
+                c: UInt53::new_unchecked(checkpoint_viewed_at),
+            })
+        }
+    }
+
+    /// Runs `paginate_results` for `page` over `rows`, which are the rows
+    /// its query returned in ascending order, viewed at `checkpoint_viewed_at`.
+    fn paginate_at(
+        page: &Page<TestCursor>,
+        checkpoint_viewed_at: u64,
+        rows: Vec<u64>,
+    ) -> (bool, bool, Vec<u64>) {
+        let rows: Vec<Row> = rows.into_iter().map(Row).collect();
+        let first = rows.first().map(|row| row.cursor(checkpoint_viewed_at));
+        let last = rows.last().map(|row| row.cursor(checkpoint_viewed_at));
+        let (prev, next, results) = page.paginate_results(first, last, rows);
+        (prev, next, results.map(|row| row.0).collect())
+    }
+
+    /// [`paginate_at`] checkpoint 0, where the cursors of the test pages are.
+    fn paginate(page: &Page<TestCursor>, rows: Vec<u64>) -> (bool, bool, Vec<u64>) {
+        paginate_at(page, 0, rows)
+    }
+
+    fn row_cursor(n: u64) -> TestCursor {
+        JsonCursor::new(RowCursor {
+            n,
+            c: UInt53::new_unchecked(0),
+        })
+    }
+
+    fn page_after(first: u64, after: u64) -> Page<TestCursor> {
+        let config = ServiceConfig::default();
+        Page::from_params(&config, Some(first), Some(row_cursor(after)), None, None).unwrap()
+    }
+
+    fn page_before(last: u64, before: u64) -> Page<TestCursor> {
+        let config = ServiceConfig::default();
+        Page::from_params(&config, None, None, Some(last), Some(row_cursor(before))).unwrap()
+    }
+
+    /// `page`, read as a live view at checkpoint 0.
+    fn live(mut page: Page<TestCursor>) -> Page<TestCursor> {
+        page.set_live_view(0);
+        page
+    }
+
+    /// A consistent page expects the row of its `after` cursor to be the
+    /// first result, and is empty when it is not.
+    #[test]
+    fn test_consistent_page_is_empty_without_the_after_row() {
+        assert_eq!(
+            paginate(&page_after(2, 5), vec![6, 7, 8]),
+            (false, false, vec![])
+        );
+    }
+
+    /// A live page starts right after a gone `after` row.
+    #[test]
+    fn test_live_page_starts_after_a_gone_after_row() {
+        assert_eq!(
+            paginate(&live(page_after(2, 5)), vec![6, 7, 8]),
+            (false, true, vec![6, 7])
+        );
+    }
+
+    /// A live page whose `after` row is present pages like a consistent one.
+    #[test]
+    fn test_live_page_with_the_after_row_present() {
+        let rows = vec![5, 6, 7, 8];
+        let expected = (true, true, vec![6, 7]);
+        assert_eq!(paginate(&page_after(2, 5), rows.clone()), expected);
+        assert_eq!(paginate(&live(page_after(2, 5)), rows), expected);
+    }
+
+    /// The same for the `before` cursor of a page drawn from the back.
+    #[test]
+    fn test_consistent_page_is_empty_without_the_before_row() {
+        assert_eq!(
+            paginate(&page_before(2, 5), vec![2, 3, 4]),
+            (false, false, vec![])
+        );
+    }
+
+    /// A live page drawn from the back ends right before a gone `before` row.
+    #[test]
+    fn test_live_page_ends_before_a_gone_before_row() {
+        assert_eq!(
+            paginate(&live(page_before(2, 5)), vec![2, 3, 4]),
+            (true, false, vec![3, 4])
+        );
+    }
+
+    /// A live view moves the cursors of the page to the checkpoint it is
+    /// read at, so that they match the cursors the query builds there.
+    #[test]
+    fn test_live_view_moves_the_cursors_to_its_checkpoint() {
+        let mut page = page_after(2, 5);
+        page.set_live_view(7);
+        assert_eq!(page.after().unwrap().checkpoint_viewed_at(), 7);
+        assert_eq!(
+            paginate_at(&page, 7, vec![5, 6, 7]),
+            (true, false, vec![6, 7])
+        );
     }
 }

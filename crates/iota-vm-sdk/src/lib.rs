@@ -7,20 +7,18 @@
 //! same Move execution engine a full node uses, with no network connection:
 //!
 //! 1. **Store** — an object store ([`Store`] trait, [`InMemoryStore`]).
-//! 2. **Execute** — the [`LocalVm`] executor running in one of three
-//!    [`ExecutionMode`]s.
+//! 2. **Execute** — the [`LocalVm`] executor running in one of three [`ExecutionMode`]s.
 //! 3. **Inspect** — the [`ExecutionResult`] / [`DecodedEvent`] outputs.
 //!
 //! # Features
 //!
 //! All are off by default.
 //!
-//! - `grpc` — a `GrpcStore` that resolves objects on demand from a node via
-//!   gRPC, caching them in an [`InMemoryStore`].
+//! - `grpc` — a `GrpcStore` that resolves objects on demand from a node via gRPC, caching them in
+//!   an [`InMemoryStore`].
 //! - `graphql` — a `GraphQLStore` over GraphQL.
-//! - `tracing` — compile the Move VM gas profiler and instruction tracer into
-//!   the engine so [`DebugConfig::with_profiling`] /
-//!   [`DebugConfig::with_tracing`] capture output.
+//! - `tracing` — compile the Move VM gas profiler and instruction tracer into the engine so
+//!   [`DebugConfig::with_profiling`] / [`DebugConfig::with_tracing`] capture output.
 //! - `wasm-bindgen` — a JS-facing surface for the browser.
 //!
 //! The networked stores and their heavy dependencies are additionally
@@ -63,9 +61,9 @@ pub use iota_config::transaction_deny_config::{
 };
 pub use iota_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
 pub use iota_sdk_types::{
-    Address, MoveAuthenticator, ObjectId, SenderSignedTransaction, StructTag, Transaction,
-    TransactionEffects, TransactionEvents, TypeTag, UserSignature, Version,
+    Address, CheckpointDigest, MoveAuthenticator, ObjectId, SenderSignedTransaction, StructTag,
+    Transaction, TransactionEffects, TransactionEvents, TypeTag, UserSignature, Version,
 };
-pub use iota_types::object::Object;
+pub use iota_types::{digests::ChainIdentifier, object::Object};
 pub use move_trace_format::format::{TraceEvent, TraceVersion};
 pub use store::{InMemoryStore, Store};

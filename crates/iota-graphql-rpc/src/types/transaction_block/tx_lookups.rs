@@ -9,20 +9,17 @@
 //! Tables backing Transaction filters in GraphQL all follow the same rough
 //! shape:
 //!
-//! 1. They each get their own table, mapping the filter value to the
-//!    transaction sequence number.
+//! 1. They each get their own table, mapping the filter value to the transaction sequence number.
 //!
-//! 2. They also include a `sender` column, and a secondary index over the
-//!    sender, filter values and the transaction sequence number.
+//! 2. They also include a `sender` column, and a secondary index over the sender, filter values and
+//!    the transaction sequence number.
 //!
 //! 3. They also include a secondary index over the transaction sequence number.
 //!
 //! This pattern allows us to offer a simple rule for users:
-//! - If you are filtering on a **single value**, you can do so without
-//!   worrying.
-//! - If you want to additionally filter by the sender, that is also possible,
-//!   but if you want to combine any other set of filters, you need to use a
-//!   "scan limit".
+//! - If you are filtering on a **single value**, you can do so without worrying.
+//! - If you want to additionally filter by the sender, that is also possible, but combining any
+//!   other set of filters is not supported.
 //!
 //! ## Query construction
 //!
@@ -30,47 +27,38 @@
 //! transaction sequence numbers to fetch, and then fetch their contents.
 //! Filtering all happens in the first phase:
 //!
-//! - Firstly filters are broken down into individual queries targeting the
-//!   appropriate lookup table. Each constituent query is expected to return a
-//!   sorted run of transaction sequence numbers.
+//! - Firstly filters are broken down into individual queries targeting the appropriate lookup
+//!   table. Each constituent query is expected to return a sorted run of transaction sequence
+//!   numbers.
 //!
-//! - If a `sender` filter is included, then it is incorporated into each
-//!   constituent query, leveraging their secondary indices (2), otherwise each
-//!   constituent query filters only based on its filter value using the primary
-//!   index (1).
+//! - If a `sender` filter is included, then it is incorporated into each constituent query,
+//!   leveraging their secondary indices (2), otherwise each constituent query filters only based on
+//!   its filter value using the primary index (1). `tx_kinds` is the exception: it has no `sender`
+//!   column, so a `kind` filter with a sender is intersected with `tx_senders` instead.
 //!
-//! - The fact that both the primary and secondary indices contain the
-//!   transaction sequence number help to ensure that the output from an index
-//!   scan is already sorted, which avoids a potentially expensive materialize
-//!   and sort operation.
+//! - The fact that both the primary and secondary indices contain the transaction sequence number
+//!   help to ensure that the output from an index scan is already sorted, which avoids a
+//!   potentially expensive materialize and sort operation.
 //!
-//! - If there are multiple constituent queries, they are intersected using
-//!   inner joins. Postgres can occasionally pick a poor query plan for this
-//!   merge, so we require that filters resulting in such merges also use a
-//!   "scan limit" (see below).
-//!
-//! ## Scan limits
-//!
-//! The scan limit restricts the number of transactions considered as candidates
-//! for the results. It is analogous to the page size limit, which restricts the
-//! number of results returned to the user, but it operates at the top of the
-//! funnel rather than the bottom.
-//!
-//! When postgres picks a poor query plan, it can end up performing a sequential
-//! scan over all candidate transactions. By limiting the size of the candidate
-//! set, we bound the work done in the worst case (whereas otherwise, the worst
-//! case would grow with the history of the chain).
-use std::fmt::Write;
+//! - If there are multiple constituent queries, they are intersected using inner joins. Postgres
+//!   can occasionally pick a poor query plan for this merge, so filters resulting in such merges
+//!   are not supported.
+use std::{
+    collections::HashMap,
+    fmt::Write,
+    ops::{Range, RangeInclusive},
+};
 
-use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
-use iota_indexer::schema::checkpoints;
+use diesel::{ExpressionMethods, QueryDsl};
+use iota_indexer::{ingestion::common::CommitterTables, schema::pruner_cp_watermark};
+use iota_json_rpc_types::IotaTransactionKind;
 
 use crate::{
     data::{Conn, DbConnection, pg::bytea_literal},
     filter, inner_join, query,
     raw_query::RawQuery,
     types::{
-        cursor::{End, Page},
+        cursor::Page,
         digest::Digest,
         iota_address::IotaAddress,
         transaction_block::{Cursor, TransactionBlockFilter, TransactionBlockKindInput},
@@ -78,8 +66,8 @@ use crate::{
     },
 };
 
-/// Bounds on transaction sequence number, imposed by filters, cursors, and the
-/// scan limit. The outermost bounds are determined by the checkpoint filters.
+/// Bounds on transaction sequence number, imposed by filters and cursors. The
+/// outermost bounds are determined by the checkpoint filters.
 /// These get translated into bounds in terms of transaction sequence numbers:
 ///
 /// ```ignore
@@ -97,19 +85,8 @@ use crate::{
 ///             [------------------------------------------]
 /// ```
 ///
-/// Finally, the scan limit restricts the number of transactions to scan. The
-/// scan limit can be applied to either the front (forward pagination) or the
-/// back (backward pagination):
-///
-/// ```ignore
-///             [-----scan-limit-----)---------------------|  end = Front
-///             |---------------------[-----scan-limit------) end = Back
-/// ```
-///
 /// This data structure can be used to compute the interval of transactions to
-/// look in for candidates to include in a page of results. It can also
-/// determine whether the scanning has been cut short on either side, implying
-/// that there is a previous or next page of values to scan.
+/// look in for candidates to include in a page of results.
 ///
 /// NOTE: for consistency, assume that lowerbounds are inclusive and upperbounds
 /// are exclusive. Bounds that do not follow this convention will be annotated
@@ -131,85 +108,49 @@ pub(crate) struct TxBounds {
 
     // The ending cursor (aka `before`).
     cursor_hi: Option<u64>,
-
-    /// The number of transactions to treat as candidates, defaults to all the
-    /// transactions in the range defined by the bounds above.
-    scan_limit: Option<u64>,
-
-    /// Which end of the range candidates will be scanned from.
-    end: End,
 }
 
 impl TxBounds {
     /// Determines the `tx_sequence_number` range from the checkpoint bounds for
-    /// a transaction block query. If no checkpoint range is specified, the
-    /// default is between 0 and the `checkpoint_viewed_at`. The
-    /// corresponding `tx_sequence_number` range is fetched from db, and
-    /// further adjusted by cursors and scan limit. If there are any
-    /// inconsistencies or invalid combinations, i.e. `after` cursor is
-    /// greater than the upper bound, return None.
+    /// a transaction block query. The corresponding `tx_sequence_number` range
+    /// is fetched from db, and further adjusted by cursors. If there are any
+    /// inconsistencies or invalid combinations, i.e. `after` cursor is greater
+    /// than the upper bound, return None.
+    ///
+    /// `cp_bounds` must lie in the range the database has data for. A
+    /// checkpoint missing from `pruner_cp_watermark` fails with `NotFound`.
     pub(crate) fn query(
         conn: &mut Conn,
-        cp_after: Option<u64>,
-        cp_at: Option<u64>,
-        cp_before: Option<u64>,
-        checkpoint_viewed_at: u64,
-        scan_limit: Option<u64>,
+        cp_bounds: RangeInclusive<u64>,
         page: &Page<Cursor>,
     ) -> Result<Option<Self>, diesel::result::Error> {
-        // Lowerbound in terms of checkpoint sequence number. We want to get the total
-        // transaction count of the checkpoint before this one, or 0 if there is
-        // no previous checkpoint.
-        let cp_lo = max_option([cp_after.map(|x| x.saturating_add(1)), cp_at]).unwrap_or(0);
+        let (cp_lo, cp_hi) = (*cp_bounds.start(), *cp_bounds.end());
 
-        let cp_before_inclusive = match cp_before {
-            // There are no results strictly before checkpoint 0.
-            Some(0) => return Ok(None),
-            Some(x) => Some(x - 1),
-            None => None,
+        use pruner_cp_watermark::dsl;
+        let tx_ranges: HashMap<i64, (i64, i64)> = conn
+            .results(move || {
+                dsl::pruner_cp_watermark
+                    .select((
+                        dsl::checkpoint_sequence_number,
+                        dsl::min_tx_sequence_number,
+                        dsl::max_tx_sequence_number,
+                    ))
+                    .filter(dsl::checkpoint_sequence_number.eq_any([cp_lo as i64, cp_hi as i64]))
+            })?
+            .into_iter()
+            .map(|(cp, min_tx, max_tx): (i64, i64, i64)| (cp, (min_tx, max_tx)))
+            .collect();
+        // Both checkpoints should be in the range the database has data for.
+        let tx_range = |cp: u64| {
+            tx_ranges
+                .get(&(cp as i64))
+                .copied()
+                .ok_or(diesel::result::Error::NotFound)
         };
 
-        // Upperbound in terms of checkpoint sequence number. We want to get the total
-        // transaction count at the end of this checkpoint. If no upperbound is
-        // given, use `checkpoint_viewed_at`.
-        //
-        // SAFETY: we can unwrap because of the `Some(checkpoint_viewed_at)
-        let cp_hi = min_option([cp_before_inclusive, cp_at, Some(checkpoint_viewed_at)]).unwrap();
-
-        use checkpoints::dsl;
-        let (tx_lo, tx_hi) = if let Some(cp_prev) = cp_lo.checked_sub(1) {
-            let res: Vec<i64> = conn.results(move || {
-                dsl::checkpoints
-                    .select(dsl::network_total_transactions)
-                    .filter(dsl::sequence_number.eq_any([cp_prev as i64, cp_hi as i64]))
-                    .order_by(dsl::network_total_transactions.asc())
-            })?;
-
-            // If there are not two distinct results, it means that the transaction bounds
-            // are empty (lo and hi are the same), or it means that the one or
-            // other of the checkpoints doesn't exist, so we can return early.
-            let &[lo, hi] = res.as_slice() else {
-                return Ok(None);
-            };
-
-            (lo as u64, hi as u64)
-        } else {
-            let res: Option<i64> = conn
-                .first(move || {
-                    dsl::checkpoints
-                        .select(dsl::network_total_transactions)
-                        .filter(dsl::sequence_number.eq(cp_hi as i64))
-                })
-                .optional()?;
-
-            // If there is no result, it means that the checkpoint doesn't exist, so we can
-            // return early.
-            let Some(hi) = res else {
-                return Ok(None);
-            };
-
-            (0, hi as u64)
-        };
+        let (tx_lo, _) = tx_range(cp_lo)?;
+        let (_, tx_hi_inclusive) = tx_range(cp_hi)?;
+        let (tx_lo, tx_hi) = (tx_lo as u64, tx_hi_inclusive as u64 + 1);
 
         // If the cursors point outside checkpoint bounds, we can return early.
         if matches!(page.after(), Some(a) if tx_hi <= u64::from(a.tx_sequence_number).saturating_add(1))
@@ -226,90 +167,60 @@ impl TxBounds {
             tx_hi,
             cursor_lo_exclusive: page.after().map(|a| a.tx_sequence_number.into()),
             cursor_hi: page.before().map(|b| b.tx_sequence_number.into()),
-            scan_limit,
-            end: page.end(),
         }))
     }
 
     /// Inclusive lowerbound for range of transactions to scan, accounting for
-    /// the bounds from filters and the cursor, but not scan limits. For the
-    /// purposes of scanning records in the DB, cursors are treated
-    /// inclusively, even though they are exclusive bounds.
-    fn db_lo(&self) -> u64 {
+    /// the bounds from filters and the cursor. For the purposes of scanning
+    /// records in the DB, cursors are treated inclusively, even though they are
+    /// exclusive bounds.
+    pub(crate) fn db_lo(&self) -> u64 {
         max_option([self.cursor_lo_exclusive, Some(self.tx_lo)]).unwrap()
     }
 
     /// Exclusive upperbound for range of transactions to scan, accounting for
-    /// the bounds from filters and the cursor, but not scan limits. For the
-    /// purposes of scanning records in the DB, cursors are treated
-    /// inclusively, even though they are exclusive bounds.
-    fn db_hi(&self) -> u64 {
+    /// the bounds from filters and the cursor. For the purposes of scanning
+    /// records in the DB, cursors are treated inclusively, even though they are
+    /// exclusive bounds.
+    pub(crate) fn db_hi(&self) -> u64 {
         min_option([
             self.cursor_hi.map(|h| h.saturating_add(1)),
             Some(self.tx_hi),
         ])
         .unwrap()
     }
+}
 
-    /// Whether the cursor lowerbound restricts the transaction range.
-    fn has_cursor_prev_page(&self) -> bool {
-        self.cursor_lo_exclusive.is_some_and(|lo| self.tx_lo <= lo)
+/// The inclusive range of checkpoints a transaction block query with `filter`
+/// is confined to when viewed at `checkpoint_viewed_at`, or `None` when it is
+/// empty.
+///
+/// The function considers ranges defined by:
+/// - `checkpoint_viewed_at`
+/// - `after_checkpoint`, `before_checkpoint`, `at_checkpoint` properties of the `filter`
+pub(crate) fn checkpoint_bounds_from_filter(
+    filter: &TransactionBlockFilter,
+    checkpoint_viewed_at: u64,
+) -> Option<RangeInclusive<u64>> {
+    fn intersect(a: Range<u64>, b: Range<u64>) -> Range<u64> {
+        a.start.max(b.start)..a.end.min(b.end)
     }
 
-    /// Whether the cursor upperbound restricts the transaction range.
-    fn has_cursor_next_page(&self) -> bool {
-        self.cursor_hi.is_some_and(|hi| hi < self.tx_hi)
-    }
+    // Half-open ranges, so that `before_checkpoint` needs no adjustment.
+    let viewed = Some(0..checkpoint_viewed_at + 1);
+    let after = filter
+        .after_checkpoint
+        .map(|cp| u64::from(cp) + 1..u64::MAX);
+    let before = filter.before_checkpoint.map(|cp| 0..u64::from(cp));
+    let at = filter
+        .at_checkpoint
+        .map(|cp| u64::from(cp)..u64::from(cp) + 1);
 
-    /// Inclusive lowerbound of range of transactions to scan.
-    pub(crate) fn scan_lo(&self) -> u64 {
-        match (self.end, self.scan_limit) {
-            (End::Front, _) | (_, None) => self.db_lo(),
-            (End::Back, Some(scan_limit)) => self
-                .db_hi()
-                // If there is a next page, additionally scan the cursor upperbound.
-                .saturating_sub(self.has_cursor_next_page() as u64)
-                .saturating_sub(scan_limit)
-                .max(self.db_lo()),
-        }
-    }
-
-    /// Exclusive upperbound of range of transactions to scan.
-    pub(crate) fn scan_hi(&self) -> u64 {
-        match (self.end, self.scan_limit) {
-            (End::Back, _) | (_, None) => self.db_hi(),
-            (End::Front, Some(scan_limit)) => self
-                .db_lo()
-                // If there is a previous page, additionally scan the cursor lowerbound.
-                .saturating_add(self.has_cursor_prev_page() as u64)
-                .saturating_add(scan_limit)
-                .min(self.db_hi()),
-        }
-    }
-
-    /// The first transaction scanned, ignoring transactions pointed at by
-    /// cursors.
-    pub(crate) fn scan_start_cursor(&self) -> u64 {
-        let skip_cursor_lo = self.end == End::Front && self.has_cursor_prev_page();
-        self.scan_lo().saturating_add(skip_cursor_lo as u64)
-    }
-
-    /// The last transaction scanned, ignoring transactions pointed at by
-    /// cursors.
-    pub(crate) fn scan_end_cursor(&self) -> u64 {
-        let skip_cursor_hi = self.end == End::Back && self.has_cursor_next_page();
-        self.scan_hi().saturating_sub(skip_cursor_hi as u64 + 1)
-    }
-
-    /// Whether there are more transactions to scan before this page.
-    pub(crate) fn scan_has_prev_page(&self) -> bool {
-        self.tx_lo < self.scan_start_cursor()
-    }
-
-    /// Whether there are more transactions to scan after this page.
-    pub(crate) fn scan_has_next_page(&self) -> bool {
-        self.scan_end_cursor() + 1 < self.tx_hi
-    }
+    let range = [viewed, after, before, at]
+        .into_iter()
+        .flatten()
+        .fold(0..u64::MAX, intersect);
+    (!range.is_empty()).then(|| range.start..=range.end - 1)
 }
 
 /// Determines the maximum value in an arbitrary number of Option<impl Ord>.
@@ -350,7 +261,7 @@ pub(crate) fn subqueries(
         });
     }
     if let Some(kind) = &filter.kind {
-        subqueries.push(("tx_kinds", select_kind(*kind, sender, tx_bounds)));
+        subqueries.push(("tx_kinds", select_kind(*kind, tx_bounds)));
     }
     if let Some(recv) = &filter.recv_address {
         subqueries.push(("tx_recipients", select_recipient(recv, sender, tx_bounds)));
@@ -398,6 +309,54 @@ pub(crate) fn subqueries(
     join_subqueries(subqueries)
 }
 
+/// The lookup tables [`subqueries`] reads for `filter`.
+pub(crate) fn subquery_tables(filter: &TransactionBlockFilter) -> Vec<CommitterTables> {
+    use CommitterTables::*;
+
+    let sender = filter.sent_address;
+
+    let mut tables = vec![];
+
+    if let Some(f) = &filter.function {
+        tables.push(match f {
+            FqNameFilter::ByModule(ModuleFilter::ByPackage(_)) => TxCallsPkg,
+            FqNameFilter::ByModule(ModuleFilter::ByModule(..)) => TxCallsMod,
+            FqNameFilter::ByFqName(..) => TxCallsFun,
+        });
+    }
+    if filter.kind.is_some() {
+        tables.push(TxKinds);
+    }
+    if filter.recv_address.is_some() {
+        tables.push(TxRecipients);
+    }
+    if filter.input_object.is_some() {
+        tables.push(TxInputObjects);
+    }
+    if filter.changed_object.is_some() {
+        tables.push(TxChangedObjects);
+    }
+    if filter.wrapped_or_deleted_object.is_some() {
+        tables.push(TxWrappedOrDeletedObjects);
+    }
+    if filter.explicit_sender().is_some() {
+        tables.push(TxSenders);
+    }
+    if filter.transaction_ids.is_some() {
+        tables.push(TxGlobalOrder);
+    }
+
+    if let Some(affected) = &filter.affected_address {
+        match sender {
+            Some(sender) if sender == *affected => tables.push(TxSenders),
+            Some(_) => tables.push(TxRecipients),
+            None => tables.extend([TxSenders, TxRecipients]),
+        }
+    }
+
+    tables
+}
+
 /// Joins `subqueries` on `tx_sequence_number` into a single query, or `None` if
 /// there are no subqueries.
 fn join_subqueries(mut subqueries: Vec<(&str, RawQuery)>) -> Option<RawQuery> {
@@ -418,8 +377,8 @@ fn select_tx(sender: Option<IotaAddress>, bound: TxBounds, from: &str) -> RawQue
         query!(format!("SELECT tx_sequence_number FROM {from}")),
         format!(
             "{} <= tx_sequence_number AND tx_sequence_number < {}",
-            bound.scan_lo(),
-            bound.scan_hi()
+            bound.db_lo(),
+            bound.db_hi()
         )
     );
 
@@ -474,32 +433,28 @@ fn select_fun(
     )
 }
 
-/// Returns a RawQuery that selects transactions of a specific kind. If SystemTX
-/// is specified, we ignore the `sender`. If ProgrammableTX is specified, we
-/// filter against the `tx_kinds` table if no `sender` is provided; otherwise,
-/// we just query the `tx_senders` table. Other combinations, in particular when
-/// kind is SystemTx and sender is specified and not 0x0, are inconsistent and
-/// will not produce any results. These inconsistent cases are expected to be
-/// checked for before this is called.
-fn select_kind(
-    kind: TransactionBlockKindInput,
-    sender: Option<IotaAddress>,
-    bound: TxBounds,
-) -> RawQuery {
-    match (kind, sender) {
-        // We can simplify the query to just the `tx_senders` table if ProgrammableTX and sender is
-        // specified.
-        (TransactionBlockKindInput::ProgrammableTx, Some(sender)) => select_sender(&sender, bound),
-        // Otherwise, we can ignore the sender always, and just query the `tx_kinds` table.
-        _ => filter!(
-            select_tx(None, bound, "tx_kinds"),
-            if TransactionBlockKindInput::SystemTx == kind {
-                "tx_kind != 1".to_string()
-            } else {
-                format!("tx_kind = {}", kind as i16)
-            }
-        ),
-    }
+/// Returns a RawQuery that selects transactions of a specific kind from
+/// `tx_kinds`. The sender is not applied here, because `tx_kinds` has no
+/// `sender` column: a `kind` filter with a sender needs to be intersected with
+/// `tx_senders` by the caller.
+fn select_kind(kind: TransactionBlockKindInput, bound: TxBounds) -> RawQuery {
+    filter!(
+        select_tx(None, bound, "tx_kinds"),
+        if TransactionBlockKindInput::SystemTx == kind {
+            // `tx_kinds` stores `IotaTransactionKind` numbers, and every kind
+            // outside its `NON_SYSTEM_KINDS` is a system kind.
+            format!(
+                "tx_kind NOT IN ({})",
+                IotaTransactionKind::NON_SYSTEM_KINDS
+                    .iter()
+                    .map(|kind| (*kind as i16).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else {
+            format!("tx_kind = {}", kind as i16)
+        }
+    )
 }
 
 fn select_sender(sender: &IotaAddress, bound: TxBounds) -> RawQuery {

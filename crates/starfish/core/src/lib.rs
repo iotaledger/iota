@@ -2,10 +2,10 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
+mod acknowledgment_stats;
 mod authority_node;
 mod authority_service;
 mod authority_set;
-mod base_committer;
 mod block_header;
 mod block_manager;
 mod block_rate_limiter;
@@ -15,6 +15,7 @@ mod commit_consumer;
 mod commit_observer;
 mod commit_syncer;
 mod commit_vote_monitor;
+mod committer;
 mod context;
 mod core;
 mod core_thread;
@@ -31,7 +32,6 @@ mod network;
 #[cfg(msim)]
 pub mod network;
 mod peer_responsiveness;
-mod quantile_gauge;
 mod sliding_window_schedule;
 
 mod header_synchronizer;
@@ -50,8 +50,6 @@ mod transactions_synchronizer;
 #[cfg(feature = "dag-visualizer")]
 pub mod dag_visualizer;
 
-mod universal_committer;
-
 #[cfg(test)]
 #[path = "tests/randomized_tests.rs"]
 mod randomized_tests;
@@ -69,7 +67,7 @@ mod test_dag_builder;
 mod test_dag_parser;
 
 /// Exported consensus API.
-pub use authority_node::ConsensusAuthority;
+pub use authority_node::{ConsensusAuthority, StopTimings};
 pub use block_header::{BlockHeaderAPI, BlockRef, Round};
 /// Exported API for testing.
 pub use block_header::{
@@ -86,6 +84,7 @@ pub use storage::delete_all_transactions_from_store;
 #[cfg(msim)]
 pub use transaction::NoopTransactionVerifier;
 pub use transaction::{
-    BlockStatus, ClientError, TransactionClient, TransactionVerifier, ValidationError,
+    BlockStatus, BlockTransactionLimitError, BlockTransactionLimits, ClientError, Priority,
+    TransactionClient, TransactionVerifier, ValidationError, check_transactions_fit,
 };
-pub use transaction_ref::GenericTransactionRef;
+pub use transaction_ref::TransactionRef;

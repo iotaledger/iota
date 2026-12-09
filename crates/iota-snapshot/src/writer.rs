@@ -2,8 +2,6 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-#![allow(dead_code)]
-
 use std::{
     collections::{HashMap, hash_map::Entry::Vacant},
     fs,
@@ -14,14 +12,16 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use byteorder::{BigEndian, ByteOrder};
 use fastcrypto::hash::MultisetHash;
 use futures::StreamExt;
 use integer_encoding::VarInt;
 use iota_config::object_storage_config::ObjectStoreConfig;
 use iota_core::{
-    authority::authority_store_tables::{AuthorityPerpetualTables, LiveObject, SnapshotLiveObject},
+    authority::authority_store_tables::{
+        AuthorityPerpetualTables, DbSnapshot, LiveObject, SnapshotLiveObject,
+    },
     checkpoints::CheckpointStore,
     global_state_hasher::GlobalStateHasher,
 };
@@ -39,6 +39,7 @@ use tokio::{
     sync::{
         mpsc,
         mpsc::{Receiver, Sender},
+        oneshot,
     },
     task::JoinHandle,
 };
@@ -61,6 +62,7 @@ struct LiveObjectSetWriterV1 {
     obj_wbuf: BufWriter<File>,
     ref_wbuf: BufWriter<File>,
     object_file_size: usize,
+    file_max_bytes: usize,
     files: Vec<FileMetadata>,
     sender: Option<Sender<FileMetadata>>,
     file_compression: FileCompression,
@@ -72,6 +74,7 @@ impl LiveObjectSetWriterV1 {
         bucket_num: u32,
         file_compression: FileCompression,
         sender: Sender<FileMetadata>,
+        file_max_bytes: usize,
     ) -> Result<Self> {
         let part_num = 1;
         let (n, obj_file) = Self::object_file(dir_path.clone(), bucket_num, part_num)?;
@@ -83,6 +86,7 @@ impl LiveObjectSetWriterV1 {
             obj_wbuf: BufWriter::new(obj_file),
             ref_wbuf: BufWriter::new(ref_file),
             object_file_size: n,
+            file_max_bytes,
             files: vec![],
             sender: Some(sender),
             file_compression,
@@ -242,7 +246,7 @@ impl LiveObjectSetWriterV1 {
         let mut blob_size = blob.data.len().required_space();
         blob_size += BLOB_ENCODING_BYTES;
         blob_size += blob.data.len();
-        let cut_new_part_file = (self.object_file_size + blob_size) > FILE_MAX_BYTES;
+        let cut_new_part_file = (self.object_file_size + blob_size) > self.file_max_bytes;
         if cut_new_part_file {
             self.cut()?;
             self.cut_reference_file()?;
@@ -267,6 +271,20 @@ impl LiveObjectSetWriterV1 {
     }
 }
 
+/// The error a write fails with when the epoch boundary stopped waiting
+/// before the database snapshot was taken. The epoch is given up and nothing
+/// in the remote store is touched.
+#[derive(Debug)]
+pub(crate) struct BoundaryStoppedWaiting;
+
+impl std::fmt::Display for BoundaryStoppedWaiting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the epoch boundary stopped waiting for the snapshot of the perpetual store")
+    }
+}
+
+impl std::error::Error for BoundaryStoppedWaiting {}
+
 /// StateSnapshotWriterV1 writes snapshot files to a local staging dir and
 /// simultaneously uploads them to a remote object store
 pub struct StateSnapshotWriterV1 {
@@ -280,6 +298,7 @@ pub struct StateSnapshotWriterV1 {
     /// Chain identifier written into the `ManifestV2`.
     chain_id: ChainIdentifier,
     concurrency: NonZeroUsize,
+    file_max_bytes: usize,
 }
 
 impl StateSnapshotWriterV1 {
@@ -300,6 +319,7 @@ impl StateSnapshotWriterV1 {
             checkpoint_store,
             chain_id,
             concurrency,
+            file_max_bytes: FILE_MAX_BYTES,
         })
     }
 
@@ -326,7 +346,20 @@ impl StateSnapshotWriterV1 {
             checkpoint_store,
             chain_id,
             concurrency,
+            file_max_bytes: FILE_MAX_BYTES,
         })
+    }
+
+    /// Cuts object files at `file_max_bytes` instead of [`FILE_MAX_BYTES`].
+    ///
+    /// `file_max_bytes` must hold the file header and the first object of each
+    /// bucket. If that object does not fit, the first object file of the bucket
+    /// holds only its header and has no digest entry, and the reader panics on
+    /// it.
+    #[cfg(test)]
+    pub(crate) fn with_file_max_bytes(mut self, file_max_bytes: usize) -> Self {
+        self.file_max_bytes = file_max_bytes;
+        self
     }
 
     /// Retrieves the system state object from the perpetual database, writes
@@ -337,8 +370,9 @@ impl StateSnapshotWriterV1 {
         epoch: u64,
         perpetual_db: Arc<AuthorityPerpetualTables>,
         root_state_hash: ECMHLiveObjectSetDigest,
+        db_snapshot_taken: oneshot::Sender<()>,
     ) -> Result<()> {
-        self.write_internal(epoch, perpetual_db, root_state_hash)
+        self.write_internal(epoch, perpetual_db, root_state_hash, db_snapshot_taken)
             .await
     }
 
@@ -349,36 +383,85 @@ impl StateSnapshotWriterV1 {
         epoch: u64,
         perpetual_db: Arc<AuthorityPerpetualTables>,
         root_state_hash: ECMHLiveObjectSetDigest,
+        db_snapshot_taken: oneshot::Sender<()>,
     ) -> Result<()> {
         // Fail fast on the epoch-info completeness precondition so a node with
         // an incomplete epoch chain does not perform a full live-object scan
         // (tens of GiB on mainnet-sized DBs) before failing.
         self.check_epoch_watermark(epoch)?;
 
-        self.setup_epoch_dir(epoch).await?;
-
-        let manifest_file_path = self.epoch_dir(epoch).child("MANIFEST");
+        let manifest_file_path = self.epoch_dir(epoch).join("MANIFEST");
         let local_staging_dir = self.local_staging_dir.clone();
         let local_object_store = self.local_staging_store.clone();
         let remote_object_store = self.remote_object_store.clone();
 
         let (sender, receiver) = mpsc::channel::<FileMetadata>(1000);
+        let (remote_dir_cleared, remote_dir_is_cleared) = oneshot::channel();
         // Starts the upload loop, which listens on the receiver for FileMetadata
-        let upload_handle = self.start_upload(epoch, receiver)?;
+        let upload_handle = self.start_upload(epoch, receiver, remote_dir_is_cleared)?;
+        // Starts once the scan has its database snapshot and then runs
+        // alongside it: the boundary must not wait on a network round trip,
+        // and an epoch given up before its snapshot must not delete a
+        // directory that is already published. Returns whether it cleared.
+        let (scan_started, scan_is_started) = oneshot::channel::<()>();
+        let clear_handle = {
+            let epoch_dir = self.epoch_dir(epoch);
+            let remote = self.remote_object_store.clone();
+            let concurrency = self.concurrency;
+            tokio::spawn(async move {
+                if scan_is_started.await.is_err() {
+                    return Ok(false);
+                }
+                delete_recursively(&epoch_dir, &remote, concurrency)
+                    .await
+                    .map(|_| true)
+            })
+        };
         let write_handler = tokio::task::spawn_blocking(move || {
+            // The per-epoch `epoch_info` rows are read from the checkpoint
+            // store outside this snapshot, which is safe only because a
+            // finalized row never changes.
+            let db_snapshot = perpetual_db.db_snapshot();
+            if db_snapshot_taken.send(()).is_err() {
+                // The boundary stopped waiting, so execution has resumed and
+                // this snapshot may include writes from the next epoch.
+                return Err(BoundaryStoppedWaiting.into());
+            }
+            // The receiver only goes away if the clear task died, which the
+            // caller reports.
+            let _ = scan_started.send(());
+            // After the signal, so clearing a large leftover directory does not
+            // delay the boundary.
+            self.setup_local_epoch_dir(epoch)?;
             self.write_live_object_set(
                 epoch,
-                perpetual_db,
+                &perpetual_db,
+                &db_snapshot,
                 sender,
                 Self::bucket_func,
                 root_state_hash,
             )
         });
-        // Awaits the object and reference files to be written to the local staging
-        // directory and informs the upload loop
-        write_handler
-            .await?
-            .context(format!("Failed to write state snapshot for epoch: {epoch}"))?;
+        let cleared = clear_handle
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result)
+            .context(format!("Failed to clear the remote dir for epoch: {epoch}"));
+        if let Ok(true) = cleared {
+            if remote_dir_cleared.send(()).is_err() {
+                debug!(epoch, "the state snapshot upload loop is already gone");
+            }
+        } else {
+            // Stops the upload loop, which drops the receiver the scan sends
+            // into and so ends the scan too.
+            drop(remote_dir_cleared);
+        }
+        // Join the scan on every path: dropping the handle would only detach
+        // the blocking task, which would keep its snapshot open after the
+        // epoch end database snapshot permit has been released.
+        let written = write_handler.await;
+        cleared?;
+        written?.context(format!("Failed to write state snapshot for epoch: {epoch}"))?;
 
         // Awaits the upload loop to finish
         upload_handle.await?.context(format!(
@@ -402,6 +485,7 @@ impl StateSnapshotWriterV1 {
         &self,
         epoch: u64,
         receiver: Receiver<FileMetadata>,
+        remote_dir_cleared: oneshot::Receiver<()>,
     ) -> Result<JoinHandle<Result<Vec<()>, anyhow::Error>>> {
         let remote_object_store = self.remote_object_store.clone();
         let local_staging_store = self.local_staging_store.clone();
@@ -409,6 +493,11 @@ impl StateSnapshotWriterV1 {
         let epoch_dir = self.epoch_dir(epoch);
         let concurrency = self.concurrency;
         let join_handle = tokio::spawn(async move {
+            // The scan runs while the remote directory is being cleared, so
+            // hold every upload until that has finished.
+            remote_dir_cleared
+                .await
+                .context("state snapshot writer dropped before clearing the remote epoch dir")?;
             // Uploads the files to the remote store in parallel for each received
             // FileMetadata
             let results: Vec<Result<(), anyhow::Error>> = ReceiverStream::new(receiver)
@@ -445,7 +534,8 @@ impl StateSnapshotWriterV1 {
     fn write_live_object_set<F>(
         &mut self,
         epoch: u64,
-        perpetual_db: Arc<AuthorityPerpetualTables>,
+        perpetual_db: &AuthorityPerpetualTables,
+        db_snapshot: &DbSnapshot<'_>,
         sender: Sender<FileMetadata>,
         bucket_func: F,
         root_state_hash: ECMHLiveObjectSetDigest,
@@ -457,7 +547,8 @@ impl StateSnapshotWriterV1 {
         let local_staging_dir_path =
             path_to_filesystem(self.local_staging_dir.clone(), &self.epoch_dir(epoch))?;
         let mut acc = GlobalStateHash::default();
-        for live_object in perpetual_db.iter_live_object_set() {
+        for live_object in perpetual_db.iter_live_object_set_at(db_snapshot) {
+            let live_object = live_object?;
             GlobalStateHasher::accumulate_live_object(&mut acc, &live_object);
             let bucket_num = bucket_func(&live_object);
             // Creates a new LiveObjectSetWriterV1 for the bucket if it does not exist
@@ -467,6 +558,7 @@ impl StateSnapshotWriterV1 {
                     bucket_num,
                     self.file_compression,
                     sender.clone(),
+                    self.file_max_bytes,
                 )?);
             }
             let writer = object_writers
@@ -474,11 +566,15 @@ impl StateSnapshotWriterV1 {
                 .context("Unexpected missing bucket writer")?;
             writer.write(&live_object)?;
         }
-        assert_eq!(
-            ECMHLiveObjectSetDigest::from(acc.digest()),
-            root_state_hash,
-            "Root state hash mismatch!"
-        );
+        // An error, not an assert: release builds abort on panic, and a wrong
+        // scan must cost the epoch its snapshot, not the node its process.
+        let scanned = ECMHLiveObjectSetDigest::from(acc.digest());
+        if scanned != root_state_hash {
+            bail!(
+                "the live object scan digested {scanned:?} but epoch {epoch}'s commitment is \
+                 {root_state_hash:?}; the snapshot does not describe the epoch it is filed under"
+            );
+        }
         let mut files = vec![];
         // Flushes the object and reference files to disk, informs the file channel of
         // flushed files and get the FileMetadata
@@ -629,11 +725,11 @@ impl StateSnapshotWriterV1 {
     fn manifest_file(&mut self, epoch: u64) -> Result<(File, PathBuf)> {
         let manifest_file_path = path_to_filesystem(
             self.local_staging_dir.clone(),
-            &self.epoch_dir(epoch).child("MANIFEST"),
+            &self.epoch_dir(epoch).join("MANIFEST"),
         )?;
         let manifest_file_tmp_path = path_to_filesystem(
             self.local_staging_dir.clone(),
-            &self.epoch_dir(epoch).child("MANIFEST.tmp"),
+            &self.epoch_dir(epoch).join("MANIFEST.tmp"),
         )?;
         let mut f = File::create(manifest_file_tmp_path.clone())?;
         let mut metab = vec![0u8; MAGIC_BYTES];
@@ -659,13 +755,8 @@ impl StateSnapshotWriterV1 {
         Path::from(format!("epoch_{epoch}"))
     }
 
-    /// Creates a new epoch directory and a new staging directory for the epoch
-    /// in the local store. Deletes the old ones if they exist.
-    async fn setup_epoch_dir(&self, epoch: u64) -> Result<()> {
-        let epoch_dir = self.epoch_dir(epoch);
-        // Deletes remote epoch dir if it exists
-        delete_recursively(&epoch_dir, &self.remote_object_store, self.concurrency).await?;
-        // Deletes local staging epoch dir if it exists
+    /// Clears and recreates the local staging directory the scan writes into.
+    fn setup_local_epoch_dir(&self, epoch: u64) -> Result<()> {
         let local_epoch_dir_path = self.local_staging_dir.join(format!("epoch_{epoch}"));
         if local_epoch_dir_path.exists() {
             fs::remove_dir_all(&local_epoch_dir_path)?;

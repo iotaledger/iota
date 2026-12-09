@@ -8,16 +8,17 @@ use enum_dispatch::enum_dispatch;
 use fastcrypto::encoding::{Base64, Encoding};
 use futures::{Stream, StreamExt, stream::FuturesOrdered};
 use iota_json::{IotaJsonValue, primitive_type};
-use iota_package_resolver::{CleverError, ErrorConstants, PackageStore, Resolver};
+use iota_package_resolver::{CleverError, ErrorConstants, Limits, PackageStore, Resolver};
 use iota_sdk_types::{
-    Address, Argument, CanceledTransaction, ChangeEpoch, ChangeEpochV2, ChangeEpochV3,
-    ChangeEpochV4, Command, ConsensusCommitDigest, ConsensusDeterminedVersionAssignments,
-    EndOfEpochTransactionKind, ExecutionError as ExecutionFailureStatus, ExecutionStatus,
-    GasCostSummary, GenesisObject, Identifier, MoveCall, ObjectDigest, ObjectId, ObjectReference,
-    OwnedObjectReference, Owner, ProgrammableTransaction, SenderSignedTransaction,
-    SharedObjectReference, Transaction, TransactionDigest, TransactionEffects, TransactionEvents,
-    TransactionEventsDigest, TransactionKind, TransferObjects, TypeTag, UserSignature, Version,
-    VersionAssignment, WriteKind,
+    AccountClaimKind, Address, Argument, CanceledTransaction, ChangeEpoch, ChangeEpochV2,
+    ChangeEpochV3, ChangeEpochV4, Command, ConsensusCommitDigest,
+    ConsensusDeterminedVersionAssignments, EndOfEpochTransactionKind,
+    ExecutionError as ExecutionFailureStatus, ExecutionStatus, GasCostSummary, GenesisObject,
+    Identifier, MoveCall, ObjectDigest, ObjectId, ObjectReference, OwnedObjectReference, Owner,
+    ProgrammableTransaction, SenderSignedTransaction, SharedObjectReference, Transaction,
+    TransactionDigest, TransactionEffects, TransactionEvents, TransactionEventsDigest,
+    TransactionKind, TransferObjects, TypeTag, UserSignature, Version, VersionAssignment,
+    WriteKind,
 };
 use iota_types::{
     base_types::EpochId,
@@ -49,7 +50,7 @@ use tabled::{
 };
 
 use crate::{
-    Filter, IotaEvent, IotaEventID, IotaMoveValue, ObjectRefSchema, Page,
+    IotaEvent, IotaEventID, IotaMoveValue, ObjectRefSchema, Page,
     balance_changes::BalanceChange,
     iota_gas_cost_summary::IotaGasCostSummary,
     iota_owner::OwnerSchema,
@@ -295,6 +296,8 @@ pub struct IotaTransactionBlockResponse {
     #[serde_as(as = "Option<DisplayFromStr>")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<CheckpointSequenceNumber>,
+    /// Why a requested field could not be filled. In a batch read, an unknown
+    /// digest carries its not-found error here.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub errors: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
@@ -479,6 +482,8 @@ pub enum IotaTransactionBlockKind {
     TransactionDenyRulesUpdate(IotaTransactionDenyRulesUpdate),
     /// The transaction which occurs only at the end of the epoch
     EndOfEpochTransaction(IotaEndOfEpochTransaction),
+    /// A transaction that claims an on-chain account object
+    ClaimAccount(IotaClaimAccountTransaction),
     // .. more transaction types go here
 }
 
@@ -513,6 +518,19 @@ impl Display for IotaTransactionBlockKind {
             }
             Self::EndOfEpochTransaction(_) => {
                 writeln!(writer, "Transaction Kind: End of Epoch Transaction")?;
+            }
+            Self::ClaimAccount(claim) => {
+                writeln!(writer, "Transaction Kind: Claim Account")?;
+                match &claim.account_kind {
+                    IotaAccountClaimKind::SmartAccount(smart) => {
+                        writeln!(
+                            writer,
+                            "Account Kind: Smart Account, Public Key Scheme Flag: {}, Public Key: {}",
+                            smart.public_key_scheme,
+                            Base64::encode(&smart.public_key_raw_bytes)
+                        )?;
+                    }
+                }
             }
         }
         write!(f, "{writer}")
@@ -613,6 +631,22 @@ impl IotaTransactionBlockKind {
                         .collect::<Result<_, anyhow::Error>>()?,
                 }))
             }
+            TransactionKind::ClaimAccount(claim_tx) => {
+                let kind = match claim_tx.kind {
+                    AccountClaimKind::SmartAccount(smart) => {
+                        IotaAccountClaimKind::SmartAccount(IotaSmartAccountClaim {
+                            public_key_scheme: smart.public_key_scheme,
+                            public_key_raw_bytes: smart.public_key_raw_bytes,
+                        })
+                    }
+                    _ => {
+                        return Err(anyhow::anyhow!("unsupported AccountClaimKind variant"));
+                    }
+                };
+                Ok(Self::ClaimAccount(IotaClaimAccountTransaction {
+                    account_kind: kind,
+                }))
+            }
             _ => Err(anyhow::anyhow!("unknown TransactionKind variant")),
         }
     }
@@ -662,6 +696,7 @@ impl IotaTransactionBlockKind {
             Self::RandomnessStateUpdate(_) => "RandomnessStateUpdate",
             Self::TransactionDenyRulesUpdate(_) => "TransactionDenyRulesUpdate",
             Self::EndOfEpochTransaction(_) => "EndOfEpochTransaction",
+            Self::ClaimAccount(_) => "ClaimAccount",
         }
     }
 }
@@ -1398,7 +1433,7 @@ impl IotaMoveViewCallResults {
             return Ok(Self::Error("multiple transactions executed".into()));
         }
         let mut move_call_results = Vec::with_capacity(execution_results.return_values.len());
-        let package_resolver = Resolver::new(package_store);
+        let package_resolver = Resolver::new_with_limits(package_store, Limits::default());
         let mut execution_results =
             execution_results.into_stream_return_value_layouts(&package_resolver);
         while let Some(result) = execution_results.next().await {
@@ -1975,6 +2010,34 @@ impl From<IotaConsensusDeterminedVersionAssignments> for ConsensusDeterminedVers
             }
         }
     }
+}
+
+/// A transaction that claims the sender's address as an account object.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct IotaClaimAccountTransaction {
+    /// The type of account created by the claim.
+    pub account_kind: IotaAccountClaimKind,
+}
+
+/// The type of account created by an `IotaClaimAccountTransaction`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum IotaAccountClaimKind {
+    SmartAccount(IotaSmartAccountClaim),
+}
+
+/// Parameters the claimed `SmartAccount` was created with.
+#[serde_as]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct IotaSmartAccountClaim {
+    /// Signature scheme flag of the public key of the claimed address
+    /// (0=Ed25519, 1=Secp256k1, 2=Secp256r1, 3=MultiSig, 6=Passkey).
+    pub public_key_scheme: u8,
+    /// Raw public key bytes of the claimed address, without the scheme flag
+    /// prefix. For MultiSig this is a BCS-encoded multisig public key.
+    #[serde_as(as = "Base64")]
+    #[schemars(with = "Base64Schema")]
+    pub public_key_raw_bytes: Vec<u8>,
 }
 
 #[serde_as]
@@ -2633,6 +2696,7 @@ impl OwnedObjectRef {
     }
 }
 
+#[serde_as]
 #[derive(Eq, PartialEq, Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum IotaCallArg {
@@ -2640,6 +2704,13 @@ pub enum IotaCallArg {
     Object(IotaObjectArg),
     // pure value, bcs encoded
     Pure(IotaPureValue),
+    /// The transaction this transaction depends on: it executes after that
+    /// transaction, and fails if that transaction failed. Not usable by a command.
+    TransactionDependency {
+        #[serde_as(as = "Base58Schema")]
+        #[schemars(with = "Base58Schema")]
+        digest: TransactionDigest,
+    },
 }
 
 impl IotaCallArg {
@@ -2673,6 +2744,7 @@ impl IotaCallArg {
                 version: object_ref.version,
                 digest: object_ref.digest,
             }),
+            CallArg::TransactionDependency(digest) => IotaCallArg::TransactionDependency { digest },
             _ => anyhow::bail!("unknown CallArg variant"),
         })
     }
@@ -2757,18 +2829,6 @@ pub enum IotaObjectArg {
         #[schemars(with = "Base58Schema")]
         digest: ObjectDigest,
     },
-}
-
-#[derive(Clone)]
-pub struct EffectsWithInput {
-    pub effects: IotaTransactionBlockEffects,
-    pub input: Transaction,
-}
-
-impl From<EffectsWithInput> for IotaTransactionBlockEffects {
-    fn from(e: EffectsWithInput) -> Self {
-        e.effects
-    }
 }
 
 #[serde_as]
@@ -2866,67 +2926,6 @@ impl TransactionFilter {
             TransactionFilter::Checkpoint(checkpoint) => {
                 TransactionFilterV2::Checkpoint(*checkpoint)
             }
-        }
-    }
-}
-
-impl TransactionFilter {
-    fn transaction_kind(item: &EffectsWithInput) -> Option<IotaTransactionKind> {
-        IotaTransactionKind::try_from(item.input.kind())
-            .inspect_err(|e| {
-                tracing::warn!(
-                    digest = %item.effects.transaction_digest(),
-                    "transaction kind filter skipped: {e}"
-                )
-            })
-            .ok()
-    }
-}
-
-impl Filter<EffectsWithInput> for TransactionFilter {
-    fn matches(&self, item: &EffectsWithInput) -> bool {
-        match self {
-            TransactionFilter::InputObject(o) => {
-                let Ok(input_objects) = item.input.input_objects() else {
-                    return false;
-                };
-                input_objects.iter().any(|object| object.object_id() == *o)
-            }
-            TransactionFilter::ChangedObject(o) => item
-                .effects
-                .mutated()
-                .iter()
-                .any(|oref: &OwnedObjectRef| &oref.reference.object_id == o),
-            TransactionFilter::FromAddress(a) => &item.input.sender() == a,
-            TransactionFilter::ToAddress(a) => {
-                let mutated: &[OwnedObjectRef] = item.effects.mutated();
-                mutated.iter().chain(item.effects.unwrapped().iter()).any(|oref: &OwnedObjectRef| {
-                    matches!(oref.owner, Owner::Address(owner) if owner == *a)
-                })
-            }
-            TransactionFilter::FromAndToAddress { from, to } => {
-                Self::FromAddress(*from).matches(item) && Self::ToAddress(*to).matches(item)
-            }
-            TransactionFilter::FromOrToAddress { addr } => {
-                Self::FromAddress(*addr).matches(item) || Self::ToAddress(*addr).matches(item)
-            }
-            TransactionFilter::MoveFunction {
-                package,
-                module,
-                function,
-            } => item.input.move_calls().into_iter().any(|(p, m, f)| {
-                p == package
-                    && (module.is_none() || matches!(module,  Some(m2) if m2 == &m.to_string()))
-                    && (function.is_none() || matches!(function, Some(f2) if f2 == &f.to_string()))
-            }),
-            TransactionFilter::TransactionKind(kind) => {
-                Self::transaction_kind(item).is_some_and(|k| k == *kind)
-            }
-            TransactionFilter::TransactionKindIn(kinds) => {
-                Self::transaction_kind(item).is_some_and(|k| kinds.contains(&k))
-            }
-            // this filter is not supported, RPC will reject it on subscription
-            TransactionFilter::Checkpoint(_) => false,
         }
     }
 }
@@ -3043,28 +3042,9 @@ impl TransactionFilterV2 {
     }
 }
 
-impl Filter<EffectsWithInput> for TransactionFilterV2 {
-    fn matches(&self, item: &EffectsWithInput) -> bool {
-        if let Some(v1) = self.as_v1() {
-            return v1.matches(item);
-        }
-        // Fallback for new V2-only variants:
-        match self {
-            TransactionFilterV2::WrappedOrDeletedObject(o) => item
-                .effects
-                .wrapped()
-                .iter()
-                .chain(item.effects.deleted())
-                .chain(item.effects.unwrapped_then_deleted())
-                .any(|oref| &oref.object_id == o),
-
-            _ => false,
-        }
-    }
-}
-
 /// Represents the type of a transaction. All transactions except
-/// `ProgrammableTransaction` are considered system transactions.
+/// `ProgrammableTransaction` and `ClaimAccount` are considered system
+/// transactions.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, EnumString, Display, Serialize, Deserialize, JsonSchema,
 )]
@@ -3079,12 +3059,16 @@ pub enum IotaTransactionKind {
     RandomnessStateUpdate = 5,
     EndOfEpochTransaction = 6,
     TransactionDenyRulesUpdate = 7,
+    ClaimAccount = 8,
 }
 
 impl IotaTransactionKind {
+    /// The kinds that are not system transactions.
+    pub const NON_SYSTEM_KINDS: [Self; 2] = [Self::ProgrammableTransaction, Self::ClaimAccount];
+
     /// Returns true if the transaction is a system transaction.
     pub fn is_system_transaction(&self) -> bool {
-        !matches!(self, Self::ProgrammableTransaction)
+        !Self::NON_SYSTEM_KINDS.contains(self)
     }
 }
 
@@ -3101,6 +3085,7 @@ impl TryFrom<&TransactionKind> for IotaTransactionKind {
             TransactionKind::TransactionDenyRulesUpdate(_) => Self::TransactionDenyRulesUpdate,
             TransactionKind::EndOfEpoch(_) => Self::EndOfEpochTransaction,
             TransactionKind::Programmable(_) => Self::ProgrammableTransaction,
+            TransactionKind::ClaimAccount(_) => Self::ClaimAccount,
             _ => anyhow::bail!("unknown TransactionKind variant"),
         })
     }

@@ -102,10 +102,9 @@ pub struct StateSyncConfig {
     /// sequence number.
     ///
     /// This can be used:
-    /// - in case of a fork, to prevent the node from syncing to the wrong
-    ///   chain.
-    /// - in case of a network stall, to force the node to proceed with a
-    ///   manually-injected checkpoint.
+    /// - in case of a fork, to prevent the node from syncing to the wrong chain.
+    /// - in case of a network stall, to force the node to proceed with a manually-injected
+    ///   checkpoint.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub pinned_checkpoints: Vec<(CheckpointSequenceNumber, CheckpointDigest)>,
 
@@ -143,9 +142,11 @@ pub struct StateSyncConfig {
     pub checkpoint_content_download_concurrency: Option<usize>,
 
     /// Set the upper bound on the number of individual transactions contained
-    /// in checkpoint contents to be downloaded concurrently. If both this
-    /// value and `checkpoint_content_download_concurrency` are set, the
-    /// lower of the two will apply.
+    /// in checkpoint contents to be downloaded concurrently. This limit
+    /// applies in addition to `checkpoint_content_download_concurrency`. A
+    /// checkpoint with more transactions than this value is still downloaded
+    /// when no other checkpoint contents are being downloaded, so this one
+    /// checkpoint can go over the bound.
     ///
     /// If unspecified, this will default to `50,000`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -211,7 +212,32 @@ pub struct StateSyncConfig {
     /// If unspecified, this will default to `100,000`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_checkpoints_ahead_of_execution: Option<NonZeroU64>,
+
+    /// Maximum lookahead (in checkpoint sequence numbers) above the highest
+    /// verified checkpoint for storing unverified checkpoint summaries
+    /// received from peers. Summaries further ahead are fetched again once
+    /// state sync reaches them.
+    ///
+    /// If unspecified, this will default to `1,000`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_checkpoint_lookahead: Option<NonZeroU64>,
+
+    /// Maximum size in bytes of a request to any state sync RPC as received,
+    /// and of a checkpoint summary from a peer once decompressed. Larger
+    /// requests are rejected, and larger summaries are neither stored nor
+    /// synced from peers, so this must stay above the size of the largest
+    /// real summary.
+    ///
+    /// If unspecified, this will default to `262,144` (256 KiB). Must be at
+    /// least [`MIN_CHECKPOINT_SUMMARY_SIZE`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_checkpoint_summary_size: Option<usize>,
 }
+
+/// The smallest accepted `max-checkpoint-summary-size`.
+// The handshake carries two summaries, and an end-of-epoch summary for a
+// committee of 100 members is about 11 KiB.
+pub const MIN_CHECKPOINT_SUMMARY_SIZE: usize = 64 * 1024;
 
 impl StateSyncConfig {
     pub fn interval_period(&self) -> Duration {
@@ -278,6 +304,21 @@ impl StateSyncConfig {
             .unwrap_or(MAX_CHECKPOINTS_AHEAD_OF_EXECUTION)
     }
 
+    pub fn max_checkpoint_lookahead(&self) -> u64 {
+        const DEFAULT_MAX_CHECKPOINT_LOOKAHEAD: u64 = 1_000;
+
+        self.max_checkpoint_lookahead
+            .map(NonZeroU64::get)
+            .unwrap_or(DEFAULT_MAX_CHECKPOINT_LOOKAHEAD)
+    }
+
+    pub fn max_checkpoint_summary_size(&self) -> usize {
+        const DEFAULT_MAX_CHECKPOINT_SUMMARY_SIZE: usize = 256 * 1024;
+
+        self.max_checkpoint_summary_size
+            .unwrap_or(DEFAULT_MAX_CHECKPOINT_SUMMARY_SIZE)
+    }
+
     pub fn wait_interval_when_no_peer_to_sync_content(&self) -> Duration {
         self.wait_interval_when_no_peer_to_sync_content_ms
             .map(Duration::from_millis)
@@ -316,8 +357,8 @@ impl StateSyncConfig {
 /// Access Type of a node.
 /// AccessType info is shared in the discovery process.
 /// * If the node marks itself as Public, other nodes may try to connect to it.
-/// * If the node marks itself as Private, only nodes that have it in their
-///   `allowlisted_peers` or `seed_peers` will try to connect to it.
+/// * If the node marks itself as Private, only nodes that have it in their `allowlisted_peers` or
+///   `seed_peers` will try to connect to it.
 /// * If not set, defaults to Public.
 ///
 /// AccessType is useful when a network of nodes want to stay private. To
@@ -352,6 +393,15 @@ pub struct DiscoveryConfig {
     /// If unspecified, this will default to `1`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peers_to_query: Option<usize>,
+
+    /// Maximum number of peers kept in the discovery table of known peers.
+    ///
+    /// When the table grows past this number, the peers with the oldest
+    /// timestamps are removed first.
+    ///
+    /// If unspecified, this will default to `10,000`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_known_peers: Option<usize>,
 
     /// Timeout for individual peer query requests in discovery protocol.
     ///
@@ -441,6 +491,12 @@ impl DiscoveryConfig {
         const PEERS_TO_QUERY: usize = 1;
 
         self.peers_to_query.unwrap_or(PEERS_TO_QUERY)
+    }
+
+    pub fn max_known_peers(&self) -> usize {
+        const MAX_KNOWN_PEERS: usize = 10_000;
+
+        self.max_known_peers.unwrap_or(MAX_KNOWN_PEERS)
     }
 
     pub fn peer_query_timeout(&self) -> Duration {
@@ -538,12 +594,29 @@ pub struct RandomnessConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partial_signature_retry_interval_ms: Option<u64>,
 
-    /// Size of the Randomness actor's mailbox. This should be set large enough
-    /// to never overflow unless a bug is encountered.
+    /// Size of the Randomness actor's mailbox for the node's own messages. This
+    /// should be set large enough to never overflow unless a bug is
+    /// encountered.
     ///
     /// If unspecified, this will default to `1,000,000`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mailbox_capacity: Option<usize>,
+
+    /// Size of the Randomness actor's mailbox for signatures received from
+    /// peers. Requests that arrive while it is full are rejected, and the peer
+    /// retries them.
+    ///
+    /// If unspecified, this will default to `10,000`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_mailbox_capacity: Option<usize>,
+
+    /// Maximum number of requests from one peer that may wait in the peer
+    /// mailbox. Further requests from that peer are rejected, and the peer
+    /// retries them.
+    ///
+    /// If unspecified, this will default to 40.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_queued_requests_per_peer: Option<usize>,
 
     /// Per-peer inflight limit for the SendPartialSignatures RPC.
     ///
@@ -586,6 +659,19 @@ impl RandomnessConfig {
         const MAILBOX_CAPACITY: usize = 1_000_000;
 
         self.mailbox_capacity.unwrap_or(MAILBOX_CAPACITY)
+    }
+
+    pub fn peer_mailbox_capacity(&self) -> usize {
+        const PEER_MAILBOX_CAPACITY: usize = 10_000;
+
+        self.peer_mailbox_capacity.unwrap_or(PEER_MAILBOX_CAPACITY)
+    }
+
+    pub fn max_queued_requests_per_peer(&self) -> usize {
+        const MAX_QUEUED_REQUESTS_PER_PEER: usize = 40;
+
+        self.max_queued_requests_per_peer
+            .unwrap_or(MAX_QUEUED_REQUESTS_PER_PEER)
     }
 
     pub fn send_partial_signatures_inflight_limit(&self) -> usize {

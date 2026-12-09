@@ -13,13 +13,11 @@ use iota_types::coin::Coin as NativeCoin;
 use crate::{
     backward_view::consistent,
     config::DEFAULT_PAGE_SIZE,
-    connection::ScanConnection,
     data::{Db, QueryExecutor},
     error::Error,
     filter,
     raw_query::RawQuery,
     types::{
-        available_range::AvailableRange,
         balance::{self, Balance},
         base64::Base64,
         big_int::BigInt,
@@ -28,6 +26,7 @@ use crate::{
         dynamic_field::{DynamicField, DynamicFieldName},
         iota_address::IotaAddress,
         iota_names_registration::{NameFormat, NameRegistration},
+        ledger_view::{LedgerView, LedgerViewKind},
         move_object::{MoveObject, MoveObjectImpl},
         move_value::MoveValue,
         object::{
@@ -36,7 +35,9 @@ use crate::{
         },
         owner::OwnerImpl,
         stake::StakedIota,
-        transaction_block::{self, TransactionBlock, TransactionBlockFilter},
+        transaction_block::{
+            self, TransactionBlock, TransactionBlockConnection, TransactionBlockFilter,
+        },
         type_filter::ExactTypeFilter,
         uint53::UInt53,
     },
@@ -170,10 +171,10 @@ impl Coin {
 
     /// The current status of the object as read from the off-chain store. The
     /// possible states are:
-    /// - NOT_INDEXED: The object is loaded from serialized data, such as the
-    ///   contents of a genesis or system package upgrade transaction.
-    /// - INDEXED: The object is retrieved from the off-chain index and
-    ///   represents the most recent or historical state of the object.
+    /// - NOT_INDEXED: The object is loaded from serialized data, such as the contents of a genesis
+    ///   or system package upgrade transaction.
+    /// - INDEXED: The object is retrieved from the off-chain index and represents the most recent
+    ///   or historical state of the object.
     pub(crate) async fn status(&self) -> ObjectStatus {
         ObjectImpl(&self.super_.super_).status().await
     }
@@ -207,35 +208,6 @@ impl Coin {
     }
 
     /// The transaction blocks that sent objects to this object.
-    ///
-    /// `scanLimit` restricts the number of candidate transactions scanned when
-    /// gathering a page of results. It is required for queries that apply two
-    /// or more complex filters (on function, affected address, recipient, input
-    /// object, changed object, or wrapped or deleted object), and can be at
-    /// most `serviceConfig.maxScanLimit`. A `kind` filter cannot be
-    /// combined with any of them.
-    ///
-    /// When the scan limit is reached the page will be returned even if it has
-    /// fewer than `first` results when paginating forward (`last` when
-    /// paginating backwards). If there are more transactions to scan,
-    /// `pageInfo.hasNextPage` (or `pageInfo.hasPreviousPage`) will be set to
-    /// `true`, and `PageInfo.endCursor` (or `PageInfo.startCursor`) will be set
-    /// to the last transaction that was scanned as opposed to the last (or
-    /// first) transaction in the page.
-    ///
-    /// Requesting the next (or previous) page after this cursor will resume the
-    /// search, scanning the next `scanLimit` many transactions in the
-    /// direction of pagination, and so on until all transactions in the
-    /// scanning range have been visited.
-    ///
-    /// By default, the scanning range includes all transactions known to
-    /// GraphQL, but it can be restricted by the `after` and `before`
-    /// cursors, and the `beforeCheckpoint`, `afterCheckpoint` and
-    /// `atCheckpoint` filters.
-    ///
-    /// DEPRECATION NOTICE: Support for the combination of two or more complex
-    /// filters as discussed above will stop with the v1.38 release. `scanLimit`
-    /// will thus become obsolete and will be removed as well.
     #[graphql(
         complexity = "first.or(last).unwrap_or(DEFAULT_PAGE_SIZE as u64) as usize * child_complexity"
     )]
@@ -247,13 +219,9 @@ impl Coin {
         last: Option<u64>,
         before: Option<transaction_block::Cursor>,
         filter: Option<TransactionBlockFilter>,
-        #[graphql(
-            deprecation = "`scanLimit` will be removed with v1.38, along with the support for combining complex filters."
-        )]
-        scan_limit: Option<u64>,
-    ) -> Result<ScanConnection<String, TransactionBlock>> {
+    ) -> Result<TransactionBlockConnection> {
         ObjectImpl(&self.super_.super_)
-            .received_transaction_blocks(ctx, first, after, last, before, filter, scan_limit)
+            .received_transaction_blocks(ctx, first, after, last, before, filter)
             .await
     }
 
@@ -345,7 +313,7 @@ impl Coin {
     /// Object ID as the cursor, and can optionally be filtered by an owner.
     pub(crate) async fn paginate(
         db: &Db,
-        page: Page<object::Cursor>,
+        mut page: Page<object::Cursor>,
         coin_type: TypeTag,
         owner: Option<IotaAddress>,
         checkpoint_viewed_at: u64,
@@ -359,21 +327,27 @@ impl Coin {
 
         let max_available_range = db.max_available_range;
 
-        let Some((prev, next, results)) = db
+        let Some((checkpoint_viewed_at, (prev, next, results))) = db
             .execute_repeatable(move |conn| {
-                if !AvailableRange::is_checkpoint_in_backward_history_range(
-                    conn,
-                    checkpoint_viewed_at,
-                    max_available_range,
-                )? {
+                let ledger_view = LedgerView::resolve(conn, max_available_range)?;
+                let Some(checkpoint_viewed_at) =
+                    ledger_view.resolve_checkpoint(checkpoint_viewed_at)
+                else {
                     return Ok::<_, diesel::result::Error>(None);
                 };
 
-                Ok(Some(page.paginate_raw_query::<StoredBackwardObject>(
-                    conn,
+                if ledger_view.kind == LedgerViewKind::Live {
+                    page.set_live_view(checkpoint_viewed_at);
+                }
+
+                Ok(Some((
                     checkpoint_viewed_at,
-                    coins_query(coin_type, owner, checkpoint_viewed_at, &page),
-                )?))
+                    page.paginate_raw_query::<StoredBackwardObject>(
+                        conn,
+                        checkpoint_viewed_at,
+                        coins_query(coin_type, owner, checkpoint_viewed_at, &page),
+                    )?,
+                )))
             })
             .await?
         else {

@@ -12,12 +12,29 @@ use serde::{Deserialize, Serialize};
 /// caps allow it to keep. Both caps are validated against it at startup.
 pub const MAX_HEADERS_OR_SHARDS_PER_BUNDLE: usize = 1024;
 
-/// Ceiling on the headers a header-sync fetch response may carry. The server
-/// truncates its response to its own `max_headers_per_header_sync_fetch`,
-/// validated against this at startup, so a client can reject a response past
-/// it as misbehaviour while still accepting a peer configured above its own
-/// cap.
-pub const MAX_HEADERS_PER_HEADER_SYNC_FETCH: usize = 1024;
+/// Ceiling on the headers a fetch response may carry, for header sync and
+/// commit sync alike. The server truncates its response to its own
+/// `max_headers_per_header_sync_fetch` or `max_headers_per_commit_sync_fetch`,
+/// both validated against this at startup, so a client can reject a response
+/// past it as misbehaviour while still accepting a peer configured above its
+/// own cap. Enforced while decoding each response message, before its entries
+/// are materialised.
+pub const HEADERS_PER_FETCH_CEILING: usize = 1024;
+
+/// Ceiling on the transaction entries a fetch request or response may carry,
+/// for transaction sync and regular commit sync alike. A client requests at
+/// most its own `max_transactions_per_transaction_sync_fetch` or
+/// `max_transactions_per_commit_sync_fetch`, both validated against this at
+/// startup, and the server returns at most one entry per requested reference.
+/// Enforced while decoding each message, before its entries are materialised.
+pub const TRANSACTIONS_PER_FETCH_CEILING: usize = 1024;
+
+/// Ceiling on the commits a commit-sync fetch may request, for regular and
+/// fast commit sync alike. A client requests at most its own
+/// `commit_sync_batch_size` or `fast_commit_sync_batch_size` commits, both
+/// validated against this at startup. Enforced while decoding each response
+/// message, before its entries are materialised.
+pub const COMMITS_PER_FETCH_CEILING: usize = 1024;
 
 /// Operational configurations of a consensus authority.
 ///
@@ -172,26 +189,27 @@ pub struct Parameters {
     /// solidified every commit in the range. Peers without an observed vote
     /// are ordered behind; each fetch round tries a bounded number of peers,
     /// so on a committee larger than that bound they can stay outside the
-    /// round until their votes are observed. Enabled by default; disabling it
-    /// restores a plain uniform order.
+    /// round until their votes are observed. The header fetch that
+    /// reinitializes the node at the end of fast sync likewise asks peers that
+    /// have voted for the last commit first. Enabled by default; disabling it
+    /// leaves peers in the order `enable_peer_responsiveness_ranking` gives
+    /// them.
     #[serde(default = "Parameters::default_enable_commit_sync_peer_selection_by_commit_votes")]
     pub enable_commit_sync_peer_selection_by_commit_votes: bool,
 
     /// Enable adaptive acknowledgment filtering for StarfishSpeed.
-    /// Local heuristic that drops acks for authorities persistently blamed
-    /// by recent strong-vote masks. Effective only when the protocol-level
-    /// `consensus_starfish_speed` flag is also on. Enabled by default;
-    /// operators can disable it locally without a protocol change.
+    /// Local heuristic that leaves out of leader blocks the acknowledgments
+    /// that the voters are not expected to hold at the next round, judged
+    /// from how soon they acknowledged recent blocks. Voters count by how
+    /// often this node's blocks reference them. Deferred acknowledgments go
+    /// into later blocks.
     #[serde(default = "Parameters::default_enable_starfish_speed_adaptive_acknowledgments")]
     pub enable_starfish_speed_adaptive_acknowledgments: bool,
 
     /// Prefer more responsive peers when the transactions synchronizer, the
     /// commit syncer and the header synchronizer select peers to fetch from.
     /// Responses are verified the same way regardless, so it cannot affect
-    /// safety. Enabled by default; disabling it restores the previous
-    /// selection: for the transactions synchronizer a uniform random order
-    /// that excludes the most recently failed peers (up to less than f+1 by
-    /// stake), and for the commit syncer and the header synchronizer a uniform
+    /// safety. Enabled by default; disabling it selects peers in a uniform
     /// random order.
     #[serde(default = "Parameters::default_enable_peer_responsiveness_ranking")]
     pub enable_peer_responsiveness_ranking: bool,
@@ -232,7 +250,8 @@ pub struct Parameters {
     /// A fetch covering more commits than this is answered with the commits
     /// whose payloads fit, and the requester asks for the rest in its next
     /// fetch. When the range's first commit exceeds this on its own it is
-    /// still served whole, one such response at a time.
+    /// still served whole. A requester stops reading a response once it passes
+    /// this and its first commit is complete.
     #[serde(default = "Parameters::default_max_fast_commit_sync_transaction_bytes")]
     pub max_fast_commit_sync_transaction_bytes: usize,
 }
@@ -391,10 +410,53 @@ impl Parameters {
                 ));
             }
         }
-        if self.max_headers_per_header_sync_fetch > MAX_HEADERS_PER_HEADER_SYNC_FETCH {
-            return Err(format!(
-                "max_headers_per_header_sync_fetch must not exceed {MAX_HEADERS_PER_HEADER_SYNC_FETCH}"
-            ));
+        let header_fetch_fields = [
+            (
+                "max_headers_per_header_sync_fetch",
+                self.max_headers_per_header_sync_fetch,
+            ),
+            (
+                "max_headers_per_commit_sync_fetch",
+                self.max_headers_per_commit_sync_fetch,
+            ),
+        ];
+        for (name, value) in header_fetch_fields {
+            if value > HEADERS_PER_FETCH_CEILING {
+                return Err(format!(
+                    "{name} must not exceed {HEADERS_PER_FETCH_CEILING}"
+                ));
+            }
+        }
+        let transaction_fetch_fields = [
+            (
+                "max_transactions_per_transaction_sync_fetch",
+                self.max_transactions_per_transaction_sync_fetch,
+            ),
+            (
+                "max_transactions_per_commit_sync_fetch",
+                self.max_transactions_per_commit_sync_fetch,
+            ),
+        ];
+        for (name, value) in transaction_fetch_fields {
+            if value > TRANSACTIONS_PER_FETCH_CEILING {
+                return Err(format!(
+                    "{name} must not exceed {TRANSACTIONS_PER_FETCH_CEILING}"
+                ));
+            }
+        }
+        let commit_fetch_fields = [
+            ("commit_sync_batch_size", self.commit_sync_batch_size),
+            (
+                "fast_commit_sync_batch_size",
+                self.fast_commit_sync_batch_size,
+            ),
+        ];
+        for (name, value) in commit_fetch_fields {
+            if value as usize > COMMITS_PER_FETCH_CEILING {
+                return Err(format!(
+                    "{name} must not exceed {COMMITS_PER_FETCH_CEILING}"
+                ));
+            }
         }
         Ok(())
     }
@@ -752,9 +814,10 @@ impl Default for TonicParameters {
 
 /// Per-peer, per-RPC concurrency caps for the inbound consensus gRPC server.
 ///
-/// Each cap bounds how many concurrent requests of one RPC group a single
-/// committee peer (keyed on its authenticated authority index) may have in
-/// flight; a peer cannot consume another peer's budget. These are local,
+/// Each per-peer cap bounds how many concurrent requests of one RPC group a
+/// single committee peer (keyed on its authenticated authority index) may have
+/// in flight; a peer cannot consume another peer's budget. Commit fetches also
+/// have a node-wide cap, `max_commit_fetches_total`. These are local,
 /// non-protocol parameters — heterogeneous values across authorities are safe,
 /// so they can be rolled out and tuned per node.
 ///
@@ -789,9 +852,12 @@ pub struct AdmissionParameters {
     #[serde(default = "AdmissionParameters::default_max_commit_fetches_per_peer")]
     pub max_commit_fetches_per_peer: u32,
 
-    /// Max concurrent commit fetches across all peers. A fast commit-sync
-    /// response is held in memory until it has been sent, so this caps what
-    /// serving them can cost the node at once.
+    /// Max concurrent commit fetches across all peers, not counting each
+    /// peer's first one, which is always granted. A fast commit-sync response
+    /// holds its commits and certifier headers until it has been sent, and
+    /// reads its transactions from the store while it is being sent, so this
+    /// caps what serving them can cost the node at once, beyond one response
+    /// per peer.
     ///
     /// If unspecified, this will default to 16.
     #[serde(default = "AdmissionParameters::default_max_commit_fetches_total")]

@@ -11,8 +11,9 @@ use iota_grpc_types::{
     v1::{
         filter as grpc_filter,
         ledger_service::{
-            CheckpointData, GetCheckpointRequest, StreamCheckpointsRequest, checkpoint_data,
-            ledger_service_client::LedgerServiceClient,
+            CheckpointData, GetCheckpointRequest, GetTransactionsRequest, StreamCheckpointsRequest,
+            TransactionRequest, TransactionRequests, checkpoint_data,
+            ledger_service_client::LedgerServiceClient, transaction_result,
         },
         types as grpc_types,
     },
@@ -25,7 +26,8 @@ use tokio::time::timeout;
 use crate::utils::{
     BASICS_PACKAGE, CLOCK_ACCESS_FUNCTION, CLOCK_MODULE, FieldPresenceChecker, NFT_MINTED_EVENT,
     NFT_MODULE, NFT_PACKAGE, assert_field_presence, assert_tonic_error,
-    comma_separated_field_mask_to_paths, publish_example_package, setup_grpc_test,
+    comma_separated_field_mask_to_paths, execute_transaction_and_get_digest,
+    publish_example_package, setup_grpc_test, wait_for_executed_transactions_checkpointed,
 };
 
 /// `sequence_number` is always populated by the server and not controlled by
@@ -276,6 +278,86 @@ async fn assert_stream_checkpoints_request(
     );
 
     messages
+}
+
+#[sim_test]
+async fn get_checkpoint_renders_transaction_object_json() {
+    let (test_cluster, client) = setup_grpc_test(Some(1), None).await;
+    let mut ledger_client = client.ledger_service_client();
+
+    // Execute a transfer and learn which checkpoint committed it: its output
+    // objects include a `Coin<IOTA>` Move struct whose `json` renders.
+    let transaction_digest = execute_transaction_and_get_digest(&test_cluster).await;
+    // `execute_transaction_and_get_digest` only waits for local execution;
+    // wait for checkpoint inclusion so `transaction.checkpoint` is populated.
+    wait_for_executed_transactions_checkpointed(&test_cluster, &client).await;
+
+    let tx_request = GetTransactionsRequest::default()
+        .with_requests(TransactionRequests::default().with_requests(vec![
+            TransactionRequest::default().with_digest(
+                grpc_types::Digest::default().with_digest(transaction_digest.bytes().to_vec()),
+            ),
+        ]))
+        .with_read_mask(FieldMask::from_paths(["checkpoint"]));
+    let mut tx_stream = ledger_client
+        .get_transactions(tx_request)
+        .await
+        .unwrap()
+        .into_inner();
+    let mut checkpoint_seq = None;
+    while let Some(response) = tx_stream.next().await {
+        let response = response.unwrap();
+        for tx_result in &response.transaction_results {
+            if let Some(transaction_result::Result::ExecutedTransaction(transaction)) =
+                &tx_result.result
+            {
+                checkpoint_seq = transaction.checkpoint;
+            }
+        }
+        if !response.has_next {
+            break;
+        }
+    }
+    let checkpoint_seq = checkpoint_seq.expect("transaction should report its checkpoint");
+
+    // `json` renders whether it is named on its own or alongside the whole
+    // `output_objects` subtree. The second mask is the one that regresses
+    // without the server-rendered-field exceptions in the checkpoint read mask:
+    // the bare `output_objects` parent otherwise collapses the `json` leaf and
+    // nothing is rendered.
+    for mask_paths in [
+        vec!["transactions.output_objects.json"],
+        vec![
+            "transactions.output_objects",
+            "transactions.output_objects.json",
+        ],
+    ] {
+        let request = GetCheckpointRequest::default()
+            .with_sequence_number(checkpoint_seq)
+            .with_read_mask(FieldMask::from_paths(mask_paths.iter().copied()));
+        let mut stream = ledger_client
+            .get_checkpoint(request)
+            .await
+            .unwrap()
+            .into_inner();
+
+        let mut output_json_rendered = false;
+        while let Some(data) = stream.next().await {
+            let data = data.unwrap();
+            if let Some(checkpoint_data::Payload::ExecutedTransactions(txs)) = &data.payload {
+                for transaction in &txs.executed_transactions {
+                    if let Some(objects) = &transaction.output_objects {
+                        output_json_rendered |= objects.objects.iter().any(|o| o.json.is_some());
+                    }
+                }
+            }
+        }
+
+        assert!(
+            output_json_rendered,
+            "checkpoint transactions should render output object json for read mask {mask_paths:?}"
+        );
+    }
 }
 
 #[sim_test]
@@ -665,7 +747,8 @@ async fn test_event_filtering() {
 
     // get the latest checkpoint sequence number
     let latest_checkpoint_seq = client
-        .checkpoint_latest(None, None, CheckpointResponseField::ALL)
+        .checkpoint_latest()
+        .read_mask(CheckpointResponseField::ALL)
         .await
         .expect("Failed to get latest checkpoint")
         .body()
@@ -673,13 +756,11 @@ async fn test_event_filtering() {
 
     // Test 1: SenderFilter - should receive only events from sender_1
     let mut sender_stream = client
-        .checkpoints_stream(
-            Some(0),
-            Some(latest_checkpoint_seq),
-            None,
-            Some(sender_filter),
-            CheckpointResponseField::EVENTS,
-        )
+        .checkpoints_stream()
+        .start_sequence_number(0)
+        .end_sequence_number(latest_checkpoint_seq)
+        .events_filter(sender_filter)
+        .read_mask(CheckpointResponseField::EVENTS)
         .await
         .expect("Failed to create sender events stream");
 
@@ -720,13 +801,11 @@ async fn test_event_filtering() {
 
     // Test 2: MoveEventTypeFilter - should receive only NFT events
     let mut nft_stream = client
-        .checkpoints_stream(
-            Some(0),
-            Some(latest_checkpoint_seq),
-            None,
-            Some(nft_filter),
-            CheckpointResponseField::EVENTS,
-        )
+        .checkpoints_stream()
+        .start_sequence_number(0)
+        .end_sequence_number(latest_checkpoint_seq)
+        .events_filter(nft_filter)
+        .read_mask(CheckpointResponseField::EVENTS)
         .await
         .expect("Failed to create NFT events stream");
 
@@ -765,13 +844,11 @@ async fn test_event_filtering() {
 
     // Test 3: AnyEventFilter - should receive sender_1 events, and all NFT events
     let mut any_stream = client
-        .checkpoints_stream(
-            Some(0),
-            Some(latest_checkpoint_seq),
-            None,
-            Some(any_filter),
-            CheckpointResponseField::EVENTS,
-        )
+        .checkpoints_stream()
+        .start_sequence_number(0)
+        .end_sequence_number(latest_checkpoint_seq)
+        .events_filter(any_filter)
+        .read_mask(CheckpointResponseField::EVENTS)
         .await
         .expect("Failed to create all events stream");
 

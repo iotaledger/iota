@@ -52,6 +52,23 @@ pub struct StoredEpochInfo {
     pub first_optimistic_sequence_number: i64,
 }
 
+/// Lower bounds of the sequence numbers of one epoch.
+#[derive(Queryable, Selectable, Debug, Clone, Default)]
+#[diesel(table_name = epochs)]
+#[diesel(check_for_backend(diesel::pg::Pg))]
+pub struct EpochLowerBounds {
+    /// The epoch of these bounds.
+    pub epoch: i64,
+    /// First checkpoint sequence number of this epoch.
+    pub first_checkpoint_id: i64,
+    /// First transaction sequence number of this epoch.
+    pub first_tx_sequence_number: i64,
+    /// First `optimistic_sequence_number` value belonging to this epoch.
+    ///
+    /// Assigned by the column default when the epoch row is inserted.
+    pub first_optimistic_sequence_number: i64,
+}
+
 /// Extracts the indexed epoch-info facts from a transaction's events.
 ///
 /// Returns `None` when no `SystemEpochInfoEvent` is present, as on a safe-mode
@@ -130,7 +147,7 @@ pub struct QueryableEpochSystemState {
 #[derive(Insertable, Identifiable, AsChangeset, Clone, Debug)]
 #[diesel(primary_key(epoch))]
 #[diesel(table_name = epochs)]
-pub(crate) struct StartOfEpochUpdate {
+pub struct StartOfEpochUpdate {
     pub epoch: i64,
     pub first_checkpoint_id: i64,
     pub first_tx_sequence_number: i64,
@@ -145,7 +162,7 @@ pub(crate) struct StartOfEpochUpdate {
 #[derive(Identifiable, AsChangeset, Clone, Debug)]
 #[diesel(primary_key(epoch))]
 #[diesel(table_name = epochs)]
-pub(crate) struct EndOfEpochUpdate {
+pub struct EndOfEpochUpdate {
     pub epoch: i64,
     pub network_total_transactions: i64,
     pub last_checkpoint_id: i64,
@@ -160,7 +177,7 @@ pub(crate) struct EndOfEpochUpdate {
 }
 
 impl StartOfEpochUpdate {
-    pub fn new(
+    pub(crate) fn new(
         new_system_state_summary: &IotaSystemStateSummary,
         first_checkpoint_id: u64,
         first_tx_sequence_number: u64,
@@ -189,7 +206,7 @@ impl StartOfEpochUpdate {
 }
 
 impl EndOfEpochUpdate {
-    pub fn new(
+    pub(crate) fn new(
         last_checkpoint_summary: &CertifiedCheckpointSummary,
         event: &IndexedEpochInfoEvent,
     ) -> Self {

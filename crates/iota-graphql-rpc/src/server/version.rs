@@ -16,6 +16,18 @@ use crate::{
 };
 
 pub(crate) static VERSION_HEADER: HeaderName = HeaderName::from_static("x-iota-rpc-version");
+pub(crate) static IOTA_SDK_GRAPHQL_CLIENT_VERSION_MIN_HEADER: HeaderName =
+    HeaderName::from_static("x-iota-sdk-graphql-client-version-min");
+
+/// Lowest `iota-sdk-graphql-client` version able to decode this service's
+/// responses, sent in the [`IOTA_SDK_GRAPHQL_CLIENT_VERSION_MIN_HEADER`] of every response.
+///
+/// Bump this alongside SDK releases containing wire-visible changes (e.g., new enum variants or
+/// renamed fields) to force older clients to reject the service and fail safely rather than
+/// panicking on un-decodable values. `scripts/check_min_iota_sdk_client_version.py` fails in CI
+/// when a change to the BCS schema of `iota-sdk-types` requires raising it. A change to the
+/// GraphQL schema is not checked and has to be raised by hand.
+pub(crate) const IOTA_SDK_GRAPHQL_CLIENT_VERSION_MIN: &str = "1.0.0";
 
 #[expect(unused)]
 pub(crate) struct IotaRpcVersion(Vec<u8>, Vec<Vec<u8>>);
@@ -93,7 +105,8 @@ pub(crate) async fn check_version_middleware(
 }
 
 /// Mark every outgoing response with a header indicating the precise version of
-/// the RPC that was used (including the patch version and sha).
+/// the RPC that was used (including the patch version and sha), and one with
+/// the lowest SDK version able to decode it.
 pub(crate) async fn set_version_middleware(
     State(version): State<Version>,
     request: Request,
@@ -104,6 +117,10 @@ pub(crate) async fn set_version_middleware(
     headers.insert(
         VERSION_HEADER.clone(),
         HeaderValue::from_static(version.full),
+    );
+    headers.insert(
+        IOTA_SDK_GRAPHQL_CLIENT_VERSION_MIN_HEADER.clone(),
+        HeaderValue::from_static(IOTA_SDK_GRAPHQL_CLIENT_VERSION_MIN),
     );
     response
 }
@@ -131,7 +148,13 @@ fn parse_version(version: &str) -> Option<(&str, &str)> {
 mod tests {
     use std::net::SocketAddr;
 
-    use axum::{Router, body::Body, middleware, routing::get};
+    use axum::{
+        Router,
+        body::Body,
+        http::header::{ACCESS_CONTROL_EXPOSE_HEADERS, ORIGIN},
+        middleware,
+        routing::get,
+    };
     use expect_test::expect;
     use http_body_util::BodyExt;
     use iota_metrics;
@@ -142,7 +165,7 @@ mod tests {
     use crate::{
         config::{ConnectionConfig, ServiceConfig, Version},
         metrics::Metrics,
-        server::builder::AppState,
+        server::builder::{AppState, ServerBuilder},
     };
 
     fn metrics() -> Metrics {
@@ -206,6 +229,11 @@ mod tests {
         serde_json::to_string_pretty(&value).unwrap()
     }
 
+    #[test]
+    fn iota_sdk_graphql_client_version_min_is_valid_semver() {
+        semver::Version::parse(IOTA_SDK_GRAPHQL_CLIENT_VERSION_MIN).unwrap();
+    }
+
     #[tokio::test]
     async fn successful() {
         let version = Version::for_testing();
@@ -220,6 +248,14 @@ mod tests {
             response.headers().get(&VERSION_HEADER),
             Some(&HeaderValue::from_static(version.full))
         );
+        assert_eq!(
+            response
+                .headers()
+                .get(&IOTA_SDK_GRAPHQL_CLIENT_VERSION_MIN_HEADER),
+            Some(&HeaderValue::from_static(
+                IOTA_SDK_GRAPHQL_CLIENT_VERSION_MIN
+            ))
+        );
     }
 
     #[tokio::test]
@@ -232,6 +268,41 @@ mod tests {
             response.headers().get(&VERSION_HEADER),
             Some(&HeaderValue::from_static(version.full))
         );
+        assert_eq!(
+            response
+                .headers()
+                .get(&IOTA_SDK_GRAPHQL_CLIENT_VERSION_MIN_HEADER),
+            Some(&HeaderValue::from_static(
+                IOTA_SDK_GRAPHQL_CLIENT_VERSION_MIN
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_origin_response_exposes_version_headers() {
+        let service = service().layer(ServerBuilder::cors().unwrap());
+        let request = Request::builder()
+            .uri("/graphql")
+            .header(ORIGIN, "https://example.com")
+            .body(Body::empty())
+            .unwrap();
+        let response = service.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let exposed: Vec<_> = response
+            .headers()
+            .get_all(ACCESS_CONTROL_EXPOSE_HEADERS)
+            .iter()
+            .flat_map(|value| value.to_str().unwrap().split(','))
+            .map(str::trim)
+            .collect();
+        for header in [&VERSION_HEADER, &IOTA_SDK_GRAPHQL_CLIENT_VERSION_MIN_HEADER] {
+            assert!(response.headers().contains_key(header));
+            assert!(
+                exposed.contains(&header.as_str()),
+                "{header} is not in {exposed:?}"
+            );
+        }
     }
 
     #[tokio::test]

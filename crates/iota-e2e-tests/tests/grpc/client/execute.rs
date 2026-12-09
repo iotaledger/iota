@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use iota_grpc_client::{GrpcError, read_mask_fields::TransactionField};
-use iota_grpc_types::read_mask_fields::ExecuteTransactionReadMask;
 use iota_macros::sim_test;
 use iota_sdk_types::{Address, UserSignature};
 use iota_test_transaction_builder::make_transfer_iota_transaction;
@@ -16,7 +15,7 @@ async fn execute_transaction_transfer() {
     let signed_tx = create_signed_transaction(&test_cluster).await;
 
     let result = client
-        .execute_transaction(signed_tx, None, ExecuteTransactionReadMask::default())
+        .execute_transaction(signed_tx)
         .await
         .expect("Failed to execute transaction");
 
@@ -62,7 +61,7 @@ async fn execute_transaction_transfer_outputs() {
         make_transfer_iota_transaction(&test_cluster.wallet, Some(recipient), Some(amount)).await;
 
     let result = client
-        .execute_transaction(tx.into(), None, ExecuteTransactionReadMask::default())
+        .execute_transaction(tx.into())
         .await
         .expect("Failed to execute transaction");
 
@@ -96,7 +95,8 @@ async fn execute_transaction_minimal_mask() {
     let signed_tx = create_signed_transaction(&test_cluster).await;
 
     let result = client
-        .execute_transaction(signed_tx, None, TransactionField::EFFECTS)
+        .execute_transaction(signed_tx)
+        .read_mask(TransactionField::EFFECTS)
         .await
         .expect("Failed to execute transaction");
 
@@ -147,9 +147,7 @@ async fn execute_transaction_invalid_signature() {
         bcs::from_bytes(&sig_bytes).expect("Corrupted signature should still deserialize");
     signed_tx.signatures = vec![corrupted_sig];
 
-    let result = client
-        .execute_transaction(signed_tx, None, ExecuteTransactionReadMask::default())
-        .await;
+    let result = client.execute_transaction(signed_tx).await;
 
     // With batch semantics, per-item validation errors come back as Error::Server
     let err = result.expect_err("Expected error for invalid signature");
@@ -174,11 +172,7 @@ async fn execute_transaction_idempotency() {
     let signed_tx = create_signed_transaction(&test_cluster).await;
 
     let result1 = client
-        .execute_transaction(
-            signed_tx.clone(),
-            None,
-            ExecuteTransactionReadMask::default(),
-        )
+        .execute_transaction(signed_tx.clone())
         .await
         .expect("First execution should succeed");
 
@@ -199,7 +193,7 @@ async fn execute_transaction_idempotency() {
     // The server uses TransactionOrchestrator with a NotifyRead pub-sub mechanism
     // that naturally returns cached effects for duplicates.
     let result2 = client
-        .execute_transaction(signed_tx, None, ExecuteTransactionReadMask::default())
+        .execute_transaction(signed_tx)
         .await
         .expect("Re-execution should return cached result");
 
@@ -215,4 +209,100 @@ async fn execute_transaction_idempotency() {
         ),
         "Re-execution should show success (cached result)"
     );
+}
+
+async fn execute_transaction_error(
+    client: &iota_grpc_client::GrpcClient,
+    tx: iota_sdk_types::SignedTransaction,
+) -> iota_grpc_types::google::rpc::Status {
+    match client
+        .execute_transaction(tx)
+        .await
+        .expect_err("the transaction must be rejected")
+    {
+        GrpcError::Server(status) => status,
+        other => panic!("expected a server error, got: {other:?}"),
+    }
+}
+
+#[sim_test]
+async fn execute_transaction_missing_gas_object_error() {
+    let (test_cluster, client) = setup_grpc_test(Some(1), None).await;
+    let (sender, _) = test_cluster
+        .wallet
+        .get_one_gas_object()
+        .await
+        .unwrap()
+        .unwrap();
+    let gas_price = test_cluster.get_reference_gas_price().await;
+    let missing_gas = iota_sdk_types::ObjectReference::new(
+        iota_sdk_types::ObjectId::new([7; 32]),
+        iota_sdk_types::Version::from_u64(1),
+        iota_sdk_types::ObjectDigest::new([0; 32]),
+    );
+    let tx = test_cluster.wallet.sign_transaction(
+        &iota_test_transaction_builder::TestTransactionBuilder::new(sender, missing_gas, gas_price)
+            .transfer_iota(Some(1), sender)
+            .build(),
+    );
+
+    // A quorum of validators lacks the object, so the driver stops retrying.
+    let status = execute_transaction_error(&client, tx.into()).await;
+    assert_eq!(
+        status.code,
+        i32::from(tonic::Code::InvalidArgument),
+        "{status:?}"
+    );
+    assert!(
+        status
+            .message
+            .contains("Could not find the referenced object"),
+        "{status:?}"
+    );
+    assert_eq!(status.details.len(), 1, "{status:?}");
+    let error_info = status.details[0]
+        .to_msg::<iota_grpc_types::google::rpc::ErrorInfo>()
+        .expect("the detail must be an ErrorInfo");
+    assert_eq!(error_info.reason, "REJECTED_BY_VALIDATORS");
+}
+
+#[sim_test]
+async fn execute_transaction_double_used_object_error() {
+    let (test_cluster, client) = setup_grpc_test(Some(1), None).await;
+
+    let first =
+        make_transfer_iota_transaction(&test_cluster.wallet, Some(Address::random()), Some(1))
+            .await;
+    let second =
+        make_transfer_iota_transaction(&test_cluster.wallet, Some(Address::random()), Some(2))
+            .await;
+    assert_ne!(first.digest(), second.digest());
+
+    client
+        .execute_transaction(first.into())
+        .await
+        .expect("the first transaction should execute");
+
+    let status = execute_transaction_error(&client, second.into()).await;
+    assert_eq!(
+        status.code,
+        i32::from(tonic::Code::InvalidArgument),
+        "{status:?}"
+    );
+    assert!(
+        status.message.starts_with(
+            "Transaction execution failed due to issues with transaction inputs, please review \
+             the errors and try again:"
+        ),
+        "{status:?}"
+    );
+    assert!(
+        status.message.contains("is not available for consumption"),
+        "{status:?}"
+    );
+    assert_eq!(status.details.len(), 1, "{status:?}");
+    let error_info = status.details[0]
+        .to_msg::<iota_grpc_types::google::rpc::ErrorInfo>()
+        .expect("the detail must be an ErrorInfo");
+    assert_eq!(error_info.reason, "REJECTED_BY_VALIDATORS");
 }

@@ -34,8 +34,7 @@ use serde::{Deserialize, Serialize};
 use typed_store_error::TypedStoreError;
 
 /// Default number of objects returned by
-/// [`TransactionBuilderLedgerClient::objects`] when no limit (or a zero
-/// limit) is given.
+/// [`TransactionBuilderLedgerClient::objects`] when no limit is given.
 const DEFAULT_OBJECTS_PAGE_SIZE: usize = 50;
 
 /// Upper bound on the number of objects returned by
@@ -90,6 +89,8 @@ pub enum Error {
     Node(#[from] IotaError),
     #[error("invalid objects page cursor: {0}")]
     Cursor(String),
+    #[error("the objects limit must be greater than 0")]
+    ZeroLimit,
     #[error("gRPC indexes are disabled on this node")]
     IndexesDisabled,
     #[error("protocol version {0} is not supported by this node")]
@@ -150,7 +151,8 @@ impl TransactionBuilderLedgerClient for NodeTransactionBuilderLedgerClient {
         limit: Option<usize>,
     ) -> Result<ObjectsPage, Self::Error> {
         let limit = match limit {
-            None | Some(0) => DEFAULT_OBJECTS_PAGE_SIZE,
+            None => DEFAULT_OBJECTS_PAGE_SIZE,
+            Some(0) => return Err(Error::ZeroLimit),
             Some(limit) => limit.min(MAX_OBJECTS_PAGE_SIZE),
         };
         let cursor = cursor

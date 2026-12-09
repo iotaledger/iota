@@ -68,16 +68,16 @@ public fun add_dynamic_field<Name: copy + drop + store, Value: store>(
     self
 }
 
+/// The `UID` of the account being built, so that another package can attach a field whose
+/// key only the framework constructs.
+public fun account_uid_mut(self: &mut AbstractAccountBuilder): &mut UID {
+    &mut self.account.id
+}
+
 /// Finish building the `AbstractAccount` and share the object.
 public fun build(self: AbstractAccountBuilder) {
     let AbstractAccountBuilder { account, authenticator } = self;
     account::create_account_v1(account, authenticator);
-}
-
-/// Finish building the `AbstractAccount` and freeze the object.
-public fun build_immutable(self: AbstractAccountBuilder) {
-    let AbstractAccountBuilder { account, authenticator } = self;
-    account::create_immutable_account_v1(account, authenticator);
 }
 
 /// Adds a new dynamic field to the account.

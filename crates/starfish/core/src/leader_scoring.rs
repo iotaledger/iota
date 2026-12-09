@@ -3,14 +3,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fmt::Debug,
     sync::Arc,
 };
 
 use serde::{Deserialize, Serialize};
 use starfish_config::AuthorityIndex;
-use tracing::instrument;
 
 use crate::{
     block_header::{BlockHeaderAPI, BlockRef},
@@ -24,10 +23,8 @@ use crate::{
 pub(crate) struct ReputationScores {
     /// Score per authority. Vec index is the `AuthorityIndex`.
     pub(crate) scores_per_authority: Vec<u64>,
-    /// The range of commits these scores were calculated from. Exception: on
-    /// the sliding-window path the *persisted* range is the committed
-    /// interval ending at the rotation boundary,
-    /// whereas the scores are aggregated over a deeper window ending
+    /// The committed interval ending at the rotation boundary these scores were
+    /// taken at. The scores are aggregated over a deeper window ending
     /// `MAX_PENDING_COMMITS` commits earlier.
     pub(crate) commit_range: CommitRange,
 }
@@ -104,195 +101,25 @@ impl ReputationScores {
     }
 }
 
-/// ScoringSubdag represents the scoring votes in a collection of subdags across
-/// multiple commits.
-/// These subdags are "scoring" for the purposes of leader schedule change. As
-/// new subdags are added, the DAG is traversed and votes for leaders are
-/// recorded and scored along with stake. On a leader schedule change, finalized
-/// reputation scores will be calculated based on the votes & stake collected in
-/// this struct.
-pub(crate) struct ScoringSubdag {
-    pub(crate) context: Arc<Context>,
-    pub(crate) commit_range: Option<CommitRange>,
-    // Only includes committed leaders for now.
-    // TODO: Include skipped leaders as well
-    pub(crate) leaders: HashSet<BlockRef>,
-    // A map of votes to the stake of strongly linked blocks that include that vote
-    // Note: Including stake aggregator so that we can quickly check if it exceeds
-    // quourum threshold and only include those scores for certain scoring strategies.
-    pub(crate) votes: BTreeMap<BlockRef, StakeAggregator<QuorumThreshold>>,
-}
-
-impl ScoringSubdag {
-    pub(crate) fn new(context: Arc<Context>) -> Self {
-        Self {
-            context,
-            commit_range: None,
-            leaders: HashSet::new(),
-            votes: BTreeMap::new(),
-        }
-    }
-
-    #[instrument(level = "trace", skip_all)]
-    pub(crate) fn add_subdags(&mut self, committed_subdags: Vec<SubDagBase>) {
-        let _s = self
-            .context
-            .metrics
-            .node_metrics
-            .scope_processing_time
-            .with_label_values(&["ScoringSubdag::add_unscored_committed_subdags"])
-            .start_timer();
-
-        // The vote traversal below feeds only the V2 boundary score computation;
-        // the sliding-window path scores from its running window aggregate
-        // instead. There only `commit_range` is needed (it drives rotation
-        // timing), so skip the per-commit traversal.
-        let sliding_window_enabled = self
-            .context
-            .protocol_config
-            .consensus_enable_sliding_window_leader_schedule();
-
-        for subdag in committed_subdags {
-            if let Some(commit_range) = self.commit_range.as_mut() {
-                commit_range.extend_to(subdag.commit_ref.index);
-            } else {
-                // If the commit range is not set, then set it to the range of the first
-                // committed subdag index.
-                self.commit_range = Some(CommitRange::new(
-                    subdag.commit_ref.index..=subdag.commit_ref.index,
-                ));
-            }
-
-            if sliding_window_enabled {
-                continue;
-            }
-
-            // Add the committed leader to the list of leaders we will be scoring.
-            tracing::trace!("Adding new committed leader {} for scoring", subdag.leader);
-            self.leaders.insert(subdag.leader);
-            // Check each block in subdag. Blocks are in order so we should traverse the
-            // oldest blocks first
-            for header in subdag.headers {
-                for ancestor in header.ancestors() {
-                    // Weak links may point to blocks with lower round numbers
-                    // than strong links.
-                    if ancestor.round != header.round().saturating_sub(1) {
-                        continue;
-                    }
-                    // If a blocks strong linked ancestor is in leaders, then
-                    // it's a vote for leader.
-                    if self.leaders.contains(ancestor) {
-                        // There should never be duplicate references to blocks
-                        // with strong linked ancestors to leader.
-                        tracing::trace!(
-                            "Found a vote {} for leader {ancestor} from authority {}",
-                            header.reference(),
-                            header.author()
-                        );
-                        assert!(
-                            self.votes
-                                .insert(header.reference(), StakeAggregator::new())
-                                .is_none(),
-                            "Vote {header} already exists. Duplicate vote found for leader {ancestor}"
-                        );
-                    }
-                    if let Some(stake) = self.votes.get_mut(ancestor) {
-                        // Vote is strongly linked to a future block, so we
-                        // consider this a distributed vote.
-                        tracing::trace!(
-                            "Found a distributed vote {ancestor} from authority {}",
-                            ancestor.author
-                        );
-                        stake.add(header.author(), &self.context.committee);
-                    }
-                }
-            }
-        }
-    }
-
-    // Iterate through votes and calculate scores for each authority based on
-    // distributed vote scoring strategy.
-    pub(crate) fn calculate_distributed_vote_scores(&self) -> ReputationScores {
-        let scores_per_authority = self.distributed_votes_scores();
-
-        // TODO: Normalize scores
-        ReputationScores::new(
-            self.commit_range
-                .clone()
-                .expect("CommitRange should be set if calculate_scores is called."),
-            scores_per_authority,
-        )
-    }
-
-    /// This scoring strategy aims to give scores based on overall vote
-    /// distribution. Instead of only giving one point for each vote that is
-    /// included in 2f+1 blocks. We give a score equal to the amount of
-    /// stake of all blocks that included the vote.
-    fn distributed_votes_scores(&self) -> Vec<u64> {
-        let _s = self
-            .context
-            .metrics
-            .node_metrics
-            .scope_processing_time
-            .with_label_values(&["ScoringSubdag::score_distributed_votes"])
-            .start_timer();
-
-        let num_authorities = self.context.committee.size();
-        let mut scores_per_authority = vec![0_u64; num_authorities];
-
-        for (vote, stake_agg) in self.votes.iter() {
-            let authority = vote.author;
-            let stake = stake_agg.stake();
-            tracing::trace!(
-                "[{}] scores +{stake} reputation for {authority}!",
-                self.context.own_index,
-            );
-            scores_per_authority[authority.value()] += stake;
-        }
-        scores_per_authority
-    }
-
-    pub(crate) fn scored_subdags_count(&self) -> usize {
-        if let Some(commit_range) = &self.commit_range {
-            commit_range.size()
-        } else {
-            0
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.leaders.is_empty() && self.votes.is_empty() && self.commit_range.is_none()
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.leaders.clear();
-        self.votes.clear();
-        self.commit_range = None;
-    }
-}
-
 /// Reputation multiplier applied to a strong vote relative to an ordinary vote.
-/// A strong vote (only produced under `consensus_starfish_speed`) is a stronger
-/// signal that the voter promptly saw and backed the leader — it attests
-/// holding the leader's transaction data, not just its header — so it scores
-/// double. This scorer only runs under
-/// `consensus_enable_sliding_window_leader_schedule`, so the weighting ships
-/// as part of the redesigned schedule and V2 scoring is unaffected.
+/// A strong vote is a stronger signal that the voter promptly saw and backed
+/// the leader — it attests holding the leader's transaction data, not just its
+/// header — so it scores double.
 const STRONG_VOTE_MULTIPLIER: u64 = 2;
 
 /// Compute the per-commit score contribution for the new commit `c`, scoring
 /// the oldest of the 3 pending commits (`c_minus_3`). Returns per-authority
 /// score deltas indexed by `AuthorityIndex`.
 ///
-/// V2's distributed-vote semantics with propagation lookahead bounded at r+2:
-/// for each authority A, `contribution[A]` is the sum of stake of authorities
+/// Distributed-vote scoring with propagation lookahead bounded at r+2: for
+/// each authority A, `contribution[A]` is the sum of stake of authorities
 /// whose round-(r+2) blocks strongly link to A's round-(r+1) voting block,
 /// where A's voting block strongly links to `c_minus_3`'s leader block (round
 /// r). The round-(r+1) and round-(r+2) blocks are collected from all three
 /// commits following `c_minus_3` (`c_minus_2`, `c_minus_1`, `c`).
 ///
-/// Under `consensus_starfish_speed`, a voting block that is a *strong* vote for
-/// the leader has its contribution multiplied by [`STRONG_VOTE_MULTIPLIER`].
+/// A voting block that is a *strong* vote for the leader has its contribution
+/// multiplied by [`STRONG_VOTE_MULTIPLIER`].
 ///
 /// Equivocation: if A has multiple voting blocks at r+1 within that window,
 /// `contribution[A] = 0`.
@@ -308,11 +135,6 @@ pub(crate) fn compute_per_commit_contribution(
     let r = leader_ref.round;
     let vote_round = r + 1;
     let certify_round = r + 2;
-
-    // Strong votes score double. Gate on the flag so a stray strong_vote on a
-    // non-speed block can never change scoring (strong votes only exist under
-    // starfish speed).
-    let double_strong_votes = context.protocol_config.consensus_starfish_speed();
 
     // Voting blocks at round r+1 that strongly link to the leader block, grouped
     // by author, each tagged with whether it is a strong vote for the leader.
@@ -371,7 +193,7 @@ pub(crate) fn compute_per_commit_contribution(
         .iter()
         .enumerate()
         .map(|(author, agg)| {
-            if double_strong_votes && strong_voter[author] {
+            if strong_voter[author] {
                 agg.stake() * STRONG_VOTE_MULTIPLIER
             } else {
                 agg.stake()
@@ -382,8 +204,6 @@ pub(crate) fn compute_per_commit_contribution(
 
 #[cfg(test)]
 mod tests {
-
-    use rstest::rstest;
 
     use super::*;
     use crate::{
@@ -470,41 +290,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_scoring_subdag() {
-        telemetry_subscribers::init_for_testing();
-        // The vote traversal that feeds these scores is skipped when the
-        // sliding-window schedule is on; run with it off.
-        let mut context = Context::new_for_test(4).0;
-        context
-            .protocol_config
-            .set_consensus_enable_sliding_window_leader_schedule_for_testing(false);
-        let context = Arc::new(context);
-        // Populate fully connected test blocks for round 0 ~ 3, authorities 0 ~ 3.
-        let mut dag_builder = DagBuilder::new(context.clone());
-        dag_builder.layers(1..=3).build();
-        // Build round 4 but with just the leader block
-        dag_builder
-            .layer(4)
-            .authorities(vec![
-                AuthorityIndex::new_for_test(1),
-                AuthorityIndex::new_for_test(2),
-                AuthorityIndex::new_for_test(3),
-            ])
-            .skip_block()
-            .build();
-
-        let mut scoring_subdag = ScoringSubdag::new(context);
-
-        for (sub_dag, _commit) in dag_builder.get_sub_dag_and_commits(1..=4) {
-            scoring_subdag.add_subdags(vec![sub_dag.base]);
-        }
-
-        let scores = scoring_subdag.calculate_distributed_vote_scores();
-        assert_eq!(scores.scores_per_authority, vec![5, 5, 5, 5]);
-        assert_eq!(scores.commit_range, (1..=4).into());
-    }
-
     /// Helper: build 4 fully-connected commits using `DagBuilder` and return
     /// their `SubDagBase`s in order [commit_1, commit_2, commit_3, commit_4].
     fn build_four_commits(context: Arc<Context>) -> Vec<SubDagBase> {
@@ -517,17 +302,10 @@ mod tests {
             .collect()
     }
 
-    #[rstest]
     #[tokio::test]
-    async fn test_compute_per_commit_contribution_full_connectivity(
-        #[values(false, true)] starfish_speed: bool,
-    ) {
+    async fn test_compute_per_commit_contribution_full_connectivity() {
         telemetry_subscribers::init_for_testing();
-        let mut context = Context::new_for_test(4).0;
-        context
-            .protocol_config
-            .set_consensus_starfish_speed_for_testing(starfish_speed);
-        let context = Arc::new(context);
+        let context = Arc::new(Context::new_for_test(4).0);
         let subdags = build_four_commits(context.clone());
         assert_eq!(subdags.len(), 4);
 
@@ -541,10 +319,9 @@ mod tests {
 
         // In a fully-connected DAG, every authority votes for commit-1's leader and
         // every round-(r+2) block certifies every voting block. So every authority's
-        // contribution equals the full committee stake — doubled under
-        // StarfishSpeed, where every one of these votes is a strong vote.
-        let vote_weight: u64 = if starfish_speed { 2 } else { 1 };
-        let expected_per_authority: u64 = context.committee.total_stake() * vote_weight;
+        // contribution equals the full committee stake — doubled, since every
+        // one of these votes is a strong vote.
+        let expected_per_authority: u64 = context.committee.total_stake() * 2;
         assert_eq!(
             contribution,
             vec![expected_per_authority; context.committee.size()],
@@ -700,11 +477,8 @@ mod tests {
     #[tokio::test]
     async fn test_compute_per_commit_contribution_doubles_strong_vote() {
         telemetry_subscribers::init_for_testing();
-        // Strong votes score double under starfish speed.
-        let mut ctx = Context::new_for_test(4).0;
-        ctx.protocol_config
-            .set_consensus_starfish_speed_for_testing(true);
-        let context = Arc::new(ctx);
+        // Strong votes score double.
+        let context = Arc::new(Context::new_for_test(4).0);
         let committee = &context.committee;
         let r: Round = 10;
         let leader_authority = AuthorityIndex::new_for_test(0);
@@ -762,34 +536,5 @@ mod tests {
             "ordinary vote earns the certifying stake"
         );
         assert_eq!(scores[2], 2 * stake_3, "strong vote earns double");
-    }
-
-    #[tokio::test]
-    async fn test_add_subdags_skips_vote_scoring_when_sliding_window_enabled() {
-        let mut context = Context::new_for_test(4).0;
-        context
-            .protocol_config
-            .set_consensus_enable_sliding_window_leader_schedule_for_testing(true);
-        let context = Arc::new(context);
-
-        // A fully-connected DAG that would produce non-zero votes on the V2 path.
-        let mut dag_builder = DagBuilder::new(context.clone());
-        dag_builder.layers(1..=4).build();
-
-        let mut scoring_subdag = ScoringSubdag::new(context);
-        for (sub_dag, _commit) in dag_builder.get_sub_dag_and_commits(1..=4) {
-            scoring_subdag.add_subdags(vec![sub_dag.base]);
-        }
-
-        // The commit range is still maintained — it is what drives rotation
-        // timing (`scored_subdags_count` / `is_empty`) on the sliding-window path.
-        assert_eq!(scoring_subdag.scored_subdags_count(), 4);
-        assert_eq!(scoring_subdag.commit_range, Some(CommitRange::new(1..=4)));
-        assert!(!scoring_subdag.is_empty());
-
-        // But the per-commit vote traversal was skipped: no leaders or votes
-        // accumulated, so the V2 boundary score computation is never fed.
-        assert!(scoring_subdag.leaders.is_empty());
-        assert!(scoring_subdag.votes.is_empty());
     }
 }

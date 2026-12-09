@@ -12,11 +12,11 @@ use iota_indexer::{models::events::StoredEvent, schema::events};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    consistency::Checkpointed,
+    consistency::{Checkpointed, TransactionCursor},
     filter,
     raw_query::RawQuery,
     types::{
-        cursor::{self, Paginated, RawPaginated, ScanLimited, Target},
+        cursor::{self, Paginated, RawPaginated, Target},
         event::Query,
         uint53::UInt53,
     },
@@ -129,7 +129,11 @@ impl Checkpointed for Cursor {
     }
 }
 
-impl ScanLimited for Cursor {}
+impl TransactionCursor for Cursor {
+    fn tx_sequence_number(&self) -> u64 {
+        u64::from(self.tx)
+    }
+}
 
 impl Target<Cursor> for EvLookup {
     fn cursor(&self, checkpoint_viewed_at: u64) -> Cursor {

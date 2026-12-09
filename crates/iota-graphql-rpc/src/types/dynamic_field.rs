@@ -22,10 +22,10 @@ use crate::{
     filter,
     raw_query::RawQuery,
     types::{
-        available_range::AvailableRange,
         base64::Base64,
         cursor::{Page, Target},
         iota_address::IotaAddress,
+        ledger_view::{LedgerView, LedgerViewKind},
         move_object::MoveObject,
         move_value::MoveValue,
         object::{self, ActiveObject, Object, StoredBackwardObject},
@@ -57,13 +57,12 @@ pub(crate) struct DynamicFieldName {
 /// runtime, and can have arbitrary user-assigned names. There are two sub-types
 /// of dynamic fields:
 ///
-/// 1) Dynamic Fields can store any value that has the `store` ability, however
-///    an object stored in this kind of field will be considered wrapped and
-///    will not be accessible directly via its ID by external tools (explorers,
-///    wallets, etc) accessing storage.
-/// 2) Dynamic Object Fields values must be IOTA objects (have the `key` and
-///    `store` abilities, and id: UID as the first field), but will still be
-///    directly accessible off-chain via their object ID after being attached.
+/// 1) Dynamic Fields can store any value that has the `store` ability, however an object stored in
+///    this kind of field will be considered wrapped and will not be accessible directly via its ID
+///    by external tools (explorers, wallets, etc) accessing storage.
+/// 2) Dynamic Object Fields values must be IOTA objects (have the `key` and `store` abilities, and
+///    id: UID as the first field), but will still be directly accessible off-chain via their object
+///    ID after being attached.
 #[Object]
 impl DynamicField {
     /// The string type, data, and serialized value of the DynamicField's 'name'
@@ -189,7 +188,7 @@ impl DynamicField {
     /// `checkpoint_viewed-at` parameter.`
     pub(crate) async fn paginate(
         db: &Db,
-        page: Page<object::Cursor>,
+        mut page: Page<object::Cursor>,
         parent: IotaAddress,
         parent_version: Option<u64>,
         checkpoint_viewed_at: u64,
@@ -203,15 +202,18 @@ impl DynamicField {
 
         let max_available_range = db.max_available_range;
 
-        let Some((prev, next, results)) = db
+        let Some((checkpoint_viewed_at, (prev, next, results))) = db
             .execute_repeatable(move |conn| {
-                if !AvailableRange::is_checkpoint_in_backward_history_range(
-                    conn,
-                    checkpoint_viewed_at,
-                    max_available_range,
-                )? {
+                let ledger_view = LedgerView::resolve(conn, max_available_range)?;
+                let Some(checkpoint_viewed_at) =
+                    ledger_view.resolve_checkpoint(checkpoint_viewed_at)
+                else {
                     return Ok::<_, diesel::result::Error>(None);
                 };
+
+                if ledger_view.kind == LedgerViewKind::Live {
+                    page.set_live_view(checkpoint_viewed_at);
+                }
 
                 let query = match parent_version {
                     Some(pv) => dynamic_fields::query(parent, pv, &page),
@@ -220,11 +222,14 @@ impl DynamicField {
                     }
                 };
 
-                Ok(Some(page.paginate_raw_query::<StoredBackwardObject>(
-                    conn,
+                Ok(Some((
                     checkpoint_viewed_at,
-                    query,
-                )?))
+                    page.paginate_raw_query::<StoredBackwardObject>(
+                        conn,
+                        checkpoint_viewed_at,
+                        query,
+                    )?,
+                )))
             })
             .await?
         else {

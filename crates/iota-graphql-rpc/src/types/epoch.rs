@@ -12,19 +12,21 @@ use iota_sdk_types::CheckpointCommitment as EpochCommitment;
 
 use crate::{
     config::DEFAULT_PAGE_SIZE,
-    connection::ScanConnection,
     context_data::db_data_provider::PgManager,
     data::{DataLoader, Db, DbConnection, QueryExecutor},
     error::Error,
     server::watermark_task::Watermark,
     types::{
         big_int::BigInt,
-        checkpoint::{self, Checkpoint},
+        chain_identifier::ChainIdentifierCache,
+        checkpoint::{self, Checkpoint, CheckpointConnection},
         cursor::Page,
         date_time::DateTime,
         protocol_config::ProtocolConfigs,
         system_state_summary::{NativeStateValidatorInfo, SystemStateSummary},
-        transaction_block::{self, TransactionBlock, TransactionBlockFilter},
+        transaction_block::{
+            self, TransactionBlock, TransactionBlockConnection, TransactionBlockFilter,
+        },
         uint53::UInt53,
         validator_set::ValidatorSet,
     },
@@ -173,10 +175,18 @@ impl Epoch {
 
     #[graphql(flatten)]
     async fn system_state_summary(&self, ctx: &Context<'_>) -> Result<SystemStateSummary> {
-        let state = ctx
+        let mut state = ctx
             .data_unchecked::<PgManager>()
             .fetch_iota_system_state(Some(self.stored.epoch as u64))
             .await?;
+        let chain = ctx
+            .data_unchecked::<ChainIdentifierCache>()
+            .read(ctx.data_unchecked(), ctx.data_unchecked())
+            .await
+            .extend()?
+            .into_inner()
+            .chain();
+        state.apply_protocol_config_validator_parameters(chain);
         Ok(SystemStateSummary { native: state })
     }
 
@@ -209,7 +219,7 @@ impl Epoch {
         after: Option<checkpoint::Cursor>,
         last: Option<u64>,
         before: Option<checkpoint::Cursor>,
-    ) -> Result<Connection<String, Checkpoint>> {
+    ) -> Result<CheckpointConnection> {
         let page = Page::from_params(ctx.data_unchecked(), first, after, last, before)?;
         let epoch = self.stored.epoch as u64;
         Checkpoint::paginate(
@@ -223,33 +233,6 @@ impl Epoch {
     }
 
     /// The epoch's corresponding transaction blocks.
-    ///
-    /// `scanLimit` restricts the number of candidate transactions scanned when
-    /// gathering a page of results. It is required for queries that apply two
-    /// or more complex filters (on function, affected address, recipient, input
-    /// object, changed object, or wrapped or deleted object), and can be at
-    /// most `serviceConfig.maxScanLimit`. A `kind` filter cannot be
-    /// combined with any of them.
-    ///
-    /// When the scan limit is reached the page will be returned even if it has
-    /// fewer than `first` results when paginating forward (`last` when
-    /// paginating backwards). If there are more transactions to scan,
-    /// `pageInfo.hasNextPage` (or `pageInfo.hasPreviousPage`) will be set to
-    /// `true`, and `PageInfo.endCursor` (or `PageInfo.startCursor`) will be set
-    /// to the last transaction that was scanned as opposed to the last (or
-    /// first) transaction in the page.
-    ///
-    /// Requesting the next (or previous) page after this cursor will resume the
-    /// search, scanning the next `scanLimit` many transactions in the
-    /// direction of pagination, and so on until all transactions in the
-    /// scanning range have been visited.
-    ///
-    /// By default, the scanning range consists of all transactions in this
-    /// epoch.
-    ///
-    /// DEPRECATION NOTICE: Support for the combination of two or more complex
-    /// filters as discussed above will stop with the v1.38 release. `scanLimit`
-    /// will thus become obsolete and will be removed as well.
     #[graphql(
         complexity = "first.or(last).unwrap_or(DEFAULT_PAGE_SIZE as u64) as usize * child_complexity"
     )]
@@ -261,11 +244,7 @@ impl Epoch {
         last: Option<u64>,
         before: Option<transaction_block::Cursor>,
         filter: Option<TransactionBlockFilter>,
-        #[graphql(
-            deprecation = "`scanLimit` will be removed with v1.38, along with the support for combining complex filters."
-        )]
-        scan_limit: Option<u64>,
-    ) -> Result<ScanConnection<String, TransactionBlock>> {
+    ) -> Result<TransactionBlockConnection> {
         let page = Page::from_params(ctx.data_unchecked(), first, after, last, before)?;
 
         let Some(filter) = filter
@@ -285,10 +264,14 @@ impl Epoch {
                 ..Default::default()
             })
         else {
-            return Ok(ScanConnection::new(false, false));
+            return Ok(Connection::with_additional_fields(
+                false,
+                false,
+                Default::default(),
+            ));
         };
 
-        TransactionBlock::paginate(ctx, page, filter, self.checkpoint_viewed_at, scan_limit)
+        TransactionBlock::paginate(ctx, page, filter, self.checkpoint_viewed_at)
             .await
             .extend()
     }

@@ -22,22 +22,18 @@ use crate::IngestionResult;
 ///
 /// # Arguments
 ///
-/// * `url`: The URL of the remote store. The scheme of the URL determines the
-///   storage provider:
+/// * `url`: The URL of the remote store. The scheme of the URL determines the storage provider:
 ///     * `http://` or `https://`: HTTP-based store.
 ///     * `gs://`: Google Cloud Storage.
 ///     * `s3://` or other AWS S3-compatible URL: Amazon S3.
-/// * `remote_store_options`: A vector of key-value pairs representing
-///   provider-specific options.
+/// * `remote_store_options`: A vector of key-value pairs representing provider-specific options.
 ///     * For GCS: See [`object_store::gcp::GoogleConfigKey`] for valid keys.
 ///     * For S3: See [`object_store::aws::AmazonS3ConfigKey`] for valid keys.
-///     * For HTTP: No options are currently supported. This parameter should be
-///       empty.
-/// * `request_timeout_secs`: The timeout duration (in seconds) for individual
-///   requests. This timeout is used to set a slightly longer retry timeout
-///   (request_timeout_secs + 1) internally, even though retries are disabled.
-///   This is done to ensure that the overall operation doesn't hang
-///   indefinitely.
+///     * For HTTP: No options are currently supported. This parameter should be empty.
+/// * `request_timeout_secs`: The timeout duration (in seconds) for individual requests. This
+///   timeout is used to set a slightly longer retry timeout (request_timeout_secs + 1) internally,
+///   even though retries are disabled. This is done to ensure that the overall operation doesn't
+///   hang indefinitely.
 ///
 /// # Examples
 ///
@@ -104,25 +100,24 @@ pub fn create_remote_store_client(
 /// and options. It allows configuring retry behavior through the `retry_config`
 /// argument.
 ///
+/// The function sets `ring` as the default crypto provider for `rustls`, if it has not been already
+/// set. Users that want to install another provider are thus advised to do so before calling this
+/// function.
+///
 /// # Arguments
 ///
-/// * `url`: The URL of the remote store.  The scheme of the URL determines the
-///   storage provider:
+/// * `url`: The URL of the remote store.  The scheme of the URL determines the storage provider:
 ///     * `http://` or `https://`:  HTTP-based store.
 ///     * `gs://`: Google Cloud Storage.
 ///     * `s3://` or other AWS S3-compatible URL: Amazon S3.
-/// * `remote_store_options`: A vector of key-value pairs representing
-///   provider-specific options.
+/// * `remote_store_options`: A vector of key-value pairs representing provider-specific options.
 ///     * For GCS:  See [`object_store::gcp::GoogleConfigKey`] for valid keys.
 ///     * For S3: See [`object_store::aws::AmazonS3ConfigKey`] for valid keys.
-///     * For HTTP: No options are currently supported. This parameter should be
-///       empty.
-/// * `request_timeout_secs`: The timeout duration (in seconds) for individual
-///   requests.
-/// * `retry_config`: A [`RetryConfig`] struct defining the retry strategy. This
-///   allows fine-grained control over the number of retries, backoff behavior,
-///   and retry timeouts.  See the documentation for
-///   [`object_store::RetryConfig`] for details.
+///     * For HTTP: No options are currently supported. This parameter should be empty.
+/// * `request_timeout_secs`: The timeout duration (in seconds) for individual requests.
+/// * `retry_config`: A [`RetryConfig`] struct defining the retry strategy. This allows fine-grained
+///   control over the number of retries, backoff behavior, and retry timeouts.  See the
+///   documentation for [`object_store::RetryConfig`] for details.
 ///
 /// # Examples
 ///
@@ -176,6 +171,9 @@ pub fn create_remote_store_client_with_ops(
     request_timeout_secs: u64,
     retry_config: RetryConfig,
 ) -> IngestionResult<Box<dyn ObjectStore>> {
+    // Every store below builds a reqwest client, which panics if no rustls
+    // crypto provider is installed.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let client_options = ClientOptions::new()
         .with_timeout(Duration::from_secs(request_timeout_secs))
         .with_allow_http(true);
@@ -218,4 +216,35 @@ pub(crate) fn reset_backoff(backoff: &ExponentialBackoff) -> ExponentialBackoff 
     let mut backoff = backoff.clone();
     backoff.reset();
     backoff
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make(url: &str, options: Vec<(String, String)>) {
+        create_remote_store_client_with_ops(url.to_string(), options, 30, RetryConfig::default())
+            .unwrap();
+    }
+
+    #[test]
+    fn http_store() {
+        make("http://localhost:1/", vec![]);
+    }
+
+    #[test]
+    fn gcs_store() {
+        make(
+            "gs://bucket",
+            vec![("google_skip_signature".to_string(), "true".to_string())],
+        );
+    }
+
+    #[test]
+    fn s3_store() {
+        make(
+            "s3://bucket",
+            vec![("aws_region".to_string(), "us-east-1".to_string())],
+        );
+    }
 }

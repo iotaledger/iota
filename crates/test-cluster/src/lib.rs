@@ -2,8 +2,11 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod smart_account;
+
 use std::{
     collections::HashMap,
+    ffi::OsString,
     net::SocketAddr,
     num::NonZeroUsize,
     path::PathBuf,
@@ -17,11 +20,13 @@ use iota_config::{
     Config, ExecutionCacheConfig, IOTA_CLIENT_CONFIG, IOTA_KEYSTORE_FILENAME, IOTA_NETWORK_CONFIG,
     NodeConfig, PersistedConfig,
     genesis::Genesis,
-    node::{AuthorityOverloadConfig, GrpcApiConfig, RunWithRange},
+    node::{AuthorityOverloadConfig, GrpcApiConfig, RunWithRange, StateSnapshotConfig},
     transaction_deny_config::TransactionDenyConfig,
 };
 use iota_core::{
-    authority_aggregator::AuthorityAggregator, authority_client::NetworkAuthorityClient,
+    authority::authority_per_epoch_store::ConsensusStats,
+    authority_aggregator::AuthorityAggregator,
+    authority_client::{NetworkAuthorityClient, validator_v2::ValidatorV2API},
 };
 use iota_grpc_client::read_mask_fields::TransactionField;
 use iota_json_rpc_api::{IndexerApiClient, TransactionBuilderClient, WriteApiClient};
@@ -54,6 +59,7 @@ use iota_swarm_config::{
         SupportedProtocolVersionsCallback,
     },
     node_config_builder::{FullnodeConfigBuilder, ValidatorConfigBuilder},
+    node_config_override::NodeConfigOverride,
 };
 use iota_test_transaction_builder::TestTransactionBuilder;
 use iota_types::{
@@ -61,16 +67,16 @@ use iota_types::{
     committee::{Committee, CommitteeTrait, EpochId},
     crypto::{AccountPrivateKey, get_key_pair},
     effects::TransactionEffectsAPI,
-    error::IotaResult,
+    error::{IotaError, IotaResult},
     iota_system_state::{
         IotaSystemState, IotaSystemStateTrait,
         epoch_start_iota_system_state::EpochStartSystemStateTrait,
     },
-    messages_grpc::HandleCertificateRequestV1,
+    messages_grpc::{HandleCertificateRequestV1, TxStatusUpdate},
     object::Object,
     quorum_driver_types::{ExecuteTransactionRequestType, ExecuteTransactionRequestV1},
     supported_protocol_versions::SupportedProtocolVersions,
-    traffic_control::{PolicyConfig, RemoteFirewallConfig},
+    traffic_control::PolicyConfig,
     transaction::{CertifiedTransaction, TransactionEnvelope},
     utils::to_sender_signed_transaction,
 };
@@ -81,6 +87,7 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 use tracing::{error, info};
+use typed_store::rocks::disable_fallocate;
 
 const NUM_VALIDATOR: usize = 4;
 
@@ -123,37 +130,92 @@ pub struct TestCluster {
     faucet: Option<Faucet>,
 }
 
-/// Reverts the P-COOL protocol flag override when dropped.
+/// Sets environment variables while alive, and gives each the value it had
+/// before when dropped. So when guards are dropped in the reverse order of
+/// their creation, as local variables are, dropping one leaves the others in
+/// force.
+///
+/// [`ProtocolConfig::apply_overrides_for_testing()`] is thread-local and does
+/// not reach the tasks a cluster spawns, so tests set protocol config
+/// overrides through these environment variables instead, before the cluster
+/// is built.
 #[must_use = "the override only holds while the guard is alive"]
-pub struct PcoolFlowOverride;
+pub struct ProtocolEnvOverride {
+    /// Each variable set, with the value it had before, in the order set.
+    previous_values: Vec<(&'static str, Option<OsString>)>,
+}
 
-impl Drop for PcoolFlowOverride {
+impl ProtocolEnvOverride {
+    /// Sets each variable of `overrides` to its value.
+    pub fn new(overrides: &[(&'static str, &str)]) -> Self {
+        let previous_values = overrides
+            .iter()
+            .map(|&(key, value)| {
+                let previous_value = std::env::var_os(key);
+                // SAFETY: called before the cluster is built, on the test
+                // thread.
+                unsafe { std::env::set_var(key, value) };
+                (key, previous_value)
+            })
+            .collect();
+
+        Self { previous_values }
+    }
+}
+
+impl Drop for ProtocolEnvOverride {
     fn drop(&mut self) {
-        // SAFETY: paired with `override_pcool_flow`; both run on the test
-        // thread, outside the cluster's lifetime.
-        unsafe {
-            std::env::remove_var("IOTA_PROTOCOL_CONFIG_OVERRIDE_ENABLE");
-            std::env::remove_var("IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE_ENABLE_PCOOL_FLOW");
+        // In reverse order, so a variable set twice gets back the value it
+        // had before the first.
+        for (key, previous_value) in self.previous_values.iter().rev() {
+            // SAFETY: runs on the test thread, outside the cluster's lifetime.
+            unsafe {
+                match previous_value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
         }
     }
 }
 
 /// Sets the P-COOL protocol flag for every node of a test cluster built while
-/// the returned guard is alive.
-///
-/// `ProtocolConfig::apply_overrides_for_testing` is thread-local and does not
-/// reach the tasks a cluster spawns, so the flag goes through the protocol
-/// config environment overrides instead.
-pub fn override_pcool_flow(enabled: bool) -> PcoolFlowOverride {
-    // SAFETY: called before the cluster is built, on the test thread.
-    unsafe {
-        std::env::set_var("IOTA_PROTOCOL_CONFIG_OVERRIDE_ENABLE", "1");
-        std::env::set_var(
+/// the returned guard is alive. Turning the flow off also turns validator
+/// attestation and `ClaimAccount` off, since neither can run without the flow.
+pub fn override_pcool_flow(enabled: bool) -> ProtocolEnvOverride {
+    let flag = enabled.to_string();
+    let mut overrides = vec![
+        ("IOTA_PROTOCOL_CONFIG_OVERRIDE_ENABLE", "1"),
+        (
             "IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE_ENABLE_PCOOL_FLOW",
-            enabled.to_string(),
-        );
+            flag.as_str(),
+        ),
+    ];
+    if !enabled {
+        overrides.push((
+            "IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE_ENABLE_VALIDATOR_ATTESTATION",
+            "false",
+        ));
+        overrides.push((
+            "IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE_ENABLE_CLAIM_ACCOUNT_TRANSACTION",
+            "false",
+        ));
     }
-    PcoolFlowOverride
+
+    ProtocolEnvOverride::new(&overrides)
+}
+
+/// Sets the validator attestation flag for every node of a test cluster built
+/// while the returned guard is alive, leaving the P-COOL flow as the protocol
+/// version has it.
+pub fn override_validator_attestation(enabled: bool) -> ProtocolEnvOverride {
+    ProtocolEnvOverride::new(&[
+        ("IOTA_PROTOCOL_CONFIG_OVERRIDE_ENABLE", "1"),
+        (
+            "IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE_ENABLE_VALIDATOR_ATTESTATION",
+            &enabled.to_string(),
+        ),
+    ])
 }
 
 impl TestCluster {
@@ -542,6 +604,48 @@ impl TestCluster {
             .expect("timed out waiting for reconfiguration to complete");
     }
 
+    /// Waits until a header of every committee member has been committed in
+    /// `epoch`. Scorer version 3 gives a member without one a score of 0 for
+    /// the epoch.
+    pub async fn wait_for_committed_header_of_each_committee_member(&self, epoch: EpochId) {
+        let handle = self
+            .swarm
+            .committee_validators()
+            .next()
+            .and_then(|node| node.get_node_handle())
+            .expect("a committee validator must be running");
+        timeout(Duration::from_secs(60), async {
+            loop {
+                let all_committed = handle.with(|node| {
+                    let epoch_store = node.state().epoch_store_for_testing();
+                    epoch_store.epoch() == epoch
+                        && match epoch_store
+                            .tables()
+                            .unwrap()
+                            .get_last_consensus_stats()
+                            .unwrap()
+                        {
+                            Some(stats) => match stats.stats {
+                                ConsensusStats::V2(stats) => {
+                                    stats.num_committed_header_rounds.iter().all(|&n| n > 0)
+                                }
+                                ConsensusStats::V1(_) => true,
+                            },
+                            None => false,
+                        }
+                });
+                if all_committed {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("every committee member must have a committed header in epoch {epoch}")
+        });
+    }
+
     /// Upgrade the network protocol version, by restarting every validator with
     /// a new supported versions.
     /// Note that we don't restart the fullnode here, and it is assumed that the
@@ -677,11 +781,9 @@ impl TestCluster {
     pub async fn execute_transaction(&self, tx: TransactionEnvelope) -> TransactionEffects {
         let executed = self
             .grpc_client()
-            .execute_transaction(
-                tx.into(),
-                CHECKPOINT_INCLUSION_TIMEOUT_MS,
-                TransactionField::EFFECTS_BCS,
-            )
+            .execute_transaction(tx.into())
+            .checkpoint_inclusion_timeout_ms(CHECKPOINT_INCLUSION_TIMEOUT_MS)
+            .read_mask(TransactionField::EFFECTS_BCS)
             .await
             .unwrap_or_else(|e| panic!("Transaction submission failed: {e}"))
             .into_inner();
@@ -698,14 +800,20 @@ impl TestCluster {
     }
 
     /// Different from `execute_transaction`, this function returns raw
-    /// effects, events and extra objects returned by the validators,
-    /// aggregated manually (without authority aggregator). It also does not
-    /// check whether the transaction is executed successfully. In order to
-    /// keep the fullnode up-to-date so that latter queries can read consistent
-    /// results, it executes the transaction again through the fullnode's gRPC
-    /// API. This is less efficient and verbose, but can be used if more
-    /// details are needed from the execution results, and if the transaction
-    /// is expected to fail.
+    /// effects and events, and does not check whether the transaction is
+    /// executed successfully. It can be used if more details are needed from
+    /// the execution results, and if the transaction is expected to fail.
+    ///
+    /// With the certificate flow, the effects and events are the ones the
+    /// validators returned, aggregated manually (without authority
+    /// aggregator). To keep the fullnode up-to-date so that latter queries
+    /// can read consistent results, the transaction is executed again through
+    /// the fullnode's gRPC API.
+    ///
+    /// With the P-COOL flow there is no certificate to hand to the validators.
+    /// The transaction goes through the fullnode's transaction orchestrator,
+    /// and the effects are the fullnode's own; they are not compared with the
+    /// validators'.
     pub async fn execute_transaction_return_raw_effects(
         &self,
         tx: TransactionEnvelope,
@@ -717,11 +825,9 @@ impl TestCluster {
             .submit_transaction_to_validators(tx.clone(), &self.get_validator_pubkeys())
             .await?;
         self.grpc_client()
-            .execute_transaction(
-                tx.into(),
-                CHECKPOINT_INCLUSION_TIMEOUT_MS,
-                TransactionField::EFFECTS_BCS,
-            )
+            .execute_transaction(tx.into())
+            .checkpoint_inclusion_timeout_ms(CHECKPOINT_INCLUSION_TIMEOUT_MS)
+            .read_mask(TransactionField::EFFECTS_BCS)
             .await
             .unwrap();
         Ok(results)
@@ -733,7 +839,7 @@ impl TestCluster {
     /// The P-COOL flow has no certificate to hand to individual validators, so
     /// this is the counterpart of `submit_transaction_to_validators` for
     /// callers that only need the raw execution results.
-    async fn execute_transaction_via_orchestrator(
+    pub async fn execute_transaction_via_orchestrator(
         &self,
         tx: TransactionEnvelope,
     ) -> anyhow::Result<(TransactionEffects, TransactionEvents)> {
@@ -758,6 +864,55 @@ impl TestCluster {
             response.effects.effects,
             response.events.unwrap_or_default(),
         ))
+    }
+
+    /// Sends `tx` to one validator with `submit_tx` and returns the single
+    /// status update it answers with.
+    ///
+    /// Opens a new connection to the validator, so it also reaches one that
+    /// was restarted, unlike the clients of [`Self::authority_aggregator`].
+    pub async fn submit_tx_to_validator(
+        &self,
+        authority: &AuthorityName,
+        tx: TransactionEnvelope,
+    ) -> Result<TxStatusUpdate, IotaError> {
+        let client = {
+            let config = self.swarm.node(authority).unwrap().config();
+            NetworkAuthorityClient::connect_lazy(
+                &config
+                    .network_address
+                    .clone()
+                    .rewrite_udp_to_tcp()
+                    .rewrite_http_to_https(),
+                config.network_private_key().public_key(),
+            )
+        };
+        let mut updates = client
+            .submit_tx(vec![tx], Some(SocketAddr::new([127, 0, 0, 1].into(), 0)))
+            .await?;
+        assert_eq!(
+            updates.len(),
+            1,
+            "one transaction gets one status update, got: {updates:?}"
+        );
+        Ok(updates.remove(0).1)
+    }
+
+    /// Sends `tx` to one validator with `submit_tx`, expects the validator to
+    /// reject it, and returns the error.
+    pub async fn submit_tx_expecting_rejection(
+        &self,
+        authority: &AuthorityName,
+        tx: TransactionEnvelope,
+    ) -> IotaError {
+        let update = self
+            .submit_tx_to_validator(authority, tx)
+            .await
+            .expect("the submit_tx stream should open");
+        let TxStatusUpdate::Rejected { error } = update else {
+            panic!("expected the transaction to be rejected, got: {update:?}");
+        };
+        error
     }
 
     pub fn authority_aggregator(&self) -> Arc<AuthorityAggregator<NetworkAuthorityClient>> {
@@ -1133,15 +1288,17 @@ pub struct TestClusterBuilder {
     execution_cache_config: Option<ExecutionCacheConfig>,
     data_ingestion_dir: Option<PathBuf>,
     fullnode_run_with_range: Option<RunWithRange>,
+    fullnode_num_epochs_to_retain_for_indexes: Option<u64>,
     fullnode_policy_config: Option<PolicyConfig>,
-    fullnode_fw_config: Option<RemoteFirewallConfig>,
     fullnode_enable_grpc_api: bool,
+    fullnode_state_snapshot_config: Option<StateSnapshotConfig>,
     fullnode_grpc_api_config: Option<GrpcApiConfig>,
     max_submit_position: Option<usize>,
     submit_delay_step_override_millis: Option<u64>,
     validator_global_state_hash_v1_enabled_config: GlobalStateHashV1EnabledConfig,
     disable_address_verification_cooldown: bool,
     chain_override: Option<Chain>,
+    node_config_overrides: Vec<NodeConfigOverride>,
 }
 
 impl TestClusterBuilder {
@@ -1165,9 +1322,10 @@ impl TestClusterBuilder {
             execution_cache_config: None,
             data_ingestion_dir: None,
             fullnode_run_with_range: None,
+            fullnode_num_epochs_to_retain_for_indexes: None,
             fullnode_policy_config: None,
-            fullnode_fw_config: None,
             fullnode_enable_grpc_api: true,
+            fullnode_state_snapshot_config: None,
             fullnode_grpc_api_config: None,
             max_submit_position: None,
             submit_delay_step_override_millis: None,
@@ -1175,7 +1333,13 @@ impl TestClusterBuilder {
                 true,
             ),
             disable_address_verification_cooldown: false,
+            node_config_overrides: vec![],
         }
+    }
+
+    pub fn with_fullnode_num_epochs_to_retain_for_indexes(mut self, epochs: Option<u64>) -> Self {
+        self.fullnode_num_epochs_to_retain_for_indexes = epochs;
+        self
     }
 
     pub fn with_fullnode_run_with_range(mut self, run_with_range: Option<RunWithRange>) -> Self {
@@ -1190,11 +1354,6 @@ impl TestClusterBuilder {
         self
     }
 
-    pub fn with_fullnode_fw_config(mut self, config: Option<RemoteFirewallConfig>) -> Self {
-        self.fullnode_fw_config = config;
-        self
-    }
-
     pub fn with_fullnode_rpc_port(mut self, rpc_port: u16) -> Self {
         self.fullnode_rpc_port = Some(rpc_port);
         self
@@ -1202,6 +1361,13 @@ impl TestClusterBuilder {
 
     pub fn with_fullnode_rpc_addr(mut self, addr: SocketAddr) -> Self {
         self.fullnode_rpc_addr = Some(addr);
+        self
+    }
+
+    /// Makes the fullnode publish a formal state snapshot at every epoch
+    /// boundary, to the store the config names.
+    pub fn with_fullnode_state_snapshot_config(mut self, config: StateSnapshotConfig) -> Self {
+        self.fullnode_state_snapshot_config = Some(config);
         self
     }
 
@@ -1381,6 +1547,15 @@ impl TestClusterBuilder {
         self
     }
 
+    /// Apply the given overrides to every node config the cluster starts with.
+    pub fn with_node_config_overrides(
+        mut self,
+        node_config_overrides: Vec<NodeConfigOverride>,
+    ) -> Self {
+        self.node_config_overrides = node_config_overrides;
+        self
+    }
+
     pub async fn build(mut self) -> TestCluster {
         // We can add a faucet account to the `GenesisConfig` if there was no
         // `NetworkConfig` provided. Only either a `GenesisConfig` or a
@@ -1430,16 +1605,22 @@ impl TestClusterBuilder {
         let wallet_conf = swarm.dir().join(IOTA_CLIENT_CONFIG);
         let wallet = WalletContext::new(&wallet_conf).unwrap();
 
-        TestCluster {
+        let test_cluster = TestCluster {
             swarm,
             wallet,
             fullnode_handle,
             faucet,
-        }
+        };
+        test_cluster.wait_for_checkpoint(0, None).await;
+        test_cluster
     }
 
     /// Start a Swarm and set up WalletConfig
     async fn start_swarm(&mut self) -> Result<Swarm, anyhow::Error> {
+        // Each node opens several databases, and each write-ahead log would
+        // otherwise take hundreds of MiB on disk.
+        disable_fallocate();
+
         let mut builder: SwarmBuilder = Swarm::builder()
             .committee_size(
                 NonZeroUsize::new(self.num_validators.unwrap_or(NUM_VALIDATOR)).unwrap(),
@@ -1458,8 +1639,10 @@ impl TestClusterBuilder {
                     .unwrap_or(self.validator_supported_protocol_versions_config.clone()),
             )
             .with_fullnode_run_with_range(self.fullnode_run_with_range)
-            .with_fullnode_policy_config(self.fullnode_policy_config.clone())
-            .with_fullnode_fw_config(self.fullnode_fw_config.clone());
+            .with_fullnode_num_epochs_to_retain_for_indexes(
+                self.fullnode_num_epochs_to_retain_for_indexes,
+            )
+            .with_fullnode_policy_config(self.fullnode_policy_config.clone());
 
         if let Some(chain) = self.chain_override {
             builder = builder.with_chain_override(chain);
@@ -1516,11 +1699,17 @@ impl TestClusterBuilder {
             builder = builder.with_disable_fullnode_pruning();
         }
         builder = builder.with_fullnode_enable_grpc_api(self.fullnode_enable_grpc_api);
+        if let Some(config) = self.fullnode_state_snapshot_config.clone() {
+            builder = builder.with_fullnode_state_snapshot_config(config);
+        }
         if let Some(config) = &self.fullnode_grpc_api_config {
             builder = builder.with_fullnode_grpc_api_config(config.clone());
         }
         if self.disable_address_verification_cooldown {
             builder = builder.with_disabled_address_verification_cooldown();
+        }
+        if !self.node_config_overrides.is_empty() {
+            builder = builder.with_node_config_overrides(self.node_config_overrides.clone());
         }
 
         let mut swarm = builder.build();
@@ -1574,5 +1763,37 @@ impl TestClusterBuilder {
 impl Default for TestClusterBuilder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{override_pcool_flow, override_validator_attestation};
+
+    /// Dropping an override leaves an older one that is still alive in force,
+    /// also for the variables both of them set.
+    #[test]
+    fn dropped_override_leaves_older_one_in_force() {
+        let read = |key| std::env::var(key).ok();
+        let enable = "IOTA_PROTOCOL_CONFIG_OVERRIDE_ENABLE";
+        let pcool_flow = "IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE_ENABLE_PCOOL_FLOW";
+        let attestation =
+            "IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE_ENABLE_VALIDATOR_ATTESTATION";
+        for key in [enable, pcool_flow, attestation] {
+            assert_eq!(read(key), None, "the test needs {key} unset");
+        }
+
+        let older = override_pcool_flow(false);
+        let newer = override_validator_attestation(true);
+        assert_eq!(read(attestation).as_deref(), Some("true"));
+        drop(newer);
+        assert_eq!(read(enable).as_deref(), Some("1"));
+        assert_eq!(read(pcool_flow).as_deref(), Some("false"));
+        assert_eq!(read(attestation).as_deref(), Some("false"));
+
+        drop(older);
+        for key in [enable, pcool_flow, attestation] {
+            assert_eq!(read(key), None, "{key} should be unset again");
+        }
     }
 }

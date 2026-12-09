@@ -10,24 +10,19 @@ use std::{
 use common::MockGrpcStateReader;
 use iota_config::node::GrpcApiConfig;
 use iota_grpc_client::{
-    CheckpointStreamItem, GrpcClient, read_mask_fields::CheckpointResponseField,
+    CheckpointStreamItem, CheckpointsStreamQuery, GrpcClient,
+    read_mask_fields::CheckpointResponseField,
 };
 use iota_grpc_server::GrpcServerHandle;
-use iota_grpc_types::{
-    read_mask_fields::CheckpointResponseReadMask,
-    v1::{filter, ledger_service::checkpoint_data},
-};
-use iota_sdk_types::{
-    Address, Event, Identifier, ObjectId, Owner, StructTag, TransactionEffects, TransactionEvents,
-};
+use iota_grpc_types::v1::{filter, ledger_service::checkpoint_data};
+use iota_sdk_types::Address;
 use iota_test_transaction_builder::TestTransactionBuilder;
 use iota_types::{
     base_types::random_object_ref,
     crypto::{AccountPrivateKey, get_key_pair},
-    effects::{TestEffectsBuilder, TransactionEffectsAPI as _, TransactionEffectsExt as _},
+    effects::TestEffectsBuilder,
     full_checkpoint_content::{CheckpointData, CheckpointTransaction},
     messages_checkpoint::CheckpointSequenceNumber,
-    object::Object,
 };
 use prost::Message;
 use tokio_stream::StreamExt;
@@ -43,39 +38,6 @@ fn mock_checkpoint_data(sequence_number: u64) -> CheckpointData {
     }
 }
 
-/// Input/output object sets matching `effects` (all plain gas coins owned by
-/// `sender`). Checkpoint transactions must carry complete object sets — a
-/// wildcard read mask derives change fields from them and errors on gaps.
-fn objects_for_effects(
-    sender: Address,
-    effects: &TransactionEffects,
-) -> (Vec<Object>, Vec<Object>) {
-    let owner = Owner::Address(sender);
-    let input_objects = effects
-        .modified_at_versions()
-        .into_iter()
-        .map(|modified| {
-            Object::with_id_owner_version_for_testing(
-                *modified.object_id(),
-                modified.version(),
-                owner,
-            )
-        })
-        .collect();
-    let output_objects = effects
-        .all_changed_objects()
-        .into_iter()
-        .map(|(changed, _)| {
-            Object::with_id_owner_version_for_testing(
-                changed.reference().object_id,
-                changed.reference().version,
-                owner,
-            )
-        })
-        .collect();
-    (input_objects, output_objects)
-}
-
 /// Create checkpoint data with a transaction from a specific sender.
 fn mock_checkpoint_data_with_sender(
     sequence_number: u64,
@@ -87,7 +49,7 @@ fn mock_checkpoint_data_with_sender(
         .transfer(random_object_ref(), sender)
         .build_and_sign(key);
     let effects = TestEffectsBuilder::new(transaction.data()).build();
-    let (input_objects, output_objects) = objects_for_effects(sender, &effects);
+    let (input_objects, output_objects) = common::objects_for_effects(sender, &effects);
     CheckpointData {
         checkpoint_summary: common::mock_summary(
             sequence_number,
@@ -102,66 +64,6 @@ fn mock_checkpoint_data_with_sender(
             output_objects,
         }],
     }
-}
-
-fn build_large_checkpoint_transactions() -> Vec<CheckpointTransaction> {
-    // Create many dummy transactions to exceed the message size limit when chunked.
-    // Each transaction is roughly 500-1000 bytes when serialized as protobuf.
-    let num_transactions = 50000;
-    let mut transactions = Vec::with_capacity(num_transactions);
-
-    for _ in 0..num_transactions {
-        let (sender, key): (_, AccountPrivateKey) = get_key_pair();
-        let gas = random_object_ref();
-        let transaction = TestTransactionBuilder::new(sender, gas, 1000)
-            .transfer(random_object_ref(), sender)
-            .build_and_sign(&key);
-
-        let effects = TestEffectsBuilder::new(transaction.data()).build();
-        let (input_objects, output_objects) = objects_for_effects(sender, &effects);
-
-        transactions.push(CheckpointTransaction {
-            transaction,
-            effects,
-            events: None,
-            input_objects,
-            output_objects,
-        });
-    }
-
-    transactions
-}
-
-/// Helper to set up test server with specific large checkpoints.
-async fn test_server_and_client_setup_with_large_checkpoints<
-    I: Iterator<Item = u64>,
-    L: Iterator<Item = u64>,
->(
-    checkpoint_range: I,
-    large_checkpoints: L,
-    config_customizer: impl FnOnce(&mut GrpcApiConfig),
-    client_max_message_size_bytes: Option<u32>,
-) -> (
-    GrpcServerHandle,
-    GrpcClient,
-    Arc<Mutex<HashSet<CheckpointSequenceNumber>>>,
-) {
-    let mut mock = MockGrpcStateReader::new_from_iter(checkpoint_range);
-    mock.large_checkpoint_transactions = build_large_checkpoint_transactions();
-    let mock = Arc::new(mock);
-
-    // Mark specified checkpoints as large
-    for seq in large_checkpoints {
-        mock.mark_checkpoint_as_large(seq);
-    }
-
-    test_server_and_client_setup(
-        std::iter::empty(),
-        config_customizer,
-        Some(mock),
-        client_max_message_size_bytes,
-    )
-    .await
 }
 
 /// Set up a test server and high-level `GrpcClient` with a set of available
@@ -214,16 +116,7 @@ async fn test_start_sequence_number_only() {
 
     let range = (Some(5), None);
 
-    let mut stream = client
-        .checkpoints_stream(
-            range.0,
-            range.1,
-            None,
-            None,
-            CheckpointResponseReadMask::default(),
-        )
-        .await
-        .unwrap();
+    let mut stream = stream_in_range(&client, range).await.unwrap();
 
     let mut results = Vec::new();
 
@@ -270,16 +163,7 @@ async fn test_start_and_future_end_sequence_number() {
 
     let range = (Some(3), Some(15));
 
-    let mut stream = client
-        .checkpoints_stream(
-            range.0,
-            range.1,
-            None,
-            None,
-            CheckpointResponseReadMask::default(),
-        )
-        .await
-        .unwrap();
+    let mut stream = stream_in_range(&client, range).await.unwrap();
 
     let mut results = Vec::new();
 
@@ -321,16 +205,7 @@ async fn test_historical_end_sequence_number_only() {
 
     let range = (None, Some(4));
 
-    let mut stream = client
-        .checkpoints_stream(
-            range.0,
-            range.1,
-            None,
-            None,
-            CheckpointResponseReadMask::default(),
-        )
-        .await
-        .unwrap();
+    let mut stream = stream_in_range(&client, range).await.unwrap();
 
     let mut results = Vec::new();
 
@@ -365,20 +240,14 @@ async fn test_historical_end_sequence_number_only() {
 #[tokio::test]
 async fn test_future_end_sequence_number_only_full() {
     let (server_handle, client, _) = test_server_and_client_setup(0..=10, |_| {}, None, None).await;
+
+    let range = (None, Some(20));
+
+    let mut stream = stream_in_range(&client, range).await.unwrap();
+
+    // Start the checkpoint sender after we've subscribed to the stream, so
+    // checkpoint 20 cannot be broadcast before the stream listens.
     spawn_checkpoint_sender(&server_handle, 11);
-
-    let range = (None, Some(100));
-
-    let mut stream = client
-        .checkpoints_stream(
-            range.0,
-            range.1,
-            None,
-            None,
-            CheckpointResponseReadMask::default(),
-        )
-        .await
-        .unwrap();
 
     let mut results = Vec::new();
 
@@ -401,7 +270,7 @@ async fn test_future_end_sequence_number_only_full() {
     .await
     .expect("waiting for stream timed out");
 
-    assert_eq!(results, vec![100]);
+    assert_eq!(results, vec![20]);
 
     // Clean up
     server_handle
@@ -417,16 +286,7 @@ async fn test_both_indices_omitted() {
     // Subscribe to the stream after buffer is pre-filled (0..=10)
     let range = (None, None);
 
-    let mut stream = client
-        .checkpoints_stream(
-            range.0,
-            range.1,
-            None,
-            None,
-            CheckpointResponseReadMask::default(),
-        )
-        .await
-        .unwrap();
+    let mut stream = stream_in_range(&client, range).await.unwrap();
 
     // Now send new checkpoints (live) after subscribing
     spawn_checkpoint_sender(&server_handle, 11);
@@ -479,16 +339,7 @@ async fn test_historical_to_live_gap_fill() {
     // 150 from broadcast
     let range = (Some(0), None);
 
-    let mut stream = client
-        .checkpoints_stream(
-            range.0,
-            range.1,
-            None,
-            None,
-            CheckpointResponseReadMask::default(),
-        )
-        .await
-        .unwrap();
+    let mut stream = stream_in_range(&client, range).await.unwrap();
 
     // Simulate broadcast of checkpoint 150 AFTER subscribing
     let data_150 = mock_checkpoint_data(150);
@@ -532,11 +383,18 @@ async fn test_historical_to_live_gap_fill() {
         .expect("Failed to shutdown server");
 }
 
+/// A stream that falls behind the broadcast channel loses the checkpoints the
+/// channel dropped, and reads them from storage instead.
+///
+/// On one thread, so the stream cannot read the channel while the test
+/// broadcasts without awaiting.
 #[tokio::test(flavor = "current_thread")]
-async fn test_gap_fill_with_slow_client() {
-    // Pre-populate storage with checkpoints 0..=10 before spawning the producer
+async fn test_gap_fill_when_the_stream_falls_behind_the_broadcast() {
+    const STORED: u64 = 10;
+    const LAST: u64 = 40;
+
     let (server_handle, client, checkpoints) = test_server_and_client_setup(
-        0..=10,
+        0..=STORED,
         |config| {
             config.broadcast_buffer_size = 5;
         },
@@ -545,61 +403,38 @@ async fn test_gap_fill_with_slow_client() {
     )
     .await;
 
-    // Producer: generates checkpoints 11..=200, one every 100ms
-    tokio::spawn({
-        let data_broadcaster = server_handle.checkpoint_data_broadcaster().clone();
-        let checkpoints = checkpoints.clone();
-        async move {
-            for i in 11..=200u64 {
-                let data = mock_checkpoint_data(i);
-                checkpoints.lock().unwrap().insert(i);
-                data_broadcaster.send_traced(&data);
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-    });
-
-    // Client: slow consumer
     let range = (Some(0), None);
-
-    let mut stream = client
-        .checkpoints_stream(
-            range.0,
-            range.1,
-            None,
-            None,
-            CheckpointResponseReadMask::default(),
-        )
-        .await
-        .unwrap();
-
+    let mut stream = stream_in_range(&client, range).await.unwrap();
     let mut results = Vec::new();
 
-    tokio::time::timeout(Duration::from_secs(120), async {
-        while let Some(res) = stream.body_mut().next().await {
-            match res {
-                Ok(response) => {
-                    let sequence_number = response.sequence_number();
-                    results.push(sequence_number);
-                    tokio::time::sleep(Duration::from_millis(250)).await; // slow down the client
-                    if sequence_number >= 20 {
-                        break;
-                    }
-                }
-                Err(iota_grpc_client::GrpcError::Grpc(status))
-                    if status.code() == tonic::Code::NotFound =>
-                {
+    let mut read_until = async |results: &mut Vec<u64>, last: u64| {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(res) = stream.body_mut().next().await {
+                let sequence_number = res.expect("stream should not error").sequence_number();
+                results.push(sequence_number);
+                if sequence_number >= last {
                     break;
                 }
-                Err(e) => panic!("Unexpected error in stream: {e:?}"),
             }
-        }
-    })
-    .await
-    .expect("waiting for stream timed out");
+        })
+        .await
+        .expect("waiting for stream timed out");
+    };
 
-    // Assert we got all checkpoints 0..=20
-    assert_eq!(results, (0..=20u64).collect::<Vec<_>>());
+    // The stream has caught up with storage and is subscribed to the channel.
+    read_until(&mut results, STORED).await;
+
+    // Far more checkpoints than the channel holds, with no await between
+    // them, so the channel drops the oldest before the stream reads any.
+    let data_broadcaster = server_handle.checkpoint_data_broadcaster().clone();
+    for sequence_number in STORED + 1..=LAST {
+        checkpoints.lock().unwrap().insert(sequence_number);
+        data_broadcaster.send_traced(&mock_checkpoint_data(sequence_number));
+    }
+
+    read_until(&mut results, LAST).await;
+
+    assert_eq!(results, (0..=LAST).collect::<Vec<_>>());
 
     // Clean up
     server_handle
@@ -608,63 +443,79 @@ async fn test_gap_fill_with_slow_client() {
         .expect("Failed to shutdown server");
 }
 
+/// A checkpoint whose transactions exceed the message size limit is sent in
+/// several messages, and the client puts them back together, both for a
+/// single checkpoint and in a stream.
 #[tokio::test]
 async fn test_chunked_checkpoint_streaming() {
-    // Test chunking by using a naturally large checkpoint that exceeds 4MB
-    let (server_handle, client, _checkpoints) =
-        test_server_and_client_setup_with_large_checkpoints(
-            0..=1,
-            std::iter::once(0), // Mark checkpoint 0 as large
-            |config| {
-                config.max_message_size_bytes = 4 * 1024 * 1024; // 4 MB
-            },
-            Some(4 * 1024 * 1024),
-        )
-        .await;
+    const MAX_MESSAGE_SIZE_BYTES: u32 = 4 * 1024 * 1024;
+    const TRANSACTIONS: usize = 300;
 
-    // Test individual checkpoint retrieval
+    // About 19 KB per transaction with 4 KiB objects, so 300 exceed the limit
+    // and the server has to split them.
+    let mut transaction = common::build_checkpoint_transactions_with_events(1, 0).remove(0);
+    common::set_object_contents_len(&mut transaction, 4096);
+    let mock = Arc::new(MockGrpcStateReader {
+        summary: Some(common::mock_summary(0, &common::EMPTY_CHECKPOINT_CONTENTS)),
+        contents: Some(common::EMPTY_CHECKPOINT_CONTENTS.clone()),
+        checkpoint_transactions: vec![transaction; TRANSACTIONS],
+        ..Default::default()
+    });
+    let (server_handle, client, _checkpoints) = test_server_and_client_setup(
+        std::iter::empty(),
+        |config| {
+            config.max_message_size_bytes = MAX_MESSAGE_SIZE_BYTES;
+        },
+        Some(mock),
+        Some(MAX_MESSAGE_SIZE_BYTES),
+    )
+    .await;
+    let read_mask = || {
+        [
+            CheckpointResponseField::CHECKPOINT,
+            CheckpointResponseField::TRANSACTIONS,
+        ]
+    };
+
     let individual_checkpoint = client
-        .checkpoint_by_sequence_number(0, None, None, CheckpointResponseReadMask::default())
+        .checkpoint_by_sequence_number(0)
+        .read_mask(read_mask())
         .await
         .expect("get_checkpoint should work");
+    let individual_checkpoint = individual_checkpoint.body();
+    assert_eq!(individual_checkpoint.sequence_number(), 0);
+    assert_eq!(
+        individual_checkpoint.executed_transactions().len(),
+        TRANSACTIONS
+    );
+    let encoded_len: usize = individual_checkpoint
+        .executed_transactions()
+        .iter()
+        .map(Message::encoded_len)
+        .sum();
+    assert!(
+        encoded_len > MAX_MESSAGE_SIZE_BYTES as usize,
+        "the transactions ({encoded_len} bytes) must not fit in one message"
+    );
 
-    // Verify the checkpoint data is correct
-    assert_eq!(individual_checkpoint.body().sequence_number(), 0);
-    let summary = individual_checkpoint
-        .body()
-        .summary()
-        .expect("should have summary")
-        .summary()
-        .expect("should have checkpoint summary");
-    assert_eq!(summary.epoch, 0);
-
-    // Test streaming checkpoints - this should also work with small chunks
     let mut stream = client
-        .checkpoints_stream(
-            Some(0),
-            Some(0),
-            None,
-            None,
-            CheckpointResponseReadMask::default(),
-        )
+        .checkpoints_stream()
+        .start_sequence_number(0)
+        .end_sequence_number(0)
+        .read_mask(read_mask())
         .await
         .unwrap();
-
     let streamed_checkpoint = stream
         .body_mut()
         .next()
         .await
         .expect("stream should have data")
         .expect("stream should not error");
-
-    // Verify the streamed checkpoint data matches
     assert_eq!(streamed_checkpoint.sequence_number(), 0);
-    let streamed_summary = streamed_checkpoint
-        .summary()
-        .expect("should have summary")
-        .summary()
-        .expect("should have checkpoint summary");
-    assert_eq!(streamed_summary.epoch, 0);
+    assert_eq!(
+        streamed_checkpoint.executed_transactions().len(),
+        TRANSACTIONS
+    );
 
     // Clean up
     server_handle
@@ -679,14 +530,9 @@ async fn test_filter_checkpoints_validation() {
 
     // filter_checkpoints=true with no filters should fail
     let result = client
-        .checkpoints_stream_filtered(
-            Some(0),
-            Some(5),
-            None,
-            None,
-            None,
-            CheckpointResponseReadMask::default(),
-        )
+        .checkpoints_stream_filtered()
+        .start_sequence_number(0)
+        .end_sequence_number(5)
         .await;
     assert!(result.is_err(), "expected error when no filters are set");
 
@@ -700,14 +546,11 @@ async fn test_filter_checkpoints_validation() {
     );
 
     let result = client
-        .checkpoints_stream_filtered(
-            Some(0),
-            Some(5),
-            tx_filter,
-            None,
-            None,
-            CheckpointResponseField::CHECKPOINT,
-        )
+        .checkpoints_stream_filtered()
+        .start_sequence_number(0)
+        .end_sequence_number(5)
+        .transactions_filter(tx_filter)
+        .read_mask(CheckpointResponseField::CHECKPOINT)
         .await;
     assert!(
         result.is_err(),
@@ -738,17 +581,12 @@ async fn test_filter_checkpoints_streaming() {
 
     // Scenario 1: matching txs are returned, non-matching are skipped
     let mut stream = client
-        .checkpoints_stream_filtered(
-            None,
-            None,
-            make_tx_filter(),
-            None,
-            None,
-            [
-                CheckpointResponseField::CHECKPOINT,
-                CheckpointResponseField::TRANSACTIONS,
-            ],
-        )
+        .checkpoints_stream_filtered()
+        .transactions_filter(make_tx_filter())
+        .read_mask([
+            CheckpointResponseField::CHECKPOINT,
+            CheckpointResponseField::TRANSACTIONS,
+        ])
         .await
         .unwrap();
 
@@ -788,17 +626,12 @@ async fn test_filter_checkpoints_streaming() {
 
     // Scenario 2: non-matching checkpoints are skipped until a match
     let mut stream = client
-        .checkpoints_stream_filtered(
-            None,
-            None,
-            make_tx_filter(),
-            None,
-            None,
-            [
-                CheckpointResponseField::CHECKPOINT,
-                CheckpointResponseField::TRANSACTIONS,
-            ],
-        )
+        .checkpoints_stream_filtered()
+        .transactions_filter(make_tx_filter())
+        .read_mask([
+            CheckpointResponseField::CHECKPOINT,
+            CheckpointResponseField::TRANSACTIONS,
+        ])
         .await
         .unwrap();
 
@@ -857,9 +690,7 @@ async fn test_get_checkpoint_pruned_returns_not_found() {
 
     // Requesting checkpoint 0 (genesis, still in DB) should fail because it's below
     // lowest_available_checkpoint
-    let result = client
-        .checkpoint_by_sequence_number(0, None, None, CheckpointResponseReadMask::default())
-        .await;
+    let result = client.checkpoint_by_sequence_number(0).await;
     assert!(result.is_err(), "Expected error for pruned checkpoint");
     match result.unwrap_err() {
         iota_grpc_client::GrpcError::Grpc(status) => {
@@ -876,9 +707,7 @@ async fn test_get_checkpoint_pruned_returns_not_found() {
     }
 
     // Requesting checkpoint 5 (at lowest_available) should succeed
-    let result = client
-        .checkpoint_by_sequence_number(5, None, None, CheckpointResponseReadMask::default())
-        .await;
+    let result = client.checkpoint_by_sequence_number(5).await;
     assert!(result.is_ok(), "Checkpoint at lowest_available should work");
 
     server_handle
@@ -906,14 +735,7 @@ async fn test_stream_checkpoints_subscriber_cap() {
     let range = (Some(0), None);
 
     // Open two streams up to the cap.
-    let mut stream1 = client
-        .checkpoints_stream(
-            range.0,
-            range.1,
-            None,
-            None,
-            CheckpointResponseReadMask::default(),
-        )
+    let mut stream1 = stream_in_range(&client, range)
         .await
         .expect("first subscribe should succeed");
     stream1
@@ -923,14 +745,7 @@ async fn test_stream_checkpoints_subscriber_cap() {
         .expect("first stream should yield an item")
         .expect("first stream item should not be an error");
 
-    let mut stream2 = client
-        .checkpoints_stream(
-            range.0,
-            range.1,
-            None,
-            None,
-            CheckpointResponseReadMask::default(),
-        )
+    let mut stream2 = stream_in_range(&client, range)
         .await
         .expect("second subscribe should succeed");
     stream2
@@ -941,16 +756,7 @@ async fn test_stream_checkpoints_subscriber_cap() {
         .expect("second stream item should not be an error");
 
     // A third subscribe must be rejected with Unavailable.
-    match client
-        .checkpoints_stream(
-            range.0,
-            range.1,
-            None,
-            None,
-            CheckpointResponseReadMask::default(),
-        )
-        .await
-    {
+    match stream_in_range(&client, range).await {
         Err(iota_grpc_client::GrpcError::Grpc(status)) => {
             assert_eq!(status.code(), tonic::Code::Unavailable);
         }
@@ -964,16 +770,7 @@ async fn test_stream_checkpoints_subscriber_cap() {
     drop(stream1);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let _stream3 = loop {
-        match client
-            .checkpoints_stream(
-                range.0,
-                range.1,
-                None,
-                None,
-                CheckpointResponseReadMask::default(),
-            )
-            .await
-        {
+        match stream_in_range(&client, range).await {
             Ok(s) => break s,
             Err(iota_grpc_client::GrpcError::Grpc(status))
                 if status.code() == tonic::Code::Unavailable =>
@@ -1007,13 +804,9 @@ async fn test_stream_checkpoint_pruned_start_returns_not_found() {
     // lowest_available_checkpoint. The error surfaces at the RPC level
     // since the pruning check happens before the stream is created.
     let result = client
-        .checkpoints_stream(
-            Some(0),
-            Some(10),
-            None,
-            None,
-            CheckpointResponseReadMask::default(),
-        )
+        .checkpoints_stream()
+        .start_sequence_number(0)
+        .end_sequence_number(10)
         .await;
 
     match result {
@@ -1035,52 +828,6 @@ async fn test_stream_checkpoint_pruned_start_returns_not_found() {
         .shutdown()
         .await
         .expect("Failed to shutdown server");
-}
-
-/// Build checkpoint transactions, each optionally carrying `events_per_tx`
-/// events.
-fn build_checkpoint_transactions_with_events(
-    count: usize,
-    events_per_tx: usize,
-) -> Vec<CheckpointTransaction> {
-    let mut transactions = Vec::with_capacity(count);
-    for _ in 0..count {
-        let (sender, key): (_, AccountPrivateKey) = get_key_pair();
-        let gas = random_object_ref();
-        let transaction = TestTransactionBuilder::new(sender, gas, 1000)
-            .transfer(random_object_ref(), sender)
-            .build_and_sign(&key);
-        let effects = TestEffectsBuilder::new(transaction.data()).build();
-        let events = if events_per_tx > 0 {
-            let mut data = Vec::with_capacity(events_per_tx);
-            for _ in 0..events_per_tx {
-                data.push(Event {
-                    package_id: ObjectId::ZERO,
-                    module: Identifier::from_static("test_module"),
-                    sender,
-                    struct_tag: StructTag::new(
-                        Address::ZERO,
-                        Identifier::from_static("test_module"),
-                        Identifier::from_static("TestEvent"),
-                        vec![],
-                    ),
-                    contents: vec![0u8; 64], // 64 bytes of dummy content
-                });
-            }
-            Some(TransactionEvents(data))
-        } else {
-            None
-        };
-        let (input_objects, output_objects) = objects_for_effects(sender, &effects);
-        transactions.push(CheckpointTransaction {
-            transaction,
-            effects,
-            events,
-            input_objects,
-            output_objects,
-        });
-    }
-    transactions
 }
 
 /// Collect all CheckpointData messages from a tonic streaming response,
@@ -1136,9 +883,13 @@ async fn get_checkpoint_raw(
 
 #[tokio::test]
 async fn test_chunked_checkpoint_message_sizes_within_limit() {
-    // 10 000 transactions → total payload exceeds the 4 MB minimum message size
-    // enforced by the server, which enables the splitting test.
-    let transactions = build_checkpoint_transactions_with_events(10_000, 0);
+    // About 19 KB per transaction with 4 KiB objects, so 300 exceed the 4 MB
+    // minimum message size the server enforces, which enables the splitting
+    // test. Large objects rather than many transactions, because the server's
+    // work grows with the number of transactions, not with their size.
+    let mut transaction = common::build_checkpoint_transactions_with_events(1, 0).remove(0);
+    common::set_object_contents_len(&mut transaction, 4096);
+    let transactions = vec![transaction; 300];
     let summary = common::mock_summary(0, &common::EMPTY_CHECKPOINT_CONTENTS);
     let contents = common::EMPTY_CHECKPOINT_CONTENTS.clone();
 
@@ -1214,7 +965,7 @@ async fn test_chunked_checkpoint_message_sizes_within_limit() {
 #[tokio::test]
 async fn test_chunked_checkpoint_event_message_sizes_within_limit() {
     // 2 500 transactions × 5 events each → total event payload exceeds 4 MB.
-    let transactions = build_checkpoint_transactions_with_events(2_500, 5);
+    let transactions = common::build_checkpoint_transactions_with_events(2_500, 5);
     let summary = common::mock_summary(0, &common::EMPTY_CHECKPOINT_CONTENTS);
     let contents = common::EMPTY_CHECKPOINT_CONTENTS.clone();
 
@@ -1284,4 +1035,81 @@ async fn test_chunked_checkpoint_event_message_sizes_within_limit() {
     common::assert_messages_within_limit(&all_messages, tight_limit);
 
     server_handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn test_checkpoint_events_follow_the_read_mask() {
+    let transactions = common::build_checkpoint_transactions_with_events(2, 2);
+    let summary = common::mock_summary(0, &common::EMPTY_CHECKPOINT_CONTENTS);
+    let contents = common::EMPTY_CHECKPOINT_CONTENTS.clone();
+
+    let state_reader = Arc::new(MockGrpcStateReader {
+        summary: Some(summary),
+        contents: Some(contents),
+        checkpoint_transactions: transactions,
+        ..Default::default()
+    });
+    let (server_handle, _) = common::start_test_server(state_reader, |_| {}).await;
+    let addr = server_handle.address();
+
+    let channel = tonic::transport::Channel::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .expect("connect");
+    let mut client =
+        iota_grpc_types::v1::ledger_service::ledger_service_client::LedgerServiceClient::new(
+            channel,
+        );
+
+    let events_for = async |client: &mut _, read_mask| {
+        let stream = get_checkpoint_raw(client, read_mask, 4 * 1024 * 1024).await;
+        let (messages, _, _) = collect_checkpoint_data_stream(stream).await;
+        messages
+            .into_iter()
+            .filter_map(|msg| match msg.payload {
+                Some(checkpoint_data::Payload::Events(events)) => Some(events.events),
+                _ => None,
+            })
+            .flatten()
+            .collect::<Vec<_>>()
+    };
+
+    let events = events_for(&mut client, "checkpoint.summary,events.bcs").await;
+    assert_eq!(events.len(), 4);
+    for event in &events {
+        assert!(event.bcs.is_some(), "{event:?}");
+        assert!(event.package_id.is_none(), "{event:?}");
+        assert!(event.module.is_none(), "{event:?}");
+        assert!(event.sender.is_none(), "{event:?}");
+        assert!(event.event_type.is_none(), "{event:?}");
+        assert!(event.bcs_contents.is_none(), "{event:?}");
+    }
+
+    let events = events_for(&mut client, "checkpoint.summary,events").await;
+    assert_eq!(events.len(), 4);
+    for event in &events {
+        assert!(event.bcs.is_some(), "{event:?}");
+        assert!(event.package_id.is_some(), "{event:?}");
+        assert!(event.event_type.is_some(), "{event:?}");
+    }
+
+    server_handle.shutdown().await.expect("shutdown");
+}
+
+fn stream_in_range(
+    client: &GrpcClient,
+    (start, end): (
+        Option<CheckpointSequenceNumber>,
+        Option<CheckpointSequenceNumber>,
+    ),
+) -> CheckpointsStreamQuery {
+    let mut query = client.checkpoints_stream();
+    if let Some(start) = start {
+        query = query.start_sequence_number(start);
+    }
+    if let Some(end) = end {
+        query = query.end_sequence_number(end);
+    }
+    query
 }

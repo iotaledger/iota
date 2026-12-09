@@ -17,16 +17,16 @@ use iota_sdk_types::TypeTag;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    consistency::Checkpointed,
+    consistency::{Checkpointed, LiveCursor},
     data::{Db, DbConnection, QueryExecutor},
     error::Error,
     filter, query,
     raw_query::RawQuery,
     types::{
-        available_range::AvailableRange,
         big_int::BigInt,
-        cursor::{self, Page, RawPaginated, ScanLimited, Target},
+        cursor::{self, Page, RawPaginated, Target},
         iota_address::IotaAddress,
+        ledger_view::{LedgerView, LedgerViewKind},
         move_type::MoveType,
         uint53::UInt53,
     },
@@ -84,13 +84,12 @@ impl Balance {
         let max_available_range = db.max_available_range;
         let stored: Option<StoredBalance> = db
             .execute_repeatable(move |conn| {
-                if !AvailableRange::is_checkpoint_in_backward_history_range(
-                    conn,
-                    checkpoint_viewed_at,
-                    max_available_range,
-                )? {
+                let ledger_view = LedgerView::resolve(conn, max_available_range)?;
+                let Some(checkpoint_viewed_at) =
+                    ledger_view.resolve_checkpoint(checkpoint_viewed_at)
+                else {
                     return Ok::<_, diesel::result::Error>(None);
-                }
+                };
 
                 conn.result(move || {
                     balance_query(address, Some(coin_type.clone()), checkpoint_viewed_at)
@@ -108,7 +107,7 @@ impl Balance {
     /// `address`.
     pub(crate) async fn paginate(
         db: &Db,
-        page: Page<Cursor>,
+        mut page: Page<Cursor>,
         address: IotaAddress,
         checkpoint_viewed_at: u64,
     ) -> Result<Connection<String, Balance>, Error> {
@@ -121,14 +120,17 @@ impl Balance {
 
         let max_available_range = db.max_available_range;
 
-        let Some((prev, next, results)) = db
+        let Some((checkpoint_viewed_at, (prev, next, results))) = db
             .execute_repeatable(move |conn| {
-                if !AvailableRange::is_checkpoint_in_backward_history_range(
-                    conn,
-                    checkpoint_viewed_at,
-                    max_available_range,
-                )? {
+                let ledger_view = LedgerView::resolve(conn, max_available_range)?;
+                let Some(checkpoint_viewed_at) =
+                    ledger_view.resolve_checkpoint(checkpoint_viewed_at)
+                else {
                     return Ok::<_, diesel::result::Error>(None);
+                };
+
+                if ledger_view.kind == LedgerViewKind::Live {
+                    page.set_live_view(checkpoint_viewed_at);
                 }
 
                 let result = page.paginate_raw_query::<StoredBalance>(
@@ -137,7 +139,7 @@ impl Balance {
                     balance_query(address, None, checkpoint_viewed_at),
                 )?;
 
-                Ok(Some(result))
+                Ok(Some((checkpoint_viewed_at, result)))
             })
             .await?
         else {
@@ -189,7 +191,14 @@ impl Checkpointed for Cursor {
     }
 }
 
-impl ScanLimited for Cursor {}
+impl LiveCursor for Cursor {
+    fn set_checkpoint_viewed_at(&mut self, checkpoint_viewed_at: u64) {
+        *self = Cursor::new(BalanceCursor {
+            coin_type: self.coin_type.clone(),
+            checkpoint_viewed_at: UInt53::new_unchecked(checkpoint_viewed_at),
+        });
+    }
+}
 
 impl TryFrom<StoredBalance> for Balance {
     type Error = Error;
@@ -225,14 +234,14 @@ impl TryFrom<StoredBalance> for Balance {
 /// The consistent set of objects at `checkpoint_viewed_at` is the union of two
 /// disjoint sources:
 ///
-/// * Source A — `checkpointed_objects` rows for objects that have not changed
-///   since `checkpoint_viewed_at` (no `objects_backward_history` entry with
-///   `superseded_at_checkpoint > checkpoint_viewed_at`).
-/// * Source B — `objects_backward_history` rows for the version of each object
-///   current at `checkpoint_viewed_at`: the earliest version whose
-///   `superseded_at_checkpoint > checkpoint_viewed_at`. Synthetic rows
-///   (`NotYetCreated`, `WrappedOrDeleted`) drop out automatically — they carry
-///   NULL `owner_id`/`coin_type`, so the owner+coin filter excludes them.
+/// * Source A — `checkpointed_objects` rows for objects that have not changed since
+///   `checkpoint_viewed_at` (no `objects_backward_history` entry with `superseded_at_checkpoint >
+///   checkpoint_viewed_at`).
+/// * Source B — `objects_backward_history` rows for the version of each object current at
+///   `checkpoint_viewed_at`: the earliest version whose `superseded_at_checkpoint >
+///   checkpoint_viewed_at`. Synthetic rows (`NotYetCreated`, `WrappedOrDeleted`) drop out
+///   automatically — they carry NULL `owner_id`/`coin_type`, so the owner+coin filter excludes
+///   them.
 ///
 /// Each object can match at most one source: A only returns objects that
 /// did not change after `checkpoint_viewed_at`, while B only returns objects

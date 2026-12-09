@@ -35,7 +35,7 @@ parking_lot.workspace = true
 passkey-types.workspace = true
 proptest = { workspace = true, optional = true }
 prost-types.workspace = true
-rand.workspace = true
+rand = { workspace = true, features = ["chacha"] }
 rand08.workspace = true
 roaring.workspace = true
 serde.workspace = true
@@ -54,7 +54,7 @@ iota-macros.workspace = true
 iota-multiaddr.workspace = true
 iota-protocol-config.workspace = true
 iota-sdk-crypto = { workspace = true, features = ["bech32", "ed25519", "passkey", "rand", "secp256k1", "secp256r1"] }
-iota-sdk-move-types = { workspace = true, features = ["serde"] }
+iota-sdk-move-types = { workspace = true, features = ["crypto", "hash", "serde"] }
 iota-sdk-types = { workspace = true, features = ["serde", "rand", "hash"] }
 move-binary-format.workspace = true
 move-bytecode-utils.workspace = true
@@ -69,7 +69,7 @@ typed-store-error.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # external dependencies
 anemo.workspace = true
-fastcrypto-tbls.workspace = true
+fastcrypto-threshold.workspace = true
 tonic.workspace = true
 
 # internal dependencies

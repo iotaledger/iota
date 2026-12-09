@@ -2328,17 +2328,6 @@ impl Function {
         )
     }
 
-    #[cfg(any(debug_assertions, feature = "tracing"))]
-    pub(crate) fn pretty_short_string(&self) -> String {
-        let id = &self.module;
-        format!(
-            "0x{}::{}::{}",
-            id.address().short_str_lossless(),
-            id.name().as_str(),
-            self.name.as_str()
-        )
-    }
-
     pub(crate) fn is_native(&self) -> bool {
         self.def_is_native
     }
@@ -2447,10 +2436,14 @@ struct VariantDef {
 struct DatatypeInfo {
     runtime_tag: Option<StructTag>,
     defining_tag: Option<StructTag>,
-    layout: Option<R::MoveDatatypeLayout>,
-    annotated_layout: Option<A::MoveDatatypeLayout>,
-    node_count: Option<u64>,
-    annotated_node_count: Option<u64>,
+    layout: Option<CachedLayout<R::MoveDatatypeLayout>>,
+    annotated_layout: Option<CachedLayout<A::MoveDatatypeLayout>>,
+}
+
+struct CachedLayout<L> {
+    layout: L,
+    node_count: u64,
+    value_depth: u64,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -2466,8 +2459,6 @@ impl DatatypeInfo {
             defining_tag: None,
             layout: None,
             annotated_layout: None,
-            node_count: None,
-            annotated_node_count: None,
         }
     }
 }
@@ -2623,25 +2614,48 @@ impl Loader {
         result
     }
 
+    fn reuse_cached_layout<L: Clone>(
+        &self,
+        cached: &CachedLayout<L>,
+        count: &mut u64,
+        depth: u64,
+        deepest: &mut u64,
+    ) -> Option<L> {
+        let deepest_level = depth.saturating_add(cached.value_depth.saturating_sub(1));
+        let count_after = count.saturating_add(cached.node_count);
+        if self.vm_config().type_layout_cache_v2
+            && (deepest_level > VALUE_DEPTH_MAX || self.validate_count(&count_after).is_err())
+        {
+            return None;
+        }
+        *count = count_after;
+        *deepest = (*deepest).max(deepest_level);
+
+        Some(cached.layout.clone())
+    }
+
     fn type_gidx_to_type_layout(
         &self,
         gidx: CachedTypeIndex,
         ty_args: &[Type],
         count: &mut u64,
         depth: u64,
+        deepest: &mut u64,
     ) -> PartialVMResult<R::MoveDatatypeLayout> {
-        if let Some(type_map) = self.type_cache.read().cached_types.get(&gidx) {
-            if let Some(type_info) = type_map.get(ty_args) {
-                if let Some(node_count) = &type_info.node_count {
-                    *count += *node_count
-                }
-                if let Some(layout) = &type_info.layout {
-                    return Ok(layout.clone());
-                }
-            }
+        if let Some(layout) = self
+            .type_cache
+            .read()
+            .cached_types
+            .get(&gidx)
+            .and_then(|type_map| type_map.get(ty_args))
+            .and_then(|type_info| type_info.layout.as_ref())
+            .and_then(|cached| self.reuse_cached_layout(cached, count, depth, deepest))
+        {
+            return Ok(layout);
         }
 
         let count_before = *count;
+        let mut fields_deepest = depth;
         let ty = self.module_cache.read().type_at(gidx);
         let type_layout = match ty.datatype_info {
             Datatype::Enum(ref einfo) => {
@@ -2657,7 +2671,9 @@ impl Loader {
                         .collect::<PartialVMResult<Vec<_>>>()?;
                     let field_layouts = field_tys
                         .iter()
-                        .map(|ty| self.type_to_type_layout_impl(ty, count, depth + 1))
+                        .map(|ty| {
+                            self.type_to_type_layout_impl(ty, count, depth + 1, &mut fields_deepest)
+                        })
                         .collect::<PartialVMResult<Vec<_>>>()?;
                     variant_layouts.push(field_layouts);
                 }
@@ -2671,14 +2687,15 @@ impl Loader {
                     .collect::<PartialVMResult<Vec<_>>>()?;
                 let field_layouts = field_tys
                     .iter()
-                    .map(|ty| self.type_to_type_layout_impl(ty, count, depth + 1))
+                    .map(|ty| {
+                        self.type_to_type_layout_impl(ty, count, depth + 1, &mut fields_deepest)
+                    })
                     .collect::<PartialVMResult<Vec<_>>>()?;
 
                 R::MoveDatatypeLayout::Struct(Box::new(R::MoveStructLayout::new(field_layouts)))
             }
         };
-
-        let field_node_count = *count - count_before;
+        *deepest = (*deepest).max(fields_deepest);
 
         let mut cache = self.type_cache.write();
         let info = cache
@@ -2687,8 +2704,11 @@ impl Loader {
             .or_default()
             .entry(ty_args.to_vec())
             .or_insert_with(DatatypeInfo::new);
-        info.layout = Some(type_layout.clone());
-        info.node_count = Some(field_node_count);
+        info.layout = Some(CachedLayout {
+            layout: type_layout.clone(),
+            node_count: *count - count_before,
+            value_depth: fields_deepest - depth + 1,
+        });
 
         Ok(type_layout)
     }
@@ -2698,12 +2718,14 @@ impl Loader {
         ty: &Type,
         count: &mut u64,
         depth: u64,
+        deepest: &mut u64,
     ) -> PartialVMResult<R::MoveTypeLayout> {
         self.validate_count(count)?;
         if depth > VALUE_DEPTH_MAX {
             return Err(PartialVMError::new(StatusCode::VM_MAX_VALUE_DEPTH_REACHED));
         }
         *count += 1;
+        *deepest = (*deepest).max(depth);
         let ty = match ty {
             Type::Bool => R::MoveTypeLayout::Bool,
             Type::U8 => R::MoveTypeLayout::U8,
@@ -2715,14 +2737,14 @@ impl Loader {
             Type::Address => R::MoveTypeLayout::Address,
             Type::Signer => R::MoveTypeLayout::Signer,
             Type::Vector(ty) => R::MoveTypeLayout::Vector(Box::new(
-                self.type_to_type_layout_impl(ty, count, depth + 1)?,
+                self.type_to_type_layout_impl(ty, count, depth + 1, deepest)?,
             )),
             Type::Datatype(gidx) => self
-                .type_gidx_to_type_layout(*gidx, &[], count, depth)?
+                .type_gidx_to_type_layout(*gidx, &[], count, depth, deepest)?
                 .into_layout(),
             Type::DatatypeInstantiation(inst) => {
                 let (gidx, ty_args) = &**inst;
-                self.type_gidx_to_type_layout(*gidx, ty_args, count, depth)?
+                self.type_gidx_to_type_layout(*gidx, ty_args, count, depth, deepest)?
                     .into_layout()
             }
             Type::Reference(_) | Type::MutableReference(_) | Type::TyParam(_) => {
@@ -2744,19 +2766,22 @@ impl Loader {
         ty_args: &[Type],
         count: &mut u64,
         depth: u64,
+        deepest: &mut u64,
     ) -> PartialVMResult<A::MoveDatatypeLayout> {
-        if let Some(datatype_map) = self.type_cache.read().cached_types.get(&gidx) {
-            if let Some(datatype_info) = datatype_map.get(ty_args) {
-                if let Some(annotated_node_count) = &datatype_info.annotated_node_count {
-                    *count += *annotated_node_count
-                }
-                if let Some(layout) = &datatype_info.annotated_layout {
-                    return Ok(layout.clone());
-                }
-            }
+        if let Some(layout) = self
+            .type_cache
+            .read()
+            .cached_types
+            .get(&gidx)
+            .and_then(|datatype_map| datatype_map.get(ty_args))
+            .and_then(|datatype_info| datatype_info.annotated_layout.as_ref())
+            .and_then(|cached| self.reuse_cached_layout(cached, count, depth, deepest))
+        {
+            return Ok(layout);
         }
 
         let count_before = *count;
+        let mut fields_deepest = depth;
         let ty = self.module_cache.read().type_at(gidx);
         let struct_tag =
             self.datatype_gidx_to_type_tag(gidx, ty_args, DatatypeTagType::Defining)?;
@@ -2781,8 +2806,12 @@ impl Loader {
                         .zip(variant.fields.iter())
                         .map(|(n, ty)| {
                             let ty = self.subst(ty, ty_args)?;
-                            let l =
-                                self.type_to_fully_annotated_layout_impl(&ty, count, depth + 1)?;
+                            let l = self.type_to_fully_annotated_layout_impl(
+                                &ty,
+                                count,
+                                depth + 1,
+                                &mut fields_deepest,
+                            )?;
                             Ok(A::MoveFieldLayout::new(n.clone(), l))
                         })
                         .collect::<PartialVMResult<Vec<_>>>()?;
@@ -2812,7 +2841,12 @@ impl Loader {
                     .zip(&struct_type.fields)
                     .map(|(n, ty)| {
                         let ty = self.subst(ty, ty_args)?;
-                        let l = self.type_to_fully_annotated_layout_impl(&ty, count, depth + 1)?;
+                        let l = self.type_to_fully_annotated_layout_impl(
+                            &ty,
+                            count,
+                            depth + 1,
+                            &mut fields_deepest,
+                        )?;
                         Ok(A::MoveFieldLayout::new(n.clone(), l))
                     })
                     .collect::<PartialVMResult<Vec<_>>>()?;
@@ -2822,7 +2856,7 @@ impl Loader {
                 )))
             }
         };
-        let field_node_count = *count - count_before;
+        *deepest = (*deepest).max(fields_deepest);
 
         let mut cache = self.type_cache.write();
         let info = cache
@@ -2831,8 +2865,11 @@ impl Loader {
             .or_default()
             .entry(ty_args.to_vec())
             .or_insert_with(DatatypeInfo::new);
-        info.annotated_layout = Some(type_layout.clone());
-        info.annotated_node_count = Some(field_node_count);
+        info.annotated_layout = Some(CachedLayout {
+            layout: type_layout.clone(),
+            node_count: *count - count_before,
+            value_depth: fields_deepest - depth + 1,
+        });
 
         Ok(type_layout)
     }
@@ -2842,12 +2879,14 @@ impl Loader {
         ty: &Type,
         count: &mut u64,
         depth: u64,
+        deepest: &mut u64,
     ) -> PartialVMResult<A::MoveTypeLayout> {
         self.validate_count(count)?;
         if depth > VALUE_DEPTH_MAX {
             return Err(PartialVMError::new(StatusCode::VM_MAX_VALUE_DEPTH_REACHED));
         }
         *count += 1;
+        *deepest = (*deepest).max(depth);
         let annotated_type_layout = match ty {
             Type::Bool => A::MoveTypeLayout::Bool,
             Type::U8 => A::MoveTypeLayout::U8,
@@ -2859,14 +2898,14 @@ impl Loader {
             Type::Address => A::MoveTypeLayout::Address,
             Type::Signer => A::MoveTypeLayout::Signer,
             Type::Vector(ty) => A::MoveTypeLayout::Vector(Box::new(
-                self.type_to_fully_annotated_layout_impl(ty, count, depth + 1)?,
+                self.type_to_fully_annotated_layout_impl(ty, count, depth + 1, deepest)?,
             )),
             Type::Datatype(gidx) => self
-                .datatype_gidx_to_fully_annotated_layout(*gidx, &[], count, depth)?
+                .datatype_gidx_to_fully_annotated_layout(*gidx, &[], count, depth, deepest)?
                 .into_layout(),
             Type::DatatypeInstantiation(inst) => {
                 let (gidx, ty_args) = &**inst;
-                self.datatype_gidx_to_fully_annotated_layout(*gidx, ty_args, count, depth)?
+                self.datatype_gidx_to_fully_annotated_layout(*gidx, ty_args, count, depth, deepest)?
                     .into_layout()
             }
             Type::Reference(_) | Type::MutableReference(_) | Type::TyParam(_) => {
@@ -2892,7 +2931,8 @@ impl Loader {
 
     pub(crate) fn type_to_type_layout(&self, ty: &Type) -> PartialVMResult<R::MoveTypeLayout> {
         let mut count = 0;
-        self.type_to_type_layout_impl(ty, &mut count, 1)
+        let mut deepest = 0;
+        self.type_to_type_layout_impl(ty, &mut count, 1, &mut deepest)
     }
 
     pub(crate) fn type_to_fully_annotated_layout(
@@ -2900,7 +2940,8 @@ impl Loader {
         ty: &Type,
     ) -> PartialVMResult<A::MoveTypeLayout> {
         let mut count = 0;
-        self.type_to_fully_annotated_layout_impl(ty, &mut count, 1)
+        let mut deepest = 0;
+        self.type_to_fully_annotated_layout_impl(ty, &mut count, 1, &mut deepest)
     }
 
     fn validate_count(&self, count: &u64) -> PartialVMResult<()> {

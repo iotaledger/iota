@@ -55,9 +55,9 @@ if [[ -n "$LOCAL_MSIM_PATH" ]]; then
 else
   cargo_patch_args=(
     --config 'patch.crates-io.tokio.git = "https://github.com/iotaledger/iota-sim.git"'
-    --config 'patch.crates-io.tokio.branch = "tokio-1.53.1"'
+    --config 'patch.crates-io.tokio.rev = "78dcb6e81b16a772fff2579db9ed0fbf83b20ef3"'
     --config 'patch.crates-io.futures-timer.git = "https://github.com/iotaledger/iota-sim.git"'
-    --config 'patch.crates-io.futures-timer.branch = "tokio-1.53.1"'
+    --config 'patch.crates-io.futures-timer.rev = "78dcb6e81b16a772fff2579db9ed0fbf83b20ef3"'
   )
 fi
 

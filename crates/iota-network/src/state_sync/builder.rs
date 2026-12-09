@@ -3,13 +3,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::HashMap,
-    sync::{Arc, RwLock},
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, RwLock, atomic::AtomicBool},
 };
 
 use anemo::codegen::InboundRequestLayer;
 use anemo_tower::{inflight_limit, rate_limit};
-use iota_config::{node::CheckpointArchiveConfig, p2p::StateSyncConfig};
+use iota_config::{
+    node::CheckpointArchiveConfig,
+    p2p::{MIN_CHECKPOINT_SUMMARY_SIZE, StateSyncConfig},
+};
 use iota_types::{messages_checkpoint::VerifiedCheckpoint, storage::WriteStore};
 use tap::Pipe;
 use tokio::{
@@ -18,9 +21,9 @@ use tokio::{
 };
 
 use super::{
-    Handle, PeerHeights, StateSync, StateSyncEventLoop, StateSyncMessage, StateSyncServer,
+    Handle, PeerHeights, StateSyncEventLoop, StateSyncMessage, StateSyncServer,
     metrics::Metrics,
-    server::{CheckpointContentsDownloadLimitLayer, Server},
+    server::{CheckpointContentsDownloadLimitLayer, Server, SizeLimitLayer},
 };
 
 pub struct Builder<S> {
@@ -28,6 +31,7 @@ pub struct Builder<S> {
     config: Option<StateSyncConfig>,
     metrics: Option<Metrics>,
     checkpoint_archive_config: Option<CheckpointArchiveConfig>,
+    sync_summaries_to_epoch_end: Arc<AtomicBool>,
 }
 
 impl Builder<()> {
@@ -38,6 +42,7 @@ impl Builder<()> {
             config: None,
             metrics: None,
             checkpoint_archive_config: None,
+            sync_summaries_to_epoch_end: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -49,6 +54,7 @@ impl<S> Builder<S> {
             config: self.config,
             metrics: self.metrics,
             checkpoint_archive_config: self.checkpoint_archive_config,
+            sync_summaries_to_epoch_end: self.sync_summaries_to_epoch_end,
         }
     }
 
@@ -69,13 +75,31 @@ impl<S> Builder<S> {
         self.checkpoint_archive_config = checkpoint_archive_config;
         self
     }
+
+    /// While `enabled` is set, lets summary sync go past
+    /// `max_checkpoints_ahead_of_execution` until the summary that ends the
+    /// epoch being executed is stored, and starts content sync for the
+    /// checkpoint right above the synced one when its contents are stored.
+    /// Its value when state sync starts also decides whether the checkpoints
+    /// stored above the verified watermark are verified then.
+    /// The node sets it for each epoch in which it waits for its own
+    /// checkpoints and so needs that summary to finish an epoch its consensus
+    /// can no longer build.
+    pub fn sync_summaries_to_epoch_end(mut self, enabled: Arc<AtomicBool>) -> Self {
+        self.sync_summaries_to_epoch_end = enabled;
+        self
+    }
 }
 
 impl<S> Builder<S>
 where
     S: WriteStore + Clone + Send + Sync + 'static,
 {
-    pub fn build(self) -> (UnstartedStateSync<S>, StateSyncServer<impl StateSync>) {
+    /// # Panics
+    ///
+    /// Panics if `max-checkpoint-summary-size` in the config is below
+    /// [`MIN_CHECKPOINT_SUMMARY_SIZE`].
+    pub fn build(self) -> (UnstartedStateSync<S>, anemo::Router<anemo::ServicesSealed>) {
         let state_sync_config = self.config.clone().unwrap_or_default();
         let (mut builder, server) = self.build_internal();
         let mut state_sync_server = StateSyncServer::new(server);
@@ -120,18 +144,37 @@ where
                 .add_layer_for_get_checkpoint_contents(InboundRequestLayer::new(layer));
         }
 
-        (builder, state_sync_server)
+        let router = anemo::Router::new()
+            .add_rpc_service(state_sync_server)
+            .route_layer(SizeLimitLayer::new(
+                state_sync_config.max_checkpoint_summary_size(),
+            ));
+
+        (builder, router)
     }
 
+    /// # Panics
+    ///
+    /// Panics if `max-checkpoint-summary-size` in the config is below
+    /// [`MIN_CHECKPOINT_SUMMARY_SIZE`].
     pub(super) fn build_internal(self) -> (UnstartedStateSync<S>, Server<S>) {
         let Builder {
             store,
             config,
             metrics,
             checkpoint_archive_config,
+            sync_summaries_to_epoch_end,
         } = self;
         let store = store.unwrap();
         let config = config.unwrap_or_default();
+        let max_checkpoint_summary_size = config.max_checkpoint_summary_size();
+        if max_checkpoint_summary_size < MIN_CHECKPOINT_SUMMARY_SIZE {
+            panic!(
+                "Invalid state sync config: max-checkpoint-summary-size \
+                 {max_checkpoint_summary_size} is below the minimum of \
+                 {MIN_CHECKPOINT_SUMMARY_SIZE}"
+            );
+        }
         let metrics = metrics.unwrap_or_else(Metrics::disabled);
 
         let (sender, mailbox) = mpsc::channel(config.mailbox_capacity());
@@ -144,8 +187,9 @@ where
         };
         let peer_heights = PeerHeights {
             peers: HashMap::new(),
-            unprocessed_checkpoints: HashMap::new(),
-            sequence_number_to_digest: HashMap::new(),
+            unprocessed_checkpoints: BTreeMap::new(),
+            max_checkpoint_lookahead: config.max_checkpoint_lookahead(),
+            max_checkpoint_summary_size: config.max_checkpoint_summary_size(),
             wait_interval_when_no_peer_to_sync_content: config
                 .wait_interval_when_no_peer_to_sync_content(),
         }
@@ -177,6 +221,7 @@ where
                 metrics,
                 checkpoint_archive_config,
                 genesis_checkpoint,
+                sync_summaries_to_epoch_end,
             },
             server,
         )
@@ -195,6 +240,7 @@ pub struct UnstartedStateSync<S> {
     pub(super) checkpoint_archive_config: Option<CheckpointArchiveConfig>,
     /// Cached genesis checkpoint, shared with the RPC server.
     pub(super) genesis_checkpoint: Arc<VerifiedCheckpoint>,
+    pub(super) sync_summaries_to_epoch_end: Arc<AtomicBool>,
 }
 
 impl<S> UnstartedStateSync<S>
@@ -213,6 +259,7 @@ where
             metrics,
             checkpoint_archive_config,
             genesis_checkpoint,
+            sync_summaries_to_epoch_end,
         } = self;
 
         (
@@ -232,6 +279,8 @@ where
                 checkpoint_archive_config,
                 sync_checkpoint_from_archive_task: None,
                 genesis_checkpoint,
+                highest_checkpoint_from_consensus: None,
+                sync_summaries_to_epoch_end,
             },
             handle,
         )
