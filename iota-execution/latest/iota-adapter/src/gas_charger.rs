@@ -13,9 +13,9 @@ pub mod checked {
     };
     use iota_types::{
         deny_list_v1::CONFIG_SETTING_DYNAMIC_FIELD_SIZE_FOR_GAS,
-        error::ExecutionError,
+        error::{ExecutionError, ExecutionErrorKind},
         gas::{IotaGasStatus, deduct_gas},
-        gas_model::tables::GasStatus,
+        gas_model::{tables::GasStatus, units_types::Gas},
         object::MoveStructExt,
     };
     use tracing::trace;
@@ -258,6 +258,15 @@ pub mod checked {
             self.gas_status.charge_publish_package(size)
         }
 
+        /// Charges `units` gas units of computation on top of the gas used.
+        /// When the gas left does not cover them, all of it is used and the
+        /// charge fails with `InsufficientGas`.
+        pub fn charge_computation_units(&mut self, units: u64) -> Result<(), ExecutionError> {
+            self.move_gas_status_mut()
+                .deduct_gas(Gas::new(units).to_unit())
+                .map_err(|_| ExecutionErrorKind::InsufficientGas.into())
+        }
+
         pub fn charge_input_objects(
             &mut self,
             temporary_store: &TemporaryStore<'_>,
@@ -401,7 +410,7 @@ pub mod checked {
 mod tests {
     use iota_protocol_config::ProtocolConfig;
     use iota_sdk_types::TransactionDigest;
-    use iota_types::{gas::IotaGasStatus, gas_model::units_types::Gas};
+    use iota_types::{error::ExecutionErrorKind, gas::IotaGasStatus, gas_model::units_types::Gas};
     use move_binary_format::errors::PartialVMResult;
     use move_core_types::{gas_algebra::InternalGas, vm_status::StatusCode};
 
@@ -521,6 +530,26 @@ mod tests {
         assert_eq!(error.major_status(), StatusCode::OUT_OF_GAS);
         assert!(bounded);
         assert_eq!(remaining_gas(&gas_charger), Gas::new(100));
+    }
+
+    /// Computation units charged on their own add to the gas used, and a
+    /// charge above the gas left uses all of it and fails.
+    #[test]
+    fn charge_computation_units_adds_to_the_gas_used_up_to_the_gas_left() {
+        let mut gas_charger = gas_charger(100);
+        charge(&mut gas_charger, 10).expect("100 gas units cover 10");
+
+        gas_charger
+            .charge_computation_units(30)
+            .expect("90 gas units left cover 30");
+        assert_eq!(gas_charger.move_gas_status().gas_used_pre_gas_price(), 40);
+
+        let error = gas_charger
+            .charge_computation_units(61)
+            .expect_err("60 gas units left cannot cover 61");
+        assert_eq!(error.kind(), &ExecutionErrorKind::InsufficientGas);
+        assert_eq!(remaining_gas(&gas_charger), Gas::new(0));
+        assert_eq!(gas_charger.move_gas_status().gas_used_pre_gas_price(), 100);
     }
 
     /// An unmetered charger is not limited, so the gas is not reported as

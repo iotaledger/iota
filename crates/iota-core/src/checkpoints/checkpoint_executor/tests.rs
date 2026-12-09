@@ -821,7 +821,7 @@ pub async fn test_reconfig_crash_recovery() {
 /// matches an absent certified one.
 #[test]
 fn attestation_record_differs_ignores_a_valid_local_record() {
-    use AttestationVerdict::{Inaccurate, Refuted, Undecided, Valid};
+    use AttestationVerdict::{Inaccurate, Refuted, RerunPassed, Undecided, Valid};
     let record = |verdict| {
         Some(AttestationRecord {
             attestor: 1,
@@ -837,6 +837,13 @@ fn attestation_record_differs_ignores_a_valid_local_record() {
     let undecided = record(Undecided);
     assert!(!attestation_record_differs(undecided, undecided));
     assert!(attestation_record_differs(undecided, None));
+    let rerun_passed = record(RerunPassed { units: 4 });
+    assert!(!attestation_record_differs(rerun_passed, rerun_passed));
+    assert!(attestation_record_differs(rerun_passed, None));
+    assert!(attestation_record_differs(
+        rerun_passed,
+        record(RerunPassed { units: 5 })
+    ));
 }
 
 /// Only the members whose totals reach the threshold are cut off.

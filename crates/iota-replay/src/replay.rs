@@ -29,6 +29,7 @@ use iota_types::{
         MoveAuthenticatorsForExecution, authenticator_function_ref_v1_from_dynamic_field_object,
         derive_authenticator_function_ref_v1_dynamic_field_id, extract_auth_fun_refs,
     },
+    attestation::GasOwnerPays,
     auth_context::AuthContextData,
     base_types::VersionNumber,
     committee::EpochId,
@@ -2276,12 +2277,12 @@ fn load_authenticator_function_ref(
 /// answers it. Replay has no judge and no certified record. In an epoch with
 /// validator attestation, every user transaction was attested, and the gas
 /// owner paid unless the judge found the attestor at fault or could not
-/// decide. Replay assumes it paid, so only those two cases replay wrongly.
-fn gas_owner_pays(
-    protocol_config: &ProtocolConfig,
-) -> Option<&'static dyn Fn(&ExecutionErrorKind) -> bool> {
-    fn always_pays(_: &ExecutionErrorKind) -> bool {
-        true
+/// decide, and under `charge_gas_owner_for_judge_rerun` also paid for the
+/// judge's re-run when it passed. Replay assumes it paid, for no re-run, so
+/// only those three cases replay wrongly.
+fn gas_owner_pays(protocol_config: &ProtocolConfig) -> Option<&'static GasOwnerPays<'static>> {
+    fn always_pays(_: &ExecutionErrorKind) -> Option<u64> {
+        Some(0)
     }
 
     // TODO: read the certified record from the checkpoint summary.

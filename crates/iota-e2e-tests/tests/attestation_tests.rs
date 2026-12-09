@@ -894,10 +894,13 @@ mod faulty_attestor {
     /// pays for the transaction and what the record carries.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum ExpectedVerdict {
-        /// The attestation is valid: the body ran, or the judge's re-run at the
-        /// recorded versions passed. The gas owner pays, and no record is
-        /// certified.
+        /// The attestation is valid: the body ran. The gas owner pays, and no
+        /// record is certified.
         Valid,
+        /// The judge's re-run passes at the recorded versions. The gas owner
+        /// pays for execution's own run and for the re-run, and the record
+        /// carries the units of the re-run.
+        RerunPassed,
         /// The attestation is refuted without a re-run: the failure reproduces
         /// at the recorded versions, or a recorded version refutes the
         /// attestation on its own. Nobody pays, and the record carries the
@@ -928,7 +931,7 @@ mod faulty_attestor {
     /// - the version the attestor read: [`Refuted`], no re-run;
     /// - a version superseded in the previous epoch: [`Refuted`], no re-run;
     /// - a version ahead of the executed one: [`Refuted`], no re-run;
-    /// - a version superseded this epoch, holding the signer's key: [`Valid`];
+    /// - a version superseded this epoch, holding the signer's key: [`RerunPassed`];
     /// - the same version, with a wrong signature: [`Refuted`] by the re-run;
     /// - the same version, signer's key, internal re-run error: [`Undecided`].
     ///
@@ -944,16 +947,17 @@ mod faulty_attestor {
     /// `judge-rerun-internal-error` fail point, which no transaction can cause.
     ///
     /// Every node must execute each transaction with the same effects, which
-    /// charge the gas owner for a valid attestation and nobody for a refuted
-    /// or undecided one. Every validator must build the checkpoints as
-    /// certified and record
-    /// the verdict the checkpoint certifies, or [`Valid`] where it certifies
-    /// none. The fullnode must copy the certified records. The refutation by
-    /// the re-run must carry more units than the refutations without one. The
-    /// change epoch transaction must cut the attestor's score by the certified
-    /// totals and leave the other scores whole.
+    /// charge the gas owner for a valid attestation or one whose re-run
+    /// passed, the re-run included, and nobody for a refuted or undecided one. Every validator
+    /// must build the checkpoints as certified and record the verdict the
+    /// checkpoint certifies, or [`Valid`] where it certifies none. The
+    /// fullnode must copy the certified records. The refutation by the re-run
+    /// must carry more units than the refutations without one. The change
+    /// epoch transaction must cut the attestor's score by the certified totals
+    /// and leave the other scores whole.
     ///
     /// [`Valid`]: AttestationVerdict::Valid
+    /// [`RerunPassed`]: AttestationVerdict::RerunPassed
     /// [`Refuted`]: AttestationVerdict::Refuted
     /// [`Undecided`]: AttestationVerdict::Undecided
     #[sim_test]
@@ -1065,7 +1069,7 @@ mod faulty_attestor {
                 .await,
             attestor,
             authenticates: false,
-            expected_verdict: ExpectedVerdict::Valid,
+            expected_verdict: ExpectedVerdict::RerunPassed,
         });
 
         let tx = env
@@ -2137,6 +2141,10 @@ mod faulty_attestor {
             let certified_verdict = certified.map(|record| record.verdict);
             let matches_scenario = match scenario.expected_verdict {
                 ExpectedVerdict::Valid => certified_verdict.is_none(),
+                ExpectedVerdict::RerunPassed => matches!(
+                    certified_verdict,
+                    Some(AttestationVerdict::RerunPassed { units }) if units > 0
+                ),
                 ExpectedVerdict::Refuted | ExpectedVerdict::RefutedByRerun => matches!(
                     certified_verdict,
                     Some(AttestationVerdict::Refuted { units }) if units > 0
@@ -2229,7 +2237,7 @@ mod faulty_attestor {
             .expect("the gas object is a coin")
             .value();
         match scenario.expected_verdict {
-            ExpectedVerdict::Valid => {
+            ExpectedVerdict::Valid | ExpectedVerdict::RerunPassed => {
                 assert!(
                     summary.gas_used() > 0,
                     "{}: the gas owner must be charged, got {summary:?}",
