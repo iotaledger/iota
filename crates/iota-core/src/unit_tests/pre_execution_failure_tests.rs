@@ -25,6 +25,9 @@ use iota_types::{
     account_abstraction::authenticator_function::{
         MoveAuthenticatorsForExecution, extract_auth_fun_refs,
     },
+    attestation::{
+        Attestation, AttestationData, AttestationRecord, AttestationVerdict, SharedInputIndex,
+    },
     auth_context::AuthContextData,
     crypto::{AccountPrivateKey, get_key_pair},
     effects::{TransactionEffectsAPI, TransactionEffectsExt},
@@ -44,10 +47,11 @@ use iota_types::{
 use crate::{
     authority::{
         AuthorityState, ExecutionEnv, ValidationOutputs,
-        authority_per_epoch_store::AuthorityPerEpochStore,
-        shared_object_version_manager::Schedulable, test_authority_builder::TestAuthorityBuilder,
+        authority_per_epoch_store::{AuthorityPerEpochStore, ExecutionIndices},
+        shared_object_version_manager::Schedulable,
+        test_authority_builder::TestAuthorityBuilder,
     },
-    execution_scheduler::ExecutionSchedulerAPI,
+    execution_scheduler::{ExecutionSchedulerAPI, transaction_manager::AttestationSource},
 };
 
 /// Who pays gas for the transfer of an [`UnresolvedAccountSetup`].
@@ -219,6 +223,15 @@ impl UnresolvedAccountSetup {
 
     /// Executes the transfer on the authority, skipping the consensus handler.
     fn execute(&self) -> IotaResult<(TransactionEffects, Option<ExecutionError>)> {
+        self.execute_with_attestation(AttestationSource::Unattested)
+    }
+
+    /// Like [`Self::execute`], with `attestation` as what consensus delivered
+    /// with the transfer.
+    fn execute_with_attestation(
+        &self,
+        attestation: AttestationSource,
+    ) -> IotaResult<(TransactionEffects, Option<ExecutionError>)> {
         // Shared inputs, the account included, need the versions consensus
         // would have assigned them.
         let assigned_versions = std::iter::once(VersionAssignment::new(
@@ -230,7 +243,9 @@ impl UnresolvedAccountSetup {
                 .map(|id| VersionAssignment::new(id, self.shared_version)),
         )
         .collect();
-        let env = ExecutionEnv::new().with_assigned_versions(assigned_versions);
+        let env = ExecutionEnv::new()
+            .with_assigned_versions(assigned_versions)
+            .with_attestation(attestation);
 
         // With the bookkeeping on, an execution belongs to a commit the
         // consensus handler assigned; here the test assigns it.
@@ -521,6 +536,72 @@ async fn unresolved_gas_payer_account_is_not_charged_with_the_pcool_flow() {
         [setup.gas_id, setup.transfer_id, shared_id].map(|id| object(&id).storage_rebate),
         [gas_before, transfer_before, shared_before].map(|before| before.storage_rebate),
         "storage rebates must not change without a charge"
+    );
+}
+
+/// An attested transaction whose gas owner's account cannot be resolved
+/// refutes its attestor. No authenticator runs and nobody is charged, and the
+/// record still carries one gas rounding step, so it counts towards the
+/// attestor's cut-off.
+#[tokio::test]
+async fn unresolved_gas_payer_account_refutes_the_attestation_with_one_step() {
+    let (recipient, _): (Address, AccountPrivateKey) = get_key_pair();
+    let setup = UnresolvedAccountSetup::new(
+        Object::shared_for_testing(),
+        ObjectId::random(),
+        ObjectId::random(),
+        recipient,
+        GasPayer::Account,
+        None,
+    )
+    .await;
+    let epoch_store = setup.authority.epoch_store_for_testing();
+    // The attestor records the account at the version execution reads, so the
+    // failure reproduces there and the judge re-runs nothing.
+    let attestation = Attestation::Authority {
+        payload: AttestationData::V1 {
+            computation_units: TEST_ONLY_GAS_UNIT_FOR_TRANSFER * 10,
+            shared_object_versions: vec![(
+                SharedInputIndex::AuthenticatorAccount { authenticator: 0 },
+                OBJECT_START_VERSION,
+            )],
+        },
+        authority_index: 0,
+    };
+
+    let (effects, _) = setup
+        .execute_with_attestation(AttestationSource::Attestation {
+            attestation,
+            sequenced_at: ExecutionIndices::default(),
+        })
+        .unwrap();
+
+    assert_eq!(
+        effects.status(),
+        &authenticator_function_not_found(setup.account_id)
+    );
+    assert_eq!(
+        effects.gas_cost_summary(),
+        &GasCostSummary::default(),
+        "nobody may be charged"
+    );
+    let record = setup
+        .authority
+        .get_transaction_cache_reader()
+        .multi_get_attestation_records_in_epoch(
+            epoch_store.epoch(),
+            &[*effects.transaction_digest()],
+        )
+        .pop()
+        .expect("one result per digest");
+    assert_eq!(
+        record,
+        Some(AttestationRecord {
+            attestor: 0,
+            verdict: AttestationVerdict::Refuted {
+                units: epoch_store.protocol_config().gas_rounding_step(),
+            },
+        })
     );
 }
 

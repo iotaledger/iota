@@ -718,7 +718,7 @@ pub(crate) struct ExecutionOutcome {
     pub blame: Option<AuthenticationFailureBlame>,
     /// The computation units execution's own run consumed, as
     /// [`consumed_units()`] counts them, whether or not the effects charge them;
-    /// zero without Move authentication.
+    /// zero for a transaction without Move authenticators.
     pub consumed_units: u64,
     /// The body ran, so its computation cost is measurable against the claim.
     pub body_ran: bool,
@@ -880,6 +880,13 @@ mod tests {
         let mut gas_status = metered(10 * step);
         gas_status.charge_storage_read(1).unwrap();
         assert_eq!(consumed_units(gas_status), step);
+
+        // So does a run that used no gas, as when the account cannot be
+        // resolved and no authenticator runs.
+        assert_eq!(consumed_units(metered(10 * step)), step);
+
+        // The smallest budget a transaction can have still buys one step.
+        assert_eq!(consumed_units(metered(config.base_tx_cost_fixed())), step);
 
         // Exhausting the budget pins the computation at the budget, which is
         // not a step multiple.
