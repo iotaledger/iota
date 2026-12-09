@@ -1590,8 +1590,9 @@ async fn a_read_over_a_limit_is_served_under_dry_run() {
 }
 
 /// A read that a listed forwarder sends for a user charges the user, and the
-/// breach blocks the user. The other users of the forwarder, and the
-/// forwarder itself, keep their own cells.
+/// breach blocks the user. The other users of the forwarder keep their own
+/// cells. A read of the forwarder with no header has no client, so it is served
+/// and charged to nobody.
 #[tokio::test]
 async fn the_charges_of_a_read_that_a_forwarder_names_a_user_for_land_on_the_user() {
     for limit in Limit::ALL {
@@ -1648,7 +1649,25 @@ async fn the_charges_of_a_read_that_a_forwarder_names_a_user_for_land_on_the_use
         assert_eq!(
             blocked_reasons(&traffic_controller).len(),
             1,
-            "{context}: the other users and the forwarder have their own cells"
+            "{context}: the other users have their own cells"
+        );
+        // Reads with no header have no client, so none of them is charged,
+        // whatever their number. The same reads of a user would breach.
+        for _ in 0..3 {
+            drain(
+                client
+                    .get_objects(read_for(None))
+                    .await
+                    .unwrap_or_else(|status| panic!("{context}: no client is served: {status}"))
+                    .into_inner(),
+            )
+            .await
+            .expect(&context);
+        }
+        assert_eq!(
+            blocked_reasons(&traffic_controller).len(),
+            1,
+            "{context}: a read with no header charges nobody"
         );
     }
 }
