@@ -64,7 +64,7 @@ use iota_types::{
         authenticator_function_ref_v1_from_dynamic_field_object,
         derive_authenticator_function_ref_v1_dynamic_field_id, extract_auth_fun_refs,
     },
-    attestation::{AttestationRecord, AttestationVerdict},
+    attestation::{AttestationRecord, AttestationVerdict, GasOwnerPays},
     auth_context::AuthContextData,
     base_types::{AuthorityName, ConciseableName, VersionNumber},
     committee::{Committee, EpochId, ProtocolVersion},
@@ -2807,6 +2807,7 @@ impl AuthorityState {
             AttestationVerdict::Inaccurate => "inaccurate",
             AttestationVerdict::Refuted { .. } => "refuted",
             AttestationVerdict::Undecided => "undecided",
+            AttestationVerdict::RerunPassed { .. } => "rerun_passed",
         };
         self.metrics
             .attestation_verdicts_total
@@ -3165,14 +3166,19 @@ impl AuthorityState {
             let blame = Cell::new(None);
             let judge_decides;
             let record_decides;
-            let gas_owner_pays: Option<&dyn Fn(&ExecutionErrorKind) -> bool> =
+            let gas_owner_pays: Option<&GasOwnerPays<'_>> =
                 match (attestation, &attestation_verdict_context) {
                     (AttestationSource::Attestation { .. }, Some(context)) => {
                         judge_decides = |kind: &ExecutionErrorKind| {
                             let answer = context.decide_authentication_failure_blame(kind);
                             blame.set(Some(answer));
 
-                            answer == attestation_verdict::AuthenticationFailureBlame::Account
+                            match answer {
+                                attestation_verdict::AuthenticationFailureBlame::Account {
+                                    rerun_computation_units,
+                                } => Some(rerun_computation_units),
+                                _ => None,
+                            }
                         };
                         Some(&judge_decides)
                     }
@@ -3183,15 +3189,17 @@ impl AuthorityState {
                         // consensus requires an attestation on every user
                         // transaction while the flag is on, so no record means
                         // the attestation was valid. The gas owner pays unless
-                        // the judge blamed the attestor or could not decide.
-                        let pays = !matches!(
-                            record,
-                            Some(AttestationRecord {
-                                verdict: AttestationVerdict::Refuted { .. }
-                                    | AttestationVerdict::Undecided,
-                                ..
-                            })
-                        );
+                        // the judge blamed the attestor or could not decide,
+                        // and pays for the judge's re-run when the record
+                        // certifies one that passed.
+                        let pays = match record.map(|record| record.verdict) {
+                            Some(
+                                AttestationVerdict::Refuted { .. } | AttestationVerdict::Undecided,
+                            ) => None,
+                            Some(AttestationVerdict::RerunPassed { units }) => Some(units),
+                            Some(AttestationVerdict::Valid | AttestationVerdict::Inaccurate)
+                            | None => Some(0),
+                        };
                         record_decides = move |_: &ExecutionErrorKind| pays;
                         Some(&record_decides)
                     }

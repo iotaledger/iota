@@ -8,7 +8,10 @@ use iota_sdk_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{move_authenticator::MoveAuthenticatorExt, transaction::TransactionEnvelope};
+use crate::{
+    error::ExecutionErrorKind, move_authenticator::MoveAuthenticatorExt,
+    transaction::TransactionEnvelope,
+};
 
 /// Index of a validator in the current epoch's consensus committee. Kept as a
 /// plain `u8` so `iota-types` does not depend on `starfish-config`, whose
@@ -164,6 +167,12 @@ pub fn computation_units(gas_cost_summary: &GasCostSummary, gas_price: u64) -> u
         .unwrap_or(0)
 }
 
+/// Answers, for the kind of a failed Move authentication of an attested
+/// transaction, whether the gas owner pays: `None` when it does not, otherwise
+/// the computation units of the judge's re-run it pays on top of execution's
+/// run, zero without one.
+pub type GasOwnerPays<'a> = dyn Fn(&ExecutionErrorKind) -> Option<u64> + 'a;
+
 /// The verdict on an attested, executed transaction. The variant order is
 /// protocol-significant: append, never reorder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -187,6 +196,14 @@ pub enum AttestationVerdict {
     /// not penalized; certified, so that a node executing from a checkpoint
     /// charges nobody as well.
     Undecided,
+    /// Authentication failed, and the judge's re-run at the recorded versions
+    /// passed, so the account is accountable and the attestor is not. `units`
+    /// is the computation the re-run consumed, which the gas owner pays on top
+    /// of execution's own run; certified, so that a node executing from a
+    /// checkpoint charges it as well. Recorded under
+    /// `charge_gas_owner_for_judge_rerun`; without it such a verdict is
+    /// `Valid`.
+    RerunPassed { units: u64 },
 }
 
 impl AttestationVerdict {
@@ -620,6 +637,7 @@ mod tests {
             None,
             record(0, AttestationVerdict::Refuted { units: 3 }),
             record(1, AttestationVerdict::Undecided),
+            record(2, AttestationVerdict::RerunPassed { units: 4 }),
         ]);
 
         assert_eq!(
@@ -628,6 +646,7 @@ mod tests {
                 entry(1, 2, AttestationVerdict::Inaccurate),
                 entry(3, 0, AttestationVerdict::Refuted { units: 3 }),
                 entry(4, 1, AttestationVerdict::Undecided),
+                entry(5, 2, AttestationVerdict::RerunPassed { units: 4 }),
             ]
         );
     }
@@ -641,6 +660,7 @@ mod tests {
             record(1, AttestationVerdict::Valid),
             record(1, AttestationVerdict::Inaccurate),
             record(0, AttestationVerdict::Undecided),
+            record(0, AttestationVerdict::RerunPassed { units: 4 }),
             None,
             record(2, refuted(25)),
         ]);

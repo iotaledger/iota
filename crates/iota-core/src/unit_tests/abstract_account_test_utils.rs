@@ -444,6 +444,17 @@ impl AbstractAccountTestEnv {
         self.sign_with_move_authenticator(pt, signing_key)
     }
 
+    /// Like [`Self::account_transaction()`], with a gas budget of `budget`.
+    pub fn account_transaction_with_budget(&mut self, budget: u64) -> TransactionEnvelope {
+        let pt = self.add_field_transaction();
+        let gas = self.take_account_gas();
+        let tx_data =
+            Transaction::new_programmable(self.account_address, vec![gas], pt, budget, self.rgp());
+        let authenticator = self.move_authenticator(&tx_data, &self.owner_key);
+
+        TransactionEnvelope::from_user_sig_data(tx_data, vec![authenticator])
+    }
+
     /// Two transactions sent by the account that pay with the same coin, so at
     /// most one of them can execute.
     pub fn account_transactions_on_one_coin(
