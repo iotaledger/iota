@@ -586,7 +586,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::{BTreeSet, HashMap},
+        collections::{BTreeMap, BTreeSet, HashMap},
         num::NonZeroUsize,
         sync::{
             Arc, Mutex,
@@ -604,7 +604,10 @@ mod tests {
         DownloadFailure, DownloadQueue, DownloadRetries, FailedAttempt, ParallelDownloads,
         classify_download_failure, constant_pauses, format_duration,
     };
-    use crate::tests::{capture_default_tool_logs, operator_lines};
+    use crate::{
+        progress::DEFAULT_DOWNLOAD_RETRY_TIMEOUT,
+        tests::{capture_default_tool_logs, operator_lines},
+    };
 
     const NAMES: [&str; 10] = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
 
@@ -656,6 +659,10 @@ mod tests {
         FindsNoFile,
         HasWrongChecksum,
         FailsToWrite,
+        /// Fails at once with a transient error when the attempt starts before
+        /// this time after the script started, as in a network outage on the
+        /// client side. Succeeds after the attempt's time otherwise.
+        FailsAtOnceBefore(Duration),
     }
 
     /// An attempt that ends with `outcome` after `took`.
@@ -730,11 +737,27 @@ mod tests {
                 let attempt = {
                     let mut log = log.lock().unwrap();
                     let num_earlier = log.started.iter().filter(|(n, _)| *n == name).count();
-                    log.started.push((name, start.elapsed()));
+                    let started_at = start.elapsed();
+                    log.started.push((name, started_at));
                     log.num_running += 1;
                     log.max_running = log.max_running.max(log.num_running);
                     let script = &attempts[name];
-                    script[num_earlier.min(script.len() - 1)]
+                    match script[num_earlier.min(script.len() - 1)] {
+                        ScriptedAttempt {
+                            took,
+                            outcome: Outcome::FailsAtOnceBefore(outage_end),
+                        } => {
+                            if started_at < outage_end {
+                                after(0, Outcome::FailsTransiently)
+                            } else {
+                                ScriptedAttempt {
+                                    took,
+                                    outcome: Outcome::Succeeds,
+                                }
+                            }
+                        }
+                        attempt => attempt,
+                    }
                 };
                 let log = log.clone();
                 async move {
@@ -761,6 +784,9 @@ mod tests {
                         }),
                         Outcome::FailsToWrite => {
                             Err(FailedAttempt::Other(anyhow::anyhow!("no space left")))
+                        }
+                        Outcome::FailsAtOnceBefore(_) => {
+                            unreachable!("the attempt's outcome is chosen when it starts")
                         }
                     }
                 }
@@ -1491,6 +1517,87 @@ mod tests {
             "failed to download b; no download made progress for 6m 40s: connection reset"
         );
         assert_eq!(script.started_files(), ["a", "b", "a", "b"]);
+    }
+
+    const MAX_PARALLEL_DOWNLOADS_IN_AN_OUTAGE: usize = 4;
+
+    /// Downloads every file of `NAMES` with the default retry timeout and
+    /// pauses of 10 s, through a network outage on the client side of
+    /// `outage`: until then, every attempt fails at once with a transient
+    /// error, with no bytes and no HTTP status. After it, every attempt
+    /// succeeds after 1 s. Returns what [`download_all_showing_lines`]
+    /// returns, and the file and start time of each attempt.
+    async fn download_all_through_an_outage(
+        outage: Duration,
+    ) -> (
+        anyhow::Result<Vec<&'static str>>,
+        Duration,
+        Vec<String>,
+        Vec<(&'static str, Duration)>,
+    ) {
+        let script = Script::all_names(&[after(1_000, Outcome::FailsAtOnceBefore(outage))]);
+        let (result, elapsed, lines) = download_all_showing_lines(
+            &script,
+            &mut parallel_downloads(MAX_PARALLEL_DOWNLOADS_IN_AN_OUTAGE),
+            retries(DEFAULT_DOWNLOAD_RETRY_TIMEOUT, Duration::from_secs(10)),
+        )
+        .await;
+        (result, elapsed, lines, script.started())
+    }
+
+    /// The files that `started` lists, and for each, its number of attempts.
+    fn attempts_by_file(started: &[(&'static str, Duration)]) -> BTreeMap<&'static str, usize> {
+        let mut attempts = BTreeMap::new();
+        for (name, _) in started {
+            *attempts.entry(*name).or_default() += 1;
+        }
+        attempts
+    }
+
+    /// Checks that each attempt of `failed_attempts` gave the operator a line
+    /// that says when it is tried again.
+    fn assert_each_failed_attempt_shows_a_retry_line(
+        failed_attempts: &[(&'static str, Duration)],
+        lines: &[String],
+    ) {
+        for (name, num_failed) in attempts_by_file(failed_attempts) {
+            let line_start = format!("Download of {name} failed, next attempt in ");
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.starts_with(&line_start))
+                    .count(),
+                num_failed,
+                "{name}: {lines:#?}"
+            );
+        }
+    }
+
+    /// An outage of 10 min, shorter than the retry timeout, does not end the
+    /// run: after it, every file is downloaded once. During the outage, no
+    /// more files start than the maximum number of parallel downloads, and
+    /// the operator sees each failed attempt.
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_shorter_than_the_retry_timeout_does_not_end_the_run() {
+        const OUTAGE: Duration = Duration::from_secs(10 * 60);
+        let (result, _, lines, started) = download_all_through_an_outage(OUTAGE).await;
+
+        let mut downloaded = result.unwrap();
+        downloaded.sort();
+        assert_eq!(downloaded, NAMES);
+        let (failed_attempts, later_attempts): (Vec<_>, Vec<_>) =
+            started.into_iter().partition(|(_, at)| *at < OUTAGE);
+        assert_eq!(
+            attempts_by_file(&later_attempts),
+            NAMES.into_iter().map(|name| (name, 1)).collect()
+        );
+        let files_tried_in_the_outage = attempts_by_file(&failed_attempts);
+        assert_eq!(
+            files_tried_in_the_outage.len(),
+            MAX_PARALLEL_DOWNLOADS_IN_AN_OUTAGE,
+            "{files_tried_in_the_outage:?}"
+        );
+        assert_each_failed_attempt_shows_a_retry_line(&failed_attempts, &lines);
     }
 
     /// A clock for [`ParallelDownloads`] tests, which pass the time of each
