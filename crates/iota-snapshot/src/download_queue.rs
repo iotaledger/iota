@@ -192,7 +192,6 @@ impl ParallelDownloads {
         self.num_decreases += 1;
         self.latest_decrease = Some(now);
         self.failed_files.clear();
-        self.successes_since_change = 0;
         let old_limit = self.limit;
         self.limit = (old_limit / 2).max(1);
         Some(format!(
@@ -311,8 +310,8 @@ pub(crate) struct DownloadQueue<'a, File, Output, StartAttempt> {
     parallel_downloads: &'a mut ParallelDownloads,
     retries: DownloadRetries,
     multi_progress: MultiProgress,
-    // Counts every byte any attempt received, if the caller passed one.
-    bytes_received: Option<Arc<AtomicU64>>,
+    // Counts every byte any attempt received.
+    bytes_received: Arc<AtomicU64>,
     // When a download last succeeded or any attempt last received bytes, or
     // when the queue was created, and the count of bytes at that time.
     latest_progress: Instant,
@@ -329,13 +328,20 @@ where
     ///
     /// `start_attempt` is called once for each attempt, at the moment the
     /// attempt may start. Its future is polled only while [`Self::next`] is.
+    ///
+    /// `bytes_received` must count every byte the attempts receive, failed
+    /// attempts included. Bytes that arrive count as progress: while they do,
+    /// a failed retry does not end the run for lack of a successful download.
+    /// Each file's own retry time still ends it.
     pub(crate) fn new(
         files: impl IntoIterator<Item = (Path, File)>,
         start_attempt: StartAttempt,
         parallel_downloads: &'a mut ParallelDownloads,
         retries: DownloadRetries,
         multi_progress: MultiProgress,
+        bytes_received: Arc<AtomicU64>,
     ) -> Self {
+        let bytes_at_latest_progress = bytes_received.load(Ordering::Relaxed);
         Self {
             not_tried: files.into_iter().collect(),
             waiting_for_retry: Vec::new(),
@@ -344,39 +350,28 @@ where
             parallel_downloads,
             retries,
             multi_progress,
-            bytes_received: None,
+            bytes_received,
             latest_progress: Instant::now(),
-            bytes_at_latest_progress: 0,
+            bytes_at_latest_progress,
         }
-    }
-
-    /// Takes `bytes_received`, which counts every byte the attempts receive,
-    /// failed attempts included, as a sign of progress: while bytes arrive, a
-    /// failed retry does not end the run for lack of a successful download.
-    /// Each file's own retry time still ends it.
-    pub(crate) fn with_bytes_received(mut self, bytes_received: Arc<AtomicU64>) -> Self {
-        self.bytes_at_latest_progress = bytes_received.load(Ordering::Relaxed);
-        self.bytes_received = Some(bytes_received);
-        self
     }
 
     /// The time since a download last succeeded or an attempt last received
     /// bytes.
     fn time_without_progress(&mut self) -> Duration {
         let now = Instant::now();
-        if let Some(bytes_received) = &self.bytes_received {
-            let bytes = bytes_received.load(Ordering::Relaxed);
-            if bytes != self.bytes_at_latest_progress {
-                self.bytes_at_latest_progress = bytes;
-                self.latest_progress = now;
-            }
+        let bytes = self.bytes_received.load(Ordering::Relaxed);
+        if bytes != self.bytes_at_latest_progress {
+            self.bytes_at_latest_progress = bytes;
+            self.latest_progress = now;
         }
         now - self.latest_progress
     }
 
     /// The next downloaded file, in the order the downloads end. When it
-    /// returns a file, the attempts that its end allows have already started. Returns `None` once
-    /// every file is downloaded, and on every call after that.
+    /// returns a file, the attempts that its end allows have already started.
+    /// Returns `None` once every file is downloaded, and on every call after
+    /// that.
     ///
     /// Cancel safe: a dropped call loses no file.
     ///
@@ -384,12 +379,10 @@ where
     ///
     /// Returns an error when an attempt fails with [`FailedAttempt::Other`],
     /// when a download fails with a missing file or denied access, when a
-    /// file still fails after its retries used up the timeout, when a file
-    /// fails again after a retry while no download made progress for the
-    /// timeout,
-    /// or when its bytes did not match the manifest checksum in a few
-    /// attempts. Attempts that
-    /// still run go on until the queue is dropped.
+    /// file still fails after its retries used up the timeout, when a retry
+    /// fails while no download made progress for the timeout, or when a
+    /// file's bytes did not match the manifest checksum in a few attempts.
+    /// Attempts that still run go on until the queue is dropped.
     pub(crate) async fn next(&mut self) -> Option<anyhow::Result<(File, Output)>> {
         loop {
             self.start_attempts();
@@ -817,6 +810,7 @@ mod tests {
             &mut parallel_downloads,
             retries(ms(1000), ms(1)),
             hidden_multi_progress(),
+            Arc::default(),
         );
 
         let mut downloaded = download_all(&mut queue).await.unwrap();
@@ -841,6 +835,7 @@ mod tests {
             &mut parallel_downloads,
             retries(ms(10_000), ms(100)),
             hidden_multi_progress(),
+            Arc::default(),
         );
 
         assert_eq!(download_all(&mut queue).await.unwrap(), ["a"]);
@@ -860,6 +855,7 @@ mod tests {
             &mut parallel_downloads,
             retries(ms(1000), ms(100)),
             hidden_multi_progress(),
+            Arc::default(),
         );
 
         download_all(&mut queue).await.unwrap_err();
@@ -889,6 +885,7 @@ mod tests {
             &mut parallel_downloads,
             retries(ms(10_000), ms(1)),
             hidden_multi_progress(),
+            Arc::default(),
         );
 
         assert_eq!(download_all(&mut queue).await.unwrap(), ["b", "a", "c"]);
@@ -914,6 +911,7 @@ mod tests {
             &mut parallel_downloads,
             retries(ms(10_000), ms(1000)),
             hidden_multi_progress(),
+            Arc::default(),
         );
 
         assert_eq!(download_all(&mut queue).await.unwrap(), ["b", "a"]);
@@ -960,6 +958,7 @@ mod tests {
             &mut parallel_downloads,
             retries(ms(10_000), ms(1)),
             hidden_multi_progress(),
+            Arc::default(),
         );
 
         let mut downloaded = download_all(&mut queue).await.unwrap();
@@ -993,6 +992,7 @@ mod tests {
             &mut parallel_downloads,
             retries(ms(25), ms(1)),
             hidden_multi_progress(),
+            Arc::default(),
         );
         let start = Instant::now();
 
@@ -1025,6 +1025,7 @@ mod tests {
             &mut parallel_downloads,
             retries(ms(25), ms(1)),
             hidden_multi_progress(),
+            Arc::default(),
         );
 
         assert_eq!(download_all(&mut queue).await.unwrap(), ["a"]);
@@ -1043,6 +1044,7 @@ mod tests {
             &mut parallel_downloads,
             retries(ms(25), ms(1)),
             hidden_multi_progress(),
+            Arc::default(),
         );
 
         download_all(&mut queue).await.unwrap_err();
@@ -1066,6 +1068,7 @@ mod tests {
             &mut parallel_downloads,
             retries(ms(5_000), ms(1)),
             hidden_multi_progress(),
+            Arc::default(),
         );
 
         let error = download_all(&mut queue).await.unwrap_err();
@@ -1115,6 +1118,7 @@ mod tests {
             &mut parallel_downloads,
             retries(ms(10_000), ms(1)),
             hidden_multi_progress(),
+            Arc::default(),
         );
         let start = Instant::now();
 
@@ -1138,6 +1142,7 @@ mod tests {
             &mut parallel_downloads,
             retries(ms(10_000), ms(1)),
             hidden_multi_progress(),
+            Arc::default(),
         );
         let start = Instant::now();
 
@@ -1162,6 +1167,7 @@ mod tests {
             &mut parallel_downloads,
             retries(TIMEOUT, ms(100)),
             hidden_multi_progress(),
+            Arc::default(),
         );
         let start = Instant::now();
 
@@ -1208,6 +1214,7 @@ mod tests {
             &mut parallel_downloads,
             retries(TIMEOUT, ms(1)),
             hidden_multi_progress(),
+            Arc::default(),
         );
         let start = Instant::now();
 
@@ -1248,8 +1255,8 @@ mod tests {
             &mut parallel_downloads,
             retries(TIMEOUT, ms(1)),
             hidden_multi_progress(),
-        )
-        .with_bytes_received(bytes_received);
+            bytes_received,
+        );
         let start = Instant::now();
 
         let error = download_all(&mut queue).await.unwrap_err();
@@ -1288,6 +1295,7 @@ mod tests {
             &mut parallel_downloads,
             retries(ms(10_000), ms(2)),
             hidden_multi_progress(),
+            Arc::default(),
         );
 
         let mut downloaded = Vec::new();
@@ -1317,6 +1325,7 @@ mod tests {
             &mut parallel_downloads,
             retries(ms(10_000), ms(1)),
             hidden_multi_progress(),
+            Arc::default(),
         );
 
         let (file, _) = queue.next().await.unwrap().unwrap();
@@ -1334,6 +1343,7 @@ mod tests {
             &mut parallel_downloads,
             retries(ms(10_000), ms(1)),
             hidden_multi_progress(),
+            Arc::default(),
         );
 
         assert_eq!(queue.next().await.unwrap().unwrap().0, "a");

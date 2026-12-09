@@ -487,8 +487,8 @@ pub(crate) async fn get_with_progress<S: ObjectStoreGetExt>(
         &mut parallel_downloads,
         retries.clone(),
         progress.multi_progress().clone(),
-    )
-    .with_bytes_received(progress.bytes_received());
+        progress.bytes_received(),
+    );
     let ((), bytes) = queue
         .next()
         .await
@@ -553,8 +553,8 @@ pub(crate) async fn copy_files_with_progress<S: ObjectStoreGetExt, D: ObjectStor
         parallel_downloads,
         retries.clone(),
         progress.multi_progress().clone(),
-    )
-    .with_bytes_received(progress.bytes_received());
+        progress.bytes_received(),
+    );
     while let Some(copied) = queue.next().await {
         copied?;
         progress.file_done();

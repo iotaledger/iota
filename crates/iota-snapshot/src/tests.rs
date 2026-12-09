@@ -3974,7 +3974,7 @@ async fn a_continued_read_does_not_read_an_old_manifest() {
     assert!(!local_manifest.exists());
 }
 
-/// The last object of some partition of `snapshot`'s source database.
+/// The first live object of `snapshot`'s source database.
 fn some_live_object(snapshot: &WrittenSnapshot) -> ObjectReference {
     snapshot
         .source_db

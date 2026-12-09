@@ -961,8 +961,8 @@ impl StateSnapshotReaderV1 {
                     parallel_downloads,
                     self.download_retries.clone(),
                     self.multi_progress_bar.clone(),
-                )
-                .with_bytes_received(obj_progress_download.bytes_received());
+                    obj_progress_download.bytes_received(),
+                );
                 // A finished download stays in the queue until an insert slot is free,
                 // so it still counts as a running download.
                 let max_inserts = database.max_concurrent_inserts().get();

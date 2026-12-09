@@ -897,9 +897,8 @@ fn write_restore_source(staging: &Path, source: &RestoreSource) -> Result<()> {
 }
 
 /// Removes the staging directory `staging` if it exists, telling why with
-/// `reason`. The record of its
-/// snapshot goes first, so that a removal that is interrupted leaves nothing
-/// that a later restore would continue from.
+/// `reason`. The record of its snapshot goes first, so that a removal that is
+/// interrupted leaves nothing that a later restore would continue from.
 fn remove_staging(staging: &Path, reason: &str, m: &MultiProgress) -> Result<()> {
     if !staging.exists() {
         return Ok(());

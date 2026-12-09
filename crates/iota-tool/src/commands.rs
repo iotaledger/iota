@@ -214,8 +214,8 @@ pub enum ToolCommand {
         /// `live` subdirectory of this path.
         #[arg(long)]
         path: PathBuf,
-        /// Number of parallel downloads to perform. Defaults to logical cores -
-        /// 1, capped at 8.
+        /// Most downloads to run at once. Defaults to logical cores - 1, capped
+        /// at 8. Fewer run while the download server throttles.
         #[arg(long)]
         num_parallel_downloads: Option<NonZeroUsize>,
         /// Number of object files to insert into the database in parallel.
@@ -270,10 +270,10 @@ pub enum ToolCommand {
         #[arg(long)]
         disable_progress_bar: bool,
 
-        /// Skip building the RPC index store during the restore. By default
-        /// it is built from the same object stream that restores the state,
-        /// so a fullnode opens it in place instead of re-indexing the whole
-        /// restored state on first start.
+        /// Skip building the RPC index store during the restore. Otherwise a
+        /// new restore builds it from the same object stream that restores the
+        /// state, so a fullnode opens it in place instead of re-indexing the
+        /// whole restored state on first start.
         #[arg(long)]
         skip_rpc_indexes: bool,
 
