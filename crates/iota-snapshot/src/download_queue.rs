@@ -1653,8 +1653,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_throttled_download_halves_the_limit() {
+    #[tokio::test]
+    async fn a_throttled_download_halves_the_limit() {
         let clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(8);
         fail(
@@ -1666,8 +1666,8 @@ mod tests {
         assert_eq!(parallel_downloads.limit(), 4);
     }
 
-    #[test]
-    fn the_limit_is_halved_at_most_once_a_minute() {
+    #[tokio::test]
+    async fn the_limit_is_halved_at_most_once_a_minute() {
         let mut clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(8);
         fail(
@@ -1696,8 +1696,8 @@ mod tests {
         assert_eq!(parallel_downloads.limit(), 2);
     }
 
-    #[test]
-    fn transient_failures_of_three_files_halve_the_limit() {
+    #[tokio::test]
+    async fn transient_failures_of_three_files_halve_the_limit() {
         let clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(8);
         fail(
@@ -1722,8 +1722,8 @@ mod tests {
         assert_eq!(parallel_downloads.limit(), 4);
     }
 
-    #[test]
-    fn transient_failures_of_one_file_keep_the_limit() {
+    #[tokio::test]
+    async fn transient_failures_of_one_file_keep_the_limit() {
         let clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(8);
         for _ in 0..5 {
@@ -1750,8 +1750,8 @@ mod tests {
         assert_eq!(parallel_downloads.limit(), 4);
     }
 
-    #[test]
-    fn failures_far_apart_add_up_without_a_success_between_them() {
+    #[tokio::test]
+    async fn failures_far_apart_add_up_without_a_success_between_them() {
         let mut clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(8);
         for name in ["a", "b", "c"] {
@@ -1766,8 +1766,8 @@ mod tests {
         assert_eq!(parallel_downloads.limit(), 4);
     }
 
-    #[test]
-    fn failures_right_after_a_decrease_hold_back_the_increase() {
+    #[tokio::test]
+    async fn failures_right_after_a_decrease_hold_back_the_increase() {
         let mut clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(8);
         fail(
@@ -1792,8 +1792,8 @@ mod tests {
         assert_eq!(parallel_downloads.limit(), 4);
     }
 
-    #[test]
-    fn failures_right_after_a_decrease_count_toward_the_next_one() {
+    #[tokio::test]
+    async fn failures_right_after_a_decrease_count_toward_the_next_one() {
         let mut clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(8);
         fail(
@@ -1815,8 +1815,8 @@ mod tests {
         assert_eq!(parallel_downloads.limit(), 2);
     }
 
-    #[test]
-    fn a_success_resets_the_count_of_failed_files() {
+    #[tokio::test]
+    async fn a_success_resets_the_count_of_failed_files() {
         let clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(8);
         fail(
@@ -1854,8 +1854,8 @@ mod tests {
         assert_eq!(parallel_downloads.limit(), 4);
     }
 
-    #[test]
-    fn downloads_that_all_fail_take_the_limit_down_to_one() {
+    #[tokio::test]
+    async fn downloads_that_all_fail_take_the_limit_down_to_one() {
         let mut clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(16);
         let mut limits = Vec::new();
@@ -1875,8 +1875,8 @@ mod tests {
         assert_eq!(limits, [8, 4, 2, 1]);
     }
 
-    #[test]
-    fn with_a_limit_of_two_failures_of_two_files_halve_it() {
+    #[tokio::test]
+    async fn with_a_limit_of_two_failures_of_two_files_halve_it() {
         let clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(2);
         fail(
@@ -1895,8 +1895,8 @@ mod tests {
         assert_eq!(parallel_downloads.limit(), 1);
     }
 
-    #[test]
-    fn a_failure_at_a_limit_of_one_does_not_hold_back_the_increase() {
+    #[tokio::test]
+    async fn a_failure_at_a_limit_of_one_does_not_hold_back_the_increase() {
         let mut clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(2);
         fail(
@@ -1920,8 +1920,8 @@ mod tests {
         assert_eq!(parallel_downloads.limit(), 2);
     }
 
-    #[test]
-    fn failures_of_downloads_that_started_before_a_decrease_do_not_count() {
+    #[tokio::test]
+    async fn failures_of_downloads_that_started_before_a_decrease_do_not_count() {
         let mut clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(8);
         let started_before = parallel_downloads.num_decreases();
@@ -1944,8 +1944,8 @@ mod tests {
         assert_eq!(parallel_downloads.limit(), 4);
     }
 
-    #[test]
-    fn a_success_of_a_download_that_started_before_a_decrease_does_not_raise_the_limit() {
+    #[tokio::test]
+    async fn a_success_of_a_download_that_started_before_a_decrease_does_not_raise_the_limit() {
         let clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(8);
         let started_before = parallel_downloads.num_decreases();
@@ -1961,8 +1961,8 @@ mod tests {
         assert_eq!(parallel_downloads.limit(), 4);
     }
 
-    #[test]
-    fn downloads_failing_together_halve_the_limit_once() {
+    #[tokio::test]
+    async fn downloads_failing_together_halve_the_limit_once() {
         let clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(8);
         let started: Vec<u64> = (0..8).map(|_| parallel_downloads.num_decreases()).collect();
@@ -1977,8 +1977,8 @@ mod tests {
         assert_eq!(parallel_downloads.limit(), 4);
     }
 
-    #[test]
-    fn a_permanent_failure_keeps_the_limit() {
+    #[tokio::test]
+    async fn a_permanent_failure_keeps_the_limit() {
         let clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(8);
         for name in ["a", "b", "c", "d", "e"] {
@@ -1992,8 +1992,8 @@ mod tests {
         assert_eq!(parallel_downloads.limit(), 8);
     }
 
-    #[test]
-    fn ten_successes_raise_the_limit_by_one_up_to_the_maximum() {
+    #[tokio::test]
+    async fn ten_successes_raise_the_limit_by_one_up_to_the_maximum() {
         let mut clock = Clock::new();
         let mut parallel_downloads = parallel_downloads(4);
         fail(
