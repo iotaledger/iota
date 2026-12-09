@@ -372,7 +372,10 @@ pub(crate) fn serialize_dry_run<S>(
 where
     S: serde::Serializer,
 {
-    serialize_or_error(simulated_to_dry_run_response(simulated, transaction), serializer)
+    serialize_or_error(
+        simulated_to_dry_run_response(simulated, transaction),
+        serializer,
+    )
 }
 
 /// `serialize_with` for the dev-inspect `--json` field. On conversion failure

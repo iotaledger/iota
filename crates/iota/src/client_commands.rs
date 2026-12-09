@@ -3300,9 +3300,7 @@ pub enum IotaClientCommandResult {
     DynamicFieldQuery(DynamicFieldOutput),
     DryRun(DryRunResult),
     DevInspect(
-        #[serde(
-            serialize_with = "crate::executed_transaction_response::serialize_dev_inspect"
-        )]
+        #[serde(serialize_with = "crate::executed_transaction_response::serialize_dev_inspect")]
         Box<SimulatedTransaction>,
     ),
     DryRunLocal(Box<DryRunOutput>),
