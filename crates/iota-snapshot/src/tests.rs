@@ -1788,6 +1788,9 @@ struct ObservedStore {
     transient_failures: Vec<(usize, usize)>,
     fail_every_download: bool,
     fail_every_download_after_its_bytes: bool,
+    // For each path suffix: how many attempts of each file with it fail, and
+    // the HTTP status they fail with, if any.
+    failing_attempts_of: Vec<(&'static str, usize, Option<http::StatusCode>)>,
     // The path of each file of `transient_failures`, and how many of its
     // attempts fail.
     transiently_failing_paths: Mutex<HashMap<String, usize>>,
@@ -1825,6 +1828,7 @@ impl ObservedStore {
             transient_failures: Vec::new(),
             fail_every_download: false,
             fail_every_download_after_its_bytes: false,
+            failing_attempts_of: Vec::new(),
             transiently_failing_paths: Mutex::new(HashMap::new()),
             throttle_above: None,
             num_throttled: AtomicUsize::new(0),
@@ -1890,6 +1894,20 @@ impl ObservedStore {
     /// file and then fails with a transient error.
     fn with_every_download_failing_after_its_bytes(mut self) -> Self {
         self.fail_every_download_after_its_bytes = true;
+        self
+    }
+
+    /// The first `count` download attempts of each file whose path ends with
+    /// `suffix` fail at once: with HTTP `status` if it is given, otherwise
+    /// with a transient error. Unlike the other settings, this one also
+    /// applies to files that are not object files.
+    fn with_failing_attempts_of(
+        mut self,
+        suffix: &'static str,
+        count: usize,
+        status: Option<http::StatusCode>,
+    ) -> Self {
+        self.failing_attempts_of.push((suffix, count, status));
         self
     }
 
@@ -2024,6 +2042,14 @@ impl ObjectStoreGetExt for ObservedStore {
             download_log.push(src.to_string());
             num_earlier_attempts
         };
+        if let Some(&(_, _, status)) = self.failing_attempts_of.iter().find(|(suffix, count, _)| {
+            src.as_ref().ends_with(suffix) && num_earlier_attempts < *count
+        }) {
+            return Err(match status {
+                Some(status) => status_error(src, status),
+                None => anyhow::anyhow!("connection reset by the test"),
+            });
+        }
         if !src.as_ref().ends_with(".obj") {
             return inner.get_bytes_with_progress(src, on_bytes).await;
         }
@@ -3782,6 +3808,207 @@ async fn downloads_that_fail_with_successes_between_them_do_not_end_the_restore(
         assert_eq!(logs.matches(&line_start).count(), 1, "{line_start}: {logs}");
     }
     assert!(!logs.contains("its retries ran out"), "{logs}");
+}
+
+/// The reference files and the object files share one limit of parallel
+/// downloads. The first attempt of every reference file is throttled, which
+/// lowers the limit from two to one. Fewer than ten reference files are
+/// downloaded at that limit, so it is back at two only after the first object
+/// files, which come after the checksums of the reference files.
+#[tokio::test]
+async fn a_limit_that_throttled_reference_files_lowered_holds_for_the_object_files() {
+    let log_dir = iota_common::tempdir();
+    let log_path = log_dir.path().join("log");
+    let _log_guard = capture_default_tool_logs(&log_path).unwrap();
+    let mut fixture = RestoreFixture::new(
+        |store| {
+            store.with_failing_attempts_of(".ref", 1, Some(http::StatusCode::TOO_MANY_REQUESTS))
+        },
+        2,
+    )
+    .await
+    .unwrap();
+    assert!(
+        fixture.snapshot.num_partitions < 10,
+        "with {} reference files the limit grows back before the object files",
+        fixture.snapshot.num_partitions
+    );
+    fixture.reader = fixture
+        .reader
+        .clone()
+        .with_download_retry_pauses(TEST_RETRY_PAUSE);
+    let restore_target = fixture.restore_target(InsertHook::None);
+    fixture.read(&restore_target).await.unwrap();
+    fixture.assert_restored().unwrap();
+
+    let lines = operator_lines(&fs::read_to_string(&log_path).unwrap());
+    let ref_files: BTreeSet<String> = fixture
+        .store
+        .download_log()
+        .into_iter()
+        .filter(|path| path.ends_with(".ref"))
+        .collect();
+    assert_eq!(ref_files.len(), fixture.snapshot.num_partitions);
+    for ref_file in &ref_files {
+        assert_eq!(fixture.store.num_downloads_of(ref_file), 2, "{ref_file}");
+        let line_start = format!("Download of {ref_file} failed, next attempt in");
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with(&line_start))
+                .count(),
+            1,
+            "{line_start}: {lines:#?}"
+        );
+    }
+    assert_eq!(
+        fixture.store.num_object_file_downloads(),
+        fixture.snapshot.num_partitions
+    );
+    let limit_lines: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.starts_with("Parallel downloads"))
+        .collect();
+    assert_eq!(
+        limit_lines,
+        [
+            "Parallel downloads reduced from 2 to 1, the download server asks for fewer requests",
+            "Parallel downloads are back at 2",
+        ],
+        "{lines:#?}"
+    );
+    let position_of = |ends_with: &str| {
+        lines
+            .iter()
+            .position(|line| line.ends_with(ends_with))
+            .unwrap_or_else(|| panic!("no line ends with {ends_with:?}: {lines:#?}"))
+    };
+    assert!(
+        position_of("Checksumming complete") < position_of("Parallel downloads are back at 2"),
+        "{lines:#?}"
+    );
+}
+
+/// A fixture whose store fails every download attempt of each file whose path
+/// ends with `suffix`, read one download at a time with a retry timeout of
+/// 250 ms.
+async fn fixture_with_every_attempt_failing_of(suffix: &'static str) -> RestoreFixture {
+    let mut fixture = RestoreFixture::new(
+        |store| store.with_failing_attempts_of(suffix, usize::MAX, None),
+        1,
+    )
+    .await
+    .unwrap();
+    fixture.reader = fixture
+        .reader
+        .clone()
+        .with_download_retry_timeout(Duration::from_millis(250))
+        .with_download_retry_pauses(TEST_RETRY_PAUSE);
+    fixture
+}
+
+/// The files that `store` was asked for, except the MANIFEST, which the
+/// reader downloads when it is made.
+fn files_downloaded_after_the_manifest(store: &ObservedStore) -> BTreeSet<String> {
+    store
+        .download_log()
+        .into_iter()
+        .filter(|path| path != "epoch_0/MANIFEST")
+        .collect()
+}
+
+/// Checks what the caller and the operator see after the attempts of `path`
+/// kept failing until they ended the read with `error`: each failed attempt
+/// gives a line, and the last one tells why the read ends. On a real clock the
+/// time between two attempts is longer than a pause of 1 ms, so the time
+/// without progress can end the read before the retry time of the file does.
+fn assert_ended_by_a_file_that_keeps_failing(
+    store: &ObservedStore,
+    path: &str,
+    error: &anyhow::Error,
+    logs: &str,
+) {
+    let message = format!("{error:#}");
+    assert!(
+        message.starts_with(&format!("failed to download {path}"))
+            && message.ends_with("connection reset by the test"),
+        "{message}"
+    );
+    let num_attempts = store.num_downloads_of(path);
+    assert!(num_attempts >= 2, "{num_attempts} attempts");
+    let lines = operator_lines(logs);
+    let download_lines: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.starts_with("Download of "))
+        .collect();
+    assert_eq!(download_lines.len(), num_attempts, "{lines:#?}");
+    let (last_line, retry_lines) = download_lines.split_last().unwrap();
+    for line in retry_lines {
+        assert!(
+            line.starts_with(&format!("Download of {path} failed, next attempt in ")),
+            "{lines:#?}"
+        );
+    }
+    assert!(
+        last_line.starts_with(&format!(
+            "Download of {path} failed, its retries ran out after "
+        )) || last_line.starts_with(&format!(
+            "Download of {path} failed, and no download made progress for "
+        )),
+        "{lines:#?}"
+    );
+}
+
+/// The retry timeout of the reader holds for the reference files: one that
+/// keeps failing ends the restore after that long, and no object file is
+/// downloaded.
+#[tokio::test]
+async fn a_reference_file_that_keeps_failing_ends_the_restore_after_the_retry_timeout() {
+    let log_dir = iota_common::tempdir();
+    let log_path = log_dir.path().join("log");
+    let _log_guard = capture_default_tool_logs(&log_path).unwrap();
+    let mut fixture = fixture_with_every_attempt_failing_of(".ref").await;
+    let restore_target = fixture.restore_target(InsertHook::None);
+    let error = tokio::time::timeout(WAIT_LIMIT, fixture.read(&restore_target))
+        .await
+        .expect("the restore must end once the retries of a reference file ran out")
+        .expect_err("a reference file that keeps failing ends the restore with an error");
+
+    let downloaded_files = files_downloaded_after_the_manifest(&fixture.store);
+    assert_eq!(downloaded_files.len(), 1, "{downloaded_files:?}");
+    let ref_file = downloaded_files.first().unwrap();
+    assert!(ref_file.ends_with(".ref"), "{ref_file}");
+    assert_ended_by_a_file_that_keeps_failing(
+        &fixture.store,
+        ref_file,
+        &error,
+        &fs::read_to_string(&log_path).unwrap(),
+    );
+}
+
+/// The retry timeout of the reader holds for EPOCH_INFO: when it keeps
+/// failing, its read ends after that long.
+#[tokio::test]
+async fn an_epoch_info_file_that_keeps_failing_ends_its_read_after_the_retry_timeout() {
+    let log_dir = iota_common::tempdir();
+    let log_path = log_dir.path().join("log");
+    let _log_guard = capture_default_tool_logs(&log_path).unwrap();
+    let fixture = fixture_with_every_attempt_failing_of("EPOCH_INFO").await;
+    let error = tokio::time::timeout(WAIT_LIMIT, fixture.reader.read_epoch_info())
+        .await
+        .expect("the read must end once the retries of EPOCH_INFO ran out")
+        .expect_err("an EPOCH_INFO file that keeps failing ends its read with an error");
+
+    assert_eq!(
+        files_downloaded_after_the_manifest(&fixture.store),
+        BTreeSet::from(["epoch_0/EPOCH_INFO".to_owned()])
+    );
+    assert_ended_by_a_file_that_keeps_failing(
+        &fixture.store,
+        "epoch_0/EPOCH_INFO",
+        &error,
+        &fs::read_to_string(&log_path).unwrap(),
+    );
 }
 
 /// Bytes that failed attempts of object files receive count as progress, so
