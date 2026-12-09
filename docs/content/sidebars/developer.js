@@ -26,7 +26,6 @@ import devnetStardustCategoryLink from '../developer/references/framework/devnet
 const developer = [
     'developer/developer',
     'developer/network-overview',
-    'developer/account-abstraction',
     {
         type: 'category',
         label: 'Getting Started',
@@ -432,15 +431,6 @@ const developer = [
                     },
                     {
                         type: 'category',
-                        label: 'Account Abstraction',
-                        items: [
-                            'developer/move/explanations/account-abstraction/introduction',
-                            'developer/move/explanations/account-abstraction/components',
-                            'developer/move/explanations/account-abstraction/design-principles',
-                        ],
-                    },
-                    {
-                        type: 'category',
                         label: 'View Functions',
                         items: [
                             'developer/move/explanations/view-functions',
@@ -452,65 +442,6 @@ const developer = [
                 type: 'category',
                 label: 'How To',
                 items: [
-                    {
-                        type: 'category',
-                        label: 'Account Abstraction',
-                        link: {
-                            type: 'generated-index',
-                            slug: 'developer/move/how-tos/account-abstraction',
-                        },
-                        items: [
-                            {
-                                type: 'category',
-                                label: 'Account Creation and Management',
-                                link: {
-                                    type: 'generated-index',
-                                    slug: 'developer/move/how-tos/account-abstraction/create-manage',
-                                },
-                                description: 'How to create and manage accounts.',
-                                items: [
-                                    'developer/move/how-tos/account-abstraction/create-manage/create-iotaccount',
-                                    'developer/move/how-tos/account-abstraction/create-manage/manage-iotaccount-fields',
-                                    'developer/move/how-tos/account-abstraction/create-manage/rotate-iotaccount-properties',
-                                ]
-                            },
-                            {
-                                type: 'category',
-                                label: 'Authenticator',
-                                link: {
-                                    type: 'generated-index',
-                                    slug: 'developer/move/how-tos/account-abstraction/authenticator',
-                                },
-                                description: 'How to create and manage authenticators for accounts.',
-                                items: [
-                                    'developer/move/how-tos/account-abstraction/authenticator/basic',
-                                    'developer/move/how-tos/account-abstraction/authenticator/create-public-key-authentication',
-                                    'developer/move/how-tos/account-abstraction/authenticator/function-call-keys',
-                                    'developer/move/how-tos/account-abstraction/authenticator/create-time-locked-account',
-                                    'developer/move/how-tos/account-abstraction/authenticator/create-onesig-account',
-                                    'developer/move/how-tos/account-abstraction/authenticator/create-spending-limit-account',
-                                    'developer/move/how-tos/account-abstraction/authenticator/create-whitelist-sponsorship-account',
-                                    'developer/move/how-tos/account-abstraction/authenticator/create-lean-imt-account',
-                                    'developer/move/how-tos/account-abstraction/authenticator/dynamic-multisig-account',
-                                ]
-                            },
-                            {
-                                type: 'category',
-                                label: 'Authentication Security Best Practices',
-                                link: {
-                                    type: 'generated-index',
-                                    slug: 'developer/move/how-tos/account-abstraction/security',
-                                },
-                                description: 'How to secure abstract accounts.',
-                                items: [
-                                    'developer/move/how-tos/account-abstraction/security/inputs-cryptographic-protection',
-                                    'developer/move/how-tos/account-abstraction/security/tx-data-cryptographic-protection',
-                                    'developer/move/how-tos/account-abstraction/security/sender-identity-binding',
-                                    'developer/move/how-tos/account-abstraction/security/shared-object-inputs',
-                                ],
-                            },
-                        ],
-                    },
                     {
                         type: 'category',
                         label: 'Create Coins and Tokens',
@@ -675,6 +606,84 @@ const developer = [
                     'developer/evm-to-move/tooling-apis',
                     'developer/evm-to-move/creating-token',
                     'developer/evm-to-move/creating-nft',
+                ],
+            },
+        ],
+    },
+    {
+        type: 'category',
+        label: 'Account Abstraction',
+        link: {
+            type: 'doc',
+            id: 'developer/account-abstraction/account-abstraction',
+        },
+        items: [
+            {
+                type: 'category',
+                label: 'Explanations',
+                items: [
+                    'developer/account-abstraction/explanations/introduction',
+                    'developer/account-abstraction/explanations/components',
+                    'developer/account-abstraction/explanations/design-principles',
+                ],
+            },
+            {
+                type: 'category',
+                label: 'How To',
+                link: {
+                    type: 'generated-index',
+                    slug: 'developer/account-abstraction/how-tos',
+                },
+                items: [
+                    {
+                        type: 'category',
+                        label: 'Account Creation and Management',
+                        link: {
+                            type: 'generated-index',
+                            slug: 'developer/account-abstraction/how-tos/create-manage',
+                        },
+                        description: 'How to create and manage accounts.',
+                        items: [
+                            'developer/account-abstraction/how-tos/create-manage/create-iotaccount',
+                            'developer/account-abstraction/how-tos/create-manage/manage-iotaccount-fields',
+                            'developer/account-abstraction/how-tos/create-manage/rotate-iotaccount-properties',
+                        ]
+                    },
+                    {
+                        type: 'category',
+                        label: 'Authenticator',
+                        link: {
+                            type: 'generated-index',
+                            slug: 'developer/account-abstraction/how-tos/authenticator',
+                        },
+                        description: 'How to create and manage authenticators for accounts.',
+                        items: [
+                            'developer/account-abstraction/how-tos/authenticator/basic',
+                            'developer/account-abstraction/how-tos/authenticator/create-public-key-authentication',
+                            'developer/account-abstraction/how-tos/authenticator/function-call-keys',
+                            'developer/account-abstraction/how-tos/authenticator/create-time-locked-account',
+                            'developer/account-abstraction/how-tos/authenticator/create-onesig-account',
+                            'developer/account-abstraction/how-tos/authenticator/create-spending-limit-account',
+                            'developer/account-abstraction/how-tos/authenticator/create-whitelist-sponsorship-account',
+                            'developer/account-abstraction/how-tos/authenticator/create-lean-imt-account',
+                            'developer/account-abstraction/how-tos/authenticator/dynamic-multisig-account',
+                        ]
+                    },
+                    {
+                        type: 'category',
+                        label: 'Authentication Security Best Practices',
+                        link: {
+                            type: 'generated-index',
+                            slug: 'developer/account-abstraction/how-tos/security',
+                        },
+                        description: 'How to secure abstract accounts.',
+                        items: [
+                            'developer/account-abstraction/how-tos/security/inputs-cryptographic-protection',
+                            'developer/account-abstraction/how-tos/security/tx-data-cryptographic-protection',
+                            'developer/account-abstraction/how-tos/security/sender-identity-binding',
+                            'developer/account-abstraction/how-tos/security/shared-object-inputs',
+                        ],
+                    },
                 ],
             },
         ],

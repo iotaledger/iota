@@ -28,20 +28,20 @@ You will also understand why **sender checks** are essential in any function tha
 
 ### Key Concepts Covered
 
-1. [**Authenticator function**](../../move/explanations/account-abstraction/components.mdx#authenticator-function): a `#[authenticator]`-annotated Move function that replaces cryptographic signature verification.
-2. [**`AuthenticatorFunctionRefV1`**](../../move/explanations/account-abstraction/components.mdx#authenticatorfunctionrefv1): the on-chain, validated reference that binds an authenticator to your account type.
-3. [**Abstract account creation**](../../move/how-tos/account-abstraction/create-manage/create-iotaccount.mdx): how `iota::account::create_account_v1` validates the ref and shares the account.
+1. [**Authenticator function**](../../account-abstraction/explanations/components.mdx#authenticator-function): a `#[authenticator]`-annotated Move function that replaces cryptographic signature verification.
+2. [**`AuthenticatorFunctionRefV1`**](../../account-abstraction/explanations/components.mdx#authenticatorfunctionrefv1): the on-chain, validated reference that binds an authenticator to your account type.
+3. [**Abstract account creation**](../../account-abstraction/how-tos/create-manage/create-iotaccount.mdx): how `iota::account::create_account_v1` validates the ref and shares the account.
 4. **`MoveAuthenticator`**: the transaction signature variant that carries authentication arguments to your authenticator instead of a private-key signature.
 5. **Sender checks**: why every function that mutates an account must verify `ctx.sender() == account.id.uid_to_address()`.
 
 ## Architecture Overview
 
-For a full visual overview of how the components interact from package publication through transaction execution, see the [Account Abstraction introduction](../../move/explanations/account-abstraction/introduction.mdx#the-authentication-lifecycle).
+For a full visual overview of how the components interact from package publication through transaction execution, see the [Account Abstraction introduction](../../account-abstraction/explanations/introduction.mdx#the-authentication-lifecycle).
 
 ## Prerequisites
 
 - [IOTA CLI installed](../../getting-started/install-iota.mdx)
-- Familiarity with Move and account abstraction concepts (see [Account Abstraction introduction](../../move/explanations/account-abstraction/introduction.mdx))
+- Familiarity with Move and account abstraction concepts (see [Account Abstraction introduction](../../account-abstraction/explanations/introduction.mdx))
 
 ## 1. Set Up Your Network Environment
 
@@ -457,7 +457,7 @@ flowchart LR
 
 You now have the foundation of abstract accounts. From here you can:
 
-- Replace the passphrase check with a real **cryptographic signature** see [Authenticate an Account with a Public Key](../../move/how-tos/account-abstraction/authenticator/create-public-key-authentication.mdx).
-- Use the **IOTAccount builder pattern** for production accounts with structured dynamic fields see [Create an Account Using the Builder Pattern](../../move/how-tos/account-abstraction/create-manage/create-iotaccount.mdx).
-- Explore intent-aware authentication with `AuthContext` to restrict which functions the account may call or limit spending see [Control function call permissions](../../move/how-tos/account-abstraction/authenticator/function-call-keys.mdx) and [Enforce a Per-Transaction Spending Limit](../../move/how-tos/account-abstraction/authenticator/create-spending-limit-account.mdx).
-- Learn the full component model in [Account Abstraction Components](../../move/explanations/account-abstraction/components.mdx).
+- Replace the passphrase check with a real **cryptographic signature** see [Authenticate an Account with a Public Key](../../account-abstraction/how-tos/authenticator/create-public-key-authentication.mdx).
+- Use the **IOTAccount builder pattern** for production accounts with structured dynamic fields see [Create an Account Using the Builder Pattern](../../account-abstraction/how-tos/create-manage/create-iotaccount.mdx).
+- Explore intent-aware authentication with `AuthContext` to restrict which functions the account may call or limit spending see [Control function call permissions](../../account-abstraction/how-tos/authenticator/function-call-keys.mdx) and [Enforce a Per-Transaction Spending Limit](../../account-abstraction/how-tos/authenticator/create-spending-limit-account.mdx).
+- Learn the full component model in [Account Abstraction Components](../../account-abstraction/explanations/components.mdx).
