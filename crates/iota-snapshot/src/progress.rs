@@ -618,7 +618,10 @@ mod tests {
         copy_files_with_progress, fetch_total_bytes, get_with_progress, println_or_log,
         status_line,
     };
-    use crate::download_queue::{DownloadFailure, DownloadRetries, ParallelDownloads};
+    use crate::{
+        download_queue::{DownloadFailure, DownloadRetries, ParallelDownloads, constant_pauses},
+        tests::{capture_default_tool_logs, operator_lines},
+    };
 
     fn hidden_multi_progress() -> MultiProgress {
         MultiProgress::with_draw_target(ProgressDrawTarget::hidden())
@@ -1026,6 +1029,7 @@ mod tests {
         // Numbers of further attempts that go wrong, from 0.
         failed_attempt_numbers: Vec<usize>,
         payload: Bytes,
+        attempt_duration: Duration,
         num_attempts: AtomicUsize,
         // The path of every attempt, in order.
         attempted_paths: Mutex<Vec<String>>,
@@ -1042,6 +1046,7 @@ mod tests {
                 num_failed_attempts,
                 failed_attempt_numbers: Vec::new(),
                 payload: Bytes::from_static(payload),
+                attempt_duration: Duration::ZERO,
                 num_attempts: AtomicUsize::new(0),
                 attempted_paths: Mutex::new(Vec::new()),
             }
@@ -1050,6 +1055,12 @@ mod tests {
         /// The attempts with these numbers, from 0, go wrong too.
         fn with_failed_attempts_at(mut self, attempt_numbers: &[usize]) -> Self {
             self.failed_attempt_numbers = attempt_numbers.to_vec();
+            self
+        }
+
+        /// Every attempt waits `duration` before it receives bytes or fails.
+        fn with_attempt_duration(mut self, duration: Duration) -> Self {
+            self.attempt_duration = duration;
             self
         }
 
@@ -1082,6 +1093,9 @@ mod tests {
         ) -> Result<Bytes> {
             self.attempted_paths.lock().unwrap().push(src.to_string());
             let attempt_number = self.num_attempts.fetch_add(1, Ordering::SeqCst);
+            if !self.attempt_duration.is_zero() {
+                tokio::time::sleep(self.attempt_duration).await;
+            }
             if attempt_number < self.num_failed_attempts
                 || self.failed_attempt_numbers.contains(&attempt_number)
             {
@@ -1432,5 +1446,142 @@ mod tests {
         );
         assert_eq!(src_store.num_attempts(), 1);
         assert_eq!(progress.bar().position(), 0);
+    }
+
+    /// A store whose every attempt takes 100 s and then fails after a partial
+    /// chunk.
+    fn store_that_fails_slowly_after_a_partial_chunk() -> FlakyStore {
+        FlakyStore::new(FailedAttempt::FailAfterPartialChunk, usize::MAX, b"12345")
+            .with_attempt_duration(Duration::from_secs(100))
+    }
+
+    /// Retries for `timeout`, with pauses of 1 ms.
+    fn retries_with_pauses_of_1_ms(timeout: Duration) -> DownloadRetries {
+        DownloadRetries {
+            timeout,
+            pauses: constant_pauses(Duration::from_millis(1)),
+        }
+    }
+
+    /// The lines about downloads in `log_path`, which
+    /// [`capture_default_tool_logs`] wrote.
+    fn download_lines(log_path: &std::path::Path) -> Vec<String> {
+        operator_lines(&std::fs::read_to_string(log_path).unwrap())
+            .into_iter()
+            .filter(|line| line.starts_with("Download of "))
+            .collect()
+    }
+
+    /// Bytes that failed attempts receive count as progress, so the copy goes
+    /// on until a file used up its own retry time of 300 s. With a limit of
+    /// one, a.ref and b.ref take turns, and no download succeeds: a.ref's
+    /// third attempt fails at 500 s and ends the copy.
+    #[tokio::test(start_paused = true)]
+    async fn bytes_of_failed_attempts_keep_the_copy_going_until_a_files_retry_time_is_used_up() {
+        let log_dir = iota_common::tempdir();
+        let log_path = log_dir.path().join("log");
+        let _log_guard = capture_default_tool_logs(&log_path).unwrap();
+        let src_store = store_that_fails_slowly_after_a_partial_chunk();
+        let dest_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let files = ["a.ref", "b.ref"].map(|name| (Path::from(name), sha3(b"12345")));
+        let progress =
+            DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 2, Some(10));
+        let mut parallel_downloads = parallel_downloads(2);
+        parallel_downloads.record_failure(
+            &Path::from("x"),
+            DownloadFailure::Throttled,
+            0,
+            tokio::time::Instant::now(),
+        );
+        let start = tokio::time::Instant::now();
+
+        let error = copy_files_with_progress(
+            &files,
+            &src_store,
+            &dest_store,
+            &mut parallel_downloads,
+            &progress,
+            &retries_with_pauses_of_1_ms(Duration::from_secs(300)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(start.elapsed(), Duration::from_secs(500));
+        assert_eq!(
+            format!("{error:#}"),
+            "failed to download a.ref: transient failure after a partial chunk"
+        );
+        assert_eq!(
+            src_store.attempted_paths(),
+            ["a.ref", "b.ref", "a.ref", "b.ref", "a.ref"]
+        );
+        assert_eq!(progress.bar().position(), 0);
+        let cause = "transient failure after a partial chunk";
+        assert_eq!(
+            download_lines(&log_path),
+            [
+                format!(
+                    "Download of a.ref failed, next attempt in 1ms (retried for 1m 40s of 5m 0s): \
+                     {cause}"
+                ),
+                format!(
+                    "Download of b.ref failed, next attempt in 1ms (retried for 1m 40s of 5m 0s): \
+                     {cause}"
+                ),
+                format!(
+                    "Download of a.ref failed, next attempt in 1ms (retried for 3m 20s of 5m 0s): \
+                     {cause}"
+                ),
+                format!(
+                    "Download of b.ref failed, next attempt in 1ms (retried for 3m 20s of 5m 0s): \
+                     {cause}"
+                ),
+                format!("Download of a.ref failed, its retries ran out after 5m 0s: {cause}"),
+            ]
+        );
+    }
+
+    /// The bytes of a single file's failed attempts count as progress too: its
+    /// download ends because its retry time of 300 s is used up, which the
+    /// operator is told, and not because no download made progress for it.
+    #[tokio::test(start_paused = true)]
+    async fn bytes_of_failed_attempts_of_a_single_file_count_as_progress() {
+        let log_dir = iota_common::tempdir();
+        let log_path = log_dir.path().join("log");
+        let _log_guard = capture_default_tool_logs(&log_path).unwrap();
+        let store = store_that_fails_slowly_after_a_partial_chunk();
+        let progress =
+            DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 1, Some(5));
+        let start = tokio::time::Instant::now();
+
+        let error = get_with_progress(
+            &store,
+            &Path::from("a.ref"),
+            &progress,
+            &retries_with_pauses_of_1_ms(Duration::from_secs(300)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(start.elapsed(), Duration::from_millis(300_002));
+        assert_eq!(
+            format!("{error:#}"),
+            "failed to download a.ref: transient failure after a partial chunk"
+        );
+        assert_eq!(store.num_attempts(), 3);
+        assert_eq!(progress.bar().position(), 0);
+        let cause = "transient failure after a partial chunk";
+        assert_eq!(
+            download_lines(&log_path),
+            [
+                format!(
+                    "Download of a.ref failed, next attempt in 1ms (retried for 1m 40s of 5m 0s): \
+                     {cause}"
+                ),
+                format!(
+                    "Download of a.ref failed, next attempt in 1ms (retried for 3m 20s of 5m 0s): \
+                     {cause}"
+                ),
+                format!("Download of a.ref failed, its retries ran out after 5m 0s: {cause}"),
+            ]
+        );
     }
 }

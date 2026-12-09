@@ -1353,6 +1353,34 @@ mod tests {
         assert_eq!(script.started_files(), ["a"]);
     }
 
+    /// The counter of received bytes can hold bytes when the queue is created,
+    /// as the one of the object files holds those of the reference files.
+    /// They are not progress: as in
+    /// `the_run_ends_when_no_download_received_bytes_for_the_retry_timeout`,
+    /// b's second attempt ends the run at 400 s.
+    #[tokio::test(start_paused = true)]
+    async fn bytes_counted_before_the_queue_was_created_are_not_progress() {
+        let script = Script::all_names(&[after(100_000, Outcome::FailsTransiently)]);
+        let mut parallel_downloads = parallel_downloads_lowered_to_one();
+        let mut queue = DownloadQueue::new(
+            script.files(),
+            script.start_attempt(),
+            &mut parallel_downloads,
+            retries(Duration::from_secs(300), ms(1)),
+            hidden_multi_progress(),
+            Arc::new(AtomicU64::new(1_000)),
+        );
+        let start = Instant::now();
+
+        let error = download_all(&mut queue).await.unwrap_err();
+        assert_eq!(start.elapsed(), Duration::from_secs(400));
+        assert_eq!(
+            format!("{error:#}"),
+            "failed to download b; no download made progress for 6m 40s: connection reset"
+        );
+        assert_eq!(script.started_files(), ["a", "b", "a", "b"]);
+    }
+
     /// A clock for [`ParallelDownloads`] tests, which pass the time of each
     /// failure explicitly.
     struct Clock {

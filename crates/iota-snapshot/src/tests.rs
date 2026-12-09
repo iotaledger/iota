@@ -1787,6 +1787,7 @@ struct ObservedStore {
     // of it, and how many of its attempts fail.
     transient_failures: Vec<(usize, usize)>,
     fail_every_download: bool,
+    fail_every_download_after_its_bytes: bool,
     // The path of each file of `transient_failures`, and how many of its
     // attempts fail.
     transiently_failing_paths: Mutex<HashMap<String, usize>>,
@@ -1823,6 +1824,7 @@ impl ObservedStore {
             fail_download: None,
             transient_failures: Vec::new(),
             fail_every_download: false,
+            fail_every_download_after_its_bytes: false,
             transiently_failing_paths: Mutex::new(HashMap::new()),
             throttle_above: None,
             num_throttled: AtomicUsize::new(0),
@@ -1881,6 +1883,13 @@ impl ObservedStore {
     /// error.
     fn with_every_download_failing(mut self) -> Self {
         self.fail_every_download = true;
+        self
+    }
+
+    /// Every attempt of every object file download receives the bytes of the
+    /// file and then fails with a transient error.
+    fn with_every_download_failing_after_its_bytes(mut self) -> Self {
+        self.fail_every_download_after_its_bytes = true;
         self
     }
 
@@ -2082,6 +2091,11 @@ impl ObjectStoreGetExt for ObservedStore {
             }
             None => inner.get_bytes_with_progress(src, on_bytes).await?,
         };
+        if self.fail_every_download_after_its_bytes {
+            return Err(anyhow::anyhow!(
+                "connection reset by the test after the bytes"
+            ));
+        }
         self.num_downloads_finished.fetch_add(1, Ordering::SeqCst);
         let num_held = self.num_held_partitions.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_num_held_partitions
@@ -2644,7 +2658,7 @@ async fn fixture_with_a_failed_insert_and_two_running(
 
 /// Writes to `log_path` the log lines of this thread that `iota-tool` shows
 /// without `--verbose`, until the returned guard is dropped.
-fn capture_default_tool_logs(
+pub(crate) fn capture_default_tool_logs(
     log_path: &std::path::Path,
 ) -> Result<tracing::subscriber::DefaultGuard, anyhow::Error> {
     let subscriber = tracing_subscriber::fmt()
@@ -2655,6 +2669,18 @@ fn capture_default_tool_logs(
         .with_ansi(false)
         .finish();
     Ok(tracing::subscriber::set_default(subscriber))
+}
+
+/// The messages of the lines in `logs` that [`capture_default_tool_logs`]
+/// wrote, without the time, level and target in front of them.
+pub(crate) fn operator_lines(logs: &str) -> Vec<String> {
+    let prefix = format!("{LOG_TARGET_PROGRESS}: ");
+    logs.lines()
+        .filter_map(|line| {
+            line.split_once(&prefix)
+                .map(|(_, message)| message.to_owned())
+        })
+        .collect()
 }
 
 /// A failed insert while others run: the read returns the error with the
@@ -3756,6 +3782,71 @@ async fn downloads_that_fail_with_successes_between_them_do_not_end_the_restore(
         assert_eq!(logs.matches(&line_start).count(), 1, "{line_start}: {logs}");
     }
     assert!(!logs.contains("its retries ran out"), "{logs}");
+}
+
+/// Bytes that failed attempts of object files receive count as progress, so
+/// the restore goes on until a file used up its own retry time. The second of
+/// two downloads at once is throttled, which lowers the limit to one, and the
+/// two files take turns. Every attempt that is not throttled receives the file
+/// and then fails, after 50 ms. No download succeeds for longer than the retry
+/// timeout of 150 ms.
+#[tokio::test]
+async fn bytes_of_failed_object_file_attempts_keep_the_restore_going_until_a_files_retry_time_is_used_up()
+ {
+    let log_dir = iota_common::tempdir();
+    let log_path = log_dir.path().join("log");
+    let _log_guard = capture_default_tool_logs(&log_path).unwrap();
+    let mut fixture = RestoreFixture::new(
+        |store| {
+            store
+                .with_throttling_above(1)
+                .with_delay(Duration::from_millis(50))
+                .with_every_download_failing_after_its_bytes()
+        },
+        2,
+    )
+    .await
+    .unwrap();
+    fixture.reader = fixture
+        .reader
+        .clone()
+        .with_download_retry_timeout(Duration::from_millis(150))
+        .with_download_retry_pauses(TEST_RETRY_PAUSE);
+    let restore_target = fixture.restore_target(InsertHook::None);
+    let error = tokio::time::timeout(WAIT_LIMIT, fixture.read(&restore_target))
+        .await
+        .expect("the restore must end once the retries of a file ran out")
+        .expect_err("object files that keep failing end the restore with an error");
+
+    let message = format!("{error:#}");
+    assert!(
+        message.starts_with("failed to download epoch_0/")
+            && message.ends_with(".obj: connection reset by the test after the bytes"),
+        "{message}"
+    );
+    let attempts = fixture.store.object_file_download_log();
+    assert_eq!(
+        attempts.iter().collect::<BTreeSet<_>>().len(),
+        2,
+        "{attempts:?}"
+    );
+    let lines = operator_lines(&fs::read_to_string(&log_path).unwrap());
+    let download_lines: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.starts_with("Download of "))
+        .collect();
+    assert_eq!(download_lines.len(), attempts.len(), "{lines:#?}");
+    let (last_line, retry_lines) = download_lines.split_last().unwrap();
+    assert!(
+        retry_lines
+            .iter()
+            .all(|line| line.contains(" failed, next attempt in ")),
+        "{lines:#?}"
+    );
+    assert!(
+        last_line.contains(" failed, its retries ran out after "),
+        "{lines:#?}"
+    );
 }
 
 /// The `.ref` files that a read left in `restore_dir`.
