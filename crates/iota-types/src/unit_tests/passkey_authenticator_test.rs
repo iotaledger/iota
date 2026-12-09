@@ -7,11 +7,16 @@ use std::str::FromStr;
 use fastcrypto::{
     hash::HashFunction,
     rsa::{Base64UrlUnpadded, Encoding as _},
+    secp256r1::Secp256r1PublicKey as FcSecp256r1PublicKey,
+    traits::ToFromBytes,
 };
 use iota_protocol_config::ProtocolConfig;
 use iota_sdk_types::{
     Address, ObjectId, SignatureScheme, Transaction, UserSignature,
-    crypto::{Intent, IntentMessage, PasskeyAuthenticator, SimpleSignature},
+    crypto::{
+        Intent, IntentMessage, MultisigAggregatedSignature, MultisigCommittee, MultisigMember,
+        MultisigMemberSignature, PasskeyAuthenticator, SimpleSignature,
+    },
 };
 use p256::pkcs8::DecodePublicKey;
 use passkey_authenticator::{Authenticator, UserCheck, UserValidationMethod};
@@ -32,6 +37,7 @@ use url::Url;
 use crate::{
     base_types::dbg_addr,
     crypto::{DefaultHash, PublicKey},
+    error::IotaError,
     object::Object,
     signature::{AuthenticatorTrait, VerifyParams},
     transaction::{TEST_ONLY_GAS_UNIT_FOR_TRANSFER, TransactionAPI},
@@ -86,6 +92,20 @@ async fn create_credential_and_sign_test_tx(
     origin: &Url,
     request: CredentialCreationOptions,
 ) -> PasskeyResponse<Transaction> {
+    create_credential_and_sign_test_tx_with_encoding(origin, request, false)
+        .await
+        .unwrap()
+}
+
+/// This function works like [create_credential_and_sign_test_tx]. If `compact`
+/// is set, the public key is in the SEC1 compact encoding `0x05 || x`. Returns
+/// `None` if that encoding decodes to the negated key, which happens for about
+/// half of all keys.
+async fn create_credential_and_sign_test_tx_with_encoding(
+    origin: &Url,
+    request: CredentialCreationOptions,
+    compact: bool,
+) -> Option<PasskeyResponse<Transaction>> {
     // Set up authenticator and client.
     let my_aaguid = Aaguid::new_empty();
     let user_validation_method = MyUserValidationMethod {};
@@ -111,6 +131,13 @@ async fn create_credential_and_sign_test_tx(
     let prefix = if y.unwrap()[31] % 2 == 0 { 0x02 } else { 0x03 };
     let mut pk_bytes = vec![prefix];
     pk_bytes.extend_from_slice(x.unwrap());
+    if compact {
+        let canonical = FcSecp256r1PublicKey::from_bytes(&pk_bytes).unwrap();
+        pk_bytes[0] = 0x05;
+        if FcSecp256r1PublicKey::from_bytes(&pk_bytes).unwrap() != canonical {
+            return None;
+        }
+    }
     let pk = PublicKey::try_from_bytes(SignatureScheme::PasskeyAuthenticator, &pk_bytes).unwrap();
 
     // Derives its iota address and make a test transaction with it as sender.
@@ -168,13 +195,13 @@ async fn create_credential_and_sign_test_tx(
     user_sig_bytes.extend_from_slice(&sig_bytes);
     user_sig_bytes.extend_from_slice(&pk_bytes);
 
-    PasskeyResponse {
+    Some(PasskeyResponse {
         user_sig_bytes,
         authenticator_data: authenticator_data.to_vec(),
         client_data_json: String::from_utf8_lossy(client_data_json).to_string(),
         intent_msg,
         sender,
-    }
+    })
 }
 
 fn make_credential_creation_option(origin: &Url) -> CredentialCreationOptions {
@@ -388,5 +415,72 @@ async fn test_passkey_wrong_challenge_fails_verification() {
     assert!(
         err.to_string()
             .contains("passkey challenge does not match expected message")
+    );
+}
+
+#[tokio::test]
+async fn test_passkey_compact_public_key_gated_by_protocol_config() {
+    let origin = Url::parse("https://www.iota.org").unwrap();
+    let lenient = VerifyParams::new(true, true, true);
+    let strict = lenient.clone().with_secp256r1_strict_public_keys(true);
+
+    // A passkey whose public key is in the compact encoding, standalone and in
+    // a multisig. Each attempt succeeds with probability 1/2.
+    let mut compact = None;
+    for _ in 0..64 {
+        let request = make_credential_creation_option(&origin);
+        compact = create_credential_and_sign_test_tx_with_encoding(&origin, request, true).await;
+        if compact.is_some() {
+            break;
+        }
+    }
+    let compact = compact.expect("no key with a valid compact encoding found");
+    // A passkey whose public key is in the compressed encoding.
+    let request = make_credential_creation_option(&origin);
+    let canonical = create_credential_and_sign_test_tx(&origin, request).await;
+
+    let to_passkey = |response: &PasskeyResponse<Transaction>| {
+        PasskeyAuthenticator::new(
+            response.authenticator_data.clone(),
+            response.client_data_json.clone(),
+            SimpleSignature::from_bytes(&response.user_sig_bytes).unwrap(),
+        )
+        .unwrap()
+    };
+    let compact_passkey = to_passkey(&compact);
+    let canonical_passkey = to_passkey(&canonical);
+
+    let multisig_pk = MultisigCommittee::new(
+        vec![MultisigMember::new(compact_passkey.public_key(), 1)],
+        1,
+    )
+    .unwrap();
+    let multisig = MultisigAggregatedSignature::new_unchecked(
+        vec![MultisigMemberSignature::Passkey(compact_passkey.clone())],
+        0b1,
+        multisig_pk.clone(),
+    );
+
+    let verify = |params: &VerifyParams| {
+        (
+            canonical_passkey
+                .verify_claims(&canonical.intent_msg, canonical.sender, params)
+                .is_ok(),
+            compact_passkey
+                .verify_claims(&compact.intent_msg, compact.sender, params)
+                .is_ok(),
+            multisig
+                .verify_claims(&compact.intent_msg, (&multisig_pk).into(), params)
+                .is_ok(),
+        )
+    };
+    assert_eq!(verify(&lenient), (true, true, true));
+    assert_eq!(verify(&strict), (true, false, false));
+
+    let err = compact_passkey
+        .verify_claims(&compact.intent_msg, compact.sender, &strict)
+        .unwrap_err();
+    assert!(
+        matches!(err, IotaError::InvalidSignature { error } if error.contains("compact encoding"))
     );
 }

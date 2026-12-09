@@ -24,8 +24,9 @@ use iota_types::{
     digests::ChainIdentifier,
     messages_checkpoint::{CheckpointSequenceNumber, VerifiedCheckpoint},
     storage::{
-        CoinInfo, DynamicFieldIteratorItem, EpochInfoV2, ObjectStore, OwnedObjectCursor,
-        OwnedObjectIteratorItem, PackageVersionIteratorItem, ReadStore, error::Result,
+        AccountKeyIteratorItem, CoinInfo, DynamicFieldIteratorItem, EpochInfoV2, ObjectStore,
+        OwnedObjectCursor, OwnedObjectIteratorItem, PackageVersionIteratorItem, ReadStore,
+        error::Result,
     },
 };
 
@@ -120,6 +121,20 @@ pub trait GrpcIndexes: Send + Sync {
     /// Get unified coin info.
     fn get_coin_info(&self, coin_type: &StructTag) -> Result<Option<CoinInfo>>;
 
+    /// Iterate over the `SmartAccount`s the key with this `key_id` is attached
+    /// to, in object id order. `key_id` is the key's
+    /// [`account_key_id`](iota_types::account_abstraction::builtin_authenticator_functions::account_key_id).
+    ///
+    /// The `cursor` is **exclusive**. A row says the key was attached when the
+    /// index last saw the account. The index trails execution by at most the
+    /// checkpoint being committed, so a row can briefly outlive a key rotation
+    /// or detach; a client re-reads each account to get its current state.
+    fn account_key_iter_by_id(
+        &self,
+        key_id: [u8; 32],
+        cursor: Option<ObjectId>,
+    ) -> Result<Box<dyn Iterator<Item = AccountKeyIteratorItem> + '_>>;
+
     /// Iterate over all versions of a package by its original package ID.
     ///
     /// The `cursor` is **exclusive**.
@@ -128,4 +143,8 @@ pub trait GrpcIndexes: Send + Sync {
         original_package_id: ObjectId,
         cursor: Option<u64>,
     ) -> Result<Box<dyn Iterator<Item = PackageVersionIteratorItem> + '_>>;
+
+    /// The published Display template of `object_type` as `(field, template)`
+    /// pairs in publication order, `None` if the type has no Display.
+    fn get_display_fields(&self, object_type: &StructTag) -> Result<Option<Vec<(String, String)>>>;
 }

@@ -40,6 +40,8 @@ pub struct VerifierConfig {
     /// bound.
     pub max_instantiation_loop_graph_edges: Option<usize>,
     pub deprecate_global_storage_ops: bool,
+    pub max_generic_instantiation_type_nodes_per_function: Option<usize>,
+    pub max_generic_instantiation_type_nodes_per_module: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +91,8 @@ impl Default for VerifierConfig {
             meter_instantiation_loops: false,
             max_instantiation_loop_graph_edges: None,
             deprecate_global_storage_ops: true,
+            max_generic_instantiation_type_nodes_per_function: Some(10_000),
+            max_generic_instantiation_type_nodes_per_module: Some(500_000),
         }
     }
 }

@@ -30,7 +30,7 @@ use iota_types::{
         VerifiedTransaction,
     },
 };
-use starfish_core::TransactionSubmissionLimits;
+use starfish_core::BlockTransactionLimits;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
@@ -186,6 +186,17 @@ fn checks_admitted_inputs() -> bool {
     checks.get()
 }
 
+/// Whether admission runs the transaction's validity check.
+///
+/// Tests can register the `admit-without-validity-check` fail point to have a
+/// validator submit to consensus a transaction that is not valid at the
+/// current protocol version, as a faulty validator can.
+fn checks_admitted_validity() -> bool {
+    let checks = std::cell::Cell::new(true);
+    iota_macros::fail_point_if!("admit-without-validity-check", || checks.set(false));
+    checks.get()
+}
+
 /// Returns the attestation of `transaction` from a validator that skips its
 /// input checks, see [`checks_admitted_inputs()`], while validator attestation
 /// is on. Without a dry run, it records no object versions, and it claims the
@@ -235,9 +246,9 @@ fn check_consensus_transaction_size(
         }
     })?;
 
-    TransactionSubmissionLimits::new(protocol_config)
+    BlockTransactionLimits::new(protocol_config)
         .check_transaction_size(size as u64)
-        .map_err(to_iota_error)
+        .map_err(|error| to_iota_error(error.into()))
 }
 
 /// Rejects a submission because the validator is overloaded, and counts it in
@@ -271,6 +282,27 @@ fn count_soft_lock_refusal(metrics: &ValidatorServiceMetrics, error: &IotaError)
             metrics.num_rejected_tx_soft_lock_conflict.inc();
         }
         _ => {}
+    }
+}
+
+/// Reports a conflict on `claim_lock` as the other claim of `sender`'s
+/// address: a claim lock's reference is no object. Other errors are returned
+/// unchanged.
+fn claim_conflict_error(
+    error: IotaError,
+    claim_lock: Option<ObjectReference>,
+    sender: Address,
+) -> IotaError {
+    match error {
+        IotaError::ObjectLockConflict {
+            obj_ref,
+            pending_transaction,
+        } if Some(obj_ref) == claim_lock => UserInputError::AccountClaimPending {
+            address: sender,
+            pending_transaction,
+        }
+        .into(),
+        error => error,
     }
 }
 
@@ -458,6 +490,28 @@ impl ValidatorService {
             }
         };
 
+        // Check if already executed. Transient cache errors are treated as
+        // "not found" — consensus handles dedup, so the normal submission
+        // flow continues safely. Before the overload checks, so that a
+        // resubmission still gets its effects while the validator sheds.
+        if let Some(effects) = state
+            .get_transaction_cache_reader()
+            .try_get_executed_effects(&tx_digest)
+            .ok()
+            .flatten()
+        {
+            return (build_executed(effects), Weight::one());
+        }
+
+        // A validator whose execution is overloaded sheds a share of the dry
+        // runs, which use the same cores. Before the slot, so nothing is spent
+        // on a submission it refuses.
+        if epoch_store.protocol_config().enable_validator_attestation() {
+            if let Err(e) = state.check_authority_overload_for_attestation(transaction.data()) {
+                return reject_for_overload(metrics, e);
+            }
+        }
+
         // Take this transaction's slot in the consensus queue and run the
         // overload checks against the queue at that moment, which also counts
         // admissions still in progress. Returning before the submission below
@@ -467,22 +521,21 @@ impl ValidatorService {
             Err(e) => return reject_for_overload(metrics, e),
         };
 
-        // Validate transaction.
-        if let Err(e) = transaction.validity_check(&epoch_store.tx_validity_check_context()) {
-            let weight = normalize(&e);
-            return (TxStatusUpdate::Rejected { error: e }, weight);
+        // A validator that is behind attests at old object versions, which the
+        // judge refutes once they are older than the freshness window. This
+        // check reads storage, so it comes after the ones that do not.
+        if epoch_store.protocol_config().enable_validator_attestation() {
+            if let Err(e) = state.check_execution_lag_for_attestation() {
+                return reject_for_overload(metrics, e);
+            }
         }
 
-        // Check if already executed. Transient cache errors are treated as
-        // "not found" — consensus handles dedup, so the normal submission
-        // flow continues safely.
-        if let Some(effects) = state
-            .get_transaction_cache_reader()
-            .try_get_executed_effects(&tx_digest)
-            .ok()
-            .flatten()
-        {
-            return (build_executed(effects), Weight::one());
+        // Validate transaction.
+        if checks_admitted_validity() {
+            if let Err(e) = transaction.validity_check(&epoch_store.tx_validity_check_context()) {
+                let weight = normalize(&e);
+                return (TxStatusUpdate::Rejected { error: e }, weight);
+            }
         }
 
         // Suppress duplicate resubmissions of a transaction that is still in
@@ -594,6 +647,12 @@ impl ValidatorService {
         // transaction is rejected whatever the authenticators answer. The
         // attestation takes the soft locks itself before its dry run, once
         // the transaction's signers have authorized it.
+        // A claim also soft-locks the address it claims, so this validator
+        // does not forward two claims of one address at once.
+        let claim_lock = crate::post_consensus_validation::claimed_address_lock(
+            verified_tx.data().transaction(),
+        );
+        let sender = verified_tx.data().transaction().sender();
         let mut soft_lock = None;
         let (attestation_data, owned_objects, verified_tx, permit) = if !checks_admitted_inputs() {
             // Only tests take this branch, through the fail point of
@@ -648,11 +707,14 @@ impl ValidatorService {
                     &epoch_store_for_attest,
                     deny_config,
                     |owned_objects| {
+                        let soft_locked: Vec<_> =
+                            owned_objects.iter().copied().chain(claim_lock).collect();
                         let guard = soft_locks_for_attest
-                            .try_acquire_guard(tx_digest, owned_objects)
+                            .try_acquire_guard(tx_digest, &soft_locked)
                             .inspect_err(|error| {
                                 count_soft_lock_refusal(&metrics_for_attest, error)
-                            })?;
+                            })
+                            .map_err(|error| claim_conflict_error(error, claim_lock, sender))?;
                         lock_before_dry_run = Some(guard);
 
                         Ok(())
@@ -804,16 +866,18 @@ impl ValidatorService {
         // on their own first.
         // Same-digest resubmission while in flight → rejected (duplicate).
         // Different-digest conflict on same objects → rejected.
+        let soft_locked: Vec<_> = owned_objects.iter().copied().chain(claim_lock).collect();
         // A rejection after the locks are taken drops the guard, which
         // releases them. A lock refused after the dry run means that another
         // submission on the same objects passed both checks for conflicts at
         // the same time as this one.
         let soft_lock = match soft_lock {
             Some(soft_lock) => soft_lock,
-            None => match soft_locks.try_acquire_guard(tx_digest, &owned_objects) {
+            None => match soft_locks.try_acquire_guard(tx_digest, &soft_locked) {
                 Ok(soft_lock) => soft_lock,
                 Err(error) => {
                     count_soft_lock_refusal(metrics, &error);
+                    let error = claim_conflict_error(error, claim_lock, sender);
                     let weight = weigh_sender_rejection(&error, after_dry_run);
 
                     return (TxStatusUpdate::Rejected { error }, weight);

@@ -17,7 +17,7 @@ use iota_sdk_types::TypeTag;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    consistency::Checkpointed,
+    consistency::{Checkpointed, LiveCursor},
     data::{Db, DbConnection, QueryExecutor},
     error::Error,
     filter, query,
@@ -25,7 +25,7 @@ use crate::{
     types::{
         available_range::AvailableRange,
         big_int::BigInt,
-        cursor::{self, Page, RawPaginated, ScanLimited, Target},
+        cursor::{self, Page, RawPaginated, Target},
         iota_address::IotaAddress,
         move_type::MoveType,
         uint53::UInt53,
@@ -189,7 +189,14 @@ impl Checkpointed for Cursor {
     }
 }
 
-impl ScanLimited for Cursor {}
+impl LiveCursor for Cursor {
+    fn set_checkpoint_viewed_at(&mut self, checkpoint_viewed_at: u64) {
+        *self = Cursor::new(BalanceCursor {
+            coin_type: self.coin_type.clone(),
+            checkpoint_viewed_at: UInt53::new_unchecked(checkpoint_viewed_at),
+        });
+    }
+}
 
 impl TryFrom<StoredBalance> for Balance {
     type Error = Error;

@@ -361,6 +361,8 @@ pub enum TxStatusUpdate {
     /// The epoch ended before the transaction was executed or dropped.
     Expired { epoch: EpochId },
     /// The validator reached the end of its wait without a final status for
-    /// the transaction. Ask again.
+    /// the transaction. Ask again, or submit the transaction again: it may
+    /// never have reached consensus, for example when the validator that took
+    /// it restarted.
     TimedOut,
 }

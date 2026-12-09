@@ -52,8 +52,10 @@ jobs:
       isNightly: ${{ inputs.isNightly }}
 
   # Only feeds rust-tests, which doesn't run on pull_request events (below).
+  # Neither this nor external-changes waits for rust-lints, so the tests run
+  # alongside the lints: a failing lint job cancels the whole run (see the
+  # *-cancel jobs in _rust_lints.yml).
   crates-changes:
-    needs: rust-lints
     if: (!cancelled() && !failure() && github.event_name != 'pull_request')
     runs-on: [self-hosted-x64]
     outputs:
@@ -84,7 +86,6 @@ jobs:
 
   # Only feeds rust-tests, which doesn't run on pull_request events (below).
   external-changes:
-    needs: rust-lints
     runs-on: [self-hosted-x64]
     if: (!cancelled() && !failure() && github.event_name != 'pull_request')
     outputs:

@@ -124,6 +124,17 @@ impl iota_node_storage::GrpcIndexes for RpcIndexesStore {
         Ok(Box::new(iter))
     }
 
+    fn account_key_iter_by_id(
+        &self,
+        key_id: [u8; 32],
+        cursor: Option<ObjectId>,
+    ) -> iota_types::storage::error::Result<
+        Box<dyn Iterator<Item = iota_types::storage::AccountKeyIteratorItem> + '_>,
+    > {
+        let iter = RpcIndexesStore::account_key_iter_by_id(self, key_id, cursor)?;
+        Ok(Box::new(iter))
+    }
+
     fn get_coin_info(
         &self,
         coin_type: &StructTag,
@@ -139,5 +150,12 @@ impl iota_node_storage::GrpcIndexes for RpcIndexesStore {
     {
         let iter = RpcIndexesStore::package_versions_iter(self, original_package_id, cursor)?;
         Ok(Box::new(iter))
+    }
+
+    fn get_display_fields(
+        &self,
+        object_type: &StructTag,
+    ) -> iota_types::storage::error::Result<Option<Vec<(String, String)>>> {
+        RpcIndexesStore::get_display_fields(self, object_type)
     }
 }

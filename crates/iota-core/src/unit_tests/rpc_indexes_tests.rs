@@ -1,9 +1,15 @@
 // Copyright (c) 2026 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+};
 
 use iota_json_rpc_types::IotaObjectDataFilter;
+use iota_sdk_move_types::iota_framework::{
+    builtin_authenticator_functions::PublicKeyFieldName, public_key::PublicKey,
+};
 use iota_sdk_types::{
     Address, Event, Identifier, MovePackage, MoveStruct, ObjectData, ObjectId, Owner, StructTag,
     TransactionDigest, TypeTag, Version,
@@ -13,6 +19,7 @@ use iota_types::{
     effects::TransactionEffectsAPI,
     error::{IotaError, IotaResult},
     full_checkpoint_content::CheckpointData,
+    in_memory_storage::InMemoryStorage,
     messages_checkpoint::CheckpointContentsExt,
     object::{MoveStructExt, Object},
     storage::{
@@ -21,13 +28,16 @@ use iota_types::{
     test_checkpoint_data_builder::TestCheckpointDataBuilder,
 };
 use prometheus_filtered::Registry;
-use typed_store::Map;
+use typed_store::{Map, rocks::bulk_ingestion_options};
 
 use super::{
     IndexGroup, RpcIndexesStore,
     jsonrpc_api::CachingLayoutResolver,
     live_scan::RpcIndexesRestorer,
-    schema::{CoinIndexInfo, CoinIndexKey, OwnerIndexKey, OwnerTypeFilter, owner_bounds},
+    schema::{
+        CoinIndexInfo, CoinIndexKey, OwnerIndexInfo, OwnerIndexKey, OwnerTypeFilter,
+        account_key_id, owner_bounds,
+    },
 };
 use crate::{checkpoints::CheckpointStore, test_utils::executed_checkpoint};
 
@@ -178,6 +188,47 @@ fn typed_object_for_testing(object_type: StructTag, owner: Owner) -> Object {
         )
         .unwrap(),
         owner,
+        TransactionDigest::ZERO,
+    )
+}
+
+/// A live `0x2::display::Display<T>` object publishing `fields` at `version`,
+/// the on-chain template the live-object scan seeds the display index from.
+fn display_object(displayed_type: &StructTag, fields: &[(&str, &str)], version: u16) -> Object {
+    use iota_sdk_move_types::{
+        iota_framework::{
+            display::Display,
+            object::UID,
+            vec_map::{Entry, VecMap},
+        },
+        move_stdlib::string::String as MoveString,
+    };
+
+    let object_id = ObjectId::random();
+    let fields_map = VecMap::new(
+        fields
+            .iter()
+            .map(|(key, value)| {
+                Entry::new(
+                    MoveString::new(key.as_bytes().to_vec()),
+                    MoveString::new(value.as_bytes().to_vec()),
+                )
+            })
+            .collect(),
+    );
+    let display = Display::<()>::new(UID::new(object_id), fields_map, version);
+    let display_type: StructTag = format!("0x2::display::Display<{displayed_type}>")
+        .parse()
+        .unwrap();
+    Object::new_move(
+        MoveStruct::new_from_execution_with_limit(
+            display_type,
+            Version::MIN_VALID_INCL,
+            bcs::to_bytes(&display).unwrap(),
+            256,
+        )
+        .unwrap(),
+        Owner::Address(iota_types::base_types::dbg_addr(2)),
         TransactionDigest::ZERO,
     )
 }
@@ -784,6 +835,135 @@ fn index_checkpoint_for_testing(store: &RpcIndexesStore, checkpoint: &Checkpoint
     store
         .commit_update_for_checkpoint(checkpoint.checkpoint_summary.sequence_number)
         .unwrap();
+}
+
+/// A `DisplayVersionUpdatedEvent<object_type>` carrying `fields` as its
+/// template.
+fn display_version_updated_event(object_type: &StructTag, fields: &[(&str, &str)]) -> Event {
+    use iota_sdk_move_types::{
+        iota_framework::{
+            display::VersionUpdated,
+            object::ID,
+            vec_map::{Entry, VecMap},
+        },
+        move_stdlib::string::String as MoveString,
+    };
+
+    let contents_map = VecMap::new(
+        fields
+            .iter()
+            .map(|(key, value)| {
+                Entry::new(
+                    MoveString::new(key.as_bytes().to_vec()),
+                    MoveString::new(value.as_bytes().to_vec()),
+                )
+            })
+            .collect(),
+    );
+    let version_updated = VersionUpdated::<()>::new(
+        ID::new(TestCheckpointDataBuilder::derive_object_id(0)),
+        1,
+        contents_map,
+    );
+
+    Event {
+        package_id: TestCheckpointDataBuilder::derive_object_id(1),
+        module: Identifier::new("display").unwrap(),
+        sender: TestCheckpointDataBuilder::derive_address(0),
+        struct_tag: StructTag::new_display_version_updated(object_type.clone()),
+        contents: bcs::to_bytes(&version_updated).unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn test_display_index_round_trip() {
+    let dir = iota_common::tempdir();
+    let index_store = open_index_store(dir.path().to_path_buf());
+
+    let object_type: StructTag = "0x2::hero::Hero".parse().unwrap();
+    let event = display_version_updated_event(
+        &object_type,
+        &[("name", "{name}"), ("url", "https://example.com/{id}")],
+    );
+
+    let checkpoint = TestCheckpointDataBuilder::new(0)
+        .start_transaction(0)
+        .create_owned_object(0)
+        .with_events(vec![event])
+        .finish_transaction()
+        .build_checkpoint();
+    index_checkpoint_for_testing(&index_store, &checkpoint);
+
+    // The published template is retrievable by the displayed type, in order.
+    assert_eq!(
+        index_store.get_display_fields(&object_type).unwrap(),
+        Some(vec![
+            ("name".to_string(), "{name}".to_string()),
+            ("url".to_string(), "https://example.com/{id}".to_string()),
+        ])
+    );
+
+    // A type without a published Display has no row.
+    let other: StructTag = "0x2::hero::Sword".parse().unwrap();
+    assert_eq!(index_store.get_display_fields(&other).unwrap(), None);
+}
+
+#[tokio::test]
+async fn test_display_index_keeps_latest_version() {
+    let dir = iota_common::tempdir();
+    let index_store = open_index_store(dir.path().to_path_buf());
+    let object_type: StructTag = "0x2::hero::Hero".parse().unwrap();
+
+    // Two checkpoints publish the type's Display; the later one supersedes.
+    for (seq, fields) in [
+        (0u64, &[("name", "v1")][..]),
+        (1, &[("name", "v2"), ("extra", "x")][..]),
+    ] {
+        let event = display_version_updated_event(&object_type, fields);
+        let checkpoint = TestCheckpointDataBuilder::new(seq)
+            .start_transaction(0)
+            .create_owned_object(seq)
+            .with_events(vec![event])
+            .finish_transaction()
+            .build_checkpoint();
+        index_checkpoint_for_testing(&index_store, &checkpoint);
+    }
+
+    assert_eq!(
+        index_store.get_display_fields(&object_type).unwrap(),
+        Some(vec![
+            ("name".to_string(), "v2".to_string()),
+            ("extra".to_string(), "x".to_string()),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn test_display_index_maintained_for_jsonrpc_only_store() {
+    let dir = iota_common::tempdir();
+    // A store serving only the JSON-RPC group, with no gRPC group.
+    let index_store = RpcIndexesStore::new_without_init(
+        dir.path().to_path_buf(),
+        None,
+        BTreeSet::from([IndexGroup::JsonRpc]),
+    );
+
+    let object_type: StructTag = "0x2::hero::Hero".parse().unwrap();
+    let event = display_version_updated_event(&object_type, &[("name", "{name}")]);
+    let checkpoint = TestCheckpointDataBuilder::new(0)
+        .start_transaction(0)
+        .create_owned_object(0)
+        .with_events(vec![event])
+        .finish_transaction()
+        .build_checkpoint();
+    index_checkpoint_for_testing(&index_store, &checkpoint);
+
+    // The display index is shared: a JSON-RPC-only store maintains it and
+    // serves the published template, so JSON-RPC need not scan events.
+    assert_eq!(
+        index_store.get_display_fields(&object_type).unwrap(),
+        Some(vec![("name".to_string(), "{name}".to_string())]),
+    );
 }
 
 #[tokio::test]
@@ -2387,12 +2567,16 @@ async fn test_restore_built_store_is_adopted_on_open() {
 
     let index_dir = dir.path().join(super::schema::RPC_INDEXES_DIR);
     let groups = BTreeSet::from([IndexGroup::JsonRpc, IndexGroup::Grpc]);
-    let restorer = RpcIndexesRestorer::open(index_dir.clone(), groups.clone()).unwrap();
+    let restorer =
+        RpcIndexesRestorer::open(index_dir.clone(), groups.clone(), NonZeroUsize::MIN).unwrap();
     let mut partition = restorer.partition_indexer();
     partition.index_object(&gas_object).unwrap();
     partition.index_object(&field_object).unwrap();
     partition.finish().unwrap();
-    restorer.finalize(5).await.unwrap();
+    restorer
+        .finalize(5, &InMemoryStorage::default())
+        .await
+        .unwrap();
     RpcIndexesRestorer::verify_restored(&index_dir, None, 5, 2)
         .await
         .unwrap();
@@ -2470,8 +2654,12 @@ async fn test_verify_restored_rejects_an_unusable_store() {
     let index_dir = dir.path().join(super::schema::RPC_INDEXES_DIR);
     let groups = BTreeSet::from([IndexGroup::Grpc]);
 
-    let restorer = RpcIndexesRestorer::open(index_dir.clone(), groups.clone()).unwrap();
-    restorer.finalize(5).await.unwrap();
+    let restorer =
+        RpcIndexesRestorer::open(index_dir.clone(), groups.clone(), NonZeroUsize::MIN).unwrap();
+    restorer
+        .finalize(5, &InMemoryStorage::default())
+        .await
+        .unwrap();
     let error = RpcIndexesRestorer::verify_restored(&index_dir, None, 5, 1)
         .await
         .expect_err("an empty restore must not pass verification");
@@ -2607,23 +2795,30 @@ async fn test_restore_builds_the_same_live_state_as_the_rebuild() {
         Owner::Address(owner),
     );
     let package_object = package_object_for_testing();
+    let displayed_type: StructTag = "0x2::hero::Hero".parse().unwrap();
+    let display = display_object(&displayed_type, &[("name", "{name}")], 1);
     let objects = [
         gas_object.clone(),
         field_object.clone(),
         coin_metadata.clone(),
         treasury_cap.clone(),
         package_object.clone(),
+        display.clone(),
     ];
     let groups = BTreeSet::from([IndexGroup::JsonRpc, IndexGroup::Grpc]);
 
     let restored_dir = dir.path().join("restored");
-    let restorer = RpcIndexesRestorer::open(restored_dir.clone(), groups.clone()).unwrap();
+    let restorer =
+        RpcIndexesRestorer::open(restored_dir.clone(), groups.clone(), NonZeroUsize::MIN).unwrap();
     for object in &objects {
         let mut partition = restorer.partition_indexer();
         partition.index_object(object).unwrap();
         partition.finish().unwrap();
     }
-    restorer.finalize(0).await.unwrap();
+    restorer
+        .finalize(0, &InMemoryStorage::new(objects.to_vec()))
+        .await
+        .unwrap();
     let restored = open_index_store(restored_dir);
 
     let authority_state = crate::authority::test_authority_builder::TestAuthorityBuilder::new()
@@ -2694,7 +2889,503 @@ async fn test_restore_builds_the_same_live_state_as_the_rebuild() {
             )],
             "the package version must be indexed"
         );
+        assert_eq!(
+            store.get_display_fields(&displayed_type).unwrap(),
+            Some(vec![("name".to_string(), "{name}".to_string())]),
+            "the live Display<T> object must seed the display index"
+        );
     }
+}
+
+/// The restore/rebuild live-object scan seeds the shared display table for a
+/// JSON-RPC-only store, not just a gRPC one.
+#[tokio::test]
+async fn test_restore_seeds_display_for_a_jsonrpc_only_store() {
+    let dir = iota_common::tempdir();
+    let owner = iota_types::base_types::dbg_addr(1);
+    let gas_object = Object::new_gas_with_balance_and_owner_for_testing(100, owner);
+    let displayed_type: StructTag = "0x2::hero::Hero".parse().unwrap();
+    let display = display_object(&displayed_type, &[("name", "{name}")], 1);
+    let objects = [gas_object, display];
+    // A store serving only the JSON-RPC group, with no gRPC group.
+    let groups = BTreeSet::from([IndexGroup::JsonRpc]);
+
+    let restored_dir = dir.path().join("restored");
+    let restorer =
+        RpcIndexesRestorer::open(restored_dir.clone(), groups.clone(), NonZeroUsize::MIN).unwrap();
+    for object in &objects {
+        let mut partition = restorer.partition_indexer();
+        partition.index_object(object).unwrap();
+        partition.finish().unwrap();
+    }
+    restorer
+        .finalize(0, &InMemoryStorage::new(objects.to_vec()))
+        .await
+        .unwrap();
+    let restored = RpcIndexesStore::new_without_init(restored_dir, None, groups);
+
+    assert_eq!(
+        restored.get_display_fields(&displayed_type).unwrap(),
+        Some(vec![("name".to_string(), "{name}".to_string())]),
+        "the restore live-object scan must seed the shared display index for a \
+         JSON-RPC-only store"
+    );
+}
+
+/// A gRPC store that predates the display and `account_key` tables seeds them
+/// once from the live `Display<T>` objects and key fields, without a full
+/// re-index, and records that it has.
+#[tokio::test]
+async fn test_backfill_from_live_set_seeds_an_existing_store() {
+    use rand::SeedableRng;
+
+    let dir = iota_common::tempdir();
+    let owner = iota_types::base_types::dbg_addr(1);
+    let gas_object = Object::new_gas_with_balance_and_owner_for_testing(100, owner);
+    let displayed_type: StructTag = "0x2::hero::Hero".parse().unwrap();
+    let display = display_object(&displayed_type, &[("name", "{name}")], 1);
+    let key = ed25519_move_public_key(&mut rand::rngs::StdRng::seed_from_u64(6));
+    let (account, field, row) = live_smart_account_with_key(&key);
+    let account_id = account.id();
+    let other_account = typed_object_for_testing(
+        "0x42::custom::Account".parse().unwrap(),
+        Owner::Address(owner),
+    );
+    let other_account_field = account_key_field_object(
+        other_account.id(),
+        ObjectId::random(),
+        Version::MIN_VALID_INCL,
+        &key,
+    );
+    let objects = [
+        gas_object,
+        display,
+        account,
+        field,
+        other_account,
+        other_account_field,
+    ];
+
+    let authority_state = crate::authority::test_authority_builder::TestAuthorityBuilder::new()
+        .insert_genesis_checkpoint()
+        .build()
+        .await;
+    authority_state.insert_genesis_objects(&objects);
+    let checkpoint_store = &authority_state.checkpoint_store;
+    let genesis_checkpoint = checkpoint_store
+        .get_checkpoint_by_sequence_number(0)
+        .unwrap()
+        .unwrap();
+    checkpoint_store
+        .update_highest_executed_checkpoint(&genesis_checkpoint)
+        .unwrap();
+    let store = RpcIndexesStore::new(
+        dir.path().join("index"),
+        None,
+        &Registry::default(),
+        BTreeSet::from([IndexGroup::Grpc]),
+        Some(128),
+        None,
+        &authority_state.database_for_testing(),
+        checkpoint_store,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    store.wait_for_history_backfill_for_testing().await;
+
+    // Put the store back to how one built before the tables looked: the tables
+    // empty and unmarked, but everything else already indexed.
+    let display_key = super::schema::DisplayIndexKey {
+        object_type: displayed_type.clone(),
+    };
+    store.tables.display.remove(&display_key).unwrap();
+    store.tables.display_backfilled.remove(&()).unwrap();
+    store.tables.account_key.remove(&row).unwrap();
+    store.tables.account_key_backfilled.remove(&()).unwrap();
+    assert_eq!(store.get_display_fields(&displayed_type).unwrap(), None);
+    assert_eq!(accounts_of_key(&store, &key, None), vec![]);
+
+    store
+        .backfill_from_live_set(
+            &authority_state.database_for_testing(),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.get_display_fields(&displayed_type).unwrap(),
+        Some(vec![("name".to_string(), "{name}".to_string())]),
+        "the backfill must seed the display index from the live set"
+    );
+    assert_eq!(accounts_of_key(&store, &key, None), vec![account_id]);
+    assert_eq!(
+        store.tables.display_backfilled.get(&()).unwrap(),
+        Some(0),
+        "the backfill must mark the store as seeded, so it does not run again"
+    );
+    assert_eq!(
+        store.tables.account_key_backfilled.get(&()).unwrap(),
+        Some(0),
+        "the backfill must mark the store as seeded, so it does not run again"
+    );
+}
+
+/// A store that already holds the template the event path published must keep
+/// it through a re-seed: the live `Display<T>` object's current fields can
+/// differ from the published template (an `edit` without `update_version`), so
+/// the scan fills only the types the table is missing, it never replaces a row.
+#[tokio::test]
+async fn test_display_backfill_keeps_a_current_event_row() {
+    let dir = iota_common::tempdir();
+    let owner = iota_types::base_types::dbg_addr(1);
+    let gas_object = Object::new_gas_with_balance_and_owner_for_testing(100, owner);
+    let displayed_type: StructTag = "0x2::hero::Hero".parse().unwrap();
+    // The live object carries fields that were edited but never published.
+    let display = display_object(&displayed_type, &[("name", "{staged}")], 1);
+    let display_id = display.id();
+    let objects = [gas_object, display];
+
+    let authority_state = crate::authority::test_authority_builder::TestAuthorityBuilder::new()
+        .insert_genesis_checkpoint()
+        .build()
+        .await;
+    authority_state.insert_genesis_objects(&objects);
+    let checkpoint_store = &authority_state.checkpoint_store;
+    let genesis_checkpoint = checkpoint_store
+        .get_checkpoint_by_sequence_number(0)
+        .unwrap()
+        .unwrap();
+    checkpoint_store
+        .update_highest_executed_checkpoint(&genesis_checkpoint)
+        .unwrap();
+    let store = RpcIndexesStore::new(
+        dir.path().join("index"),
+        None,
+        &Registry::default(),
+        BTreeSet::from([IndexGroup::Grpc]),
+        Some(128),
+        None,
+        &authority_state.database_for_testing(),
+        checkpoint_store,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    store.wait_for_history_backfill_for_testing().await;
+
+    // Stand in for the published template the event path wrote, then force a
+    // re-seed by clearing the marker while keeping the row.
+    let display_key = super::schema::DisplayIndexKey {
+        object_type: displayed_type.clone(),
+    };
+    store
+        .tables
+        .display
+        .insert(
+            &display_key,
+            &super::schema::DisplayIndexInfo {
+                object_id: display_id,
+                version: 1,
+                fields: vec![("name".to_string(), "{published}".to_string())],
+            },
+        )
+        .unwrap();
+    store.tables.display_backfilled.remove(&()).unwrap();
+
+    store
+        .backfill_from_live_set(
+            &authority_state.database_for_testing(),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.get_display_fields(&displayed_type).unwrap(),
+        Some(vec![("name".to_string(), "{published}".to_string())]),
+        "the re-seed must keep the published template, not the live object's \
+         unpublished fields"
+    );
+}
+
+/// The event path keeps the latest-published template for a type, which can be
+/// a different `Display<T>` object than the highest-versioned one in the live
+/// set. A re-seed must not replace that row with another object's template,
+/// even when the other object has a higher version.
+#[tokio::test]
+async fn test_display_backfill_keeps_a_row_from_a_different_object() {
+    let dir = iota_common::tempdir();
+    let owner = iota_types::base_types::dbg_addr(1);
+    let gas_object = Object::new_gas_with_balance_and_owner_for_testing(100, owner);
+    let displayed_type: StructTag = "0x2::hero::Hero".parse().unwrap();
+    // A live object at a higher version than the stored row, but a different
+    // Display object than the one the event path recorded.
+    let display = display_object(&displayed_type, &[("name", "{live}")], 5);
+    let objects = [gas_object, display];
+
+    let authority_state = crate::authority::test_authority_builder::TestAuthorityBuilder::new()
+        .insert_genesis_checkpoint()
+        .build()
+        .await;
+    authority_state.insert_genesis_objects(&objects);
+    let checkpoint_store = &authority_state.checkpoint_store;
+    let genesis_checkpoint = checkpoint_store
+        .get_checkpoint_by_sequence_number(0)
+        .unwrap()
+        .unwrap();
+    checkpoint_store
+        .update_highest_executed_checkpoint(&genesis_checkpoint)
+        .unwrap();
+    let store = RpcIndexesStore::new(
+        dir.path().join("index"),
+        None,
+        &Registry::default(),
+        BTreeSet::from([IndexGroup::Grpc]),
+        Some(128),
+        None,
+        &authority_state.database_for_testing(),
+        checkpoint_store,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    store.wait_for_history_backfill_for_testing().await;
+
+    // The event path's row, for another object and at a lower version.
+    let display_key = super::schema::DisplayIndexKey {
+        object_type: displayed_type.clone(),
+    };
+    store
+        .tables
+        .display
+        .insert(
+            &display_key,
+            &super::schema::DisplayIndexInfo {
+                object_id: ObjectId::ZERO,
+                version: 1,
+                fields: vec![("name".to_string(), "{published}".to_string())],
+            },
+        )
+        .unwrap();
+    store.tables.display_backfilled.remove(&()).unwrap();
+
+    store
+        .backfill_from_live_set(
+            &authority_state.database_for_testing(),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.get_display_fields(&displayed_type).unwrap(),
+        Some(vec![("name".to_string(), "{published}".to_string())]),
+        "the re-seed must keep the event path's row, not a higher-versioned \
+         different object's template"
+    );
+}
+
+/// When the events past a `Display<T>` object's stored version were pruned
+/// before this store indexed them, a re-seed advances that same object's row to
+/// the live object's current version.
+#[tokio::test]
+async fn test_display_backfill_advances_the_same_object_to_a_newer_version() {
+    let dir = iota_common::tempdir();
+    let owner = iota_types::base_types::dbg_addr(1);
+    let gas_object = Object::new_gas_with_balance_and_owner_for_testing(100, owner);
+    let displayed_type: StructTag = "0x2::hero::Hero".parse().unwrap();
+    let display = display_object(&displayed_type, &[("name", "{v5}")], 5);
+    let display_id = display.id();
+    let objects = [gas_object, display];
+
+    let authority_state = crate::authority::test_authority_builder::TestAuthorityBuilder::new()
+        .insert_genesis_checkpoint()
+        .build()
+        .await;
+    authority_state.insert_genesis_objects(&objects);
+    let checkpoint_store = &authority_state.checkpoint_store;
+    let genesis_checkpoint = checkpoint_store
+        .get_checkpoint_by_sequence_number(0)
+        .unwrap()
+        .unwrap();
+    checkpoint_store
+        .update_highest_executed_checkpoint(&genesis_checkpoint)
+        .unwrap();
+    let store = RpcIndexesStore::new(
+        dir.path().join("index"),
+        None,
+        &Registry::default(),
+        BTreeSet::from([IndexGroup::Grpc]),
+        Some(128),
+        None,
+        &authority_state.database_for_testing(),
+        checkpoint_store,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    store.wait_for_history_backfill_for_testing().await;
+
+    // The same object's row at an older version, as if its later events were
+    // pruned before this store indexed them.
+    let display_key = super::schema::DisplayIndexKey {
+        object_type: displayed_type.clone(),
+    };
+    store
+        .tables
+        .display
+        .insert(
+            &display_key,
+            &super::schema::DisplayIndexInfo {
+                object_id: display_id,
+                version: 1,
+                fields: vec![("name".to_string(), "{v1}".to_string())],
+            },
+        )
+        .unwrap();
+    store.tables.display_backfilled.remove(&()).unwrap();
+
+    store
+        .backfill_from_live_set(
+            &authority_state.database_for_testing(),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.get_display_fields(&displayed_type).unwrap(),
+        Some(vec![("name".to_string(), "{v5}".to_string())]),
+        "the re-seed must advance the same object's row to the live version"
+    );
+}
+
+/// A `Display<T>` created but never published (version 0) has no template to
+/// serve, matching the event path, which only records a `DisplayVersionUpdated`
+/// event. The live-object scan must skip it rather than seed its unpublished
+/// fields.
+#[tokio::test]
+async fn test_display_backfill_skips_an_unpublished_display() {
+    let dir = iota_common::tempdir();
+    let owner = iota_types::base_types::dbg_addr(1);
+    let gas_object = Object::new_gas_with_balance_and_owner_for_testing(100, owner);
+    let displayed_type: StructTag = "0x2::hero::Hero".parse().unwrap();
+    let display = display_object(&displayed_type, &[("name", "{name}")], 0);
+    let objects = [gas_object, display];
+
+    let authority_state = crate::authority::test_authority_builder::TestAuthorityBuilder::new()
+        .insert_genesis_checkpoint()
+        .build()
+        .await;
+    authority_state.insert_genesis_objects(&objects);
+    let checkpoint_store = &authority_state.checkpoint_store;
+    let genesis_checkpoint = checkpoint_store
+        .get_checkpoint_by_sequence_number(0)
+        .unwrap()
+        .unwrap();
+    checkpoint_store
+        .update_highest_executed_checkpoint(&genesis_checkpoint)
+        .unwrap();
+    let store = RpcIndexesStore::new(
+        dir.path().join("index"),
+        None,
+        &Registry::default(),
+        BTreeSet::from([IndexGroup::Grpc]),
+        Some(128),
+        None,
+        &authority_state.database_for_testing(),
+        checkpoint_store,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    store.wait_for_history_backfill_for_testing().await;
+
+    assert_eq!(
+        store.get_display_fields(&displayed_type).unwrap(),
+        None,
+        "an unpublished Display<T> (version 0) must not seed the display index"
+    );
+}
+
+/// A store that has not indexed anything yet — no watermark — needs no
+/// backfill from the live set: the checkpoint path fills `display` and `account_key` from its first
+/// checkpoint onward, with no gap, so the backfill neither scans nor marks
+/// them.
+#[tokio::test]
+async fn test_backfill_from_live_set_leaves_an_empty_store_unmarked() {
+    use rand::SeedableRng;
+
+    let dir = iota_common::tempdir();
+    let owner = iota_types::base_types::dbg_addr(1);
+    let gas_object = Object::new_gas_with_balance_and_owner_for_testing(100, owner);
+    let displayed_type: StructTag = "0x2::hero::Hero".parse().unwrap();
+    let display = display_object(&displayed_type, &[("name", "{name}")], 1);
+    let key = ed25519_move_public_key(&mut rand::rngs::StdRng::seed_from_u64(7));
+    let (account, field, row) = live_smart_account_with_key(&key);
+    let objects = [gas_object, display, account, field];
+
+    let authority_state = crate::authority::test_authority_builder::TestAuthorityBuilder::new()
+        .insert_genesis_checkpoint()
+        .build()
+        .await;
+    authority_state.insert_genesis_objects(&objects);
+    let checkpoint_store = &authority_state.checkpoint_store;
+    let genesis_checkpoint = checkpoint_store
+        .get_checkpoint_by_sequence_number(0)
+        .unwrap()
+        .unwrap();
+    checkpoint_store
+        .update_highest_executed_checkpoint(&genesis_checkpoint)
+        .unwrap();
+    let store = RpcIndexesStore::new(
+        dir.path().join("index"),
+        None,
+        &Registry::default(),
+        BTreeSet::from([IndexGroup::Grpc]),
+        Some(128),
+        None,
+        &authority_state.database_for_testing(),
+        checkpoint_store,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    store.wait_for_history_backfill_for_testing().await;
+
+    // Put the store into the state of one that has not indexed anything yet: no
+    // watermark, no markers, and empty display and `account_key` tables.
+    let display_key = super::schema::DisplayIndexKey {
+        object_type: displayed_type.clone(),
+    };
+    store.tables.display.remove(&display_key).unwrap();
+    store.tables.display_backfilled.remove(&()).unwrap();
+    store.tables.account_key.remove(&row).unwrap();
+    store.tables.account_key_backfilled.remove(&()).unwrap();
+    store.tables.watermark.remove(&()).unwrap();
+
+    store
+        .backfill_from_live_set(
+            &authority_state.database_for_testing(),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(store.tables.display_backfilled.get(&()).unwrap(), None);
+    assert_eq!(store.tables.account_key_backfilled.get(&()).unwrap(), None);
+    assert_eq!(
+        store.get_display_fields(&displayed_type).unwrap(),
+        None,
+        "the backfill must not scan the live object set for an empty store"
+    );
+    assert_eq!(
+        accounts_of_key(&store, &key, None),
+        vec![],
+        "the backfill must not scan the live object set for an empty store"
+    );
 }
 
 /// The partitions of a restore keep filling the same buffers instead of each
@@ -2708,6 +3399,7 @@ async fn test_restore_partitions_share_their_buffers() {
     let restorer = RpcIndexesRestorer::open(
         index_dir.clone(),
         BTreeSet::from([IndexGroup::JsonRpc, IndexGroup::Grpc]),
+        NonZeroUsize::MIN,
     )
     .unwrap();
 
@@ -2739,7 +3431,10 @@ async fn test_restore_partitions_share_their_buffers() {
             .unwrap();
     }
 
-    restorer.finalize(5).await.unwrap();
+    restorer
+        .finalize(5, &InMemoryStorage::default())
+        .await
+        .unwrap();
     assert!(
         !sst_dir.exists(),
         "the restore must remove its SST file directory once ingested"
@@ -2756,6 +3451,155 @@ async fn test_restore_partitions_share_their_buffers() {
             "a row indexed before the failed partition must survive it"
         );
     }
+}
+
+/// A restorer shares its memory budget between the partitions it is opened
+/// for.
+#[tokio::test]
+async fn test_restorer_buffer_limit_follows_partitions_at_once() {
+    let dir = iota_common::tempdir();
+    let groups = BTreeSet::from([IndexGroup::JsonRpc, IndexGroup::Grpc]);
+    let partitions = NonZeroUsize::new(4).unwrap();
+
+    let for_one =
+        RpcIndexesRestorer::open(dir.path().join("one"), groups.clone(), NonZeroUsize::MIN)
+            .unwrap();
+    let for_many = RpcIndexesRestorer::open(dir.path().join("many"), groups, partitions).unwrap();
+
+    assert_eq!(for_many.partitions_at_once(), partitions);
+    assert_eq!(
+        for_one.buffer_limit(),
+        bulk_ingestion_options().sst_buffer_limit(1)
+    );
+    assert_eq!(
+        for_many.buffer_limit(),
+        bulk_ingestion_options().sst_buffer_limit(partitions.get())
+    );
+    assert!(
+        for_many.buffer_limit() < for_one.buffer_limit(),
+        "partitions indexed at once must share the budget one partition would have alone"
+    );
+}
+
+/// Partition indexers alive at the same time on one restorer give the same
+/// rows as the same partitions indexed one after another.
+#[tokio::test]
+async fn test_concurrent_partitions_give_the_rows_of_sequential_ones() {
+    type Rows = (
+        Vec<(OwnerIndexKey, OwnerIndexInfo)>,
+        Vec<(DynamicFieldKey, ())>,
+        Vec<(PackageVersionKey, PackageVersionInfo)>,
+    );
+    const NUM_PARTITIONS: usize = 4;
+
+    async fn restore(
+        dir: std::path::PathBuf,
+        partitions: &[Vec<Object>],
+        concurrent: bool,
+    ) -> Rows {
+        let restorer = RpcIndexesRestorer::open(
+            dir.clone(),
+            BTreeSet::from([IndexGroup::JsonRpc, IndexGroup::Grpc]),
+            NonZeroUsize::new(NUM_PARTITIONS).unwrap(),
+        )
+        .unwrap();
+        if concurrent {
+            let all_open = &std::sync::Barrier::new(partitions.len());
+            let restorer = &restorer;
+            std::thread::scope(|scope| {
+                for objects in partitions {
+                    scope.spawn(move || {
+                        let mut partition = restorer.partition_indexer();
+                        // Every partition holds its buffers before any
+                        // indexes a row.
+                        all_open.wait();
+                        for object in objects {
+                            partition.index_object(object).unwrap();
+                        }
+                        partition.finish().unwrap();
+                    });
+                }
+            });
+        } else {
+            for objects in partitions {
+                let mut partition = restorer.partition_indexer();
+                for object in objects {
+                    partition.index_object(object).unwrap();
+                }
+                partition.finish().unwrap();
+            }
+        }
+        restorer
+            .finalize(0, &InMemoryStorage::default())
+            .await
+            .unwrap();
+        let store = open_index_store(dir);
+        (
+            store
+                .tables
+                .owner
+                .safe_iter()
+                .collect::<Result<_, _>>()
+                .unwrap(),
+            store
+                .tables
+                .dynamic_field
+                .safe_iter()
+                .collect::<Result<_, _>>()
+                .unwrap(),
+            store
+                .tables
+                .package_version
+                .safe_iter()
+                .collect::<Result<_, _>>()
+                .unwrap(),
+        )
+    }
+
+    let dir = iota_common::tempdir();
+    let mut objects = Vec::new();
+    for index in 0..40u8 {
+        objects.push(Object::new_gas_with_balance_and_owner_for_testing(
+            100 + u64::from(index),
+            iota_types::base_types::dbg_addr(index % 5),
+        ));
+        objects.push(dynamic_field_object(ObjectId::random(), ObjectId::random()));
+    }
+    objects.push(package_object_for_testing());
+    let partitions: Vec<Vec<Object>> = (0..NUM_PARTITIONS)
+        .map(|n| {
+            objects
+                .iter()
+                .skip(n)
+                .step_by(NUM_PARTITIONS)
+                .cloned()
+                .collect()
+        })
+        .collect();
+
+    let sequential = restore(dir.path().join("sequential"), &partitions, false).await;
+    let concurrent = restore(dir.path().join("concurrent"), &partitions, true).await;
+    let (owner, dynamic_field, package_version) = &sequential;
+    assert_eq!(owner.len(), 40, "every gas object must be indexed");
+    assert_eq!(
+        dynamic_field.len(),
+        40,
+        "every dynamic field must be indexed"
+    );
+    assert_eq!(package_version.len(), 1, "the package must be indexed");
+    assert_eq!(
+        sequential, concurrent,
+        "concurrent partitions must build the rows of sequential ones"
+    );
+
+    // The comparison must notice a missing row.
+    let mut missing = partitions.clone();
+    missing[NUM_PARTITIONS - 1].pop();
+    let incomplete = restore(dir.path().join("incomplete"), &missing, true).await;
+    assert_ne!(
+        sequential, incomplete,
+        "a missing object must change the compared rows"
+    );
 }
 
 /// A rebuild whose partitions write their rows out every few rows, into many
@@ -3200,10 +4044,12 @@ async fn test_coin_rows_merge_across_staged_checkpoints() {
     );
 }
 
-/// A JSON-RPC-only live scan fills the shared coin table and leaves the gRPC
-/// group's package table empty.
+/// A JSON-RPC-only live scan fills the shared coin, `display` and `account_key`
+/// tables and leaves the gRPC group's package table empty.
 #[tokio::test]
-async fn test_live_scan_gates_the_grpc_tables() {
+async fn test_json_rpc_live_scan_fills_the_shared_tables() {
+    use rand::SeedableRng;
+
     let dir = iota_common::tempdir();
     let index_dir = dir.path().join(super::schema::RPC_INDEXES_DIR);
     let owner = iota_types::base_types::dbg_addr(1);
@@ -3213,15 +4059,30 @@ async fn test_live_scan_gates_the_grpc_tables() {
         Owner::Immutable,
     );
     let package_object = package_object_for_testing();
+    let key = ed25519_move_public_key(&mut rand::rngs::StdRng::seed_from_u64(9));
+    let (account, field, _) = live_smart_account_with_key(&key);
 
-    let restorer =
-        RpcIndexesRestorer::open(index_dir.clone(), BTreeSet::from([IndexGroup::JsonRpc])).unwrap();
+    let restorer = RpcIndexesRestorer::open(
+        index_dir.clone(),
+        BTreeSet::from([IndexGroup::JsonRpc]),
+        NonZeroUsize::MIN,
+    )
+    .unwrap();
     let mut partition = restorer.partition_indexer();
-    for object in [&gas_object, &coin_metadata, &package_object] {
+    for object in [
+        &gas_object,
+        &coin_metadata,
+        &package_object,
+        &account,
+        &field,
+    ] {
         partition.index_object(object).unwrap();
     }
     partition.finish().unwrap();
-    restorer.finalize(0).await.unwrap();
+    restorer
+        .finalize(0, &InMemoryStorage::new(vec![account, field]))
+        .await
+        .unwrap();
 
     let store = open_index_store(index_dir);
     let (owner_key, owner_info) = OwnerIndexKey::for_object(owner, &gas_object).unwrap();
@@ -3237,6 +4098,10 @@ async fn test_live_scan_gates_the_grpc_tables() {
     assert!(
         store.tables.package_version.safe_iter().next().is_none(),
         "the gRPC group's package table must stay empty"
+    );
+    assert!(
+        store.tables.account_key.safe_iter().next().is_some(),
+        "the account_key table is shared by both groups"
     );
 }
 
@@ -4432,5 +5297,683 @@ async fn test_a_json_rpc_store_finds_coin_objects_in_the_coin_table() {
             ObjectId::random()
         )),
         None
+    );
+}
+
+/// A random Ed25519 public key, as a Move `PublicKey`.
+fn ed25519_move_public_key(rng: &mut rand::rngs::StdRng) -> PublicKey {
+    use iota_sdk_crypto::{ed25519::Ed25519PrivateKey, simple::SimpleKeypair};
+
+    PublicKey::from(SimpleKeypair::from(Ed25519PrivateKey::random_with(rng)).public_key())
+}
+
+/// A `Field<PublicKeyFieldName, PublicKey>` object holding `key`, attached to
+/// `account`.
+fn account_key_field_object(
+    account: ObjectId,
+    field_id: ObjectId,
+    version: Version,
+    key: &PublicKey,
+) -> Object {
+    let mut contents = field_id.into_bytes().to_vec();
+    contents.extend(bcs::to_bytes(&PublicKeyFieldName::default()).unwrap());
+    contents.extend(bcs::to_bytes(key).unwrap());
+    Object::new_move(
+        MoveStruct::new_from_execution_with_limit(
+            StructTag::new_dynamic_field(
+                StructTag::new_public_key_field_name(),
+                StructTag::new(
+                    Address::FRAMEWORK,
+                    Identifier::from_static("public_key"),
+                    Identifier::from_static("PublicKey"),
+                    Vec::new(),
+                ),
+            ),
+            version,
+            contents,
+            512,
+        )
+        .unwrap(),
+        Owner::Object(account),
+        TransactionDigest::ZERO,
+    )
+}
+
+fn smart_account_type() -> StructTag {
+    "0x2::smart_account::SmartAccount".parse().unwrap()
+}
+
+/// Replaces the object with the id of `object_idx` in the input objects
+/// (`inputs`) or the output objects of `checkpoint`'s transactions with
+/// `make(object)`, keeping its id and version.
+fn replace_object(
+    checkpoint: &mut CheckpointData,
+    object_idx: u64,
+    inputs: bool,
+    make: impl Fn(&Object) -> Object,
+) {
+    let object_id = TestCheckpointDataBuilder::derive_object_id(object_idx);
+    let mut replaced = false;
+    for tx in &mut checkpoint.transactions {
+        let objects = if inputs {
+            &mut tx.input_objects
+        } else {
+            &mut tx.output_objects
+        };
+        for object in objects.iter_mut().filter(|object| object.id() == object_id) {
+            *object = make(object);
+            replaced = true;
+        }
+    }
+    assert!(replaced, "the checkpoint has no object {object_idx}");
+}
+
+/// Makes `object` a `SmartAccount`, keeping its id, version and owner.
+fn as_smart_account(object: &Object) -> Object {
+    as_typed_object(object, smart_account_type())
+}
+
+/// Makes `object` an object of `object_type`, keeping its id, version and owner.
+fn as_typed_object(object: &Object, object_type: StructTag) -> Object {
+    Object::new_move(
+        MoveStruct::new_from_execution_with_limit(
+            object_type,
+            object.version(),
+            object.id().into_bytes().to_vec(),
+            256,
+        )
+        .unwrap(),
+        object.owner,
+        object.previous_transaction,
+    )
+}
+
+/// Makes `object` the key field of `account` holding `key`, keeping its id and
+/// version.
+fn as_key_field(object: &Object, account: ObjectId, key: &PublicKey) -> Object {
+    account_key_field_object(account, object.id(), object.version(), key)
+}
+
+/// The accounts `key` is attached to, in the order the index lists them.
+fn accounts_of_key(
+    index_store: &RpcIndexesStore,
+    key: &PublicKey,
+    cursor: Option<ObjectId>,
+) -> Vec<ObjectId> {
+    index_store
+        .account_key_iter_by_id(account_key_id(key), cursor)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Builds the next checkpoint: one transaction that creates account
+/// `account_idx` of `account_type` and its key field `field_idx` holding `key`.
+fn checkpoint_attaching_key(
+    builder: TestCheckpointDataBuilder,
+    account_idx: u64,
+    account_type: StructTag,
+    field_idx: u64,
+    key: &PublicKey,
+) -> (TestCheckpointDataBuilder, CheckpointData) {
+    let account = TestCheckpointDataBuilder::derive_object_id(account_idx);
+    let mut builder = builder
+        .start_transaction(0)
+        .create_owned_object(account_idx)
+        .create_owned_object(field_idx)
+        .finish_transaction();
+    let mut checkpoint = builder.build_checkpoint();
+    replace_object(&mut checkpoint, account_idx, false, |object| {
+        as_typed_object(object, account_type.clone())
+    });
+    replace_object(&mut checkpoint, field_idx, false, |object| {
+        as_key_field(object, account, key)
+    });
+    (builder, checkpoint)
+}
+
+/// Attaching, rotating and detaching the key of a `SmartAccount` insert,
+/// replace and delete its row.
+#[tokio::test]
+async fn test_account_key_follows_attach_rotate_detach() {
+    use rand::SeedableRng;
+
+    let dir = iota_common::tempdir();
+    let index_store = open_index_store(dir.path().to_path_buf());
+    let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+    let key = ed25519_move_public_key(&mut rng);
+    let rotated_key = ed25519_move_public_key(&mut rng);
+    let account = TestCheckpointDataBuilder::derive_object_id(0);
+
+    // Attach.
+    let (builder, checkpoint) = checkpoint_attaching_key(
+        TestCheckpointDataBuilder::new(0),
+        0,
+        smart_account_type(),
+        1,
+        &key,
+    );
+    index_checkpoint_for_testing(&index_store, &checkpoint);
+    assert_eq!(accounts_of_key(&index_store, &key, None), vec![account]);
+
+    // A JSON-RPC-only store maintains the shared account_key table too.
+    let jsonrpc_dir = iota_common::tempdir();
+    let jsonrpc_store = RpcIndexesStore::new_without_init(
+        jsonrpc_dir.path().to_path_buf(),
+        None,
+        BTreeSet::from([IndexGroup::JsonRpc]),
+    );
+    index_checkpoint_for_testing(&jsonrpc_store, &checkpoint);
+    assert_eq!(
+        accounts_of_key(&jsonrpc_store, &key, None),
+        vec![account],
+        "a JSON-RPC-only store maintains the shared account_key table"
+    );
+
+    // Rotate: the account and its key field are both written.
+    let mut builder = builder
+        .start_transaction(0)
+        .mutate_owned_object(0)
+        .mutate_owned_object(1)
+        .finish_transaction();
+    let mut checkpoint = builder.build_checkpoint();
+    replace_object(&mut checkpoint, 0, true, as_smart_account);
+    replace_object(&mut checkpoint, 0, false, as_smart_account);
+    replace_object(&mut checkpoint, 1, true, |object| {
+        as_key_field(object, account, &key)
+    });
+    replace_object(&mut checkpoint, 1, false, |object| {
+        as_key_field(object, account, &rotated_key)
+    });
+    index_checkpoint_for_testing(&index_store, &checkpoint);
+    assert_eq!(accounts_of_key(&index_store, &key, None), vec![]);
+    assert_eq!(
+        accounts_of_key(&index_store, &rotated_key, None),
+        vec![account]
+    );
+
+    // Detach.
+    let mut builder = builder
+        .start_transaction(0)
+        .mutate_owned_object(0)
+        .delete_object(1)
+        .finish_transaction();
+    let mut checkpoint = builder.build_checkpoint();
+    replace_object(&mut checkpoint, 0, true, as_smart_account);
+    replace_object(&mut checkpoint, 0, false, as_smart_account);
+    replace_object(&mut checkpoint, 1, true, |object| {
+        as_key_field(object, account, &rotated_key)
+    });
+    index_checkpoint_for_testing(&index_store, &checkpoint);
+    assert_eq!(accounts_of_key(&index_store, &key, None), vec![]);
+    assert_eq!(accounts_of_key(&index_store, &rotated_key, None), vec![]);
+    assert_eq!(
+        index_store.tables.account_key_backfilled.get(&()).unwrap(),
+        Some(2),
+        "each indexed checkpoint must advance the marker of a current table"
+    );
+}
+
+/// A key field under an object that is not a `SmartAccount` gets no row, and
+/// its later detach leaves the table unchanged.
+#[tokio::test]
+async fn test_key_field_under_other_parent_is_not_indexed() {
+    use rand::SeedableRng;
+
+    let dir = iota_common::tempdir();
+    let index_store = open_index_store(dir.path().to_path_buf());
+    let mut rng = rand::rngs::StdRng::seed_from_u64(2);
+    let key = ed25519_move_public_key(&mut rng);
+    let account = TestCheckpointDataBuilder::derive_object_id(0);
+    let other_type: StructTag = "0x42::custom::Account".parse().unwrap();
+
+    let (builder, checkpoint) = checkpoint_attaching_key(
+        TestCheckpointDataBuilder::new(0),
+        0,
+        other_type.clone(),
+        1,
+        &key,
+    );
+    index_checkpoint_for_testing(&index_store, &checkpoint);
+    assert_eq!(accounts_of_key(&index_store, &key, None), vec![]);
+
+    let mut builder = builder
+        .start_transaction(0)
+        .mutate_owned_object(0)
+        .delete_object(1)
+        .finish_transaction();
+    let mut checkpoint = builder.build_checkpoint();
+    replace_object(&mut checkpoint, 0, true, |object| {
+        as_typed_object(object, other_type.clone())
+    });
+    replace_object(&mut checkpoint, 0, false, |object| {
+        as_typed_object(object, other_type.clone())
+    });
+    replace_object(&mut checkpoint, 1, true, |object| {
+        as_key_field(object, account, &key)
+    });
+    index_checkpoint_for_testing(&index_store, &checkpoint);
+    assert_eq!(accounts_of_key(&index_store, &key, None), vec![]);
+}
+
+/// One key on two accounts lists both, in object-id order, and a page resumes
+/// after the cursor.
+#[tokio::test]
+async fn test_one_key_lists_every_account_from_the_cursor() {
+    use rand::SeedableRng;
+
+    let dir = iota_common::tempdir();
+    let index_store = open_index_store(dir.path().to_path_buf());
+    let mut rng = rand::rngs::StdRng::seed_from_u64(3);
+    let key = ed25519_move_public_key(&mut rng);
+
+    let (builder, checkpoint) = checkpoint_attaching_key(
+        TestCheckpointDataBuilder::new(0),
+        0,
+        smart_account_type(),
+        1,
+        &key,
+    );
+    index_checkpoint_for_testing(&index_store, &checkpoint);
+    let (_, checkpoint) = checkpoint_attaching_key(builder, 2, smart_account_type(), 3, &key);
+    index_checkpoint_for_testing(&index_store, &checkpoint);
+
+    let mut accounts = vec![
+        TestCheckpointDataBuilder::derive_object_id(0),
+        TestCheckpointDataBuilder::derive_object_id(2),
+    ];
+    accounts.sort();
+    assert_eq!(accounts_of_key(&index_store, &key, None), accounts);
+    assert_eq!(
+        accounts_of_key(&index_store, &key, Some(accounts[0])),
+        vec![accounts[1]]
+    );
+}
+
+// Public key bytes shared with the indexer's `key_id` tests
+// (`iota-indexer/src/models/smart_account_keys.rs`), so the two implementations
+// of the key id are pinned to the same values across all five schemes. A key
+// field written by a node and read by the indexer must land under the same id.
+const ED25519_PK_HEX: &str = "cc62332e34bb2d5cd69f60efbb2a36cb916c7eb458301ea36636c4dbb012bd88";
+const SECP256K1_PK_HEX: &str = "02337cca2171fdbfcfd657fa59881f46269f1e590b5ffab6023686c7ad2ecc2c1c";
+const SECP256R1_PK_HEX: &str = "0227322b3a891a0a280d6bc1fb2cbb23d28f54906fd6407f5f741f6def5762609a";
+
+/// The hex-encoded [`account_key_id`] of the key with raw bytes `raw_hex` under
+/// `scheme`.
+fn account_key_id_hex(scheme: iota_sdk_types::SignatureScheme, raw_hex: &str) -> String {
+    use fastcrypto::encoding::{Encoding, Hex};
+    let key = PublicKey::new_unchecked(scheme, Hex::decode(raw_hex).unwrap());
+    Hex::encode(account_key_id(&key))
+}
+
+#[test]
+fn test_account_key_id_ed25519() {
+    assert_eq!(
+        account_key_id_hex(iota_sdk_types::SignatureScheme::Ed25519, ED25519_PK_HEX),
+        "43541042c153e0e498a08a8db868f1614c9366694fa730bd8a07fc5d7c931f0d"
+    );
+}
+
+#[test]
+fn test_account_key_id_secp256k1() {
+    assert_eq!(
+        account_key_id_hex(iota_sdk_types::SignatureScheme::Secp256k1, SECP256K1_PK_HEX),
+        "2fecbdf2652b089c64d127158d388621fdbbd156533fbcca5a0082aa0d2939fa"
+    );
+}
+
+#[test]
+fn test_account_key_id_secp256r1() {
+    assert_eq!(
+        account_key_id_hex(iota_sdk_types::SignatureScheme::Secp256r1, SECP256R1_PK_HEX),
+        "318f591092f10b67a81963954fb9539ea3919444417726be4e1b95ce44fe2fc0"
+    );
+}
+
+#[test]
+fn test_account_key_id_passkey() {
+    assert_eq!(
+        account_key_id_hex(
+            iota_sdk_types::SignatureScheme::PasskeyAuthenticator,
+            SECP256R1_PK_HEX
+        ),
+        "a2f90cd2552d45ab5ba157dacf19597e2018108c6a80e4d7a4a5680d1542a7e8"
+    );
+}
+
+#[test]
+fn test_account_key_id_multisig() {
+    use fastcrypto::encoding::{Encoding, Hex};
+    use iota_sdk_crypto::{secp256k1::Secp256k1PrivateKey, secp256r1::Secp256r1PrivateKey};
+    use iota_sdk_types::crypto::{MultisigCommittee, MultisigMember};
+    use rand::{SeedableRng, rngs::StdRng};
+
+    let mut rng = StdRng::from_seed([0; 32]);
+    let secp256k1_member = Secp256k1PrivateKey::random_with(&mut rng);
+    let secp256r1_member = Secp256r1PrivateKey::random_with(&mut rng);
+    let committee = MultisigCommittee::new(
+        vec![
+            MultisigMember::new(secp256k1_member.public_key(), 1),
+            MultisigMember::new(secp256r1_member.public_key(), 1),
+        ],
+        1,
+    )
+    .unwrap();
+    let key = PublicKey::new_multisig(&committee).unwrap();
+    assert_eq!(
+        Hex::encode(account_key_id(&key)),
+        "7fb2f7fa92b6253f80e47fb799de337c124d0ce2032d3a4118fd99970f337052"
+    );
+}
+
+/// The scheme flag is hashed, so two schemes over the same raw bytes get
+/// different ids (secp256r1 and passkey share a key encoding).
+#[test]
+fn test_account_key_id_differs_between_schemes_of_the_same_bytes() {
+    assert_ne!(
+        account_key_id_hex(iota_sdk_types::SignatureScheme::Secp256r1, SECP256R1_PK_HEX),
+        account_key_id_hex(
+            iota_sdk_types::SignatureScheme::PasskeyAuthenticator,
+            SECP256R1_PK_HEX
+        )
+    );
+}
+
+/// A rebuild and a restore seed the `account_key` rows of `SmartAccount`s from
+/// the live object set, also when the key field and its account land in
+/// different partitions, and skip a key field under another type.
+#[tokio::test]
+async fn test_live_scan_seeds_account_keys() {
+    use rand::SeedableRng;
+
+    let dir = iota_common::tempdir();
+    let mut rng = rand::rngs::StdRng::seed_from_u64(5);
+    let key = ed25519_move_public_key(&mut rng);
+    let owner = iota_types::base_types::dbg_addr(1);
+    let smart_account = typed_object_for_testing(smart_account_type(), Owner::Address(owner));
+    let other_account = typed_object_for_testing(
+        "0x42::custom::Account".parse().unwrap(),
+        Owner::Address(owner),
+    );
+    let smart_account_field = account_key_field_object(
+        smart_account.id(),
+        ObjectId::random(),
+        Version::MIN_VALID_INCL,
+        &key,
+    );
+    let other_account_field = account_key_field_object(
+        other_account.id(),
+        ObjectId::random(),
+        Version::MIN_VALID_INCL,
+        &key,
+    );
+    // For the restore, the fields come before their accounts, each in a
+    // partition of its own.
+    let objects = [
+        smart_account_field,
+        other_account_field,
+        smart_account.clone(),
+        other_account,
+    ];
+    let groups = BTreeSet::from([IndexGroup::JsonRpc, IndexGroup::Grpc]);
+
+    let restored_dir = dir.path().join("restored");
+    let restorer =
+        RpcIndexesRestorer::open(restored_dir.clone(), groups.clone(), NonZeroUsize::MIN).unwrap();
+    for object in &objects {
+        let mut partition = restorer.partition_indexer();
+        partition.index_object(object).unwrap();
+        partition.finish().unwrap();
+    }
+    restorer
+        .finalize(0, &InMemoryStorage::new(objects.to_vec()))
+        .await
+        .unwrap();
+    let restored = open_index_store(restored_dir);
+
+    let authority_state = crate::authority::test_authority_builder::TestAuthorityBuilder::new()
+        .insert_genesis_checkpoint()
+        .build()
+        .await;
+    authority_state.insert_genesis_objects(&objects);
+    let checkpoint_store = &authority_state.checkpoint_store;
+    let genesis_checkpoint = checkpoint_store
+        .get_checkpoint_by_sequence_number(0)
+        .unwrap()
+        .unwrap();
+    checkpoint_store
+        .update_highest_executed_checkpoint(&genesis_checkpoint)
+        .unwrap();
+    let rebuilt = RpcIndexesStore::new(
+        dir.path().join("rebuilt"),
+        None,
+        &Registry::default(),
+        groups,
+        Some(128),
+        None,
+        &authority_state.database_for_testing(),
+        checkpoint_store,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    rebuilt.wait_for_history_backfill_for_testing().await;
+
+    for store in [&restored, &*rebuilt] {
+        assert_eq!(
+            accounts_of_key(store, &key, None),
+            vec![smart_account.id()],
+            "only the SmartAccount's key must be seeded"
+        );
+        assert!(
+            store
+                .tables
+                .account_key_backfilled
+                .get(&())
+                .unwrap()
+                .is_some(),
+            "a store seeded by the live scan must not run the backfill from the live set"
+        );
+    }
+}
+
+/// A JSON-RPC-only store seeds `account_key` from the live object set: on its
+/// first start, and again on a startup backfill after the table was cleared.
+#[tokio::test]
+async fn test_json_rpc_store_seeds_account_keys_from_the_live_set() {
+    use rand::SeedableRng;
+
+    let dir = iota_common::tempdir();
+    let key = ed25519_move_public_key(&mut rand::rngs::StdRng::seed_from_u64(10));
+    let (account, field, row) = live_smart_account_with_key(&key);
+    let (authority_state, store) = open_store_over_live_objects(
+        dir.path(),
+        &[account, field],
+        BTreeSet::from([IndexGroup::JsonRpc]),
+    )
+    .await;
+    assert_eq!(
+        accounts_of_key(&store, &key, None),
+        vec![row.account_id],
+        "the live object scan of the first start seeds the table"
+    );
+
+    store.tables.account_key.remove(&row).unwrap();
+    store.tables.account_key_backfilled.remove(&()).unwrap();
+    store
+        .backfill_from_live_set(
+            &authority_state.database_for_testing(),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(accounts_of_key(&store, &key, None), vec![row.account_id]);
+    assert_eq!(
+        store.tables.account_key_backfilled.get(&()).unwrap(),
+        Some(0)
+    );
+}
+
+/// Opens an RPC index store serving `groups` over an authority store whose
+/// genesis holds `objects`, built by the live object scan, as a node's first
+/// start does.
+async fn open_store_over_live_objects(
+    dir: &std::path::Path,
+    objects: &[Object],
+    groups: BTreeSet<IndexGroup>,
+) -> (
+    std::sync::Arc<crate::authority::AuthorityState>,
+    std::sync::Arc<RpcIndexesStore>,
+) {
+    let authority_state = crate::authority::test_authority_builder::TestAuthorityBuilder::new()
+        .insert_genesis_checkpoint()
+        .build()
+        .await;
+    authority_state.insert_genesis_objects(objects);
+    let checkpoint_store = &authority_state.checkpoint_store;
+    let genesis_checkpoint = checkpoint_store
+        .get_checkpoint_by_sequence_number(0)
+        .unwrap()
+        .unwrap();
+    checkpoint_store
+        .update_highest_executed_checkpoint(&genesis_checkpoint)
+        .unwrap();
+    let store = RpcIndexesStore::new(
+        dir.join("index"),
+        None,
+        &Registry::default(),
+        groups,
+        Some(128),
+        None,
+        &authority_state.database_for_testing(),
+        checkpoint_store,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    store.wait_for_history_backfill_for_testing().await;
+    (authority_state, store)
+}
+
+/// A live `SmartAccount`, the key field that attaches `key` to it, and the
+/// `account_key` row the two give.
+fn live_smart_account_with_key(
+    key: &PublicKey,
+) -> (Object, Object, super::schema::AccountKeyIndexKey) {
+    let owner = iota_types::base_types::dbg_addr(1);
+    let account = typed_object_for_testing(smart_account_type(), Owner::Address(owner));
+    let field = account_key_field_object(
+        account.id(),
+        ObjectId::random(),
+        Version::MIN_VALID_INCL,
+        key,
+    );
+    let row = super::schema::AccountKeyIndexKey {
+        key_id: account_key_id(key),
+        account_id: account.id(),
+    };
+    (account, field, row)
+}
+
+/// The backfill from the live set fills only the tables whose marker is behind the
+/// watermark. It clears `account_key` before filling it, and keeps the
+/// `display` rows of types with no live `Display<T>`.
+#[tokio::test]
+async fn test_backfill_from_live_set_fills_only_the_tables_behind_the_watermark() {
+    use rand::SeedableRng;
+
+    let dir = iota_common::tempdir();
+    let key = ed25519_move_public_key(&mut rand::rngs::StdRng::seed_from_u64(8));
+    let (account, field, row) = live_smart_account_with_key(&key);
+    let displayed_type: StructTag = "0x2::hero::Hero".parse().unwrap();
+    let display = display_object(&displayed_type, &[("name", "{name}")], 1);
+    let (authority_state, store) = open_store_over_live_objects(
+        dir.path(),
+        &[account, field, display],
+        BTreeSet::from([IndexGroup::Grpc]),
+    )
+    .await;
+
+    // Only `display` is unmarked; `account_key` is marked but empty, so a scan
+    // that also filled it would show.
+    store.tables.account_key.remove(&row).unwrap();
+    store
+        .tables
+        .display
+        .remove(&super::schema::DisplayIndexKey {
+            object_type: displayed_type.clone(),
+        })
+        .unwrap();
+    store.tables.display_backfilled.remove(&()).unwrap();
+
+    store
+        .backfill_from_live_set(
+            &authority_state.database_for_testing(),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.get_display_fields(&displayed_type).unwrap(),
+        Some(vec![("name".to_string(), "{name}".to_string())])
+    );
+    assert_eq!(store.tables.display_backfilled.get(&()).unwrap(), Some(0));
+    assert_eq!(accounts_of_key(&store, &key, None), vec![]);
+
+    // A binary that does not maintain the tables indexed checkpoint 1: the
+    // watermark moved past both markers, and the row of a key it detached
+    // stayed. A type whose `Display<T>` is no longer live keeps its row.
+    // Both tables are seeded again.
+    let detached_key = ed25519_move_public_key(&mut rand::rngs::StdRng::seed_from_u64(9));
+    let detached_row = super::schema::AccountKeyIndexKey {
+        key_id: account_key_id(&detached_key),
+        account_id: row.account_id,
+    };
+    store.tables.account_key.insert(&detached_row, &()).unwrap();
+    let wrapped_type: StructTag = "0x2::hero::Villain".parse().unwrap();
+    let wrapped_display = store
+        .tables
+        .display
+        .get(&super::schema::DisplayIndexKey {
+            object_type: displayed_type.clone(),
+        })
+        .unwrap()
+        .unwrap();
+    store
+        .tables
+        .display
+        .insert(
+            &super::schema::DisplayIndexKey {
+                object_type: wrapped_type.clone(),
+            },
+            &wrapped_display,
+        )
+        .unwrap();
+    store.tables.watermark.insert(&(), &1).unwrap();
+
+    store
+        .backfill_from_live_set(
+            &authority_state.database_for_testing(),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(accounts_of_key(&store, &key, None), vec![row.account_id]);
+    assert_eq!(accounts_of_key(&store, &detached_key, None), vec![]);
+    assert_eq!(
+        store.get_display_fields(&displayed_type).unwrap(),
+        Some(vec![("name".to_string(), "{name}".to_string())])
+    );
+    assert_eq!(
+        store.get_display_fields(&wrapped_type).unwrap(),
+        Some(vec![("name".to_string(), "{name}".to_string())])
+    );
+    assert_eq!(store.tables.display_backfilled.get(&()).unwrap(), Some(1));
+    assert_eq!(
+        store.tables.account_key_backfilled.get(&()).unwrap(),
+        Some(1)
     );
 }

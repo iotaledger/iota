@@ -55,6 +55,10 @@
 //!       - `transactions.output_objects.reference.digest` - the digest of the output object
 //!         contents
 //!     - `transactions.output_objects.bcs` - the full BCS-encoded object
+//!     - `transactions.output_objects.json` - the object's contents rendered as JSON (only rendered
+//!       when named explicitly)
+//!     - `transactions.output_objects.display` - the object's on-chain Display fields (only
+//!       rendered when named explicitly)
 //!   - `transactions.balance_changes` - per-owner, per-coin-type balance deltas derived from the
 //!     transaction's effects and input/output objects. For a failed transaction this contains only
 //!     the gas charge.
@@ -76,7 +80,7 @@ use std::sync::Arc;
 
 use futures::Stream;
 use iota_grpc_types::{
-    field::{FIELD_PATH_WILDCARD, FieldMaskTree, FieldMaskUtil},
+    field::{FIELD_PATH_WILDCARD, FieldMaskTree, FieldMaskUtil, SERVER_RENDERED_FIELD_NAMES},
     google::rpc::bad_request::FieldViolation,
     read_masks::GET_CHECKPOINT_READ_MASK,
     v1::{
@@ -159,7 +163,12 @@ fn parse_masks_and_filters(
             .with_description(format!("invalid read_mask path: {path}"))
             .with_reason(ErrorReason::FieldInvalid))?;
     }
-    let read_mask = FieldMaskTree::from(read_mask);
+    // Keep the server-rendered leaves (`json`/`display`/`json_name`/`json_contents`)
+    // alongside their parent path, matching `validate_read_mask` on the object and
+    // transaction endpoints, so a checkpoint request for an object subtree *and* one
+    // of these fields renders the field instead of collapsing to the bare parent.
+    let read_mask =
+        FieldMaskTree::from_field_mask_with_exceptions(&read_mask, SERVER_RENDERED_FIELD_NAMES);
 
     // Extract checkpoint-related fields mask
     let checkpoint_mask = read_mask.subtree("checkpoint").unwrap_or_default();
@@ -283,6 +292,7 @@ pub(crate) fn get_checkpoint(
         sequence_number,
         Arc::new(masks_and_filters),
         max_message_size_bytes,
+        service.config.max_json_move_value_size,
         metrics,
     ))
 }
@@ -382,6 +392,7 @@ pub(crate) fn stream_checkpoints(
         end_sequence_number,
         Arc::new(masks_and_filters),
         max_message_size_bytes,
+        service.config.max_json_move_value_size,
         service.cancellation_token.clone(),
         filter_checkpoints,
         progress_interval,

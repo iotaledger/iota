@@ -11,7 +11,7 @@ use iota_json_rpc_types::{
     DynamicFieldPage, EventFilter, EventPage, IotaNameRecord, IotaObjectData, IotaObjectDataFilter,
     IotaObjectDataOptions, IotaObjectResponse, IotaObjectResponseError, IotaObjectResponseQuery,
     IotaTransactionBlockResponseQuery, IotaTransactionBlockResponseQueryV2, ObjectsPage,
-    OwnedObjectCursor, Page, TransactionBlocksPage,
+    OwnedObjectCursor, Page, SmartAccountsPage, TransactionBlocksPage,
 };
 use iota_names::{
     IotaNamesNft, NameRegistration, config::IotaNamesConfig, error::IotaNamesError, name::Name,
@@ -19,7 +19,7 @@ use iota_names::{
 };
 use iota_open_rpc::Module;
 use iota_sdk_move_types::iota_framework::dynamic_field::Field;
-use iota_sdk_types::{Address, ObjectId, TransactionDigest, TypeTag};
+use iota_sdk_types::{Address, Digest, ObjectId, TransactionDigest, TypeTag};
 use iota_types::{dynamic_field::DynamicFieldName, event::EventID, object::ObjectRead};
 use jsonrpsee::{
     RpcModule,
@@ -348,6 +348,29 @@ impl IndexerApiServer for IndexerApi {
         let next_cursor = results.last().map(|o| o.object_id);
         Ok(Page {
             data: results.into_iter().map(Into::into).collect(),
+            next_cursor,
+            has_next_page,
+            oldest_available_checkpoint: None,
+        })
+    }
+
+    async fn get_smart_accounts(
+        &self,
+        key_id: Digest,
+        cursor: Option<ObjectId>,
+        limit: Option<usize>,
+    ) -> RpcResult<SmartAccountsPage> {
+        let limit = cap_page_limit(limit);
+        let mut results = self
+            .inner
+            .get_smart_accounts_in_blocking_task(key_id, cursor, limit + 1)
+            .await?;
+
+        let has_next_page = results.len() > limit;
+        results.truncate(limit);
+        let next_cursor = results.last().copied();
+        Ok(Page {
+            data: results,
             next_cursor,
             has_next_page,
             oldest_available_checkpoint: None,

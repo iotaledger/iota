@@ -75,9 +75,9 @@ pub struct SubmitTransactionOptions {
     /// validator list is empty, no restrictions are applied.
     pub blocked_validators: Vec<String>,
 
-    /// Validators whose attested transactions are dropped for the rest of the
+    /// Attestors whose attested transactions are dropped for the rest of the
     /// epoch; never chosen as submission targets.
-    pub cut_off_validators: BTreeSet<AuthorityName>,
+    pub cut_off_attestors: BTreeSet<AuthorityName>,
 }
 
 #[derive(Clone, Debug)]

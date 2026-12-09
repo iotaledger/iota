@@ -985,9 +985,9 @@ checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
 name = "cfg_aliases"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
+checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "chacha20"
@@ -1265,6 +1265,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b2a41393f66f16b0823bb79094d54ac5fbd34ab292ddafb9a0456ac9f87d201"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "crc-fast"
+version = "1.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e75b2483e97a5a7da73ac68a05b629f9c53cff58d8ed1c77866079e18b00dba5"
+dependencies = [
+ "digest 0.10.7",
+ "spin 0.10.1",
 ]
 
 [[package]]
@@ -1806,7 +1816,7 @@ dependencies = [
  "iota-types",
  "move-binary-format",
  "move-core-types",
- "reqwest 0.13.3",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
@@ -2608,7 +2618,6 @@ dependencies = [
  "hyper-util",
  "log",
  "rustls",
- "rustls-native-certs",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -2881,7 +2890,7 @@ dependencies = [
 
 [[package]]
 name = "iota-common"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "futures",
  "getrandom 0.4.2",
@@ -2897,7 +2906,7 @@ dependencies = [
 
 [[package]]
 name = "iota-config"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "anemo",
  "anyhow",
@@ -2920,7 +2929,8 @@ dependencies = [
  "once_cell",
  "prometheus-filtered",
  "rand 0.10.3",
- "reqwest 0.13.3",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_yaml",
  "starfish-config",
@@ -2929,14 +2939,14 @@ dependencies = [
 
 [[package]]
 name = "iota-enum-compat-util"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "serde_yaml",
 ]
 
 [[package]]
 name = "iota-framework-snapshot-manifest"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "iota-sdk-types",
  "serde",
@@ -2945,7 +2955,7 @@ dependencies = [
 
 [[package]]
 name = "iota-http"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "bytes",
  "http",
@@ -2969,7 +2979,7 @@ dependencies = [
 
 [[package]]
 name = "iota-json"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "anyhow",
  "bcs 0.2.1",
@@ -2987,7 +2997,7 @@ dependencies = [
 
 [[package]]
 name = "iota-json-rpc-api"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "anyhow",
  "fastcrypto",
@@ -3007,7 +3017,7 @@ dependencies = [
 
 [[package]]
 name = "iota-json-rpc-types"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "anyhow",
  "bcs 0.2.1",
@@ -3042,7 +3052,7 @@ dependencies = [
 
 [[package]]
 name = "iota-keys"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "anyhow",
  "bip32",
@@ -3063,7 +3073,7 @@ dependencies = [
 
 [[package]]
 name = "iota-macros"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "futures",
  "iota-proc-macros",
@@ -3073,7 +3083,7 @@ dependencies = [
 
 [[package]]
 name = "iota-metrics"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "anemo",
  "anemo-tower",
@@ -3101,7 +3111,7 @@ dependencies = [
 
 [[package]]
 name = "iota-move-build"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "anyhow",
  "fastcrypto",
@@ -3123,7 +3133,7 @@ dependencies = [
 
 [[package]]
 name = "iota-multiaddr"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "anemo",
  "eyre",
@@ -3135,7 +3145,7 @@ dependencies = [
 
 [[package]]
 name = "iota-names"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "anyhow",
  "bcs 0.2.1",
@@ -3148,7 +3158,7 @@ dependencies = [
 
 [[package]]
 name = "iota-network-stack"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "anemo",
  "bcs 0.2.1",
@@ -3178,7 +3188,7 @@ dependencies = [
 
 [[package]]
 name = "iota-open-rpc"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "schemars 0.8.22",
  "serde",
@@ -3188,7 +3198,7 @@ dependencies = [
 
 [[package]]
 name = "iota-open-rpc-macros"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "derive-syn-parse",
  "itertools 0.13.0",
@@ -3200,7 +3210,7 @@ dependencies = [
 
 [[package]]
 name = "iota-package-management"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "anyhow",
  "iota-framework-snapshot-manifest",
@@ -3213,7 +3223,7 @@ dependencies = [
 
 [[package]]
 name = "iota-package-resolver"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "async-trait",
  "bcs 0.2.1",
@@ -3228,7 +3238,7 @@ dependencies = [
 
 [[package]]
 name = "iota-proc-macros"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "msim-macros",
  "proc-macro2",
@@ -3238,7 +3248,7 @@ dependencies = [
 
 [[package]]
 name = "iota-protocol-config"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "clap",
  "iota-protocol-config-macros",
@@ -3253,7 +3263,7 @@ dependencies = [
 
 [[package]]
 name = "iota-protocol-config-macros"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3262,7 +3272,7 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3285,7 +3295,7 @@ dependencies = [
  "iota-transaction-builder",
  "iota-types",
  "jsonrpsee",
- "reqwest 0.13.3",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
@@ -3297,9 +3307,9 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk-crypto"
-version = "1.0.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6838d80d7fefbf4453468fcc126071570af4cd787fd3fb5f0a52c43e7e0458d"
+checksum = "24929fd2ea9dda6671a3613c4daa71cc5d2e2b322cb4bef700b5fec3645ec2e1"
 dependencies = [
  "base64ct",
  "bech32 0.12.0",
@@ -3314,9 +3324,9 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk-grpc-client"
-version = "1.0.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f970900db88189090cd172aa1aa2d533588142bc6eae23acc4debbc8768afa5b"
+checksum = "bf9cdff6e8fb58b7c473bc59ac242ea2f1b6b22a7c9ba56daa3d8e0977194388"
 dependencies = [
  "async-stream",
  "base64 0.23.1",
@@ -3337,9 +3347,9 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk-grpc-types"
-version = "1.0.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b89f478162be158e44624e3d1ddd9a361cfc8f063b3baa6e05f7ee303441c79"
+checksum = "b44e6667890fec43d8deb52f35ccaf13e14b728756affae7954fa7e08b2c5e67"
 dependencies = [
  "bcs 0.2.1",
  "iota-sdk-types",
@@ -3354,11 +3364,12 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk-move-types"
-version = "1.0.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "304aa3c8b689609243296b45e3b4cfacdd551b0c8cd51ba623842c621e346de9"
+checksum = "4a42676398b431073fb870b13bb69b63d8fdb320a460251cc757921f2ee92887"
 dependencies = [
  "bcs 0.2.1",
+ "iota-sdk-crypto",
  "iota-sdk-types",
  "paste",
  "serde",
@@ -3368,9 +3379,9 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk-transaction-builder"
-version = "1.0.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "787643076ac2ea32537d5f8bffcb7504a8a82464d37d93495ab469d58d9750aa"
+checksum = "0a2282672c459a215af8d3f93ceec322b06c5ad6438c205af8fc242cbfebeb87"
 dependencies = [
  "bcs 0.2.1",
  "derive_more 2.1.1",
@@ -3386,9 +3397,9 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk-types"
-version = "1.0.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0861826266781b920ed9dfa427a4f8f5b4e1abbc8470ce41e1d653e8e52114df"
+checksum = "81531391b29eaa4942aa658ca9a11bc7208fbaa99209a9c0ce29019ec828311d"
 dependencies = [
  "base64ct",
  "bcs 0.2.1",
@@ -3414,7 +3425,7 @@ dependencies = [
 
 [[package]]
 name = "iota-tls"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3425,7 +3436,7 @@ dependencies = [
  "iota-sdk-types",
  "pkcs8",
  "rcgen",
- "reqwest 0.13.3",
+ "reqwest",
  "rustls",
  "rustls-webpki",
  "tokio",
@@ -3436,7 +3447,7 @@ dependencies = [
 
 [[package]]
 name = "iota-transaction-builder"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3451,7 +3462,7 @@ dependencies = [
 
 [[package]]
 name = "iota-types"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "anemo",
  "anyhow",
@@ -3579,6 +3590,15 @@ name = "itertools"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b192c782037fadd9cfa75548310488aabdbf3d2da73885b31bd0abd03351285"
+dependencies = [
+ "either",
+]
+
+[[package]]
+name = "itertools"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
 dependencies = [
  "either",
 ]
@@ -3890,7 +3910,7 @@ version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 dependencies = [
- "spin",
+ "spin 0.9.8",
 ]
 
 [[package]]
@@ -3916,9 +3936,9 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 
 [[package]]
 name = "libc"
-version = "0.2.185"
+version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52ff2c0fe9bc6cb6b14a0592c2ff4fa9ceb83eea9db979b0487cd054946a2b8f"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libm"
@@ -4050,12 +4070,12 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "md-5"
-version = "0.10.6"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
 dependencies = [
  "cfg-if",
- "digest 0.10.7",
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -4569,6 +4589,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.31.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+dependencies = [
+ "bitflags 2.11.1",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "no-std-compat"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4788,14 +4820,15 @@ dependencies = [
 
 [[package]]
 name = "object_store"
-version = "0.13.2"
+version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "622acbc9100d3c10e2ee15804b0caa40e55c933d5aa53814cd520805b7958a49"
+checksum = "f1796bc93603f78c5760a69f2d58badc9618d22adade0a95385bb2adbae4eb94"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chrono",
+ "crc-fast",
  "form_urlencoded",
  "futures-channel",
  "futures-core",
@@ -4805,13 +4838,14 @@ dependencies = [
  "httparse",
  "humantime",
  "hyper",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "md-5",
+ "nix",
  "parking_lot",
  "percent-encoding",
  "quick-xml",
  "rand 0.10.3",
- "reqwest 0.12.28",
+ "reqwest",
  "ring",
  "rustls-pki-types",
  "serde",
@@ -4824,6 +4858,7 @@ dependencies = [
  "walkdir",
  "wasm-bindgen-futures",
  "web-time",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5353,7 +5388,7 @@ dependencies = [
 
 [[package]]
 name = "prometheus-closure-metric"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "anyhow",
  "prometheus-filtered",
@@ -5361,7 +5396,7 @@ dependencies = [
 
 [[package]]
 name = "prometheus-filtered"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "prometheus",
  "serde",
@@ -5483,9 +5518,9 @@ checksum = "a1d01941d82fa2ab50be1e79e6714289dd7cde78eba4c074bc5a4374f650dfe0"
 
 [[package]]
 name = "quick-xml"
-version = "0.39.2"
+version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "958f21e8e7ceb5a1aa7fa87fab28e7c75976e0bfe7e23ff069e0a260f894067d"
+checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
 dependencies = [
  "memchr",
  "serde",
@@ -5757,7 +5792,7 @@ dependencies = [
  "libm",
  "lru 0.7.8",
  "smallvec",
- "spin",
+ "spin 0.9.8",
 ]
 
 [[package]]
@@ -5811,48 +5846,6 @@ checksum = "dc897dd8d9e8bd1ed8cdad82b5966c3e0ecae09fb1907d58efaa013543185d0a"
 
 [[package]]
 name = "reqwest"
-version = "0.12.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "futures-core",
- "futures-util",
- "h2",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-rustls",
- "hyper-util",
- "js-sys",
- "log",
- "percent-encoding",
- "pin-project-lite",
- "quinn",
- "rustls",
- "rustls-native-certs",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sync_wrapper",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tower 0.5.3",
- "tower-http 0.6.8",
- "tower-service",
- "url",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wasm-streams",
- "web-sys",
-]
-
-[[package]]
-name = "reqwest"
 version = "0.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62e0021ea2c22aed41653bc7e1419abb2c97e038ff2c33d0e1309e49a97deec0"
@@ -5861,6 +5854,7 @@ dependencies = [
  "bytes",
  "encoding_rs",
  "futures-core",
+ "futures-util",
  "h2",
  "http",
  "http-body",
@@ -5882,12 +5876,14 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower 0.5.3",
  "tower-http 0.6.8",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams",
  "web-sys",
 ]
 
@@ -6640,6 +6636,12 @@ name = "spin"
 version = "0.9.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6980e8d7511241f8acf4aebddbb1ff938df5eebe98691418c4468d0b72a96a67"
+
+[[package]]
+name = "spin"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
 
 [[package]]
 name = "spinning_top"
@@ -7423,7 +7425,7 @@ dependencies = [
 
 [[package]]
 name = "typed-store-error"
-version = "1.37.0-alpha"
+version = "1.38.0-alpha"
 dependencies = [
  "serde",
  "thiserror 1.0.69",
@@ -7770,9 +7772,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-streams"
-version = "0.4.2"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15053d8d85c7eccdbefef60f06769760a563c7f0a9d6902a13d35c7800b0ad65"
+checksum = "9d1ec4f6517c9e11ae630e200b2b65d193279042e28edd4a2cda233e46670bbb"
 dependencies = [
  "futures-util",
  "js-sys",
