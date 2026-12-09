@@ -23,6 +23,7 @@
 use iota_protocol_config::{PerObjectCongestionControlMode, ProtocolConfig};
 use iota_sdk_types::{ExecutionError, ExecutionStatus, GasCostSummary, Owner, TransactionEffects};
 use iota_types::{
+    account_abstraction::authenticator_function::derive_authenticator_function_ref_v1_dynamic_field_id,
     attestation::{Attestation, AttestationRecord, AttestationVerdict},
     crypto::{AccountPrivateKey, get_key_pair},
     effects::TransactionEffectsAPI,
@@ -329,6 +330,54 @@ async fn honest_attestation_of_a_rotated_authenticator_is_recorded_valid_and_cha
     // carries, so the live authentication run fails and triggers the re-run.
     env.rotate_authenticator_function(AA_AUTHENTICATE_ED25519_VIA_SIGNING_DIGEST)
         .await;
+
+    let effects = env.submit(tx, Some(attestation)).await;
+
+    assert_move_authentication_error(&effects);
+    assert_record(&env, &effects, AttestationVerdict::Valid);
+    assert_charged(&effects);
+}
+
+/// The account can be at a higher version than its authenticator function
+/// reference when the attestor dry-runs, after a transaction that changed the
+/// account and not the reference. A rotation after the dry run writes the
+/// reference above the recorded account version, so the re-run, which reads
+/// the reference at or below that version, still resolves the previous
+/// authenticator: the attestation is honest, and the account pays.
+#[tokio::test]
+async fn honest_attestation_of_rotated_authenticator_older_than_its_account_is_recorded_valid() {
+    let _guard = attestation_config(None);
+
+    let mut env = AbstractAccountTestEnv::new().await;
+    let field_id =
+        derive_authenticator_function_ref_v1_dynamic_field_id(env.account_ref().object_id).unwrap();
+
+    // Write another dynamic field of the account: the account moves to a new
+    // version, and its authenticator function reference is not written.
+    let tx = env.account_transaction();
+    let effects = env.submit(tx, None).await;
+    assert!(
+        effects.status().is_success(),
+        "changing the account must succeed, got {:?}",
+        effects.status()
+    );
+
+    let tx = env.account_transaction();
+    let attestation = env.attest(&tx);
+    let attested_version = env.account_ref().version();
+    assert!(
+        env.object(&field_id).version() < attested_version,
+        "the account must be at a higher version than its authenticator function reference"
+    );
+
+    // Rotate to an authenticator that rejects the signature the transaction
+    // carries, so the live authentication run fails and triggers the re-run.
+    env.rotate_authenticator_function(AA_AUTHENTICATE_ED25519_VIA_SIGNING_DIGEST)
+        .await;
+    assert!(
+        env.object(&field_id).version() > attested_version,
+        "the rotation must write the reference above the attested account version"
+    );
 
     let effects = env.submit(tx, Some(attestation)).await;
 
