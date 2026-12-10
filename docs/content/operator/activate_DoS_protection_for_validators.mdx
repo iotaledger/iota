@@ -21,10 +21,7 @@ Set `dry-run: false` to make the node block the clients that breach a policy, fo
 
 ## TrafficController Overview
 
-The TrafficController monitors incoming requests to your validator node and can block IP addresses that exceed certain thresholds. It can operate in two modes:
-
-1. **Non-proxy mode** - For validators that receive traffic directly from clients.
-2. **Proxy mode** - For validators behind load balancers or proxies.
+The TrafficController monitors incoming requests to your validator node and can block IP addresses that exceed certain thresholds. The client of a request is the address of the connection. When a proxy, a load balancer or a service sends the request for its own users, list it as a forwarder (see [Trusted Forwarders](#trusted-forwarders)): the node then reads the client from a header that the forwarder writes.
 
 ## Configuration Parameters
 
@@ -38,11 +35,8 @@ This structure defines the traffic control policies:
 # The following parameters are defined in the PolicyConfig struct, which controls
 # how the TrafficController identifies clients and applies rate limiting policies.
 # The struct provides configuration for both direct client connections and proxied
-# connections through load balancers.
+# connections through fullnodes.
 policy-config:
-  # How to identify client IPs (socket-addr or x-forwarded-for)
-  client-id-source: socket-addr  # or x-forwarded-for: <hops>, where hops is the number of proxy hops
-  
   # Which clients to serve without limits, which to refuse, and what to do with
   # every other client. See "Access Rules" below. Omit the field to rate limit
   # every client.
@@ -52,8 +46,12 @@ policy-config:
         network: "203.0.113.7"
       - action: deny  # Refused
         network: "192.0.2.0/24"
-    default: limit  # or deny: refuse every client that no allow rule names, except listed forwarders and the users they name
-    forwarders: ["10.0.0.5"]  # Fullnode only, a validator does not start with it: services that name their users in x-iota-client-ip
+    default: limit  # or deny: refuse every client that no allow rule names, also the users that a forwarder names and the requests of a forwarder that name no user
+    forwarders:  # Proxies and services that name the client of a request in a header, see "Trusted Forwarders"
+      - network: "10.0.0.5"  # The address or the network from which the forwarder connects
+        header:  # May be left out: then x-forwarded-for
+          name: x-forwarded-for  # The header in which the forwarder names the client
+    max-hops: 1  # The most listed forwarders that the node passes, counting the one that connects
   
   # How long to block direct client IPs (in seconds)
   connection-blocklist-ttl-sec: 60
@@ -122,7 +120,7 @@ The node compares rules in their canonical form, so `10.0.0.1`, `10.0.0.1/32` an
 
 A rule that several earlier rules hold only together, such as a `/24` after its two `/25` halves, is not an error.
 
-An unknown key inside `access-rules` makes the node refuse to start, because a misspelled `rules` would drop every rule. A key that `policy-config` does not know elsewhere has no effect.
+An unknown key inside `access-rules` loads and has no effect, as in the rest of `policy-config`. Check the spelling: a misspelled `rules` leaves the node with no rules. A forwarder entry and its `header` still refuse an unknown key.
 
 A deny rule refuses the request in the node only. The spam and error policies then no longer count the client, so the node logs no `client_blocked` line for it, and a host firewall that acts on these lines no longer bans it. To keep an attacking address or network out at the host, add it to the host firewall.
 
@@ -130,7 +128,7 @@ In dry run mode the node serves the requests that a deny rule, the blocklist or 
 
 The policies count an IPv6 client by the first `ipv6-prefix-len` bits of its address, but the rules match its full address. A client can thus avoid a deny rule longer than `ipv6-prefix-len`: it moves to another address in its own prefix. The node logs a warning at startup for such a rule.
 
-With `client-id-source: x-forwarded-for` the rules match the client that the header names. An allow rule then holds only if clients can reach the node through your proxy alone. A client that reaches the node port directly writes the whole header, and can name an allowed address. The node logs a warning at startup for allow rules with `x-forwarded-for`. It also logs a warning for `default: deny` with `x-forwarded-for`. Under that setting the node refuses every request without the header, because no allow rule can match it. On a validator these are all the requests of the other nodes.
+The rules match the client of the request: the address of the connection, or the user that a listed forwarder names (see [Trusted Forwarders](#trusted-forwarders)). The node reads a header only from a listed forwarder, so a client that reaches the node port directly cannot name another client.
 
 The `allow-list` field is no longer accepted. A node whose configuration sets it to a list refuses to start. Use rules with the action `allow` and `default: deny` instead:
 
@@ -164,7 +162,7 @@ Both values must be above 0, and `burst-gas` must be at least the computation li
 
 A simulation reserves the computation limit of one transaction when it starts. So `burst-gas` divided by that limit is the number of simulations that one client can run at the same time, however little each one uses: four with the example values. Size `burst-gas` for that number too, not only for the gas rate. All clients behind one IP share this number, such as many users behind one NAT, or the users of a GraphQL server or an indexer.
 
-The policies count an IPv6 client by its `ipv6-prefix-len` prefix, and so does the gas limit: the addresses of one prefix share one balance. Clients whose IP the node cannot resolve have no gas limit, as the policies do not count them either. Clients that an allow rule serves have no gas limit. A GraphQL server or an indexer simulates through the fullnode's gRPC API, so all of its users share the balance of its IP, unless the fullnode lists it as a forwarder (see "Trusted Forwarders" below). Do not give either one an allow rule: simulation through a service that the fullnode does not list would then have no limit. For a listed forwarder, an allow rule frees the requests that it sends for itself from every limit, and, while the service names no users, the requests of all its users. It gives the users that the forwarder names nothing: they are limited under either default action. In dry run mode the node serves a simulation over the limit, and counts it in `traffic_control_num_dry_run_simulation_gas_refusals`.
+The policies count an IPv6 client by its `ipv6-prefix-len` prefix, and so does the gas limit: the addresses of one prefix share one balance. Clients whose IP the node cannot resolve have no gas limit, as the policies do not count them either. Clients that an allow rule serves have no gas limit. A GraphQL server or an indexer simulates through the fullnode's gRPC API, so all of its users share the balance of its IP, unless the fullnode lists it as a forwarder (see "Trusted Forwarders" below). Do not give either one an allow rule: simulation through a service that the fullnode does not list would then have no limit. For a listed forwarder, a request with no usable header has no client, so it has no gas limit. The users that the forwarder names are limited as direct clients. In dry run mode the node serves a simulation over the limit, and counts it in `traffic_control_num_dry_run_simulation_gas_refusals`.
 
 The admin API changes the values at runtime. It can turn the limit on for a node whose `policy-config` has no `simulation-gas-limit`, given both values, but it cannot turn the limit off. It refuses a `burst-gas` below the computation limit of one transaction in force. On a validator it refuses both values:
 
@@ -176,61 +174,103 @@ The change lasts until the node restarts. The balances are kept, and cut to a lo
 
 ## Trusted Forwarders
 
-A GraphQL server and an indexer call the gRPC API of a fullnode for their users: for dry runs, dev inspects, view calls, the execution of transactions, and the question whether the fullnode indexed a transaction. For each of these calls they name the user in the `x-iota-client-ip` header. List them in `access-rules.forwarders` of the fullnode, so that the fullnode treats each user as its own client:
+A forwarder is a service or a proxy that sends requests to a node for its own users, and names each user in a request header. Some operators call it a trusted proxy. List only the proxies and services that you run, or that you trust as much as your own proxy. A listed address can name any user, also one that an allow rule serves, and it can send requests with no header, which the node serves with no limit under `default: limit`. A partner's service stays unlisted: the node then limits it as one client, or serves it with no limit when you give it an allow rule. Two kinds of forwarder exist:
+
+- A GraphQL server and an indexer call the gRPC API of a fullnode for their users: for dry runs, dev inspects, view calls, the execution of transactions, and the question whether the fullnode indexed a transaction. They name the user in the `x-forwarded-for` header.
+- A proxy or a load balancer in front of a validator or a fullnode appends the address of the client to `x-forwarded-for`.
+
+List each forwarder in `access-rules.forwarders` of the node that it calls, so that the node treats each user as its own client:
 
 ```yaml
 policy-config:
   access-rules:
-    forwarders: ["10.0.0.5", "10.0.1.0/24"]
+    forwarders:
+      - network: "10.0.0.5"  # An IP address or a CIDR network
+      - network: "10.0.1.0/24"
+        header:
+          name: x-forwarded-for  # Default
+    max-hops: 1  # Default 1: the most listed forwarders that the node passes, counting the one that connects
 ```
 
-A forwarder in the list gets two things: the fullnode reads the user from the header of its requests, and the default action does not apply to it or to the users that it names. Otherwise its own requests are those of a client like any other. So you can list a service before it names its users. Until it does, its users share its limits, including one gas balance. Under either default action, a listed service and the users that it names are limited: the default action `deny` refuses only the direct clients that are not listed forwarders.
+- `network` is required: the address or the network from which the forwarder connects, as the node sees it. The node reads a header only from a request that comes from a listed address.
+- `header` may be left out. It holds the `name` of the header, `x-forwarded-for` by default. A later version may name another source in place of `header`.
+- The node reads the header from all its fields in order, splits the value at the commas, and starts at the last entry. A proxy appends the address of its client, so the last entry is the address that the proxy wrote, and the entries before it are what the client sent.
+- `max-hops` is the most listed forwarders that the node passes to find the client, counting the forwarder that connects. It is 1 by default, so the node passes only the forwarder that connects. A service that calls the node through the proxy of the node needs `max-hops: 2`. It must be at least 1, and it changes with the configuration only, as the forwarders do. `GET /traffic-control/access-rules` leaves it out while it is 1; `iota-tool admin traffic-control access-rules list` always prints it.
+- A header name that is not valid, or that ends in `-bin`, or that is `forwarded` (the format of RFC 7239, from which the node cannot take a client), and two forwarders that share an address make the node refuse to start. A key that the entry does not know, such as `hop`, has no effect: a misspelled `name` gives `x-forwarded-for`.
 
-- **A request that the forwarder sends for itself** has no header. The fullnode decides it with the access rules and then the blocklist. When neither decides, the fullnode serves it and limits it, also under `default: deny`. The policies count it, and the simulation gas limit applies to it. An allow rule for the forwarder frees these requests from every limit; while the service names no users, that holds for every user too.
-- **Block lines**: the node logs no `client_blocked` line for a block of a client that holds a listed forwarder: the forwarder itself, the IPv6 prefix of the forwarder, or an address in a listed forwarder network. This holds for a breach in the own requests of the forwarder, for a breach of another address in its IPv6 prefix, and when dry run goes off. A host firewall that acts on the line would otherwise ban the forwarder, and with it all its users. The node still keeps the block, and the block refuses the own requests of the forwarder while it holds. An unblock still logs the `client_unblocked` line, as every unblock does. A firewall may still ban the address of a service from before you listed it: after you list a service, unblock its address once.
-- **A request whose header names no usable user**: the header is there more than once, or its value is not one IP address, or it names an address that the fullnode does not take as a user (see below). The fullnode takes the request as the forwarder's own, as a request with no header, also under dry run. So all such requests of a service share its limits. `traffic_control_forwarder_requests_naming_no_user` counts these requests.
-- **A request that names a user**: a deny rule that decides for the forwarder refuses it. An allow rule that decides for the forwarder does not. A block that the spam or error policy gives the forwarder for its own requests refuses only those, not the requests that name a user. Otherwise the request is the user's. The access rules, the blocklist, the spam and error policies and the simulation gas limit apply to the user as to a direct client. The default action does not: a user that no rule decides for is limited, also under `default: deny`. An allow rule of the forwarder gives its users nothing. `traffic_control_forwarded_requests` counts these requests.
-- Under dry run the fullnode counts a refusal once, and serves the request.
-- To stop a forwarder while the node runs, add a deny rule for it. A deny rule for a wider network, such as `10.0.0.0/8`, also stops it, unless an allow rule for the forwarder decides. The same network cannot have both actions, so a forwarder with an allow rule is stopped in two steps: remove the allow rule, then add a deny rule. The list of forwarders changes only with the configuration.
+How the node decides a request:
+
+1. The node looks up the address of the connection in the list. When no forwarder matches, the client is that address, and the node ignores every header. This holds for a request from a client that is not listed, whatever it writes.
+2. When a forwarder matches, the node reads its header as above and takes the last entry. Only the entry of the forwarder that connects gives the header name.
+3. When the address of the entry is not a listed forwarder, it is the client. An address with a port, such as `198.51.100.7:8080`, names the address.
+4. When the address is a listed forwarder and an entry is left of it, the node takes that entry and decides again from step 3. This is how the node passes a proxy and then a service. When the walk would pass more than `max-hops` listed forwarders, the request has no client.
+5. When the address is a listed forwarder and no entry is left of it, the forwarder that wrote the entry is the client if it names itself. This is how a forwarder sends its own requests under `default: deny`: it names its own address, and that address needs an allow rule. If it names another listed forwarder, the request has no client.
+6. The request has no client when the header is missing, when the entries end at another listed forwarder, when an entry is not an IP address, when it is an unspecified address (`0.0.0.0` or `::`), when a forwarder that does not connect over loopback names a loopback address, when a listed forwarder of the chain reads another header than the one that the node reads (the header and the settings of an inner forwarder apply only when it connects directly), and when the walk would pass more than `max-hops` forwarders. The same holds for the IPv4-mapped form of each address.
+7. When the entry that the node selects is not valid UTF-8, the node refuses the request with `INVALID_ARGUMENT` (gRPC), `-32600` (JSON-RPC) or `INVALID_ARGUMENT` (validator), also under dry run. The text that the client gets is `The <header name> entry this node selects is not valid UTF-8.` The node log names the forwarder.
+
+A loopback address from a remote forwarder has no client for these reasons: for the node, `127.0.0.1` is its own host, so the users of the forwarder's host would share one key, one limit, its blocks and its allow rules with the clients of the node on that host. An allow rule of the node for `127.0.0.1` would then reach anyone that the remote forwarder names so. The usual mistake, a service behind its own TLS proxy that names every user `127.0.0.1`, would put all users in one limit and break the service, while no client only turns the protection off.
+
+A service that reaches the node through the proxy of the node:
+
+```text
+client -> service (10.0.0.6) -> nginx (10.0.0.5) -> node
+```
+
+The service writes `x-forwarded-for: <user>`, and nginx appends the address of the service: `<user>, 10.0.0.6`. List both, and let the node pass two forwarders:
+
+```yaml
+policy-config:
+  access-rules:
+    max-hops: 2  # nginx and the service
+    forwarders:
+      - network: "10.0.0.5"  # nginx: its last entry is 10.0.0.6
+      - network: "10.0.0.6"  # the service: the node takes the entry to the left of it, <user>
+```
+
+List every proxy that appends to the header, and the services behind them, and set `max-hops` to the most forwarders that a request passes. A `max-hops` above 1 is safe only when the listed proxy accepts connections only from the proxy or the service before it. A client that reaches the listed proxy directly can write entries in front of its own: with `max-hops: 2`, a client that writes the address of a listed service as its entry gets no advantage, since the proxy appends the address of the client after it, but a service that is listed and that a client can reach directly can name any user. If the service and the proxy connect from one address, the node passes the proxy once more at the entry of the service, so `max-hops: 2` is needed and the service is the proxy for the node: connect the service from another address, or directly to the node.
+
+The access rules, the blocklist, the policies, the simulation gas limit and the default action decide for the client as for a direct client. In detail:
+
+- **A request that names a client**: a deny rule that decides for any forwarder of the chain refuses it. An allow rule that decides for a forwarder does not. A block that a policy gave the key of a forwarder refuses nothing for the requests that name another client, since the node charges a forwarder only when it names itself. Otherwise the request is the client's: the node charges the client, and the client can get a block with a `client_blocked` line, as any client. `traffic_control_forwarded_requests` counts these requests, with the label `forwarder`: the forwarder that named the client, which is the last forwarder of the chain.
+- **A request with no client** matches no rule and no block, so the default action decides it. With `default: limit` the node serves it with no limit: no spam or error policy, no simulation gas limit, no response limit and no read charge. With `default: deny` the node refuses it, and no allow rule can serve it. A deny rule that decides for a forwarder of the chain still refuses it. `traffic_control_unresolved_client_requests` and `traffic_control_forwarder_requests_naming_no_user` count these requests, the latter with the labels `forwarder` (the last forwarder of the chain, which names the entry that broke) and `reason`: `no_header`, `too_few_entries`, `not_an_address`, `not_a_user`, `too_many_forwarders` or `other_header`. The node logs a warning for each forwarder and reason for such a request, at most one line a minute: the first line, and then a line with the number of requests that it did not log. This includes the request with no header. The own calls of a service, such as the checkpoint reads of the indexer, carry no header, so a listed indexer writer causes one line a minute.
+- **Under `default: deny`** the node refuses each client that no allow rule names, and each request with no client. A deny setup that serves only some users needs an allow rule for each of them. A fullnode that serves the users of a service under `default: deny` therefore needs an allow rule for each user. To serve only your own services with a limit for each user, keep `default: limit`, list the services, and close the port of the node to everyone else in the firewall. A listed load balancer that checks health over gRPC `GetHealth` sends no header: such a check has no client and the node refuses it under `default: deny`. Check health over HTTP `/health`, which traffic control does not cover.
+- **A forwarder that only forwards** has no client of its own. To serve its users with no limit under `default: deny`, give allow rules to `0.0.0.0/0` and `::/0`. A default action `allow` is not available.
+- **Block lines**: a block of a client that holds a listed forwarder logs no `client_blocked` line, since a firewall that acts on it would ban the forwarder and with it all its users. This holds for a forwarder that names itself, for another address in the IPv6 prefix of the forwarder, and when dry run goes off. The block refuses none of the requests in which the forwarder names another client or none. An unblock still logs the `client_unblocked` line, as every unblock does. A firewall may still ban the address of a service from before you listed it: after you list a service, unblock its address once.
+- Under dry run the node counts a refusal once, and serves the request.
+- **To stop a forwarder while the node runs**, add a deny rule for it. The deny rule refuses all its requests, also those with no usable header, and the requests of other forwarders whose chain holds it. A deny rule for a wider network, such as `10.0.0.0/8`, also stops it, unless an allow rule for the forwarder comes before it. The same network cannot have both actions, so a forwarder with an allow rule is stopped in two steps: remove the allow rule, then add a deny rule. An allow rule for a forwarder keeps a wider deny rule from stopping it, and serves its own requests that name itself. The list of forwarders changes only with the configuration. The answer to a deny rule that holds a listed forwarder says so.
 - The users that a forwarder names count against `client-threshold` of the policies, as direct clients do. `proxied-client-threshold` and `proxy-blocklist-ttl-sec` have no effect on them.
-- Before you set a simulation gas limit, make sure that each listed service names its users. Until it does, all its users share one gas balance.
+- Before you set a simulation gas limit, make sure that each listed service names its users. A request with no header has no gas limit.
+- At startup the node logs a warning when the default action is `deny` and forwarders are listed.
 
 The list:
 
 - A forwarder is an IP address or a CIDR network, written like an access rule.
-- The node does not start with a forwarder of prefix length 0: `0.0.0.0/0`, `::/0`, or `::ffff:0:0/96`, which reads as `0.0.0.0/0`. It matches every client, so every client could name any user.
+- The node does not start with a forwarder of prefix length 0: `0.0.0.0/0`, `::/0`, or `::ffff:0.0.0.0/96`, which reads as `0.0.0.0/0`. It matches every client, so every client could name any user.
 - The node does not start with a forwarder whose host bits are set, such as `10.0.0.5/24`. Write `10.0.0.0/24` for the network, or `10.0.0.5` for the address.
-- List only the addresses of the services themselves. Do not list a proxy, a load balancer, a NAT address that other hosts share, or a wide network that other clients also pass through. Each of those clients could then name any user in the header, also one that an allow rule serves.
-- The fullnode does not take an address that the list holds as a user. So a user inside a listed network counts as a forwarder, and the requests that name it are the forwarder's own.
+- List the addresses of a service, or a network that holds only your hosts. Do not list a `/64` for a service only because the policies count a `/64` as one client: every host in a listed network can name any user, also one that an allow rule serves, and also through your public proxy. A proxy with no fixed address needs its whole network in the list. That is still safer than trusting every host that reaches the node port.
+- Do not list a private address that a remote listed forwarder can see for another host, such as the address of a host on a network behind a NAT or a VPN: that host could then name any user.
+- List a proxy only for a header that the proxy itself writes, such as `x-forwarded-for`, which it appends to. A header that the proxy passes on from its clients, such as `x-iota-client-ip` through nginx, lets each client name any user. List only the proxy that connects to the node, and the services that call through it. `max-hops` counts the whole chain.
+- A user inside a listed network counts as a forwarder, and the node walks past it to the entry to its left. So every host of a listed network can name any user.
 - For a service that connects over IPv6, list its IPv6 prefix of `ipv6-prefix-len` bits, as the policies count the prefix as one client. List its IPv4 address too when it can also connect over IPv4.
-- For a service on the host of the fullnode, list both `127.0.0.1` and `::1`. A loopback address that a remote service names is taken as the service's own request, so all such requests share the limits of the service.
-- List the address from which the service connects, as the fullnode sees it. A service in a container reaches the fullnode over the network of its container runtime, as in the Docker Compose setup of this repository. The fullnode then sees the address of the container on that network, not a loopback address.
-- Validators do not apply `forwarders`, so a validator does not start with `forwarders` set.
-
-The header:
-
-- The fullnode does not take an address that the forwarders list matches, or an unspecified address (`0.0.0.0` or `::`), as a user. Nor does it take a loopback address, such as `127.0.0.1` or `::1`, from a forwarder that does not connect over loopback itself: a remote service has no user on the loopback of the fullnode. This holds also for the IPv4-mapped IPv6 form of each address. A forwarder that connects over loopback may name a loopback address.
-- When a forwarder sends the header, but the header names no one IP address or names such an address, the fullnode takes the request as the forwarder's own and logs a warning that shows the header, on every such request. A request with no header logs nothing.
-- The fullnode ignores the header from every other client. `traffic_control_client_ip_header_requests_from_non_forwarders` counts these requests. A count above zero can mean that a service names its users, but the fullnode does not list it. The fullnode logs nothing for these requests, since any client can send the header.
-- The fullnode trusts the header by the IP address of the forwarder alone. With `client-id-source: socket-addr`, the forwarder must connect to the fullnode directly, or through a proxy that keeps the address of the forwarder.
-- With `client-id-source: x-forwarded-for`, the forwarders match the client that the `x-forwarded-for` header names, and the node logs a warning at startup. The forwarder must then reach the fullnode through the proxy. A client that reaches the node port directly writes the whole header, so it can name a forwarder, and then name any user, also one that an allow rule serves.
+- For a service on the host of the node, list both `127.0.0.1` and `::1`. A loopback address that a remote service names has no client.
+- List the address from which the service connects, as the node sees it. A service in a container reaches the node over the network of its container runtime, as in the Docker Compose setup of this repository. The node then sees the address of the container on that network, not a loopback address.
+- A validator applies `forwarders` too. A validator behind a load balancer lists the load balancer, as [Behind a Proxy](#behind-a-proxy) explains. A node that is not listed is a client by the address of its connection.
 
 GraphQL and the indexer:
 
-- They name the address that connects to them. They send it to the fullnode they call, whether or not that fullnode lists them.
-- The indexer runs as two processes. The writer reads checkpoints and names no users. Under `default: limit` it needs no entry in the list. Under `default: deny` the fullnode refuses it, unless the list holds it or an allow rule names it. The JSON-RPC reader (`iota-indexer json-rpc-service`) names its users, and can run as several instances. List the address of each reader instance. It can differ from the address of the writer.
-- A proxy or a load balancer in front of GraphQL or the indexer is not supported together with traffic control. The service then names the proxy, not the user, so all users behind the proxy share one client: the proxy, or the service itself when the fullnode does not take the address of the proxy as a user.
+- They name the address that connects to them, in the `x-forwarded-for` header. They send it to the fullnode they call, whether or not that fullnode lists them. The default forwarder entry fits them. Upgrade GraphQL and the indexer before the fullnode lists them: the versions before send no header, so every call has no client.
+- The indexer runs as two processes. The writer reads checkpoints and names no users. Under `default: limit` the fullnode serves its calls with no limit when it is listed, and as a direct client when it is not listed. Under `default: deny` the fullnode refuses a listed writer, since its calls have no client, so the writer needs an address of its own that the list does not hold, and an allow rule. The JSON-RPC reader (`iota-indexer json-rpc-service`) names its users, and can run as several instances. List the address of each reader instance. It can differ from the address of the writer.
+- A proxy or a load balancer in front of GraphQL or the indexer, for TLS, makes the service name the address that connects to it, so it does not name the user. Two outcomes are real. When the proxy runs on the host of the service, the service names `127.0.0.1`. A remote service that names a loopback address has no client: the fullnode serves the call with no limit under `default: limit` and refuses it under `default: deny`. When the proxy runs on another host, the service names the proxy, so all users behind it share one limit, and one breach refuses all of them. Neither gives a limit for each user.
 - When the fullnode refuses a call of the indexer (`RESOURCE_EXHAUSTED`), the indexer answers with the `ServerIsBusy` error code (-32009) and the message of the fullnode. This holds for every call of the indexer to the fullnode. GraphQL answers a refused call with the code `TOO_MANY_REQUESTS` and the message of the fullnode.
 
-`iota-tool admin traffic-control access-rules list` and `GET /traffic-control/access-rules` show the forwarders. They are set in the configuration only.
+`iota-tool admin traffic-control access-rules list` and `GET /traffic-control/access-rules` show the forwarders with the values in force, such as `10.0.0.5/32 (x-forwarded-for)`. A `header` with the default values is left out of the JSON, of the saved configuration and of the answers. They are set in the configuration only.
 
-## Non-Proxy Mode Configuration
+## Direct Configuration
 
 If your validator node receives traffic directly from clients (no proxy or load balancer in front), use this configuration:
 
 ```yaml
 policy-config:
-  client-id-source: socket-addr
   connection-blocklist-ttl-sec: 60
   proxy-blocklist-ttl-sec: 0
   spam-policy-type:
@@ -243,90 +283,98 @@ policy-config:
   dry-run: false  # Set to true initially to monitor without blocking
 ```
 
-## Proxy Mode Configuration
+## Behind a Proxy
 
-If your validator is behind a load balancer or proxy, use this configuration:
+If your node, a validator or a fullnode, is behind a load balancer or proxy, list the proxy as a forwarder. With one proxy, the default `max-hops: 1` fits. With several proxies that append to `x-forwarded-for`, list each of them and set `max-hops` to their number:
 
 ```yaml
 policy-config:
-  # Configure with the number of proxy hops between client and node
-  # For example, if you have one proxy: client -> proxy -> node, use 1
-  client-id-source:
-    x-forwarded-for: 1  # Adjust based on your infrastructure
-  
+  access-rules:
+    forwarders:
+      - network: "10.0.0.5"  # The address or the network from which the proxy connects to the node
   connection-blocklist-ttl-sec: 60
-  proxy-blocklist-ttl-sec: 60
   spam-policy-type:
     freq-threshold:
-      client-threshold: 1000  # Higher threshold for proxies that aggregate traffic
-      proxied-client-threshold: 10  # Threshold for individual clients behind proxies
+      client-threshold: 100  # Sustained tallies per second of each user that the proxy names
       burst-secs: 30
   error-policy-type: NoOp
   spam-sample-rate: 0.2
   dry-run: false
 ```
 
-The node reads the entry your proxy appended, so a client cannot hide itself by putting unreadable bytes in the part of the header it sent. A proxy writes only addresses, so the node refuses a request whose selected entry is not valid UTF-8, whatever the policy. It likewise refuses a request whose connection has no peer address. The node still ends up with no client when the header is absent, when the entry it selects is not an address, or when the header holds fewer entries than the configured hop count. With `default: limit` such a request is served and charged to no client, which means it is not rate limited. With `default: deny` it is refused, because it matches no allow rule.
+The node counts each user that the proxy names as a direct client, so `client-threshold` is the limit of one user. `proxied-client-threshold` and `proxy-blocklist-ttl-sec` apply to clients that a fullnode reports to a validator. They have no effect on the users that a proxy names.
 
-The `traffic_control_unresolved_client_requests` metric counts these requests. It sits at zero only when every request reaches the node through the proxy. Read it as a change from its usual level. A rise above that level means that requests reach the node on another path, or that the configured hop count does not match the number of proxies.
+A node that had `client-id-source: x-forwarded-for: <N>` stops at start with an error that shows one entry for each proxy and `max-hops: N`. Fill in the addresses of the proxies. The node no longer trusts the header from every connection: it reads the header only from the listed address, so a client that reaches the node port directly cannot name another client, and allow rules and `default: deny` hold without a warning. List the narrowest network from which the proxy connects to the node. A proxy with no fixed address, such as a pool of load balancers, needs its whole network in the list.
 
-With `default: deny`, other nodes that send requests to a validator need allow rules like any client. The two modes behave differently. With `client-id-source: socket-addr` the node matches the address of the connection, so allow rules for the other nodes admit them, at the cost of rules that have to change with the committee. With `x-forwarded-for` the node matches the address in the header, so an allow rule admits only requests that come through the proxy. A request without the header matches no rule and the default action refuses it. Prefer to leave `default: deny` off a validator.
+Callers that reached the node directly changed. In the proxy mode, a request with no header had no limit, so a caller that connected to the node port directly, such as your own GraphQL server, indexer or another node, had no limit. Now each such caller is a direct client and is limited by its own address, and a breach can block it and make a host firewall ban it. List your own services as forwarders, or give them an allow rule, and check the thresholds for the nodes that reach a validator directly. Before the upgrade, a value above zero of `traffic_control_unresolved_client_requests` on the old node shows that such callers exist. Change the config and the binary in one step, and pin the image tag, since a node with the old key does not start with the new binary.
 
-### Determining the Correct Number of Hops
+### Finding the Source Address of the Proxy
 
-While `x-forwarded-for` is set to `0` the node determines no client at all. With `default: limit` that means no client is limited, and with `default: deny` it means every request is refused. Use this setting only to read the hop count off the logs, and set the correct value straight after.
-
-To determine the correct number of hops for the `x-forwarded-for` setting:
-
-1. Set `x-forwarded-for: 0` temporarily.
-2. Run the node and query any endpoint from a known IP address.
-3. Check the logs for lines containing `x-forwarded-for`.
-4. The correct value is 1 + the number of IP addresses that appear after your known IP in the header.
-
-## What if I'm Unsure of the Number of Proxies?
-
-If you're unsure about the correct number of proxies to configure, you can use the [`config-traffic-control.sh`](https://github.com/iotaledger/iota/blob/develop/setups/validator/config-traffic-control.sh) script included in the IOTA codebase. This script analyzes your node logs to determine the correct configuration.
-
-Follow these steps:
-
-1. Configure `x-forwarded-for` in the policy config to `0`, which is a special case setting that allows the node to provide logging details of the `x-forwarded-for` header contents:
-
-```yaml
-policy-config:
-  client-id-source:
-    x-forwarded-for: 0
-```
-
-2. Restart your node.
-3. Tail the node logs and pipe them into the script, providing as an additional argument an IP address of a known host that you can use to query any endpoint of your validator:
+The node needs the address from which the proxy connects, as the node sees it. While the proxy sends traffic, list the connections to the port of the node, on the host or in the container of the node:
 
 ```bash
-journalctl -fu iota-node | setups/validator/config-traffic-control.sh "YOUR_KNOWN_IP_ADDRESS"
+ss -tn state established '( sport = :8080 )'
 ```
 
-4. Using the host whose IP was provided to the script, query any endpoint of your validator. The script will collect request data and provide a recommended configuration:
+The peer addresses are the candidates. A proxy on the host of the node may not appear as `127.0.0.1` to a node in a container: with a published port, the node usually sees the address of the bridge gateway of the container network. A wrong address leaves the proxy unlisted, so all users share the limit of the proxy.
 
-```bash
-journalctl -fu iota-node | setups/validator/config-traffic-control.sh "YOUR_KNOWN_IP_ADDRESS"
-x-forwarded-for contents: YOUR_KNOWN_IP_ADDRESS
-Configuration:
-  client-id-source:
-    x-forwarded-for: 1
+### The Proxy Side
+
+The listed proxy must write the last entry of the header, on every request. Do not list a TCP (layer 4) balancer that writes no header, such as an AWS Network Load Balancer or HAProxy in `mode tcp`: the client then writes the header, and picks its own identity. A load balancer that hides the client address has no supported path.
+
+nginx appends the address of the client to the header of the client:
+
+```nginx
+location / {
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;  # HTTP and JSON-RPC
+    proxy_pass http://127.0.0.1:9000;
+}
+
+location /iota.grpc/ {
+    grpc_set_header X-Forwarded-For $proxy_add_x_forwarded_for;  # gRPC
+    grpc_pass grpc://127.0.0.1:50051;
+}
 ```
 
-5. Set the configuration as specified by the script.
-6. Restart your node to apply the new configuration.
+`$proxy_add_x_forwarded_for` is the header of the client with the address of the client appended, separated by a comma, or only the address when the client sent no header.
 
-The script automatically calculates the correct number of hops by analyzing the position of your known IP address in the `x-forwarded-for` header.
+HAProxy in `mode http` appends the address of the client as a further occurrence of the header, and the node reads all occurrences:
+
+```text
+frontend node
+    mode http
+    option forwardfor
+```
+
+Do not add `if-none` or `except` for an address that clients use: with `if-none`, HAProxy keeps a header that the client wrote. Envoy appends the address of the client only when the HTTP connection manager has `use_remote_address: true` and does not skip the append (`skip_xff_append: false`). The default of `use_remote_address` is `false`, so set it on the Envoy that connects to the node.
+
+A `max-hops` above 1 is safe only when the listed proxy accepts connections only from the proxy before it, since a client can write entries in front of its own. For a service that calls through the proxy of the node, list the service as a forwarder as well and set `max-hops: 2` (see [Trusted Forwarders](#trusted-forwarders)). When a proxy only forwards and the node should not limit its users, see the workaround under `default: deny` in the same section.
+
+nginx has a trap: a `proxy_set_header` or `grpc_set_header` directive is inherited from the previous level only if the current level defines no such directive. A location that sets any other header with the same directive drops `X-Forwarded-For` unless it repeats the line.
+
+After the setup, check that `traffic_control_forwarded_requests{forwarder="<address of the proxy>"}` grows and that `traffic_control_forwarder_requests_naming_no_user{reason="no_header"}` stays near zero.
+
+### CDN and Cloud Load Balancers
+
+A listed address can name any user, so list the addresses from which the CDN or the load balancer connects, and only those, and let the node accept connections only from them.
+
+- **Google Cloud load balancers** write `X-Forwarded-For: [SUPPLIED_VALUE,] CLIENT_IP, LOAD_BALANCER_IP`: two entries, and the address of the forwarding rule comes last. List the proxy source ranges from which the load balancer connects to your backends and the IP address of the forwarding rule, and set `max-hops: 2`. The node then passes the proxy, finds the forwarding rule IP as a listed forwarder, and takes `CLIENT_IP`.
+- **Cloudflare** passes the visitor address in `CF-Connecting-IP`, and its `X-Forwarded-For` may keep entries that a client wrote. The IP ranges of Cloudflare are shared with other customers, so a connection from them does not prove that the request passed your zone. Cloudflare recommends that you authenticate the connection from Cloudflare to your origin, for example with Authenticated Origin Pulls (mutual TLS), before you rely on these headers for rate limiting. List a Cloudflare range as a forwarder only with this protection.
+- Check the format of the header that your provider writes against the entries that the node reads, with the counters of the section above.
+
+The node reads the entry that your proxy appended, so a client cannot hide itself by putting unreadable bytes in the part of the header it sent. A proxy writes only addresses, so the node refuses a request whose selected entry is not valid UTF-8, whatever the policy. It likewise refuses a request whose connection has no peer address. The node ends up with no client when the header is absent, when the entry it selects is not an address, or when the entries end at a listed forwarder that did not write them. With `default: limit` such a request is served and charged to no client, which means it is not rate limited. With `default: deny` it is refused.
+
+The metrics `traffic_control_unresolved_client_requests` and `traffic_control_forwarder_requests_naming_no_user` (by forwarder and reason) count the requests of a listed forwarder that have no client: a header that the proxy no longer writes, `hops` that is set too high, or health checks that carry no header. They do not count traffic on another path: a request that reaches the node directly is a direct client and moves neither counter. A rise of the counters for one forwarder shows which entry broke, and a chain that `max-hops` does not allow shows as `too_many_forwarders`. If `traffic_control_forwarded_requests` for a forwarder stops growing while traffic goes on, the proxy may connect from another address than the listed one.
+
+With `default: deny`, other nodes that send requests to a validator need allow rules like any client. A node that is not listed as a forwarder is a client by the address of its connection, so an allow rule for the other nodes admits them also behind a proxy, at the cost of rules that have to change with the committee. Prefer to leave `default: deny` off a validator.
 
 ## Recommended Production Settings
 
-For production validator nodes, we recommend:
+For production nodes, we recommend:
 
 ```yaml
 policy-config:
-  # Use socket-addr for direct connections or x-forwarded-for for proxied setups
-  client-id-source: socket-addr  # Adjust based on your setup
+  # Behind a proxy, list it under access-rules.forwarders
   
   connection-blocklist-ttl-sec: 300  # Block for 5 minutes
   proxy-blocklist-ttl-sec: 300  # Block for 5 minutes
@@ -334,8 +382,8 @@ policy-config:
   spam-policy-type:
     freq-threshold:
       # Adjust these thresholds based on your expected legitimate traffic
-      client-threshold: 50  # Sustained tallies per second
-      proxied-client-threshold: 10  # Sustained tallies per second per client behind proxy
+      client-threshold: 50  # Sustained tallies per second of one client, also of a user that a forwarder names
+      proxied-client-threshold: 10  # Sustained tallies per second of a client that a fullnode reports to this validator
       burst-secs: 30
   
   # Consider enabling error policy for production
@@ -391,8 +439,7 @@ A deny rule or `default_action=deny` that you add at runtime applies to new call
 
 When the node blocks a client after a breach of the spam or error policy, it logs the line `client_blocked client=<client> reason=<spam|error> ttl_secs=<seconds>` at level `info` under the log target `iota_node::client_blocked`, outside dry run. Host firewall tools such as fail2ban and CrowdSec can act on this line. Deny rules, the default action `deny`, and blocks of clients that reach the node through a fullnode refuse requests without this line. The node logs no block line for these blocks either:
 
-- A block after a breach of a user that a trusted forwarder names. Such a user does not connect to the node, so a host firewall cannot act on its block. A breach in the own requests of that client still logs the line, unless the next item holds.
-- A block of a client that holds a listed forwarder: the forwarder itself, or an IPv6 prefix with a forwarder in it. A firewall ban would also cut off the users that the forwarder names. The block still refuses the own requests of the forwarder, and never the requests in which the forwarder names a user.
+- A block of a client that holds a listed forwarder: the forwarder itself, or an IPv6 prefix with a forwarder in it. A firewall ban would also cut off the users that the forwarder names. The block refuses none of the requests of the forwarder, and never the requests in which the forwarder names a user.
 
 An unblock (`DELETE /traffic-control/blocklist`) takes an IP address, or an IPv6 prefix as the blocklist names it, such as `2001:db8:1:2::/64`:
 
@@ -419,7 +466,7 @@ An allow rule can serve only part of an IPv6 prefix that the policies count as o
 - The node itself still serves the addresses that the allow rule decides for, since the allow rules decide before the blocklist. A firewall that acts on the block line bans the whole prefix, so it also cuts off these addresses.
 - An allow rule for part of a blocked prefix does not lift the block, nor the firewall ban. An allow rule that holds the whole prefix lifts both.
 
-Outside dry run, `default_action=deny` refuses every client that no allow rule names, except the listed forwarders and the users that they name. On a validator, the other nodes that send it requests need allow rules too. With `client-id-source: x-forwarded-for`, a request without that header matches no allow rule, as [Proxy Mode Configuration](#proxy-mode-configuration) explains.
+Outside dry run, `default_action=deny` refuses every client that no allow rule names, also each user that a forwarder names and each request of a forwarder that names no user. On a validator, the other nodes that send it requests need allow rules too.
 
 A rejected request answers `400 Bad Request` with the reason. The node also rejects a request with a query parameter that the route does not take, and the answer names that parameter. A `DELETE` of a rule or a block that does not exist answers `200 OK` and says so.
 
@@ -445,7 +492,6 @@ After enabling the `TrafficController`, monitor your node's metrics to ensure le
 - `traffic_control_unresolved_client_requests`
 - `traffic_control_forwarded_requests`
 - `traffic_control_forwarder_requests_naming_no_user`
-- `traffic_control_client_ip_header_requests_from_non_forwarders`
 - `connection_blocklist_ttl_sec`
 - `proxy_blocklist_ttl_sec`
 
@@ -457,7 +503,7 @@ Under dry run, the blocklist (`GET /traffic-control/blocklist`) lists the client
 
 If legitimate traffic is being blocked:
 
-1. Increase the `client-threshold` and `proxied-client-threshold` values.
+1. Increase the `client-threshold` value, and `proxied-client-threshold` for clients that a fullnode reports.
 2. Decrease the `connection-blocklist-ttl-sec` and `proxy-blocklist-ttl-sec` values.
 3. Increase `burst-secs` to permit larger bursts.
 
@@ -465,3 +511,5 @@ If you're still experiencing DoS attacks:
 
 1. Decrease the thresholds.
 2. Increase the blocklist TTL values.
+
+A refusal that does not end after a wait does not come from a policy block. It comes from a deny rule, from `default: deny`, or from a request of a listed forwarder that has no client. The refusal text is the same, "Too many requests". Check `traffic_control_deny_rule_requests`, `traffic_control_default_deny_requests` and `traffic_control_forwarder_requests_naming_no_user` (with `traffic_control_unresolved_client_requests`), and list the rules with `iota-tool admin traffic-control access-rules list`.
