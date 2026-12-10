@@ -838,8 +838,9 @@ impl Core {
     /// passed since our last proposal, oldest first. A quorum of blocks exists
     /// at every round below the clock round, so each block has its ancestors,
     /// and it votes for the previous round's leader block when we hold it by
-    /// now. The bounds of `skipped_rounds_to_propose` and the block rate
-    /// budget apply. Returns whether a block was proposed.
+    /// now and the leader is not excluded for equivocating. The bounds of
+    /// `skipped_rounds_to_propose` and the block rate budget apply. Returns
+    /// whether a block was proposed.
     fn propose_skipped_rounds(&mut self) -> ConsensusResult<bool> {
         let Some(last_known_proposed_round) = self.last_known_proposed_round else {
             return Ok(false);
@@ -902,6 +903,13 @@ impl Core {
         // leader-existence check, the strong-vote readiness check, and the
         // block header's strong_vote field.
         let leader_header = self.leader_header(quorum_round);
+        // Our blocks carry no strong vote for a leader excluded for
+        // equivocating, so its block is not waited for.
+        let leader_excluded_for_equivocating = self
+            .dag_state
+            .read()
+            .misbehavior_store()
+            .is_excluded_for_equivocating(self.leader(quorum_round));
 
         // If an ordinary-ready moment was recorded for an earlier clock round
         // but we never proposed in it (the round advanced first), the
@@ -921,7 +929,7 @@ impl Core {
         // (base Starfish) propose condition was satisfied. Used to observe the
         // extra wait imposed by the StarfishSpeed strong-vote condition.
         if !reason.is_forced()
-            && leader_header.is_some()
+            && (leader_header.is_some() || leader_excluded_for_equivocating)
             && self
                 .proposal_rate_limiter
                 .is_conforming(self.context.clock.timestamp_utc_ms())
@@ -934,9 +942,12 @@ impl Core {
 
         // Create a new block either because we want to "forcefully" propose a block due
         // to a leader timeout, or because we are actually ready to produce the
-        // block (leader exists and the block rate budget allows it).
+        // block (leader exists or is excluded for equivocating, and the block
+        // rate budget allows it).
         if !reason.is_forced() {
-            leader_header.as_ref()?;
+            if !leader_excluded_for_equivocating {
+                leader_header.as_ref()?;
+            }
 
             // Strong-vote readiness check 1 (bypassed on soft-timeout): 2f+1
             // strong votes at quorum_round pinned to the leader at
@@ -966,6 +977,7 @@ impl Core {
         // would itself be a strong vote for the leader at clock_round-1.
         if !reason.is_forced()
             && !strong_vote_timed_out
+            && !leader_excluded_for_equivocating
             && !strong_vote.as_ref().is_some_and(|sv| sv.is_strong_vote())
         {
             return None;
@@ -1022,9 +1034,20 @@ impl Core {
         strong_vote: Option<StrongVote>,
         reason: ReasonToCreateBlock,
     ) -> VerifiedBlock {
+        // Another thread can exclude an authority for equivocating at any time,
+        // so the ancestors and the strong vote use one snapshot: a strong vote's
+        // leader must be among the ancestors.
+        let excluded_for_equivocating = self
+            .dag_state
+            .read()
+            .misbehavior_store()
+            .authorities_excluded_for_equivocating();
+        let strong_vote =
+            strong_vote.filter(|sv| !excluded_for_equivocating.contains(sv.leader_authority));
+
         // Determine the ancestors to be included in proposal. A quorum of ancestor must
         // exist due to a threshold clock
-        let ancestors = self.ancestors_to_propose(round);
+        let ancestors = self.ancestors_to_propose(round, &excluded_for_equivocating);
 
         // Update the last included ancestor block refs
         for ancestor in &ancestors {
@@ -1591,7 +1614,11 @@ impl Core {
 
     /// Retrieves the next ancestors to propose to form a block at `clock_round`
     /// round.
-    fn ancestors_to_propose(&mut self, clock_round: Round) -> Vec<VerifiedBlockHeader> {
+    fn ancestors_to_propose(
+        &mut self,
+        clock_round: Round,
+        excluded_for_equivocating: &AuthoritySet,
+    ) -> Vec<VerifiedBlockHeader> {
         // Take the ancestors before the clock_round (excluded) for each authority.
         let all_ancestors = self
             .dag_state
@@ -1619,8 +1646,10 @@ impl Core {
 
         // Propose only ancestors of higher rounds than what has already been proposed.
         // And always include own last proposed block first among ancestors.
-        let included_ancestors = iter::once(self.last_proposed_block_header())
-            .chain(all_ancestors.into_iter().flat_map(|(ancestor, _)| {
+        let own_ancestor = self.last_proposed_block_header();
+        let candidates = all_ancestors
+            .into_iter()
+            .filter_map(|(ancestor, _)| {
                 if ancestor.author() == self.context.own_index {
                     return None;
                 }
@@ -1633,6 +1662,34 @@ impl Core {
                     }
                 }
                 Some(ancestor)
+            })
+            .collect::<Vec<_>>();
+
+        // Leave out authorities excluded for equivocating, so other validators
+        // do not fetch their other headers for the same rounds. The clock can
+        // advance on a block whose parents include such an authority, so its
+        // parent-round block is kept while the other parent-round blocks fall
+        // short of a quorum.
+        let mut kept_parent_round_stake = StakeAggregator::<QuorumThreshold>::new();
+        for ancestor in iter::once(&own_ancestor).chain(&candidates) {
+            if ancestor.round() == quorum_round
+                && !excluded_for_equivocating.contains(ancestor.author())
+            {
+                kept_parent_round_stake.add(ancestor.author(), &self.context.committee);
+            }
+        }
+        let included_ancestors = iter::once(own_ancestor)
+            .chain(candidates.into_iter().filter(|ancestor| {
+                if !excluded_for_equivocating.contains(ancestor.author()) {
+                    return true;
+                }
+                if ancestor.round() == quorum_round
+                    && !kept_parent_round_stake.reached_threshold(&self.context.committee)
+                {
+                    kept_parent_round_stake.add(ancestor.author(), &self.context.committee);
+                    return true;
+                }
+                false
             }))
             .collect::<Vec<_>>();
 
@@ -1743,13 +1800,20 @@ impl Core {
     /// vote pinned to `expected_leader`. A block at round R with
     /// `is_strong_vote` certifies the leader at R-1, so a quorum at
     /// `voting_round` certifies `expected_leader` at `voting_round - 1`.
-    /// Strong votes whose pinned leader doesn't match are ignored.
+    /// Strong votes whose pinned leader doesn't match, and those of authorities
+    /// excluded for equivocating, are ignored.
     fn has_strong_vote_quorum(&self, voting_round: Round, expected_leader: AuthorityIndex) -> bool {
         let dag_state = self.dag_state.read();
         let blocks = dag_state.get_last_cached_block_header_per_authority(voting_round + 1);
+        let excluded_for_equivocating = dag_state
+            .misbehavior_store()
+            .authorities_excluded_for_equivocating();
         let mut strong_votes = StakeAggregator::<QuorumThreshold>::new();
         for (block, _equivocating) in &blocks {
-            if block.round() == voting_round && block.is_strong_vote_for(expected_leader) {
+            if block.round() == voting_round
+                && !excluded_for_equivocating.contains(block.author())
+                && block.is_strong_vote_for(expected_leader)
+            {
                 strong_votes.add(block.author(), &self.context.committee);
             }
         }
@@ -1757,11 +1821,18 @@ impl Core {
     }
 
     /// Returns the leader block header for `round` if it is present in the
-    /// DAG. Starfish has exactly one leader per round, so this is either
-    /// `Some(leader_block)` or `None`.
+    /// DAG and the leader is not excluded for equivocating. Starfish has
+    /// exactly one leader per round.
     fn leader_header(&self, round: Round) -> Option<VerifiedBlockHeader> {
         let slot = self.committer.elect_leader(round);
-        self.dag_state.read().get_cached_block_header_at_slot(slot)
+        let dag_state = self.dag_state.read();
+        if dag_state
+            .misbehavior_store()
+            .is_excluded_for_equivocating(slot.authority)
+        {
+            return None;
+        }
+        dag_state.get_cached_block_header_at_slot(slot)
     }
 
     /// Lowest ancestor round we are willing to reference from a block we
@@ -2019,12 +2090,13 @@ mod test {
             BlockHeaderDigest, TestBlockHeader, TestBlockHeaderVersion, TransactionsCommitment,
             genesis_block_headers, genesis_blocks,
         },
+        block_verifier::{BlockVerifier, SignedBlockVerifier},
         commit::{CommitAPI, CommitDigest, CommitInfo, CommitRange, CommitRef},
         cordial_knowledge::{CordialKnowledgeMessage, EvictionRounds},
         leader_scoring::ReputationScores,
         storage::{Store, WriteBatch, mem_store::MemStore},
         test_dag_builder::DagBuilder,
-        transaction::{BlockStatus, Priority, TransactionClient},
+        transaction::{BlockStatus, NoopTransactionVerifier, Priority, TransactionClient},
         transaction_ref::TransactionRef,
     };
 
@@ -4337,6 +4409,21 @@ mod test {
             add_block(8, author, strong_vote_other);
         }
         assert!(!fixture.core.has_strong_vote_quorum(8, leader));
+
+        // A vote from an authority excluded for equivocating does not count.
+        for author in [0u8, 1, 2] {
+            add_block(9, author, strong_vote);
+        }
+        assert!(fixture.core.has_strong_vote_quorum(9, leader));
+        let misbehavior_store = fixture.core.dag_state.read().misbehavior_store().clone();
+        for round in 1..=3 {
+            misbehavior_store.record_equivocating_slot(
+                AuthorityIndex::new_for_test(2),
+                round,
+                Round::MAX,
+            );
+        }
+        assert!(!fixture.core.has_strong_vote_quorum(9, leader));
     }
 
     #[rstest]
@@ -4914,5 +5001,172 @@ mod test {
                 .all(|block_ref| reported.contains(block_ref))
         );
         assert!(checked_acknowledgments > 0);
+    }
+
+    /// Ancestors leave out an authority excluded for equivocating, except its
+    /// parent-round block while the others fall short of a quorum there.
+    #[tokio::test]
+    async fn test_ancestors_leave_out_authority_excluded_for_equivocating() {
+        let (context, _) = Context::new_for_test(4);
+        let mut fixture = CoreTestFixture::new(
+            context,
+            vec![1; 4],
+            AuthorityIndex::new_for_test(0),
+            false,
+            false,
+            None,
+        )
+        .await;
+        let core = &mut fixture.core;
+        let equivocator = AuthorityIndex::new_for_test(3);
+        let misbehavior_store = core.dag_state.read().misbehavior_store().clone();
+        for round in 1..=3 {
+            misbehavior_store.record_equivocating_slot(equivocator, round, Round::MAX);
+        }
+        let excluded_for_equivocating = misbehavior_store.authorities_excluded_for_equivocating();
+        core.try_propose(ReasonToCreateBlock::MaxLeaderTimeout)
+            .unwrap();
+        assert_eq!(core.last_proposed_round(), 1);
+
+        let accept = |core: &Core, author: u8| {
+            let header = VerifiedBlockHeader::new_for_test(TestBlockHeader::new(1, author).build());
+            core.dag_state
+                .write()
+                .accept_block_header(header, DataSource::Test);
+        };
+        let round_1_authors = |ancestors: &[VerifiedBlockHeader]| {
+            ancestors
+                .iter()
+                .filter(|ancestor| ancestor.round() == 1)
+                .map(|ancestor| ancestor.author().value())
+                .collect::<Vec<_>>()
+        };
+
+        accept(core, 1);
+        accept(core, 3);
+        let ancestors = core.ancestors_to_propose(2, &excluded_for_equivocating);
+        assert_eq!(round_1_authors(&ancestors), vec![0, 1, 3]);
+
+        accept(core, 2);
+        let ancestors = core.ancestors_to_propose(2, &excluded_for_equivocating);
+        assert_eq!(round_1_authors(&ancestors), vec![0, 1, 2]);
+        assert!(
+            ancestors
+                .iter()
+                .all(|ancestor| ancestor.author() != equivocator)
+        );
+    }
+
+    /// Proposals wait neither for the block of a leader excluded for
+    /// equivocating nor, once that block arrives, for strong votes for it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn test_no_wait_for_leader_excluded_for_equivocating() {
+        let (context, _) = Context::new_for_test(4);
+        let min_block_delay = context.parameters.min_block_delay;
+        let mut all_cores = create_cores(context, vec![1, 1, 1, 1]).await;
+        // Authority 3 leads round 3 and stops proposing after it. Its round-3
+        // block reaches the others a round late.
+        let leader = AuthorityIndex::new_for_test(3);
+        for core_fixture in &all_cores[..3] {
+            assert_eq!(core_fixture.core.leader(3), leader);
+            let misbehavior_store = core_fixture
+                .core
+                .dag_state
+                .read()
+                .misbehavior_store()
+                .clone();
+            for round in 1..=3 {
+                misbehavior_store.record_equivocating_slot(leader, round, Round::MAX);
+            }
+        }
+
+        let mut last_round_blocks = Vec::<VerifiedBlock>::new();
+        let mut leader_block = None;
+        for round in 1..=5 {
+            let proposers = if round <= 3 { 4 } else { 3 };
+            match round {
+                4 => leader_block = last_round_blocks.pop(),
+                5 => last_round_blocks.extend(leader_block.take()),
+                _ => {}
+            }
+            let mut this_round_blocks = Vec::new();
+            for core_fixture in &mut all_cores[..proposers] {
+                sleep(min_block_delay).await;
+                core_fixture
+                    .core
+                    .add_blocks(last_round_blocks.clone(), DataSource::Test)
+                    .unwrap();
+                if core_fixture.core.last_proposed_round() < round {
+                    let reason = if round <= 3 {
+                        ReasonToCreateBlock::MaxLeaderTimeout
+                    } else {
+                        ReasonToCreateBlock::AddBlockHeader
+                    };
+                    core_fixture.core.try_propose(reason).unwrap();
+                }
+                assert_eq!(core_fixture.core.last_proposed_round(), round);
+                this_round_blocks.push(core_fixture.core.last_proposed_block());
+            }
+            last_round_blocks = this_round_blocks;
+        }
+    }
+
+    /// A block carries no strong vote for a leader excluded for equivocating,
+    /// whether or not it keeps the leader's block for the parent quorum, and
+    /// passes the block verifier.
+    #[tokio::test]
+    async fn test_no_strong_vote_for_leader_excluded_for_equivocating() {
+        let leader = AuthorityIndex::new_for_test(1);
+        let strong_vote = Some(StrongVote {
+            leader_authority: leader,
+            missing: AuthoritySet::new(),
+        });
+        // Leaving out the leader's block, round 1 has a quorum only with
+        // authority 3's block.
+        for (round_1_authors, keeps_leader) in [([1, 2].as_slice(), true), (&[1, 2, 3], false)] {
+            let (context, _) = Context::new_for_test(4);
+            let mut fixture = CoreTestFixture::new(
+                context,
+                vec![1; 4],
+                AuthorityIndex::new_for_test(0),
+                false,
+                false,
+                None,
+            )
+            .await;
+            let core = &mut fixture.core;
+            core.try_propose(ReasonToCreateBlock::MaxLeaderTimeout)
+                .unwrap();
+            assert_eq!(core.last_proposed_round(), 1);
+            assert_eq!(core.leader(1), leader);
+            let misbehavior_store = core.dag_state.read().misbehavior_store().clone();
+            for round in 101..=103 {
+                misbehavior_store.record_equivocating_slot(leader, round, Round::MAX);
+            }
+            for &author in round_1_authors {
+                let header =
+                    VerifiedBlockHeader::new_for_test(TestBlockHeader::new(1, author).build());
+                core.dag_state
+                    .write()
+                    .accept_block_header(header, DataSource::Test);
+            }
+
+            let block = core.build_block(2, strong_vote, ReasonToCreateBlock::MaxLeaderTimeout);
+            assert!(block.strong_vote().is_none());
+            assert_eq!(
+                block
+                    .ancestors()
+                    .iter()
+                    .any(|ancestor| Slot::from(*ancestor) == Slot::new(1, leader)),
+                keeps_leader
+            );
+            let verifier = SignedBlockVerifier::new(
+                core.context.clone(),
+                Arc::new(NoopTransactionVerifier {}),
+            );
+            let signed: SignedBlockHeader =
+                bcs::from_bytes(block.verified_block_header.serialized()).unwrap();
+            verifier.verify(&signed).unwrap();
+        }
     }
 }

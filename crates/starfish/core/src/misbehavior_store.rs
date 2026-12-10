@@ -9,9 +9,11 @@ use std::{
 use iota_common::debug_fatal;
 use prometheus_filtered::IntGauge;
 use serde::{Deserialize, Serialize};
-use starfish_config::{AuthorityIndex, Committee};
+use starfish_config::{AuthorityIndex, Committee, Stake};
+use tracing::warn;
 
 use crate::{
+    authority_set::AuthoritySet,
     block_header::{BlockRef, Round, Slot},
     context::Context,
     error::ConsensusError,
@@ -39,6 +41,14 @@ pub(crate) struct MisbehaviorStore {
     in_memory: CommitteeMisbehaviorCounts,
     persisted: CommitteeMisbehaviorCounts,
     dag_fault_rounds: Vec<Mutex<DagFaultRounds>>,
+    /// Authorities excluded for equivocating: those whose equivocating slots
+    /// in the epoch exceed `EQUIVOCATION_ALLOWANCE`, other than this node,
+    /// with total stake below the validity threshold. A restart forgets the
+    /// equivocating slots above the GC round whose second header was not
+    /// stored.
+    excluded_for_equivocating: Mutex<AuthoritySet>,
+    committee: Committee,
+    own_index: AuthorityIndex,
 }
 
 /// The GC round and fault rounds of one authority. Kept under one lock, so no
@@ -50,8 +60,8 @@ struct DagFaultRounds {
     /// Far-future ceiling at the last flush. Provable faults in rounds above
     /// it are not recorded, so their set stays bounded.
     round_ceiling: Round,
-    /// Rounds above `gc_round` in which a second verified header for an
-    /// occupied slot was dropped at ingest.
+    /// Rounds above `gc_round` in which the authority signed more than one
+    /// verified header.
     equivocating_rounds: BTreeSet<Round>,
     /// Rounds above `gc_round` in which a header signed by the authority, or
     /// the payload it commits to, failed a check.
@@ -72,6 +82,9 @@ impl MisbehaviorStore {
                     })
                 })
                 .collect(),
+            excluded_for_equivocating: Mutex::new(AuthoritySet::new()),
+            committee: context.committee.clone(),
+            own_index: context.own_index,
         }
     }
 
@@ -89,8 +102,8 @@ impl MisbehaviorStore {
             return;
         };
         let mut rounds = rounds.lock().unwrap();
-        if round > rounds.gc_round && round <= ceiling {
-            rounds.equivocating_rounds.insert(round);
+        if round > rounds.gc_round && round <= ceiling && rounds.equivocating_rounds.insert(round) {
+            self.check_equivocation_allowance(author, &rounds);
         }
     }
 
@@ -168,12 +181,16 @@ impl MisbehaviorStore {
             rounds.round_ceiling = context
                 .parameters
                 .far_future_round_ceiling(threshold_clock_round);
-            self.set_in_memory_dag_faults(
-                authority_index,
-                &recent_refs_by_authority[idx],
-                &rounds,
-                threshold_clock_round,
-            );
+            let refs = &recent_refs_by_authority[idx];
+            let cached_equivocations: Vec<Round> = refs
+                .iter()
+                .zip(refs.iter().skip(1))
+                .filter(|(a, b)| a.round == b.round && a.round > gc_round)
+                .map(|(a, _)| a.round)
+                .collect();
+            rounds.equivocating_rounds.extend(cached_equivocations);
+            self.set_in_memory_dag_faults(authority_index, refs, &rounds, threshold_clock_round);
+            self.check_equivocation_allowance(authority_index, &rounds);
         }
     }
 
@@ -233,6 +250,7 @@ impl MisbehaviorStore {
             rounds.equivocating_rounds = rounds.equivocating_rounds.split_off(&(gc_round + 1));
             rounds.provable_fault_rounds = rounds.provable_fault_rounds.split_off(&(gc_round + 1));
             rounds.gc_round = gc_round;
+            self.check_equivocation_allowance(authority_index, &rounds);
         }
         self.set_in_memory_dag_faults(authority_index, recent_refs, &rounds, threshold_clock_round);
 
@@ -342,6 +360,52 @@ impl MisbehaviorStore {
                 FaultType::Untracked => {}
             }
         }
+    }
+
+    /// Whether `author` is excluded for equivocating.
+    pub(crate) fn is_excluded_for_equivocating(&self, author: AuthorityIndex) -> bool {
+        self.excluded_for_equivocating
+            .lock()
+            .unwrap()
+            .contains(author)
+    }
+
+    /// Returns the authorities excluded for equivocating.
+    pub(crate) fn authorities_excluded_for_equivocating(&self) -> AuthoritySet {
+        *self.excluded_for_equivocating.lock().unwrap()
+    }
+
+    /// Excludes `author` for equivocating once its equivocating slots in the
+    /// epoch exceed the allowance, unless it is this node or the excluded
+    /// authorities' total stake would reach the validity threshold.
+    fn check_equivocation_allowance(&self, author: AuthorityIndex, rounds: &DagFaultRounds) {
+        let idx = author.value();
+        let equivocating_slots = self.persisted.authorities[idx]
+            .lock()
+            .unwrap()
+            .equivocations
+            + rounds.equivocating_rounds.len() as u64;
+        if equivocating_slots <= EQUIVOCATION_ALLOWANCE || author == self.own_index {
+            return;
+        }
+        let mut excluded_for_equivocating = self.excluded_for_equivocating.lock().unwrap();
+        if excluded_for_equivocating.contains(author) {
+            return;
+        }
+        let stake: Stake = excluded_for_equivocating
+            .iter()
+            .chain([author])
+            .map(|authority| self.committee.stake(authority))
+            .sum();
+        if self.committee.reached_validity(stake) {
+            return;
+        }
+        excluded_for_equivocating.insert(author);
+        warn!(
+            "Authority {author} signed more than one header at {equivocating_slots} slots this \
+             epoch; our blocks now leave it out of their ancestors unless the other \
+             parent-round blocks fall short of a quorum"
+        );
     }
 }
 
@@ -653,12 +717,12 @@ impl CommitteeMisbehaviorCounts {
     }
 }
 
-/// Given one authority's cached block rounds in [start, end] and the rounds
-/// flagged as equivocating at ingest, returns (equivocations,
-/// missing_proposals). An equivocation is a round with more than one signed
-/// header observed: more than one cached header, or a flag recorded when a
-/// second header for the slot was dropped. A flagged round with no cached
-/// header still counts as missing — none of its headers was accepted.
+/// Given one authority's cached block rounds in [start, end] and its rounds
+/// flagged as equivocating, returns (equivocations, missing_proposals). An
+/// equivocation is a round with more than one signed header observed: more
+/// than one cached header, or a flag recorded when a second header for the
+/// slot was accepted or dropped. A flagged round with no cached header still
+/// counts as missing — none of its headers was accepted.
 fn calculate_misbehavior_counts_for_range(
     mut block_rounds: Vec<Round>,
     flagged_rounds: &BTreeSet<Round>,
@@ -1826,5 +1890,77 @@ mod tests {
             dag_state.misbehavior_store().persisted_equivocations()[equivocator],
             1
         );
+    }
+
+    /// An authority is excluded for equivocating at its first equivocating
+    /// slot past the allowance, persisted slots included, unless it is this
+    /// node or the excluded authorities' stake would reach the validity
+    /// threshold.
+    #[tokio::test]
+    async fn test_equivocation_allowance() {
+        let context = Arc::new(Context::new_for_test(7).0);
+        let store = MisbehaviorStore::new(&context);
+        let author = AuthorityIndex::new_for_test;
+        let record_slots = |authority: AuthorityIndex, rounds: &[Round]| {
+            for &round in rounds {
+                store.record_equivocating_slot(authority, round, Round::MAX);
+            }
+        };
+
+        // A slot recorded twice counts once.
+        record_slots(author(1), &[1, 2, 2]);
+        assert!(!store.is_excluded_for_equivocating(author(1)));
+        record_slots(author(1), &[3]);
+        assert!(store.is_excluded_for_equivocating(author(1)));
+
+        // Excluding this node would keep the stake below the validity
+        // threshold.
+        record_slots(author(0), &[1, 2, 3]);
+        assert!(!store.is_excluded_for_equivocating(author(0)));
+
+        record_slots(author(2), &[1, 2]);
+        store.update_misbehavior_counts(author(2), &BTreeSet::new(), 5, 6, &context);
+        assert_eq!(store.persisted_equivocations()[author(2).value()], 2);
+        assert!(store.equivocating_rounds(author(2)).is_empty());
+        assert!(!store.is_excluded_for_equivocating(author(2)));
+        record_slots(author(2), &[6]);
+        assert!(store.is_excluded_for_equivocating(author(2)));
+
+        // A third authority would bring their stake to the validity threshold.
+        record_slots(author(3), &[1, 2, 3]);
+        assert!(!store.is_excluded_for_equivocating(author(3)));
+
+        assert_eq!(
+            store.authorities_excluded_for_equivocating(),
+            AuthoritySet::new_with(author(1), author(2))
+        );
+    }
+
+    /// After a restart, the cached rounds above the GC round with more than one
+    /// header count against the allowance, together with the persisted count.
+    #[tokio::test]
+    async fn test_equivocation_allowance_after_restart() {
+        let context = Arc::new(Context::new_for_test(4).0);
+        let author = AuthorityIndex::new_for_test(1);
+        let mut recent_refs = vec![BTreeSet::new(); 4];
+        recent_refs[author.value()] = [4, 6, 7]
+            .into_iter()
+            .flat_map(|round| {
+                [BlockHeaderDigest::MIN, BlockHeaderDigest::MAX]
+                    .map(|digest| BlockRef::new(round, author, digest))
+            })
+            .collect();
+
+        for (persisted_equivocations, excluded) in [(0, false), (1, true)] {
+            let store = MisbehaviorStore::new(&context);
+            let recovered = BTreeMap::from([(
+                author,
+                MisbehaviorCounts::new_v2_for_test(0, 0, 0, persisted_equivocations, 0),
+            )]);
+            store.initialize_misbehavior_counts(recovered, &recent_refs, 5, 10, &context);
+            assert_eq!(store.equivocating_rounds(author), vec![6, 7]);
+            assert_eq!(store.in_memory_equivocations()[author.value()], 2);
+            assert_eq!(store.is_excluded_for_equivocating(author), excluded);
+        }
     }
 }

@@ -650,6 +650,13 @@ impl DagState {
                 block header(s) {existing_blocks:#?} already exists."
             );
         }
+        if self.contains_other_block_header_at_slot(&block_ref) {
+            self.misbehavior_store.record_equivocating_slot(
+                block_ref.author,
+                block_ref.round,
+                self.far_future_round_ceiling(),
+            );
+        }
         self.update_block_header_metadata(&block_header, source);
         debug!(
             "block header {} pushed to write to store batch by {}",
@@ -798,7 +805,14 @@ impl DagState {
         }
         #[cfg(feature = "dag-visualizer")]
         let clock_before = self.threshold_clock.get_round();
-        if self.threshold_clock.add_block_header(block_ref) {
+        // Our blocks leave an authority excluded for equivocating out of their
+        // ancestors unless the other parent-round blocks fall short of a
+        // quorum, so its headers do not count toward the clock quorum.
+        if !self
+            .misbehavior_store
+            .is_excluded_for_equivocating(block_ref.author)
+            && self.threshold_clock.add_block_header(block_ref)
+        {
             // Quorum latency is `now - proposal_timestamp`, so it only makes sense
             // for live network ingress. Recovery and commit/fast sync replay stored
             // headers whose old timestamps would record `now - old_proposal_ts`.
@@ -4720,5 +4734,50 @@ mod test {
         assert!(reported.is_sorted());
         assert_eq!(reported.len(), dag_state.recent_block_headers.len());
         assert!(checked_acknowledgments > 0);
+    }
+
+    /// A second header accepted for an occupied slot counts as an
+    /// equivocation, and the headers of an authority excluded for equivocating
+    /// do not advance the threshold clock.
+    #[tokio::test]
+    async fn test_accepted_equivocations_and_threshold_clock() {
+        let (context, _) = Context::new_for_test(4);
+        let context = Arc::new(context);
+        let mut dag_state = DagState::new(context, Arc::new(MemStore::new()));
+        // Distinct ancestors give distinct digests.
+        let header = |round: Round, author: u8, version: u8| {
+            VerifiedBlockHeader::new_for_test(
+                TestBlockHeader::new(round, author)
+                    .set_ancestors(vec![BlockRef::new(
+                        round - 1,
+                        AuthorityIndex::new_for_test(version),
+                        BlockHeaderDigest::MIN,
+                    )])
+                    .build(),
+            )
+        };
+        let equivocator = AuthorityIndex::new_for_test(3);
+
+        for round in 1..=3 {
+            for author in 0..4 {
+                dag_state.accept_block_header(header(round, author, 0), DataSource::Test);
+            }
+            dag_state
+                .accept_block_header(header(round, 3, 1), DataSource::HeaderSynchronizerRequested);
+        }
+        let misbehavior_store = dag_state.misbehavior_store().clone();
+        assert_eq!(
+            misbehavior_store.equivocating_rounds(equivocator),
+            vec![1, 2, 3]
+        );
+        assert!(misbehavior_store.is_excluded_for_equivocating(equivocator));
+        assert_eq!(dag_state.threshold_clock_round(), 4);
+
+        for author in [1, 3, 2] {
+            dag_state.accept_block_header(header(4, author, 0), DataSource::Test);
+        }
+        assert_eq!(dag_state.threshold_clock_round(), 4);
+        dag_state.accept_block_header(header(4, 0, 0), DataSource::Test);
+        assert_eq!(dag_state.threshold_clock_round(), 5);
     }
 }
