@@ -31,10 +31,6 @@ pub struct ValidatorServiceMetrics {
     pub num_rejected_cert_during_overload: IntCounterVec,
     pub num_rejected_capability_notifications_during_overload: IntCounterVec,
     pub connection_ip_not_found: IntCounter,
-    pub forwarded_header_parse_error: IntCounter,
-    pub forwarded_header_invalid: IntCounter,
-    pub forwarded_header_not_included: IntCounter,
-    pub client_id_source_config_mismatch: IntCounter,
     pub x_forwarded_for_num_hops: Gauge,
     pub num_rejected_tx_soft_lock_conflict: IntCounter,
     pub soft_lock_table_size: IntGauge,
@@ -168,30 +164,6 @@ impl ValidatorServiceMetrics {
             connection_ip_not_found: register_int_counter_with_registry!(
                 "validator_service_connection_ip_not_found",
                 "Number of times connection IP was not extractable from request",
-                registry,
-            )
-                .unwrap(),
-            forwarded_header_parse_error: register_int_counter_with_registry!(
-                "validator_service_forwarded_header_parse_error",
-                "Number of times x-forwarded-for header could not be parsed",
-                registry,
-            )
-                .unwrap(),
-            forwarded_header_invalid: register_int_counter_with_registry!(
-                "validator_service_forwarded_header_invalid",
-                "Number of times x-forwarded-for header was invalid",
-                registry,
-            )
-                .unwrap(),
-            forwarded_header_not_included: register_int_counter_with_registry!(
-                "validator_service_forwarded_header_not_included",
-                "Number of times x-forwarded-for header was (unexpectedly) not included in request",
-                registry,
-            )
-                .unwrap(),
-            client_id_source_config_mismatch: register_int_counter_with_registry!(
-                "validator_service_client_id_source_config_mismatch",
-                "Number of times detected that client id source config doesn't agree with x-forwarded-for header",
                 registry,
             )
                 .unwrap(),

@@ -1637,7 +1637,6 @@ impl IotaNode {
             state,
             consensus_adapter,
             validator_service_metrics,
-            config.policy_config.clone().map(|p| p.client_id_source),
             soft_locks,
         );
 
@@ -2789,11 +2788,6 @@ async fn build_grpc_server(
 
     // Create gRPC server metrics
     let grpc_server_metrics = iota_grpc_server::GrpcServerMetrics::new(prometheus_registry);
-    let client_id_source = config
-        .policy_config
-        .as_ref()
-        .map(|p| p.client_id_source.clone());
-
     let handle = start_grpc_server(
         grpc_reader,
         executor,
@@ -2803,7 +2797,6 @@ async fn build_grpc_server(
         chain_id,
         Some(grpc_server_metrics),
         state.traffic_controller.clone(),
-        client_id_source,
     )
     .await?;
 
@@ -2833,7 +2826,6 @@ pub async fn build_http_server(
                 env!("CARGO_PKG_VERSION"),
                 prometheus_registry,
                 traffic_controller,
-                config.policy_config.clone(),
             );
 
             let metrics = Arc::new(JsonRpcMetrics::new(prometheus_registry));

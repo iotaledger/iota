@@ -90,10 +90,6 @@ fn clamp_to_cells(value: u64) -> NonZeroU32 {
 #[derive(Debug)]
 pub struct TrafficTally {
     pub direct: Option<IpAddr>,
-    /// Whether a trusted forwarder named `direct` in the request. `direct`
-    /// then does not connect to this node, so a block of it logs no block
-    /// line.
-    pub direct_named_by_forwarder: bool,
     pub through_fullnode: Option<IpAddr>,
     pub error_info: Option<(Weight, String)>,
     pub spam_weight: Weight,
@@ -108,7 +104,6 @@ impl TrafficTally {
     ) -> Self {
         Self {
             direct,
-            direct_named_by_forwarder: false,
             through_fullnode,
             error_info,
             spam_weight,

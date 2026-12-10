@@ -77,7 +77,6 @@ impl ValidatorService {
             consensus_adapter,
             metrics,
             traffic_controller: _,
-            client_id_source: _,
             soft_locks: _,
         } = self.clone();
         let transaction = request.into_inner();
@@ -640,12 +639,7 @@ impl ValidatorService {
             .into()
         );
 
-        let client_addr = match &self.client_id_source {
-            Some(client_id_source) => {
-                ValidatorService::get_client_ip_addr(&self.metrics, &request, client_id_source)?
-            }
-            None => request.remote_addr().map(|addr| addr.ip()),
-        };
+        let client_addr = request.remote_addr().map(|addr| addr.ip());
 
         let request = request.into_inner();
 

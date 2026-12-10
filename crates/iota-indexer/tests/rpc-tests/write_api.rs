@@ -2029,7 +2029,9 @@ fn dry_run_request_add_stake() {
 async fn calls_for_a_client_name_it_to_the_fullnode() -> Result<(), anyhow::Error> {
     use std::{net::IpAddr, time::Duration};
 
-    use iota_types::traffic_control::{AccessRule, AccessRuleAction, AccessRules, PolicyConfig};
+    use iota_types::traffic_control::{
+        AccessRule, AccessRuleAction, AccessRules, Forwarder, PolicyConfig,
+    };
     use jsonrpsee::types::error::ErrorCode;
     use serde_json::json;
 
@@ -2038,7 +2040,7 @@ async fn calls_for_a_client_name_it_to_the_fullnode() -> Result<(), anyhow::Erro
     const DATABASE_NAME: &str = "write_api_calls_name_their_client";
     const DENIED_CLIENT: &str = "127.0.0.2";
     // The indexer names the address that connects to it, and the fullnode
-    // takes a request that names a forwarder as the forwarder's own.
+    // takes a request that names a forwarder as a request with no client.
     const OTHER_CLIENT: &str = "127.0.0.3";
     let policy_config = PolicyConfig {
         access_rules: AccessRules {
@@ -2047,7 +2049,7 @@ async fn calls_for_a_client_name_it_to_the_fullnode() -> Result<(), anyhow::Erro
                 network: DENIED_CLIENT.to_string(),
             }],
             // The indexer calls the fullnode from loopback.
-            forwarders: vec!["127.0.0.1".to_string(), "::1".to_string()],
+            forwarders: vec![Forwarder::new("127.0.0.1"), Forwarder::new("::1")],
             ..Default::default()
         },
         dry_run: false,

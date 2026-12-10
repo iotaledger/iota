@@ -54,7 +54,7 @@ pub async fn build_json_rpc_server(
     cancel: CancellationToken,
 ) -> Result<ServerHandle, IndexerError> {
     let mut builder =
-        JsonRpcServerBuilder::new(env!("CARGO_PKG_VERSION"), prometheus_registry, None, None);
+        JsonRpcServerBuilder::new(env!("CARGO_PKG_VERSION"), prometheus_registry, None);
 
     let fullnode_grpc_client = GrpcClient::new(&config.rpc_client_url)?;
     // Register common modules
