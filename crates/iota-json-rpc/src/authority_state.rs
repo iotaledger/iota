@@ -15,6 +15,9 @@ use iota_json_rpc_types::{
     Coin as IotaCoin, EventFilter, IotaEvent, IotaObjectDataFilter, OwnedObjectCursor, Page,
     TransactionFilter,
 };
+use iota_sdk_move_types::iota_system::{
+    staking_pool::StakedIota, timelocked_staking::TimelockedStakedIota,
+};
 use iota_sdk_types::{
     Address, CheckpointContents, CheckpointContentsDigest, CheckpointDigest, Digest, ObjectId,
     StructTag, Transaction, TransactionDigest, TransactionEffects, TypeTag, Version,
@@ -28,7 +31,6 @@ use iota_types::{
     dynamic_field::DynamicFieldInfo,
     error::{IotaError, UserInputError},
     event::EventID,
-    governance::StakedIota,
     iota_serde::BigInt,
     iota_system_state::IotaSystemState,
     messages_checkpoint::{CheckpointSequenceNumber, VerifiedCheckpoint},
@@ -36,7 +38,6 @@ use iota_types::{
     storage::{
         BackingPackageStore, ObjectStore, OwnedObjectCursor as IndexCursor, PageSnapshotRef,
     },
-    timelock::timelocked_staked_iota::TimelockedStakedIota,
     transaction::TransactionEnvelope,
     transaction_executor::{SimulateTransactionResult, VmChecks},
 };
