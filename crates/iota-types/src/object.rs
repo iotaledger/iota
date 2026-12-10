@@ -23,7 +23,6 @@ use serde::{Deserialize, Serialize};
 
 use self::{balance_traversal::BalanceTraversal, bounded_visitor::BoundedVisitor};
 use crate::{
-    balance::Balance,
     coin::{Coin, CoinMetadata, TreasuryCap},
     crypto::deterministic_random_account_private_key,
     error::{
@@ -34,7 +33,6 @@ use crate::{
     layout_resolver::LayoutResolver,
     move_package::MovePackageExt,
     storage::ObjectKey,
-    timelock::timelock::TimeLock,
 };
 
 mod balance_traversal;
@@ -515,14 +513,6 @@ impl Object {
         if let Some(move_object) = self.data.as_opt_struct() {
             let coin: Coin = bcs::from_bytes(move_object.contents()).ok()?;
             Some(coin)
-        } else {
-            None
-        }
-    }
-
-    pub fn as_timelock_balance_maybe(&self) -> Option<TimeLock<Balance>> {
-        if let Some(move_object) = self.data.as_opt_struct() {
-            Some(TimeLock::from_bcs_bytes(move_object.contents()).ok()?)
         } else {
             None
         }

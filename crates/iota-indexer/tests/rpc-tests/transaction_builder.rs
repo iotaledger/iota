@@ -14,7 +14,10 @@ use iota_json_rpc_types::{
     RPCTransactionRequestParams, StakeStatus, TransactionBlockBytes, TransferObjectParams,
 };
 use iota_protocol_config::ProtocolConfig;
-use iota_sdk_move_types::iota_framework::object::UID;
+use iota_sdk_move_types::{
+    iota_framework::{object::UID, timelock::TimeLock},
+    move_stdlib::string,
+};
 use iota_sdk_types::{
     Address, MoveStruct, ObjectData, ObjectId, Owner, StructTag, TransactionDigest,
 };
@@ -25,7 +28,6 @@ use iota_types::{
     object::{MoveStructExt, OBJECT_START_VERSION, ObjectInner},
     timelock::{
         label::label_struct_tag_to_string, stardust_upgrade_label::stardust_upgrade_label_type,
-        timelock::TimeLock,
     },
 };
 use jsonrpsee::http_client::HttpClient;
@@ -779,13 +781,13 @@ async fn create_cluster_with_timelocked_iota(
         MoveStruct::new_from_execution(
             StructTag::new_timelocked_gas_balance(),
             OBJECT_START_VERSION,
-            TimeLock::<iota_types::balance::Balance>::new(
+            bcs::to_bytes(&TimeLock::<iota_types::balance::Balance>::new(
                 UID::new(ObjectId::random()),
                 iota_types::balance::Balance::new(principal),
                 expiration_timestamp_ms,
-                label.clone(),
-            )
-            .to_bcs_bytes(),
+                label.clone().map(|s| string::String::new(s.into_bytes())),
+            ))
+            .unwrap(),
             &ProtocolConfig::get_for_min_version(),
             // system_mutation
             false,
