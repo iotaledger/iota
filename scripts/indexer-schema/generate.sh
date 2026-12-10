@@ -25,14 +25,19 @@ fi
 
 REPO=$(git rev-parse --show-toplevel)
 
+echo "Parse the diesel version from the workspace"
+DIESEL_VERSION=$(cargo pkgid --manifest-path "${REPO}/Cargo.toml" diesel | grep -oE '[0-9]+\.[0-9]+\.[0-9]+$')
+DIESEL_VERSION="v${DIESEL_VERSION}"
+
 # Set up the Docker container with PostgreSQL and Diesel CLI
 POSTGRES_USER=postgres
 POSTGRES_PASSWORD=postgrespw
 CONTAINER_NAME=postgres-rust-diesel
+IMAGE_NAME="${CONTAINER_NAME}:${DIESEL_VERSION}"
 
 # Ensure the required image is built
-if ! docker image inspect ${CONTAINER_NAME} &> /dev/null; then
-    ${REPO}/scripts/indexer-schema/build.sh
+if ! docker image inspect ${IMAGE_NAME} &> /dev/null; then
+    ${REPO}/scripts/indexer-schema/build.sh ${DIESEL_VERSION}
 fi
 
 function cleanup {
@@ -46,9 +51,10 @@ docker run --rm -d \
     -e POSTGRES_USER=${POSTGRES_USER} \
     -e POSTGRES_PASSWORD=${POSTGRES_PASSWORD} \
     -e RUST_TOOLCHAIN_VERSION=${RUST_TOOLCHAIN_VERSION} \
+    -e DIESEL_VERSION=${DIESEL_VERSION} \
     -v "${REPO}:/workspace" \
     -w /workspace \
-    ${CONTAINER_NAME}
+    ${IMAGE_NAME}
 
 # Wait for Postgres to be ready
 RETRIES=0
