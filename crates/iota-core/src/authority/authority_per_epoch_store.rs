@@ -96,7 +96,9 @@ use super::{
     shared_object_congestion_tracker::{
         ExecutionTime, SequencingResult, SharedObjectCongestionTracker,
     },
-    transaction_deferral::{DeferralKey, DeferralReason, transaction_deferral_within_limit},
+    transaction_deferral::{
+        CongestionReason, DeferralKey, DeferralReason, transaction_deferral_within_limit,
+    },
 };
 use crate::{
     authority::{
@@ -3530,7 +3532,7 @@ impl AuthorityPerEpochStore {
                 self.count_dependency_deferral(&deferral_key, authority_metrics);
                 let result = SchedulingResult::Defer(
                     deferral_key,
-                    DeferralReason::PendingTransactionDependency,
+                    DeferralReason::Congestion(CongestionReason::PendingTransactionDependency),
                 );
                 tracing::Span::current()
                     .record("scheduling_result", tracing::field::debug(&result));
@@ -3558,11 +3560,11 @@ impl AuthorityPerEpochStore {
                     // its shared objects and only the execution workers are
                     // full.
                     let reason = if congested_objects.is_empty() {
-                        DeferralReason::ExecutionWorkerCongestion
+                        CongestionReason::ExecutionWorkerCongestion
                     } else {
-                        DeferralReason::SharedObjectCongestion { congested_objects }
+                        CongestionReason::SharedObjectCongestion { congested_objects }
                     };
-                    SchedulingResult::Defer(deferral_key, reason)
+                    SchedulingResult::Defer(deferral_key, DeferralReason::Congestion(reason))
                 }
                 SequencingResult::DeferForDependency(deferral_key, dependency) => {
                     debug!(
@@ -3573,7 +3575,7 @@ impl AuthorityPerEpochStore {
                     self.count_dependency_deferral(&deferral_key, authority_metrics);
                     SchedulingResult::Defer(
                         deferral_key,
-                        DeferralReason::PendingTransactionDependency,
+                        DeferralReason::Congestion(CongestionReason::PendingTransactionDependency),
                     )
                 }
                 SequencingResult::Schedule(start_time) => SchedulingResult::Schedule(start_time),
@@ -7210,17 +7212,15 @@ impl AuthorityPerEpochStore {
                             suggested_gas_price: None,
                         }
                     }
-                    reason => {
-                        let congestion_reason = reason
-                            .metric_label()
-                            .expect("every deferral but one for randomness has a label");
+                    DeferralReason::Congestion(reason) => {
+                        let reason_label = reason.metric_label();
                         authority_metrics
                             .consensus_handler_congested_transactions
-                            .with_label_values(&[congestion_reason])
+                            .with_label_values(&[reason_label])
                             .inc();
 
                         let for_dependency =
-                            matches!(reason, DeferralReason::PendingTransactionDependency);
+                            matches!(reason, CongestionReason::PendingTransactionDependency);
                         let within_limit = transaction_deferral_within_limit(
                             &deferral_key,
                             self.protocol_config()
@@ -7274,17 +7274,24 @@ impl AuthorityPerEpochStore {
                             // Cancel the transaction that has been deferred for too long.
                             authority_metrics
                                 .consensus_handler_cancelled_transactions
-                                .with_label_values(&[congestion_reason])
+                                .with_label_values(&[reason_label])
                                 .inc();
+                            debug!(
+                                "Cancelling verified executable transaction {:?} with deferral \
+                                    key {deferral_key:?} due to {reason:?}: actual gas price: {}, \
+                                    suggested gas price: {suggested_gas_price:?}",
+                                verified_executable_tx.digest(),
+                                verified_executable_tx.transaction().gas_price(),
+                            );
 
                             let cancellation = match reason {
-                                DeferralReason::SharedObjectCongestion { congested_objects } => {
+                                CongestionReason::SharedObjectCongestion { congested_objects } => {
                                     CancelConsensusTransactionReason::SharedObjectCongestion {
                                         congested_objects,
                                         suggested_gas_price,
                                     }
                                 }
-                                DeferralReason::ExecutionWorkerCongestion => {
+                                CongestionReason::ExecutionWorkerCongestion => {
                                     CancelConsensusTransactionReason::ExecutionWorkerCongestion {
                                         suggested_gas_price,
                                     }
@@ -7292,7 +7299,7 @@ impl AuthorityPerEpochStore {
                                 // A wait for the transaction dependency is reported as
                                 // congestion: of all the shared inputs, or of the execution
                                 // workers for a transaction without shared inputs.
-                                DeferralReason::PendingTransactionDependency => {
+                                CongestionReason::PendingTransactionDependency => {
                                     let shared_inputs: Vec<_> = verified_executable_tx
                                         .shared_input_objects()
                                         .iter()
@@ -7309,25 +7316,15 @@ impl AuthorityPerEpochStore {
                                         }
                                     }
                                 }
-                                DeferralReason::RandomnessNotReady => {
-                                    unreachable!("a wait for randomness is always deferred")
-                                }
                             };
                             if let Some(suggested_gas_price) = suggested_gas_price {
                                 authority_metrics
                                     .consensus_handler_suggested_gas_price_increase
-                                    .with_label_values(&[congestion_reason])
+                                    .with_label_values(&[reason_label])
                                     .observe(suggested_gas_price.saturating_sub(
                                         verified_executable_tx.transaction().gas_price(),
                                     ) as f64);
                             }
-                            debug!(
-                                "Cancelling verified executable transaction {:?} with deferral \
-                                    key {deferral_key:?} for {congestion_reason}: actual gas \
-                                    price: {}, suggested gas price: {suggested_gas_price:?}",
-                                verified_executable_tx.digest(),
-                                verified_executable_tx.transaction().gas_price(),
-                            );
 
                             ConsensusTransactionResult::Cancelled((
                                 verified_executable_tx,
