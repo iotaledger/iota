@@ -51,7 +51,9 @@ use iota_types::{
     quorum_driver_types::{
         ExecuteTransactionRequestV1, ExecuteTransactionResponseV1, QuorumDriverError,
     },
-    traffic_control::{ClientIdSource, PolicyConfig, PolicyType, SimulationGasLimitConfig, Weight},
+    traffic_control::{
+        AccessRules, Forwarder, PolicyConfig, PolicyType, SimulationGasLimitConfig, Weight,
+    },
     transaction_executor::{SimulateTransactionResult, TransactionExecutor, VmChecks},
 };
 use tonic::{Code, transport::Channel};
@@ -260,16 +262,8 @@ async fn connect_with_reader(
     executor: Arc<dyn TransactionExecutor>,
     reader: MockGrpcStateReader,
 ) -> (GrpcServerHandle, TransactionExecutionServiceClient<Channel>) {
-    let (handle, _reader) = start_test_server_with(
-        Arc::new(reader),
-        Some(executor),
-        None,
-        None,
-        None,
-        None,
-        |_| {},
-    )
-    .await;
+    let (handle, _reader) =
+        start_test_server_with(Arc::new(reader), Some(executor), None, None, None, |_| {}).await;
     let client = connect_client(&handle).await;
     (handle, client)
 }
@@ -294,7 +288,6 @@ async fn start_server_with_gas_limit_and_connect(
         Arc::new(MockGrpcStateReader::default()),
         traffic_controller,
         Some(executor),
-        ClientIdSource::SocketAddr,
     )
     .await;
     let client = connect_client(&handle).await;
@@ -596,7 +589,6 @@ fn a_queued_simulation_whose_request_ended_gives_its_gas_back_at_once() {
             Arc::new(MockGrpcStateReader::default()),
             traffic_controller.clone(),
             Some(executor.clone()),
-            ClientIdSource::SocketAddr,
         )
         .await;
         let mut client = connect_client(&handle).await;
@@ -708,6 +700,10 @@ async fn a_client_with_no_resolved_address_has_no_simulation_gas_limit() {
     // Each simulation is charged the whole balance of its client.
     let executor = Arc::new(SimulationExecutor::costing(10 * MAX_COMPUTATION, 10));
     let traffic_controller = Arc::new(TrafficController::init_for_test(PolicyConfig {
+        access_rules: AccessRules {
+            forwarders: vec![Forwarder::new("127.0.0.1"), Forwarder::new("::1")],
+            ..Default::default()
+        },
         simulation_gas_limit: Some(SimulationGasLimitConfig {
             gas_per_sec: 1,
             burst_gas: MAX_COMPUTATION,
@@ -720,7 +716,6 @@ async fn a_client_with_no_resolved_address_has_no_simulation_gas_limit() {
         Arc::new(MockGrpcStateReader::default()),
         traffic_controller,
         Some(executor.clone()),
-        ClientIdSource::XForwardedFor(1),
     )
     .await;
     let mut client = connect_client(&handle).await;

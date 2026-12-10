@@ -758,12 +758,12 @@ mod tests {
         use iota_json_rpc_types::ObjectChange;
         use iota_sdk_types::Owner;
         use iota_types::traffic_control::{
-            AccessRule, AccessRuleAction, AccessRules, PolicyConfig,
+            AccessRule, AccessRuleAction, AccessRules, Forwarder, PolicyConfig,
         };
 
         const DENIED_CLIENT: &str = "127.0.0.2";
         // GraphQL names the address that connects to it, and the fullnode
-        // takes a request that names a forwarder as the forwarder's own.
+        // takes a request that names a forwarder as a request with no client.
         const OTHER_CLIENT: &str = "127.0.0.3";
         let _guard = telemetry_subscribers::TelemetryConfig::new()
             .with_env()
@@ -781,7 +781,7 @@ mod tests {
                             network: DENIED_CLIENT.to_string(),
                         }],
                         // The GraphQL server calls the fullnode from loopback.
-                        forwarders: vec!["127.0.0.1".to_string(), "::1".to_string()],
+                        forwarders: vec![Forwarder::new("127.0.0.1"), Forwarder::new("::1")],
                         ..Default::default()
                     },
                     dry_run: false,

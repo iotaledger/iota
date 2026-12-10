@@ -26,7 +26,6 @@ use iota_sdk_types::{
 use iota_transaction_builder::TransactionBuilder;
 use iota_types::{
     effects::TransactionEffectsAPI, error::ExecutionError, iota_serde::BigInt, object::Object,
-    traffic_control::FORWARDED_CLIENT_IP_HEADER,
 };
 use jsonrpsee::{Extensions, RpcModule, core::RpcResult};
 
@@ -521,10 +520,14 @@ impl OptimisticWriteApi {
     }
 }
 
+/// The header in which the indexer names the user of a call to the fullnode.
+const FORWARDED_CLIENT_IP_HEADER: &str = "x-forwarded-for";
+
 /// The headers of `fullnode_grpc_client`, with `client_ip` named in the
-/// [`FORWARDED_CLIENT_IP_HEADER`] header. Use it for each call that the indexer
-/// makes to the fullnode for a user: the fullnode charges a call with no such
-/// header to the indexer itself, so that all its users share its limits.
+/// `x-forwarded-for` header. Use it for each call that the indexer makes to
+/// the fullnode for a user. The fullnode has no client for a call from a
+/// listed indexer with no such header: it serves the call with no limit, or
+/// refuses it under the default action `deny`.
 ///
 /// # Panics
 ///
