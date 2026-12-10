@@ -527,9 +527,9 @@ pub(crate) trait FetchedCommits {
 }
 
 /// Factor by which a peer's measured latency is inflated when it delivered less
-/// than the full requested range. A peer that answers a large request with a
-/// short prefix is as costly as a slow one, because the remainder has to be
-/// fetched again, so it must not rank as fast. Never below 1.0: fast sync may
+/// than it was asked for. A peer that answers a large request with a short
+/// prefix is as costly as a slow one, because the remainder has to be fetched
+/// again, so it must not rank as fast. Never below 1.0: fast sync may
 /// legitimately return more commits than requested.
 pub(crate) fn shortfall_factor(requested: usize, delivered: usize) -> f64 {
     (requested as f64 / delivered.max(1) as f64).max(1.0)
@@ -1006,6 +1006,12 @@ pub(crate) mod tests {
         pub(crate) stored_transactions: BTreeMap<TransactionRef, Bytes>,
         /// Every transaction ref asked for, in the order it was asked.
         pub(crate) requested_transaction_refs: parking_lot::Mutex<Vec<TransactionRef>>,
+        /// Refs a peer leaves out of its `fetch_block_headers` answer when no
+        /// preset response is set, as a peer that does not store them.
+        pub(crate) missing_headers_by_peer: BTreeMap<AuthorityIndex, BTreeSet<BlockRef>>,
+        /// The refs of every `fetch_block_headers` request, in the order they
+        /// were asked.
+        pub(crate) requested_header_refs: parking_lot::Mutex<Vec<Vec<BlockRef>>>,
     }
 
     #[async_trait::async_trait]
@@ -1047,15 +1053,18 @@ pub(crate) mod tests {
             _timeout: Duration,
         ) -> ConsensusResult<Vec<Bytes>> {
             self.requested_header_peers.lock().push(peer);
+            self.requested_header_refs.lock().push(block_refs.clone());
             if self.unreachable_header_peers.contains(&peer) {
                 return Err(ConsensusError::NetworkClientConnection(format!(
                     "{peer} is unreachable"
                 )));
             }
+            let missing = self.missing_headers_by_peer.get(&peer);
             match &self.block_headers {
                 Some(response) => Ok(response.clone()),
                 None => Ok(block_refs
                     .iter()
+                    .filter(|block_ref| !missing.is_some_and(|missing| missing.contains(block_ref)))
                     .filter_map(|block_ref| self.stored_block_headers.get(block_ref).cloned())
                     .collect()),
             }
