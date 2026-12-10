@@ -10,7 +10,7 @@ use std::{
 use iota_sdk_move_types::{
     MoveType,
     iota_framework::{
-        config::Config,
+        config::{Config, Setting},
         deny_list::{AddressKey, ConfigKey, ConfigWriteCap, GlobalPauseKey},
         dynamic_object_field::Wrapper,
     },
@@ -22,7 +22,6 @@ use tracing::{error, instrument};
 use crate::{
     IOTA_DENY_LIST_OBJECT_ID,
     base_types::EpochId,
-    config::Setting,
     dynamic_field::get_dynamic_field_from_store,
     error::{
         ExecutionError, ExecutionErrorKind, IotaError, IotaResult, UserInputError, UserInputResult,
