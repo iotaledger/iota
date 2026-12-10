@@ -4,6 +4,8 @@
 //! Unit tests for executing a transaction authenticated by a Move account when
 //! consensus has cancelled the transaction.
 
+use std::collections::{BTreeMap, HashMap};
+
 use iota_protocol_config::ProtocolConfig;
 use iota_sdk_types::{
     Address, ExecutionStatus, GasCostSummary, MoveAuthenticator, MoveAuthenticatorV1, MoveStruct,
@@ -25,7 +27,12 @@ use iota_types::{
     utils::to_sender_signed_transaction_with_optional_sponsor,
 };
 
-use crate::authority::{ExecutionEnv, test_authority_builder::TestAuthorityBuilder};
+use crate::authority::{
+    ExecutionEnv,
+    authority_per_epoch_store::CancelConsensusTransactionReason,
+    shared_object_version_manager::{Schedulable, SharedObjVerManager},
+    test_authority_builder::TestAuthorityBuilder,
+};
 
 /// Returns the dynamic field object holding `account`'s authenticator function
 /// reference.
@@ -63,8 +70,8 @@ enum Cancellation {
 }
 
 /// Executes a transaction sent by a Move account, which also pays for gas,
-/// with the versions assigned at sequencing when it is cancelled for
-/// `cancellation`.
+/// with the versions `SharedObjVerManager` assigns it when it is cancelled
+/// for `cancellation`.
 async fn execute_cancelled_move_account_transaction(
     cancellation: Cancellation,
 ) -> (TransactionEffects, Option<ExecutionError>) {
@@ -87,7 +94,7 @@ async fn execute_cancelled_move_account_transaction(
     let gas_ref = authority.get_object(&gas_id).unwrap().object_ref();
 
     let mut builder = ProgrammableTransactionBuilder::new();
-    let assigned_versions = match cancellation {
+    let (cancellation_reason, expected_versions) = match cancellation {
         Cancellation::RandomnessUnavailable => {
             let randomness_state = authority.get_object(&ObjectId::RANDOMNESS_STATE).unwrap();
             let Owner::Shared(randomness_initial_version) = randomness_state.owner else {
@@ -100,18 +107,29 @@ async fn execute_cancelled_move_account_transaction(
                     false,
                 )))
                 .unwrap();
-            vec![
-                VersionAssignment::new(ObjectId::RANDOMNESS_STATE, Version::RANDOMNESS_UNAVAILABLE),
-                VersionAssignment::new(account_id, Version::CANCELED_READ),
-            ]
+            (
+                CancelConsensusTransactionReason::DkgFailed,
+                vec![
+                    VersionAssignment::new(
+                        ObjectId::RANDOMNESS_STATE,
+                        Version::RANDOMNESS_UNAVAILABLE,
+                    ),
+                    VersionAssignment::new(account_id, Version::CANCELED_READ),
+                ],
+            )
         }
-        Cancellation::ExecutionWorkerCongestion(suggested_gas_price) => vec![
-            VersionAssignment::new(account_id, Version::CANCELED_READ),
-            VersionAssignment::new(
-                gas_id,
-                Version::new_congested_with_suggested_gas_price(suggested_gas_price).unwrap(),
-            ),
-        ],
+        Cancellation::ExecutionWorkerCongestion(suggested_gas_price) => (
+            CancelConsensusTransactionReason::ExecutionWorkerCongestion {
+                suggested_gas_price: Some(suggested_gas_price),
+            },
+            vec![
+                VersionAssignment::new(account_id, Version::CANCELED_READ),
+                VersionAssignment::new(
+                    gas_id,
+                    Version::new_congested_with_suggested_gas_price(suggested_gas_price).unwrap(),
+                ),
+            ],
+        ),
     };
     let tx = Transaction::new_programmable_allow_sponsor(
         sender,
@@ -135,6 +153,17 @@ async fn execute_cancelled_move_account_transaction(
     let verified = epoch_store.verify_transaction(tx).unwrap();
     let executable =
         VerifiedExecutableTransaction::new_from_checkpoint(verified, epoch_store.epoch(), 1);
+
+    let assigned_versions = SharedObjVerManager::assign_versions_for_transaction(
+        &epoch_store,
+        &Schedulable::Transaction(&executable),
+        &mut HashMap::new(),
+        &BTreeMap::from([(*executable.digest(), cancellation_reason)]),
+        epoch_store
+            .protocol_config()
+            .congestion_control_gas_price_feedback_mechanism(),
+    );
+    assert_eq!(assigned_versions, expected_versions);
 
     let env = ExecutionEnv::new().with_assigned_versions(assigned_versions);
     // With the P-COOL flow, a committee validator executes only

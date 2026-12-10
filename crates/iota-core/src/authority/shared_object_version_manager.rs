@@ -1256,7 +1256,7 @@ mod tests {
     // gas object, on the same three assignment paths as for a transaction
     // without shared inputs.
     #[tokio::test]
-    async fn test_assign_versions_for_tx_with_shared_input_cancelled_for_worker_congestion() {
+    async fn assign_versions_for_tx_with_shared_input_cancelled_for_worker_congestion() {
         let shared_object = Object::shared_for_testing();
         let id = shared_object.id();
         let init_shared_version = shared_object
