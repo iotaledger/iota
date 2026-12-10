@@ -1195,6 +1195,32 @@ async fn filtered_stream_skips_unmatched_checkpoint_with_pruned_objects() {
     server_handle.shutdown().await.expect("shutdown");
 }
 
+#[tokio::test]
+async fn stream_checkpoints_needing_pruned_objects_fails_with_failed_precondition() {
+    let (server_handle, mut client) = start_server_with_pruned_checkpoint_objects().await;
+
+    let request = stream_checkpoints_request("checkpoint.summary,transactions.output_objects");
+    let mut stream = client
+        .stream_checkpoints(request)
+        .await
+        .unwrap()
+        .into_inner();
+    let status = loop {
+        match stream.message().await {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("the stream must fail"),
+            Err(status) => break status,
+        }
+    };
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
+    assert!(
+        status.message().contains("narrow the read_mask"),
+        "{status:?}"
+    );
+
+    server_handle.shutdown().await.expect("shutdown");
+}
+
 fn stream_in_range(
     client: &GrpcClient,
     (start, end): (

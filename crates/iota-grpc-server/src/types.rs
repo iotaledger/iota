@@ -627,7 +627,7 @@ impl GrpcReader {
                             }
                         }
                         Err(e) => {
-                            yield Err(Status::internal(format!("transaction stream error: {e}")));
+                            yield Err(transaction_stream_status(&e));
                             return;
                         }
                     }
@@ -2019,6 +2019,29 @@ fn object_unavailable(key: &ObjectReference, store_read: bool) -> RpcError {
             unavailable_reason(store_read)
         ),
     )
+}
+
+/// The status of a checkpoint transaction stream that failed:
+/// `FAILED_PRECONDITION` if an object the read mask needs is missing,
+/// otherwise `INTERNAL`.
+fn transaction_stream_status(error: &anyhow::Error) -> Status {
+    // Only the object reads fail with a storage error of kind `Missing`; a
+    // missing transaction, effects or events is a plain error.
+    let missing_object = error
+        .downcast_ref::<iota_types::storage::error::Error>()
+        .filter(|error| error.kind() == Kind::Missing);
+    match missing_object {
+        Some(missing) => {
+            let detail = std::error::Error::source(missing)
+                .map_or_else(|| missing.to_string(), ToString::to_string);
+            Status::failed_precondition(format!(
+                "transaction stream error: {detail}; objects required by the requested fields \
+                 are unavailable {}narrow the read_mask",
+                unavailable_reason(false)
+            ))
+        }
+        None => Status::internal(format!("transaction stream error: {error}")),
+    }
 }
 
 fn verify_object(
