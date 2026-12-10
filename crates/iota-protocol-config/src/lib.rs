@@ -19,7 +19,7 @@ use tracing::{info, warn};
 
 /// The minimum and maximum protocol versions supported by this build.
 const MIN_PROTOCOL_VERSION: u64 = 1;
-pub const MAX_PROTOCOL_VERSION: u64 = 42;
+pub const MAX_PROTOCOL_VERSION: u64 = 43;
 
 /// Protocol version that IIP8 took effect.
 pub const PROTOCOL_VERSION_IIP8: u64 = 20;
@@ -335,6 +335,12 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             transaction publishes, as it does for an unattested one, in
 //             devnet and testnet.
 //             Charge bcs::to_bytes for the size of its input.
+// Version 43: Enable built-in Move authenticators in testnet.
+//             Enable creating SmartAccounts in testnet.
+//             Reject plain signatures for the addresses claims make explicit,
+//             in testnet.
+//             Accept `ClaimAccount` transactions, with the bounds on a claim's
+//             cost, in testnet.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -4506,6 +4512,25 @@ impl ProtocolConfig {
                     cfg.bcs_per_input_abstract_unit_cost = Some(20);
 
                     cfg.feature_flags.type_layout_cache_v2 = true;
+                }
+                43 => {
+                    if chain != Chain::Mainnet {
+                        // Enable built-in Move authenticators and creating
+                        // SmartAccounts in testnet.
+                        cfg.feature_flags.enable_builtin_move_authenticators = true;
+                        cfg.feature_flags.enable_smart_accounts = true;
+
+                        // Reject plain signatures for the addresses claims make
+                        // explicit.
+                        cfg.feature_flags
+                            .reject_plain_signatures_for_explicit_accounts = true;
+
+                        // Accept ClaimAccount in testnet, with the same bounds on
+                        // a claim's cost as devnet.
+                        cfg.claim_account_max_computation_units = Some(5_000);
+                        cfg.claim_account_storage_bytes_bound = Some(2_000);
+                        cfg.feature_flags.enable_claim_account_transaction = true;
+                    }
                 }
                 // Use this template when making changes:
                 //
