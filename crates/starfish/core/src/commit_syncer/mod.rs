@@ -140,8 +140,10 @@ impl CommitSyncType {
     }
 }
 
-/// Verifies that the fetched headers are exactly the requested ones, in any
-/// order. Requested refs must be distinct.
+/// Verifies that each fetched header is one of the requested ones and comes at
+/// most once, in any order. Requested refs must be distinct. Fewer headers than
+/// requested are accepted, since an honest peer leaves out the headers it does
+/// not store.
 pub(crate) fn verify_fetched_headers(
     peer: AuthorityIndex,
     request_block_refs: &[BlockRef],
@@ -154,15 +156,6 @@ pub(crate) fn verify_fetched_headers(
             received: serialized_block_headers.len(),
         });
     }
-    if serialized_block_headers.len() < request_block_refs.len() {
-        return Err(ConsensusError::NotEnoughHeadersFetched {
-            peer,
-            requested: request_block_refs.len(),
-            received: serialized_block_headers.len(),
-        });
-    }
-    // Counts match, so consuming a distinct requested ref per header drains
-    // the set exactly when no header errors below.
     let mut pending_refs: BTreeSet<BlockRef> = request_block_refs.iter().cloned().collect();
     serialized_block_headers
         .into_iter()
@@ -977,8 +970,9 @@ pub(crate) mod tests {
 
     /// Fake `NetworkClient` for commit syncer tests, serving preset responses.
     /// With no preset response, `fetch_commits_and_transactions` fails the
-    /// fetch, `fetch_block_headers` answers from `stored_block_headers`, while
-    /// the other fetch endpoints panic as unimplemented.
+    /// fetch, `fetch_block_headers` answers from `stored_block_headers`,
+    /// `fetch_transactions` answers from `stored_transactions`, while the other
+    /// fetch endpoints panic as unimplemented.
     #[derive(Default)]
     pub(crate) struct FakeNetworkClient {
         pub(crate) commits_and_transactions: Option<(Vec<Bytes>, Vec<Bytes>, Vec<Bytes>)>,
@@ -1007,6 +1001,11 @@ pub(crate) mod tests {
         pub(crate) stored_block_headers: BTreeMap<BlockRef, Bytes>,
         /// Peers whose `fetch_block_headers` fails as a connection error.
         pub(crate) unreachable_header_peers: Vec<AuthorityIndex>,
+        /// Payloads `fetch_transactions` serves by requested ref when no preset
+        /// response is set; a ref without an entry is left out of the answer.
+        pub(crate) stored_transactions: BTreeMap<TransactionRef, Bytes>,
+        /// Every transaction ref asked for, in the order it was asked.
+        pub(crate) requested_transaction_refs: parking_lot::Mutex<Vec<TransactionRef>>,
     }
 
     #[async_trait::async_trait]
@@ -1023,12 +1022,20 @@ pub(crate) mod tests {
         async fn fetch_transactions(
             &self,
             _peer: AuthorityIndex,
-            _transaction_refs: Vec<TransactionRef>,
+            transaction_refs: Vec<TransactionRef>,
             _timeout: Duration,
         ) -> ConsensusResult<Vec<Bytes>> {
+            self.requested_transaction_refs
+                .lock()
+                .extend(transaction_refs.iter().copied());
             match &self.transactions {
                 Some(response) => Ok(response.clone()),
-                None => unimplemented!("Unimplemented"),
+                None => Ok(transaction_refs
+                    .iter()
+                    .filter_map(|transaction_ref| {
+                        self.stored_transactions.get(transaction_ref).cloned()
+                    })
+                    .collect()),
             }
         }
 
@@ -1540,17 +1547,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn verify_fetched_headers_rejects_missing_headers() {
+    fn verify_fetched_headers_accepts_missing_headers() {
         let (refs, mut headers) = test_headers(2);
         headers.truncate(1);
-        let result = verify_fetched_headers(AuthorityIndex::new_for_test(1), &refs, headers);
-        assert!(matches!(
-            result,
-            Err(ConsensusError::NotEnoughHeadersFetched {
-                requested: 2,
-                received: 1,
-                ..
-            })
-        ));
+        let verified =
+            verify_fetched_headers(AuthorityIndex::new_for_test(1), &refs, headers).unwrap();
+        assert_eq!(
+            verified
+                .iter()
+                .map(|header| header.reference())
+                .collect::<Vec<_>>(),
+            vec![refs[0]]
+        );
     }
 }

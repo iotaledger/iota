@@ -947,7 +947,17 @@ impl<C: NetworkClient> FastCommitSyncer<C> {
                 {
                     Ok(Ok(serialized_headers)) => {
                         // Verify headers match requested refs
-                        match verify_fetched_headers(authority, &chunk_refs, serialized_headers) {
+                        match verify_fetched_headers(authority, &chunk_refs, serialized_headers)
+                            .and_then(|headers| {
+                                if headers.len() < chunk_refs.len() {
+                                    return Err(ConsensusError::NotEnoughHeadersFetched {
+                                        peer: authority,
+                                        requested: chunk_refs.len(),
+                                        received: headers.len(),
+                                    });
+                                }
+                                Ok(headers)
+                            }) {
                             Ok(headers) => {
                                 inner.context.peer_responsiveness.record_success(
                                     DataSource::FastCommitSyncer,
