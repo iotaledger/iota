@@ -519,30 +519,6 @@ where
     Ok(validators)
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Eq, PartialEq, Default)]
-pub struct PoolTokenExchangeRate {
-    iota_amount: u64,
-    pool_token_amount: u64,
-}
-
-impl PoolTokenExchangeRate {
-    /// Rate of the staking pool, pool token amount : IOTA amount
-    pub fn rate(&self) -> f64 {
-        if self.iota_amount == 0 {
-            1_f64
-        } else {
-            self.pool_token_amount as f64 / self.iota_amount as f64
-        }
-    }
-
-    pub fn new_for_testing(iota_amount: u64, pool_token_amount: u64) -> Self {
-        Self {
-            iota_amount,
-            pool_token_amount,
-        }
-    }
-}
-
 #[derive(Debug)]
 pub struct AdvanceEpochParams {
     pub epoch: u64,

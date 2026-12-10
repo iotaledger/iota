@@ -38,7 +38,7 @@ pub fn examine_genesis_checkpoint(genesis: UnsignedGenesis) {
         .collect::<BTreeMap<_, _>>();
     let validator_pool_id_map = validator_set
         .iter()
-        .map(|v| (v.staking_pool.id, v))
+        .map(|v| (*v.staking_pool.id.object_id(), v))
         .collect::<BTreeMap<_, _>>();
 
     let mut validator_options: Vec<_> = validator_map.keys().copied().collect();
@@ -91,7 +91,10 @@ pub fn examine_genesis_checkpoint(genesis: UnsignedGenesis) {
                     entry.insert(object_id_str, (STR_STAKED_IOTA, staked_iota.principal()));
                     // Assert pool id is associated with a known validator.
                     let validator = validator_pool_id_map.get(staked_iota.pool_id()).unwrap();
-                    assert_eq!(validator.staking_pool.id, *staked_iota.pool_id());
+                    assert_eq!(
+                        *validator.staking_pool.id.object_id(),
+                        *staked_iota.pool_id()
+                    );
                     staked_iota_map.insert(object.id(), staked_iota);
                 } else {
                     other_object_map.insert(object.id(), move_object.clone());
