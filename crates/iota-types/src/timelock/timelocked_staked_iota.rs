@@ -1,62 +1,9 @@
 // Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use iota_sdk_move_types::iota_framework::object::UID;
-use iota_sdk_types::ObjectId;
-use serde::{Deserialize, Serialize};
+use iota_sdk_move_types::iota_system::timelocked_staking::TimelockedStakedIota;
 
-use crate::{committee::EpochId, error::IotaError, governance::StakedIota, object::Object};
-
-/// Rust version of the Move
-/// stardust::timelocked_staked_iota::TimelockedStakedIota type.
-#[derive(Debug, Serialize, Deserialize, Clone, Eq, PartialEq)]
-pub struct TimelockedStakedIota {
-    id: UID,
-    /// A self-custodial object holding the staked IOTA tokens.
-    staked_iota: StakedIota,
-    /// This is the epoch time stamp of when the lock expires.
-    expiration_timestamp_ms: u64,
-    /// Timelock related label.
-    label: Option<String>,
-}
-
-impl TimelockedStakedIota {
-    /// Get the TimelockedStakedIota's `id`.
-    pub fn id(&self) -> ObjectId {
-        self.id.id.bytes
-    }
-
-    /// Get the wrapped StakedIota's `pool_id`.
-    pub fn pool_id(&self) -> ObjectId {
-        self.staked_iota.pool_id()
-    }
-
-    /// Get the wrapped StakedIota's `activation_epoch`.
-    pub fn activation_epoch(&self) -> EpochId {
-        self.staked_iota.activation_epoch()
-    }
-
-    /// Get the wrapped StakedIota's `request_epoch`.
-    pub fn request_epoch(&self) -> EpochId {
-        // TODO: this might change when we implement warm up period.
-        self.staked_iota.activation_epoch().saturating_sub(1)
-    }
-
-    /// Get the wrapped StakedIota's `principal`.
-    pub fn principal(&self) -> u64 {
-        self.staked_iota.principal()
-    }
-
-    /// Get the TimelockedStakedIota's `expiration_timestamp_ms`.
-    pub fn expiration_timestamp_ms(&self) -> u64 {
-        self.expiration_timestamp_ms
-    }
-
-    /// Get the TimelockedStakedIota's `label``.
-    pub fn label(&self) -> &Option<String> {
-        &self.label
-    }
-}
+use crate::{error::IotaError, object::Object};
 
 impl TryFrom<&Object> for TimelockedStakedIota {
     type Error = IotaError;
