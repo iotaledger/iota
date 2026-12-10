@@ -37,7 +37,9 @@ use iota_package_resolver::{
     Limits, Package, PackageStore, PackageStoreWithLruCache, Resolver,
     error::Error as PackageResolverError,
 };
-use iota_sdk_move_types::iota_framework::{balance::Supply, coin::TreasuryCap, vec_map::VecMap};
+use iota_sdk_move_types::iota_framework::{
+    balance::Supply, coin::TreasuryCap, coin_manager::CoinManager, vec_map::VecMap,
+};
 use iota_sdk_types::{
     Address, CheckpointDigest, Digest, ObjectId, StructTag, TransactionDigest, TransactionEvents,
     TypeTag, Version,
@@ -45,7 +47,6 @@ use iota_sdk_types::{
 use iota_transaction_builder::DataReader;
 use iota_types::{
     base_types::VersionNumber,
-    coin_manager::CoinManager,
     committee::EpochId,
     digests::ChainIdentifier,
     dynamic_field::{DynamicFieldInfo, DynamicFieldName, visitor as DFV},
@@ -2773,14 +2774,7 @@ impl IndexerReader {
             Ok(
                 coin_manager_obj.and_then(|m| match (m.metadata, m.immutable_metadata) {
                     (Some(metadata), _) => metadata.try_into().ok(),
-                    (_, Some(immutable_metadata)) => Some(IotaCoinMetadata {
-                        decimals: immutable_metadata.decimals,
-                        name: immutable_metadata.name,
-                        symbol: immutable_metadata.symbol,
-                        description: immutable_metadata.description,
-                        icon_url: immutable_metadata.icon_url,
-                        id: None,
-                    }),
+                    (_, Some(immutable_metadata)) => immutable_metadata.try_into().ok(),
                     (None, None) => None,
                 }),
             )
@@ -2790,11 +2784,11 @@ impl IndexerReader {
     fn get_coin_manager_obj(
         &self,
         coin_type: StructTag,
-    ) -> Result<Option<CoinManager>, IndexerError> {
+    ) -> Result<Option<CoinManager<()>>, IndexerError> {
         let coin_manager_type = StructTag::new_coin_manager(coin_type);
         let coin_manager_object = self
             .get_singleton_object(coin_manager_type)?
-            .and_then(|o| CoinManager::try_from(o).ok());
+            .and_then(|o| CoinManager::<()>::try_from(o).ok());
         Ok(coin_manager_object)
     }
 
@@ -2835,7 +2829,7 @@ impl IndexerReader {
     ) -> Result<Option<Supply<()>>, IndexerError> {
         let tag = StructTag::new_coin_manager(coin_struct.clone());
         Ok(self
-            .get_object_as::<CoinManager>(tag)?
+            .get_object_as::<CoinManager<()>>(tag)?
             .map(|mgr| mgr.treasury_cap.total_supply))
     }
 
