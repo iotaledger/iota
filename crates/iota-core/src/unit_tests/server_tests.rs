@@ -2359,8 +2359,8 @@ async fn test_v2_notify_capabilities_feature_disabled() {
 /// A validator outside the committee signs a capability notification larger
 /// than consensus accepts and sends it more times than the receiving validator
 /// has submit permits. The endpoint refuses every copy with the size limit, so
-/// none is stored or handed to consensus, every submit permit stays free, and
-/// the receiving validator's `EndOfPublish` still reaches consensus at once.
+/// none is stored or handed to consensus, none takes a submit permit, and the
+/// receiving validator's `EndOfPublish` still reaches consensus at once.
 #[tokio::test]
 async fn oversized_capability_notification_refused_without_holding_submit_permits() {
     use std::{
@@ -2512,7 +2512,9 @@ async fn oversized_capability_notification_refused_without_holding_submit_permit
         .unwrap();
     assert_eq!(epoch_store.epoch(), 1);
 
-    const PERMITS: usize = 4;
+    // The ordinary notification holds one permit to the end of the test,
+    // because nothing marks it processed, so exactly one stays free.
+    const PERMITS: usize = 2;
     let accepted = Arc::new(StdMutex::new(vec![]));
     let refused = Arc::new(AtomicUsize::new(0));
     let adapter = Arc::new(ConsensusAdapter::new(
@@ -2631,7 +2633,7 @@ async fn oversized_capability_notification_refused_without_holding_submit_permit
     );
     adapter
         .check_consensus_overload()
-        .expect("every submit permit should stay free");
+        .expect("no oversized copy may hold a submit permit");
 
     let end_of_publish = ConsensusTransaction::new_end_of_publish(state.name);
     let end_of_publish_key = end_of_publish.key();
