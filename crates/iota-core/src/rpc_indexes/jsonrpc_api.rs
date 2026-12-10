@@ -55,7 +55,7 @@ use super::{
     schema::{
         CoinIndexInfo, CoinIndexKey, EventId, EventIndex, HistoryBucket, IndexGroup,
         OwnerIndexInfo, OwnerIndexKey, OwnerTypeFilter, TotalBalance, coin_manager_coin_type,
-        owner_bounds,
+        coin_metadata_coin_type, owner_bounds, treasury_cap_coin_type,
     },
 };
 use crate::epoch_buckets::absent_if_dropped;
@@ -1096,13 +1096,11 @@ impl RpcIndexesStore {
     /// other type and for a coin type the table has no such object of. The
     /// object may have been wrapped since, e.g. into a coin manager.
     pub fn find_coin_object_id(&self, object_type: &StructTag) -> IotaResult<Option<ObjectId>> {
-        use iota_types::coin::{CoinMetadata, TreasuryCap};
-
         let (coin_type, pick): (StructTag, fn(&CoinIndexInfo) -> Option<ObjectId>) =
-            if let Some(coin_type) = CoinMetadata::is_coin_metadata_with_coin_type(object_type) {
-                (coin_type.clone(), |info| info.coin_metadata_object_id)
-            } else if let Some(coin_type) = TreasuryCap::is_treasury_with_coin_type(object_type) {
-                (coin_type.clone(), |info| info.treasury_object_id)
+            if let Some(coin_type) = coin_metadata_coin_type(object_type) {
+                (coin_type, |info| info.coin_metadata_object_id)
+            } else if let Some(coin_type) = treasury_cap_coin_type(object_type) {
+                (coin_type, |info| info.treasury_object_id)
             } else if let Some(coin_type) = coin_manager_coin_type(object_type) {
                 (coin_type, |info| info.coin_manager_object_id)
             } else {

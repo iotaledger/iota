@@ -3,13 +3,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use iota_sdk_move_types::iota_framework::{
-    balance::{Balance, Supply},
-    coin::Coin,
+    balance::Balance,
+    coin::{Coin, CoinMetadata, TreasuryCap},
     object::UID,
 };
-use iota_sdk_types::{Identifier, ObjectId, StructTag, TypeTag};
+use iota_sdk_types::{Identifier, ObjectId};
 use move_core_types::{account_address::AccountAddress, ident_str, identifier::IdentStr};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::{
     error::{ExecutionError, ExecutionErrorKind, IotaError},
@@ -85,41 +85,16 @@ impl<T> CoinExt<T> for Coin<T> {
     }
 }
 
-// Rust version of the Move iota::coin::TreasuryCap type
-#[derive(Debug, Serialize, Deserialize, Clone, Eq, PartialEq)]
-pub struct TreasuryCap {
-    pub id: UID,
-    pub total_supply: Supply<()>,
-}
-
-impl TreasuryCap {
-    /// Create a TreasuryCap from BCS bytes
-    pub fn from_bcs_bytes(content: &[u8]) -> Result<Self, IotaError> {
-        bcs::from_bytes(content).map_err(|err| IotaError::ObjectDeserialization {
-            error: format!("Unable to deserialize TreasuryCap object: {err}"),
-        })
-    }
-
-    /// Checks if the provided type is `TreasuryCap<T>`, returning the type T if
-    /// so.
-    pub fn is_treasury_with_coin_type(other: &StructTag) -> Option<&StructTag> {
-        if other.is_treasury_cap() {
-            match other.type_params().first() {
-                Some(TypeTag::Struct(coin_type)) => Some(coin_type),
-                _ => None,
-            }
-        } else {
-            None
-        }
-    }
-}
-
-impl TryFrom<Object> for TreasuryCap {
+impl TryFrom<Object> for TreasuryCap<()> {
     type Error = IotaError;
     fn try_from(object: Object) -> Result<Self, Self::Error> {
         if let Some(o) = object.data.as_opt_struct() {
             if o.struct_tag().is_treasury_cap() {
-                return TreasuryCap::from_bcs_bytes(o.contents());
+                return bcs::from_bytes(o.contents()).map_err(|err| {
+                    IotaError::ObjectDeserialization {
+                        error: format!("Unable to deserialize TreasuryCap object: {err}"),
+                    }
+                });
             }
         }
 
@@ -129,57 +104,23 @@ impl TryFrom<Object> for TreasuryCap {
     }
 }
 
-// Rust version of the Move iota::coin::CoinMetadata type
-#[derive(Debug, Serialize, Deserialize, Clone, Eq, PartialEq)]
-pub struct CoinMetadata {
-    pub id: UID,
-    /// Number of decimal places the coin uses.
-    pub decimals: u8,
-    /// Name for the token
-    pub name: String,
-    /// Symbol for the token
-    pub symbol: String,
-    /// Description of the token
-    pub description: String,
-    /// URL for the token logo
-    pub icon_url: Option<String>,
-}
-
-impl CoinMetadata {
-    /// Create a coin from BCS bytes
-    pub fn from_bcs_bytes(content: &[u8]) -> Result<Self, IotaError> {
-        bcs::from_bytes(content).map_err(|err| IotaError::ObjectDeserialization {
-            error: format!("Unable to deserialize CoinMetadata object: {err}"),
-        })
-    }
-
-    /// Checks if the provided type is `CoinMetadata<T>`, returning the type T
-    /// if so.
-    pub fn is_coin_metadata_with_coin_type(other: &StructTag) -> Option<&StructTag> {
-        if other.is_coin_metadata() {
-            match other.type_params().first() {
-                Some(TypeTag::Struct(coin_type)) => Some(coin_type),
-                _ => None,
-            }
-        } else {
-            None
-        }
-    }
-}
-
-impl TryFrom<Object> for CoinMetadata {
+impl TryFrom<Object> for CoinMetadata<()> {
     type Error = IotaError;
     fn try_from(object: Object) -> Result<Self, Self::Error> {
         TryFrom::try_from(&object)
     }
 }
 
-impl TryFrom<&Object> for CoinMetadata {
+impl TryFrom<&Object> for CoinMetadata<()> {
     type Error = IotaError;
     fn try_from(object: &Object) -> Result<Self, Self::Error> {
         if let Some(o) = object.data.as_opt_struct() {
             if o.struct_tag().is_coin_metadata() {
-                return CoinMetadata::from_bcs_bytes(o.contents());
+                return bcs::from_bytes(o.contents()).map_err(|err| {
+                    IotaError::ObjectDeserialization {
+                        error: format!("Unable to deserialize CoinMetadata object: {err}"),
+                    }
+                });
             }
         }
 

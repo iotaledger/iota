@@ -11,7 +11,11 @@ use std::{
 
 use iota_common::debug_fatal;
 use iota_protocol_config::ProtocolConfig;
-use iota_sdk_move_types::iota_framework::{balance::Balance, coin::Coin, object::UID};
+use iota_sdk_move_types::iota_framework::{
+    balance::Balance,
+    coin::{Coin, CoinMetadata, TreasuryCap},
+    object::UID,
+};
 pub use iota_sdk_types::Object as ObjectInner;
 use iota_sdk_types::{
     Address, MovePackage, MoveStruct, ObjectData, ObjectId, ObjectReference, Owner, StructTag,
@@ -24,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use self::{balance_traversal::BalanceTraversal, bounded_visitor::BoundedVisitor};
 use crate::{
-    coin::{CoinExt, CoinMetadata, TreasuryCap},
+    coin::CoinExt,
     crypto::deterministic_random_account_private_key,
     error::{
         ExecutionError, ExecutionErrorKind, IotaError, IotaResult, UserInputError, UserInputResult,
@@ -658,7 +662,7 @@ impl Object {
         .into()
     }
 
-    pub fn treasury_cap_for_testing(struct_tag: StructTag, treasury_cap: TreasuryCap) -> Self {
+    pub fn treasury_cap_for_testing(struct_tag: StructTag, treasury_cap: TreasuryCap<()>) -> Self {
         let data = ObjectData::Struct(
             MoveStruct::new(
                 StructTag::new_treasury_cap(struct_tag).into(),
@@ -676,7 +680,7 @@ impl Object {
         .into()
     }
 
-    pub fn coin_metadata_for_testing(struct_tag: StructTag, metadata: CoinMetadata) -> Self {
+    pub fn coin_metadata_for_testing(struct_tag: StructTag, metadata: CoinMetadata<()>) -> Self {
         let data = ObjectData::Struct(
             MoveStruct::new(
                 StructTag::new_coin_metadata(struct_tag).into(),

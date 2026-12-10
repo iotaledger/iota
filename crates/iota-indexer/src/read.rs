@@ -37,7 +37,7 @@ use iota_package_resolver::{
     Limits, Package, PackageStore, PackageStoreWithLruCache, Resolver,
     error::Error as PackageResolverError,
 };
-use iota_sdk_move_types::iota_framework::{balance::Supply, vec_map::VecMap};
+use iota_sdk_move_types::iota_framework::{balance::Supply, coin::TreasuryCap, vec_map::VecMap};
 use iota_sdk_types::{
     Address, CheckpointDigest, Digest, ObjectId, StructTag, TransactionDigest, TransactionEvents,
     TypeTag, Version,
@@ -45,7 +45,6 @@ use iota_sdk_types::{
 use iota_transaction_builder::DataReader;
 use iota_types::{
     base_types::VersionNumber,
-    coin::TreasuryCap,
     coin_manager::CoinManager,
     committee::EpochId,
     digests::ChainIdentifier,
@@ -2773,7 +2772,7 @@ impl IndexerReader {
             let coin_manager_obj = self.get_coin_manager_obj(coin_struct)?;
             Ok(
                 coin_manager_obj.and_then(|m| match (m.metadata, m.immutable_metadata) {
-                    (Some(metadata), _) => Some(metadata.into()),
+                    (Some(metadata), _) => metadata.try_into().ok(),
                     (_, Some(immutable_metadata)) => Some(IotaCoinMetadata {
                         decimals: immutable_metadata.decimals,
                         name: immutable_metadata.name,
@@ -2826,7 +2825,7 @@ impl IndexerReader {
     ) -> Result<Option<Supply<()>>, IndexerError> {
         let tag = StructTag::new_treasury_cap(coin_struct.clone());
         Ok(self
-            .get_object_as::<TreasuryCap>(tag)?
+            .get_object_as::<TreasuryCap<()>>(tag)?
             .map(|tc| tc.total_supply))
     }
 
