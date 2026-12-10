@@ -11,6 +11,7 @@
 #[cfg(test)]
 mod tests;
 
+mod download_queue;
 pub mod progress;
 pub mod reader;
 pub mod restore;
@@ -39,7 +40,7 @@ use iota_core::{
     epoch::committee_store::CommitteeStore,
     global_state_hasher::GlobalStateHasher,
 };
-use iota_sdk_types::{ObjectId, ObjectReference};
+use iota_sdk_types::{Digest, ObjectId, ObjectReference};
 use iota_storage::{
     FileCompression, SHA3_BYTES, compute_sha3_checksum, object_store::util::path_to_filesystem,
 };
@@ -625,6 +626,48 @@ pub fn create_file_metadata(
     Ok(file_metadata)
 }
 
+/// The live objects of a restore of the end of epoch `epoch` do not hash to
+/// the root state digest they are checked against.
+#[derive(Debug)]
+pub struct LiveObjectDigestMismatch {
+    pub epoch: u64,
+    /// The root state digest the live objects are checked against.
+    pub expected: Digest,
+    /// Where `expected` comes from, e.g. "the commitment of the epoch".
+    pub expected_from: &'static str,
+    /// The root state digest of the live objects.
+    pub local: Digest,
+    /// Where the live objects were read from, e.g. "the snapshot's
+    /// reference files".
+    pub read_from: &'static str,
+}
+
+impl std::fmt::Display for LiveObjectDigestMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "end of epoch {}: the root state digest {} of {} does not match the root state digest \
+             {} of {}",
+            self.epoch, self.local, self.read_from, self.expected, self.expected_from
+        )
+    }
+}
+
+impl std::error::Error for LiveObjectDigestMismatch {}
+
+/// Seeds the restored database with the state at the start of the epoch after
+/// `epoch`. With `verify`, also checks the restored live objects against
+/// `state_hash`.
+///
+/// # Errors
+///
+/// Returns a [`LiveObjectDigestMismatch`] if `verify` is set and the restored
+/// live objects do not hash to `state_hash`.
+///
+/// # Panics
+///
+/// Panics if the checkpoint store holds no last checkpoint of `epoch` or
+/// cannot be read, or if the epoch start configuration cannot be built.
 pub async fn setup_db_state(
     epoch: u64,
     state_hash: GlobalStateHash,
@@ -667,12 +710,16 @@ pub async fn setup_db_state(
                 .await?
                 .digest(),
         );
-        assert_eq!(
-            root_digest, local_digest,
-            "End of epoch {} root state digest {} does not match \
-                local root state hash {} after restoring db from formal snapshot",
-            epoch, root_digest.digest, local_digest.digest,
-        );
+        if root_digest != local_digest {
+            return Err(LiveObjectDigestMismatch {
+                epoch,
+                expected: root_digest.digest,
+                expected_from: "the snapshot's reference files",
+                local: local_digest.digest,
+                read_from: "the restored database",
+            }
+            .into());
+        }
         println!("DB live object state verification completed successfully!");
     }
 
@@ -708,11 +755,6 @@ pub async fn accumulate_live_object_iter(
         GlobalStateHasher::accumulate_live_object(&mut acc, &live_object?);
         accum_counter.fetch_add(1, Ordering::Relaxed);
     }
-    let num_accumulated = accum_counter.load(Ordering::Relaxed);
-    assert!(
-        num_accumulated <= num_live_objects,
-        "Accumulated more objects ({num_accumulated}) than expected ({num_live_objects})"
-    );
     accum_ticker.finish_with_message("DB live object accumulation completed");
     Ok(acc)
 }

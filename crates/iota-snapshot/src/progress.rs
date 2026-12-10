@@ -16,6 +16,7 @@
 
 use std::{
     borrow::Cow,
+    num::NonZeroUsize,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -27,15 +28,26 @@ use anyhow::{Context, Result, ensure};
 use backoff::future::retry;
 use bytes::Bytes;
 use fastcrypto::hash::{HashFunction, Sha3_256};
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt};
 use indicatif::{
     FormattedDuration, HumanBytes, HumanCount, HumanDuration, MultiProgress, ProgressBar,
     ProgressDrawTarget, ProgressStyle,
 };
-use iota_storage::object_store::{ObjectStoreGetExt, ObjectStorePutExt, util::put};
+use iota_storage::object_store::{ObjectStoreGetExt, ObjectStorePutExt};
 use object_store::path::Path;
-use tokio::task::JoinHandle;
-use tracing::{error, info, warn};
+use tokio::{task::JoinHandle, time::Instant};
+use tracing::{info, warn};
+
+use crate::download_queue::{
+    DownloadFailure, DownloadQueue, DownloadRetries, FailedAttempt, ParallelDownloads,
+    classify_download_failure,
+};
+
+/// How long a file is retried, counting its attempts and the pauses between
+/// them, before it gives up, unless the caller sets another timeout. A failed
+/// download is tried at least twice, unless the file is missing or access is
+/// denied.
+pub const DEFAULT_DOWNLOAD_RETRY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// The `tracing` target every status line is logged under, so that a caller
 /// which otherwise silences its logs can keep them.
@@ -257,7 +269,13 @@ pub async fn fetch_total_bytes(
                 // error out of thousands of lookups doesn't hide the totals,
                 // but give up quickly rather than stall the restore.
                 let size = retry(size_lookup_backoff(), || async {
-                    store.object_size(&path).await.map_err(classify_for_retry)
+                    store.object_size(&path).await.map_err(|e| {
+                        if is_permanent_download_error(&e) {
+                            backoff::Error::permanent(e)
+                        } else {
+                            backoff::Error::transient(e)
+                        }
+                    })
                 })
                 .await;
                 bar.inc(1);
@@ -291,28 +309,10 @@ fn steady_tick_when_drawn(bar: &ProgressBar) {
     }
 }
 
-/// Wrap `err` for [`retry`]: an error retrying cannot fix — a missing object
-/// or denied access — gives up immediately, everything else is retried.
-fn classify_for_retry(err: anyhow::Error) -> backoff::Error<anyhow::Error> {
-    let is_permanent = err.chain().any(|cause| {
-        cause
-            .downcast_ref::<reqwest::Error>()
-            .and_then(reqwest::Error::status)
-            .is_some_and(|status| {
-                matches!(
-                    status,
-                    reqwest::StatusCode::NOT_FOUND
-                        | reqwest::StatusCode::FORBIDDEN
-                        | reqwest::StatusCode::UNAUTHORIZED
-                )
-            })
-    });
-
-    if is_permanent {
-        backoff::Error::permanent(err)
-    } else {
-        backoff::Error::transient(err)
-    }
+/// Whether `err` is a download failure that retrying cannot fix: a missing
+/// file or denied access.
+pub(crate) fn is_permanent_download_error(err: &anyhow::Error) -> bool {
+    classify_download_failure(err) == DownloadFailure::Permanent
 }
 
 fn size_lookup_backoff() -> backoff::ExponentialBackoff {
@@ -330,10 +330,13 @@ fn size_lookup_backoff() -> backoff::ExponentialBackoff {
 /// "Downloading files".
 pub struct DownloadProgressBar {
     bar: ProgressBar,
+    multi_progress: MultiProgress,
     num_files: u64,
     files_done: AtomicU64,
     byte_denominated: bool,
     ticker: ProgressTicker,
+    // Every byte received, failed attempts included.
+    bytes_received: Arc<AtomicU64>,
 }
 
 impl DownloadProgressBar {
@@ -371,18 +374,27 @@ impl DownloadProgressBar {
         };
         Self {
             bar: bar.clone(),
+            multi_progress: m.clone(),
             num_files,
             files_done: AtomicU64::new(0),
             byte_denominated: total_bytes.is_some(),
             ticker: ProgressTicker::spawn(bar, phase, unit, None),
+            bytes_received: Arc::new(AtomicU64::new(0)),
         }
     }
 
     /// Record `n` freshly received bytes of an in-flight download.
     pub fn add_bytes(&self, n: u64) {
+        self.bytes_received.fetch_add(n, Ordering::Relaxed);
         if self.byte_denominated {
             self.bar.inc(n);
         }
+    }
+
+    /// Counts every byte [`Self::add_bytes`] recorded, including those that
+    /// [`Self::remove_bytes`] rolled back.
+    pub(crate) fn bytes_received(&self) -> Arc<AtomicU64> {
+        self.bytes_received.clone()
     }
 
     /// Roll back bytes recorded by a failed download attempt, so the retry
@@ -417,101 +429,176 @@ impl DownloadProgressBar {
     pub fn bar(&self) -> &ProgressBar {
         &self.bar
     }
+
+    /// The display the bar was added to.
+    pub(crate) fn multi_progress(&self) -> &MultiProgress {
+        &self.multi_progress
+    }
+}
+
+/// Makes one attempt to download `src` from `store`, recording received chunks
+/// on `progress` as they arrive. A failed attempt's bytes are rolled back so
+/// that a retry doesn't count them twice. An empty response counts as a failed
+/// attempt: no snapshot file is legitimately empty, and a store may serve one
+/// transiently.
+pub(crate) async fn download_attempt<S: ObjectStoreGetExt>(
+    store: &S,
+    src: &Path,
+    progress: &DownloadProgressBar,
+) -> Result<Bytes, FailedAttempt> {
+    let start = Instant::now();
+    let attempt_bytes = AtomicU64::new(0);
+    store
+        .get_bytes_with_progress(src, &|n| {
+            attempt_bytes.fetch_add(n, Ordering::Relaxed);
+            progress.add_bytes(n);
+        })
+        .await
+        .and_then(|bytes| {
+            ensure!(!bytes.is_empty(), "downloaded empty file {src}");
+            Ok(bytes)
+        })
+        .map_err(|error| {
+            progress.remove_bytes(attempt_bytes.load(Ordering::Relaxed));
+            FailedAttempt::Download {
+                error,
+                took: start.elapsed(),
+            }
+        })
 }
 
 /// Download `src` from `store` with retries, recording received chunks on
 /// `progress` as they arrive. A failed attempt's bytes are rolled back so the
 /// retry doesn't count them twice. An empty response counts as a failed
-/// attempt: no snapshot file is legitimately empty, and a store may serve one
-/// transiently.
-pub async fn get_with_progress<S: ObjectStoreGetExt>(
+/// attempt.
+///
+/// The attempts follow `retries`. A missing file or denied access is not
+/// retried.
+pub(crate) async fn get_with_progress<S: ObjectStoreGetExt>(
     store: &S,
     src: &Path,
     progress: &DownloadProgressBar,
+    retries: &DownloadRetries,
 ) -> Result<Bytes> {
-    retry(backoff::ExponentialBackoff::default(), || async {
-        let attempt_bytes = AtomicU64::new(0);
-        store
-            .get_bytes_with_progress(src, &|n| {
-                attempt_bytes.fetch_add(n, Ordering::Relaxed);
-                progress.add_bytes(n);
-            })
-            .await
-            .and_then(|bytes| {
-                ensure!(!bytes.is_empty(), "Downloaded empty file {src}");
-                Ok(bytes)
-            })
-            .map_err(|e| {
-                progress.remove_bytes(attempt_bytes.load(Ordering::Relaxed));
-                error!("Failed to read file {src} from object store with error: {e:?}");
-                classify_for_retry(e)
-            })
-    })
-    .await
+    let mut parallel_downloads = ParallelDownloads::new(NonZeroUsize::MIN);
+    let mut queue = DownloadQueue::new(
+        [(src.clone(), ())],
+        |_path: &Path, _file: &()| download_attempt(store, src, progress).boxed(),
+        &mut parallel_downloads,
+        retries.clone(),
+        progress.multi_progress().clone(),
+        progress.bytes_received(),
+    );
+    let ((), bytes) = queue
+        .next()
+        .await
+        .context("the download queue of one file returned no file")??;
+    Ok(bytes)
 }
 
 /// Download the single file `src` from `store` with retries, reporting the
 /// bytes as they arrive on a bar of its own under `phase` — for a file big
-/// enough that a restore shouldn't sit silent while it downloads.
-pub async fn get_single_file_with_progress<S: ObjectStoreGetExt>(
+/// enough that a restore shouldn't sit silent while it downloads. The retries
+/// follow [`get_with_progress`].
+pub(crate) async fn get_single_file_with_progress<S: ObjectStoreGetExt>(
     store: &S,
     src: &Path,
     phase: &'static str,
     m: &MultiProgress,
+    retries: &DownloadRetries,
 ) -> Result<Bytes> {
     // The size only feeds the bar's totals, so a failed lookup costs the size
     // and ETA rather than the download.
     let total_bytes = store.object_size(src).await.ok();
     let progress = DownloadProgressBar::new(m, phase, 1, total_bytes);
-    let bytes = get_with_progress(store, src, &progress).await?;
+    let bytes = get_with_progress(store, src, &progress, retries).await?;
     progress.finish_with_message("Download complete");
     Ok(bytes)
 }
 
 /// Copy every `(path, sha3_digest)` in `files` from `src_store` to
-/// `dest_store` in parallel, recording downloaded chunks and each completed
-/// file on `progress` and failing on the first copy that fails. A download
-/// whose bytes don't hash to its manifest digest — a truncated file, say — is
-/// rejected instead of being written to `dest_store`.
-pub async fn copy_files_with_progress<S: ObjectStoreGetExt, D: ObjectStorePutExt>(
+/// `dest_store`, recording downloaded chunks and each completed file on
+/// `progress`. A download whose bytes don't hash to its manifest digest — a
+/// truncated file, say — is tried a few times and never written to
+/// `dest_store`.
+///
+/// No more downloads run at once than the limit of `parallel_downloads`,
+/// which goes down when the server throttles them or they keep failing, and
+/// up again after a run of successful downloads; it keeps its changes for
+/// later downloads. A failed download is retried after a pause, while other
+/// files download, as `retries` says.
+///
+/// # Errors
+///
+/// Fails on the first write that fails, on the first download that fails with
+/// a missing file or denied access, on the first file that still fails after
+/// its retries used up the retry timeout, on the first failed retry when no
+/// download made progress for the retry timeout, and on the first file whose
+/// bytes did not match the manifest checksum in a few attempts.
+pub(crate) async fn copy_files_with_progress<S: ObjectStoreGetExt, D: ObjectStorePutExt>(
     files: &[(Path, [u8; 32])],
     src_store: &S,
     dest_store: &D,
-    concurrency: usize,
+    parallel_downloads: &mut ParallelDownloads,
     progress: &DownloadProgressBar,
+    retries: &DownloadRetries,
 ) -> Result<()> {
-    futures::stream::iter(files)
-        .map(|(path, sha3_digest)| async move {
-            let bytes = get_with_progress(src_store, path, progress)
-                .await
-                .with_context(|| format!("Failed to download {path}"))?;
-            let computed = Sha3_256::digest(&bytes).digest;
-            ensure!(
-                computed == *sha3_digest,
-                "Downloaded {path} does not match the manifest checksum: computed {computed:?}, \
+    let mut queue = DownloadQueue::new(
+        files
+            .iter()
+            .map(|(path, sha3_digest)| (path.clone(), *sha3_digest)),
+        |path: &Path, sha3_digest: &[u8; 32]| {
+            copy_attempt(path.clone(), *sha3_digest, src_store, dest_store, progress).boxed()
+        },
+        parallel_downloads,
+        retries.clone(),
+        progress.multi_progress().clone(),
+        progress.bytes_received(),
+    );
+    while let Some(copied) = queue.next().await {
+        copied?;
+        progress.file_done();
+    }
+    Ok(())
+}
+
+/// Makes one attempt to copy `path` for [`copy_files_with_progress`].
+async fn copy_attempt<S: ObjectStoreGetExt, D: ObjectStorePutExt>(
+    path: Path,
+    sha3_digest: [u8; 32],
+    src_store: &S,
+    dest_store: &D,
+    progress: &DownloadProgressBar,
+) -> Result<(), FailedAttempt> {
+    let start = Instant::now();
+    let bytes = download_attempt(src_store, &path, progress).await?;
+    let num_bytes = bytes.len() as u64;
+    let computed = Sha3_256::digest(&bytes).digest;
+    if computed != sha3_digest {
+        // A retry counts the bytes again.
+        progress.remove_bytes(num_bytes);
+        return Err(FailedAttempt::WrongChecksum {
+            error: anyhow::anyhow!(
+                "downloaded {path} does not match the manifest checksum: computed {computed:?}, \
                  expected {sha3_digest:?}"
-            );
-            put(dest_store, path, bytes)
-                .await
-                .with_context(|| format!("Failed to write {path}"))?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .boxed()
-        .buffer_unordered(concurrency)
-        .try_for_each(|()| {
-            progress.file_done();
-            futures::future::ready(Ok(()))
-        })
-        .await
+            ),
+            took: start.elapsed(),
+        });
+    }
+    dest_store.put_bytes(&path, bytes).await.map_err(|e| {
+        progress.remove_bytes(num_bytes);
+        FailedAttempt::Other(e.context(format!("failed to write {path}")))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
         io,
+        num::NonZeroUsize,
         sync::{
             Arc, Mutex,
-            atomic::{AtomicBool, AtomicU64, Ordering},
+            atomic::{AtomicU64, AtomicUsize, Ordering},
         },
         time::Duration,
     };
@@ -527,12 +614,42 @@ mod tests {
     use tracing_subscriber::fmt::MakeWriter;
 
     use super::{
-        DownloadProgressBar, ProgressTicker, ProgressUnit, copy_files_with_progress,
-        fetch_total_bytes, get_with_progress, println_or_log, status_line,
+        DEFAULT_DOWNLOAD_RETRY_TIMEOUT, DownloadProgressBar, ProgressTicker, ProgressUnit,
+        copy_files_with_progress, fetch_total_bytes, get_with_progress, println_or_log,
+        status_line,
+    };
+    use crate::{
+        download_queue::{DownloadFailure, DownloadRetries, ParallelDownloads, constant_pauses},
+        tests::{capture_default_tool_logs, operator_lines},
     };
 
     fn hidden_multi_progress() -> MultiProgress {
         MultiProgress::with_draw_target(ProgressDrawTarget::hidden())
+    }
+
+    fn parallel_downloads(max: usize) -> ParallelDownloads {
+        ParallelDownloads::new(NonZeroUsize::new(max).unwrap())
+    }
+
+    /// Copies `files` with at most `max_parallel_downloads` at once and the
+    /// default pauses between the attempts of a file.
+    async fn copy_files<S: ObjectStoreGetExt, D: ObjectStorePutExt>(
+        files: &[(Path, [u8; 32])],
+        src_store: &S,
+        dest_store: &D,
+        max_parallel_downloads: usize,
+        progress: &DownloadProgressBar,
+        retry_timeout: Duration,
+    ) -> Result<()> {
+        copy_files_with_progress(
+            files,
+            src_store,
+            dest_store,
+            &mut parallel_downloads(max_parallel_downloads),
+            progress,
+            &DownloadRetries::new(retry_timeout),
+        )
+        .await
     }
 
     /// The manifest digest of a file with contents `bytes`.
@@ -730,7 +847,15 @@ mod tests {
 
         let progress =
             DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 2, Some(8));
-        copy_files_with_progress(&files, &src_store, &dest_store, 2, &progress).await?;
+        copy_files(
+            &files,
+            &src_store,
+            &dest_store,
+            2,
+            &progress,
+            DEFAULT_DOWNLOAD_RETRY_TIMEOUT,
+        )
+        .await?;
         assert_eq!(progress.bar().length(), Some(8));
         assert_eq!(progress.bar().position(), 8);
         assert_eq!(progress.bar().message(), "2/2 files");
@@ -793,19 +918,23 @@ mod tests {
 
     /// An empty response is retried like a failed attempt instead of failing
     /// the whole copy, since a store may serve one transiently.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_copy_files_with_progress_retries_empty_download() -> anyhow::Result<()> {
-        let src_store = FlakyStore {
-            first_response: Some(Bytes::new()),
-            payload: Bytes::from_static(b"12345"),
-            failed_once: AtomicBool::new(false),
-        };
+        let src_store = FlakyStore::new(FailedAttempt::Respond(Bytes::new()), 1, b"12345");
         let dest_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let files = [(Path::from("a.ref"), sha3(b"12345"))];
 
         let progress =
             DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 1, Some(5));
-        copy_files_with_progress(&files, &src_store, &dest_store, 1, &progress).await?;
+        copy_files(
+            &files,
+            &src_store,
+            &dest_store,
+            1,
+            &progress,
+            DEFAULT_DOWNLOAD_RETRY_TIMEOUT,
+        )
+        .await?;
         assert_eq!(
             dest_store.get_bytes(&Path::from("a.ref")).await?.to_vec(),
             b"12345"
@@ -815,26 +944,37 @@ mod tests {
     }
 
     /// A download whose bytes don't hash to the manifest digest — a truncated
-    /// file, say — is rejected and never written to the destination.
-    #[tokio::test]
-    async fn test_copy_files_with_progress_rejects_checksum_mismatch() -> anyhow::Result<()> {
-        let src_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    /// file, say — is tried three times and never written to the destination,
+    /// and its bytes no longer count as downloaded.
+    #[tokio::test(start_paused = true)]
+    async fn a_download_whose_checksum_does_not_match_is_tried_three_times_and_not_written() {
+        let src_store = FlakyStore::new(
+            FailedAttempt::Respond(Bytes::from_static(b"123")),
+            usize::MAX,
+            b"12345",
+        );
         let dest_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        src_store
-            .put_bytes(&Path::from("a.ref"), Bytes::from_static(b"123"))
-            .await?;
         let files = [(Path::from("a.ref"), sha3(b"12345"))];
 
-        let progress = DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 1, None);
-        let error = copy_files_with_progress(&files, &src_store, &dest_store, 1, &progress)
-            .await
-            .unwrap_err();
+        let progress =
+            DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 1, Some(5));
+        let error = copy_files(
+            &files,
+            &src_store,
+            &dest_store,
+            1,
+            &progress,
+            DEFAULT_DOWNLOAD_RETRY_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
         assert!(
             format!("{error:#}").contains("does not match the manifest checksum"),
             "{error:#}"
         );
+        assert_eq!(src_store.num_attempts(), 3);
         assert!(dest_store.get_bytes(&Path::from("a.ref")).await.is_err());
-        Ok(())
+        assert_eq!(progress.bar().position(), 0);
     }
 
     #[tokio::test]
@@ -854,19 +994,84 @@ mod tests {
 
         // An unknown total byte size means the bar counts files instead.
         let progress = DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 2, None);
-        copy_files_with_progress(&files, &src_store, &dest_store, 2, &progress).await?;
+        copy_files(
+            &files,
+            &src_store,
+            &dest_store,
+            2,
+            &progress,
+            DEFAULT_DOWNLOAD_RETRY_TIMEOUT,
+        )
+        .await?;
         assert_eq!(progress.bar().length(), Some(2));
         assert_eq!(progress.bar().position(), 2);
         Ok(())
     }
 
-    /// Store whose first download attempt goes wrong — it returns
-    /// `first_response` as is, or emits a partial chunk and then fails when
-    /// that is `None` — and whose every later attempt returns `payload`.
+    /// How a failed attempt of [`FlakyStore`] goes wrong.
+    #[derive(Clone)]
+    enum FailedAttempt {
+        /// Returns these bytes as if they were the file.
+        Respond(Bytes),
+        /// Emits a partial chunk, then fails.
+        FailAfterPartialChunk,
+        /// Fails with this HTTP status.
+        FailWithStatus(http::StatusCode),
+    }
+
+    /// Store whose first `num_failed_attempts` download attempts go wrong as
+    /// `failed_attempt` says, and so do the attempts that
+    /// [`Self::with_failed_attempts_at`] names. Every other attempt returns
+    /// `payload`.
     struct FlakyStore {
-        first_response: Option<Bytes>,
+        failed_attempt: FailedAttempt,
+        num_failed_attempts: usize,
+        // Numbers of further attempts that go wrong, from 0.
+        failed_attempt_numbers: Vec<usize>,
         payload: Bytes,
-        failed_once: AtomicBool,
+        attempt_duration: Duration,
+        num_attempts: AtomicUsize,
+        // The path of every attempt, in order.
+        attempted_paths: Mutex<Vec<String>>,
+    }
+
+    impl FlakyStore {
+        fn new(
+            failed_attempt: FailedAttempt,
+            num_failed_attempts: usize,
+            payload: &'static [u8],
+        ) -> Self {
+            Self {
+                failed_attempt,
+                num_failed_attempts,
+                failed_attempt_numbers: Vec::new(),
+                payload: Bytes::from_static(payload),
+                attempt_duration: Duration::ZERO,
+                num_attempts: AtomicUsize::new(0),
+                attempted_paths: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// The attempts with these numbers, from 0, go wrong too.
+        fn with_failed_attempts_at(mut self, attempt_numbers: &[usize]) -> Self {
+            self.failed_attempt_numbers = attempt_numbers.to_vec();
+            self
+        }
+
+        /// Every attempt waits `duration` before it receives bytes or fails.
+        fn with_attempt_duration(mut self, duration: Duration) -> Self {
+            self.attempt_duration = duration;
+            self
+        }
+
+        fn num_attempts(&self) -> usize {
+            self.num_attempts.load(Ordering::SeqCst)
+        }
+
+        /// The path of every attempt, in order.
+        fn attempted_paths(&self) -> Vec<String> {
+            self.attempted_paths.lock().unwrap().clone()
+        }
     }
 
     impl std::fmt::Display for FlakyStore {
@@ -883,16 +1088,33 @@ mod tests {
 
         async fn get_bytes_with_progress(
             &self,
-            _src: &Path,
+            src: &Path,
             on_bytes: &(dyn Fn(u64) + Send + Sync),
         ) -> Result<Bytes> {
-            if !self.failed_once.swap(true, Ordering::Relaxed) {
-                let Some(first_response) = &self.first_response else {
-                    on_bytes(3);
-                    anyhow::bail!("transient failure after a partial chunk");
-                };
-                on_bytes(first_response.len() as u64);
-                return Ok(first_response.clone());
+            self.attempted_paths.lock().unwrap().push(src.to_string());
+            let attempt_number = self.num_attempts.fetch_add(1, Ordering::SeqCst);
+            if !self.attempt_duration.is_zero() {
+                tokio::time::sleep(self.attempt_duration).await;
+            }
+            if attempt_number < self.num_failed_attempts
+                || self.failed_attempt_numbers.contains(&attempt_number)
+            {
+                match &self.failed_attempt {
+                    FailedAttempt::Respond(response) => {
+                        on_bytes(response.len() as u64);
+                        return Ok(response.clone());
+                    }
+                    FailedAttempt::FailAfterPartialChunk => {
+                        on_bytes(3);
+                        anyhow::bail!("transient failure after a partial chunk");
+                    }
+                    FailedAttempt::FailWithStatus(status) => {
+                        let response = reqwest::Response::from(
+                            http::Response::builder().status(*status).body("").unwrap(),
+                        );
+                        return Err(response.error_for_status().unwrap_err().into());
+                    }
+                }
             }
             on_bytes(self.payload.len() as u64);
             Ok(self.payload.clone())
@@ -909,20 +1131,177 @@ mod tests {
 
     /// A failed attempt's partially counted bytes are rolled back, so the
     /// retry's bytes aren't counted on top of them.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_get_with_progress_rolls_back_failed_attempt() -> Result<()> {
-        let store = FlakyStore {
-            first_response: None,
-            payload: Bytes::from_static(b"12345"),
-            failed_once: AtomicBool::new(false),
-        };
+        let store = FlakyStore::new(FailedAttempt::FailAfterPartialChunk, 1, b"12345");
         let progress =
             DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 1, Some(5));
 
-        let bytes = get_with_progress(&store, &Path::from("a"), &progress).await?;
+        let bytes = get_with_progress(
+            &store,
+            &Path::from("a"),
+            &progress,
+            &DownloadRetries::new(DEFAULT_DOWNLOAD_RETRY_TIMEOUT),
+        )
+        .await?;
         assert_eq!(bytes.to_vec(), b"12345");
         assert_eq!(progress.bar().position(), 5);
         Ok(())
+    }
+
+    /// A download the server throttles is retried, and the number of parallel
+    /// downloads goes down.
+    #[tokio::test(start_paused = true)]
+    async fn a_throttled_attempt_is_retried_and_reduces_the_limit() {
+        let src_store = FlakyStore::new(
+            FailedAttempt::FailWithStatus(http::StatusCode::TOO_MANY_REQUESTS),
+            1,
+            b"12345",
+        );
+        let dest_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let files = [(Path::from("a.ref"), sha3(b"12345"))];
+        let progress =
+            DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 1, Some(5));
+        let mut parallel_downloads = parallel_downloads(8);
+
+        copy_files_with_progress(
+            &files,
+            &src_store,
+            &dest_store,
+            &mut parallel_downloads,
+            &progress,
+            &DownloadRetries::new(DEFAULT_DOWNLOAD_RETRY_TIMEOUT),
+        )
+        .await
+        .unwrap();
+        assert_eq!(src_store.num_attempts(), 2);
+        assert_eq!(parallel_downloads.limit(), 4);
+    }
+
+    /// A missing file is not retried.
+    #[tokio::test]
+    async fn a_missing_file_is_not_retried() {
+        let store = FlakyStore::new(
+            FailedAttempt::FailWithStatus(http::StatusCode::NOT_FOUND),
+            1,
+            b"12345",
+        );
+        let progress =
+            DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 1, Some(5));
+
+        get_with_progress(
+            &store,
+            &Path::from("a"),
+            &progress,
+            &DownloadRetries::new(DEFAULT_DOWNLOAD_RETRY_TIMEOUT),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(store.num_attempts(), 1);
+    }
+
+    /// A file that pauses between two attempts does not count as a running
+    /// download: with a limit of one, another file downloads while the first
+    /// one pauses.
+    #[tokio::test(start_paused = true)]
+    async fn another_file_downloads_during_the_pause_between_two_attempts_of_a_file() {
+        let src_store = FlakyStore::new(FailedAttempt::FailAfterPartialChunk, 1, b"12345");
+        let dest_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let files = ["a.ref", "b.ref"].map(|name| (Path::from(name), sha3(b"12345")));
+        let progress =
+            DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 2, Some(10));
+        let mut parallel_downloads = parallel_downloads(2);
+        parallel_downloads.record_failure(
+            &Path::from("x"),
+            DownloadFailure::Throttled,
+            0,
+            tokio::time::Instant::now(),
+        );
+        assert_eq!(parallel_downloads.limit(), 1);
+
+        copy_files_with_progress(
+            &files,
+            &src_store,
+            &dest_store,
+            &mut parallel_downloads,
+            &progress,
+            &DownloadRetries::new(DEFAULT_DOWNLOAD_RETRY_TIMEOUT),
+        )
+        .await
+        .unwrap();
+        assert_eq!(src_store.attempted_paths(), ["a.ref", "b.ref", "a.ref"]);
+        assert_eq!(progress.bar().position(), 10);
+    }
+
+    /// The attempts of a file and the pauses between them end once they have
+    /// used up the retry timeout. Every attempt fails at once, and the clock
+    /// is paused, so the pauses take no real time.
+    #[tokio::test(start_paused = true)]
+    async fn the_retries_of_a_file_end_when_they_used_up_the_retry_timeout() {
+        const RETRY_TIMEOUT: Duration = Duration::from_secs(10);
+        let store = FlakyStore::new(FailedAttempt::FailAfterPartialChunk, usize::MAX, b"12345");
+        let progress =
+            DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 1, Some(5));
+        let start = tokio::time::Instant::now();
+
+        // The pauses take at most the retry timeout. Twice that only keeps
+        // retries that do not end from hanging the test.
+        let error = tokio::time::timeout(
+            RETRY_TIMEOUT * 2,
+            get_with_progress(
+                &store,
+                &Path::from("a.ref"),
+                &progress,
+                &DownloadRetries::new(RETRY_TIMEOUT),
+            ),
+        )
+        .await
+        .expect("the retries must end")
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("transient failure after a partial chunk"),
+            "{error:#}"
+        );
+        assert!(start.elapsed() <= RETRY_TIMEOUT, "{:?}", start.elapsed());
+        // Pause k (from 0) is drawn from 0.5 s * 1.5^k, plus or minus 50 %:
+        // between 0.25 s * 1.5^k and 0.75 s * 1.5^k. The 60 s cap is not
+        // reached here. Eight pauses take at least 0.5 s * (1.5^8 - 1) =
+        // 12.3 s, more than the timeout, so there are at most seven pauses and
+        // eight attempts. Four pauses take at most 1.5 s * (1.5^4 - 1) =
+        // 6.1 s, so they always fit, with 3.9 s left for the attempts: at least
+        // five attempts.
+        let num_attempts = store.num_attempts();
+        assert!(
+            (5..=8).contains(&num_attempts),
+            "{num_attempts} attempts in {RETRY_TIMEOUT:?}"
+        );
+    }
+
+    /// A file whose attempts keep failing fails the whole copy once its retry
+    /// time is used up, and nothing is written.
+    #[tokio::test(start_paused = true)]
+    async fn a_file_that_keeps_failing_fails_the_copy_when_its_retry_time_is_used_up() {
+        const RETRY_TIMEOUT: Duration = Duration::from_secs(10);
+        let src_store = FlakyStore::new(FailedAttempt::FailAfterPartialChunk, usize::MAX, b"12345");
+        let dest_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let files = [(Path::from("a.ref"), sha3(b"12345"))];
+        let progress =
+            DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 1, Some(5));
+
+        let error = copy_files(&files, &src_store, &dest_store, 1, &progress, RETRY_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("transient failure after a partial chunk"),
+            "{error:#}"
+        );
+        assert!(
+            src_store.num_attempts() >= 2,
+            "{}",
+            src_store.num_attempts()
+        );
+        assert!(dest_store.get_bytes(&Path::from("a.ref")).await.is_err());
+        assert_eq!(progress.bar().position(), 0);
     }
 
     /// A failed size lookup for any path in the batch means the download
@@ -958,5 +1337,251 @@ mod tests {
         .await;
         assert!(total.is_none());
         Ok(())
+    }
+
+    /// When every download fails, the copy ends once the first file used up
+    /// its retry time, and no more files are tried than downloads run at once.
+    /// The attempts fail at once, and the clock is paused, so the pauses take
+    /// no real time.
+    #[tokio::test(start_paused = true)]
+    async fn downloads_that_keep_failing_end_the_copy() {
+        const RETRY_TIMEOUT: Duration = Duration::from_secs(10);
+        let src_store = FlakyStore::new(FailedAttempt::FailAfterPartialChunk, usize::MAX, b"1");
+        let dest_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let files: Vec<_> = (0..5)
+            .map(|i| (Path::from(format!("{i}.ref")), sha3(b"1")))
+            .collect();
+        let progress = DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 5, None);
+        let start = tokio::time::Instant::now();
+
+        // Twice the retry timeout only keeps retries that do not end from
+        // hanging the test.
+        let error = tokio::time::timeout(
+            RETRY_TIMEOUT * 2,
+            copy_files(&files, &src_store, &dest_store, 2, &progress, RETRY_TIMEOUT),
+        )
+        .await
+        .expect("the copy must end")
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("transient failure after a partial chunk"),
+            "{error:#}"
+        );
+        assert!(start.elapsed() <= RETRY_TIMEOUT, "{:?}", start.elapsed());
+        let attempted_files: std::collections::BTreeSet<_> =
+            src_store.attempted_paths().into_iter().collect();
+        assert!(attempted_files.len() <= 2, "{attempted_files:?}");
+    }
+
+    /// A failed file is retried after a pause, and the copy goes on. With one
+    /// download at a time, nothing else starts while a file waits for its
+    /// next attempt. Here the first attempts of the first and the second file
+    /// fail.
+    #[tokio::test(start_paused = true)]
+    async fn downloads_that_fail_with_successes_between_them_do_not_end_the_copy() {
+        let src_store = FlakyStore::new(FailedAttempt::FailAfterPartialChunk, 0, b"12345")
+            .with_failed_attempts_at(&[0, 2]);
+        let dest_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let files = ["a.ref", "b.ref", "c.ref"].map(|name| (Path::from(name), sha3(b"12345")));
+        let progress =
+            DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 3, Some(15));
+
+        copy_files(
+            &files,
+            &src_store,
+            &dest_store,
+            1,
+            &progress,
+            DEFAULT_DOWNLOAD_RETRY_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            src_store.attempted_paths(),
+            ["a.ref", "a.ref", "b.ref", "b.ref", "c.ref"]
+        );
+        for (path, _) in &files {
+            assert_eq!(
+                dest_store.get_bytes(path).await.unwrap().to_vec(),
+                b"12345",
+                "{path}"
+            );
+        }
+        assert_eq!(progress.bar().position(), 15);
+        assert_eq!(progress.bar().message(), "3/3 files");
+    }
+
+    /// A store whose every write fails.
+    struct FailingWriteStore;
+
+    #[async_trait]
+    impl ObjectStorePutExt for FailingWriteStore {
+        async fn put_bytes(&self, _src: &Path, _bytes: Bytes) -> Result<()> {
+            anyhow::bail!("no space left on the test device")
+        }
+    }
+
+    /// A failed write ends the copy at once, without a second attempt, and
+    /// its bytes no longer count as downloaded.
+    #[tokio::test]
+    async fn a_failed_write_fails_the_copy_at_once() {
+        let src_store = FlakyStore::new(FailedAttempt::FailAfterPartialChunk, 0, b"12345");
+        let files = [(Path::from("a.ref"), sha3(b"12345"))];
+        let progress =
+            DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 1, Some(5));
+
+        let error = copy_files(
+            &files,
+            &src_store,
+            &FailingWriteStore,
+            1,
+            &progress,
+            DEFAULT_DOWNLOAD_RETRY_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no space left on the test device"),
+            "{error:#}"
+        );
+        assert_eq!(src_store.num_attempts(), 1);
+        assert_eq!(progress.bar().position(), 0);
+    }
+
+    /// A store whose every attempt takes 100 s and then fails after a partial
+    /// chunk.
+    fn store_that_fails_slowly_after_a_partial_chunk() -> FlakyStore {
+        FlakyStore::new(FailedAttempt::FailAfterPartialChunk, usize::MAX, b"12345")
+            .with_attempt_duration(Duration::from_secs(100))
+    }
+
+    /// Retries for `timeout`, with pauses of 1 ms.
+    fn retries_with_pauses_of_1_ms(timeout: Duration) -> DownloadRetries {
+        DownloadRetries {
+            timeout,
+            pauses: constant_pauses(Duration::from_millis(1)),
+        }
+    }
+
+    /// The lines about downloads in `log_path`, which
+    /// [`capture_default_tool_logs`] wrote.
+    fn download_lines(log_path: &std::path::Path) -> Vec<String> {
+        operator_lines(&std::fs::read_to_string(log_path).unwrap())
+            .into_iter()
+            .filter(|line| line.starts_with("Download of "))
+            .collect()
+    }
+
+    /// Bytes that failed attempts receive count as progress, so the copy goes
+    /// on until a file used up its own retry time of 300 s. With a limit of
+    /// one, a.ref and b.ref take turns, and no download succeeds: a.ref's
+    /// third attempt fails at 500 s and ends the copy.
+    #[tokio::test(start_paused = true)]
+    async fn bytes_of_failed_attempts_keep_the_copy_going_until_a_files_retry_time_is_used_up() {
+        let log_dir = iota_common::tempdir();
+        let log_path = log_dir.path().join("log");
+        let _log_guard = capture_default_tool_logs(&log_path).unwrap();
+        let src_store = store_that_fails_slowly_after_a_partial_chunk();
+        let dest_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let files = ["a.ref", "b.ref"].map(|name| (Path::from(name), sha3(b"12345")));
+        let progress =
+            DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 2, Some(10));
+        let mut parallel_downloads = parallel_downloads(2);
+        parallel_downloads.record_failure(
+            &Path::from("x"),
+            DownloadFailure::Throttled,
+            0,
+            tokio::time::Instant::now(),
+        );
+        let start = tokio::time::Instant::now();
+
+        let error = copy_files_with_progress(
+            &files,
+            &src_store,
+            &dest_store,
+            &mut parallel_downloads,
+            &progress,
+            &retries_with_pauses_of_1_ms(Duration::from_secs(300)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(start.elapsed(), Duration::from_secs(500));
+        assert_eq!(
+            format!("{error:#}"),
+            "failed to download a.ref: transient failure after a partial chunk"
+        );
+        assert_eq!(
+            src_store.attempted_paths(),
+            ["a.ref", "b.ref", "a.ref", "b.ref", "a.ref"]
+        );
+        assert_eq!(progress.bar().position(), 0);
+        let cause = "transient failure after a partial chunk";
+        assert_eq!(
+            download_lines(&log_path),
+            [
+                format!(
+                    "Download of a.ref failed, next attempt in 1ms (retried for 1m 40s of 5m 0s): \
+                     {cause}"
+                ),
+                format!(
+                    "Download of b.ref failed, next attempt in 1ms (retried for 1m 40s of 5m 0s): \
+                     {cause}"
+                ),
+                format!(
+                    "Download of a.ref failed, next attempt in 1ms (retried for 3m 20s of 5m 0s): \
+                     {cause}"
+                ),
+                format!(
+                    "Download of b.ref failed, next attempt in 1ms (retried for 3m 20s of 5m 0s): \
+                     {cause}"
+                ),
+                format!("Download of a.ref failed, its retries ran out after 5m 0s: {cause}"),
+            ]
+        );
+    }
+
+    /// The bytes of a single file's failed attempts count as progress too: its
+    /// download ends because its retry time of 300 s is used up, which the
+    /// operator is told, and not because no download made progress for it.
+    #[tokio::test(start_paused = true)]
+    async fn bytes_of_failed_attempts_of_a_single_file_count_as_progress() {
+        let log_dir = iota_common::tempdir();
+        let log_path = log_dir.path().join("log");
+        let _log_guard = capture_default_tool_logs(&log_path).unwrap();
+        let store = store_that_fails_slowly_after_a_partial_chunk();
+        let progress =
+            DownloadProgressBar::new(&hidden_multi_progress(), "Downloading", 1, Some(5));
+        let start = tokio::time::Instant::now();
+
+        let error = get_with_progress(
+            &store,
+            &Path::from("a.ref"),
+            &progress,
+            &retries_with_pauses_of_1_ms(Duration::from_secs(300)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(start.elapsed(), Duration::from_millis(300_002));
+        assert_eq!(
+            format!("{error:#}"),
+            "failed to download a.ref: transient failure after a partial chunk"
+        );
+        assert_eq!(store.num_attempts(), 3);
+        assert_eq!(progress.bar().position(), 0);
+        let cause = "transient failure after a partial chunk";
+        assert_eq!(
+            download_lines(&log_path),
+            [
+                format!(
+                    "Download of a.ref failed, next attempt in 1ms (retried for 1m 40s of 5m 0s): \
+                     {cause}"
+                ),
+                format!(
+                    "Download of a.ref failed, next attempt in 1ms (retried for 3m 20s of 5m 0s): \
+                     {cause}"
+                ),
+                format!("Download of a.ref failed, its retries ran out after 5m 0s: {cause}"),
+            ]
+        );
     }
 }
