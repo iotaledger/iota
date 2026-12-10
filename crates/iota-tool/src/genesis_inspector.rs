@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 
 use inquire::Select;
 use iota_config::genesis::UnsignedGenesis;
+use iota_sdk_move_types::iota_framework::{coin::CoinMetadata, iota::IotaTreasuryCap};
 use iota_sdk_types::{MovePackage, MoveStruct, ObjectId, Owner};
 use iota_types::{
-    coin::CoinMetadata,
-    gas_coin::{GasCoin, IotaTreasuryCap, NANOS_PER_IOTA},
+    gas_coin::{GasCoin, NANOS_PER_IOTA},
     governance::StakedIota,
     iota_system_state::IotaValidatorGenesis,
 };
@@ -82,7 +82,7 @@ pub fn examine_genesis_checkpoint(genesis: UnsignedGenesis) {
                         .or_default();
                     entry.insert(object_id_str, (STR_IOTA, gas.value()));
                     iota_map.insert(object.id(), gas);
-                } else if let Ok(coin_metadata) = CoinMetadata::try_from(&object) {
+                } else if let Ok(coin_metadata) = CoinMetadata::<()>::try_from(&object) {
                     coin_metadata_map.insert(object.id(), coin_metadata);
                 } else if let Ok(staked_iota) = StakedIota::try_from(&object) {
                     let entry = iota_distribution
@@ -180,7 +180,7 @@ fn examine_object(
     package_map: &BTreeMap<ObjectId, MovePackage>,
     iota_map: &BTreeMap<ObjectId, GasCoin>,
     staked_iota_map: &BTreeMap<ObjectId, StakedIota>,
-    coin_metadata_map: &BTreeMap<ObjectId, CoinMetadata>,
+    coin_metadata_map: &BTreeMap<ObjectId, CoinMetadata<()>>,
     other_object_map: &BTreeMap<ObjectId, MoveStruct>,
 ) {
     let object_options: Vec<&str> = vec![
@@ -276,7 +276,7 @@ fn examine_total_supply(
         "Total Amount of StakedIota: {total_staked_iota} NANOS or {} IOTA\n",
         total_staked_iota / NANOS_PER_IOTA
     );
-    assert_eq!(total_iota, iota_treasury_cap.total_supply().value);
+    assert_eq!(total_iota, iota_treasury_cap.total_supply());
     if print {
         print_divider("IOTA Distribution");
     }

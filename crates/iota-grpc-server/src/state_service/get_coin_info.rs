@@ -1,7 +1,7 @@
 // Copyright (c) 2026 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
+use std::{string::FromUtf8Error, sync::Arc};
 
 use iota_grpc_types::{
     google::rpc::bad_request::FieldViolation,
@@ -16,10 +16,31 @@ use iota_grpc_types::{
 };
 use iota_sdk_move_types::iota_framework::coin;
 use iota_sdk_types::{Address, Owner, TypeTag};
+use iota_types::{error::IotaError, object::Object};
 
 use crate::{
     error::RpcError, types::GrpcReader, utils::shorten_parse_error, validation::object_id_proto,
 };
+
+fn coin_metadata_proto(object: Object) -> Result<CoinMetadata, IotaError> {
+    let metadata = coin::CoinMetadata::<()>::try_from(object)?;
+    let not_utf8 = |field: &str, err: FromUtf8Error| IotaError::ObjectDeserialization {
+        error: format!("CoinMetadata {field} is not UTF-8: {err}"),
+    };
+    let mut grpc_metadata = CoinMetadata::default()
+        .with_id(object_id_proto(&metadata.id.id.bytes))
+        .with_decimals(metadata.decimals as u32)
+        .with_name(String::try_from(metadata.name).map_err(|err| not_utf8("name", err))?)
+        .with_symbol(String::try_from(metadata.symbol).map_err(|err| not_utf8("symbol", err))?)
+        .with_description(
+            String::try_from(metadata.description).map_err(|err| not_utf8("description", err))?,
+        );
+    if let Some(icon_url) = metadata.icon_url {
+        grpc_metadata = grpc_metadata
+            .with_icon_url(String::try_from(icon_url).map_err(|err| not_utf8("icon_url", err))?);
+    }
+    Ok(grpc_metadata)
+}
 
 /// Get coin info for a given coin type.
 ///
@@ -61,17 +82,8 @@ pub(crate) fn get_coin_info(
     // Populate metadata if available
     if let Some(coin_metadata_object_id) = coin_info.coin_metadata_object_id {
         if let Some(object) = reader.get_object(&coin_metadata_object_id)? {
-            match iota_types::coin::CoinMetadata::try_from(object) {
-                Ok(metadata) => {
-                    let mut grpc_metadata = CoinMetadata::default()
-                        .with_id(object_id_proto(&metadata.id.id.bytes))
-                        .with_decimals(metadata.decimals as u32)
-                        .with_name(metadata.name)
-                        .with_symbol(metadata.symbol)
-                        .with_description(metadata.description);
-                    if let Some(icon_url) = metadata.icon_url {
-                        grpc_metadata = grpc_metadata.with_icon_url(icon_url);
-                    }
+            match coin_metadata_proto(object) {
+                Ok(grpc_metadata) => {
                     response.metadata = Some(grpc_metadata);
                 }
                 Err(e) => {
@@ -96,7 +108,7 @@ pub(crate) fn get_coin_info(
                 _ => SupplyState::Unknown,
             };
 
-            match iota_types::coin::TreasuryCap::try_from(object) {
+            match coin::TreasuryCap::<()>::try_from(object) {
                 Ok(treasury) => {
                     response.treasury = Some(
                         CoinTreasury::default()
