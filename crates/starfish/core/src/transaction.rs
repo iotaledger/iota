@@ -232,8 +232,9 @@ impl TransactionConsumer {
         rx
     }
 
-    #[cfg(test)]
-    fn is_empty(&mut self) -> bool {
+    /// Whether no transactions are waiting for a block. A waiting batch it
+    /// finds is held for the next call to `next`.
+    pub(crate) fn is_empty(&mut self) -> bool {
         if self.pending_transactions.is_some() {
             return false;
         }

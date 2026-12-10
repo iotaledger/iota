@@ -378,6 +378,7 @@ pub(crate) struct NodeMetrics {
     pub(crate) synchronizer_fetch_window_violations: IntCounterVec,
     pub(crate) shard_reconstructor_dropped_shards: IntCounterVec,
     pub(crate) dropped_out_of_order_streamed_blocks_total: IntCounterVec,
+    pub(crate) adaptive_ack_own_transactions: IntCounterVec,
 }
 
 impl NodeMetrics {
@@ -1577,6 +1578,13 @@ impl NodeMetrics {
                 "dropped_out_of_order_streamed_blocks_total",
                 "Number of streamed primary blocks dropped because their round did not increase over the subscription stream, by peer",
                 &["peer"],
+                registry;
+                MetricLevel::Warn,
+            ).unwrap(),
+            adaptive_ack_own_transactions: register_int_counter_vec_with_registry!(
+                "adaptive_ack_own_transactions",
+                "Number of this node's leader blocks proposed while its own transactions were waiting, by outcome: kept, or deferred to the next block because the voters expected to hold them together with every acknowledgment kept would weigh less than a quorum",
+                &["outcome"],
                 registry;
                 MetricLevel::Warn,
             ).unwrap(),

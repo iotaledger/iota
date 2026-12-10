@@ -254,6 +254,14 @@ pub struct Parameters {
     /// this and its first commit is complete.
     #[serde(default = "Parameters::default_max_fast_commit_sync_transaction_bytes")]
     pub max_fast_commit_sync_transaction_bytes: usize,
+
+    /// Leave this node's transactions out of its leader block when the voters
+    /// expected to hold them and every acknowledgment the block keeps weigh
+    /// less than a quorum; they go into the next block. Only has an effect
+    /// with `enable_starfish_speed_adaptive_acknowledgments`. Disabled by
+    /// default.
+    #[serde(default)]
+    pub enable_starfish_speed_adaptive_leader_transactions: bool,
 }
 
 impl Parameters {
@@ -674,6 +682,7 @@ impl Default for Parameters {
             shard_budget_per_authority: Parameters::default_shard_budget_per_authority(),
             max_fast_commit_sync_transaction_bytes:
                 Parameters::default_max_fast_commit_sync_transaction_bytes(),
+            enable_starfish_speed_adaptive_leader_transactions: false,
         }
     }
 }

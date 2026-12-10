@@ -34,7 +34,7 @@ use crate::storage::rocksdb_store::RocksDBStore;
 use crate::{CommitConsumer, CommittedSubDag, TransactionClient, storage::mem_store::MemStore};
 use crate::{
     Transaction,
-    acknowledgment_stats::AcknowledgmentStats,
+    acknowledgment_stats::{AcknowledgmentStats, Deferred},
     authority_set::AuthoritySet,
     block_header::{
         BlockHeader, BlockHeaderAPI, BlockHeaderV2, BlockRef, BlockTimestampMs,
@@ -1079,6 +1079,9 @@ impl Core {
         let am_leader_at_round = self.leader(round) == self.context.own_index;
         let adaptive_acknowledgments =
             am_leader_at_round && self.context.adaptive_acknowledgments_enabled();
+        let adaptive_own_transactions = am_leader_at_round
+            && self.context.adaptive_leader_transactions_enabled()
+            && !self.transaction_consumer.is_empty();
 
         // Consume the acknowledgments about transaction data availability for past
         // blocks to be included.
@@ -1086,24 +1089,50 @@ impl Core {
             .context
             .protocol_config
             .max_acknowledgments_per_block(self.context.committee.size());
-        let acknowledgments = {
+        let (acknowledgments, own_transactions_deferred) = {
             let mut dag_state = self.dag_state.write();
             let deferred = if adaptive_acknowledgments {
-                self.acknowledgment_stats.acknowledgments_to_defer(
+                self.acknowledgment_stats.to_defer(
                     &self.context,
                     round,
                     dag_state.pending_acknowledgments(),
+                    adaptive_own_transactions,
                 )
             } else {
-                BTreeSet::new()
+                Deferred::default()
             };
-            dag_state.take_acknowledgments(round, max_acknowledgments, &deferred)
+            (
+                dag_state.take_acknowledgments(
+                    round,
+                    max_acknowledgments,
+                    &deferred.acknowledgments,
+                ),
+                deferred.own_transactions,
+            )
         };
+        if adaptive_own_transactions {
+            self.context
+                .metrics
+                .node_metrics
+                .adaptive_ack_own_transactions
+                .with_label_values(&[if own_transactions_deferred {
+                    "deferred"
+                } else {
+                    "kept"
+                }])
+                .inc();
+        }
 
-        // Consume the next transactions to be included. Do not drop the guards yet as
-        // this would acknowledge the inclusion of transactions. Just let this
-        // be done in the end of the method.
-        let (transactions, ack_transactions, _limit_reached) = self.transaction_consumer.next();
+        // Consume the next transactions to be included, unless they wait for
+        // our next block. Do not drop the guards yet as this would acknowledge
+        // the inclusion of transactions. Just let this be done in the end of
+        // the method.
+        let (transactions, ack_transactions) = if own_transactions_deferred {
+            (Vec::new(), None)
+        } else {
+            let (transactions, ack_transactions, _limit_reached) = self.transaction_consumer.next();
+            (transactions, Some(ack_transactions))
+        };
         // Serialize the transaction
         let serialized_transactions = Transaction::serialize(&transactions)
             .expect("We should expect correct serialization for transactions");
@@ -1253,7 +1282,9 @@ impl Core {
         // Now acknowledge the transactions for their inclusion to block
         let block_ref = verified_block.reference();
         let transaction_ref = verified_block.transaction_ref();
-        ack_transactions(transaction_ref);
+        if let Some(ack_transactions) = ack_transactions {
+            ack_transactions(transaction_ref);
+        }
 
         info!("Created block {block_ref} for round {round}");
 
@@ -1916,6 +1947,7 @@ pub(crate) struct CoreTestFixture {
     pub block_receiver: broadcast::Receiver<VerifiedBlock>,
     pub commit_receiver: UnboundedReceiver<CommittedSubDag>,
     pub store: Arc<dyn Store>,
+    pub transaction_client: TransactionClient,
 }
 
 #[cfg(test)]
@@ -1951,7 +1983,7 @@ impl CoreTestFixture {
             LeaderSchedule::from_store(context.clone(), dag_state.clone())
                 .with_num_commits_per_schedule(10),
         );
-        let (_transaction_client, tx_receiver, priority_tx_receiver) =
+        let (transaction_client, tx_receiver, priority_tx_receiver) =
             TransactionClient::new(context.clone());
         let transaction_consumer =
             TransactionConsumer::new(tx_receiver, priority_tx_receiver, context.clone());
@@ -1992,6 +2024,7 @@ impl CoreTestFixture {
             block_receiver,
             commit_receiver,
             store,
+            transaction_client,
         }
     }
 }
@@ -2015,6 +2048,7 @@ mod test {
     use super::*;
     use crate::{
         CommitConsumer, CommitIndex, Transaction,
+        acknowledgment_stats::ACK_STATS_MIN_SAMPLES,
         block_header::{
             BlockHeaderDigest, TestBlockHeader, TestBlockHeaderVersion, TransactionsCommitment,
             genesis_block_headers, genesis_blocks,
@@ -4417,6 +4451,145 @@ mod test {
             next_block.acknowledgments().contains(&lacked_ref),
             adaptive_acks
         );
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn leader_blocks_defer_own_transactions_voters_lack(
+        #[values(false, true)] adaptive_own_transactions: bool,
+    ) {
+        let (mut context, _) = Context::new_for_test(4);
+        context
+            .parameters
+            .enable_starfish_speed_adaptive_leader_transactions = adaptive_own_transactions;
+        let min_block_delay = context.parameters.min_block_delay;
+        let mut cores = create_cores(context, vec![1, 1, 1, 1]).await;
+        let mut last_round_blocks = Vec::new();
+        for round in 1..=2 {
+            last_round_blocks = gossip_one_round(
+                &mut cores,
+                round,
+                &last_round_blocks,
+                min_block_delay,
+                &mut BTreeSet::new(),
+            )
+            .await;
+        }
+
+        // Before the leader of round 3 proposes, give it a transaction and
+        // make two voters receive its blocks 2 rounds late, so they would lack
+        // its round-3 transactions when voting at round 4.
+        let leader = cores[0].core.leader(3);
+        let leader_fixture = &mut cores[leader.value()];
+        let _included = leader_fixture
+            .transaction_client
+            .submit_no_wait(vec![b"transaction".to_vec()], Priority::Normal)
+            .await
+            .unwrap();
+        for offset in [1, 2] {
+            let voter = AuthorityIndex::new_for_test(((leader.value() + offset) % 4) as u8);
+            leader_fixture
+                .core
+                .acknowledgment_stats
+                .set_acknowledgment_depth(voter, leader, 2);
+        }
+        last_round_blocks = gossip_one_round(
+            &mut cores,
+            3,
+            &last_round_blocks,
+            min_block_delay,
+            &mut BTreeSet::new(),
+        )
+        .await;
+        let leader_block = last_round_blocks
+            .iter()
+            .find(|block| block.author() == leader)
+            .unwrap();
+        assert_eq!(
+            leader_block.verified_transactions.transactions().is_empty(),
+            adaptive_own_transactions
+        );
+        let deferred = cores[0]
+            .core
+            .context
+            .metrics
+            .node_metrics
+            .adaptive_ack_own_transactions
+            .with_label_values(&["deferred"])
+            .get();
+        assert_eq!(deferred, u64::from(adaptive_own_transactions));
+
+        // The leader's next block is not a leader block, so it carries the
+        // transaction although the voters still lack its blocks.
+        let next_blocks = gossip_one_round(
+            &mut cores,
+            4,
+            &last_round_blocks,
+            min_block_delay,
+            &mut BTreeSet::new(),
+        )
+        .await;
+        let next_block = next_blocks
+            .iter()
+            .find(|block| block.author() == leader)
+            .unwrap();
+        assert_eq!(
+            next_block.verified_transactions.transactions().is_empty(),
+            !adaptive_own_transactions
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn leader_blocks_keep_own_transactions_voters_acknowledge_next_round() {
+        let (mut context, _) = Context::new_for_test(4);
+        context
+            .parameters
+            .enable_starfish_speed_adaptive_leader_transactions = true;
+        let min_block_delay = context.parameters.min_block_delay;
+        let mut cores = create_cores(context, vec![1, 1, 1, 1]).await;
+        let author = AuthorityIndex::new_for_test(0);
+        let own_transactions = |cores: &[CoreTestFixture], outcome: &str| {
+            cores[0]
+                .core
+                .context
+                .metrics
+                .node_metrics
+                .adaptive_ack_own_transactions
+                .with_label_values(&[outcome])
+                .get()
+        };
+        // Only authority 0 has transactions, and every voter receives its
+        // blocks within the round, so they acknowledge them at the next round.
+        let mut last_round_blocks = Vec::new();
+        let mut kept_with_samples = 0;
+        for round in 1..=40 {
+            if round == 21 {
+                for (voter, _) in cores[0].core.context.committee.authorities() {
+                    if voter != author {
+                        assert!(
+                            cores[0].core.acknowledgment_stats.samples(voter, author)
+                                >= ACK_STATS_MIN_SAMPLES
+                        );
+                    }
+                }
+                kept_with_samples = own_transactions(&cores, "kept");
+            }
+            let _included = cores[0]
+                .transaction_client
+                .submit_no_wait(vec![b"transaction".to_vec()], Priority::Normal)
+                .await
+                .unwrap();
+            last_round_blocks = gossip_one_round(
+                &mut cores,
+                round,
+                &last_round_blocks,
+                min_block_delay,
+                &mut BTreeSet::new(),
+            )
+            .await;
+        }
+        assert!(own_transactions(&cores, "kept") > kept_with_samples);
+        assert_eq!(own_transactions(&cores, "deferred"), 0);
     }
 
     #[tokio::test]

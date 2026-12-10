@@ -117,6 +117,15 @@ impl Context {
             .enable_starfish_speed_adaptive_acknowledgments
     }
 
+    /// Whether leader blocks also leave out our own transactions when the
+    /// voters are not expected to hold them.
+    pub(crate) fn adaptive_leader_transactions_enabled(&self) -> bool {
+        self.adaptive_acknowledgments_enabled()
+            && self
+                .parameters
+                .enable_starfish_speed_adaptive_leader_transactions
+    }
+
     /// Create a test context with a committee of given size and even stake
     #[cfg(test)]
     pub(crate) fn new_for_test(
