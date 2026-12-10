@@ -23,7 +23,7 @@ use futures::{
     TryStreamExt,
     future::{AbortHandle, join_all},
 };
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use iota_config::{
     genesis::Genesis,
     object_storage_config::{ObjectStoreConfig, ObjectStoreType},
@@ -47,11 +47,11 @@ use iota_multiaddr::Multiaddr;
 use iota_network::default_iota_network_config;
 use iota_sdk::{IotaClient, IotaClientBuilder};
 use iota_sdk_types::{
-    CheckpointCommitment, CheckpointContentsDigest, ObjectDigest, ObjectId, Owner,
-    TransactionDigest, Version,
+    CheckpointCommitment, CheckpointContentsDigest, CheckpointSummary, ObjectDigest, ObjectId,
+    Owner, TransactionDigest, Version,
 };
 use iota_snapshot::{
-    VerifiedEpochInfo,
+    LiveObjectDigestMismatch, VerifiedEpochInfo,
     progress::{ProgressTicker, ProgressUnit, make_multi_progress, println_or_log},
     reader::{StateAccumulatorSender, StateSnapshotReaderV1},
     restore::RestoreWithIndexes,
@@ -855,6 +855,258 @@ fn open_restore_target(
     Ok((restore_target, rpc_indexes))
 }
 
+/// The name of the file in the staging directory that records which snapshot
+/// the staging directory is restored from.
+const RESTORE_SOURCE_FILE: &str = "restore_source";
+
+/// The snapshot a staging directory is restored from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RestoreSource {
+    epoch: EpochId,
+    /// The sha3 digest at the end of the snapshot's MANIFEST file.
+    manifest_digest: [u8; 32],
+}
+
+/// The snapshot that the staging directory `staging` is restored from, or
+/// `None` if it does not record one that can be read.
+fn read_restore_source(staging: &Path) -> Option<RestoreSource> {
+    let contents = fs::read_to_string(staging.join(RESTORE_SOURCE_FILE)).ok()?;
+    let (epoch, manifest_digest) = contents.trim().split_once(' ')?;
+    Some(RestoreSource {
+        epoch: epoch.parse().ok()?,
+        manifest_digest: hex::decode(manifest_digest).ok()?.try_into().ok()?,
+    })
+}
+
+/// Records in the staging directory `staging` that it is restored from
+/// `source`. The record is replaced as a whole, also if the process stops
+/// while it is written.
+fn write_restore_source(staging: &Path, source: &RestoreSource) -> Result<()> {
+    let path = staging.join(RESTORE_SOURCE_FILE);
+    let temp_path = staging.join(format!("{RESTORE_SOURCE_FILE}.tmp"));
+    let write = || -> std::io::Result<()> {
+        let mut file = fs::File::create(&temp_path)?;
+        std::io::Write::write_all(
+            &mut file,
+            format!("{} {}\n", source.epoch, hex::encode(source.manifest_digest)).as_bytes(),
+        )?;
+        file.sync_all()?;
+        fs::rename(&temp_path, &path)
+    };
+    write().with_context(|| format!("failed to write {}", path.display()))
+}
+
+/// Removes the staging directory `staging` if it exists, telling why with
+/// `reason`. The record of its snapshot goes first, so that a removal that is
+/// interrupted leaves nothing that a later restore would continue from.
+fn remove_staging(staging: &Path, reason: &str, m: &MultiProgress) -> Result<()> {
+    if !staging.exists() {
+        return Ok(());
+    }
+    // A previous run's staging directory holds a whole restored database, so
+    // removing it can take a while.
+    println_or_log(
+        m,
+        format!(
+            "Removing the previous staging directory at {}, {reason}",
+            staging.display()
+        ),
+    )?;
+    let record = staging.join(RESTORE_SOURCE_FILE);
+    match fs::remove_file(&record) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(
+                anyhow::Error::new(e).context(format!("failed to remove {}", record.display()))
+            );
+        }
+    }
+    fs::remove_dir_all(staging).with_context(|| format!("failed to remove {}", staging.display()))
+}
+
+/// Removes the staging directory `staging` and the downloaded files in
+/// `snapshot_dir`, for a restore that starts over.
+fn start_over(staging: &Path, snapshot_dir: &Path, m: &MultiProgress) -> Result<()> {
+    remove_staging(staging, "--no-resume is set", m)?;
+    if snapshot_dir.exists() {
+        fs::remove_dir_all(snapshot_dir)
+            .with_context(|| format!("failed to remove {}", snapshot_dir.display()))?;
+    }
+    Ok(())
+}
+
+/// The interrupted restore in `staging` that a restore of `epoch` continues
+/// from. There is none if `staging` records no snapshot or a snapshot of
+/// another epoch; then returns why, to pass to [`remove_interrupted_restore`].
+fn interrupted_restore_of_epoch(staging: &Path, epoch: EpochId) -> Result<RestoreSource, String> {
+    match read_restore_source(staging) {
+        Some(previous) if previous.epoch == epoch => Ok(previous),
+        Some(previous) => Err(format!(
+            "it holds an interrupted restore of epoch {}, the snapshot to restore is of epoch \
+             {epoch}",
+            previous.epoch
+        )),
+        None => Err("it records no snapshot that its restore could continue from".to_string()),
+    }
+}
+
+/// Removes the staging directory `staging`, telling why with `reason`, and
+/// the files that `snapshot_dir` holds for epochs other than `epoch`. The
+/// snapshot reader already started over in the directory of `epoch`.
+fn remove_interrupted_restore(
+    staging: &Path,
+    snapshot_dir: &Path,
+    epoch: EpochId,
+    reason: &str,
+    m: &MultiProgress,
+) -> Result<()> {
+    remove_staging(staging, reason, m)?;
+    if !snapshot_dir.exists() {
+        return Ok(());
+    }
+    let epoch_dir = format!("epoch_{epoch}");
+    let entries = fs::read_dir(snapshot_dir)
+        .with_context(|| format!("failed to read {}", snapshot_dir.display()))?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("failed to read {}", snapshot_dir.display()))?;
+        if entry.file_name() == epoch_dir.as_str() {
+            continue;
+        }
+        let path = entry.path();
+        let removed = if path.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        removed.with_context(|| format!("failed to remove {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Passes on `result` of a check of the restored database in `staging`. If
+/// the check found that the restored live objects do not match the root state
+/// digest, first removes the record of the snapshot from `staging`, so that
+/// the next run starts over instead of continuing from that database.
+///
+/// # Errors
+///
+/// Returns the error of `result`. If the record cannot be removed, returns an
+/// error that starts with the mismatch and then says so.
+fn forget_restore_on_digest_mismatch<T>(staging: &Path, result: Result<T>) -> Result<T> {
+    let error = match result {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    if error.downcast_ref::<LiveObjectDigestMismatch>().is_none() {
+        return Err(error);
+    }
+    let record = staging.join(RESTORE_SOURCE_FILE);
+    match fs::remove_file(&record) {
+        Ok(()) => Err(error),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(error),
+        Err(e) => Err(anyhow!(
+            "{error:#}; failed to remove {}: {e}; run the command again with --no-resume to start \
+             over",
+            record.display()
+        )),
+    }
+}
+
+/// Checks that the live objects of the snapshot, whose state hash is
+/// `root_global_state_hash`, hash to the root state digest that
+/// `last_checkpoint`, the last checkpoint of `epoch`, commits to.
+///
+/// # Errors
+///
+/// Returns a [`LiveObjectDigestMismatch`] if they do not.
+///
+/// # Panics
+///
+/// Panics if `last_checkpoint` is not of `epoch` or commits to no root state
+/// digest.
+fn check_root_state_hash(
+    last_checkpoint: &CheckpointSummary,
+    epoch: EpochId,
+    root_global_state_hash: &GlobalStateHash,
+) -> Result<()> {
+    assert_eq!(
+        last_checkpoint.epoch, epoch,
+        "Expected highest verified checkpoint ({}) to be for epoch {} but was for epoch {}",
+        last_checkpoint.sequence_number, epoch, last_checkpoint.epoch
+    );
+    let commitment = last_checkpoint
+        .end_of_epoch_data
+        .as_ref()
+        .expect("Expected highest verified checkpoint to have end of epoch data")
+        .epoch_commitments
+        .last()
+        .expect(
+            "End of epoch has no commitments. This likely means that the epoch \
+            you are attempting to restore from does not support end of epoch state \
+            digest commitment. If restoring from mainnet, `--epoch` must be > 20, \
+            and for testnet, `--epoch` must be > 12.",
+        );
+    match commitment {
+        CheckpointCommitment::EcmhLiveObjectSet {
+            digest: consensus_digest,
+        } => {
+            let local_digest: ECMHLiveObjectSetDigest = root_global_state_hash.digest().into();
+            if *consensus_digest != local_digest.digest {
+                return Err(LiveObjectDigestMismatch {
+                    epoch,
+                    expected: *consensus_digest,
+                    expected_from: "the commitment of the epoch",
+                    local: local_digest.digest,
+                    read_from: "the snapshot's reference files",
+                }
+                .into());
+            }
+            Ok(())
+        }
+        _ => unimplemented!("a new CheckpointCommitment variant was added and must be handled"),
+    }
+}
+
+/// Makes the staging directory `staging` ready for a restore from `current`.
+/// Keeps it if it is restored from `previous` and that is `current`; then
+/// removes its RPC indexes, which an earlier run left incomplete. Otherwise
+/// starts a new one that records `current`. Returns whether it was kept.
+fn prepare_staging(
+    staging: &Path,
+    previous: Option<&RestoreSource>,
+    current: &RestoreSource,
+    m: &MultiProgress,
+) -> Result<bool> {
+    if previous == Some(current) && staging.exists() {
+        let rpc_indexes_path = staging.join(RPC_INDEXES_DIR);
+        if rpc_indexes_path.exists() {
+            fs::remove_dir_all(&rpc_indexes_path)
+                .with_context(|| format!("failed to remove {}", rpc_indexes_path.display()))?;
+        }
+        return Ok(true);
+    }
+    let reason = match previous {
+        Some(previous) => format!(
+            "the snapshot to restore has a different MANIFEST than the interrupted restore of \
+             epoch {}",
+            previous.epoch
+        ),
+        None => "it records no snapshot that its restore could continue from".to_string(),
+    };
+    remove_staging(staging, &reason, m)?;
+    fs::create_dir_all(staging)
+        .with_context(|| format!("failed to create {}", staging.display()))?;
+    write_restore_source(staging, current)?;
+    Ok(false)
+}
+
+/// Restores the formal snapshot of `epoch` into `path/live`.
+///
+/// Unless `no_resume`, a restore of the same snapshot that was interrupted is
+/// continued from the files it restored, which it keeps in `path/staging` and
+/// `path/snapshot`. A continued restore does not build the RPC indexes; the
+/// node builds them on its first start.
 pub async fn download_formal_snapshot(
     path: &Path,
     epoch: EpochId,
@@ -865,6 +1117,8 @@ pub async fn download_formal_snapshot(
     verify: SnapshotVerifyMode,
     skip_rpc_indexes: bool,
     disable_progress_bar: bool,
+    download_retry_timeout: Duration,
+    no_resume: bool,
 ) -> Result<(), anyhow::Error> {
     let m = make_multi_progress(disable_progress_bar);
     println_or_log(
@@ -874,29 +1128,19 @@ pub async fn download_formal_snapshot(
              {verify:?}",
         ),
     )?;
+    let snapshot_dir = path.join("snapshot");
     let path = path.join("staging").to_path_buf();
-    if path.exists() {
-        // A previous run's staging directory holds a whole restored database,
-        // so removing it can take a while.
-        println_or_log(
-            &m,
-            format!(
-                "Removing the previous staging directory at {}",
-                path.display()
-            ),
-        )?;
-        fs::remove_dir_all(path.clone())?;
+    if no_resume {
+        start_over(&path, &snapshot_dir, &m)?;
     }
-    let (perpetual_db, historic_objects, historic_ledger, epoch_markers) =
-        AuthorityPerpetualTables::open_with_historic_objects(
-            &path.join("store"),
-            perpetual_options(&path),
-        )?;
-    let perpetual_db = Arc::new(perpetual_db);
-    let historic_objects = Arc::new(historic_objects);
-    let historic_ledger = Arc::new(historic_ledger);
+    // Otherwise an interrupted restore is removed only after the snapshot
+    // passed the chain check below, so that a run against the wrong network
+    // keeps it.
+    let restore_to_continue = interrupted_restore_of_epoch(&path, epoch);
+
     println_or_log(&m, format!("Loading genesis from {}", genesis.display()))?;
-    let genesis = Genesis::load(genesis).unwrap();
+    let genesis = Genesis::load(genesis)
+        .with_context(|| format!("failed to load genesis from {}", genesis.display()))?;
     let genesis_committee = genesis.committee()?;
     let expected_chain_id = ChainIdentifier::from(*genesis.checkpoint().digest());
 
@@ -904,10 +1148,6 @@ pub async fn download_formal_snapshot(
     // EPOCH_INFO check below happens before any of the snapshot proper is
     // transferred; the reference and object files come down in `read` at the
     // end of this function.
-    let snapshot_dir = path.parent().unwrap().join("snapshot");
-    if snapshot_dir.exists() {
-        fs::remove_dir_all(snapshot_dir.clone())?;
-    }
     let local_store_config = ObjectStoreConfig {
         object_store: Some(ObjectStoreType::File),
         directory: Some(snapshot_dir.to_path_buf()),
@@ -919,9 +1159,10 @@ pub async fn download_formal_snapshot(
         &local_store_config,
         num_parallel_downloads,
         m.clone(),
-        false, // skip_reset_local_store
+        restore_to_continue.is_ok(), // skip_reset_local_store
     )
-    .await?;
+    .await?
+    .with_download_retry_timeout(download_retry_timeout);
 
     // Chain-verify the snapshot's EPOCH_INFO up front: every entry's certified
     // closing summary is checked against the committee chain walked from the
@@ -946,6 +1187,45 @@ pub async fn download_formal_snapshot(
         snapshot_chain_id,
         expected_chain_id,
     )?;
+
+    let source = RestoreSource {
+        epoch,
+        manifest_digest: reader.manifest_digest(),
+    };
+    let previous_source = match restore_to_continue {
+        Ok(previous) => Some(previous),
+        Err(reason) => {
+            remove_interrupted_restore(&path, &snapshot_dir, epoch, &reason, &m)?;
+            None
+        }
+    };
+    let staging_is_kept = prepare_staging(&path, previous_source.as_ref(), &source, &m)?;
+
+    let (perpetual_db, historic_objects, historic_ledger, epoch_markers) =
+        AuthorityPerpetualTables::open_with_historic_objects(
+            &path.join("store"),
+            perpetual_options(&path),
+        )?;
+    let perpetual_db = Arc::new(perpetual_db);
+    let historic_objects = Arc::new(historic_objects);
+    let historic_ledger = Arc::new(historic_ledger);
+    let resumed = staging_is_kept && !perpetual_db.database_is_empty()?;
+    if resumed {
+        println_or_log(
+            &m,
+            format!(
+                "Continuing the restore of epoch {epoch} from {}",
+                path.display()
+            ),
+        )?;
+        if !skip_rpc_indexes {
+            println_or_log(
+                &m,
+                "A continued restore does not build the RPC indexes, the node builds them on its \
+                 first start",
+            )?;
+        }
+    }
 
     let committee_store = Arc::new(CommitteeStore::new(
         path.join("epochs"),
@@ -980,10 +1260,10 @@ pub async fn download_formal_snapshot(
         &path,
         perpetual_db.clone(),
         num_parallel_inserts,
-        skip_rpc_indexes,
+        skip_rpc_indexes || resumed,
     )?;
 
-    let (_abort_handle, abort_registration) = AbortHandle::new_pair();
+    let (abort_handle, abort_registration) = AbortHandle::new_pair();
 
     // TODO if verify is false, we should skip generating these and
     // not pass in a channel to the reader
@@ -998,7 +1278,12 @@ pub async fn download_formal_snapshot(
         reader
             .read_to_db(&restore_target, abort_registration, accumulator)
             .await
-            .context("Failed to read snapshot")?;
+            .with_context(|| {
+                format!(
+                    "failed to read snapshot; running the command again with `--epoch {epoch}` \
+                     may continue from the files restored so far"
+                )
+            })?;
 
         Ok::<(), anyhow::Error>(())
     });
@@ -1029,49 +1314,30 @@ pub async fn download_formal_snapshot(
 
     // Perform snapshot state verification
     if verify != SnapshotVerifyMode::None {
-        assert_eq!(
-            last_checkpoint.epoch(),
-            epoch,
-            "Expected highest verified checkpoint ({}) to be for epoch {} but was for epoch {}",
-            last_checkpoint.sequence_number,
-            epoch,
-            last_checkpoint.epoch()
-        );
-        let commitment = last_checkpoint
-            .end_of_epoch_data
-            .as_ref()
-            .expect("Expected highest verified checkpoint to have end of epoch data")
-            .epoch_commitments
-            .last()
-            .expect(
-                "End of epoch has no commitments. This likely means that the epoch \
-                you are attempting to restore from does not support end of epoch state \
-                digest commitment. If restoring from mainnet, `--epoch` must be > 20, \
-                and for testnet, `--epoch` must be > 12.",
-            );
-        match commitment {
-            CheckpointCommitment::EcmhLiveObjectSet {
-                digest: consensus_digest,
-            } => {
-                let local_digest: ECMHLiveObjectSetDigest = root_global_state_hash.digest().into();
-                assert_eq!(
-                    *consensus_digest, local_digest.digest,
-                    "End of epoch {} root state digest {} does not match \
-                    local root state hash {} computed from snapshot data",
-                    epoch, consensus_digest, local_digest.digest,
-                );
-                let progress_bar = m.add(
-                    ProgressBar::new(1).with_style(
-                        ProgressStyle::with_template(
-                            "[{elapsed_precise}] {wide_bar} Verifying snapshot contents against root state hash ({msg})",
-                        )
-                        .unwrap(),
-                    ),
-                );
-                progress_bar.finish_with_message("Verification complete");
+        if let Err(error) =
+            check_root_state_hash(last_checkpoint.data(), epoch, &root_global_state_hash)
+        {
+            // Stops the downloads and waits for the read to end, so that
+            // nothing writes to the staging directory any more. The read then
+            // fails because it was aborted; the mismatch is the error to
+            // report.
+            abort_handle.abort();
+            if let Err(join_error) = snapshot_handle.await {
+                if join_error.is_panic() {
+                    std::panic::resume_unwind(join_error.into_panic());
+                }
             }
-            _ => unimplemented!("a new CheckpointCommitment variant was added and must be handled"),
-        };
+            return forget_restore_on_digest_mismatch(&path, Err(error));
+        }
+        let progress_bar = m.add(
+            ProgressBar::new(1).with_style(
+                ProgressStyle::with_template(
+                    "[{elapsed_precise}] {wide_bar} Verifying snapshot contents against root state hash ({msg})",
+                )
+                .expect("the progress template is valid"),
+            ),
+        );
+        progress_bar.finish_with_message("Verification complete");
     } else {
         println_or_log(
             &m,
@@ -1085,7 +1351,7 @@ pub async fn download_formal_snapshot(
         .await
         .map_err(|error| anyhow!("Snapshot restore task failed: {error}"))??;
 
-    setup_db_state(
+    let setup_result = setup_db_state(
         epoch,
         root_global_state_hash.clone(),
         perpetual_db.clone(),
@@ -1093,9 +1359,20 @@ pub async fn download_formal_snapshot(
         committee_store,
         verify == SnapshotVerifyMode::Strict,
         num_live_objects,
-        m,
+        m.clone(),
     )
-    .await?;
+    .await
+    .map_err(|error| {
+        if error.is::<LiveObjectDigestMismatch>() {
+            error
+        } else {
+            error.context(
+                "failed to set up the restored database; if this repeats, run the command again \
+                 with --no-resume to start over",
+            )
+        }
+    });
+    forget_restore_on_digest_mismatch(&path, setup_result)?;
 
     // Seed the epoch chain into the staging CheckpointStore unconditionally;
     // every node holds it.
@@ -1135,7 +1412,27 @@ pub async fn download_formal_snapshot(
         fs::remove_dir_all(new_path.clone())?;
     }
     fs::rename(&path, &new_path)?;
-    fs::remove_dir_all(snapshot_dir.clone())?;
+    // Removed only now: until the rename, a run that is interrupted can still
+    // continue from the staging directory. The restore is complete, so a
+    // failed removal only gets a warning.
+    let record = new_path.join(RESTORE_SOURCE_FILE);
+    if let Err(e) = fs::remove_file(&record) {
+        println_or_log(
+            &m,
+            format!("WARNING: failed to remove {}: {e}", record.display()),
+        )
+        .ok();
+    }
+    if let Err(e) = fs::remove_dir_all(&snapshot_dir) {
+        println_or_log(
+            &m,
+            format!(
+                "WARNING: failed to remove the downloaded files in {}: {e}",
+                snapshot_dir.display()
+            ),
+        )
+        .ok();
+    }
     println!("Successfully restored state from snapshot at end of epoch {epoch}");
 
     Ok(())
@@ -1145,10 +1442,246 @@ pub async fn download_formal_snapshot(
 mod tests {
     use std::{num::NonZeroUsize, sync::Arc};
 
-    use iota_core::authority::authority_store_tables::AuthorityPerpetualTables;
-    use iota_snapshot::restore::Restore;
+    use fastcrypto::hash::MultisetHash;
+    use iota_core::{
+        authority::authority_store_tables::AuthorityPerpetualTables,
+        rpc_indexes::schema::RPC_INDEXES_DIR,
+    };
+    use iota_sdk_types::{
+        CheckpointCommitment, CheckpointSummary, Digest, EndOfEpochData, GasCostSummary,
+    };
+    use iota_snapshot::{
+        LiveObjectDigestMismatch, progress::make_multi_progress, restore::Restore,
+    };
+    use iota_types::{
+        committee::EpochId, global_state_hash::GlobalStateHash,
+        messages_checkpoint::ECMHLiveObjectSetDigest,
+    };
 
-    use super::open_restore_target;
+    use super::{
+        RESTORE_SOURCE_FILE, RestoreSource, check_root_state_hash,
+        forget_restore_on_digest_mismatch, interrupted_restore_of_epoch, open_restore_target,
+        prepare_staging, read_restore_source, remove_interrupted_restore, start_over,
+        write_restore_source,
+    };
+
+    #[test]
+    fn a_written_restore_source_is_read_back() {
+        let dir = iota_common::tempdir();
+        let source = RestoreSource {
+            epoch: 210,
+            manifest_digest: [7; 32],
+        };
+        write_restore_source(dir.path(), &source).unwrap();
+        assert_eq!(read_restore_source(dir.path()), Some(source));
+
+        let newer = RestoreSource {
+            epoch: 211,
+            manifest_digest: [8; 32],
+        };
+        write_restore_source(dir.path(), &newer).unwrap();
+        assert_eq!(read_restore_source(dir.path()), Some(newer));
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_restore_source_is_none() {
+        let dir = iota_common::tempdir();
+        assert_eq!(read_restore_source(dir.path()), None);
+        for contents in ["", "210", "x 0707", "210 0707", "210 not-hex"] {
+            std::fs::write(dir.path().join(RESTORE_SOURCE_FILE), contents).unwrap();
+            assert_eq!(read_restore_source(dir.path()), None, "{contents:?}");
+        }
+    }
+
+    const PREVIOUS: RestoreSource = RestoreSource {
+        epoch: 210,
+        manifest_digest: [7; 32],
+    };
+
+    /// Leaves in `dir` what an interrupted restore of `PREVIOUS` leaves: a
+    /// staging directory with its record, a database file and RPC indexes,
+    /// and a downloaded file in its epoch's directory of the snapshot
+    /// directory.
+    fn interrupted_restore(dir: &std::path::Path) {
+        let staging = dir.join("staging");
+        std::fs::create_dir_all(staging.join("store")).unwrap();
+        std::fs::write(staging.join("store").join("db"), b"db").unwrap();
+        std::fs::create_dir_all(staging.join(RPC_INDEXES_DIR)).unwrap();
+        write_restore_source(&staging, &PREVIOUS).unwrap();
+        std::fs::create_dir_all(dir.join("snapshot/epoch_210")).unwrap();
+        std::fs::write(dir.join("snapshot/epoch_210/ref"), b"ref").unwrap();
+    }
+
+    /// Prepares the staging directory in `dir` for a restore of `current`,
+    /// as `download_formal_snapshot` does, and returns whether it was kept.
+    fn prepare(dir: &std::path::Path, current: &RestoreSource, no_resume: bool) -> bool {
+        let m = make_multi_progress(true);
+        let staging = dir.join("staging");
+        if no_resume {
+            start_over(&staging, &dir.join("snapshot"), &m).unwrap();
+        }
+        let previous = match interrupted_restore_of_epoch(&staging, current.epoch) {
+            Ok(previous) => Some(previous),
+            Err(reason) => {
+                remove_interrupted_restore(
+                    &staging,
+                    &dir.join("snapshot"),
+                    current.epoch,
+                    &reason,
+                    &m,
+                )
+                .unwrap();
+                None
+            }
+        };
+        let kept = prepare_staging(&staging, previous.as_ref(), current, &m).unwrap();
+        assert_eq!(read_restore_source(&staging), Some(*current));
+        kept
+    }
+
+    #[test]
+    fn a_restore_of_the_same_snapshot_keeps_the_staging_directory() {
+        let dir = iota_common::tempdir();
+        interrupted_restore(dir.path());
+        assert!(prepare(dir.path(), &PREVIOUS, false));
+        assert!(dir.path().join("staging/store/db").exists());
+        assert!(dir.path().join("snapshot/epoch_210/ref").exists());
+        assert!(
+            !dir.path().join("staging").join(RPC_INDEXES_DIR).exists(),
+            "the RPC indexes of the earlier run must be removed"
+        );
+    }
+
+    #[test]
+    fn a_restore_of_another_snapshot_of_the_same_epoch_removes_the_staging_directory() {
+        let dir = iota_common::tempdir();
+        interrupted_restore(dir.path());
+        let current = RestoreSource {
+            manifest_digest: [8; 32],
+            ..PREVIOUS
+        };
+        assert!(!prepare(dir.path(), &current, false));
+        assert!(!dir.path().join("staging/store").exists());
+        // Its reference files are checked against the new MANIFEST.
+        assert!(dir.path().join("snapshot/epoch_210/ref").exists());
+    }
+
+    #[test]
+    fn no_resume_removes_the_interrupted_restore() {
+        let dir = iota_common::tempdir();
+        interrupted_restore(dir.path());
+        assert!(!prepare(dir.path(), &PREVIOUS, true));
+        assert!(!dir.path().join("staging/store").exists());
+        assert!(!dir.path().join("snapshot").exists());
+    }
+
+    #[test]
+    fn a_restore_of_another_epoch_removes_the_interrupted_restore() {
+        let dir = iota_common::tempdir();
+        interrupted_restore(dir.path());
+        let current = RestoreSource {
+            epoch: 211,
+            ..PREVIOUS
+        };
+        // What the snapshot reader downloaded for the new epoch, and a stray
+        // file.
+        std::fs::create_dir_all(dir.path().join("snapshot/epoch_211")).unwrap();
+        std::fs::write(dir.path().join("snapshot/epoch_211/MANIFEST"), b"manifest").unwrap();
+        std::fs::write(dir.path().join("snapshot/stray"), b"stray").unwrap();
+        assert!(!prepare(dir.path(), &current, false));
+        assert!(!dir.path().join("staging/store").exists());
+        assert!(!dir.path().join("snapshot/epoch_210").exists());
+        assert!(!dir.path().join("snapshot/stray").exists());
+        assert!(dir.path().join("snapshot/epoch_211/MANIFEST").exists());
+    }
+
+    fn digest_mismatch() -> anyhow::Error {
+        LiveObjectDigestMismatch {
+            epoch: 210,
+            expected: Digest::new([1; 32]),
+            expected_from: "the snapshot's reference files",
+            local: Digest::new([2; 32]),
+            read_from: "the restored database",
+        }
+        .into()
+    }
+
+    /// The last checkpoint of `epoch`, committing to `digest`.
+    fn end_of_epoch_checkpoint(epoch: EpochId, digest: Digest) -> CheckpointSummary {
+        CheckpointSummary {
+            epoch,
+            sequence_number: 0,
+            network_total_transactions: 0,
+            contents_digest: Default::default(),
+            previous_digest: None,
+            epoch_rolling_gas_cost_summary: GasCostSummary::default(),
+            end_of_epoch_data: Some(EndOfEpochData {
+                next_epoch_committee: Vec::new(),
+                next_epoch_protocol_version: 1,
+                epoch_commitments: vec![CheckpointCommitment::EcmhLiveObjectSet { digest }],
+                epoch_supply_change: 0,
+            }),
+            timestamp_ms: 0,
+            version_specific_data: Vec::new(),
+            checkpoint_commitments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_root_state_hash_that_differs_from_the_commitment_is_a_digest_mismatch() {
+        let state_hash = GlobalStateHash::default();
+        let digest = ECMHLiveObjectSetDigest::from(state_hash.digest()).digest;
+        check_root_state_hash(&end_of_epoch_checkpoint(210, digest), 210, &state_hash).unwrap();
+
+        let error = check_root_state_hash(
+            &end_of_epoch_checkpoint(210, Digest::new([1; 32])),
+            210,
+            &state_hash,
+        )
+        .unwrap_err();
+        assert!(error.is::<LiveObjectDigestMismatch>(), "{error:#}");
+    }
+
+    #[test]
+    fn a_digest_mismatch_removes_the_record() {
+        let dir = iota_common::tempdir();
+        write_restore_source(dir.path(), &PREVIOUS).unwrap();
+        let error = forget_restore_on_digest_mismatch::<()>(dir.path(), Err(digest_mismatch()))
+            .unwrap_err();
+        assert!(error.downcast_ref::<LiveObjectDigestMismatch>().is_some());
+        assert_eq!(read_restore_source(dir.path()), None);
+    }
+
+    #[test]
+    fn another_error_keeps_the_record() {
+        let dir = iota_common::tempdir();
+        write_restore_source(dir.path(), &PREVIOUS).unwrap();
+        forget_restore_on_digest_mismatch::<()>(
+            dir.path(),
+            Err(anyhow::anyhow!("no space left on the test device")),
+        )
+        .unwrap_err();
+        forget_restore_on_digest_mismatch(dir.path(), Ok(())).unwrap();
+        assert_eq!(read_restore_source(dir.path()), Some(PREVIOUS));
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_removed_is_reported_with_the_digest_mismatch() {
+        let dir = iota_common::tempdir();
+        // A directory in place of the record cannot be removed as a file.
+        std::fs::create_dir(dir.path().join(RESTORE_SOURCE_FILE)).unwrap();
+        let error = forget_restore_on_digest_mismatch::<()>(dir.path(), Err(digest_mismatch()))
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.starts_with("end of epoch 210"), "{message}");
+        assert!(message.contains("--no-resume"), "{message}");
+    }
+
+    #[test]
+    fn a_first_restore_starts_a_staging_directory() {
+        let dir = iota_common::tempdir();
+        assert!(!prepare(dir.path(), &PREVIOUS, false));
+    }
 
     #[tokio::test]
     async fn the_restore_target_and_the_restorer_are_sized_for_the_parallel_inserts() {
