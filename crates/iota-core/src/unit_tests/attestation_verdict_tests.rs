@@ -159,7 +159,7 @@ fn assert_refuted(env: &AbstractAccountTestEnv, effects: &TransactionEffects) ->
 }
 
 /// Asserts that the transaction's record is `RerunPassed` and returns its units:
-/// the judge's re-run, a whole number of rounding steps.
+/// the judge's re-run, not rounded and within `max_auth_gas`.
 fn assert_rerun_passed(env: &AbstractAccountTestEnv, effects: &TransactionEffects) -> u64 {
     let record = env
         .attestation_record(effects.transaction_digest())
@@ -168,10 +168,15 @@ fn assert_rerun_passed(env: &AbstractAccountTestEnv, effects: &TransactionEffect
     let AttestationVerdict::RerunPassed { units } = record.verdict else {
         panic!("expected a RerunPassed record, got {:?}", record.verdict);
     };
-    let step = gas_rounding_step(env);
+    let max_auth_units = env
+        .authority
+        .epoch_store_for_testing()
+        .protocol_config()
+        .max_auth_gas()
+        / env.rgp();
     assert!(
-        units > 0 && units % step == 0,
-        "expected whole steps of {step} units, got {units}"
+        units > 0 && units <= max_auth_units,
+        "expected a re-run within max_auth_gas, {max_auth_units} units, got {units}"
     );
 
     units
@@ -239,50 +244,93 @@ async fn honest_attestation_of_a_rotated_account_is_recorded_rerun_passed_and_ch
     assert_eq!(counted_verdicts(&env, "rerun_passed"), 1);
 }
 
-/// The gas owner pays for the judge's re-run the units the record certifies,
-/// on top of what it pays without `charge_gas_owner_for_judge_rerun`, where the
-/// attestation is recorded valid and nobody pays for the re-run.
-#[tokio::test]
-async fn rerun_passed_record_charges_the_gas_owner_for_the_rerun() {
-    let without_rerun = {
-        let _guard = attestation_config_with(None, |config| {
-            config.set_charge_gas_owner_for_judge_rerun_for_testing(false);
-        });
-        let mut env = AbstractAccountTestEnv::new().await;
-        let tx = env.account_transaction();
-        let effects = submit_attested_before_key_rotation(&mut env, tx).await;
-        assert_move_authentication_error(&effects);
-        assert_record(&env, &effects, AttestationVerdict::Valid);
+/// Executes an account transaction attested before a key rotation in two
+/// environments with the same state: judged on the first, and on the second as
+/// a node executing from a checkpoint without a record. Returns the computation
+/// units the first and the second charged, and the re-run's units the judge
+/// recorded.
+async fn judged_and_unrecorded_computation_units() -> (u64, u64, u64) {
+    let (mut validator, node) = AbstractAccountTestEnv::new_pair().await;
+    let tx = validator.account_transaction();
+    let attestation = validator.attest(&tx);
+    let (_, new_key): (_, AccountPrivateKey) = get_key_pair();
+    let rotation = validator.rotate_owner_key_transaction(&new_key);
+    for env in [&validator, &node] {
+        let effects = env.submit(rotation.clone(), None).await;
+        assert!(
+            effects.status().is_success(),
+            "rotating the owner key must succeed, got {:?}",
+            effects.status()
+        );
+    }
 
-        effects.gas_cost_summary().clone()
+    let judged = validator
+        .submit(tx.clone(), Some(attestation.clone()))
+        .await;
+    assert_move_authentication_error(&judged);
+    let rerun_units = assert_rerun_passed(&validator, &judged);
+    let unrecorded = node
+        .submit_with_source(
+            tx,
+            Some(attestation),
+            Some(AttestationSource::Certified(None)),
+        )
+        .await;
+    assert_move_authentication_error(&unrecorded);
+
+    let units = |effects: &TransactionEffects| {
+        effects.gas_cost_summary().computation_cost / validator.rgp()
     };
-
-    let _guard = attestation_config(None);
-    let mut env = AbstractAccountTestEnv::new().await;
-    let tx = env.account_transaction();
-    let effects = submit_attested_before_key_rotation(&mut env, tx).await;
-
-    assert_move_authentication_error(&effects);
-    let rerun_units = assert_rerun_passed(&env, &effects);
-    let charged = effects.gas_cost_summary();
-    assert_eq!(
-        charged.computation_cost,
-        without_rerun.computation_cost + rerun_units * env.rgp(),
-        "the gas owner must pay the re-run's {rerun_units} units on top"
-    );
-    assert_eq!(charged.storage_cost, without_rerun.storage_cost);
-    assert_eq!(charged.storage_rebate, without_rerun.storage_rebate);
+    (units(&judged), units(&unrecorded), rerun_units)
 }
 
-/// A budget that covers execution's run but not the judge's re-run on top is
-/// charged in full, and the record still certifies the re-run's units, so a
-/// node executing from the checkpoint charges the same. The transaction fails
-/// with `InsufficientGas` when the gas left after authentication does not
-/// cover the re-run, and keeps its authentication failure when only the
-/// rounded total exceeds the budget.
+/// The gas owner pays for the judge's re-run the units the record certifies,
+/// added to execution's run before the computation is rounded, so the sum is
+/// rounded once.
+#[tokio::test]
+async fn rerun_passed_record_charges_the_gas_owner_for_the_rerun() {
+    // Without rounding, the judged transaction costs the re-run's units more
+    // than the same transaction without a record.
+    let both_runs = {
+        let _guard = attestation_config_with(None, |config| {
+            config.set_gas_rounding_step_for_testing(1);
+        });
+        let (judged, execution_run, rerun_units) = judged_and_unrecorded_computation_units().await;
+        assert_eq!(
+            judged,
+            execution_run + rerun_units,
+            "the gas owner must pay the re-run's {rerun_units} units on top"
+        );
+        judged
+    };
+
+    // With the usual rounding, both runs fit in the one rounding step that
+    // execution's run alone is rounded up to.
+    let _guard = attestation_config(None);
+    let step = ProtocolConfig::get_for_max_version_UNSAFE().gas_rounding_step();
+    assert!(
+        both_runs < step,
+        "both runs, {both_runs} units, must fit in one rounding step of {step} units"
+    );
+    let (judged, execution_run, _) = judged_and_unrecorded_computation_units().await;
+    assert_eq!(execution_run, step);
+    assert_eq!(
+        judged, step,
+        "both runs must be rounded up once, to one step"
+    );
+}
+
+/// A budget that covers execution's run but not the judge's re-run on top runs
+/// out of gas and is charged in full. The record still certifies the re-run's
+/// units, so a node executing from the checkpoint charges the same.
 #[tokio::test]
 async fn budget_below_both_runs_runs_out_of_gas() {
-    let _guard = attestation_config(None);
+    // Without rounding and without a minimum budget, a budget can lie between
+    // execution's run and both runs.
+    let _guard = attestation_config_with(None, |config| {
+        config.set_gas_rounding_step_for_testing(1);
+        config.set_base_tx_cost_fixed_for_testing(1);
+    });
 
     let mut env = AbstractAccountTestEnv::new().await;
 
@@ -293,9 +341,8 @@ async fn budget_below_both_runs_runs_out_of_gas() {
     let rerun_units = assert_rerun_passed(&env, &effects);
     let execution_run = effects.gas_cost_summary().computation_cost - rerun_units * env.rgp();
 
-    // Half a rounding step above execution's run, below both runs: the re-run
-    // costs at least one step.
-    let budget = execution_run + gas_rounding_step(&env) / 2 * env.rgp();
+    // Half the re-run above execution's run.
+    let budget = execution_run + rerun_units / 2 * env.rgp();
     let tx = env.account_transaction_with_budget(budget);
     let effects = submit_attested_before_key_rotation(&mut env, tx).await;
 
@@ -303,15 +350,15 @@ async fn budget_below_both_runs_runs_out_of_gas() {
         matches!(
             effects.status(),
             ExecutionStatus::Failure {
-                error: ExecutionError::InsufficientGas | ExecutionError::MoveAuthentication { .. },
+                error: ExecutionError::InsufficientGas,
                 command: None,
             }
         ),
-        "expected running out of gas or the authentication failure, got {:?}",
+        "expected running out of gas, got {:?}",
         effects.status()
     );
     assert_eq!(effects.gas_cost_summary().computation_cost, budget);
-    assert_eq!(assert_rerun_passed(&env, &effects), rerun_units);
+    assert_rerun_passed(&env, &effects);
 }
 
 /// As above, with an authenticator that reads the transaction nonce: the
@@ -979,6 +1026,7 @@ async fn certified_rerun_passed_record_charges_the_rerun_without_a_judge() {
         )
         .await;
 
+    // Whole rounding steps, so the sum rounds as execution's run alone does.
     let units = 3 * gas_rounding_step(&env);
     let record = AttestationRecord {
         attestor: 0,

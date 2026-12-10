@@ -1632,9 +1632,9 @@ async fn assert_validator_built_the_certified_checkpoint(
 }
 
 /// Asserts that the attestation of the transaction `digest` by `attestor` is
-/// recorded as `RerunPassed`: the judge's re-run passed at the recorded version and
-/// consumed `rerun_units` computation units, which the gas owner pays on top
-/// of execution's run. Every validator judged it at execution and stored that
+/// recorded as `RerunPassed`: the judge's re-run passed at the recorded version
+/// and consumed some computation units, which the gas owner pays on top of
+/// execution's run. Every validator judged it at execution and stored the same
 /// record. The checkpoint certifies it, so the fullnode stores it too, and it
 /// reaches the effects of `attestor`.
 #[cfg(msim)]
@@ -1642,7 +1642,6 @@ fn assert_attestation_recorded_rerun_passed(
     test_cluster: &TestCluster,
     attestor: &AuthorityName,
     digest: &iota_sdk_types::TransactionDigest,
-    rerun_units: u64,
 ) {
     use iota_types::{
         attestation::{AttestationRecord, AttestationVerdict},
@@ -1668,7 +1667,7 @@ fn assert_attestation_recorded_rerun_passed(
 
         (record, effects_digest)
     };
-    let (attestor_index, attestor_effects) = test_cluster
+    let (attestor_index, (attestor_record, attestor_effects)) = test_cluster
         .swarm
         .node(attestor)
         .unwrap()
@@ -1684,12 +1683,17 @@ fn assert_attestation_recorded_rerun_passed(
 
             (
                 u8::try_from(index).expect("committee indices fit in a u8"),
-                read(node).1,
+                read(node),
             )
         });
     let rerun_passed = AttestationRecord {
         attestor: attestor_index,
-        verdict: AttestationVerdict::RerunPassed { units: rerun_units },
+        verdict: match attestor_record.map(|record| record.verdict) {
+            Some(AttestationVerdict::RerunPassed { units }) if units > 0 => {
+                AttestationVerdict::RerunPassed { units }
+            }
+            verdict => panic!("expected a RerunPassed record with units, got {verdict:?}"),
+        },
     };
     for handle in test_cluster.all_validator_handles() {
         let (name, record) = handle.with(|node| (node.state().name, read(node).0));
@@ -1916,7 +1920,6 @@ async fn run_stale_transaction_after_key_rotation(attestation: bool) -> Result<(
             &test_env.test_cluster,
             &paused_validator,
             &stale_digest,
-            GAS_ROUNDING_STEP,
         );
     }
 
@@ -2125,7 +2128,6 @@ async fn run_stale_transaction_after_account_deletion(
             &test_env.test_cluster,
             &paused_validator,
             &stale_digest,
-            GAS_ROUNDING_STEP,
         );
     }
 
@@ -6368,8 +6370,7 @@ impl StaleRun {
     /// a gas price of `gas_price_factor` times the reference gas price, of
     /// which only the part at the reference gas price is burned. Also asserts
     /// that the validator built the checkpoint holding it, and that its
-    /// attestation is recorded as `RerunPassed` with a re-run of one rounding step:
-    /// `max_auth_gas` buys at most that many units at any gas price.
+    /// attestation is recorded as `RerunPassed`.
     async fn assert_account_charged(
         &self,
         index: usize,
@@ -6390,7 +6391,6 @@ impl StaleRun {
             &self.test_env.test_cluster,
             &self.validator,
             digest,
-            GAS_ROUNDING_STEP,
         );
     }
 }
@@ -6624,9 +6624,10 @@ async fn run_stale_smart_account_transactions(
 }
 
 /// [`run_stale_smart_account_transactions()`] after `rotate_public_key`: the
-/// attestation is recorded as `RerunPassed` and the account pays the smallest charge,
-/// 1,000 computation units, for execution's run and as much for the judge's
-/// re-run, and nothing for storage.
+/// attestation is recorded as `RerunPassed` and the account pays the smallest
+/// charge, 1,000 computation units, for execution's run and the judge's re-run
+/// together, and nothing for storage: both runs check one Ed25519 signature
+/// and cost far less than a rounding step.
 ///
 /// Simulator only, because the pause is a fail point.
 #[cfg(msim)]
@@ -6639,7 +6640,7 @@ async fn attested_stale_smart_account_tx_after_key_rotation_charges_account()
         &[StaleTransaction::paid_by(0)],
     )
     .await?;
-    run.assert_account_charged(0, Rotation::PublicKey, 1, 2 * GAS_ROUNDING_STEP)
+    run.assert_account_charged(0, Rotation::PublicKey, 1, GAS_ROUNDING_STEP)
         .await;
 
     Ok(())
@@ -6647,8 +6648,8 @@ async fn attested_stale_smart_account_tx_after_key_rotation_charges_account()
 
 /// [`run_stale_smart_account_transactions()`] after
 /// `rotate_to_custom_authenticator_v1`: the attestation is recorded as
-/// `RerunPassed` and the account pays the smallest charge for each run, as after
-/// `rotate_public_key`.
+/// `RerunPassed` and the account pays the smallest charge for both runs
+/// together, as after `rotate_public_key`.
 ///
 /// Simulator only, because the pause is a fail point.
 #[cfg(msim)]
@@ -6661,7 +6662,7 @@ async fn attested_stale_smart_account_tx_after_rotation_to_custom_authenticator_
         &[StaleTransaction::paid_by(0)],
     )
     .await?;
-    run.assert_account_charged(0, Rotation::CustomAuthenticator, 1, 2 * GAS_ROUNDING_STEP)
+    run.assert_account_charged(0, Rotation::CustomAuthenticator, 1, GAS_ROUNDING_STEP)
         .await;
 
     Ok(())
@@ -6710,7 +6711,7 @@ const SWEPT_GAS_PRICE_FACTORS: [u64; 7] = [1, 2, 5, 10, 20, 50, 100];
 /// even at `max_gas_price` it covers the built-in authenticator's check of an
 /// Ed25519 signature, so the validator admits each transaction, and the
 /// account pays the smallest charge, 1,000 computation units, for execution's
-/// run and as much for the judge's re-run, at its gas price.
+/// run and the judge's re-run together, at its gas price.
 ///
 /// Simulator only, because the pause is a fail point.
 #[cfg(msim)]
@@ -6728,7 +6729,7 @@ async fn attested_stale_smart_account_txs_across_gas_prices() -> Result<(), anyh
     let run = run_stale_smart_account_transactions(Rotation::PublicKey, true, &stale).await?;
 
     for (index, factor) in SWEPT_GAS_PRICE_FACTORS.into_iter().enumerate() {
-        run.assert_account_charged(index, Rotation::PublicKey, factor, 2 * GAS_ROUNDING_STEP)
+        run.assert_account_charged(index, Rotation::PublicKey, factor, GAS_ROUNDING_STEP)
             .await;
     }
 
@@ -6754,7 +6755,7 @@ async fn attested_stale_smart_account_txs_on_one_gas_coin_charge_account_once()
     )
     .await?;
 
-    run.assert_account_charged(0, Rotation::PublicKey, 1, 2 * GAS_ROUNDING_STEP)
+    run.assert_account_charged(0, Rotation::PublicKey, 1, GAS_ROUNDING_STEP)
         .await;
     let (first_digest, _) = run.executed(0);
     let (_, outcome) = &run.outcomes[1];
@@ -6788,8 +6789,8 @@ const LARGE_INPUTS_COMPUTATION_UNITS: u64 = 37_000;
 /// inputs. Execution charges reading the input objects after it runs the
 /// authentication, also when the authentication fails, and `max_auth_gas` does
 /// not cap that, so the account pays [`LARGE_INPUTS_COMPUTATION_UNITS`]. The
-/// judge's re-run reads no input, so the account pays one rounding step more
-/// for it.
+/// judge's re-run reads no input, and its few units fit in the same last
+/// rounding step.
 ///
 /// Simulator only, because the pause is a fail point.
 #[cfg(msim)]
@@ -6806,13 +6807,8 @@ async fn attested_stale_smart_account_tx_with_large_inputs_charges_their_reads()
         }],
     )
     .await?;
-    run.assert_account_charged(
-        0,
-        Rotation::PublicKey,
-        1,
-        LARGE_INPUTS_COMPUTATION_UNITS + GAS_ROUNDING_STEP,
-    )
-    .await;
+    run.assert_account_charged(0, Rotation::PublicKey, 1, LARGE_INPUTS_COMPUTATION_UNITS)
+        .await;
 
     Ok(())
 }
@@ -6937,8 +6933,8 @@ async fn run_stale_smart_account_transactions_recorded_at_the_old_version(
 
 /// [`run_stale_smart_account_transactions_recorded_at_the_old_version()`] with
 /// three transactions right after the rotation: each attestation is recorded
-/// as `RerunPassed`, and the account pays the smallest charge for each run of each
-/// transaction, all with the same gas coin.
+/// as `RerunPassed`, and the account pays the smallest charge for both runs of
+/// each transaction, all with the same gas coin.
 ///
 /// Simulator only, because the faulty validator acts through fail points.
 #[cfg(msim)]
@@ -6954,12 +6950,11 @@ async fn stale_smart_account_txs_recorded_at_the_old_version_charge_account_each
     for index in 0..run.outcomes.len() {
         let (digest, effects) = run.executed(index);
         assert_failed_authentication_after(Rotation::PublicKey, effects);
-        assert_account_paid(effects, 2 * GAS_ROUNDING_STEP, 1, run.rgp);
+        assert_account_paid(effects, GAS_ROUNDING_STEP, 1, run.rgp);
         assert_attestation_recorded_rerun_passed(
             &run.test_env.test_cluster,
             &run.validator,
             digest,
-            GAS_ROUNDING_STEP,
         );
     }
 
