@@ -18,6 +18,12 @@ use crate::{
     metrics::NodeMetrics,
 };
 
+/// Maximum number of slots in an epoch at which an authority may sign more
+/// than one header and still be treated as honest. A crash can make an honest
+/// authority sign a second header for a round, since its own header is written
+/// without fsync.
+pub const EQUIVOCATION_ALLOWANCE: u64 = 2;
+
 /// Per-authority misbehavior counters.
 ///
 /// Two buckets track different lifecycle stages:
