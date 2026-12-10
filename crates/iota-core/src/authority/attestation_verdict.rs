@@ -334,8 +334,9 @@ pub(crate) enum AuthenticationFailureBlame {
 
     /// The account is at fault. Authentication passes at the recorded versions,
     /// so the account authorized the transaction at the attested state.
-    /// `rerun_computation_units` is what the judge's re-run consumed; only a
-    /// re-run finds the account at fault.
+    /// `rerun_computation_units` is what the judge's re-run consumed, not
+    /// rounded, so that execution's computation with the re-run on top is
+    /// rounded once; only a re-run finds the account at fault.
     Account { rerun_computation_units: u64 },
 
     /// Nobody is charged or penalized. The failure is an invariant violation,
@@ -655,7 +656,7 @@ impl AttestationVerdictContext<'_> {
 
         match result.into_inner() {
             Ok(()) => AuthenticationFailureBlame::Account {
-                rerun_computation_units: consumed_units(gas_status),
+                rerun_computation_units: gas_status.gas_used(),
             },
             Err(error) => {
                 // The re-run carries no cancelled input, so a cancellation
