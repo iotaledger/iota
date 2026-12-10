@@ -22,8 +22,8 @@ use iota_common::fatal;
 use iota_metrics::spawn_monitored_task;
 use iota_types::traffic_control::{
     AccessRule, AccessRuleAction, AccessRuleAdded, AccessRules, BlockReason, BlockedClient,
-    BlockedClients, DEFAULT_DENY_WARNING, DefaultAction, Forwarder, ForwarderHeader,
-    PolicyConfig, TrafficControlChange,
+    BlockedClients, DEFAULT_DENY_WARNING, DefaultAction, Forwarder, ForwarderHeader, PolicyConfig,
+    TrafficControlChange,
 };
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use parking_lot::{Mutex, ReentrantMutex};
@@ -734,6 +734,35 @@ impl RuleSet {
     }
 }
 
+impl RuleSet {
+    /// The note for the deny rule `deny`, if it decides for a listed forwarder
+    /// as a whole: the node then refuses all the requests of the forwarder,
+    /// and the requests of other forwarders that name it.
+    fn forwarders_stopped_note(&self, deny: IpNet) -> Option<String> {
+        const MAX_LISTED_FORWARDERS: usize = 5;
+        let stopped = self
+            .forwarders
+            .iter()
+            .filter(|forwarder| {
+                self.deny_rule_deciding_for_all_of(&forwarder.network) == Some(deny)
+            })
+            .map(ForwarderEntry::label)
+            .collect::<Vec<_>>();
+        let which = match stopped.as_slice() {
+            [] => return None,
+            [forwarder] => format!("the forwarder {forwarder}"),
+            [others @ .., last] if stopped.len() <= MAX_LISTED_FORWARDERS => {
+                format!("the forwarders {} and {last}", others.join(", "))
+            }
+            _ => format!("{} forwarders", stopped.len()),
+        };
+        Some(format!(
+            "The deny rule {deny} stops {which}: the node refuses all its requests, and the \
+             requests of other forwarders that name it."
+        ))
+    }
+}
+
 /// The warning on a forwarder request that names no usable user: `what` is
 /// what the node found, and `forwarder` is the client that the node takes.
 fn forwarder_taken_as_client_warning(what: &str, forwarder: IpAddr) -> String {
@@ -1165,14 +1194,17 @@ impl ClientAccessManager {
                     AccessRuleAdded::AtEnd
                 }
             };
-            let notes = match action {
-                AccessRuleAction::Allow => long_ipv6_allow_rule_note(network, ipv6_prefix_len),
-                AccessRuleAction::Deny => rules.allow_rules_inside_note(network),
+            let notes: Vec<String> = match action {
+                AccessRuleAction::Allow => long_ipv6_allow_rule_note(network, ipv6_prefix_len)
+                    .into_iter()
+                    .collect(),
+                AccessRuleAction::Deny => rules
+                    .allow_rules_inside_note(network)
+                    .into_iter()
+                    .chain(rules.forwarders_stopped_note(network))
+                    .collect(),
             };
-            Ok(TrafficControlChange {
-                outcome,
-                notes: notes.into_iter().collect(),
-            })
+            Ok(TrafficControlChange { outcome, notes })
         })
     }
 
@@ -5937,6 +5969,67 @@ pub(crate) mod tests {
                 ..add_forwarders(&["10.0.0.5"], with_rules(&[], &[], DefaultAction::Deny))
             })
             .is_empty()
+        );
+    }
+
+    /// A deny rule that decides for a listed forwarder stops it and the
+    /// chains that hold it. The answer says so, for each forwarder that the
+    /// rule decides for as a whole.
+    #[tokio::test]
+    async fn a_deny_rule_that_holds_a_listed_forwarder_is_noted() {
+        let rule = |rule: &str| parse_access_rule(rule).unwrap();
+        let stops = |forwarders: &str| {
+            vec![format!(
+                "The deny rule {{}} stops {forwarders}: the node refuses all its requests, and the \
+                 requests of other forwarders that name it."
+            )]
+        };
+        let manager = manager(add_forwarders(
+            &["10.0.0.5", "10.0.1.0/24", "192.0.2.7"],
+            with_rules(&["10.0.0.9"], &[], DefaultAction::Limit),
+        ));
+        let add = |deny: &str| {
+            manager
+                .add_rule(AccessRuleAction::Deny, rule(deny))
+                .unwrap()
+                .notes
+        };
+        // A rule for a network that holds no forwarder, and one inside the
+        // network of a forwarder, which stops only part of it, give no note.
+        assert_eq!(add("198.51.100.0/24"), Vec::<String>::new());
+        assert_eq!(add("10.0.1.0/25"), Vec::<String>::new());
+        assert_eq!(
+            add("192.0.2.7"),
+            [stops("the forwarder 192.0.2.7")[0].replace("{}", "192.0.2.7/32")]
+        );
+        assert_eq!(
+            add("10.0.0.0/16"),
+            [
+                "The allow rule 10.0.0.9/32 inside 10.0.0.0/16 still serves its addresses."
+                    .to_string(),
+                stops("the forwarders 10.0.0.5 and 10.0.1.0/24")[0].replace("{}", "10.0.0.0/16")
+            ]
+        );
+        // A wider deny rule after it decides for none of them.
+        assert_eq!(
+            add("10.0.0.0/8"),
+            ["The allow rule 10.0.0.9/32 inside 10.0.0.0/8 still serves its addresses."]
+        );
+        // An allow rule for the forwarder before the deny rule keeps it served.
+        let manager = self::manager(add_forwarders(
+            &["10.0.0.5", "10.0.1.0/24"],
+            with_rules(&["10.0.0.5"], &[], DefaultAction::Limit),
+        ));
+        assert_eq!(
+            manager
+                .add_rule(AccessRuleAction::Deny, rule("10.0.0.0/8"))
+                .unwrap()
+                .notes,
+            [
+                "The allow rule 10.0.0.5/32 inside 10.0.0.0/8 still serves its addresses."
+                    .to_string(),
+                stops("the forwarder 10.0.1.0/24")[0].replace("{}", "10.0.0.0/8")
+            ]
         );
     }
 }
