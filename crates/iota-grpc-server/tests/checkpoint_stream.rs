@@ -14,7 +14,13 @@ use iota_grpc_client::{
     read_mask_fields::CheckpointResponseField,
 };
 use iota_grpc_server::GrpcServerHandle;
-use iota_grpc_types::v1::{filter, ledger_service::checkpoint_data};
+use iota_grpc_types::{
+    field::FieldMaskUtil,
+    v1::{
+        filter,
+        ledger_service::{self, checkpoint_data},
+    },
+};
 use iota_sdk_types::Address;
 use iota_test_transaction_builder::TestTransactionBuilder;
 use iota_types::{
@@ -1093,6 +1099,98 @@ async fn test_checkpoint_events_follow_the_read_mask() {
         assert!(event.package_id.is_some(), "{event:?}");
         assert!(event.event_type.is_some(), "{event:?}");
     }
+
+    server_handle.shutdown().await.expect("shutdown");
+}
+
+/// Starts a server whose only checkpoint, 0, has one transaction with objects
+/// the node has pruned, and connects a client to it.
+async fn start_server_with_pruned_checkpoint_objects() -> (
+    GrpcServerHandle,
+    ledger_service::ledger_service_client::LedgerServiceClient<tonic::transport::Channel>,
+) {
+    let state_reader = Arc::new(MockGrpcStateReader {
+        summary: Some(common::mock_summary(0, &common::EMPTY_CHECKPOINT_CONTENTS)),
+        contents: Some(common::EMPTY_CHECKPOINT_CONTENTS.clone()),
+        checkpoint_transactions: common::build_checkpoint_transactions_with_events(1, 0),
+        checkpoint_objects_pruned: true,
+        ..Default::default()
+    });
+    let (server_handle, _) = common::start_test_server(state_reader, |_| {}).await;
+    let channel =
+        tonic::transport::Channel::from_shared(format!("http://{}", server_handle.address()))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+    (
+        server_handle,
+        ledger_service::ledger_service_client::LedgerServiceClient::new(channel),
+    )
+}
+
+/// A request to stream checkpoint 0 only.
+fn stream_checkpoints_request(read_mask: &str) -> ledger_service::StreamCheckpointsRequest {
+    ledger_service::StreamCheckpointsRequest::default()
+        .with_start_sequence_number(0)
+        .with_end_sequence_number(0)
+        .with_read_mask(prost_types::FieldMask::from_str(read_mask))
+}
+
+#[tokio::test]
+async fn get_checkpoint_without_objects_succeeds_when_objects_are_pruned() {
+    let (server_handle, mut client) = start_server_with_pruned_checkpoint_objects().await;
+
+    let stream = get_checkpoint_raw(
+        &mut client,
+        "checkpoint.summary,transactions.transaction",
+        4 * 1024 * 1024,
+    )
+    .await;
+    let (_, tx_batch_sizes, _) = collect_checkpoint_data_stream(stream).await;
+    assert_eq!(tx_batch_sizes.len(), 1);
+
+    server_handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn stream_checkpoints_without_objects_succeeds_when_objects_are_pruned() {
+    let (server_handle, mut client) = start_server_with_pruned_checkpoint_objects().await;
+
+    let request = stream_checkpoints_request("checkpoint.summary,transactions.transaction");
+    let stream = client
+        .stream_checkpoints(request)
+        .await
+        .unwrap()
+        .into_inner();
+    let (_, tx_batch_sizes, _) = collect_checkpoint_data_stream(stream).await;
+    assert_eq!(tx_batch_sizes.len(), 1);
+
+    server_handle.shutdown().await.expect("shutdown");
+}
+
+/// The filter scan reads no objects, so it skips a checkpoint with pruned
+/// objects even when the read mask asks for them.
+#[tokio::test]
+async fn filtered_stream_skips_unmatched_checkpoint_with_pruned_objects() {
+    let (server_handle, mut client) = start_server_with_pruned_checkpoint_objects().await;
+
+    let other_sender = iota_grpc_types::v1::types::Address::default()
+        .with_address(Address::random().into_bytes().to_vec());
+    let request = stream_checkpoints_request("checkpoint.summary,transactions")
+        .with_transactions_filter(
+            filter::TransactionFilter::default()
+                .with_sender(filter::AddressFilter::default().with_address(other_sender)),
+        )
+        .with_filter_checkpoints(true)
+        .with_progress_interval_ms(u32::MAX);
+    let stream = client
+        .stream_checkpoints(request)
+        .await
+        .unwrap()
+        .into_inner();
+    let (messages, _, _) = collect_checkpoint_data_stream(stream).await;
+    assert!(messages.is_empty(), "{messages:?}");
 
     server_handle.shutdown().await.expect("shutdown");
 }
