@@ -3,12 +3,12 @@ source: crates/iota-swarm-config/tests/snapshot_tests.rs
 expression: genesis.iota_system_object().into_genesis_version_for_tooling()
 ---
 epoch: 0
-protocol_version: 42
+protocol_version: 44
 system_state_version: 1
 iota_treasury_cap:
   inner:
     id:
-      id: "0x53d4d37f94f6836bec410771f6670e3b00bb40df0eff799111b105fb763b1e2a"
+      id: "0xe98f8b36b18fb130f657f7cadb837c523f692b0e45286e9394c567563a8c6445"
     total_supply:
       value: "755500000000000000"
 validators:
@@ -244,13 +244,13 @@ validators:
         next_epoch_primary_address: ~
         extra_fields:
           id:
-            id: "0xa49884d9d68d1a816f187d55ce1c79a89ca17372e2efdb9eaf460b1cd3bd38d5"
+            id: "0xc9e33f93f5bae6885c3202f31565bceaae79c5f72e506d521380c7981c6f89c1"
           size: "0"
       voting_power: 10000
-      operation_cap_id: "0x7f2f80513fa8580fae3bb198b9e6c108412a2bb70e085f5f3e9093e8df4549c6"
+      operation_cap_id: "0x859330dede56e78130dce24f08f2e3973fcfffaa1341f49294fbaf4cfdfc4214"
       gas_price: 1000
       staking_pool:
-        id: "0xcd16e76b1425f4a0ea0fb9391a2a9b652c3e7c99e01bfc995cf9d149048bef04"
+        id: "0x4bed9b854ca2bb84854ddbd6dca7773acc45f0a3277188a008ea7767c1aae37b"
         activation_epoch: 0
         deactivation_epoch: ~
         iota_balance: 5500000000000000
@@ -259,14 +259,14 @@ validators:
         pool_token_balance: 5500000000000000
         exchange_rates:
           id:
-            id: "0x6cb2a6edcf1a66b987bedd12886f67b07a43c5b5ae446c3225462d604696325c"
+            id: "0xe0ae6aee9549a3ac2b8c17ead7e415f21d909681517d27d98aa91aad80f6fc6c"
           size: "1"
         pending_stake: 0
         pending_total_iota_withdraw: 0
         pending_pool_token_withdraw: 0
         extra_fields:
           id:
-            id: "0xccab8bc5ed76453951762e0a1980f04f40a7455c9da780d3fca63c19b9962800"
+            id: "0xa25fdffe5c7b7f7ada556d7863d0a03fe7f32dd418523981d8d7d67db9b09ffb"
           size: "0"
       commission_rate: 200
       next_epoch_stake: 5500000000000000
@@ -274,31 +274,31 @@ validators:
       next_epoch_commission_rate: 200
       extra_fields:
         id:
-          id: "0xc1502fd4b20dc4dd2f3b92a843f891ef43837de7b3a517d6e018e6f36187751b"
+          id: "0xbe60d9e565b259293b82043ab328d579fe96c8ccd2a12d823d44e0ef67bc220d"
         size: "0"
   pending_active_validators:
     contents:
       id:
-        id: "0xf27da8dab5237e705b521a045ab5f01f44c152d78131bc443580d9369fa8232a"
+        id: "0xeefc832bfa3a9644451e0374ed14b4c8fb07ef6db1518b932eb37b4154f48e48"
       size: "0"
   pending_removals: []
   staking_pool_mappings:
     id:
-      id: "0x9edc61401acdc8a66c8f462d54fb8182ad35d824fe253e5a3d0de13cc643a096"
+      id: "0xb53f2e6fa875cff6504347c0e80cf1e0a428d89fc22a76a33a696ebc2964c8f5"
     size: "1"
   inactive_validators:
     id:
-      id: "0x33f37e1ed5ad02ef5bc0ad7b8abb55098ac8a4f02f0c5e7bfb8f0439692bd76c"
+      id: "0x233b9d51930abe45efd5fbcfe462b1add4eba1507dcadc4ec770a99cf214b02f"
     size: "0"
   validator_candidates:
     id:
-      id: "0x28b4a75fef032603b19d05f45b826f7f693aa9028b6386d1157e7284576ee586"
+      id: "0xe31ddc66a2adda257e0e7be96edd47acfa4b9fb58c075aed9e224a3ee051349e"
     size: "0"
   at_risk_validators:
     contents: []
   extra_fields:
     id:
-      id: "0x7cec4f6d43890246cdad2dc6a7c3a8db45517ba6d18d1582186525ddba168deb"
+      id: "0x5daf6aca0b3b9cf68516e549d48eec84a7fb0709073ceb7f0f30ad150d5f41f4"
     size: "0"
 storage_fund:
   total_object_storage_rebates:
@@ -315,7 +315,7 @@ parameters:
   validator_low_stake_grace_period: "0"
   extra_fields:
     id:
-      id: "0x4a2c66591f045d19379113c5fb854e1374ce4cd767511d564182a29da4546a47"
+      id: "0x6a40f3b74c666fceee5379dfde6f8e03aef237d92e967fff41102d283ee0b361"
     size: "0"
 iota_system_admin_cap:
   dummy_field: false
@@ -332,5 +332,5 @@ safe_mode_non_refundable_storage_fee: 0
 epoch_start_timestamp_ms: 10
 extra_fields:
   id:
-    id: "0x6d5a8dcd521f80782421907dc64b72755297d42d5d53efdc22b4b7a998bd1211"
+    id: "0xb7ddd59f6ca0e020b26acb1b2c89a3b00469a3087d97223e60a4bdf16720d340"
   size: "0"
