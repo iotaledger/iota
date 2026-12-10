@@ -38,8 +38,9 @@ use iota_types::{
 use crate::{
     authority::{
         abstract_account_test_utils::{
-            AA_AUTHENTICATE_ED25519_READING_TX_NONCE, AA_AUTHENTICATE_ED25519_VIA_SIGNING_DIGEST,
-            AA_TX_NONCE_MODULE, AbstractAccountTestEnv,
+            AA_AUTHENTICATE_ED25519_READING_TX_NONCE, AA_AUTHENTICATE_ED25519_THEN_LOOP,
+            AA_AUTHENTICATE_ED25519_VIA_SIGNING_DIGEST, AA_LOOP_MODULE, AA_TX_NONCE_MODULE,
+            AbstractAccountTestEnv,
         },
         pre_execution_failure_tests::{
             assert_moved_unchanged, assert_no_object_created_deleted_or_wrapped,
@@ -244,18 +245,21 @@ async fn honest_attestation_of_a_rotated_account_is_recorded_rerun_passed_and_ch
     assert_eq!(counted_verdicts(&env, "rerun_passed"), 1);
 }
 
-/// Executes an account transaction attested before a key rotation in two
-/// environments with the same state: judged on the first, and on the second as
-/// a node executing from a checkpoint without a record. Returns the computation
-/// units the first and the second charged, and the re-run's units the judge
-/// recorded.
-async fn judged_and_unrecorded_computation_units() -> (u64, u64, u64) {
-    let (mut validator, node) = AbstractAccountTestEnv::new_pair().await;
+/// Executes an account transaction attested before a key rotation on
+/// `validator` and `node`, two environments with the same state: judged on the
+/// first, and on the second as a node executing from a checkpoint without a
+/// record. The rotation also sets the account's authenticator back to the
+/// plain Ed25519 one. Returns the computation units the first and the second
+/// charged, and the re-run's units the judge recorded.
+async fn judged_and_unrecorded_computation_units(
+    validator: &mut AbstractAccountTestEnv,
+    node: &AbstractAccountTestEnv,
+) -> (u64, u64, u64) {
     let tx = validator.account_transaction();
     let attestation = validator.attest(&tx);
     let (_, new_key): (_, AccountPrivateKey) = get_key_pair();
     let rotation = validator.rotate_owner_key_transaction(&new_key);
-    for env in [&validator, &node] {
+    for env in [&*validator, node] {
         let effects = env.submit(rotation.clone(), None).await;
         assert!(
             effects.status().is_success(),
@@ -268,7 +272,7 @@ async fn judged_and_unrecorded_computation_units() -> (u64, u64, u64) {
         .submit(tx.clone(), Some(attestation.clone()))
         .await;
     assert_move_authentication_error(&judged);
-    let rerun_units = assert_rerun_passed(&validator, &judged);
+    let rerun_units = assert_rerun_passed(validator, &judged);
     let unrecorded = node
         .submit_with_source(
             tx,
@@ -295,7 +299,9 @@ async fn rerun_passed_record_charges_the_gas_owner_for_the_rerun() {
         let _guard = attestation_config_with(None, |config| {
             config.set_gas_rounding_step_for_testing(1);
         });
-        let (judged, execution_run, rerun_units) = judged_and_unrecorded_computation_units().await;
+        let (mut validator, node) = AbstractAccountTestEnv::new_pair().await;
+        let (judged, execution_run, rerun_units) =
+            judged_and_unrecorded_computation_units(&mut validator, &node).await;
         assert_eq!(
             judged,
             execution_run + rerun_units,
@@ -312,11 +318,52 @@ async fn rerun_passed_record_charges_the_gas_owner_for_the_rerun() {
         both_runs < step,
         "both runs, {both_runs} units, must fit in one rounding step of {step} units"
     );
-    let (judged, execution_run, _) = judged_and_unrecorded_computation_units().await;
+    let (mut validator, node) = AbstractAccountTestEnv::new_pair().await;
+    let (judged, execution_run, _) =
+        judged_and_unrecorded_computation_units(&mut validator, &node).await;
     assert_eq!(execution_run, step);
     assert_eq!(
         judged, step,
         "both runs must be rounded up once, to one step"
+    );
+}
+
+/// An authenticator that loops after a signature that checks costs the judge's
+/// re-run at the recorded versions far more than execution's run, which fails
+/// at once under the rotated key. The gas owner pays for the re-run all the
+/// same, so the work every validator does for the transaction is paid.
+#[tokio::test]
+async fn costly_rerun_of_a_cheap_authentication_failure_is_charged_to_the_gas_owner() {
+    // Without rounding, so the charge shows every unit.
+    let _guard = attestation_config_with(None, |config| {
+        config.set_gas_rounding_step_for_testing(1);
+    });
+
+    let (mut validator, node) = AbstractAccountTestEnv::new_pair_with_loop_authenticator().await;
+    let rotation = validator.rotate_authenticator_function_transaction(
+        AA_LOOP_MODULE,
+        AA_AUTHENTICATE_ED25519_THEN_LOOP,
+    );
+    for env in [&validator, &node] {
+        let effects = env.submit(rotation.clone(), None).await;
+        assert!(
+            effects.status().is_success(),
+            "rotating the authenticator function must succeed, got {:?}",
+            effects.status()
+        );
+    }
+    let (judged, execution_run, rerun_units) =
+        judged_and_unrecorded_computation_units(&mut validator, &node).await;
+
+    assert!(
+        rerun_units > execution_run,
+        "the re-run, {rerun_units} units, must cost more than all of execution's run, \
+         {execution_run} units"
+    );
+    assert_eq!(
+        judged,
+        execution_run + rerun_units,
+        "the gas owner must pay the re-run's {rerun_units} units on top"
     );
 }
 
