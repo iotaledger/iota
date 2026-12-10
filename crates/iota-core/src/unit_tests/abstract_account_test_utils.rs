@@ -55,6 +55,16 @@ const AA_TX_NONCE_PACKAGE_PATH: &[&str] = &[
     "abstract_account",
     "abstract_account_tx_nonce",
 ];
+/// A package that depends on the account package and holds an authenticator
+/// that loops after a signature that checks, relative to this crate's manifest
+/// directory. It is published bundled with the account package.
+const AA_LOOP_PACKAGE_PATH: &[&str] = &[
+    "..",
+    "iota-e2e-tests",
+    "tests",
+    "abstract_account",
+    "abstract_account_loop",
+];
 /// The module holding `AbstractAccount` and its field accessors.
 const AA_MODULE: &str = "abstract_account";
 const AA_ACCOUNT_TYPE: &str = "AbstractAccount";
@@ -67,6 +77,10 @@ pub const AA_AUTHENTICATE_ED25519_VIA_SIGNING_DIGEST: &str =
 /// `AA_AUTHENTICATE_ED25519_READING_TX_NONCE`.
 pub const AA_TX_NONCE_MODULE: &str = "abstract_account_tx_nonce";
 pub const AA_AUTHENTICATE_ED25519_READING_TX_NONCE: &str = "authenticate_ed25519_reading_tx_nonce";
+/// The module of `AA_LOOP_PACKAGE_PATH` holding
+/// `AA_AUTHENTICATE_ED25519_THEN_LOOP`.
+pub const AA_LOOP_MODULE: &str = "abstract_account_loop";
+pub const AA_AUTHENTICATE_ED25519_THEN_LOOP: &str = "authenticate_ed25519_then_loop";
 /// The funder's coin that the setup leaves untouched, so a sponsored
 /// transaction can pay with it.
 const SPONSOR_GAS_INDEX: usize = 7;
@@ -142,6 +156,17 @@ impl AbstractAccountTestEnv {
     /// one executes alike on the other: one stands in for a validator, the
     /// other for a node executing from a checkpoint.
     pub async fn new_pair() -> (Self, Self) {
+        Self::new_pair_with(AA_PACKAGE_PATH).await
+    }
+
+    /// Like [`Self::new_pair()`], with the account package published bundled
+    /// with the package of `AA_AUTHENTICATE_ED25519_THEN_LOOP`, in
+    /// `AA_LOOP_MODULE`.
+    pub async fn new_pair_with_loop_authenticator() -> (Self, Self) {
+        Self::new_pair_with(AA_LOOP_PACKAGE_PATH).await
+    }
+
+    async fn new_pair_with(package_path: &'static [&'static str]) -> (Self, Self) {
         let (funder, funder_key): (_, AccountPrivateKey) = get_key_pair();
         let (_, owner_key): (_, AccountPrivateKey) = get_key_pair();
         let gas_ids: Vec<ObjectId> = (0..8).map(|_| ObjectId::random()).collect();
@@ -151,7 +176,7 @@ impl AbstractAccountTestEnv {
             owner_key.clone(),
             gas_ids.clone(),
             AuthorityOverloadConfig::default(),
-            AA_PACKAGE_PATH,
+            package_path,
         )
         .await;
         let second = Self::new_with(
@@ -160,7 +185,7 @@ impl AbstractAccountTestEnv {
             owner_key,
             gas_ids,
             AuthorityOverloadConfig::default(),
-            AA_PACKAGE_PATH,
+            package_path,
         )
         .await;
 
@@ -714,6 +739,24 @@ impl AbstractAccountTestEnv {
         authenticate_module: &str,
         authenticate_function: &str,
     ) {
+        let tx = self
+            .rotate_authenticator_function_transaction(authenticate_module, authenticate_function);
+        let effects = self.submit(tx, None).await;
+        assert!(
+            effects.status().is_success(),
+            "rotating the authenticator function must succeed, got {:?}",
+            effects.status()
+        );
+    }
+
+    /// The transaction of [`Self::rotate_authenticator_function_in()`],
+    /// unsubmitted, so it can execute alike on both environments of
+    /// [`Self::new_pair()`].
+    pub fn rotate_authenticator_function_transaction(
+        &mut self,
+        authenticate_module: &str,
+        authenticate_function: &str,
+    ) -> TransactionEnvelope {
         let public_key = self.owner_key.public_key().bytes().to_vec();
         let pt = {
             let mut builder = ProgrammableTransactionBuilder::new();
@@ -734,13 +777,8 @@ impl AbstractAccountTestEnv {
             builder.finish()
         };
         let current_key = self.owner_key.clone();
-        let tx = self.sign_with_move_authenticator(pt, &current_key);
-        let effects = self.submit(tx, None).await;
-        assert!(
-            effects.status().is_success(),
-            "rotating the authenticator function must succeed, got {:?}",
-            effects.status()
-        );
+
+        self.sign_with_move_authenticator(pt, &current_key)
     }
 
     /// Freezes one of the account's coins, paying with another, and returns
