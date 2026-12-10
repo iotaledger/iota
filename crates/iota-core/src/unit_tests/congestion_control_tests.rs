@@ -3178,7 +3178,7 @@ fn with_randomness_deferral_limit(config: &mut ProtocolConfig) {
 /// deferred past `max_deferral_rounds_for_congestion_control`, which cancels
 /// any other transaction, and is cancelled past its own limit.
 #[tokio::test]
-async fn test_randomness_transaction_is_cancelled_past_its_own_deferral_limit() {
+async fn randomness_transaction_is_cancelled_past_its_own_deferral_limit() {
     telemetry_subscribers::init_for_testing();
     // One worker and one transaction per commit: the highest gas price takes
     // it.
@@ -3281,12 +3281,12 @@ async fn test_randomness_transaction_is_cancelled_past_its_own_deferral_limit() 
 
 /// A transaction that uses randomness keeps the lowest suggested gas price of
 /// the commits it found no worker at: a wait for randomness in between records
-/// no price and keeps the earlier one.
+/// no price and keeps the earlier one. Its cancellation carries that price.
 #[tokio::test]
-async fn test_randomness_wait_keeps_the_suggested_gas_price() {
+async fn randomness_wait_keeps_the_suggested_gas_price() {
     telemetry_subscribers::init_for_testing();
     let sequencing =
-        SharedObjectSequencing::new_with_config(1, 4, Some(1), with_randomness_deferral_limit)
+        SharedObjectSequencing::new_with_config(1, 5, Some(1), with_randomness_deferral_limit)
             .await;
     let epoch_store = sequencing.authority.epoch_store_for_testing();
     let rgp = TEST_ONLY_GAS_PRICE;
@@ -3359,6 +3359,29 @@ async fn test_randomness_wait_keeps_the_suggested_gas_price() {
         deferred_suggested_gas_price(&epoch_store, DeferralKey::new_for_consensus_round(6, 1)),
         Some(lowest_price)
     );
+
+    // Past its deferral limit, the transaction is cancelled with the lowest
+    // price, although this commit's price is higher.
+    let round = epoch_store
+        .protocol_config()
+        .max_deferral_rounds_for_congestion_control_for_randomness()
+        + 1;
+    let taking_the_worker = sequencing.transaction(4, &[], 9 * rgp, None, false);
+    let (_, assigned) = sequencing
+        .sequence(
+            vec![sequenced(&taking_the_worker), sequenced(&with_randomness)],
+            vec![],
+            deferred_as(waiting_for_randomness, Some(lowest_price)),
+            round,
+            Some(RandomnessRound::new(3)),
+        )
+        .await;
+    let version = assigned_version(&assigned, &with_randomness, sequencing.gas_ids[0]).unwrap();
+    assert!(version.is_congested(), "{version:?}");
+    assert_eq!(
+        version.get_congested_version_suggested_gas_price().unwrap(),
+        lowest_price
+    );
 }
 
 /// Without a deferral limit of their own, as on every chain without the
@@ -3366,7 +3389,7 @@ async fn test_randomness_wait_keeps_the_suggested_gas_price() {
 /// `max_deferral_rounds_for_congestion_control`, and a wait for randomness
 /// drops the suggested gas price an earlier deferral recorded.
 #[tokio::test]
-async fn test_randomness_transaction_without_its_own_deferral_limit() {
+async fn randomness_transaction_without_its_own_deferral_limit() {
     telemetry_subscribers::init_for_testing();
     let sequencing = SharedObjectSequencing::new_with_config(1, 2, None, |config| {
         config.disable_max_concurrent_execution_workers_for_testing();
