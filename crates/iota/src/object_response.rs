@@ -15,7 +15,7 @@ use std::{collections::BTreeMap, str::FromStr};
 
 use iota_json_rpc_types::{
     DisplayFieldsResponse, IotaObjectData, IotaObjectResponse, IotaParsedData,
-    IotaParsedMoveObject, IotaRawData, IotaRawMoveObject,
+    IotaParsedMoveObject, IotaRawData, IotaRawMoveObject, IotaRawMovePackage,
 };
 use iota_sdk_types::{Object, ObjectData, ObjectType};
 use serde_json::Value;
@@ -121,7 +121,8 @@ pub fn object_data_for_json(
 
 /// Builds the JSON-RPC [`IotaObjectData`] for `object --bcs --json`, with the
 /// raw Move contents in the `bcs` field instead of parsed `content`. Packages
-/// are not reproduced here (their raw form needs the module map / linkage).
+/// are emitted as `IotaRawData::Package` with their module map, type-origin and
+/// linkage tables.
 pub fn raw_object_data_for_json(object: &Object) -> IotaObjectData {
     let mut data = object_data_for_json(object, &None, &None);
     data.content = None;
@@ -133,6 +134,9 @@ pub fn raw_object_data_for_json(object: &Object) -> IotaObjectData {
                 bcs_bytes: move_struct.contents().to_vec(),
             }))
         }
+        (ObjectData::Package(package), _) => Some(IotaRawData::Package(IotaRawMovePackage::from(
+            package.clone(),
+        ))),
         _ => None,
     };
     data

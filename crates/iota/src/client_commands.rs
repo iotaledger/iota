@@ -879,12 +879,17 @@ impl IotaClientCommands {
 
                 let mut balances = Vec::with_capacity(coins_by_type.len());
                 for (coin_type, coins) in coins_by_type {
-                    // A failed `coin_info` request is an error (the balance would
-                    // otherwise be mislabeled and scaled with the 9-decimals
-                    // fallback); a coin that simply has no registered metadata
-                    // comes back as `Ok` with `metadata: None`.
+                    // A coin whose `CoinMetadata`/`TreasuryCap` was never
+                    // published has no coin info; the server reports that as
+                    // `NOT_FOUND`. Treat it as absent metadata (rendered with
+                    // the unknown/9-decimals fallback below) rather than failing
+                    // the whole balance listing; any other error is propagated.
                     let metadata = match coins[0].coin_type().as_opt_struct_tag() {
-                        Some(tag) => client.coin_info(tag.clone()).await?.into_inner().metadata,
+                        Some(tag) => match client.coin_info(tag.clone()).await {
+                            Ok(response) => response.into_inner().metadata,
+                            Err(error) if error.is_not_found() => None,
+                            Err(error) => return Err(error.into()),
+                        },
                         None => None,
                     };
                     let (name, symbol, decimals, description, icon_url, id) = match &metadata {
@@ -2923,6 +2928,23 @@ impl Debug for IotaClientCommandResult {
                 let data = crate::object_response::raw_object_data_for_json(object);
                 Ok(serde_json::to_string_pretty(&data)?)
             }
+            IotaClientCommandResult::DryRun(result) => {
+                // Convert here (not via the `Serialize` impl) so a conversion
+                // failure surfaces as an error rather than a success-looking
+                // `{"error": ...}` JSON object.
+                let response = crate::executed_transaction_response::simulated_to_dry_run_response(
+                    &result.simulated,
+                    &result.transaction,
+                )?;
+                Ok(serde_json::to_string_pretty(&response)?)
+            }
+            IotaClientCommandResult::DevInspect(simulated) => {
+                let response =
+                    crate::executed_transaction_response::simulated_to_dev_inspect_results(
+                        simulated,
+                    )?;
+                Ok(serde_json::to_string_pretty(&response)?)
+            }
             _ => Ok(serde_json::to_string_pretty(self)?),
         });
         write!(f, "{s}")
@@ -3232,9 +3254,10 @@ where
 }
 
 /// A successfully executed transaction plus the `--display` sections the user
-/// asked to render. Only the executed transaction is serialized for `--json`
-/// (as the historical `IotaTransactionBlockResponse` shape); the sections drive
-/// the human-readable `Display` and are not part of the JSON output.
+/// asked to render. For `--json` the executed transaction is serialized as the
+/// historical `IotaTransactionBlockResponse` shape, narrowed to the fields the
+/// `--display` sections select (an empty set keeps every field); the same
+/// sections drive the human-readable `Display`.
 pub struct ExecutedTransactionOutput {
     pub executed: Box<iota_grpc_types::v1::transaction::ExecutedTransaction>,
     pub sections: HashSet<DisplayOption>,
@@ -3572,6 +3595,9 @@ async fn simulate_dry_run(
         .simulate_transaction(tx.clone())
         .read_mask([
             SimulateField::EXECUTED_TRANSACTION_TRANSACTION_DIGEST,
+            // The BCS transaction carries the gas data the node filled in, so
+            // the dry-run `input` reflects the budget actually used.
+            SimulateField::EXECUTED_TRANSACTION_TRANSACTION_BCS,
             SimulateField::EXECUTED_TRANSACTION_EFFECTS_BCS,
             // The bare `events` parent pulls every event sub-field except the
             // server-rendered `json_contents`, which is explicit-only.
@@ -4053,6 +4079,10 @@ async fn execute_dev_inspect(
         .simulate_transaction(tx)
         .skip_checks(skip_checks.unwrap_or(true))
         .read_mask([
+            // The digest is required to build the response; the BCS transaction
+            // backs `raw_txn_data`.
+            SimulateField::EXECUTED_TRANSACTION_TRANSACTION_DIGEST,
+            SimulateField::EXECUTED_TRANSACTION_TRANSACTION_BCS,
             SimulateField::EXECUTED_TRANSACTION_EFFECTS_BCS,
             // The bare `events` parent pulls every event sub-field except the
             // server-rendered `json_contents`, which is explicit-only.

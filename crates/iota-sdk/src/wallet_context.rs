@@ -421,11 +421,14 @@ impl WalletContext {
         executed
     }
 
-    /// Execute a transaction via the fullnode's gRPC API and wait for it to be
-    /// included in a checkpoint executed by the fullnode. The transaction
-    /// execution is not guaranteed to succeed and may fail. This is usually
-    /// only needed in non-test environment or the caller is explicitly testing
-    /// some failure behavior.
+    /// Execute a transaction via the fullnode's gRPC API, waiting up to the
+    /// checkpoint-inclusion timeout for it to be included in a checkpoint. The
+    /// transaction has executed when this returns (the effects are present); if
+    /// checkpoint inclusion was not observed within the timeout it logs a
+    /// warning and still returns the execution result, so `checkpoint` may be
+    /// `None`. The transaction execution is not guaranteed to succeed and may
+    /// fail. This is usually only needed in non-test environment or the caller
+    /// is explicitly testing some failure behavior.
     pub async fn execute_transaction_may_fail(
         &self,
         tx: TransactionEnvelope,
