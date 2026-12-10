@@ -4,7 +4,9 @@
 
 use std::string::FromUtf8Error;
 
-use iota_sdk_move_types::iota_framework::{balance::Supply, coin::CoinMetadata};
+use iota_sdk_move_types::iota_framework::{
+    balance::Supply, coin::CoinMetadata, coin_manager::ImmutableCoinMetadata,
+};
 use iota_sdk_types::{ObjectDigest, ObjectId, ObjectReference, TransactionDigest, Version};
 use iota_types::{error::IotaError, messages_checkpoint::CheckpointSequenceNumber, object::Object};
 use schemars::JsonSchema;
@@ -151,6 +153,35 @@ impl TryFrom<CoinMetadata<()>> for IotaCoinMetadata {
     }
 }
 
+impl TryFrom<ImmutableCoinMetadata<()>> for IotaCoinMetadata {
+    type Error = IotaError;
+    fn try_from(metadata: ImmutableCoinMetadata<()>) -> Result<Self, Self::Error> {
+        let ImmutableCoinMetadata {
+            decimals,
+            name,
+            symbol,
+            description,
+            icon_url,
+            ..
+        } = metadata;
+        let not_utf8 = |field: &str, err: FromUtf8Error| IotaError::ObjectDeserialization {
+            error: format!("ImmutableCoinMetadata {field} is not UTF-8: {err}"),
+        };
+        Ok(Self {
+            id: None,
+            decimals,
+            name: String::try_from(name).map_err(|err| not_utf8("name", err))?,
+            symbol: String::try_from(symbol).map_err(|err| not_utf8("symbol", err))?,
+            description: String::try_from(description)
+                .map_err(|err| not_utf8("description", err))?,
+            icon_url: icon_url
+                .map(String::try_from)
+                .transpose()
+                .map_err(|err| not_utf8("icon_url", err))?,
+        })
+    }
+}
+
 /// Provides a summary of the circulating IOTA supply.
 #[serde_as]
 #[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
@@ -168,7 +199,9 @@ pub struct IotaCirculatingSupply {
 #[cfg(test)]
 mod tests {
     use iota_sdk_move_types::{
-        iota_framework::{coin::CoinMetadata, object::UID, url::Url},
+        iota_framework::{
+            coin::CoinMetadata, coin_manager::ImmutableCoinMetadata, object::UID, url::Url,
+        },
         move_stdlib::{ascii, string},
     };
     use iota_sdk_types::ObjectId;
@@ -205,6 +238,41 @@ mod tests {
         let err = IotaCoinMetadata::try_from(coin_metadata(vec![0xff])).unwrap_err();
         assert!(
             err.to_string().contains("CoinMetadata name is not UTF-8"),
+            "{err}"
+        );
+    }
+
+    fn immutable_coin_metadata(name: Vec<u8>) -> ImmutableCoinMetadata<()> {
+        ImmutableCoinMetadata::new(
+            6,
+            string::String::new(name),
+            ascii::String::new(b"TST".to_vec()),
+            string::String::new(b"a test coin".to_vec()),
+            Some(Url::try_from_ascii("https://example.com/icon.png").unwrap()),
+        )
+    }
+
+    #[test]
+    fn immutable_coin_metadata_fields_convert() {
+        let metadata =
+            IotaCoinMetadata::try_from(immutable_coin_metadata(b"Test".to_vec())).unwrap();
+        assert_eq!(metadata.id, None);
+        assert_eq!(metadata.decimals, 6);
+        assert_eq!(metadata.name, "Test");
+        assert_eq!(metadata.symbol, "TST");
+        assert_eq!(metadata.description, "a test coin");
+        assert_eq!(
+            metadata.icon_url.as_deref(),
+            Some("https://example.com/icon.png")
+        );
+    }
+
+    #[test]
+    fn immutable_coin_metadata_non_utf8_name_is_an_error() {
+        let err = IotaCoinMetadata::try_from(immutable_coin_metadata(vec![0xff])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("ImmutableCoinMetadata name is not UTF-8"),
             "{err}"
         );
     }
