@@ -1706,7 +1706,7 @@ async fn test_execution_worker_congestion_cancellation_validator_restart()
 /// validator restarted after such a commit must re-derive the cancellation,
 /// or it would fork.
 #[sim_test]
-async fn test_execution_worker_congestion_cancellation_with_shared_inputs_validator_restart()
+async fn execution_worker_congestion_cancellation_with_shared_inputs_validator_restart()
 -> Result<(), anyhow::Error> {
     telemetry_subscribers::init_for_testing();
     let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
