@@ -1288,15 +1288,15 @@
           "params": [
             {
               "name": "version",
-              "value": 44
+              "value": 43
             }
           ],
           "result": {
             "name": "Result",
             "value": {
               "minSupportedProtocolVersion": "1",
-              "maxSupportedProtocolVersion": "44",
-              "protocolVersion": "44",
+              "maxSupportedProtocolVersion": "43",
+              "protocolVersion": "43",
               "featureFlags": {
                 "accept_passkey_in_multisig": true,
                 "additional_borrow_checks": true,
