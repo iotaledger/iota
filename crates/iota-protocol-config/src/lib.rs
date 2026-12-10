@@ -19,7 +19,7 @@ use tracing::{info, warn};
 
 /// The minimum and maximum protocol versions supported by this build.
 const MIN_PROTOCOL_VERSION: u64 = 1;
-pub const MAX_PROTOCOL_VERSION: u64 = 43;
+pub const MAX_PROTOCOL_VERSION: u64 = 44;
 
 /// Protocol version that IIP8 took effect.
 pub const PROTOCOL_VERSION_IIP8: u64 = 20;
@@ -4532,6 +4532,7 @@ impl ProtocolConfig {
                         cfg.feature_flags.enable_claim_account_transaction = true;
                     }
                 }
+                44 => {}
                 // Use this template when making changes:
                 //
                 //     // modify an existing constant.
