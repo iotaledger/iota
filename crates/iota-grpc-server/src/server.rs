@@ -19,7 +19,7 @@ use iota_grpc_types::v1::{
 };
 use iota_network_stack::{grpc_timeout::GrpcTimeout, server::insert_tonic_connect_info};
 use iota_traffic_controller::TrafficController;
-use iota_types::{traffic_control::ClientIdSource, transaction_executor::TransactionExecutor};
+use iota_types::transaction_executor::TransactionExecutor;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use tonic::service::Routes;
@@ -81,7 +81,6 @@ pub async fn start_grpc_server(
     chain_id: iota_types::digests::ChainIdentifier,
     metrics: Option<GrpcServerMetrics>,
     traffic_controller: Option<Arc<TrafficController>>,
-    client_id_source: Option<ClientIdSource>,
 ) -> Result<GrpcServerHandle> {
     // Create broadcast channels
     let (checkpoint_data_tx, _) = broadcast::channel(config.broadcast_buffer_size as usize);
@@ -237,10 +236,7 @@ pub async fn start_grpc_server(
         .option_layer(
             metrics.map(|m| GrpcMetricsLayer::new(Arc::new(m), &service_methods::ALL_METHOD_PATHS)),
         )
-        .option_layer(
-            traffic_controller
-                .map(|tc| TrafficControlLayer::new(tc, client_id_source.unwrap_or_default())),
-        )
+        .option_layer(traffic_controller.map(TrafficControlLayer::new))
         .layer_fn(|service| GrpcTimeout::new(service, None))
         .layer(ServerTimingLayer)
         .service(routes.prepare());

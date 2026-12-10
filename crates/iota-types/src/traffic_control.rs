@@ -6,61 +6,6 @@ use rand::distr::Distribution;
 use serde::{Deserialize, Serialize, de::Deserializer};
 use serde_with::serde_as;
 
-/// The source that should be used to identify the client's
-/// IP address. To be used to configure cases where a node has
-/// infra running in front of the node that is separate from the
-/// protocol, such as a load balancer. Note that this is not the
-/// same as the client type (e.g a direct client vs a proxy client,
-/// as in the case of a fullnode driving requests from many clients).
-///
-/// For x-forwarded-for, the usize parameter is the number of forwarding
-/// hops between the client and the node for requests going your infra
-/// or infra provider. Example:
-///
-/// ```ignore
-///     (client) -> { (global proxy) -> (regional proxy) -> (node) }
-/// ```
-///
-/// where
-///
-/// ```ignore
-///     { <server>, ... }
-/// ```
-///
-/// are controlled by the Node operator / their cloud provider.
-/// In this case, we set:
-///
-/// ```ignore
-/// policy-config:
-///    client-id-source:
-///      x-forwarded-for: 2
-///    ...
-/// ```
-///
-/// NOTE: x-forwarded-for: 0 is a special case value that can be used by Node
-/// operators to discover the number of hops that should be configured. To use:
-///
-/// 1. Set `x-forwarded-for: 0` for the `client-id-source` in the config.
-/// 2. Run the node and query any endpoint (AuthorityServer for validator, or json rpc for rpc node)
-///    from a known IP address.
-/// 3. Search for lines containing `x-forwarded-for` in the logs. The log lines should contain the
-///    contents of the `x-forwarded-for` header, if present, or a corresponding error if not.
-/// 4. The value for number of hops is derived from any such log line that contains your known IP
-///    address, and is defined as 1 + the number of IP addresses in the `x-forwarded-for` that occur
-///    **after** the known client IP address. Example:
-///
-/// ```ignore
-///     [<known client IP>] <--- number of hops is 1
-///     ["1.2.3.4", <known client IP>, "5.6.7.8", "9.10.11.12"] <--- number of hops is 3
-/// ```
-#[derive(Clone, Debug, Deserialize, Serialize, Default)]
-#[serde(rename_all = "kebab-case")]
-pub enum ClientIdSource {
-    #[default]
-    SocketAddr,
-    XForwardedFor(usize),
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrafficControlReconfigParams {
@@ -79,18 +24,19 @@ pub struct TrafficControlReconfigParams {
     /// transaction when the configured value is lower.
     pub simulation_burst_gas: Option<u64>,
     /// Sets the default action of the access rules. Outside dry run, `deny`
-    /// refuses every client that no allow rule names, except the listed
-    /// forwarders and the users that they name. On a validator, the other
-    /// nodes that send it requests need allow rules too.
+    /// refuses every client that no allow rule names, also each user that a
+    /// forwarder names, and each request of a forwarder that names no user.
+    /// On a validator, the other nodes that send it requests need allow rules
+    /// too.
     pub default_action: Option<DefaultAction>,
 }
 
 /// What the default action `deny`, set at runtime, refuses. The admin API
 /// answer and the node log give it.
 pub const DEFAULT_DENY_WARNING: &str = "Outside dry run, the default action deny refuses every \
-    client that no allow rule names, except the listed forwarders and the users that they name. \
-    On a validator, the other nodes that send it requests need allow rules too. With \
-    `x-forwarded-for`, a request without that header matches no allow rule.";
+    client that no allow rule names, also each user that a forwarder names. A request of a \
+    forwarder that names no user has no client, and the node refuses it too. On a validator, the \
+    other nodes that send it requests need allow rules too.";
 
 /// The query of the admin API routes `POST` and `DELETE
 /// /traffic-control/access-rules`.
@@ -431,12 +377,12 @@ pub enum DefaultAction {
 ///    node refuses the client.
 /// 2. The blocklist: when no rule matches, the node refuses a client that a policy blocked, until
 ///    the block expires.
-/// 3. `default`: what the node does with every other client. It does not apply to a listed
-///    forwarder or to a user that a forwarder names: the node limits them, also under `deny`.
+/// 3. `default`: what the node does with every other client, also a user that a forwarder names,
+///    and a request that has no client.
 ///
 /// A rule is an IP address, or a network in CIDR notation such as
 /// `198.51.100.0/24`. It matches the full address of the client that connects
-/// to the node, or of the client that `client-id-source` names. The node
+/// to the node, or of the user that a forwarder names. The node
 /// matches an IPv4 client by its IPv4 address, also when the client connects
 /// as an IPv4-mapped IPv6 address. IPv4 rules match such a client, and IPv6
 /// rules do not. The one exception is an IPv4-mapped rule of `/96` or longer,
@@ -451,25 +397,29 @@ pub enum DefaultAction {
 /// `198.51.100.7/24`, stops the node too, because it can mean the network or
 /// the address.
 ///
-/// `forwarders` names the services, such as GraphQL and the indexer, that
-/// call a fullnode for their own users. They name each user in the
-/// [`FORWARDED_CLIENT_IP_HEADER`] header. A deny rule that decides for the
-/// forwarder refuses such a request; an allow rule that decides for it, and a
-/// block that a policy gave the forwarder, do not. Otherwise
-/// the fullnode takes the user as the client of the request, for the rules
-/// and every policy, and does not count the forwarder. The default action
-/// does not apply to the user: a user that no rule decides for is limited.
-/// The header is ignored from any other client. A forwarder's request with no
-/// such header is the forwarder's own, and the fullnode checks it as the
-/// request of any client, except that the default action does not apply. So
-/// is a forwarder's request whose header does not hold exactly one IP
-/// address, or names a forwarder, an unspecified address, or a loopback
-/// address while the forwarder does not connect over loopback.
-/// Validators do not apply `forwarders`, and a validator does not start with
-/// them set. A node does not start with a forwarder of prefix length 0, since
-/// every client could then name any user. Nor does it start with a forwarder
-/// whose host bits are set, such as `10.0.0.5/24`, since it could mean the
-/// network or the address.
+/// `forwarders` names the services, such as GraphQL and the indexer, and the
+/// proxies that call a node for their own users. The node reads the header of
+/// a forwarder only from a request that connects from the address of the
+/// forwarder. The header names the user. Otherwise the node takes the user as
+/// the client of the request, for the rules and every policy, and does not
+/// count the forwarder. A deny rule that decides for the forwarder refuses
+/// every request of the forwarder; an allow rule that decides for it does
+/// not. The header is ignored from any other client.
+///
+/// The node starts at the last entry of the header of the forwarder that
+/// connects. While the address of an entry is a listed forwarder and an entry
+/// is left of it, the node takes that entry. The first address that is no
+/// listed forwarder is the client. `max-hops` is the most listed forwarders
+/// that the node passes, counting the one that connects. A forwarder request
+/// with no usable header has no client. The header is not usable when it is
+/// missing, when the entries end at a listed forwarder, when the entry is not
+/// an IP address, or when it is an unspecified address, or a loopback address
+/// while the forwarder does not connect over loopback. The node serves such a request with no limit
+/// under the default action `limit`, and refuses it under `deny`. A node does not
+/// start with a forwarder of prefix length 0, since every client could then
+/// name any user. Nor does it start with a forwarder whose host bits are set,
+/// such as `10.0.0.5/24`, since it could mean the network or the address, or
+/// with two forwarders that share an address.
 ///
 /// ```yaml
 /// access-rules:
@@ -480,17 +430,110 @@ pub enum DefaultAction {
 ///       network: "192.0.2.0/24"
 ///   default: limit
 ///   forwarders:
-///     - 10.0.0.5
+///     - network: "10.0.0.5"
+///       header:
+///         name: x-forwarded-for
+///   max-hops: 1
 /// ```
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct AccessRules {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<AccessRule>,
     #[serde(default)]
     pub default: DefaultAction,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub forwarders: Vec<String>,
+    pub forwarders: Vec<Forwarder>,
+    /// The most listed forwarders that the node passes to find the client of
+    /// a request, counting the forwarder that connects. At least 1. The
+    /// answers of the admin API leave it out when it is the default, 1.
+    #[serde(
+        default = "default_max_hops",
+        deserialize_with = "deserialize_max_hops",
+        skip_serializing_if = "is_default_max_hops"
+    )]
+    pub max_hops: usize,
+}
+
+impl Default for AccessRules {
+    fn default() -> Self {
+        Self {
+            rules: Vec::new(),
+            default: DefaultAction::default(),
+            forwarders: Vec::new(),
+            max_hops: default_max_hops(),
+        }
+    }
+}
+
+pub fn default_max_hops() -> usize {
+    1
+}
+
+fn is_default_max_hops(max_hops: &usize) -> bool {
+    *max_hops == default_max_hops()
+}
+
+fn deserialize_max_hops<'de, D: Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+    let max_hops = usize::deserialize(deserializer)?;
+    if max_hops == 0 {
+        return Err(serde::de::Error::custom(
+            "access-rules.max-hops must be at least 1: it counts the forwarder that connects",
+        ));
+    }
+    Ok(max_hops)
+}
+
+/// A forwarder: a service or a proxy that names the user of a request in a
+/// request header.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Forwarder {
+    /// An IP address, or a network in CIDR notation such as `10.0.0.0/24`,
+    /// from which the forwarder connects to the node.
+    pub network: String,
+    /// The header in which the forwarder names the user. Left out, it is
+    /// [`ForwarderHeader::default`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<ForwarderHeader>,
+}
+
+/// The header in which a [`Forwarder`] names the user.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ForwarderHeader {
+    /// The name of the header. The node holds it in lower case. A header
+    /// holds the comma separated entries of all its fields in order.
+    #[serde(default = "default_forwarder_header_name")]
+    pub name: String,
+}
+
+impl Default for ForwarderHeader {
+    fn default() -> Self {
+        Self {
+            name: default_forwarder_header_name(),
+        }
+    }
+}
+
+pub fn default_forwarder_header_name() -> String {
+    "x-forwarded-for".to_string()
+}
+
+impl Forwarder {
+    /// A forwarder that connects from `network` and names its users in the
+    /// default header.
+    pub fn new(network: impl Into<String>) -> Self {
+        Self {
+            network: network.into(),
+            header: None,
+        }
+    }
+
+    /// The header of the forwarder: the one written, or the default.
+    pub fn header_or_default(&self) -> ForwarderHeader {
+        self.header.clone().unwrap_or_default()
+    }
 }
 
 impl AccessRules {
@@ -500,14 +543,68 @@ impl AccessRules {
     }
 }
 
-/// The header in which a forwarder (see [`AccessRules`]) names the user it
-/// calls the node for, as an IP address.
-pub const FORWARDED_CLIENT_IP_HEADER: &str = "x-iota-client-ip";
-
 /// The error a config that sets `allow-list` fails to load with.
 const ALLOW_LIST_REMOVED: &str = "`allow-list` is no longer supported. To serve only the \
     listed clients, use `access-rules` instead:\n\n  access-rules:\n    rules:\n      \
     - action: allow\n        network: <IP address or CIDR network>\n    default: deny";
+
+/// The `client-id-source` values that older versions wrote.
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum RemovedClientIdSource {
+    SocketAddr,
+    XForwardedFor(usize),
+}
+
+/// The error a config that sets `client-id-source` to `x-forwarded-for` fails
+/// to load with. `hops` is the value of the old setting: the number of proxies
+/// that append to the header.
+fn client_id_source_removed(hops: usize) -> String {
+    let proxies = hops.max(1);
+    let max_hops = if proxies >= 2 {
+        format!("    max-hops: {proxies}\n")
+    } else {
+        String::new()
+    };
+    let entries = if proxies == 1 {
+        "      - network: <IP address or CIDR network from which the proxy connects>\n".to_string()
+    } else {
+        (1..=proxies)
+            .map(|proxy| {
+                format!(
+                    "      - network: <IP address or CIDR network from which proxy {proxy} \
+                     connects>\n"
+                )
+            })
+            .collect()
+    };
+    format!(
+        "`client-id-source: x-forwarded-for` is no longer supported. To read the client from the \
+         header of a proxy, list the proxy as a forwarder:\n\n  access-rules:\n{max_hops}    \
+         forwarders:\n{entries}\nList every proxy that appends to `x-forwarded-for`. In the proxy \
+         mode, a request that reached the node with no header had no limit. Now each such caller \
+         is limited by its own address. List your own services as forwarders, or give them an \
+         allow rule."
+    )
+}
+
+/// Accepts `client-id-source` only when it is absent, `null` or `socket-addr`,
+/// which is the behavior of a node with no forwarder. The value is never
+/// kept. `x-forwarded-for` fails, since the node would otherwise take every
+/// request as the request of the proxy.
+fn reject_client_id_source<'de, D>(
+    deserializer: D,
+) -> Result<Option<std::convert::Infallible>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<RemovedClientIdSource>::deserialize(deserializer)? {
+        None | Some(RemovedClientIdSource::SocketAddr) => Ok(None),
+        Some(RemovedClientIdSource::XForwardedFor(hops)) => {
+            Err(serde::de::Error::custom(client_id_source_removed(hops)))
+        }
+    }
+}
 
 /// Accepts `allow-list` only when it is `null`, which older versions wrote
 /// for a config without an allowlist.
@@ -525,8 +622,15 @@ where
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct PolicyConfig {
-    #[serde(default = "default_client_id_source")]
-    pub client_id_source: ClientIdSource,
+    /// No longer accepted: a config that sets `client-id-source` to
+    /// `x-forwarded-for` fails to load, with an error that shows the forwarder
+    /// that replaces it. `socket-addr` loads and is never written.
+    #[serde(
+        default,
+        deserialize_with = "reject_client_id_source",
+        skip_serializing
+    )]
+    pub client_id_source: Option<std::convert::Infallible>,
     #[serde(default = "default_blocklist_ttl_sec")]
     pub connection_blocklist_ttl_sec: u64,
     #[serde(default = "default_blocklist_ttl_sec")]
@@ -578,7 +682,7 @@ pub struct PolicyConfig {
 impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
-            client_id_source: default_client_id_source(),
+            client_id_source: None,
             connection_blocklist_ttl_sec: default_blocklist_ttl_sec(),
             proxy_blocklist_ttl_sec: default_blocklist_ttl_sec(),
             spam_policy_type: PolicyType::NoOp,
@@ -596,7 +700,6 @@ impl Default for PolicyConfig {
 impl PolicyConfig {
     pub fn default_dos_protection_policy() -> Self {
         Self {
-            client_id_source: ClientIdSource::SocketAddr,
             spam_policy_type: PolicyType::FreqThreshold(FreqThresholdConfig {
                 client_threshold: 1000,
                 burst_secs: 5,
@@ -612,10 +715,6 @@ impl PolicyConfig {
             ..Self::default()
         }
     }
-}
-
-pub fn default_client_id_source() -> ClientIdSource {
-    ClientIdSource::SocketAddr
 }
 
 pub fn default_blocklist_ttl_sec() -> u64 {
@@ -722,29 +821,151 @@ mod tests {
         );
     }
 
+    fn forwarders_of(json: &str) -> Result<Vec<super::Forwarder>, serde_json::Error> {
+        serde_json::from_str::<super::PolicyConfig>(json)
+            .map(|config| config.access_rules.forwarders)
+    }
+
     /// The names that the operator docs use for the trusted forwarders.
     #[test]
     fn forwarders_load_from_their_config_names() {
-        let config: super::PolicyConfig = serde_json::from_str(
-            r#"{"access-rules": {"forwarders": ["10.0.0.5", "2001:db8::/64"]}}"#,
+        let forwarders = forwarders_of(
+            r#"{"access-rules": {"forwarders": [
+                {"network": "10.0.0.5"},
+                {"network": "2001:db8::/64", "header": {}},
+                {"network": "10.0.0.6", "header": {"name": "X-Iota-Client-Ip"}},
+                {"network": "10.0.0.8", "header": {"name": "x-real-ip"}}]}}"#,
         )
         .unwrap();
+        let header = |name: &str| {
+            Some(super::ForwarderHeader {
+                name: name.to_string(),
+            })
+        };
         assert_eq!(
-            config.access_rules.forwarders,
-            ["10.0.0.5", "2001:db8::/64"]
+            forwarders,
+            [
+                super::Forwarder::new("10.0.0.5"),
+                super::Forwarder {
+                    network: "2001:db8::/64".to_string(),
+                    header: header("x-forwarded-for"),
+                },
+                super::Forwarder {
+                    network: "10.0.0.6".to_string(),
+                    header: header("X-Iota-Client-Ip"),
+                },
+                super::Forwarder {
+                    network: "10.0.0.8".to_string(),
+                    header: header("x-real-ip"),
+                },
+            ]
         );
     }
 
-    /// Unlike any other key of `policy-config`, an unknown key of
-    /// `access-rules` stops the node: a misspelled `rules` would drop every rule.
+    /// A key that a forwarder entry does not know loads and changes nothing,
+    /// as in the rest of the node config: a misspelled `name` gives the
+    /// default header.
     #[test]
-    fn an_unknown_access_rules_key_fails_to_load() {
-        let error = serde_json::from_str::<super::PolicyConfig>(
+    fn a_forwarder_with_an_unknown_key_loads_and_changes_nothing() {
+        for json in [
+            r#"{"network": "10.0.0.5", "hop": 2}"#,
+            r#"{"network": "10.0.0.5", "header": {"hops": 2}}"#,
+            r#"{"network": "10.0.0.5", "proxy-protocol": {}}"#,
+        ] {
+            let forwarders = forwarders_of(&format!(
+                r#"{{"access-rules": {{"forwarders": [{json}]}}}}"#
+            ))
+            .unwrap();
+            assert_eq!(forwarders[0].network, "10.0.0.5", "{json}");
+            assert_eq!(
+                forwarders[0].header_or_default(),
+                super::ForwarderHeader::default(),
+                "{json}"
+            );
+        }
+    }
+
+    /// `max-hops` counts the forwarder that connects, so 0 fails to load. It
+    /// is left out of an answer when it is the default.
+    #[test]
+    fn max_hops_defaults_to_1_refuses_0_and_is_left_out_at_its_default() {
+        let load = |json: &str| serde_json::from_str::<super::PolicyConfig>(json);
+        assert_eq!(load("{}").unwrap().access_rules.max_hops, 1);
+        assert_eq!(
+            load(r#"{"access-rules": {"max-hops": 3}}"#)
+                .unwrap()
+                .access_rules
+                .max_hops,
+            3
+        );
+        let error = load(r#"{"access-rules": {"max-hops": 0}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "access-rules.max-hops must be at least 1: it counts the forwarder that connects"
+            ),
+            "{error}"
+        );
+        let rules = |max_hops| super::AccessRules {
+            max_hops,
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(rules(1)).unwrap(),
+            serde_json::json!({"default": "limit"})
+        );
+        assert_eq!(
+            serde_json::to_value(rules(2)).unwrap(),
+            serde_json::json!({"default": "limit", "max-hops": 2})
+        );
+    }
+
+    /// A forwarder is a map: the string form never shipped, and a missing
+    /// `network` fails.
+    #[test]
+    fn a_forwarder_needs_a_network() {
+        assert!(forwarders_of(r#"{"access-rules": {"forwarders": ["10.0.0.5"]}}"#).is_err());
+        let error = forwarders_of(r#"{"access-rules": {"forwarders": [{"header": {}}]}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("missing field `network`"), "{error}");
+    }
+
+    /// The forwarders in the shape in which a config is written: a header with
+    /// the default values is left out.
+    #[test]
+    fn a_forwarder_without_a_header_serializes_without_one() {
+        let json = serde_json::to_value(super::Forwarder::new("10.0.0.5")).unwrap();
+        assert_eq!(json, serde_json::json!({"network": "10.0.0.5"}));
+        let json = serde_json::to_value(super::Forwarder {
+            network: "10.0.0.5".to_string(),
+            header: Some(super::ForwarderHeader {
+                name: "x-real-ip".to_string(),
+            }),
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"network": "10.0.0.5", "header": {"name": "x-real-ip"}})
+        );
+    }
+
+    /// An unknown key of `access-rules` loads and changes nothing, as in the
+    /// rest of the node config.
+    #[test]
+    fn an_unknown_access_rules_key_loads_and_changes_nothing() {
+        let config = serde_json::from_str::<super::PolicyConfig>(
             r#"{"access-rules": {"default-action": "deny"}}"#,
         )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("unknown field `default-action`"), "{error}");
+        .unwrap();
+        assert_eq!(config.access_rules, super::AccessRules::default());
+        // The keys that a valid entry holds are still read next to it.
+        let config = serde_json::from_str::<super::PolicyConfig>(
+            r#"{"access-rules": {"default-action": "deny", "default": "deny"}}"#,
+        )
+        .unwrap();
+        assert_eq!(config.access_rules.default, super::DefaultAction::Deny);
     }
 
     fn rule(action: super::AccessRuleAction, network: &str) -> super::AccessRule {
@@ -786,6 +1007,7 @@ mod tests {
             ],
             default: super::DefaultAction::Deny,
             forwarders: vec![],
+            max_hops: 1,
         };
         let saved = serde_json::to_string(&access_rules).unwrap();
         assert_eq!(
@@ -818,16 +1040,16 @@ mod tests {
         }
     }
 
-    /// The two lists of an earlier form are a key that the node does not know.
+    /// The two lists of an earlier form are a key that the node does not know:
+    /// they load and add no rule.
     #[test]
-    fn the_two_lists_of_an_earlier_form_fail_to_load() {
+    fn the_two_lists_of_an_earlier_form_load_and_add_no_rule() {
         for key in ["allow", "deny"] {
-            let error = serde_json::from_str::<super::PolicyConfig>(&format!(
+            let config = serde_json::from_str::<super::PolicyConfig>(&format!(
                 r#"{{"access-rules": {{"{key}": ["198.51.100.0/24"]}}}}"#
             ))
-            .unwrap_err()
-            .to_string();
-            assert!(error.contains(&format!("unknown field `{key}`")), "{error}");
+            .unwrap();
+            assert_eq!(config.access_rules, super::AccessRules::default(), "{key}");
         }
     }
 
@@ -917,6 +1139,64 @@ mod tests {
         assert_eq!(super::BlockReason::Unknown.to_string(), "unknown");
     }
 
+    const PROXY_MODE_ENDING: &str = "List every proxy that appends to `x-forwarded-for`. In the \
+        proxy mode, a request that reached the node with no header had no limit. Now each such \
+        caller is limited by its own address. List your own services as forwarders, or give \
+        them an allow rule.";
+
+    /// A config with `client-id-source: x-forwarded-for` would make every
+    /// request the proxy's, so all clients would share one limit. It stops the
+    /// node with the forwarders that replace it: one entry for each proxy, and
+    /// `max-hops` for two proxies or more.
+    #[test]
+    fn a_config_with_the_proxy_mode_fails_to_load_and_shows_the_forwarders() {
+        let head = "`client-id-source: x-forwarded-for` is no longer supported. To read the \
+            client from the header of a proxy, list the proxy as a forwarder:\n\n  \
+            access-rules:\n";
+        let one = format!(
+            "{head}    forwarders:\n      - network: <IP address or CIDR network from which the \
+             proxy connects>\n\n{PROXY_MODE_ENDING}"
+        );
+        let three = format!(
+            "{head}    max-hops: 3\n    forwarders:\n      - network: <IP address or CIDR network \
+             from which proxy 1 connects>\n      - network: <IP address or CIDR network from \
+             which proxy 2 connects>\n      - network: <IP address or CIDR network from which \
+             proxy 3 connects>\n\n{PROXY_MODE_ENDING}"
+        );
+        for (hops, expected) in [(1, &one), (3, &three), (0, &one)] {
+            let error = serde_json::from_str::<super::PolicyConfig>(&format!(
+                r#"{{"client-id-source": {{"x-forwarded-for": {hops}}}}}"#
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(expected.as_str()), "{hops}: {error}");
+        }
+    }
+
+    /// `socket-addr` is the behavior with no forwarder. It loads and is never
+    /// written, so a config with it and a config without the key give the same
+    /// saved form. A rejection that also caught `socket-addr` fails this test.
+    #[test]
+    fn a_config_with_socket_addr_loads_and_saves_as_a_config_without_the_key() {
+        let with_key: super::PolicyConfig =
+            serde_json::from_str(r#"{"client-id-source": "socket-addr", "dry-run": false}"#)
+                .unwrap();
+        let with_null: super::PolicyConfig =
+            serde_json::from_str(r#"{"client-id-source": null, "dry-run": false}"#).unwrap();
+        let without_key: super::PolicyConfig =
+            serde_json::from_str(r#"{"dry-run": false}"#).unwrap();
+        let saved = serde_json::to_value(&without_key).unwrap();
+        assert_eq!(serde_json::to_value(&with_key).unwrap(), saved);
+        assert_eq!(serde_json::to_value(&with_null).unwrap(), saved);
+        assert!(saved.get("client-id-source").is_none(), "{saved}");
+        assert!(
+            serde_json::to_value(super::PolicyConfig::default_dos_protection_policy())
+                .unwrap()
+                .get("client-id-source")
+                .is_none()
+        );
+    }
+
     #[test]
     fn a_config_with_every_key_loads() {
         let config: super::PolicyConfig = serde_json::from_str(
@@ -936,7 +1216,7 @@ mod tests {
                 "access-rules": {
                     "rules": [{"action": "allow", "network": "10.0.0.1"}],
                     "default": "limit",
-                    "forwarders": ["10.0.0.2"]
+                    "forwarders": [{"network": "10.0.0.2"}]
                 },
                 "ipv6-prefix-len": 64,
                 "simulation-gas-limit": {"gas-per-sec": 1000000, "burst-gas": 20000000}
@@ -950,7 +1230,10 @@ mod tests {
                 network: "10.0.0.1".to_string(),
             }]
         );
-        assert_eq!(config.access_rules.forwarders, ["10.0.0.2"]);
+        assert_eq!(
+            config.access_rules.forwarders,
+            [super::Forwarder::new("10.0.0.2")]
+        );
         assert_eq!(config.ipv6_prefix_len, 64);
         assert_eq!(
             config.simulation_gas_limit,

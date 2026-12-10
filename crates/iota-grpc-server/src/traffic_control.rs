@@ -35,10 +35,9 @@ use std::{
 };
 
 use iota_traffic_controller::{
-    CheckedClient, ClientIpStatus, SimulationGasRefusal, SimulationGasReservation,
-    TrafficController, get_client_ip,
+    CheckedClient, SimulationGasRefusal, SimulationGasReservation, TrafficController,
 };
-use iota_types::traffic_control::{ClientIdSource, Weight};
+use iota_types::traffic_control::Weight;
 use tonic::{Code, Status, transport::server::TcpConnectInfo};
 use tower::{Layer, Service};
 use tracing::warn;
@@ -47,18 +46,11 @@ use tracing::warn;
 #[derive(Clone)]
 pub struct TrafficControlLayer {
     traffic_controller: Arc<TrafficController>,
-    client_id_source: ClientIdSource,
 }
 
 impl TrafficControlLayer {
-    pub fn new(
-        traffic_controller: Arc<TrafficController>,
-        client_id_source: ClientIdSource,
-    ) -> Self {
-        Self {
-            traffic_controller,
-            client_id_source,
-        }
+    pub fn new(traffic_controller: Arc<TrafficController>) -> Self {
+        Self { traffic_controller }
     }
 }
 
@@ -69,7 +61,6 @@ impl<S> Layer<S> for TrafficControlLayer {
         TrafficControlService {
             inner,
             traffic_controller: self.traffic_controller.clone(),
-            client_id_source: self.client_id_source.clone(),
         }
     }
 }
@@ -80,7 +71,6 @@ impl<S> Layer<S> for TrafficControlLayer {
 pub struct TrafficControlService<S> {
     inner: S,
     traffic_controller: Arc<TrafficController>,
-    client_id_source: ClientIdSource,
 }
 
 impl<S, ReqBody, ResBody> Service<http::Request<ReqBody>> for TrafficControlService<S>
@@ -104,19 +94,14 @@ where
             .extensions()
             .get::<TcpConnectInfo>()
             .and_then(|info| info.remote_addr());
-        let client = match get_client_ip(req.headers(), remote_addr, &self.client_id_source) {
-            ClientIpStatus::Ok(ip) => Some(ip),
-            status => {
-                warn!("Request from {remote_addr:?}: {status}");
-                if status.should_refuse_request() {
-                    let response = Status::invalid_argument(status.to_string()).into_http();
-                    return Box::pin(async move { Ok(response) });
-                }
-                None
-            }
-        };
-        let checked_client =
-            traffic_controller.resolve_forwarded_client_and_check(client, req.headers());
+        let resolution =
+            traffic_controller.resolve_client(remote_addr.map(|addr| addr.ip()), req.headers());
+        if resolution.status().should_refuse_request() {
+            warn!("Request from {remote_addr:?}: {}", resolution.status());
+            let response = Status::invalid_argument(resolution.status().to_string()).into_http();
+            return Box::pin(async move { Ok(response) });
+        }
+        let checked_client = traffic_controller.check_resolved_client(&resolution);
 
         // Tower contract: `self.inner` is the ready one (poll_ready set it up),
         // so call it and leave the clone for the next request.
@@ -301,7 +286,7 @@ mod tests {
 
     use futures::FutureExt;
     use iota_types::traffic_control::{
-        AccessRule, AccessRuleAction, AccessRules, PolicyConfig, PolicyType,
+        AccessRule, AccessRuleAction, AccessRules, Forwarder, PolicyConfig, PolicyType,
     };
     use tower::ServiceExt;
 
@@ -332,15 +317,15 @@ mod tests {
                 access_rules: access_rules.clone(),
                 ..Default::default()
             }));
-            let service =
-                TrafficControlLayer::new(traffic_controller.clone(), ClientIdSource::SocketAddr)
-                    .layer(tower::service_fn(move |_: http::Request<()>| async move {
-                        match handler {
-                            Handler::Answers => Ok(http::Response::new(())),
-                            Handler::NeverAnswers => std::future::pending().await,
-                            Handler::Fails => Err("failed"),
-                        }
-                    }));
+            let service = TrafficControlLayer::new(traffic_controller.clone()).layer(
+                tower::service_fn(move |_: http::Request<()>| async move {
+                    match handler {
+                        Handler::Answers => Ok(http::Response::new(())),
+                        Handler::NeverAnswers => std::future::pending().await,
+                        Handler::Fails => Err("failed"),
+                    }
+                }),
+            );
             let mut request = http::Request::new(());
             request.extensions_mut().insert(TcpConnectInfo {
                 local_addr: None,
@@ -391,37 +376,47 @@ mod tests {
     /// [`CLIENT`] with `headers`, under `access_rules`, or `None` when the
     /// request reaches the handler.
     async fn refusal_status(access_rules: AccessRules, headers: http::HeaderMap) -> Option<Status> {
+        refusal_status_from(access_rules, headers, Some(CLIENT)).await
+    }
+
+    /// As [`refusal_status`], for a request from `remote_addr`.
+    async fn refusal_status_from(
+        access_rules: AccessRules,
+        headers: http::HeaderMap,
+        remote_addr: Option<SocketAddr>,
+    ) -> Option<Status> {
         let traffic_controller = Arc::new(TrafficController::init_for_test(PolicyConfig {
             access_rules,
             dry_run: false,
             ..Default::default()
         }));
-        let service = TrafficControlLayer::new(traffic_controller, ClientIdSource::SocketAddr)
-            .layer(tower::service_fn(|_: http::Request<()>| async {
+        let service = TrafficControlLayer::new(traffic_controller).layer(tower::service_fn(
+            |_: http::Request<()>| async {
                 Ok::<_, std::convert::Infallible>(http::Response::new(()))
-            }));
+            },
+        ));
         let mut request = http::Request::new(());
         *request.headers_mut() = headers;
         request.extensions_mut().insert(TcpConnectInfo {
             local_addr: None,
-            remote_addr: Some(CLIENT),
+            remote_addr,
         });
         let response = service.oneshot(request).await.unwrap();
         Status::from_header_map(response.headers())
     }
 
-    /// A forwarder request whose client IP header names no usable user is the
-    /// forwarder's own request: it reaches the handler, and a deny rule for
-    /// the forwarder refuses it with the text of every refusal.
+    /// A forwarder request whose client IP header names no usable user has no
+    /// client: it reaches the handler, and a deny rule for the forwarder
+    /// refuses it with the text of every refusal.
     #[tokio::test]
-    async fn a_forwarder_request_naming_no_usable_user_is_its_own() {
+    async fn a_forwarder_request_naming_no_usable_user_has_no_client() {
         let mut header_naming_no_user = http::HeaderMap::new();
         header_naming_no_user.insert(
-            iota_types::traffic_control::FORWARDED_CLIENT_IP_HEADER,
+            "x-forwarded-for",
             http::HeaderValue::from_static("not-an-address"),
         );
         let forwarder = AccessRules {
-            forwarders: vec![CLIENT.ip().to_string()],
+            forwarders: vec![Forwarder::new(CLIENT.ip().to_string())],
             ..Default::default()
         };
         assert!(
@@ -445,6 +440,50 @@ mod tests {
         assert_eq!(
             (status.code(), status.message()),
             (Code::ResourceExhausted, "Too many requests")
+        );
+    }
+
+    /// The node refuses a request before traffic control, with the whole text
+    /// of the cause: a forwarder whose selected entry is not valid UTF-8, and
+    /// a request with no peer address. Under dry run too.
+    #[tokio::test]
+    async fn the_node_refuses_an_unreadable_entry_and_a_missing_peer_with_their_text() {
+        let forwarder = AccessRules {
+            forwarders: vec![Forwarder::new(CLIENT.ip().to_string())],
+            ..Default::default()
+        };
+        let mut unreadable = http::HeaderMap::new();
+        unreadable.insert(
+            "x-forwarded-for",
+            http::HeaderValue::from_bytes(b"198.51.100.7, \x80").unwrap(),
+        );
+        let status = refusal_status(forwarder.clone(), unreadable.clone())
+            .await
+            .expect("the layer refuses the request");
+        assert_eq!(
+            (status.code(), status.message()),
+            (
+                Code::InvalidArgument,
+                "The x-forwarded-for entry this node selects is not valid UTF-8."
+            )
+        );
+        // Positive control: bytes outside the selected entry do not matter.
+        let mut readable = http::HeaderMap::new();
+        readable.insert(
+            "x-forwarded-for",
+            http::HeaderValue::from_bytes(b"\x80, 198.51.100.7").unwrap(),
+        );
+        assert!(refusal_status(forwarder, readable).await.is_none());
+
+        let status = refusal_status_from(AccessRules::default(), http::HeaderMap::new(), None)
+            .await
+            .expect("the layer refuses the request");
+        assert_eq!(
+            (status.code(), status.message()),
+            (
+                Code::InvalidArgument,
+                "The request carries no peer address. Check the transport."
+            )
         );
     }
 }

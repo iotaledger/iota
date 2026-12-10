@@ -120,17 +120,17 @@ struct SetArgs {
     dry_run: Option<bool>,
     /// Sets how long the node blocks a client that breaches the spam or error
     /// policy, in seconds. The client is the address that connects to the
-    /// node, the one that `client-id-source` names, or a user that a trusted
-    /// forwarder names.
+    /// node, or a user that a forwarder names.
     #[arg(long, group = "settings")]
     connection_blocklist_ttl_sec: Option<u64>,
     /// Sets how long a client behind a fullnode stays blocked, in seconds.
     #[arg(long, group = "settings")]
     proxy_blocklist_ttl_sec: Option<u64>,
     /// Sets the default action of the access rules. Outside dry run, `deny`
-    /// refuses every client that no allow rule names, except the listed
-    /// forwarders and the users that they name. On a validator, the other
-    /// nodes that send it requests need allow rules too.
+    /// refuses every client that no allow rule names, also each user that a
+    /// forwarder names, and each request of a forwarder that names no user.
+    /// On a validator, the other nodes that send it requests need allow rules
+    /// too.
     #[arg(long, group = "settings")]
     default_action: Option<DefaultActionArg>,
     /// Sets `gas-per-sec` of the simulation gas limit. Turning the limit on
@@ -977,8 +977,17 @@ fn print_rules(rules: &AccessRules, output: &mut Output<'_>) -> Result<()> {
     }
     writeln!(output.out, "{table}")?;
     if !rules.forwarders.is_empty() {
-        writeln!(output.out, "Forwarders: {}", rules.forwarders.join(", "))?;
+        let forwarders = rules
+            .forwarders
+            .iter()
+            .map(|forwarder| {
+                let header = forwarder.header_or_default();
+                format!("{} ({})", forwarder.network, header.name)
+            })
+            .collect::<Vec<_>>();
+        writeln!(output.out, "Forwarders: {}", forwarders.join(", "))?;
     }
+    writeln!(output.out, "Max hops: {}", rules.max_hops)?;
     writeln!(
         output.out,
         "Default action: {}",
@@ -1056,8 +1065,8 @@ mod tests {
     use iota_core::authority::{AuthorityState, test_authority_builder::TestAuthorityBuilder};
     use iota_node::admin::traffic_control_router;
     use iota_types::traffic_control::{
-        AccessRule, ClientGasBalance, DEFAULT_DENY_WARNING, PolicyType, SimulationGasLimitConfig,
-        SimulationGasLimitStatus, Weight,
+        AccessRule, ClientGasBalance, DEFAULT_DENY_WARNING, Forwarder, ForwarderHeader, PolicyType,
+        SimulationGasLimitConfig, SimulationGasLimitStatus, Weight,
     };
 
     use super::*;
@@ -1709,7 +1718,15 @@ mod tests {
     #[tokio::test]
     async fn listings_print_as_tables_or_json() {
         let mut policy_config = blocking_policy();
-        policy_config.access_rules.forwarders = vec!["10.0.0.5".to_string()];
+        policy_config.access_rules.forwarders = vec![
+            Forwarder::new("10.0.0.5"),
+            Forwarder {
+                network: "10.0.1.0/24".to_string(),
+                header: Some(ForwarderHeader {
+                    name: "x-real-ip".to_string(),
+                }),
+            },
+        ];
         let node = start_admin_server(policy_config).await;
         for client in ["203.0.113.9", "203.0.113.10", "203.0.113.11"] {
             node.block_by_breach(client);
@@ -1749,7 +1766,10 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.ends_with("Forwarders: 10.0.0.5/32\nDefault action: limit\n"),
+            out.ends_with(
+                "Forwarders: 10.0.0.5/32 (x-forwarded-for), 10.0.1.0/24 (x-real-ip)\nMax hops: \
+                 1\nDefault action: limit\n"
+            ),
             "{out}"
         );
     }
@@ -2483,8 +2503,20 @@ mod tests {
                     rule(AccessRuleAction::Allow, "::ffff:198.51.100.0/120"),
                     rule(AccessRuleAction::Deny, "2001:db8::1"),
                 ],
-                // The node reports it as 10.0.0.5/32.
-                forwarders: vec!["10.0.0.5".to_string()],
+                // The node reports them as 10.0.0.5/32 with no header, and
+                // 10.0.1.0/24 with the name in lower case.
+                forwarders: vec![
+                    Forwarder {
+                        network: "10.0.0.5".to_string(),
+                        header: Some(ForwarderHeader::default()),
+                    },
+                    Forwarder {
+                        network: "10.0.1.0/24".to_string(),
+                        header: Some(ForwarderHeader {
+                            name: "X-Real-IP".to_string(),
+                        }),
+                    },
+                ],
                 ..Default::default()
             },
             ..policy()

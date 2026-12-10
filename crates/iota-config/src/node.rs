@@ -938,9 +938,8 @@ impl NodeConfig {
     /// start and ignore part of the config.
     pub fn validate(&self) -> Result<()> {
         // The settings a validator must not carry: it never starts the gRPC
-        // server, it serves no simulations, snapshot publication is a fullnode
-        // role, and only the APIs of a fullnode take the user that a forwarder
-        // names.
+        // server, it serves no simulations, and snapshot publication is a
+        // fullnode role.
         if self.is_validator() {
             if self.enable_grpc_api {
                 anyhow::bail!(
@@ -967,16 +966,6 @@ impl NodeConfig {
                     "`state-snapshot-write-config.object-store-config` is set, but snapshot \
                      upload is only supported on fullnodes; remove the setting or move the \
                      upload to a fullnode"
-                );
-            }
-            if self
-                .policy_config
-                .as_ref()
-                .is_some_and(|policy_config| !policy_config.access_rules.forwarders.is_empty())
-            {
-                anyhow::bail!(
-                    "`policy-config.access-rules.forwarders` is set, but validators do not apply \
-                     forwarders; remove the setting or move the forwarders to a fullnode"
                 );
             }
         }
@@ -2204,19 +2193,65 @@ mod tests {
         config.validate().unwrap();
     }
 
+    /// The template with `policy_config` as its `policy-config`, as the YAML
+    /// of a node config file.
+    fn node_config_yaml_with_policy_config(policy_config: &str) -> String {
+        let mut config: serde_yaml::Mapping = serde_yaml::from_str(TEMPLATE).unwrap();
+        config.insert(
+            "policy-config".into(),
+            serde_yaml::from_str(policy_config).unwrap(),
+        );
+        serde_yaml::to_string(&config).unwrap()
+    }
+
+    /// An operator writes `client-id-source` in YAML. The node refuses to
+    /// start with the proxy mode, and shows the forwarder that replaces it.
+    /// `socket-addr` still loads (positive control).
     #[test]
-    fn validate_rejects_forwarders_on_a_validator() {
+    fn a_node_config_file_with_the_proxy_mode_fails_to_load_and_shows_the_forwarder() {
+        let ending = "List every proxy that appends to `x-forwarded-for`. In the proxy mode, a \
+                      request that reached the node with no header had no limit. Now each such \
+                      caller is limited by its own address. List your own services as \
+                      forwarders, or give them an allow rule.";
+        let head = "`client-id-source: x-forwarded-for` is no longer supported. To read the \
+                    client from the header of a proxy, list the proxy as a forwarder:\n\n  \
+                    access-rules:\n";
+        let one = format!(
+            "{head}    forwarders:\n      - network: <IP address or CIDR network from which the \
+             proxy connects>\n\n{ending}"
+        );
+        let three = format!(
+            "{head}    max-hops: 3\n    forwarders:\n      - network: <IP address or CIDR network \
+             from which proxy 1 connects>\n      - network: <IP address or CIDR network from \
+             which proxy 2 connects>\n      - network: <IP address or CIDR network from which \
+             proxy 3 connects>\n\n{ending}"
+        );
+        for (hops, expected) in [(1, &one), (3, &three)] {
+            let yaml = node_config_yaml_with_policy_config(&format!(
+                "client-id-source:\n  x-forwarded-for: {hops}\n"
+            ));
+            let error = serde_yaml::from_str::<NodeConfig>(&yaml)
+                .map(|_| ())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected.as_str()), "{hops}: {error}");
+        }
+        let yaml = node_config_yaml_with_policy_config("client-id-source: socket-addr\n");
+        serde_yaml::from_str::<NodeConfig>(&yaml).expect("socket-addr loads");
+    }
+
+    #[test]
+    fn validate_accepts_forwarders_on_a_validator() {
         let mut config = template_config();
         config
             .policy_config
             .get_or_insert_with(PolicyConfig::default)
             .access_rules
-            .forwarders = vec!["10.0.0.5".to_string()];
+            .forwarders = vec![iota_types::traffic_control::Forwarder::new("10.0.0.5")];
         config.validate().unwrap();
 
         config.consensus_config = Some(consensus_config());
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("validators do not apply forwarders"), "{err}");
+        config.validate().unwrap();
     }
 
     #[test]

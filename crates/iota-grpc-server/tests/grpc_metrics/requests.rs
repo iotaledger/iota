@@ -117,12 +117,10 @@ async fn a_request_that_traffic_control_refuses_is_counted() {
         dry_run: false,
         ..Default::default()
     };
-    let client_id_source = policy_config.client_id_source.clone();
     let (handle, _reader) = start_test_server_with(
         Arc::new(MockGrpcStateReader::default()),
         None,
         Some(Arc::new(TrafficController::init_for_test(policy_config))),
-        Some(client_id_source),
         Some(GrpcServerMetrics::new(&registry)),
         None,
         |_| {},

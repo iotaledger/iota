@@ -28,7 +28,6 @@ use iota_json_rpc_api::{
 };
 use iota_open_rpc::{Module, Project};
 use iota_traffic_controller::TrafficController;
-use iota_types::traffic_control::PolicyConfig;
 use jsonrpsee::{Extensions, RpcModule, types::ErrorObjectOwned};
 pub use object_changes::*;
 use prometheus_filtered::Registry;
@@ -67,7 +66,6 @@ pub struct JsonRpcServerBuilder {
     rpc_doc: Project,
     registry: Registry,
     traffic_controller: Option<Arc<TrafficController>>,
-    policy_config: Option<PolicyConfig>,
 }
 
 pub fn iota_rpc_doc(version: &str) -> Project {
@@ -88,14 +86,12 @@ impl JsonRpcServerBuilder {
         version: &str,
         prometheus_registry: &Registry,
         traffic_controller: Option<Arc<TrafficController>>,
-        policy_config: Option<PolicyConfig>,
     ) -> Self {
         Self {
             module: RpcModule::new(()),
             rpc_doc: iota_rpc_doc(version),
             registry: prometheus_registry.clone(),
             traffic_controller,
-            policy_config,
         }
     }
 
@@ -182,7 +178,6 @@ impl JsonRpcServerBuilder {
             rpc_router,
             metrics_logger,
             self.traffic_controller.clone(),
-            self.policy_config.clone(),
             Extensions::new(),
         );
 

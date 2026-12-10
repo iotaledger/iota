@@ -11,19 +11,13 @@ pub mod soft_lock;
 #[cfg(test)]
 mod test_server;
 
-use std::{
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
-};
+use std::{net::SocketAddr, sync::Arc};
 
 use iota_network::tonic;
 use iota_traffic_controller::{
-    CheckedClient, ClientIpStatus, TrafficController, forwarded_hop_depth, get_client_ip,
+    CheckedClient, ClientIpStatus, TrafficController, forwarded_hop_depth,
 };
-use iota_types::{
-    error::*,
-    traffic_control::{ClientIdSource, Weight},
-};
+use iota_types::{error::*, traffic_control::Weight};
 pub use metrics::ValidatorServiceMetrics;
 #[cfg(test)]
 pub use test_server::{AuthorityServer, AuthorityServerHandle};
@@ -47,7 +41,6 @@ pub struct ValidatorService {
     consensus_adapter: Arc<ConsensusAdapter>,
     metrics: Arc<ValidatorServiceMetrics>,
     traffic_controller: Option<Arc<TrafficController>>,
-    client_id_source: Option<ClientIdSource>,
     soft_locks: Arc<PreConsensusSoftLocks>,
 }
 
@@ -57,7 +50,6 @@ impl ValidatorService {
         state: Arc<AuthorityState>,
         consensus_adapter: Arc<ConsensusAdapter>,
         validator_metrics: Arc<ValidatorServiceMetrics>,
-        client_id_source: Option<ClientIdSource>,
         soft_locks: Arc<PreConsensusSoftLocks>,
     ) -> Self {
         let traffic_controller = state.traffic_controller.clone();
@@ -66,7 +58,6 @@ impl ValidatorService {
             consensus_adapter,
             metrics: validator_metrics,
             traffic_controller,
-            client_id_source,
             soft_locks,
         }
     }
@@ -81,7 +72,6 @@ impl ValidatorService {
             consensus_adapter,
             metrics,
             traffic_controller: None,
-            client_id_source: None,
             soft_locks: Arc::new(PreConsensusSoftLocks::new()),
         }
     }
@@ -91,65 +81,39 @@ impl ValidatorService {
         &self.state
     }
 
-    /// The client IP that traffic control charges a request to, or `None`
-    /// when the node could not resolve one. Errors when the request is one
-    /// that [`ClientIpStatus::should_refuse_request`] refuses.
-    pub(crate) fn get_client_ip_addr<T>(
-        metrics: &ValidatorServiceMetrics,
-        request: &tonic::Request<T>,
-        source: &ClientIdSource,
-    ) -> Result<Option<IpAddr>, tonic::Status> {
-        // Observability gauge: track the hop depth even when we're not using
-        // x-forwarded-for as the source, to detect misconfigured proxies.
-        if let Some(num_hops) = forwarded_hop_depth(request.metadata().as_ref()) {
-            metrics.x_forwarded_for_num_hops.set(num_hops as f64);
-        }
-
-        let status = get_client_ip(request.metadata().as_ref(), request.remote_addr(), source);
-        match &status {
-            ClientIpStatus::Ok(ip) => return Ok(Some(*ip)),
-            ClientIpStatus::SocketAddrMissing => metrics.connection_ip_not_found.inc(),
-            ClientIpStatus::XForwardedForHeaderMissing => {
-                metrics.forwarded_header_not_included.inc()
-            }
-            ClientIpStatus::XForwardedForInvalidUtf8 => metrics.forwarded_header_invalid.inc(),
-            ClientIpStatus::XForwardedForZeroHops { .. } => {}
-            ClientIpStatus::XForwardedForConfigMismatch { .. } => {
-                metrics.client_id_source_config_mismatch.inc()
-            }
-            ClientIpStatus::XForwardedForUnparsable => metrics.forwarded_header_parse_error.inc(),
-        }
-        error!("{status}");
-        if status.should_refuse_request() {
-            return Err(tonic::Status::invalid_argument(status.to_string()));
-        }
-        Ok(None)
-    }
-
-    /// Refuses the request when the traffic controller does. Otherwise returns
-    /// the client to tally the request through, or `None` when traffic control
-    /// is off.
-    fn check_traffic(
+    /// Refuses the request when the node does or the traffic controller does.
+    /// Otherwise returns the client to tally the request through, or `None`
+    /// when traffic control is off. A request that
+    /// [`ClientIpStatus::should_refuse_request`] refuses gets
+    /// `INVALID_ARGUMENT`.
+    fn check_traffic<T>(
         &self,
-        client: Option<IpAddr>,
+        request: &tonic::Request<T>,
     ) -> Result<Option<CheckedClient>, tonic::Status> {
         let Some(traffic_controller) = &self.traffic_controller else {
             return Ok(None);
         };
+        // Observability gauge: track the hop depth of every request, to detect
+        // misconfigured proxies.
+        if let Some(num_hops) = forwarded_hop_depth(request.metadata().as_ref()) {
+            self.metrics.x_forwarded_for_num_hops.set(num_hops as f64);
+        }
+        let resolution = traffic_controller.resolve_client(
+            request.remote_addr().map(|addr| addr.ip()),
+            request.metadata().as_ref(),
+        );
+        let status = resolution.status();
+        if matches!(status, ClientIpStatus::SocketAddrMissing) {
+            self.metrics.connection_ip_not_found.inc();
+        }
+        if status.should_refuse_request() {
+            error!("{status}");
+            return Err(tonic::Status::invalid_argument(status.to_string()));
+        }
         let checked_client = traffic_controller
-            .check(&client, &None)
+            .check_resolved_client(&resolution)
             .map_err(|_| tonic::Status::from_error(IotaError::TooManyRequests.into()))?;
         Ok(Some(checked_client))
-    }
-
-    fn extract_client_ip<ProtoReq>(
-        &self,
-        request: &tonic::Request<ProtoReq>,
-    ) -> Result<Option<IpAddr>, tonic::Status> {
-        match &self.client_id_source {
-            Some(source) => Self::get_client_ip_addr(&self.metrics, request, source),
-            None => Ok(None),
-        }
     }
 
     fn tally_traffic<T>(
@@ -182,7 +146,7 @@ impl ValidatorService {
         ProtoReq: TryInto<DomainReq>,
         ProtoReq::Error: std::fmt::Display,
     {
-        let checked_client = self.check_traffic(self.extract_client_ip(&request)?)?;
+        let checked_client = self.check_traffic(&request)?;
         // TODO(#11095): move deserialization off the critical path (spawn_blocking).
         let domain_req = request.into_inner().try_into().map_err(|e| {
             // A request that does not convert still costs the node work, so it
@@ -332,12 +296,12 @@ fn record_tally(
 #[macro_export]
 macro_rules! handle_with_decoration {
     ($self:ident, $func_name:ident, $request:ident) => {{
-        if $self.client_id_source.is_none() {
+        if $self.traffic_controller.is_none() {
             return $self.$func_name($request).await.map(|(result, _)| result);
         }
 
         // Return early if the client is refused.
-        let checked_client = $self.check_traffic($self.extract_client_ip(&$request)?)?;
+        let checked_client = $self.check_traffic(&$request)?;
 
         // handle traffic tallying
         let wrapped_response = $self.$func_name($request).await;
@@ -350,77 +314,12 @@ mod client_ip_forwarding_tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     use iota_traffic_controller::parse_ip;
-    use iota_types::traffic_control::ClientIdSource;
-    use tonic::codegen::http;
 
-    use super::{ValidatorService, ValidatorServiceMetrics};
     use crate::authority_client::insert_metadata;
 
-    /// A request carrying `value` as its `x-forwarded-for` header, built over
-    /// the raw bytes so that a test can send what the gRPC metadata API
-    /// refuses.
-    fn forwarded(value: &[u8]) -> tonic::Request<()> {
-        let request = http::Request::builder()
-            .header(
-                "x-forwarded-for",
-                http::HeaderValue::from_bytes(value).expect("a valid header value"),
-            )
-            .body(())
-            .expect("a valid request");
-        tonic::Request::from_http(request)
-    }
-
-    /// The node reports the depth of the proxy chain even when the part of the
-    /// header the client sent is not readable as text.
-    #[test]
-    fn a_byte_the_client_sent_does_not_zero_the_hop_gauge() {
-        let metrics = ValidatorServiceMetrics::new_for_tests();
-        let client = ValidatorService::get_client_ip_addr(
-            &metrics,
-            &forwarded(b"\x80, 10.0.0.1"),
-            &ClientIdSource::XForwardedFor(1),
-        )
-        .expect("the selected entry is an address");
-
-        assert_eq!(client, Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
-        assert_eq!(metrics.x_forwarded_for_num_hops.get(), 1.0);
-    }
-
-    /// A request that reached the node without the proxy that sets the header
-    /// names no client, and the node counts it under that cause.
-    #[test]
-    fn a_request_without_the_header_is_counted_under_its_cause() {
-        let metrics = ValidatorServiceMetrics::new_for_tests();
-        let client = ValidatorService::get_client_ip_addr(
-            &metrics,
-            &tonic::Request::new(()),
-            &ClientIdSource::XForwardedFor(1),
-        )
-        .expect("a request without the header is served");
-
-        assert_eq!(client, None);
-        assert_eq!(metrics.forwarded_header_not_included.get(), 1);
-    }
-
-    /// A proxy never writes an entry that is not valid UTF-8, so the node
-    /// refuses such a request, and counts it under that cause.
-    #[test]
-    fn an_unreadable_selected_entry_is_refused_and_counted() {
-        let metrics = ValidatorServiceMetrics::new_for_tests();
-        let status = ValidatorService::get_client_ip_addr(
-            &metrics,
-            &forwarded(b"10.0.0.1, \x80"),
-            &ClientIdSource::XForwardedFor(1),
-        )
-        .expect_err("the node refuses an unreadable selected entry");
-
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert_eq!(metrics.forwarded_header_invalid.get(), 1);
-    }
-
     /// Verifies that `insert_metadata` on the client side sets the
-    /// `x-forwarded-for` header such that the server-side
-    /// `XForwardedFor` parsing extracts the correct IP address.
+    /// `x-forwarded-for` header such that the server-side parsing of a
+    /// forwarder entry extracts the correct IP address.
     #[test]
     fn client_ip_round_trip_via_x_forwarded_for() {
         let client_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)), 9000);
@@ -429,8 +328,8 @@ mod client_ip_forwarding_tests {
         let mut request = tonic::Request::new(());
         insert_metadata(&mut request, Some(client_addr));
 
-        // Server side: extract the x-forwarded-for header and parse it using
-        // the same logic as get_client_ip_addr with XForwardedFor(1).
+        // Server side: extract the x-forwarded-for header and parse it as a
+        // forwarder entry does.
         let header = request
             .metadata()
             .get("x-forwarded-for")
@@ -438,7 +337,7 @@ mod client_ip_forwarding_tests {
         let header_val = header.to_str().unwrap();
         let header_contents: Vec<&str> = header_val.split(',').map(str::trim).collect();
 
-        // XForwardedFor(1) takes the last entry.
+        // One hop takes the last entry.
         let num_hops: usize = 1;
         let client_ip = header_contents[header_contents.len() - num_hops];
         let extracted_ip = parse_ip(client_ip);
@@ -456,33 +355,6 @@ mod client_ip_forwarding_tests {
         insert_metadata(&mut request, None);
 
         assert!(request.metadata().get("x-forwarded-for").is_none());
-    }
-
-    /// Verifies XForwardedFor with SocketAddr source (direct connection)
-    /// still works — the server reads remote_addr from the connection.
-    #[test]
-    fn socket_addr_source_uses_connection_info() {
-        // With SocketAddr source, the server reads remote_addr() from the
-        // tonic request, not the x-forwarded-for header. This is set by the
-        // transport layer (TcpConnectInfo), not by insert_metadata.
-        // Verify that insert_metadata doesn't interfere with SocketAddr mode.
-        let client_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 5000);
-        let mut request = tonic::Request::new(());
-        insert_metadata(&mut request, Some(client_addr));
-
-        // The SocketAddr source ignores x-forwarded-for and reads
-        // remote_addr(). We verify the header is set but SocketAddr mode
-        // would not use it.
-        assert!(
-            request.metadata().get("x-forwarded-for").is_some(),
-            "Header should be set even though SocketAddr source ignores it"
-        );
-        // remote_addr() would be None here since there's no real TCP
-        // connection, confirming SocketAddr mode doesn't use the header.
-        assert!(
-            request.remote_addr().is_none(),
-            "No real TCP connection, so remote_addr should be None"
-        );
     }
 
     /// Verify that parse_ip (used server-side) correctly parses both IP-only
@@ -513,13 +385,14 @@ mod traffic_tally_tests {
         api::{self, Validator, ValidatorV2},
         tonic,
     };
-    use iota_traffic_controller::{ClientRefused, TrafficController};
+    use iota_traffic_controller::{
+        ClientRefused, TrafficController, metrics::TrafficControllerMetrics,
+    };
     use iota_types::{
         error::IotaError,
         messages_grpc::SystemStateRequest,
         traffic_control::{
-            AccessRule, AccessRuleAction, AccessRules, ClientIdSource, PolicyConfig, PolicyType,
-            Weight,
+            AccessRule, AccessRuleAction, AccessRules, Forwarder, PolicyConfig, PolicyType, Weight,
         },
     };
 
@@ -544,26 +417,21 @@ mod traffic_tally_tests {
     }
 
     /// A validator service on a test authority, with a traffic controller that
-    /// blocks a client on its first tallied request and serves `allowed`
-    /// without a tally. It is built as [`ValidatorService::new`] builds it,
-    /// with this traffic controller in place of the one of the authority.
-    async fn validator_service_allowing(
-        allowed: IpAddr,
-    ) -> (ValidatorService, Arc<TrafficController>) {
+    /// runs `policy_config`. It is built as [`ValidatorService::new`] builds
+    /// it, with this traffic controller in place of the one of the authority.
+    async fn validator_service(
+        policy_config: PolicyConfig,
+    ) -> (
+        ValidatorService,
+        Arc<TrafficController>,
+        Arc<TrafficControllerMetrics>,
+    ) {
         let state = TestAuthorityBuilder::new().build().await;
-        let traffic_controller = Arc::new(TrafficController::init_for_test(PolicyConfig {
-            spam_policy_type: PolicyType::TestNConnIP(1),
-            spam_sample_rate: Weight::one(),
-            dry_run: false,
-            access_rules: AccessRules {
-                rules: vec![AccessRule {
-                    action: AccessRuleAction::Allow,
-                    network: allowed.to_string(),
-                }],
-                ..Default::default()
-            },
-            ..Default::default()
-        }));
+        let traffic_controller_metrics = Arc::new(TrafficControllerMetrics::new_for_tests());
+        let traffic_controller = Arc::new(TrafficController::init(
+            policy_config,
+            traffic_controller_metrics.clone(),
+        ));
         let service = ValidatorService {
             consensus_adapter: Arc::new(ConsensusAdapter::new_for_testing_with_authority_name(
                 state.name,
@@ -571,10 +439,183 @@ mod traffic_tally_tests {
             state,
             metrics: Arc::new(ValidatorServiceMetrics::new_for_tests()),
             traffic_controller: Some(traffic_controller.clone()),
-            client_id_source: Some(ClientIdSource::SocketAddr),
             soft_locks: Arc::new(PreConsensusSoftLocks::new()),
         };
+        (service, traffic_controller, traffic_controller_metrics)
+    }
+
+    /// A policy config whose spam policy blocks a client on its first tallied
+    /// request, outside dry run, and that serves `allowed` without a tally.
+    fn blocking_on_the_first_request(allowed: Option<IpAddr>) -> PolicyConfig {
+        PolicyConfig {
+            spam_policy_type: PolicyType::TestNConnIP(1),
+            spam_sample_rate: Weight::one(),
+            dry_run: false,
+            access_rules: AccessRules {
+                rules: allowed
+                    .map(|allowed| AccessRule {
+                        action: AccessRuleAction::Allow,
+                        network: allowed.to_string(),
+                    })
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// A validator service whose traffic controller blocks a client on its
+    /// first tallied request and serves `allowed` without a tally.
+    async fn validator_service_allowing(
+        allowed: IpAddr,
+    ) -> (ValidatorService, Arc<TrafficController>) {
+        let (service, traffic_controller, _) =
+            validator_service(blocking_on_the_first_request(Some(allowed))).await;
         (service, traffic_controller)
+    }
+
+    /// A request for the system state as [`make_tonic_request_for_testing`]
+    /// makes it, with `header` as its `x-forwarded-for` value, built over the
+    /// raw bytes so that a test can send what the gRPC metadata API refuses.
+    fn system_state_request_forwarded_for(header: &[u8]) -> tonic::Request<SystemStateRequest> {
+        let mut request = tonic::Request::from_http(
+            tonic::codegen::http::Request::builder()
+                .header(
+                    "x-forwarded-for",
+                    tonic::codegen::http::HeaderValue::from_bytes(header)
+                        .expect("a valid header value"),
+                )
+                .body(SystemStateRequest { _unused: false })
+                .expect("a valid request"),
+        );
+        request.extensions_mut().insert(
+            make_tonic_request_for_testing(())
+                .extensions()
+                .get::<tonic::transport::server::TcpConnectInfo>()
+                .cloned()
+                .expect("the test request has connection info"),
+        );
+        request
+    }
+
+    /// A listed forwarder names the user that a validator charges, on the
+    /// decorated handlers and on `pre_handle`, as on every other server: the
+    /// first request of the user blocks the user, a request that names
+    /// another user is served, and a request with no header has no client.
+    #[tokio::test]
+    async fn a_validator_charges_the_user_that_a_listed_forwarder_names() {
+        let forwarder = test_request_client();
+        let mut policy_config = blocking_on_the_first_request(None);
+        policy_config.access_rules.forwarders = vec![Forwarder::new(forwarder.to_string())];
+        let (service, traffic_controller, traffic_controller_metrics) =
+            validator_service(policy_config).await;
+        let user = "198.51.100.7";
+        let get_system_state = |header: &[u8]| {
+            service.get_system_state_object(system_state_request_forwarded_for(header))
+        };
+        get_system_state(user.as_bytes())
+            .await
+            .expect("the first request of the user is served");
+        let refused = get_system_state(user.as_bytes())
+            .await
+            .expect_err("the user is blocked");
+        assert_eq!(refused.message(), "Too many requests", "{refused}");
+        get_system_state(b"198.51.100.8")
+            .await
+            .expect("another user is served");
+        service
+            .get_system_state_object(make_tonic_request_for_testing(SystemStateRequest {
+                _unused: false,
+            }))
+            .await
+            .expect("a request with no header has no client and is served");
+        assert_eq!(
+            traffic_controller_metrics.unresolved_client_requests.get(),
+            1
+        );
+        // The forwarder is charged for none of it, nor blocked.
+        assert!(traffic_controller.check(&Some(forwarder), &None).is_ok());
+        assert!(
+            traffic_controller
+                .check(&Some(user.parse().unwrap()), &None)
+                .is_err()
+        );
+
+        // `pre_handle`, which the other handlers go through, resolves the
+        // user too: the same user is refused before the request converts.
+        let mut status_request = make_tonic_request_for_testing(api::GetTxStatusRequest {
+            queries: vec![api::TxStatusQuery::default()],
+        });
+        status_request
+            .metadata_mut()
+            .insert("x-forwarded-for", user.parse().unwrap());
+        let refused = service
+            .get_tx_status(status_request)
+            .await
+            .err()
+            .expect("the blocked user is refused");
+        assert_eq!(refused.message(), "Too many requests", "{refused}");
+    }
+
+    /// A peer that no forwarder lists is charged by its connection address,
+    /// whatever its `x-forwarded-for` says, so it cannot pose as another
+    /// client. Positive control: the same header from a listed forwarder
+    /// names the user.
+    #[tokio::test]
+    async fn a_validator_ignores_the_header_of_a_peer_that_is_no_forwarder() {
+        let (service, traffic_controller, _) =
+            validator_service(blocking_on_the_first_request(None)).await;
+        let get_system_state = |header: &[u8]| {
+            service.get_system_state_object(system_state_request_forwarded_for(header))
+        };
+        get_system_state(b"198.51.100.7")
+            .await
+            .expect("the first request of the peer is served");
+        let refused = get_system_state(b"198.51.100.8")
+            .await
+            .expect_err("the peer is blocked, whoever it names");
+        assert_eq!(refused.message(), "Too many requests", "{refused}");
+        assert!(
+            traffic_controller
+                .check(&Some("198.51.100.7".parse().unwrap()), &None)
+                .is_ok()
+        );
+    }
+
+    /// A selected entry that is not valid UTF-8, and a request with no peer
+    /// address, are refused with `INVALID_ARGUMENT` and the whole text of the
+    /// cause. The node counts only the missing peer address, in its own
+    /// metric. The gauge of the proxy depth reads the entries that are text.
+    #[tokio::test]
+    async fn a_validator_refuses_an_unreadable_entry_and_a_missing_peer() {
+        let forwarder = test_request_client();
+        let mut policy_config = blocking_on_the_first_request(None);
+        policy_config.access_rules.forwarders = vec![Forwarder::new(forwarder.to_string())];
+        let (service, ..) = validator_service(policy_config).await;
+
+        let status = service
+            .get_system_state_object(system_state_request_forwarded_for(b"10.0.0.1, \x80"))
+            .await
+            .expect_err("the node refuses an unreadable selected entry");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            status.message(),
+            "The x-forwarded-for entry this node selects is not valid UTF-8."
+        );
+        assert_eq!(service.metrics.connection_ip_not_found.get(), 0);
+        assert_eq!(service.metrics.x_forwarded_for_num_hops.get(), 1.0);
+
+        let status = service
+            .get_system_state_object(tonic::Request::new(SystemStateRequest { _unused: false }))
+            .await
+            .expect_err("the node refuses a request with no peer address");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            status.message(),
+            "The request carries no peer address. Check the transport."
+        );
+        assert_eq!(service.metrics.connection_ip_not_found.get(), 1);
     }
 
     /// A handler that `handle_with_decoration!` wraps does not tally a client

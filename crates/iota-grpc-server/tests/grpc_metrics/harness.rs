@@ -70,7 +70,6 @@ pub async fn start_with_executor(
         Arc::new(state_reader),
         executor,
         None,
-        None,
         Some(metrics),
         None,
         |config| {

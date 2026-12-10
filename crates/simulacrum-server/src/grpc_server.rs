@@ -48,7 +48,6 @@ pub async fn start_simulacrum_grpc_server(
         chain_id,
         None,
         None,
-        None,
     )
     .await
 }

@@ -26,9 +26,8 @@ pub struct TrafficControllerMetrics {
     pub allow_rules: IntGauge,
     pub deny_rules: IntGauge,
     pub default_deny: IntGauge,
-    pub forwarded_requests: IntCounter,
-    pub forwarder_requests_naming_no_user: IntCounter,
-    pub client_ip_header_requests_from_non_forwarders: IntCounter,
+    pub forwarded_requests: IntCounterVec,
+    pub forwarder_requests_naming_no_user: IntCounterVec,
     pub simulation_gas_charged: IntCounter,
     pub simulation_gas_refusals: IntCounter,
     pub num_dry_run_simulation_gas_refusals: IntCounter,
@@ -150,28 +149,28 @@ impl TrafficControllerMetrics {
                 registry
             )
             .unwrap(),
-            forwarded_requests: register_int_counter_with_registry!(
+            forwarded_requests: register_int_counter_vec_with_registry!(
                 "traffic_control_forwarded_requests",
-                "Number of requests from a forwarder that the node took as requests of the user \
-                    the forwarder named",
+                "Number of requests that a listed forwarder sent and for which the node found a \
+                    client, grouped by the forwarder (its address, or its network) that named the \
+                    client. A listed forwarder whose count stops growing while traffic goes on may \
+                    connect from another address now, or its header may be gone",
+                &["forwarder"],
                 registry
             )
             .unwrap(),
-            forwarder_requests_naming_no_user: register_int_counter_with_registry!(
+            forwarder_requests_naming_no_user: register_int_counter_vec_with_registry!(
                 "traffic_control_forwarder_requests_naming_no_user",
-                "Number of requests from a forwarder whose client IP header names no user that \
-                    the node takes: the header is repeated or not one IP address, or it names a \
-                    forwarder, an unspecified address, or a loopback address while the forwarder \
-                    does not connect over loopback. The node takes them as the forwarder's own \
-                    requests",
-                registry
-            )
-            .unwrap(),
-            client_ip_header_requests_from_non_forwarders: register_int_counter_with_registry!(
-                "traffic_control_client_ip_header_requests_from_non_forwarders",
-                "Number of requests with the client IP header from a client that is no \
-                    forwarder, whose header the node ignores. A service that names its users, \
-                    but that the node does not list as a forwarder, shows here",
+                "Number of requests that a listed forwarder sent and for which the node found no \
+                    client, grouped by the forwarder (its address, or its network) whose entry \
+                    broke, and by the reason: no_header, too_few_entries, not_an_address, \
+                    not_a_user (an unspecified address, or a loopback address while the forwarder \
+                    does not connect over loopback), too_many_forwarders, or other_header (a forwarder of the chain reads \
+                    another header). These \
+                    requests show a dropped header, a chain of forwarders that `max-hops` does not allow, or a health \
+                    check. They do not show traffic on another path: a request from an address \
+                    that is not listed is a direct client",
+                &["forwarder", "reason"],
                 registry
             )
             .unwrap(),
@@ -277,6 +276,54 @@ impl TrafficControllerMetrics {
 
     pub fn new_for_tests() -> Self {
         Self::new(&Registry::new())
+    }
+}
+
+#[cfg(test)]
+impl TrafficControllerMetrics {
+    /// Every non-zero series of `counter` as `label=value,...: count`, so that
+    /// a test sees the increment on a wrong label, which a lookup by the
+    /// expected label cannot.
+    fn series_of(counter: &IntCounterVec) -> std::collections::BTreeMap<String, u64> {
+        use prometheus_filtered::prometheus::core::Collector;
+        counter
+            .collect()
+            .iter()
+            .flat_map(|family| family.get_metric())
+            .map(|metric| {
+                let labels = metric
+                    .get_label()
+                    .iter()
+                    .map(|label| format!("{}={}", label.name(), label.value()))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                (labels, metric.get_counter().value() as u64)
+            })
+            .filter(|(_, count)| *count > 0)
+            .collect()
+    }
+
+    pub(crate) fn forwarded_series(&self) -> std::collections::BTreeMap<String, u64> {
+        Self::series_of(&self.forwarded_requests)
+    }
+
+    pub(crate) fn naming_no_user_series(&self) -> std::collections::BTreeMap<String, u64> {
+        Self::series_of(&self.forwarder_requests_naming_no_user)
+    }
+
+    /// The requests that a forwarder sent and for which the node found a
+    /// client, over every forwarder.
+    pub(crate) fn forwarded_requests_total(&self) -> u64 {
+        self.forwarded_series().values().sum()
+    }
+
+    /// The requests with no client for `reason`, over every forwarder.
+    pub(crate) fn naming_no_user_total(&self, reason: &str) -> u64 {
+        self.naming_no_user_series()
+            .iter()
+            .filter(|(labels, _)| labels.ends_with(&format!(",reason={reason}")))
+            .map(|(_, count)| count)
+            .sum()
     }
 }
 

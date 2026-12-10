@@ -751,7 +751,7 @@ mod tests {
     use iota_types::{
         error::IotaError,
         iota_system_state::IotaSystemState,
-        traffic_control::{ClientIdSource, PolicyConfig, SimulationGasLimitConfig},
+        traffic_control::{PolicyConfig, SimulationGasLimitConfig},
     };
     use jsonrpsee::Extensions;
     use prometheus_filtered::Registry;
@@ -837,7 +837,6 @@ mod tests {
         };
 
         let policy_config = PolicyConfig {
-            client_id_source: ClientIdSource::SocketAddr,
             simulation_gas_limit: Some(SimulationGasLimitConfig {
                 gas_per_sec: 1,
                 burst_gas: COMPUTATION_LIMIT,
@@ -845,14 +844,13 @@ mod tests {
             dry_run: false,
             ..Default::default()
         };
-        let traffic_controller = Arc::new(TrafficController::init_for_test(policy_config.clone()));
+        let traffic_controller = Arc::new(TrafficController::init_for_test(policy_config));
         traffic_controller.set_max_simulation_computation(COMPUTATION_LIMIT);
         let service = JsonRpcService::new(
             api.rpc().into(),
             RpcRouter::new(HashMap::new(), false),
             (),
             Some(traffic_controller.clone()),
-            Some(policy_config),
             Extensions::new(),
         );
         GatedSimulationApi {

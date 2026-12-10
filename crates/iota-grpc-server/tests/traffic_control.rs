@@ -53,8 +53,8 @@ use iota_grpc_types::{
 use iota_traffic_controller::TrafficController;
 use iota_types::{
     traffic_control::{
-        AccessRule, AccessRuleAction, AccessRules, ClientIdSource, DefaultAction,
-        FORWARDED_CLIENT_IP_HEADER, PolicyConfig, PolicyType, Weight,
+        AccessRule, AccessRuleAction, AccessRules, DefaultAction, Forwarder, PolicyConfig,
+        PolicyType, Weight,
     },
     transaction_executor::TransactionExecutor,
 };
@@ -85,13 +85,11 @@ async fn server_with_policy(
     policy_config: PolicyConfig,
     executor: Option<Arc<dyn TransactionExecutor>>,
 ) -> GrpcServerHandle {
-    let client_id_source = policy_config.client_id_source.clone();
     let traffic_controller = Arc::new(TrafficController::init_for_test(policy_config));
     let (handle, _reader) = start_test_server_with_traffic_controller(
         Arc::new(MockGrpcStateReader::default()),
         traffic_controller,
         executor,
-        client_id_source,
     )
     .await;
     handle
@@ -212,12 +210,10 @@ async fn handler_errors_over_tls_feed_the_error_policy() {
         dry_run: false,
         ..Default::default()
     };
-    let client_id_source = policy_config.client_id_source.clone();
     let (handle, _reader) = start_test_server_with(
         Arc::new(MockGrpcStateReader::default()),
         None,
         Some(Arc::new(TrafficController::init_for_test(policy_config))),
-        Some(client_id_source),
         None,
         None,
         |config| config.tls = Some(certificate.tls_config.clone()),
@@ -333,14 +329,12 @@ async fn a_unary_call_reset_while_its_handler_awaits_accrues_spam() {
         dry_run: false,
         ..Default::default()
     };
-    let client_id_source = policy_config.client_id_source.clone();
     let traffic_controller = Arc::new(TrafficController::init_for_test(policy_config));
     let executor = Arc::new(PendingExecutor::default());
     let (handle, _reader) = start_test_server_with_traffic_controller(
         Arc::new(MockGrpcStateReader::default()),
         traffic_controller.clone(),
         Some(executor.clone()),
-        client_id_source,
     )
     .await;
     // Kept open, so the call's stream is reset while the connection stays up.
@@ -445,7 +439,6 @@ async fn embedded_simulation_and_view_function_call_errors_feed_the_error_policy
             reader.clone(),
             Arc::new(TrafficController::init_for_test(policy_config.clone())),
             Some(Arc::new(UserInputErrorExecutor)),
-            policy_config.client_id_source.clone(),
         )
     };
 
@@ -523,7 +516,6 @@ async fn assert_each_item_that_ran_before_a_batch_is_cut_short_accrues_spam(
         Arc::new(reader),
         traffic_controller,
         Some(executor.clone()),
-        ClientIdSource::SocketAddr,
     )
     .await;
     let mut client = TransactionExecutionServiceClient::new(connect(&handle).await);
@@ -630,7 +622,6 @@ async fn the_items_that_ran_before_the_client_resets_a_simulation_batch_accrue_s
         Arc::new(MockGrpcStateReader::default()),
         traffic_controller.clone(),
         Some(executor.clone()),
-        ClientIdSource::SocketAddr,
     )
     .await;
     // Kept open, so the call's stream is reset while the connection stays up.
@@ -797,13 +788,8 @@ async fn stream_errors_feed_the_error_policy() {
         dry_run: false,
         ..Default::default()
     }));
-    let (handle, _reader) = start_test_server_with_traffic_controller(
-        state_reader,
-        traffic_controller,
-        None,
-        ClientIdSource::SocketAddr,
-    )
-    .await;
+    let (handle, _reader) =
+        start_test_server_with_traffic_controller(state_reader, traffic_controller, None).await;
     let client = LedgerServiceClient::new(connect(&handle).await);
 
     let request = GetObjectsRequest::default()
@@ -960,21 +946,21 @@ async fn read_errors_do_not_feed_the_error_policy() {
 }
 
 /// With the default action `deny`, the node serves only the clients that its
-/// allow rules name. The node resolves no client IP for a request that arrives
-/// without the `x-forwarded-for` header it reads, so it refuses that request,
-/// and serves one that names an allowed client.
+/// allow rules name. The node resolves no client IP for a request of a
+/// forwarder that arrives without the `x-forwarded-for` header, so it refuses
+/// that request, and serves one that names an allowed client.
 #[tokio::test]
 async fn the_default_deny_refuses_an_unidentified_request_over_grpc() {
     const LISTED: &str = "10.0.0.7";
     let handle = server_with_policy(
         PolicyConfig {
-            client_id_source: ClientIdSource::XForwardedFor(1),
             access_rules: AccessRules {
                 rules: vec![AccessRule {
                     action: AccessRuleAction::Allow,
                     network: LISTED.to_string(),
                 }],
                 default: DefaultAction::Deny,
+                forwarders: FORWARDERS.map(Forwarder::new).to_vec(),
                 ..Default::default()
             },
             dry_run: false,
@@ -1013,7 +999,7 @@ async fn the_spam_policy_counts_a_forwarded_request_for_its_user() {
     )
     .await;
     let mut client = TransactionExecutionServiceClient::new(connect(&handle).await);
-    let user_request = |user: &str| with_header(FORWARDED_CLIENT_IP_HEADER, user, execute_batch(1));
+    let user_request = |user: &str| with_header("x-forwarded-for", user, execute_batch(1));
 
     client
         .execute_transactions(user_request("198.51.100.7"))
@@ -1061,7 +1047,7 @@ fn with_the_test_client_as_forwarder(deny: &[&str]) -> PolicyConfig {
                     network: network.to_string(),
                 })
                 .collect(),
-            forwarders: FORWARDERS.map(String::from).to_vec(),
+            forwarders: FORWARDERS.map(Forwarder::new).to_vec(),
             ..Default::default()
         },
         dry_run: false,
@@ -1081,7 +1067,7 @@ async fn a_denied_user_of_a_forwarder_is_refused_and_its_other_users_are_served(
         async move {
             client
                 .get_objects(with_header(
-                    FORWARDED_CLIENT_IP_HEADER,
+                    "x-forwarded-for",
                     "198.51.100.7",
                     get_objects_batch(1),
                 ))
@@ -1091,57 +1077,12 @@ async fn a_denied_user_of_a_forwarder_is_refused_and_its_other_users_are_served(
     .await;
     client
         .get_objects(with_header(
-            FORWARDED_CLIENT_IP_HEADER,
+            "x-forwarded-for",
             "198.51.100.8",
             get_objects_batch(1),
         ))
         .await
         .expect("another user of the forwarder is served");
-}
-
-/// With `client-id-source: x-forwarded-for`, the forwarder is the client that
-/// the x-forwarded-for header names, not the address of the connection.
-#[tokio::test]
-async fn a_forwarder_is_the_client_that_x_forwarded_for_names() {
-    const FORWARDER: &str = "198.51.100.5";
-    let handle = server_with_policy(
-        PolicyConfig {
-            client_id_source: ClientIdSource::XForwardedFor(1),
-            access_rules: AccessRules {
-                rules: vec![AccessRule {
-                    action: AccessRuleAction::Deny,
-                    network: "203.0.113.7".to_string(),
-                }],
-                forwarders: vec![FORWARDER.to_string()],
-                ..Default::default()
-            },
-            dry_run: false,
-            ..Default::default()
-        },
-        None,
-    )
-    .await;
-    let mut client = LedgerServiceClient::new(connect(&handle).await);
-    let request = |client: &str, user: &str| {
-        let mut request = with_header("x-forwarded-for", client, get_objects_batch(1));
-        request
-            .metadata_mut()
-            .insert(FORWARDED_CLIENT_IP_HEADER, user.parse().unwrap());
-        request
-    };
-    assert_client_blocked(1, || {
-        let mut client = client.clone();
-        async move { client.get_objects(request(FORWARDER, "203.0.113.7")).await }
-    })
-    .await;
-    client
-        .get_objects(request(FORWARDER, "203.0.113.8"))
-        .await
-        .expect("another user of the forwarder is served");
-    client
-        .get_objects(request("198.51.100.6", "203.0.113.7"))
-        .await
-        .expect("a client that is no forwarder names nobody");
 }
 
 /// A deny rule of a forwarder refuses its requests also when they name a
@@ -1155,7 +1096,7 @@ async fn a_denied_forwarder_is_refused_for_the_users_it_names() {
         async move {
             client
                 .get_objects(with_header(
-                    FORWARDED_CLIENT_IP_HEADER,
+                    "x-forwarded-for",
                     "198.51.100.8",
                     get_objects_batch(1),
                 ))

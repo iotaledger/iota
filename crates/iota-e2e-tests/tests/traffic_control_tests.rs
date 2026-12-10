@@ -38,9 +38,9 @@ use iota_types::{
     messages_grpc::{GetTxStatusRequest, TxStatusQuery, TxStatusUpdate},
     quorum_driver_types::ExecuteTransactionRequestType,
     traffic_control::{
-        AccessRule, AccessRuleAction, AccessRules, DefaultAction, FORWARDED_CLIENT_IP_HEADER,
-        FreqThresholdConfig, PolicyConfig, PolicyType, SimulationGasLimitConfig,
-        TRAFFIC_CONTROL_ROUTE, TrafficControlReconfigParams, TrafficControlStatus, Weight,
+        AccessRule, AccessRuleAction, AccessRules, DefaultAction, Forwarder, FreqThresholdConfig,
+        PolicyConfig, PolicyType, SimulationGasLimitConfig, TRAFFIC_CONTROL_ROUTE,
+        TrafficControlReconfigParams, TrafficControlStatus, Weight,
     },
     transaction::{SenderSignedTransactionAPI, TransactionEnvelope},
 };
@@ -731,7 +731,10 @@ async fn start_cluster_with_forwarders(forwarders: &[&str]) -> TestCluster {
             burst_gas: ProtocolConfig::get_for_max_version_UNSAFE().max_gas_computation_bucket(),
         }),
         access_rules: AccessRules {
-            forwarders: forwarders.iter().map(|rule| rule.to_string()).collect(),
+            forwarders: forwarders
+                .iter()
+                .map(|rule| Forwarder::new(*rule))
+                .collect(),
             ..Default::default()
         },
         dry_run: false,
@@ -749,13 +752,14 @@ fn grpc_client_for(test_cluster: &TestCluster, user: &str) -> iota_grpc_client::
     let mut headers = client.headers().clone();
     headers
         .headers_mut()
-        .insert(FORWARDED_CLIENT_IP_HEADER, user.parse().unwrap());
+        .insert("x-forwarded-for", user.parse().unwrap());
     client.with_headers(headers)
 }
 
 /// A fullnode charges the simulations of a forwarder to the users it names:
 /// a user over the gas limit is refused, while another user behind the same
-/// forwarder, and the forwarder's own requests, are served.
+/// forwarder is served, and so are the requests of the forwarder with no
+/// header, which have no client.
 #[tokio::test]
 async fn test_fullnode_charges_a_forwarded_simulation_to_its_user() -> Result<(), anyhow::Error> {
     telemetry_subscribers::init_for_testing();
@@ -782,11 +786,16 @@ async fn test_fullnode_charges_a_forwarded_simulation_to_its_user() -> Result<()
         .simulate_transaction(transaction.clone())
         .await
         .expect("another user behind the forwarder has its own balance");
-    test_cluster
-        .grpc_client()
-        .simulate_transaction(transaction)
-        .await
-        .expect("a request of the forwarder without the header is its own");
+    // A request of the forwarder with no header has no client, so no balance
+    // limits it: two simulations are both served, while a user is refused its
+    // second one.
+    for _ in 0..2 {
+        test_cluster
+            .grpc_client()
+            .simulate_transaction(transaction.clone())
+            .await
+            .expect("a request of the forwarder without the header has no client");
+    }
     Ok(())
 }
 
@@ -829,7 +838,7 @@ async fn test_fullnode_deny_rule_refuses_a_forwarded_user() -> Result<(), anyhow
                 action: AccessRuleAction::Deny,
                 network: "198.51.100.7".to_string(),
             }],
-            forwarders: vec!["127.0.0.1".to_string(), "::1".to_string()],
+            forwarders: vec![Forwarder::new("127.0.0.1"), Forwarder::new("::1")],
             ..Default::default()
         },
         dry_run: false,
@@ -841,7 +850,7 @@ async fn test_fullnode_deny_rule_refuses_a_forwarded_user() -> Result<(), anyhow
         .await;
     let client_for = |user: &str| {
         let mut headers = jsonrpsee::http_client::HeaderMap::new();
-        headers.insert(FORWARDED_CLIENT_IP_HEADER, user.parse().unwrap());
+        headers.insert("x-forwarded-for", user.parse().unwrap());
         jsonrpsee::http_client::HttpClientBuilder::default()
             .set_headers(headers)
             .build(test_cluster.rpc_url())
@@ -862,7 +871,7 @@ async fn test_fullnode_deny_rule_refuses_a_forwarded_user() -> Result<(), anyhow
         .rpc_client
         .request::<String, _>("iota_getChainIdentifier", rpc_params![])
         .await
-        .expect("the forwarder itself is served");
+        .expect("a request of the forwarder with no header is served");
     Ok(())
 }
 

@@ -63,7 +63,6 @@ use iota_types::{
         ExecuteTransactionRequestV1, ExecuteTransactionResponseV1, QuorumDriverError,
     },
     storage::{ObjectKey, error::Result as StorageResult},
-    traffic_control::ClientIdSource,
     transaction::VerifiedTransaction,
     transaction_executor::{SimulateTransactionResult, TransactionExecutor, VmChecks},
 };
@@ -999,7 +998,6 @@ pub async fn start_test_server_with(
     state_reader: Arc<MockGrpcStateReader>,
     executor: Option<Arc<dyn iota_types::transaction_executor::TransactionExecutor>>,
     traffic_controller: Option<Arc<iota_traffic_controller::TrafficController>>,
-    client_id_source: Option<ClientIdSource>,
     metrics: Option<iota_grpc_server::GrpcServerMetrics>,
     transaction_fallback: Option<Arc<dyn TransactionKeyValueStoreTrait + Send + Sync>>,
     config_customizer: impl FnOnce(&mut GrpcApiConfig),
@@ -1026,7 +1024,6 @@ pub async fn start_test_server_with(
         iota_types::digests::ChainIdentifier::default(),
         metrics,
         traffic_controller,
-        client_id_source,
     )
     .await
     .expect("Failed to start gRPC server");
@@ -1044,7 +1041,6 @@ pub async fn start_test_server(
 ) -> (GrpcServerHandle, Arc<GrpcReader>) {
     start_test_server_with(
         state_reader,
-        None,
         None,
         None,
         Some(test_metrics()),
@@ -1069,7 +1065,6 @@ pub async fn start_test_server_with_transaction_fallback(
         state_reader,
         None,
         None,
-        None,
         Some(test_metrics()),
         transaction_fallback,
         |_| {},
@@ -1078,20 +1073,17 @@ pub async fn start_test_server_with_transaction_fallback(
 }
 
 /// Like [`start_test_server`], but with the given traffic controller wired
-/// into the server's `TrafficControlLayer`, resolving client IPs from
-/// `client_id_source`, and an optional transaction executor (required for the
-/// `TransactionExecutionService` to be registered).
+/// into the server's `TrafficControlLayer`, and an optional transaction
+/// executor (required for the `TransactionExecutionService` to be registered).
 pub async fn start_test_server_with_traffic_controller(
     state_reader: Arc<MockGrpcStateReader>,
     traffic_controller: Arc<iota_traffic_controller::TrafficController>,
     executor: Option<Arc<dyn iota_types::transaction_executor::TransactionExecutor>>,
-    client_id_source: ClientIdSource,
 ) -> (GrpcServerHandle, Arc<GrpcReader>) {
     start_test_server_with(
         state_reader,
         executor,
         Some(traffic_controller),
-        Some(client_id_source),
         Some(test_metrics()),
         None,
         |_| {},

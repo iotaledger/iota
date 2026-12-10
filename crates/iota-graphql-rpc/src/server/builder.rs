@@ -609,9 +609,8 @@ async fn graphql_handler(
         req.data.insert(ShowUsage)
     }
 
-    // Capture the IP address of the client
-    // Note: if a load balancer is used it must be configured to forward the client
-    // IP address
+    // Capture the IP address of the connection. Behind a proxy it is the address
+    // of the proxy, which the service then names to the fullnode as the client.
     req.data.insert(addr);
     req.data.insert(Watermark::new(watermark_lock).await);
 
