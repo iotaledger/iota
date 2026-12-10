@@ -2357,10 +2357,11 @@ async fn test_v2_notify_capabilities_feature_disabled() {
 }
 
 /// A validator outside the committee signs a capability notification larger
-/// than consensus accepts and sends it more times than the receiving validator
-/// has submit permits. The endpoint refuses every copy with the size limit, so
-/// none is stored or handed to consensus, none takes a submit permit, and the
-/// receiving validator's `EndOfPublish` still reaches consensus at once.
+/// than consensus accepts and sends it to both capability notification
+/// endpoints, more times than the receiving validator has submit permits. The
+/// endpoints refuse every copy with the size limit, so none is stored or
+/// handed to consensus, none takes a submit permit, and the receiving
+/// validator's `EndOfPublish` still reaches consensus at once.
 #[tokio::test]
 async fn oversized_capability_notification_refused_without_holding_submit_permits() {
     use std::{
@@ -2600,23 +2601,29 @@ async fn oversized_capability_notification_refused_without_holding_submit_permit
     assert!(bcs::to_bytes(&oversized).unwrap().len() < 4 * 1024 * 1024);
 
     for _ in 0..=PERMITS {
-        let error = IotaError::from(
-            validator_service
-                .handle_capability_notification_v1(make_tonic_request_for_testing(
-                    oversized.clone(),
-                ))
-                .await
-                .expect_err("an oversized notification should be refused"),
-        );
-        assert!(
-            matches!(
-                error,
-                IotaError::UserInput {
-                    error: UserInputError::SizeLimitExceeded { .. }
-                }
-            ),
-            "expected the size limit, got {error:?}",
-        );
+        let v1 = validator_service
+            .handle_capability_notification_v1(make_tonic_request_for_testing(oversized.clone()))
+            .await
+            .map(drop);
+        let v2 = validator_service
+            .notify_capabilities(make_v2_notify_capabilities_request(oversized.clone()))
+            .await
+            .map(drop);
+        for (endpoint, result) in [("v1", v1), ("v2", v2)] {
+            let Err(status) = result else {
+                panic!("{endpoint} should refuse an oversized notification");
+            };
+            let error = IotaError::from(status);
+            assert!(
+                matches!(
+                    error,
+                    IotaError::UserInput {
+                        error: UserInputError::SizeLimitExceeded { .. }
+                    }
+                ),
+                "expected the size limit from {endpoint}, got {error:?}",
+            );
+        }
     }
 
     assert_eq!(
