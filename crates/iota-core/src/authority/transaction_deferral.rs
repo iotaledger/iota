@@ -83,32 +83,38 @@ impl DeferralKey {
 pub enum DeferralReason {
     RandomnessNotReady,
 
-    // Shared objects the transaction touches are congested.
+    /// The transaction is deferred for congestion. It is cancelled once it
+    /// has stayed deferred past the deferral limit.
+    Congestion(CongestionReason),
+}
+
+/// Why a transaction is deferred for congestion.
+#[derive(Debug)]
+pub enum CongestionReason {
+    /// Shared objects the transaction touches are congested.
     SharedObjectCongestion {
-        // The congested objects, never empty.
+        /// The congested objects, never empty.
         congested_objects: Vec<ObjectId>,
     },
 
-    // The execution-worker pool is congested, and no single object is the
-    // cause.
+    /// The execution-worker pool is congested, and no single object is the
+    /// cause.
     ExecutionWorkerCongestion,
 
-    // The transaction waits for the transaction named by its transaction
-    // dependency input. Such a deferral records no suggested gas price of
-    // its own.
+    /// The transaction waits for the transaction named by its transaction
+    /// dependency input. Such a deferral records no suggested gas price of
+    /// its own.
     PendingTransactionDependency,
 }
 
-impl DeferralReason {
+impl CongestionReason {
     /// The value of the `reason` label under which the consensus handler's
     /// metrics count this deferral, and a cancellation that follows from it.
-    /// `None` for a wait for randomness, which those metrics do not count.
-    pub fn metric_label(&self) -> Option<&'static str> {
+    pub fn metric_label(&self) -> &'static str {
         match self {
-            Self::RandomnessNotReady => None,
-            Self::SharedObjectCongestion { .. } => Some("shared_object_congestion"),
-            Self::ExecutionWorkerCongestion => Some("execution_worker_congestion"),
-            Self::PendingTransactionDependency => Some("transaction_dependency"),
+            Self::SharedObjectCongestion { .. } => "shared_object_congestion",
+            Self::ExecutionWorkerCongestion => "execution_worker_congestion",
+            Self::PendingTransactionDependency => "transaction_dependency",
         }
     }
 }
