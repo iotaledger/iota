@@ -112,10 +112,42 @@ async function payWithGasCoinOf(client: IotaClient, tx: Transaction, proof: KeyP
     if (status.status !== 'success') {
         throw new Error(`the transaction would fail: ${status.error}`);
     }
-    // The authenticator is not part of the dry run. 1000 gas units more cover it.
+    // The authenticator is not part of the dry run: add the most it may use.
     tx.setGasBudget(
-        BigInt(gasUsed.computationCost) + BigInt(gasUsed.storageCost) + 1000n * gasPrice,
+        withMargin(BigInt(gasUsed.computationCost) + BigInt(gasUsed.storageCost)) +
+            (await maxAuthGas(client)),
     );
+}
+
+/** `max_auth_gas` of the current epoch: the most gas, in nanos, that authentication may use. */
+export async function maxAuthGas(client: IotaClient): Promise<bigint> {
+    const value = (await client.getProtocolConfig()).attributes.max_auth_gas;
+    if (!value || !('u64' in value)) {
+        throw new Error('the network does not set max_auth_gas');
+    }
+    return BigInt(value.u64);
+}
+
+/**
+ * `simulated` plus a tenth: the state a transaction reads can change between the dry run and
+ * the execution, and with it the gas it uses.
+ */
+function withMargin(simulated: bigint): bigint {
+    return simulated + simulated / 10n;
+}
+
+/**
+ * Sets the gas budget of `tx`, sent by a `SmartAccount`, unless it has one. The SDK estimates a
+ * budget from a dry run, which runs no authenticator, so the most that authentication may use
+ * is added to that estimate.
+ */
+export async function setAccountGasBudget(client: IotaClient, tx: Transaction) {
+    if (tx.getData().gasData.budget) {
+        return;
+    }
+    await tx.build({ client });
+    const estimate = BigInt(tx.getData().gasData.budget ?? 0);
+    tx.setGasBudget(estimate + (await maxAuthGas(client)));
 }
 
 /** Adds the call that makes a Move `PublicKey` of the key of `keypair`. */

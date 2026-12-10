@@ -7,6 +7,7 @@
 import { fromBase58, toBase58, toHex } from '@iota/bcs';
 import { bcs } from '@iota/iota-sdk/bcs';
 import type { IotaClient } from '@iota/iota-sdk/client';
+import { normalizeIotaAddress } from '@iota/iota-sdk/utils';
 import { blake2b } from '@noble/hashes/blake2b';
 
 /** The reference of an object: its ID, version and digest. */
@@ -88,14 +89,19 @@ export function keyProofMessage(fields: KeyProofFields): string {
     return [
         'check: 0x2::smart_account_builtin_authenticator::verify_key_proof',
         `network: ${toHex(fields.chainIdentifier)}`,
-        `account: ${fields.account}`,
+        // The node writes the address in full, with 64 hex digits.
+        `account: ${normalizeIotaAddress(fields.account)}`,
         `new account: ${fields.newAccount}`,
         `nonce: ${toHex(fields.nonce)}`,
         `valid until epoch: ${fields.validUntilEpoch}`,
     ].join('\n');
 }
 
-/** The chain identifier a key proof names: the digest of the genesis checkpoint, 32 bytes. */
+/**
+ * The chain identifier a key proof names: the digest of the genesis checkpoint, 32 bytes.
+ * `getChainIdentifier` returns only its first 4 bytes, so this reads checkpoint 0, which the
+ * node must still serve.
+ */
 export async function fetchChainIdentifier(client: IotaClient): Promise<Uint8Array> {
     const genesis = await client.getCheckpoint({ id: '0' });
     return fromBase58(genesis.digest);

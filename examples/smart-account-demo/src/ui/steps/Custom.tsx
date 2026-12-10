@@ -1,6 +1,7 @@
 // Copyright (c) 2026 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
+import { toHex } from '@iota/bcs';
 import { useState } from 'react';
 
 import source from '../../../move/password_authenticator/sources/password_authenticator.move?raw';
@@ -13,6 +14,14 @@ import { ActionButton, OutcomeLine, Points, StageHead } from '../parts.js';
 
 // The authenticator function, cut out of the package's source.
 const AUTHENTICATE = source.slice(source.indexOf('#[authenticator]')).trim();
+
+/**
+ * A new password for each wallet. Everyone who sees one transaction of the account learns
+ * it, so a fixed default would let anyone send from every demo account.
+ */
+function randomPassword(): string {
+    return toHex(crypto.getRandomValues(new Uint8Array(8)));
+}
 
 interface Step {
     label: string;
@@ -30,7 +39,7 @@ export function Custom() {
     const claimed = account.kind === 'smartAccount';
     const builtin = claimed && account.builtin;
     const onPassword = claimed && !account.builtin;
-    const [password, setPassword] = useState(snapshot.password ?? 'hello world');
+    const [password, setPassword] = useState(() => snapshot.password ?? randomPassword());
     const sent = (action: string, auth?: string) =>
         snapshot.log.some((entry) => entry.action === action && (!auth || entry.auth === auth));
 
