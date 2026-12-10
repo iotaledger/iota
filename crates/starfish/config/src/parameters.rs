@@ -256,10 +256,10 @@ pub struct Parameters {
     pub max_fast_commit_sync_transaction_bytes: usize,
 
     /// Leave this node's transactions out of its leader block when the voters
-    /// expected to hold them and every acknowledgment the block keeps weigh
-    /// less than a quorum; they go into the next block. Only has an effect
-    /// with `enable_starfish_speed_adaptive_acknowledgments`. Disabled by
-    /// default.
+    /// expected to hold them and every pending acknowledgment the block does
+    /// not leave out weigh less than a quorum, while all voters together weigh
+    /// at least a quorum; they go into a later block. Only has an effect with
+    /// `enable_starfish_speed_adaptive_acknowledgments`. Disabled by default.
     #[serde(default)]
     pub enable_starfish_speed_adaptive_leader_transactions: bool,
 }

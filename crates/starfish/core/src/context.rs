@@ -118,7 +118,8 @@ impl Context {
     }
 
     /// Whether leader blocks also leave out our own transactions when the
-    /// voters are not expected to hold them.
+    /// voters expected to hold them and the acknowledgments not left out weigh
+    /// less than a quorum.
     pub(crate) fn adaptive_leader_transactions_enabled(&self) -> bool {
         self.adaptive_acknowledgments_enabled()
             && self

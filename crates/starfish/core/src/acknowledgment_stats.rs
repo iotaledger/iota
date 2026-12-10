@@ -16,13 +16,13 @@
 //! times how often our own blocks referenced its previous-round block, and is
 //! expected to hold a block if it acknowledged that author's recent blocks
 //! soon enough nearly every time. Both counts come from the headers this node
-//! accepts. What is left out waits for our next block, which is not a leader
-//! block and acknowledges everything.
+//! accepts. What is left out stays pending for our later blocks; those that
+//! are not leader blocks acknowledge everything.
 //!
 //! Our own transactions can be checked last the same way: if the voters
-//! expected to hold them and everything kept weigh less than a quorum, they
-//! wait for our next block, and every voter holds the leader block's empty
-//! payload without receiving it.
+//! expected to hold them and every pending acknowledgment not left out weigh
+//! less than a quorum, they wait for a later block, and every voter holds the
+//! leader block's empty payload without receiving it.
 
 use std::collections::BTreeSet;
 
@@ -181,16 +181,17 @@ impl AcknowledgmentStats {
     }
 
     /// What our leader block at `clock_round` leaves out of the `pending`
-    /// acknowledgments and, if `own_transactions` is set, of our own
+    /// acknowledgments and, if `check_own_transactions` is set, of our own
     /// transactions: as little as possible, while the voters expected to hold
-    /// everything it keeps still weigh a quorum. Acknowledgments are chosen
-    /// first.
+    /// everything not left out still weigh a quorum. Acknowledgments are
+    /// chosen first. Nothing is left out when all voters together weigh less
+    /// than a quorum.
     pub(crate) fn to_defer(
         &self,
         context: &Context,
         clock_round: Round,
         pending: &BTreeSet<BlockRef>,
-        own_transactions: bool,
+        check_own_transactions: bool,
     ) -> Deferred {
         let (weights, quorum) = self.voter_weights(context);
         let weight_of =
@@ -238,7 +239,7 @@ impl AcknowledgmentStats {
                 deferred.acknowledgments.insert(ack);
             }
         }
-        if own_transactions {
+        if check_own_transactions {
             // Voting at the next round, a voter holds our block's transactions
             // if it acknowledges our blocks within one round.
             let holders = holders(&|voter| self.acknowledges_within(voter, context.own_index, 1));
@@ -547,9 +548,9 @@ mod test {
     async fn leader_defers_own_transactions_most_voters_would_lack() {
         let context = adaptive_ack_context();
         let mut stats = AcknowledgmentStats::new(4);
-        let own_transactions_deferred = |stats: &AcknowledgmentStats, own_transactions| {
+        let own_transactions_deferred = |stats: &AcknowledgmentStats, check_own_transactions| {
             stats
-                .to_defer(&context, 10, &BTreeSet::new(), own_transactions)
+                .to_defer(&context, 10, &BTreeSet::new(), check_own_transactions)
                 .own_transactions
         };
         // Without history every voter counts as on time.

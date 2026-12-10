@@ -1124,7 +1124,7 @@ impl Core {
         }
 
         // Consume the next transactions to be included, unless they wait for
-        // our next block. Do not drop the guards yet as this would acknowledge
+        // a later block. Do not drop the guards yet as this would acknowledge
         // the inclusion of transactions. Just let this be done in the end of
         // the method.
         let (transactions, ack_transactions) = if own_transactions_deferred {
@@ -4477,8 +4477,9 @@ mod test {
         }
 
         // Before the leader of round 3 proposes, give it a transaction and
-        // make two voters receive its blocks 2 rounds late, so they would lack
-        // its round-3 transactions when voting at round 4.
+        // make its statistics show two voters acknowledging its blocks 2
+        // rounds late, so it expects them to lack its round-3 transactions
+        // when voting at round 4.
         let leader = cores[0].core.leader(3);
         let leader_fixture = &mut cores[leader.value()];
         let _included = leader_fixture
@@ -4520,7 +4521,7 @@ mod test {
         assert_eq!(deferred, u64::from(adaptive_own_transactions));
 
         // The leader's next block is not a leader block, so it carries the
-        // transaction although the voters still lack its blocks.
+        // transaction although the leader still expects two voters to lack it.
         let next_blocks = gossip_one_round(
             &mut cores,
             4,
