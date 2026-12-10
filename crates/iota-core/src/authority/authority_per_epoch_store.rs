@@ -3591,7 +3591,11 @@ impl AuthorityPerEpochStore {
     }
 
     /// The number of rounds `transaction` may stay deferred, counted from its
-    /// first deferral, before it is cancelled.
+    /// first deferral, before it is cancelled. Only `transaction` itself
+    /// decides it: one that does not use randomness keeps
+    /// `max_deferral_rounds_for_congestion_control` also while it waits for a
+    /// transaction dependency that uses randomness, and can be cancelled
+    /// before that dependency is scheduled.
     fn max_deferral_rounds(&self, transaction: &VerifiedExecutableAttestedTransaction) -> u64 {
         let protocol_config = self.protocol_config();
         protocol_config
