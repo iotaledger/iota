@@ -50,8 +50,6 @@ docker run --rm -d \
     --name ${CONTAINER_NAME} \
     -e POSTGRES_USER=${POSTGRES_USER} \
     -e POSTGRES_PASSWORD=${POSTGRES_PASSWORD} \
-    -e RUST_TOOLCHAIN_VERSION=${RUST_TOOLCHAIN_VERSION} \
-    -e DIESEL_VERSION=${DIESEL_VERSION} \
     -v "${REPO}:/workspace" \
     -w /workspace \
     ${IMAGE_NAME}
