@@ -274,12 +274,19 @@ pub fn simulated_to_dry_run_response(
         .executed_transaction()
         .context("simulation result has no executed transaction")?;
     let base = executed_transaction_to_response(executed)?;
-    let input = IotaTransactionBlockData::try_from_with_module_cache(
-        transaction.clone(),
-        &NoModuleResolver,
-        base.digest,
-    )
-    .context("converting dry-run input transaction")?;
+    // Prefer the transaction the node simulated: it has the gas payment and
+    // budget filled in, so it matches `base.digest`. Fall back to the locally
+    // built transaction (budget may be the unset-zero sentinel) only when the
+    // read mask did not include the transaction.
+    let input = match base.transaction {
+        Some(block) => block.data,
+        None => IotaTransactionBlockData::try_from_with_module_cache(
+            transaction.clone(),
+            &NoModuleResolver,
+            base.digest,
+        )
+        .context("converting dry-run input transaction")?,
+    };
     Ok(DryRunTransactionBlockResponse {
         effects: base.effects.context("dry-run result has no effects")?,
         events: base.events.unwrap_or_default(),

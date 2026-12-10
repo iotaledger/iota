@@ -1108,6 +1108,26 @@ async fn test_object_info_get_command() -> Result<(), anyhow::Error> {
     .await?
     .print(true);
 
+    // A package fetched with `--bcs` must reproduce its raw Move package (module
+    // map and tables) rather than drop to a null `bcs`.
+    let package_result = IotaClientCommands::Object {
+        id: ObjectId::STD,
+        bcs: true,
+    }
+    .execute(context)
+    .await?;
+    let IotaClientCommandResult::RawObject(package_object) = package_result else {
+        panic!("expected a RawObject result for a package fetched with --bcs");
+    };
+    let data = iota::object_response::raw_object_data_for_json(&package_object);
+    let Some(IotaRawData::Package(raw_package)) = data.bcs else {
+        panic!("package --bcs must serialize as IotaRawData::Package");
+    };
+    assert!(
+        !raw_package.module_map.is_empty(),
+        "a package's raw --bcs data must include its modules"
+    );
+
     Ok(())
 }
 
@@ -4880,7 +4900,8 @@ async fn dry_run_on_both_backends(
     let node = command(false).execute(context).await?;
     let local = command(true).execute(context).await?;
     let IotaClientCommandResult::DryRun(DryRunResult {
-        simulated: node, ..
+        simulated: node,
+        transaction,
     }) = node
     else {
         panic!("expected a node DryRun result");
@@ -4902,6 +4923,17 @@ async fn dry_run_on_both_backends(
     assert_eq!(
         node_success, local_success,
         "node and local dry runs disagree on execution success"
+    );
+    // The node's `--json` dry run assembles its response through
+    // `simulated_to_dry_run_response` (gas-filled input and digest), a path the
+    // local backend does not exercise. Run it here and confirm it reports the
+    // same input gas budget as the local response.
+    let node_response =
+        iota::executed_transaction_response::simulated_to_dry_run_response(&node, &transaction)?;
+    assert_eq!(
+        node_response.input.gas_data().budget,
+        local.input.gas_data().budget,
+        "node and local dry runs must report the same input gas budget"
     );
     Ok(local)
 }
@@ -5365,6 +5397,17 @@ async fn dev_inspect_on_both_backends(
     assert_eq!(
         node_success, local_success,
         "node and local dev inspects disagree on execution success"
+    );
+    // The node's `--json` dev inspect assembles its results through
+    // `simulated_to_dev_inspect_results`, a path the local backend does not
+    // exercise. Run it here (a missing read-mask field would fail the
+    // conversion) and confirm it agrees on the execution status.
+    let node_results =
+        iota::executed_transaction_response::simulated_to_dev_inspect_results(&node)?;
+    assert_eq!(
+        *node_results.effects.status(),
+        *local.effects.status(),
+        "node and local dev inspects must agree on status in the --json shape"
     );
     Ok(local)
 }
