@@ -17,4 +17,4 @@ fi
 
 REPO_ROOT=$(git rev-parse --show-toplevel)
 
-docker build --build-arg DIESEL_VERSION=${DIESEL_VERSION} -t postgres-rust-diesel:${DIESEL_VERSION} ${REPO_ROOT}/scripts/indexer-schema
+docker build --build-arg DIESEL_VERSION=${DIESEL_VERSION} -t postgres-diesel:${DIESEL_VERSION} ${REPO_ROOT}/scripts/indexer-schema

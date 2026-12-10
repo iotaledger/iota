@@ -32,7 +32,7 @@ DIESEL_VERSION="v${DIESEL_VERSION}"
 # Set up the Docker container with PostgreSQL and Diesel CLI
 POSTGRES_USER=postgres
 POSTGRES_PASSWORD=postgrespw
-CONTAINER_NAME=postgres-rust-diesel
+CONTAINER_NAME=postgres-diesel
 IMAGE_NAME="${CONTAINER_NAME}:${DIESEL_VERSION}"
 
 # Ensure the required image is built
