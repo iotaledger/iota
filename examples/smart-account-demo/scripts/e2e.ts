@@ -13,7 +13,7 @@ import { readFileSync } from 'node:fs';
 
 import { toHex } from '@iota/bcs';
 import { IotaClient } from '@iota/iota-sdk/client';
-import { requestIotaFromFaucet } from '@iota/iota-sdk/faucet';
+import { getFaucetWebsiteUrl, requestIotaFromFaucet } from '@iota/iota-sdk/faucet';
 import { Ed25519Keypair } from '@iota/iota-sdk/keypairs/ed25519';
 import type { Transaction } from '@iota/iota-sdk/transactions';
 
@@ -31,6 +31,7 @@ import {
     rotatePublicKeyTransaction,
     rotateToBuiltinTransaction,
     rotateToPasswordTransaction,
+    setAccountGasBudget,
     transferTransaction,
 } from '../src/lib/transactions.js';
 
@@ -44,6 +45,7 @@ const compiled = JSON.parse(
 );
 const RECIPIENT = `0x${'ab'.repeat(32)}`;
 const AMOUNT = 100_000_000n;
+const PASSWORD = toHex(crypto.getRandomValues(new Uint8Array(16)));
 
 const step = (title: string) => console.log(`\n== ${title}`);
 const iota = (nanos: bigint) => `${Number(nanos) / 1e9} IOTA`;
@@ -51,6 +53,9 @@ const gasLine = (gas: GasPaid) =>
     `computation ${iota(gas.computation)}, storage ${iota(gas.storage)}, rebate ${iota(gas.storageRebate)}, net ${iota(gas.net)}`;
 
 async function send(tx: Transaction, authentication: Authentication) {
+    if (authentication.kind !== 'plain') {
+        await setAccountGasBudget(client, tx);
+    }
     const bytes = await tx.build({ client });
     const executed = await executeSigned(
         client,
@@ -78,7 +83,7 @@ async function accountsOf(keypair: Ed25519Keypair) {
         'JSON-RPC': (await lookupJsonRpc(network, SCHEME_FLAG.ed25519, raw)).accounts,
         gRPC: (
             await listSmartAccountsByKey({
-                grpcUrl: network.grpcUrl,
+                network: network.name,
                 scheme: SCHEME_FLAG.ed25519,
                 rawBytesHex: toHex(raw),
             })
@@ -111,7 +116,7 @@ console.log(`   address ${address}`);
 if (network.faucet.kind === 'api') {
     await requestIotaFromFaucet({ host: network.faucet.url, recipient: address });
 } else {
-    console.log(`   fund it at ${network.faucet.url}/?address=${address} — waiting…`);
+    console.log(`   fund it at ${getFaucetWebsiteUrl(network.faucet.url, address)} — waiting…`);
     while (BigInt((await client.getBalance({ owner: address })).totalBalance) === 0n) {
         await new Promise((resolve) => setTimeout(resolve, 3000));
     }
@@ -213,7 +218,7 @@ const published = await send(publishTransaction(address, compiled), {
 });
 const deployment = deploymentOf(published.response);
 console.log(`   published ${deployment.packageId}: ${gasLine(published.gas)}`);
-await send(rotateToPasswordTransaction(address, deployment, 'hello world'), {
+await send(rotateToPasswordTransaction(address, deployment, PASSWORD), {
     kind: 'builtin',
     keypair: key2,
     account: address,
@@ -223,12 +228,12 @@ assert.ok(state.kind === 'smartAccount' && !state.builtin && !state.publicKey);
 assert.equal(state.authenticator.package, deployment.packageId);
 const withPassword = await send(transferTransaction(address, RECIPIENT, AMOUNT), {
     kind: 'password',
-    password: 'hello world',
+    password: PASSWORD,
     account: address,
 });
 console.log(`   transfer with the password: ${gasLine(withPassword.gas)}`);
 console.log(
-    `   a wrong password is refused: ${await refused(transferTransaction(address, RECIPIENT, AMOUNT), { kind: 'password', password: 'hello', account: address })}`,
+    `   a wrong password is refused: ${await refused(transferTransaction(address, RECIPIENT, AMOUNT), { kind: 'password', password: `${PASSWORD}x`, account: address })}`,
 );
 console.log(
     `   the key is refused: ${await refused(transferTransaction(address, RECIPIENT, AMOUNT), { kind: 'builtin', keypair: key2, account: address })}`,
@@ -236,7 +241,7 @@ console.log(
 
 step('Switch back to the built-in authenticator, with the first key');
 const back = await rotateToBuiltinTransaction(client, address, key, deployment);
-await send(back.tx, { kind: 'password', password: 'hello world', account: address });
+await send(back.tx, { kind: 'password', password: PASSWORD, account: address });
 state = await readAccount(client, address);
 assert.ok(state.kind === 'smartAccount' && state.builtin);
 await send(transferTransaction(address, RECIPIENT, AMOUNT), {

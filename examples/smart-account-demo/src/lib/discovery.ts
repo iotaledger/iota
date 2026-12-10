@@ -22,6 +22,11 @@ export interface Lookup {
     response: string;
     /** The IDs of the accounts found. An account's ID is its address. */
     accounts: string[];
+    /**
+     * Accounts the API returned that no longer hold the key, once checked against the
+     * accounts themselves.
+     */
+    stale?: string[];
 }
 
 async function postJson(url: string, body: unknown): Promise<unknown> {
@@ -74,25 +79,26 @@ export async function lookupGraphql(
     scheme: number,
     rawPublicKey: Uint8Array,
 ): Promise<Lookup> {
-    const query = `{
-  smartAccounts(first: 50, filter: { keyId: "${keyId(scheme, rawPublicKey)}" }) {
+    const query = `query ($keyId: String!) {
+  smartAccounts(first: 50, filter: { keyId: $keyId }) {
     nodes {
       address
       version
     }
   }
 }`;
-    const response = (await postJson(network.graphqlUrl, { query })) as {
+    const variables = { keyId: keyId(scheme, rawPublicKey) };
+    const response = (await postJson(network.graphqlUrl, { query, variables })) as {
         data?: { smartAccounts: { nodes: { address: string }[] } };
         errors?: { message: string }[];
     };
-    if (!response.data) {
+    if (!response.data || response.errors?.length) {
         throw new Error(response.errors?.[0]?.message ?? 'the GraphQL lookup failed');
     }
     return {
         api: 'GraphQL',
         endpoint: network.graphqlUrl,
-        request: query,
+        request: `${query}\n\nvariables: ${pretty(variables)}`,
         response: pretty(response),
         accounts: response.data.smartAccounts.nodes.map((node) => node.address),
     };
@@ -110,7 +116,7 @@ export async function lookupGrpc(
 ): Promise<Lookup> {
     const rawBytesHex = toHex(rawPublicKey);
     const response = (await postJson(GRPC_RELAY_PATH, {
-        grpcUrl: network.grpcUrl,
+        network: network.name,
         scheme,
         rawBytesHex,
     })) as { accounts?: { objectId: string; version: string }[]; error?: string };

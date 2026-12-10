@@ -28,7 +28,7 @@ To run against a local network instead, start one and open `http://localhost:519
 iota-localnet start --force-regenesis --with-faucet
 ```
 
-A local network started this way has no GraphQL service, so that one lookup in stage 04 shows as unreachable there.
+A local network started this way has no GraphQL service, so that one lookup in stage 04 shows as unreachable there. No block explorer shows a local network, so the page shows transaction digests and object IDs without links there.
 
 The wallet's keys and its log are kept in the browser's `localStorage`. They are test keys: do not send anything of value to this wallet.
 
@@ -52,16 +52,17 @@ The demo uses `@iota/iota-sdk` 1.17 from npm. That version signs with a `MoveAut
 - the key proof text and the transaction nonce, in `encoding.ts`;
 - the lookups by public key, as plain requests in `discovery.ts`.
 
-Two details are easy to get wrong:
+Three details are easy to get wrong:
 
 - **A key proof names the transaction's gas coin.** The nonce in the proof is a hash of the first gas coin's reference, so the wallet picks the gas coin before the key signs. The SDK sets a gas budget by simulating without gas coins, which gives another nonce and makes the proof fail, so `transactions.ts` simulates with the real coin instead.
-- **gRPC needs a relay.** A node serves native gRPC, which a web page cannot call. [`server/grpc-relay.ts`](server/grpc-relay.ts) adds a route to the Vite dev server that makes the call. The demo therefore needs `pnpm dev`; a static build has no gRPC lookup. The `.proto` files in [`proto`](proto) are copied from the `iota-sdk-grpc-types` crate, version 1.1.0.
+- **A simulation runs no authenticator.** The SDK's gas budget for a transaction sent by the account leaves out the gas of authentication, so `transactions.ts` adds the protocol parameter `max_auth_gas`, the most that authentication may use, to every budget of the account.
+- **gRPC needs a relay.** A node serves native gRPC, which a web page cannot call. [`server/grpc-relay.ts`](server/grpc-relay.ts) adds a route to the Vite dev server that makes the call. The page names a network of [`config.ts`](src/lib/config.ts), not an endpoint, so the relay calls only those nodes. The demo therefore needs `pnpm dev`; a static build has no gRPC lookup. The `.proto` files in [`proto`](proto) are copied from the `iota-sdk-grpc-types` crate, version 1.1.0.
 
 ## The password authenticator
 
 [`password_authenticator.move`](move/password_authenticator/sources/password_authenticator.move) stores the hash of a password on the account and accepts a transaction that carries the password.
 
-It is a hello-world example and does not protect an account: the password is an argument of the transaction, so everyone who sees one transaction can send the next one.
+It is a hello-world example and does not protect an account: the password is an argument of the transaction, so everyone who sees one transaction can send the next one. The demo suggests a random password for each wallet, so that no two demo accounts share one. `remove_password_hash` refuses to remove the hash while the account still uses the authenticator, so the switch back to a key removes it after the switch.
 
 The compiled package is checked in at `src/lib/generated/password_authenticator.json`, and the demo publishes it from the wallet in stage 06. To compile it again after a change, with an `iota` CLI of the network's version:
 

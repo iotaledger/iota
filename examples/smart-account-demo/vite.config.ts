@@ -8,5 +8,6 @@ import { grpcRelay } from './server/grpc-relay.js';
 
 export default defineConfig({
     plugins: [react(), grpcRelay()],
-    server: { port: 5199 },
+    // The README names this port, so the server fails rather than move to another one.
+    server: { port: 5199, strictPort: true },
 });

@@ -13,7 +13,8 @@ export interface Network {
      * network has a faucet API the demo calls.
      */
     faucet: { kind: 'website'; url: string } | { kind: 'api'; url: string };
-    explorerUrl: string;
+    /** The block explorer, or `null` if none shows this network. */
+    explorerUrl: string | null;
 }
 
 export const DEVNET: Network = {
@@ -32,7 +33,7 @@ export const LOCALNET: Network = {
     graphqlUrl: 'http://127.0.0.1:9125',
     grpcUrl: 'http://127.0.0.1:50051',
     faucet: { kind: 'api', url: 'http://127.0.0.1:9123' },
-    explorerUrl: 'https://explorer.iota.org',
+    explorerUrl: null,
 };
 
 export const NETWORKS: Record<string, Network> = { devnet: DEVNET, localnet: LOCALNET };
@@ -46,6 +47,11 @@ export const GRPC_RELAY_PATH = '/relay/grpc/list-smart-accounts-by-key';
 
 export const NANOS_PER_IOTA = 1_000_000_000n;
 
-export function explorerLink(network: Network, kind: 'txblock' | 'object' | 'address', id: string) {
-    return `${network.explorerUrl}/${kind}/${id}?network=${network.name}`;
+/** The explorer page of `id`, or `null` if no explorer shows the network. */
+export function explorerLink(
+    network: Network,
+    kind: 'txblock' | 'object' | 'address',
+    id: string,
+): string | null {
+    return network.explorerUrl && `${network.explorerUrl}/${kind}/${id}?network=${network.name}`;
 }

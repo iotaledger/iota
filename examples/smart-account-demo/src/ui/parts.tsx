@@ -51,8 +51,12 @@ export function ExplorerLink({
     children: ReactNode;
 }) {
     const { session } = useDemo();
+    const href = explorerLink(session.network, kind, id);
+    if (!href) {
+        return <>{children}</>;
+    }
     return (
-        <a href={explorerLink(session.network, kind, id)} target="_blank" rel="noreferrer">
+        <a href={href} target="_blank" rel="noreferrer">
             {children}
         </a>
     );

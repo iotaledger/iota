@@ -25,6 +25,7 @@ import type { CompiledPackage, Deployment } from './transactions.js';
 import {
     deploymentOf,
     publishTransaction,
+    setAccountGasBudget,
     rotatePublicKeyTransaction,
     rotateToBuiltinTransaction,
     rotateToPasswordTransaction,
@@ -98,6 +99,8 @@ export class Session {
     private keypairs: Ed25519Keypair[];
     private stored: Stored;
     private chainId: string | undefined;
+    /** The action running now. Actions run one at a time, since they share the gas coins. */
+    private running: Promise<unknown> = Promise.resolve();
 
     constructor(
         readonly network: Network,
@@ -235,6 +238,13 @@ export class Session {
         return { objectId: coin.coinObjectId, version: coin.version, digest: coin.digest };
     }
 
+    /** Runs `action` once the action running now, if any, has ended. */
+    private exclusive<T>(action: () => Promise<T>): Promise<T> {
+        const result = this.running.then(action, action);
+        this.running = result.catch(() => undefined);
+        return result;
+    }
+
     private async run(
         action: Action,
         title: string,
@@ -242,6 +252,9 @@ export class Session {
         authentication: Authentication,
         extra: Partial<LogEntry> = {},
     ): Promise<ExecutedTransaction> {
+        if (!(transaction instanceof Uint8Array) && authentication.kind !== 'plain') {
+            await setAccountGasBudget(this.client, transaction);
+        }
         const bytes =
             transaction instanceof Uint8Array
                 ? transaction
@@ -279,20 +292,31 @@ export class Session {
 
     /** Asks the faucet API of a local network for funds. */
     async requestFunds() {
-        if (this.network.faucet.kind !== 'api') {
+        const faucet = this.network.faucet;
+        if (faucet.kind !== 'api') {
             throw new Error('this network has no faucet API');
         }
-        await requestIotaFromFaucet({ host: this.network.faucet.url, recipient: this.address });
+        await this.exclusive(() =>
+            requestIotaFromFaucet({ host: faucet.url, recipient: this.address }),
+        );
     }
 
     /**
      * Sends `amount` nanos to `recipient`. `authentication` overrides the way the account
      * authenticates, to show what the node refuses.
      */
-    async send(
+    send(
         recipient: string,
         amount: bigint,
         options: { authentication?: Authentication; password?: string } = {},
+    ) {
+        return this.exclusive(() => this.sendNow(recipient, amount, options));
+    }
+
+    private async sendNow(
+        recipient: string,
+        amount: bigint,
+        options: { authentication?: Authentication; password?: string },
     ) {
         const authentication =
             options.authentication ?? (await this.currentAuthentication(options.password));
@@ -306,12 +330,17 @@ export class Session {
     /** What the claim transaction of this wallet holds, before it is sent. */
     async claimPreview(): Promise<{ budget: ClaimGasBudget; gasPrice: bigint }> {
         const gasPrice = await this.client.getReferenceGasPrice();
-        const budget = await claimGasBudget(this.client, gasPrice, 32);
+        const keyLength = this.keypairs[0].getPublicKey().toRawBytes().length;
+        const budget = await claimGasBudget(this.client, gasPrice, keyLength);
         return { budget, gasPrice };
     }
 
     /** Claims the wallet's address: turns it into a `SmartAccount`. */
-    async claim() {
+    claim() {
+        return this.exclusive(() => this.claimNow());
+    }
+
+    private async claimNow() {
         const keypair = this.keypairs[0];
         const raw = keypair.getPublicKey().toRawBytes();
         const { budget, gasPrice } = await this.claimPreview();
@@ -340,7 +369,11 @@ export class Session {
     }
 
     /** Replaces the account's key with a new one, which the wallet generates and keeps. */
-    async rotateKey() {
+    rotateKey() {
+        return this.exclusive(() => this.rotateKeyNow());
+    }
+
+    private async rotateKeyNow() {
         const authentication = await this.currentAuthentication();
         const next = new Ed25519Keypair();
         // Kept before the transaction is sent, so the key is not lost if the page closes.
@@ -353,15 +386,28 @@ export class Session {
                 keyProof: proof.message,
             });
         } catch (error) {
-            this.keypairs.pop();
-            this.stored.secrets.pop();
-            this.save();
+            // The transaction may have been executed even if waiting for its result failed:
+            // forget the key only if the account does not hold it.
+            const account = await readAccount(this.client, this.address).catch(() => null);
+            const attached =
+                account?.kind === 'smartAccount' && account.publicKey
+                    ? toHex(account.publicKey.rawBytes)
+                    : null;
+            if (account && attached !== toHex(next.getPublicKey().toRawBytes())) {
+                this.keypairs.pop();
+                this.stored.secrets.pop();
+                this.save();
+            }
             throw error;
         }
     }
 
     /** Publishes the password authenticator package from this account. */
-    async publishAuthenticator() {
+    publishAuthenticator() {
+        return this.exclusive(() => this.publishAuthenticatorNow());
+    }
+
+    private async publishAuthenticatorNow() {
         const authentication = await this.currentAuthentication();
         const tx = publishTransaction(this.address, this.compiled);
         tx.setGasPayment([await this.gasCoin()]);
@@ -373,7 +419,11 @@ export class Session {
     }
 
     /** Switches the account from the built-in authenticator to the password authenticator. */
-    async switchToPassword(password: string) {
+    switchToPassword(password: string) {
+        return this.exclusive(() => this.switchToPasswordNow(password));
+    }
+
+    private async switchToPasswordNow(password: string) {
         const deployment = await this.deployment();
         if (!deployment) {
             throw new Error('publish the password authenticator first');
@@ -388,7 +438,11 @@ export class Session {
     }
 
     /** Switches the account back to the built-in authenticator, with the wallet's latest key. */
-    async switchToKey(password?: string) {
+    switchToKey(password?: string) {
+        return this.exclusive(() => this.switchToKeyNow(password));
+    }
+
+    private async switchToKeyNow(password?: string) {
         const deployment = await this.deployment();
         if (!deployment) {
             throw new Error('the password authenticator is not published on this network');
@@ -409,16 +463,31 @@ export class Session {
         return executed;
     }
 
-    /** Asks one API for the accounts the key at `keyIndex` is attached to. */
+    /**
+     * Asks one API for the accounts the key at `keyIndex` is attached to, and keeps only those
+     * that hold the key now: an index follows the chain, so it can lag a key change.
+     */
     async lookup(api: Lookup['api'], keyIndex: number): Promise<Lookup> {
         const raw = this.keypairs[keyIndex].getPublicKey().toRawBytes();
-        switch (api) {
-            case 'JSON-RPC':
-                return lookupJsonRpc(this.network, SCHEME_FLAG.ed25519, raw);
-            case 'GraphQL':
-                return lookupGraphql(this.network, SCHEME_FLAG.ed25519, raw);
-            case 'gRPC':
-                return lookupGrpc(this.network, SCHEME_FLAG.ed25519, raw);
-        }
+        const lookup = await (api === 'JSON-RPC'
+            ? lookupJsonRpc(this.network, SCHEME_FLAG.ed25519, raw)
+            : api === 'GraphQL'
+              ? lookupGraphql(this.network, SCHEME_FLAG.ed25519, raw)
+              : lookupGrpc(this.network, SCHEME_FLAG.ed25519, raw));
+        const holdsKey = await Promise.all(
+            lookup.accounts.map(async (id) => {
+                const account = await readAccount(this.client, id);
+                return (
+                    account.kind === 'smartAccount' &&
+                    account.publicKey?.scheme === SCHEME_FLAG.ed25519 &&
+                    toHex(account.publicKey.rawBytes) === toHex(raw)
+                );
+            }),
+        );
+        return {
+            ...lookup,
+            accounts: lookup.accounts.filter((_, index) => holdsKey[index]),
+            stale: lookup.accounts.filter((_, index) => !holdsKey[index]),
+        };
     }
 }
