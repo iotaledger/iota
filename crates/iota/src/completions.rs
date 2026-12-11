@@ -61,7 +61,11 @@ impl GenerateCompletionsCommand {
             std::fs::create_dir(out_dir).ok();
         }
 
-        fn gen(shell: GenShell, out_dir: &Option<String>, cli: &mut Command) -> anyhow::Result<()> {
+        fn r#gen(
+            shell: GenShell,
+            out_dir: &Option<String>,
+            cli: &mut Command,
+        ) -> anyhow::Result<()> {
             match out_dir {
                 Some(out_dir) => {
                     generate_to(shell, cli, env!("CARGO_PKG_NAME"), out_dir)?;
@@ -74,10 +78,10 @@ impl GenerateCompletionsCommand {
         }
 
         if let Some(shell) = shell {
-            gen(shell, &out_dir, &mut cli)?;
+            r#gen(shell, &out_dir, &mut cli)?;
         } else {
             for shell in GenShell::iter() {
-                gen(shell, &out_dir, &mut cli)?;
+                r#gen(shell, &out_dir, &mut cli)?;
             }
         }
 
