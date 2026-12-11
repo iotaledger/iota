@@ -6667,8 +6667,8 @@ mod tests {
 
     /// A user that a forwarder names is charged as the user: a breach blocks
     /// the user, with its block line as for any client, and leaves the
-    /// forwarder and its other users served. The own requests of the forwarder
-    /// have no client, so a count limit charges nobody for them.
+    /// forwarder and its other users served. A listed forwarder is the client
+    /// of its own requests, and a count limit does not charge it for them.
     #[tokio::test]
     async fn a_count_limit_charges_a_user_that_a_forwarder_names_as_the_user() {
         for limit in CountLimit::ALL {
