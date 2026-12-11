@@ -50,7 +50,10 @@ use iota_types::{
     quorum_driver_types::{
         ExecuteTransactionRequestV1, ExecuteTransactionResponseV1, QuorumDriverError,
     },
-    storage::{ObjectKey, error::Result as StorageResult},
+    storage::{
+        ObjectKey, error::Result as StorageResult, get_transaction_input_objects,
+        get_transaction_output_objects,
+    },
     traffic_control::ClientIdSource,
     transaction::VerifiedTransaction,
     transaction_executor::{SimulateTransactionResult, TransactionExecutor, VmChecks},
@@ -449,6 +452,10 @@ pub struct MockGrpcStateReader {
 
     // -- Pruning --
     pub lowest_available_checkpoint: u64,
+    /// The objects of `checkpoint_transactions` are pruned: a read that asks
+    /// for them looks them up in `object_versions` and `objects`, and fails
+    /// on the first one missing.
+    pub checkpoint_objects_pruned: bool,
 
     // -- Page snapshots --
     /// The snapshot that every page iterator reports reading from.
@@ -649,12 +656,24 @@ impl iota_types::storage::ReadStore for MockGrpcStateReader {
     fn stream_checkpoint_transactions(
         &self,
         _checkpoint_contents: CheckpointContents,
+        include_input_objects: bool,
+        include_output_objects: bool,
     ) -> std::pin::Pin<
         Box<dyn futures::Stream<Item = anyhow::Result<CheckpointTransaction>> + Send + '_>,
     > {
         let transactions = self.checkpoint_transactions.clone();
         Box::pin(async_stream::stream! {
-            for tx in transactions {
+            for mut tx in transactions {
+                if !include_input_objects {
+                    tx.input_objects.clear();
+                } else if self.checkpoint_objects_pruned {
+                    tx.input_objects = get_transaction_input_objects(self, &tx.effects)?;
+                }
+                if !include_output_objects {
+                    tx.output_objects.clear();
+                } else if self.checkpoint_objects_pruned {
+                    tx.output_objects = get_transaction_output_objects(self, &tx.effects)?;
+                }
                 yield Ok(tx);
             }
         })

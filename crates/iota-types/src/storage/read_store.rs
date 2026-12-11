@@ -399,14 +399,27 @@ pub trait ReadStore: ObjectStore {
         Ok(result)
     }
 
+    /// Returns the transaction with the input objects if
+    /// `include_input_objects` and the output objects if
+    /// `include_output_objects`; an object list not asked for is empty and is
+    /// not read. Fails with a storage error of kind `Missing` if an object
+    /// asked for is not in the store.
     fn get_checkpoint_transaction(
         &self,
         tx_with_events_and_effects: TransactionWithEffectsAndEvents,
+        include_input_objects: bool,
+        include_output_objects: bool,
     ) -> anyhow::Result<CheckpointTransaction> {
-        let input_objects =
-            get_transaction_input_objects(&self, &tx_with_events_and_effects.effects)?;
-        let output_objects =
-            get_transaction_output_objects(&self, &tx_with_events_and_effects.effects)?;
+        let input_objects = if include_input_objects {
+            get_transaction_input_objects(&self, &tx_with_events_and_effects.effects)?
+        } else {
+            Vec::new()
+        };
+        let output_objects = if include_output_objects {
+            get_transaction_output_objects(&self, &tx_with_events_and_effects.effects)?
+        } else {
+            Vec::new()
+        };
 
         let full_transaction = CheckpointTransaction {
             transaction: (*tx_with_events_and_effects.transaction).clone().into(),
@@ -420,11 +433,13 @@ pub trait ReadStore: ObjectStore {
     }
 
     /// Stream checkpoint transactions individually to avoid large memory
-    /// footprint. Returns a stream of individual CheckpointTransaction items
-    /// along with metadata
+    /// footprint. Each transaction carries the objects asked for, as in
+    /// [`Self::get_checkpoint_transaction`].
     fn stream_checkpoint_transactions(
         &self,
         checkpoint_contents: CheckpointContents,
+        include_input_objects: bool,
+        include_output_objects: bool,
     ) -> std::pin::Pin<
         Box<dyn futures::Stream<Item = anyhow::Result<CheckpointTransaction>> + Send + '_>,
     >
@@ -441,7 +456,11 @@ pub trait ReadStore: ObjectStore {
                 .try_multi_get_transactions_with_events_and_effects(transaction_digests)?;
 
             for tx_with_events_and_effects in txs_with_events_and_effects {
-                yield self.get_checkpoint_transaction(tx_with_events_and_effects);
+                yield self.get_checkpoint_transaction(
+                    tx_with_events_and_effects,
+                    include_input_objects,
+                    include_output_objects,
+                );
             }
         })
     }
@@ -463,7 +482,11 @@ pub trait ReadStore: ObjectStore {
 
         let mut transactions = Vec::with_capacity(txs_with_events_and_effects.len());
         for tx_with_events_and_effects in txs_with_events_and_effects {
-            transactions.push(self.get_checkpoint_transaction(tx_with_events_and_effects)?);
+            transactions.push(self.get_checkpoint_transaction(
+                tx_with_events_and_effects,
+                true,
+                true,
+            )?);
         }
 
         let checkpoint_data = CheckpointData {
@@ -1033,3 +1056,31 @@ pub struct PackageVersionInfo {
 
 pub type PackageVersionIteratorItem =
     Result<(PackageVersionKey, PackageVersionInfo), TypedStoreError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        effects::TestEffectsBuilder, storage::shared_in_memory_store::SharedInMemoryStore,
+        utils::create_fake_transaction,
+    };
+
+    #[test]
+    fn checkpoint_transaction_without_objects_reads_no_object() {
+        let transaction = create_fake_transaction();
+        let effects = TestEffectsBuilder::new(transaction.data()).build();
+        let transaction = TransactionWithEffectsAndEvents {
+            transaction: Arc::new(VerifiedTransaction::new_unchecked(transaction)),
+            effects,
+            events: None,
+        };
+
+        // `SharedInMemoryStore` panics on any object read.
+        let transaction = SharedInMemoryStore::default()
+            .get_checkpoint_transaction(transaction, false, false)
+            .unwrap();
+
+        assert!(transaction.input_objects.is_empty());
+        assert!(transaction.output_objects.is_empty());
+    }
+}

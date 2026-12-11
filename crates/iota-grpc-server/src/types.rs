@@ -237,6 +237,18 @@ pub(crate) struct CheckpointMasksAndFilters {
     pub(crate) event_filter: Option<EventFilter>,
 }
 
+impl CheckpointMasksAndFilters {
+    /// Which data the transactions mask needs from each transaction.
+    fn transaction_read_needs(&self) -> ReadNeeds {
+        let fields = self
+            .transactions_mask
+            .as_ref()
+            .map(TransactionReadFields::from_mask)
+            .unwrap_or_default();
+        ReadNeeds::new(&fields)
+    }
+}
+
 // Iterator item types for state reader methods.
 //
 // These mirror the `iota_types::storage` item types but use `anyhow::Result`
@@ -416,7 +428,12 @@ impl GrpcReader {
         match checkpoint_summary_and_contents(&*state_reader, sequence_number) {
             Ok(Some((checkpoint_summary, checkpoint_contents))) => {
                 Box::pin(async_stream::stream! {
-                    let transaction_stream = state_reader.stream_checkpoint_transactions(checkpoint_contents.clone());
+                    let needs = masks_and_filters.transaction_read_needs();
+                    let transaction_stream = state_reader.stream_checkpoint_transactions(
+                        checkpoint_contents.clone(),
+                        needs.input_objects,
+                        needs.output_objects,
+                    );
                     let mut checkpoint_stream = Box::pin(Self::create_checkpoint_messages_stream(
                         checkpoint_summary,
                         checkpoint_contents,
@@ -610,7 +627,7 @@ impl GrpcReader {
                             }
                         }
                         Err(e) => {
-                            yield Err(Status::internal(format!("transaction stream error: {e}")));
+                            yield Err(transaction_stream_status(&e));
                             return;
                         }
                     }
@@ -1105,7 +1122,8 @@ impl GrpcReader {
 
                             // Pass 1: lightweight filter check when filter_checkpoints is enabled
                             if filter_checkpoints {
-                                let scan_stream = state_reader_inner.stream_checkpoint_transactions(checkpoint_contents.clone());
+                                // The filters read only the transaction, effects and events.
+                                let scan_stream = state_reader_inner.stream_checkpoint_transactions(checkpoint_contents.clone(), false, false);
                                 match Self::match_checkpoint_filter_or_report_progress(
                                     scan_stream,
                                     masks_and_filters.transaction_filter.as_ref(),
@@ -1127,7 +1145,12 @@ impl GrpcReader {
                             }
 
                             // Pass 2 (or normal mode): full processing
-                            let transaction_stream = state_reader_inner.stream_checkpoint_transactions(checkpoint_contents.clone());
+                            let needs = masks_and_filters.transaction_read_needs();
+                            let transaction_stream = state_reader_inner.stream_checkpoint_transactions(
+                                checkpoint_contents.clone(),
+                                needs.input_objects,
+                                needs.output_objects,
+                            );
                             let mut stream = Box::pin(Self::create_checkpoint_messages_stream(
                                 checkpoint_summary,
                                 checkpoint_contents,
@@ -1998,6 +2021,29 @@ fn object_unavailable(key: &ObjectReference, store_read: bool) -> RpcError {
     )
 }
 
+/// The status of a checkpoint transaction stream that failed:
+/// `FAILED_PRECONDITION` if an object the read mask needs is missing,
+/// otherwise `INTERNAL`.
+fn transaction_stream_status(error: &anyhow::Error) -> Status {
+    // Only the object reads fail with a storage error of kind `Missing`; a
+    // missing transaction, effects or events is a plain error.
+    let missing_object = error
+        .downcast_ref::<iota_types::storage::error::Error>()
+        .filter(|error| error.kind() == Kind::Missing);
+    match missing_object {
+        Some(missing) => {
+            let detail = std::error::Error::source(missing)
+                .map_or_else(|| missing.to_string(), ToString::to_string);
+            Status::failed_precondition(format!(
+                "transaction stream error: {detail}; objects required by the requested fields \
+                 are unavailable {}narrow the read_mask",
+                unavailable_reason(false)
+            ))
+        }
+        None => Status::internal(format!("transaction stream error: {error}")),
+    }
+}
+
 fn verify_object(
     reference: &ObjectReference,
     object: &Object,
@@ -2201,8 +2247,8 @@ impl Merge<CheckpointTransactionWithContext>
             self.timestamp = source.checkpoint_timestamp_ms.map(timestamp_ms_to_proto);
         }
 
-        // Derive balance changes if requested. Checkpoint transactions always
-        // carry effects and input/output objects, so no extra fetches needed.
+        // Derive balance changes if requested. A mask with a derived change
+        // field makes the read include the input and output objects.
         if mask.subtree(Self::BALANCE_CHANGES_FIELD.name).is_some() {
             self.balance_changes = Some(
                 iota_grpc_types::v1::transaction::BalanceChanges::default().with_balance_changes(
