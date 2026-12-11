@@ -187,7 +187,7 @@ impl BlockManager {
         source: DataSource,
     ) -> (Vec<VerifiedBlockHeader>, BTreeSet<BlockRef>) {
         let _s = monitored_scope("BlockManager::try_accept_blocks");
-        let blocks = self.drop_over_slot_cap(blocks, source, |b| b.reference());
+        let blocks = self.drop_over_slot_cap_or_excluded(blocks, source, |b| b.reference());
 
         let block_headers: Vec<_> = blocks
             .iter()
@@ -229,7 +229,8 @@ impl BlockManager {
         source: DataSource,
     ) -> (Vec<VerifiedBlockHeader>, BTreeSet<BlockRef>) {
         let _s = monitored_scope("BlockManager::try_accept_block_headers");
-        let block_headers = self.drop_over_slot_cap(block_headers, source, |h| h.reference());
+        let block_headers =
+            self.drop_over_slot_cap_or_excluded(block_headers, source, |h| h.reference());
 
         // Headers are added through synchronizer, commit syncer and cordial
         // dissemination.
@@ -517,14 +518,15 @@ impl BlockManager {
     }
 
     /// Drops items whose slot already holds a header with a different digest,
-    /// be it accepted, suspended, or earlier in this batch. Only
-    /// peer-controlled sources are filtered, the rest pass through unchanged.
+    /// be it accepted, suspended, or earlier in this batch, and items of an
+    /// authority excluded for equivocating. Only peer-controlled sources are
+    /// filtered, the rest pass through unchanged.
     ///
-    /// A drop means two headers of one slot passed signature verification, so
-    /// the slot is flagged as an equivocation by its author.
+    /// A slot-cap drop means two headers of one slot passed signature
+    /// verification, so the slot is flagged as an equivocation by its author.
     /// Check the cap before the GC sweep so headers it releases still occupy
     /// their slots.
-    fn drop_over_slot_cap<T>(
+    fn drop_over_slot_cap_or_excluded<T>(
         &self,
         items: Vec<T>,
         source: DataSource,
@@ -543,6 +545,22 @@ impl BlockManager {
             .into_iter()
             .filter(|item| {
                 let block_ref = ref_of(item);
+                // Our blocks leave such an authority out of their ancestors
+                // unless the other parent-round blocks fall short of a quorum,
+                // so its headers are needed only as another block's ancestors,
+                // and are then fetched by digest.
+                if misbehavior_store.is_excluded_for_equivocating(block_ref.author) {
+                    self.context
+                        .metrics
+                        .node_metrics
+                        .dropped_excluded_for_equivocating_headers_total
+                        .with_label_values(&[
+                            self.context.authority_hostname(block_ref.author),
+                            source.as_str(),
+                        ])
+                        .inc();
+                    return false;
+                }
                 let slot = (block_ref.round, block_ref.author);
                 let admit = match admitted_by_slot.get(&slot) {
                     Some(admitted_digest) => *admitted_digest == block_ref.digest,
@@ -1719,6 +1737,59 @@ mod tests {
                 .suspended_blocks_refs()
                 .contains(&equivocation.reference()),
             "gap-fill extras must be subject to the slot cap"
+        );
+    }
+
+    /// Headers of an authority excluded for equivocating are dropped unless
+    /// requested by digest; a requested one waits for its missing ancestor.
+    #[tokio::test]
+    async fn drops_unrequested_headers_of_authority_excluded_for_equivocating() {
+        use gc_eviction_helpers::*;
+
+        let (context, _) = Context::new_for_test(4);
+        let context = Arc::new(context);
+        let store = Arc::new(MemStore::new());
+        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
+        let misbehavior_store = dag_state.read().misbehavior_store().clone();
+        let mut block_manager = BlockManager::new(context.clone(), dag_state);
+        let author = AuthorityIndex::new_for_test(1);
+        for round in 1..=3 {
+            misbehavior_store.record_equivocating_slot(author, round, Round::MAX);
+        }
+        assert!(misbehavior_store.is_excluded_for_equivocating(author));
+
+        let missing_ancestor = block_ref(30, 0);
+        let author_header = header(50, 1, vec![missing_ancestor]);
+        for source in [
+            DataSource::BlockStreaming,
+            DataSource::BlockBundleStream,
+            DataSource::HeaderSynchronizerAdditional,
+        ] {
+            let (_, missing) =
+                block_manager.try_accept_block_headers(vec![author_header.clone()], source);
+            assert!(
+                missing.is_empty(),
+                "a dropped header's ancestors are not fetched"
+            );
+            assert!(block_manager.is_empty());
+            let drops = context
+                .metrics
+                .node_metrics
+                .dropped_excluded_for_equivocating_headers_total
+                .with_label_values(&[context.authority_hostname(author), source.as_str()])
+                .get();
+            assert_eq!(drops, 1);
+        }
+
+        let (_, missing) = block_manager.try_accept_block_headers(
+            vec![author_header.clone()],
+            DataSource::HeaderSynchronizerRequested,
+        );
+        assert_eq!(missing, BTreeSet::from([missing_ancestor]));
+        assert!(
+            block_manager
+                .suspended_blocks_refs()
+                .contains(&author_header.reference())
         );
     }
 }
