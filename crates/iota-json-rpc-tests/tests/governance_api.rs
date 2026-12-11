@@ -14,7 +14,10 @@ use iota_json_rpc_types::{
 };
 use iota_macros::sim_test;
 use iota_protocol_config::ProtocolConfig;
-use iota_sdk_move_types::iota_framework::object::UID;
+use iota_sdk_move_types::{
+    iota_framework::{object::UID, timelock::TimeLock},
+    move_stdlib::string,
+};
 use iota_sdk_types::{MoveStruct, ObjectData, ObjectId, Owner, StructTag, TransactionDigest};
 use iota_swarm_config::genesis_config::{
     AccountConfig, ValidatorGenesisConfig, ValidatorGenesisConfigBuilder,
@@ -27,7 +30,6 @@ use iota_types::{
     quorum_driver_types::ExecuteTransactionRequestType,
     timelock::{
         label::label_struct_tag_to_string, stardust_upgrade_label::stardust_upgrade_label_type,
-        timelock::TimeLock,
     },
     utils::to_sender_signed_transaction,
 };
@@ -521,13 +523,13 @@ async fn test_timelocked_staking() -> Result<(), anyhow::Error> {
         MoveStruct::new_from_execution(
             StructTag::new_timelocked_gas_balance(),
             OBJECT_START_VERSION,
-            TimeLock::<iota_types::balance::Balance>::new(
+            bcs::to_bytes(&TimeLock::<iota_types::balance::Balance>::new(
                 UID::new(ObjectId::random()),
                 iota_types::balance::Balance::new(principal),
                 expiration_timestamp_ms,
-                label.clone(),
-            )
-            .to_bcs_bytes(),
+                label.clone().map(|s| string::String::new(s.into_bytes())),
+            ))
+            .unwrap(),
             &ProtocolConfig::get_for_min_version(),
             // system_mutation
             false,
@@ -680,13 +682,13 @@ async fn test_timelocked_unstaking() -> Result<(), anyhow::Error> {
         MoveStruct::new_from_execution(
             StructTag::new_timelocked_gas_balance(),
             OBJECT_START_VERSION,
-            TimeLock::<iota_types::balance::Balance>::new(
+            bcs::to_bytes(&TimeLock::<iota_types::balance::Balance>::new(
                 UID::new(ObjectId::random()),
                 iota_types::balance::Balance::new(principal),
                 expiration_timestamp_ms,
-                label.clone(),
-            )
-            .to_bcs_bytes(),
+                label.clone().map(|s| string::String::new(s.into_bytes())),
+            ))
+            .unwrap(),
             &ProtocolConfig::get_for_min_version(),
             // system_mutation
             false,
