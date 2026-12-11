@@ -963,7 +963,19 @@ impl AuthorityMetrics {
                 &["reason"],
                 registry;
                 MetricLevel::Warn,
-            ).unwrap(),
+            )
+            // A series that is created by its first event is absent until
+            // then, and `rate()` does not count that event.
+            .inspect(|counter| {
+                for reason in [
+                    "shared_object_congestion",
+                    "execution_worker_congestion",
+                    "transaction_dependency",
+                ] {
+                    counter.with_label_values(&[reason]);
+                }
+            })
+            .unwrap(),
             consensus_handler_dependency_deferred_transactions: register_int_counter_with_registry!(
                 "consensus_handler_dependency_deferred_transactions",
                 "Number of times the consensus handler deferred a transaction for the transaction it depends on",
@@ -976,7 +988,18 @@ impl AuthorityMetrics {
                 &["reason"],
                 registry;
                 MetricLevel::Warn,
-            ).unwrap(),
+            )
+            .inspect(|counter| {
+                for reason in [
+                    "shared_object_congestion",
+                    "execution_worker_congestion",
+                    "transaction_dependency",
+                    "randomness_unavailable",
+                ] {
+                    counter.with_label_values(&[reason]);
+                }
+            })
+            .unwrap(),
             consensus_handler_commit_deferred_transactions: register_int_gauge_with_registry!(
                 "consensus_handler_commit_deferred_transactions",
                 "Number of transactions the most recent consensus commit deferred to a later commit",

@@ -3112,23 +3112,16 @@ async fn test_congestion_control_metrics_are_exposed_with_the_default_metric_gro
     let metrics = AuthorityMetrics::new(&registry);
 
     // A metric with labels is gathered only once one of its label values is
-    // in use.
-    let reason = &["shared_object_congestion"];
-    metrics
-        .consensus_handler_congested_transactions
-        .with_label_values(reason);
-    metrics
-        .consensus_handler_cancelled_transactions
-        .with_label_values(reason);
+    // in use. The two counters by `reason` create theirs when registered.
     metrics
         .consensus_handler_suggested_gas_price_increase
-        .with_label_values(reason);
+        .with_label_values(&["shared_object_congestion"]);
     metrics
         .consensus_handler_max_object_costs
         .with_label_values(&["regular_commit"]);
 
-    let exposed: BTreeSet<String> = registry
-        .gather()
+    let families = registry.gather();
+    let exposed: BTreeSet<String> = families
         .iter()
         .map(|family| family.name().to_owned())
         .collect();
@@ -3146,5 +3139,17 @@ async fn test_congestion_control_metrics_are_exposed_with_the_default_metric_gro
         "consensus_handler_max_congestion_control_object_costs",
     ] {
         assert!(exposed.contains(name), "{name} is not exposed");
+    }
+
+    // Every `reason` of the two counters is exported before its first event.
+    for (name, reasons) in [
+        ("consensus_handler_congested_transactions", 3),
+        ("consensus_handler_cancelled_transactions", 4),
+    ] {
+        let family = families
+            .iter()
+            .find(|family| family.name() == name)
+            .unwrap();
+        assert_eq!(family.get_metric().len(), reasons, "{name}");
     }
 }
