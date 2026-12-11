@@ -328,7 +328,7 @@ A deny rule or `default_action=deny` that you add at runtime applies to new call
 
 `iota-tool admin traffic-control save --config <node config file>` writes the settings in force to the `policy-config` of the file:
 
-- It shows the change of the `policy-config` and the comment lines that it drops, and asks to confirm the change. It prints no other line of the file, as the file may hold keys. `--yes` skips the question.
+- It shows the change of the `policy-config` and asks to confirm the change. It prints no other line of the file, as the file may hold keys. `--yes` skips the question.
 - It refuses to write a config with which the node would not start, such as a validator config with a `simulation-gas-limit`. It also refuses when writing the file again would change how the node reads a setting other than `policy-config`.
 - It keeps the old file next to it, with the suffix `.<unix seconds>.bak`.
 - The new file gets the mode of the old one. When `save` runs as root, the new file also gets the owner and the group of the old one. Otherwise it gets the group of the old one when the user is in that group. `save` warns when the new file has another owner or group than the old one, as the node may then not read it.

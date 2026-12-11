@@ -434,7 +434,7 @@ fn save(
         return Ok(());
     };
     let target = output_path.unwrap_or(path);
-    change.show(path, out)?;
+    change.show(out)?;
     if !yes && !confirm(&format!("Write this change to {}?", target.display()))? {
         writeln!(out, "Nothing written.")?;
         return Ok(());
@@ -503,10 +503,9 @@ impl PolicyConfigChange {
         }))
     }
 
-    /// Prints the change of the `policy-config`, then the comment lines of the
-    /// node config at `path` that writing it again drops. Prints no other
-    /// line of the file, as the config may hold keys.
-    fn show(&self, path: &Path, out: &mut dyn Write) -> Result<()> {
+    /// Prints the change of the `policy-config`. Prints no other line of the
+    /// file, as the config may hold keys.
+    fn show(&self, out: &mut dyn Write) -> Result<()> {
         writeln!(out, "The policy-config changes:")?;
         write!(
             out,
@@ -515,22 +514,6 @@ impl PolicyConfigChange {
                 .unified_diff()
                 .header("policy-config", "policy-config")
         )?;
-        writeln!(
-            out,
-            "The rest of {} keeps its settings, but loses its comments.",
-            path.display()
-        )?;
-        let comments = self
-            .old_config
-            .lines()
-            .filter(|line| line.trim_start().starts_with('#'))
-            .collect::<Vec<_>>();
-        if !comments.is_empty() {
-            writeln!(out, "The comment lines that are dropped:")?;
-            for comment in comments {
-                writeln!(out, "-{comment}")?;
-            }
-        }
         Ok(())
     }
 }
@@ -2637,44 +2620,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn save_shows_the_lost_comments_before_it_asks() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fullnode.yaml");
-        std::fs::write(&path, FULLNODE_CONFIG_TEMPLATE).unwrap();
-        let shown = SharedOutput::default();
-        let shown_when_asked = Mutex::new(None);
-        save(
-            &path,
-            None,
-            &policy(),
-            ASK_THE_QUESTION,
-            &mut shown.clone(),
-            &|_: &str| {
-                *shown_when_asked.lock().unwrap() = Some(shown.text());
-                Ok(false)
-            },
-        )
-        .unwrap();
-        let shown_when_asked = shown_when_asked.into_inner().unwrap().expect("save asks");
-        assert!(
-            shown_when_asked.contains("keeps its settings, but loses its comments."),
-            "{shown_when_asked}"
-        );
-        assert!(
-            shown_when_asked.contains(
-                "\n-# Update this value to the location you want IOTA to store its database\n"
-            ),
-            "{shown_when_asked}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            FULLNODE_CONFIG_TEMPLATE
-        );
-    }
-
     #[tokio::test]
-    async fn save_shows_of_the_rest_of_the_config_only_the_comments_it_drops() {
+    async fn save_shows_only_the_policy_config_change_and_asks() {
         let node = start_admin_server(policy()).await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fullnode.yaml");
@@ -2692,25 +2639,55 @@ mod tests {
             ),
         )
         .unwrap();
-
-        let out = run_declining(
+        let shown = SharedOutput::default();
+        let shown_when_asked = Mutex::new(None);
+        let mut output = Output {
+            out: &mut shown.clone(),
+            notes: &mut Vec::new(),
+            json: false,
+        };
+        let command = AdminCommand::try_parse_from([
+            "admin",
+            "--admin-url",
             &node.url,
-            &[
-                "traffic-control",
-                "save",
-                "--config",
-                path.to_str().unwrap(),
-            ],
-        )
-        .await
-        .unwrap()
-        .out;
-        assert!(!out.contains(&key), "{out}");
-        assert!(!out.contains("db-path"), "{out}");
-        assert!(out.contains("\n+dry-run: false\n"), "{out}");
+            "traffic-control",
+            "save",
+            "--config",
+            path.to_str().unwrap(),
+        ])
+        .unwrap();
+        command
+            .run(&mut output, &|_: &str| {
+                *shown_when_asked.lock().unwrap() = Some(shown.text());
+                Ok(false)
+            })
+            .await
+            .unwrap();
+        let shown_when_asked = shown_when_asked.into_inner().unwrap().expect("save asks");
         assert!(
-            out.contains("\n-# The network key of this node.\n"),
-            "{out}"
+            shown_when_asked.starts_with("The policy-config changes:\n--- policy-config\n"),
+            "{shown_when_asked}"
+        );
+        assert!(
+            shown_when_asked.contains("\n+dry-run: false\n"),
+            "{shown_when_asked}"
+        );
+        for other in [
+            &key,
+            "db-path",
+            "comment",
+            "# ",
+            "loses",
+            "keeps its settings",
+        ] {
+            assert!(
+                !shown_when_asked.contains(other),
+                "{other:?} in {shown_when_asked}"
+            );
+        }
+        assert_eq!(
+            shown.text(),
+            format!("{shown_when_asked}Nothing written.\n")
         );
     }
 
