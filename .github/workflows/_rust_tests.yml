@@ -72,8 +72,8 @@ jobs:
       # Full debug info for every linked test binary makes the build several
       # times larger and slower to link. Limited debug info still gives file
       # and line numbers in backtraces. Set on the dev profile, which the test
-      # profile inherits, so that the `cargo run` some tests do reuses the
-      # test build.
+      # profile inherits, so the two stay the same, like the opt-level
+      # overrides in Cargo.toml.
       CARGO_PROFILE_DEV_DEBUG: limited
       # The iota-indexer rpc-tests run with `cargo test --profile simulator`.
       CARGO_PROFILE_SIMULATOR_DEBUG: limited

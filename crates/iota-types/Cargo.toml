@@ -83,10 +83,12 @@ bincode.workspace = true
 coset.workspace = true
 criterion.workspace = true
 expect-test.workspace = true
+insta.workspace = true
 p256.workspace = true
 passkey-authenticator.workspace = true
 passkey-client.workspace = true
 proptest.workspace = true
+serde-reflection.workspace = true
 tokio.workspace = true
 url.workspace = true
 

@@ -5993,7 +5993,6 @@ dependencies = [
  "async-trait",
  "bcs 0.2.1",
  "bytes",
- "clap",
  "criterion",
  "dashmap",
  "diffy",
@@ -6052,7 +6051,6 @@ dependencies = [
  "parking_lot 0.12.3",
  "pin-project-lite",
  "pprof",
- "pretty_assertions",
  "prometheus-filtered",
  "proptest",
  "quinn-proto",
@@ -6062,7 +6060,6 @@ dependencies = [
  "rstest",
  "scopeguard",
  "serde",
- "serde-reflection",
  "serde_json",
  "serde_yaml",
  "starfish-config",
@@ -7411,10 +7408,7 @@ dependencies = [
 name = "iota-open-rpc"
 version = "1.39.0-alpha"
 dependencies = [
- "anyhow",
  "bcs 0.2.1",
- "clap",
- "fastcrypto",
  "iota-json",
  "iota-json-rpc",
  "iota-json-rpc-api",
@@ -7429,7 +7423,6 @@ dependencies = [
  "schemars 0.8.21",
  "serde",
  "serde_json",
- "tokio",
  "versions",
 ]
 
@@ -8456,6 +8449,7 @@ dependencies = [
  "futures",
  "hex",
  "indexmap 2.11.0",
+ "insta",
  "iota-common",
  "iota-enum-compat-util",
  "iota-macros",
@@ -8488,6 +8482,7 @@ dependencies = [
  "roaring",
  "serde",
  "serde-name",
+ "serde-reflection",
  "serde_json",
  "serde_with",
  "static_assertions",
