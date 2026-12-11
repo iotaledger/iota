@@ -513,8 +513,8 @@ fn resolve_node_config(path: &Path, output_path: Option<&Path>) -> Result<PathBu
 struct PolicyConfigChange {
     old_config: String,
     new_config: String,
-    /// The `policy-config` of the old config as YAML, empty when it has
-    /// none.
+    /// The `policy-config` of the old config as YAML, the default one when
+    /// the file has none.
     old_policy_config: String,
     new_policy_config: String,
 }
@@ -535,18 +535,17 @@ impl PolicyConfigChange {
             return Ok(None);
         }
         let policy = serde_yaml::to_value(policy)?;
-        let old_policy = mapping.get(&key).cloned();
+        let old_policy = match mapping.get(&key) {
+            Some(old_policy) => old_policy.clone(),
+            None => serde_yaml::to_value(&old_node_config.policy_config)?,
+        };
         mapping.insert(key, policy.clone());
         let new_config = serde_yaml::to_string(&config)?;
         check_new_node_config(path, old_config, &old_node_config, &new_config)?;
         Ok(Some(Self {
             old_config: old_config.to_string(),
             new_config,
-            old_policy_config: old_policy
-                .as_ref()
-                .map(serde_yaml::to_string)
-                .transpose()?
-                .unwrap_or_default(),
+            old_policy_config: serde_yaml::to_string(&old_policy)?,
             new_policy_config: serde_yaml::to_string(&policy)?,
         }))
     }
@@ -1879,6 +1878,47 @@ mod tests {
         assert!(
             format!("{error:#}").contains("pass --yes to go on without asking"),
             "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn save_diffs_against_the_default_policy_when_the_file_has_no_policy_config() {
+        let node = start_admin_server(policy()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fullnode.yaml");
+        std::fs::write(&path, FULLNODE_CONFIG_TEMPLATE).unwrap();
+        let out = run_declining(
+            &node.url,
+            &[
+                "traffic-control",
+                "save",
+                "--config",
+                path.to_str().unwrap(),
+            ],
+        )
+        .await
+        .unwrap()
+        .out;
+        let changed_lines = out
+            .lines()
+            .filter(|line| {
+                (line.starts_with('+') || line.starts_with('-'))
+                    && !line.starts_with("+++")
+                    && !line.starts_with("---")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            changed_lines,
+            [
+                "-dry-run: true",
+                "+dry-run: false",
+                "+access-rules:",
+                "+  rules:",
+                "+    - action: allow",
+                "+      network: 198.51.100.0/24",
+                "+  default: limit",
+            ],
+            "{out}"
         );
     }
 
