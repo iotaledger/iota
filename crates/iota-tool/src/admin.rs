@@ -206,10 +206,7 @@ struct Output<'a> {
 impl AdminCommand {
     pub async fn execute(self) -> Result<()> {
         let confirm = |message: &str| {
-            inquire::Confirm::new(message)
-                .with_default(false)
-                .prompt()
-                .context("cannot ask to confirm; pass --yes to go on without asking")
+            answer_of_operator(inquire::Confirm::new(message).with_default(false).prompt())
         };
         let mut output = Output {
             out: &mut std::io::stdout(),
@@ -227,6 +224,17 @@ impl AdminCommand {
         };
         let admin_api = AdminClient::new(&admin_url)?;
         command.run(&admin_api, output, confirm).await
+    }
+}
+
+/// The answer of the operator to a question of `inquire`. Escape and Ctrl-C
+/// answer no.
+fn answer_of_operator(answer: Result<bool, inquire::InquireError>) -> Result<bool> {
+    match answer {
+        Err(
+            inquire::InquireError::OperationCanceled | inquire::InquireError::OperationInterrupted,
+        ) => Ok(false),
+        answer => answer.context("cannot ask to confirm; pass --yes to go on without asking"),
     }
 }
 
@@ -1825,6 +1833,53 @@ mod tests {
                 printed.out
             );
         }
+    }
+
+    #[tokio::test]
+    async fn escape_or_interrupt_at_a_question_means_no() {
+        use inquire::InquireError;
+        let node = start_admin_server(policy()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fullnode.yaml");
+        std::fs::write(&path, FULLNODE_CONFIG_TEMPLATE).unwrap();
+        let save_args = [
+            "traffic-control",
+            "save",
+            "--config",
+            path.to_str().unwrap(),
+        ];
+        let set_args = ["traffic-control", "set", "--default-action", "deny"];
+        for key in [
+            || InquireError::OperationCanceled,
+            || InquireError::OperationInterrupted,
+        ] {
+            let ask = |_: &str| answer_of_operator(Err(key()));
+            let printed = run_asking(&node.url, &save_args, &ask).await.unwrap();
+            assert!(
+                printed.out.ends_with("Nothing written.\n"),
+                "{}",
+                printed.out
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                FULLNODE_CONFIG_TEMPLATE
+            );
+            assert_eq!(find_backups(dir.path()), Vec::<PathBuf>::new());
+            let printed = run_asking(&node.url, &set_args, &ask).await.unwrap();
+            assert_eq!(printed.notes, "Nothing changed.\n");
+            assert_eq!(printed.out, "");
+            assert_eq!(node.status().default_action, DefaultAction::Limit);
+        }
+        let error = run_asking(&node.url, &save_args, &|_: &str| {
+            answer_of_operator(Err(InquireError::NotTTY))
+        })
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            format!("{error:#}").contains("pass --yes to go on without asking"),
+            "{error:#}"
+        );
     }
 
     /// The value in the row of `setting` of the status table `table`.
