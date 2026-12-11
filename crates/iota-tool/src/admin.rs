@@ -1768,7 +1768,7 @@ mod tests {
         assert!(
             out.ends_with(
                 "Forwarders: 10.0.0.5/32 (x-forwarded-for), 10.0.1.0/24 (x-real-ip)\nMax hops: \
-                 1\nDefault action: limit\n"
+                 5\nDefault action: limit\n"
             ),
             "{out}"
         );
