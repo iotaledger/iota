@@ -1724,13 +1724,15 @@ pub struct ProtocolConfig {
     /// many rounds.
     max_deferral_rounds_for_congestion_control: Option<u64>,
 
-    /// The max number of consensus rounds a transaction that uses randomness
-    /// can be deferred, counted from its first deferral, before it is
-    /// cancelled. It can be scheduled only in a commit that generates
-    /// randomness, so the rounds it waits for one count as well. While it
-    /// waits, it keeps the suggested gas price an earlier deferral recorded.
-    /// `None` applies `max_deferral_rounds_for_congestion_control` to it, and
-    /// a wait for randomness then drops the recorded price.
+    /// The max number of commits that generate randomness at which a
+    /// transaction that uses randomness can be deferred before it is
+    /// cancelled. It can be scheduled only in such a commit, so the rounds it
+    /// waits for one do not count, nor do those it waits for DKG at the start
+    /// of an epoch. While it waits, it keeps the suggested gas price an
+    /// earlier deferral recorded.
+    /// `None` applies `max_deferral_rounds_for_congestion_control` to it,
+    /// counted in rounds from its first deferral, and a wait for randomness
+    /// then drops the recorded price.
     max_deferral_rounds_for_congestion_control_for_randomness: Option<u64>,
 
     /// Minimum interval of commit timestamps between consecutive checkpoints.

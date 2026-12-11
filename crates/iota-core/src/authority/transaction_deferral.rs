@@ -77,6 +77,19 @@ impl DeferralKey {
             } => *deferred_from_round,
         }
     }
+
+    /// The same key with `deferred_from_round` replaced.
+    pub fn with_deferred_from_round(self, deferred_from_round: CommitRound) -> Self {
+        match self {
+            Self::Randomness { .. } => Self::Randomness {
+                deferred_from_round,
+            },
+            Self::ConsensusRound { future_round, .. } => Self::ConsensusRound {
+                future_round,
+                deferred_from_round,
+            },
+        }
+    }
 }
 
 #[derive(Debug)]

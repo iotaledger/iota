@@ -2529,6 +2529,14 @@ impl SharedObjectSequencing {
             )
             .await
             .unwrap();
+        if let Some(randomness_round) = randomness_round {
+            // The consensus handler reserves the randomness round on the
+            // commit's output, which records that the commit generated
+            // randomness.
+            let mut reservation = ConsensusCommitOutput::new(round, round);
+            reservation.reserve_next_randomness_round(randomness_round.checked_add(1).unwrap(), 0);
+            epoch_store.push_consensus_output_for_tests(reservation);
+        }
         (
             scheduled.into_iter().chain(scheduled_randomness).collect(),
             assigned,
@@ -3168,29 +3176,30 @@ fn deferred_suggested_gas_price(
     transaction.suggested_gas_price()
 }
 
-/// Gives transactions that use randomness a deferral limit of their own, above
-/// `max_deferral_rounds_for_congestion_control`.
+/// Gives transactions that use randomness a deferral limit of their own,
+/// counted in commits that generate randomness.
 fn with_randomness_deferral_limit(config: &mut ProtocolConfig) {
-    config.set_max_deferral_rounds_for_congestion_control_for_randomness_for_testing(50);
+    config.set_max_deferral_rounds_for_congestion_control_for_randomness_for_testing(5);
 }
 
 /// With the execution workers full, a transaction that uses randomness stays
 /// deferred past `max_deferral_rounds_for_congestion_control`, which cancels
-/// any other transaction, and is cancelled past its own limit.
+/// any other transaction. Its own limit counts only the commits that generate
+/// randomness, however many rounds lie between them, and it is cancelled at
+/// the first such commit past that limit.
 #[tokio::test]
 async fn randomness_transaction_is_cancelled_past_its_own_deferral_limit() {
     telemetry_subscribers::init_for_testing();
     // One worker and one transaction per commit: the highest gas price takes
     // it.
     let sequencing =
-        SharedObjectSequencing::new_with_config(1, 5, Some(1), with_randomness_deferral_limit)
+        SharedObjectSequencing::new_with_config(1, 8, Some(1), with_randomness_deferral_limit)
             .await;
     let epoch_store = sequencing.authority.epoch_store_for_testing();
     let protocol_config = epoch_store.protocol_config();
     let max_deferral_rounds = protocol_config.max_deferral_rounds_for_congestion_control();
-    let max_deferral_rounds_for_randomness =
+    let max_deferrals_for_randomness =
         protocol_config.max_deferral_rounds_for_congestion_control_for_randomness();
-    assert!(max_deferral_rounds < max_deferral_rounds_for_randomness);
     let rgp = TEST_ONLY_GAS_PRICE;
     let regular = sequencing.transaction(0, &[], rgp, None, false);
     let with_randomness = sequencing.transaction(1, &[], rgp, None, true);
@@ -3200,76 +3209,69 @@ async fn randomness_transaction_is_cancelled_past_its_own_deferral_limit() {
                 .is_some_and(|version| version.is_congested())
         };
 
-    // Both were first deferred at round 1. Past the limit of other
-    // transactions, only the one that uses randomness stays deferred.
-    let round = max_deferral_rounds + 1;
-    let taking_the_worker = sequencing.transaction(2, &[], 2 * rgp, None, false);
-    let previously_deferred = [
-        (
-            *regular.digest(),
-            (DeferralKey::new_for_consensus_round(round, 1), None),
-        ),
-        (
+    // Randomness is generated every `interval` rounds, more rounds than other
+    // transactions may stay deferred.
+    let interval = 2 * max_deferral_rounds;
+    let mut previously_deferred = PreviouslyDeferredTransactions::default();
+    for commit in 1..=max_deferrals_for_randomness {
+        let round = commit * interval;
+        let taking_the_worker =
+            sequencing.transaction(commit as usize + 1, &[], 2 * rgp, None, false);
+        let mut transactions = vec![sequenced(&taking_the_worker), sequenced(&with_randomness)];
+        let mut expected_scheduled = BTreeSet::from([*taking_the_worker.digest()]);
+        if commit == 2 {
+            // First deferred at the same commit as the transaction that uses
+            // randomness, `regular` is past its limit.
+            previously_deferred.insert(
+                *regular.digest(),
+                (DeferralKey::new_for_consensus_round(round, interval), None),
+            );
+            transactions.push(sequenced(&regular));
+            expected_scheduled.insert(*regular.digest());
+        }
+        let (scheduled, assigned) = sequencing
+            .sequence(
+                transactions,
+                vec![],
+                previously_deferred,
+                round,
+                Some(RandomnessRound::new(commit - 1)),
+            )
+            .await;
+        assert_eq!(
+            scheduled.into_iter().collect::<BTreeSet<_>>(),
+            expected_scheduled
+        );
+        if commit == 2 {
+            assert!(is_cancelled(&assigned, 0, &regular));
+        }
+        // It is deferred with `commit` commits counted, whatever the round.
+        let counted_from_round = round + 1 - commit;
+        deferred_suggested_gas_price(
+            &epoch_store,
+            DeferralKey::new_for_consensus_round(round + 1, counted_from_round),
+        )
+        .expect("a deferral for execution-worker congestion records a suggested gas price");
+        // The wait for the next commit that generates randomness keeps that
+        // round.
+        previously_deferred = [(
             *with_randomness.digest(),
-            (DeferralKey::new_for_randomness(1), None),
-        ),
-    ]
-    .into_iter()
-    .collect();
-    let (scheduled, assigned) = sequencing
-        .sequence(
-            vec![
-                sequenced(&taking_the_worker),
-                sequenced(&regular),
-                sequenced(&with_randomness),
-            ],
-            vec![],
-            previously_deferred,
-            round,
-            Some(RandomnessRound::new(0)),
-        )
-        .await;
-    assert_eq!(
-        scheduled.into_iter().collect::<BTreeSet<_>>(),
-        BTreeSet::from([*taking_the_worker.digest(), *regular.digest()])
-    );
-    assert!(is_cancelled(&assigned, 0, &regular));
-    deferred_suggested_gas_price(
-        &epoch_store,
-        DeferralKey::new_for_consensus_round(round + 1, 1),
-    )
-    .expect("a deferral for execution-worker congestion records a suggested gas price");
+            (DeferralKey::new_for_randomness(counted_from_round), None),
+        )]
+        .into_iter()
+        .collect();
+    }
 
-    // The last round within its own limit.
-    let round = max_deferral_rounds_for_randomness;
-    let taking_the_worker = sequencing.transaction(3, &[], 2 * rgp, None, false);
-    let previously_deferred: PreviouslyDeferredTransactions = [(
-        *with_randomness.digest(),
-        (DeferralKey::new_for_randomness(1), None),
-    )]
-    .into_iter()
-    .collect();
-    let (scheduled, _) = sequencing
-        .sequence(
-            vec![sequenced(&taking_the_worker), sequenced(&with_randomness)],
-            vec![],
-            previously_deferred.clone(),
-            round,
-            Some(RandomnessRound::new(1)),
-        )
-        .await;
-    assert_eq!(scheduled, vec![*taking_the_worker.digest()]);
-
-    // One round later it is cancelled.
-    let round = max_deferral_rounds_for_randomness + 1;
-    let taking_the_worker = sequencing.transaction(4, &[], 2 * rgp, None, false);
+    // The next commit that generates randomness cancels it.
+    let commit = max_deferrals_for_randomness + 1;
+    let taking_the_worker = sequencing.transaction(commit as usize + 1, &[], 2 * rgp, None, false);
     let (scheduled, assigned) = sequencing
         .sequence(
             vec![sequenced(&taking_the_worker), sequenced(&with_randomness)],
             vec![],
             previously_deferred,
-            round,
-            Some(RandomnessRound::new(2)),
+            commit * interval,
+            Some(RandomnessRound::new(commit - 1)),
         )
         .await;
     assert_eq!(
@@ -3286,7 +3288,7 @@ async fn randomness_transaction_is_cancelled_past_its_own_deferral_limit() {
 async fn randomness_wait_keeps_the_suggested_gas_price() {
     telemetry_subscribers::init_for_testing();
     let sequencing =
-        SharedObjectSequencing::new_with_config(1, 5, Some(1), with_randomness_deferral_limit)
+        SharedObjectSequencing::new_with_config(1, 7, Some(1), with_randomness_deferral_limit)
             .await;
     let epoch_store = sequencing.authority.epoch_store_for_testing();
     let rgp = TEST_ONLY_GAS_PRICE;
@@ -3322,14 +3324,14 @@ async fn randomness_wait_keeps_the_suggested_gas_price() {
             None,
         )
         .await;
-    let waiting_for_randomness = DeferralKey::new_for_randomness(1);
+    let mut waiting_for_randomness = DeferralKey::new_for_randomness(1);
     assert_eq!(
         deferred_suggested_gas_price(&epoch_store, waiting_for_randomness),
         Some(first_price)
     );
 
     // Round 3 generates randomness again, and the worker goes to a lower gas
-    // price than at round 1.
+    // price than at round 1. Round 2 does not count.
     let taking_the_worker = sequencing.transaction(2, &[], 3 * rgp, None, false);
     sequencing
         .sequence(
@@ -3340,40 +3342,45 @@ async fn randomness_wait_keeps_the_suggested_gas_price() {
             Some(RandomnessRound::new(1)),
         )
         .await;
-    let key = DeferralKey::new_for_consensus_round(4, 1);
+    let key = DeferralKey::new_for_consensus_round(4, 2);
     let lowest_price = deferred_suggested_gas_price(&epoch_store, key).unwrap();
     assert!(3 * rgp < lowest_price && lowest_price < first_price);
+    waiting_for_randomness = DeferralKey::new_for_randomness(2);
 
-    // A higher gas price at a later commit does not raise it.
-    let taking_the_worker = sequencing.transaction(3, &[], 7 * rgp, None, false);
-    sequencing
-        .sequence(
-            vec![sequenced(&taking_the_worker), sequenced(&with_randomness)],
-            vec![],
-            deferred_as(waiting_for_randomness, Some(lowest_price)),
-            5,
-            Some(RandomnessRound::new(2)),
-        )
-        .await;
-    assert_eq!(
-        deferred_suggested_gas_price(&epoch_store, DeferralKey::new_for_consensus_round(6, 1)),
-        Some(lowest_price)
-    );
+    // A higher gas price at the later commits that generate randomness does
+    // not raise it.
+    for (commit, round) in [(3, 5), (4, 7), (5, 9)] {
+        let taking_the_worker = sequencing.transaction(commit, &[], 7 * rgp, None, false);
+        sequencing
+            .sequence(
+                vec![sequenced(&taking_the_worker), sequenced(&with_randomness)],
+                vec![],
+                deferred_as(waiting_for_randomness, Some(lowest_price)),
+                round,
+                Some(RandomnessRound::new(commit as u64 - 1)),
+            )
+            .await;
+        let counted_from_round = round + 1 - commit as u64;
+        assert_eq!(
+            deferred_suggested_gas_price(
+                &epoch_store,
+                DeferralKey::new_for_consensus_round(round + 1, counted_from_round)
+            ),
+            Some(lowest_price)
+        );
+        waiting_for_randomness = DeferralKey::new_for_randomness(counted_from_round);
+    }
 
     // Past its deferral limit, the transaction is cancelled with the lowest
     // price, although this commit's price is higher.
-    let round = epoch_store
-        .protocol_config()
-        .max_deferral_rounds_for_congestion_control_for_randomness()
-        + 1;
-    let taking_the_worker = sequencing.transaction(4, &[], 9 * rgp, None, false);
+    let taking_the_worker = sequencing.transaction(6, &[], 9 * rgp, None, false);
     let (_, assigned) = sequencing
         .sequence(
             vec![sequenced(&taking_the_worker), sequenced(&with_randomness)],
             vec![],
             deferred_as(waiting_for_randomness, Some(lowest_price)),
-            round,
-            Some(RandomnessRound::new(3)),
+            11,
+            Some(RandomnessRound::new(5)),
         )
         .await;
     let version = assigned_version(&assigned, &with_randomness, sequencing.gas_ids[0]).unwrap();
@@ -3384,10 +3391,95 @@ async fn randomness_wait_keeps_the_suggested_gas_price() {
     );
 }
 
+/// The rounds a transaction that uses randomness waits for the epoch's first
+/// commit that generates randomness do not count towards its deferral limit.
+#[tokio::test]
+async fn wait_for_the_first_randomness_commit_does_not_count_towards_the_deferral_limit() {
+    telemetry_subscribers::init_for_testing();
+    let sequencing =
+        SharedObjectSequencing::new_with_config(1, 3, Some(1), with_randomness_deferral_limit)
+            .await;
+    let epoch_store = sequencing.authority.epoch_store_for_testing();
+    let rgp = TEST_ONLY_GAS_PRICE;
+    let with_randomness = sequencing.transaction(0, &[], rgp, None, true);
+    let deferred_as = |key: DeferralKey| -> PreviouslyDeferredTransactions {
+        [(*with_randomness.digest(), (key, None))]
+            .into_iter()
+            .collect()
+    };
+
+    // First deferred at round 1, the transaction waits for DKG for many more
+    // rounds than its deferral limit. The epoch's first commit that generates
+    // randomness has no worker for it: it stays deferred, and that commit is
+    // the first one to count.
+    let first_randomness_commit = 60;
+    let taking_the_worker = sequencing.transaction(1, &[], 2 * rgp, None, false);
+    let (scheduled, _) = sequencing
+        .sequence(
+            vec![sequenced(&taking_the_worker), sequenced(&with_randomness)],
+            vec![],
+            deferred_as(DeferralKey::new_for_randomness(1)),
+            first_randomness_commit,
+            Some(RandomnessRound::new(0)),
+        )
+        .await;
+    assert_eq!(scheduled, vec![*taking_the_worker.digest()]);
+    deferred_suggested_gas_price(
+        &epoch_store,
+        DeferralKey::new_for_consensus_round(first_randomness_commit + 1, first_randomness_commit),
+    )
+    .expect("a deferral for execution-worker congestion records a suggested gas price");
+
+    // The next commit that generates randomness is the second one to count.
+    let round = first_randomness_commit + 15;
+    let taking_the_worker = sequencing.transaction(2, &[], 2 * rgp, None, false);
+    let (scheduled, _) = sequencing
+        .sequence(
+            vec![sequenced(&taking_the_worker), sequenced(&with_randomness)],
+            vec![],
+            deferred_as(DeferralKey::new_for_randomness(first_randomness_commit)),
+            round,
+            Some(RandomnessRound::new(1)),
+        )
+        .await;
+    assert_eq!(scheduled, vec![*taking_the_worker.digest()]);
+    deferred_suggested_gas_price(
+        &epoch_store,
+        DeferralKey::new_for_consensus_round(round + 1, round - 1),
+    )
+    .expect("a deferral for execution-worker congestion records a suggested gas price");
+}
+
+/// The epoch store returns the round of the most recent commit that generated
+/// randomness, also while the output of that commit is not persisted yet.
+#[tokio::test]
+async fn randomness_last_commit_round_is_that_of_the_last_commit_generating_randomness() {
+    let sequencing = SharedObjectSequencing::new(1, 1, None).await;
+    let epoch_store = sequencing.authority.epoch_store_for_testing();
+    let last_commit_round = || epoch_store.get_randomness_last_commit_round().unwrap();
+    assert_eq!(last_commit_round(), None);
+
+    let mut output = ConsensusCommitOutput::new(7, 7);
+    output.reserve_next_randomness_round(RandomnessRound::new(1), 0);
+    epoch_store.push_consensus_output_for_tests(output);
+    assert_eq!(last_commit_round(), Some(7));
+
+    // A commit that generates no randomness leaves it.
+    epoch_store.push_consensus_output_for_tests(ConsensusCommitOutput::new(8, 8));
+    assert_eq!(last_commit_round(), Some(7));
+
+    let mut output = ConsensusCommitOutput::new(12, 12);
+    output.reserve_next_randomness_round(RandomnessRound::new(2), 0);
+    epoch_store.push_consensus_output_for_tests(output);
+    assert_eq!(last_commit_round(), Some(12));
+}
+
 /// Without a deferral limit of their own, as on every chain without the
 /// execution worker limit, transactions that use randomness are cancelled past
-/// `max_deferral_rounds_for_congestion_control`, and a wait for randomness
-/// drops the suggested gas price an earlier deferral recorded.
+/// `max_deferral_rounds_for_congestion_control`, counted from their first
+/// deferral also at the epoch's first commit that generates randomness, and a
+/// wait for randomness drops the suggested gas price an earlier deferral
+/// recorded.
 #[tokio::test]
 async fn randomness_transaction_without_its_own_deferral_limit() {
     telemetry_subscribers::init_for_testing();

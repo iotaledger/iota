@@ -1142,6 +1142,9 @@ pub struct AuthorityEpochTables {
     /// Holds the timestamp of the most recently generated round of randomness.
     pub(crate) randomness_last_round_timestamp: DBMap<u64, CommitTimestampMs>,
 
+    /// Holds the round of the most recent commit that generated randomness.
+    pub(crate) randomness_last_commit_round: DBMap<u64, CommitRound>,
+
     // Tables for recording per-object debts for congestion control.
 
     //
@@ -3590,12 +3593,14 @@ impl AuthorityPerEpochStore {
         result
     }
 
-    /// The number of rounds `transaction` may stay deferred, counted from its
-    /// first deferral, before it is cancelled. Only `transaction` itself
-    /// decides it: one that does not use randomness keeps
-    /// `max_deferral_rounds_for_congestion_control` also while it waits for a
-    /// transaction dependency that uses randomness, and can be cancelled
-    /// before that dependency is scheduled.
+    /// The deferral limit of `transaction`: the number of rounds it may stay
+    /// deferred, counted from its first deferral, before it is cancelled.
+    /// For a transaction that uses randomness and has its own limit, it is
+    /// the number of commits that generate randomness at which it may be
+    /// deferred. Only `transaction` itself decides the limit: one that does
+    /// not use randomness keeps `max_deferral_rounds_for_congestion_control`
+    /// also while it waits for a transaction dependency that uses randomness,
+    /// and can be cancelled before that dependency is scheduled.
     fn max_deferral_rounds(&self, transaction: &VerifiedExecutableAttestedTransaction) -> u64 {
         let protocol_config = self.protocol_config();
         protocol_config
@@ -4589,6 +4594,23 @@ impl AuthorityPerEpochStore {
             Ok(self
                 .tables()?
                 .randomness_last_round_timestamp
+                .get(&SINGLETON_KEY)?)
+        }
+    }
+
+    /// The round of the most recent commit that generated randomness in this
+    /// epoch, among the commits processed before the current one.
+    pub(crate) fn get_randomness_last_commit_round(&self) -> IotaResult<Option<CommitRound>> {
+        if let Some(round) = self
+            .consensus_quarantine
+            .read()
+            .get_randomness_last_commit_round()
+        {
+            Ok(Some(round))
+        } else {
+            Ok(self
+                .tables()?
+                .randomness_last_commit_round
                 .get(&SINGLETON_KEY)?)
         }
     }
@@ -6220,7 +6242,7 @@ impl AuthorityPerEpochStore {
         consensus_commit_info: &ConsensusCommitInfo,
         non_randomness_roots: &mut BTreeSet<TransactionKey>,
         randomness_roots: &mut BTreeSet<TransactionKey>,
-        previously_deferred_tx_digests: PreviouslyDeferredTransactions,
+        mut previously_deferred_tx_digests: PreviouslyDeferredTransactions,
         mut randomness_manager: Option<&mut RandomnessManager>,
         dkg_failed: bool,
         randomness_round: Option<RandomnessRound>,
@@ -6246,6 +6268,47 @@ impl AuthorityPerEpochStore {
     > {
         if randomness_round.is_some() {
             assert!(!dkg_failed); // invariant check
+        }
+
+        // A transaction that uses randomness can be scheduled only in a commit
+        // that generates it. Where such transactions have their own deferral
+        // limit, it counts those commits only: the rounds since the previous
+        // one, or all rounds before the epoch's first one, are taken out of
+        // the count of every such transaction deferred earlier.
+        if randomness_round.is_some()
+            && self
+                .protocol_config()
+                .max_deferral_rounds_for_congestion_control_for_randomness_as_option()
+                .is_some()
+        {
+            let commit_round = consensus_commit_info.round;
+            let last_randomness_commit_round = self.get_randomness_last_commit_round()?;
+            for transaction in non_randomness_transactions
+                .iter()
+                .chain(randomness_transactions)
+                .filter(|transaction| transaction.0.is_user_tx_with_randomness())
+            {
+                let Some((deferral_key, _)) = transaction
+                    .0
+                    .transaction
+                    .executable_transaction_digest()
+                    .and_then(|digest| previously_deferred_tx_digests.get_mut(&digest))
+                else {
+                    continue;
+                };
+                let deferred_from_round = deferral_key.deferred_from_round();
+                let counted_from_round = match last_randomness_commit_round {
+                    // Counted up to the previous commit that generated
+                    // randomness: the rounds since then are left out.
+                    Some(last) if deferred_from_round <= last => {
+                        deferred_from_round + commit_round.saturating_sub(last + 1)
+                    }
+                    // First deferred after that commit, or before the
+                    // epoch's first one: counted from this commit.
+                    _ => commit_round,
+                };
+                *deferral_key = deferral_key.with_deferred_from_round(counted_from_round);
+            }
         }
 
         let mut notifications =
