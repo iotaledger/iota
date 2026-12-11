@@ -128,9 +128,10 @@ struct SetArgs {
     proxy_blocklist_ttl_sec: Option<u64>,
     /// Sets the default action of the access rules. Outside dry run, `deny`
     /// refuses every client that no allow rule names, also each user that a
-    /// forwarder names, and each request of a forwarder that names no user.
-    /// On a validator, the other nodes that send it requests need allow rules
-    /// too.
+    /// forwarder names. A request of a forwarder that names no usable user is
+    /// a request of the forwarder, and `deny` refuses it too, unless an allow
+    /// rule names the forwarder. On a validator, the other nodes that send it
+    /// requests need allow rules too.
     #[arg(long, group = "settings")]
     default_action: Option<DefaultActionArg>,
     /// Sets `gas-per-sec` of the simulation gas limit. Turning the limit on
