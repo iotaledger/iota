@@ -461,7 +461,18 @@ pub(super) fn attestation_record(
                 // Certified, so a node executing from the checkpoint charges
                 // nobody, as the validators did.
                 Some(AuthenticationFailureBlame::Undecided) => AttestationVerdict::Undecided,
-                Some(AuthenticationFailureBlame::Account | AuthenticationFailureBlame::Nobody)
+                // Certified, so a node executing from the checkpoint charges
+                // the gas owner for the re-run, as the validators did.
+                Some(AuthenticationFailureBlame::Account {
+                    rerun_computation_units,
+                }) if protocol_config.charge_gas_owner_for_judge_rerun() => {
+                    AttestationVerdict::RerunPassed {
+                        units: rerun_computation_units,
+                    }
+                }
+                Some(
+                    AuthenticationFailureBlame::Account { .. } | AuthenticationFailureBlame::Nobody,
+                )
                 | None => AttestationVerdict::new(None, claimed_units, executed_units, tolerance),
             };
 
@@ -652,6 +663,61 @@ mod tests {
             Some(AttestationRecord {
                 attestor: 0,
                 verdict: AttestationVerdict::Undecided,
+            })
+        );
+    }
+
+    /// When the judge's re-run passed, the record is `RerunPassed` with the
+    /// units of the re-run alone, so it is certified and a node executing from the
+    /// checkpoint charges the gas owner for the re-run as well. Without
+    /// `charge_gas_owner_for_judge_rerun` it is valid, as the gas owner pays
+    /// for execution's run only.
+    #[test]
+    fn account_blame_is_recorded_rerun_passed_with_the_rerun_units() {
+        let attestation = attestation::Attestation::new_authority(
+            AttestationData::V1 {
+                computation_units: 1_000,
+                shared_object_versions: vec![],
+            },
+            0,
+        );
+        let effects = TransactionEffects::new_empty_v1_for_testing(TransactionDigest::default());
+        let outcome = ExecutionOutcome {
+            blame: Some(AuthenticationFailureBlame::Account {
+                rerun_computation_units: 7,
+            }),
+            consumed_units: 30,
+            body_ran: false,
+        };
+        let record = |charge_gas_owner_for_judge_rerun| {
+            let mut config = ProtocolConfig::get_for_max_version_UNSAFE();
+            config
+                .set_charge_gas_owner_for_judge_rerun_for_testing(charge_gas_owner_for_judge_rerun);
+
+            attestation_record(
+                &AttestationSource::Attestation {
+                    attestation: attestation.clone(),
+                    sequenced_at: ExecutionIndices::default(),
+                },
+                &outcome,
+                &effects,
+                1,
+                &config,
+            )
+        };
+
+        assert_eq!(
+            record(true),
+            Some(AttestationRecord {
+                attestor: 0,
+                verdict: AttestationVerdict::RerunPassed { units: 7 },
+            })
+        );
+        assert_eq!(
+            record(false),
+            Some(AttestationRecord {
+                attestor: 0,
+                verdict: AttestationVerdict::Valid,
             })
         );
     }

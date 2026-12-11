@@ -1632,12 +1632,13 @@ async fn assert_validator_built_the_certified_checkpoint(
 }
 
 /// Asserts that the attestation of the transaction `digest` by `attestor` is
-/// recorded valid. Every validator judged it at execution and stored a valid
-/// record. The fullnode executes from checkpoints, where a valid attestation is
-/// not certified, so it stores no record, and it reaches the effects of
-/// `attestor`.
+/// recorded as `RerunPassed`: the judge's re-run passed at the recorded version
+/// and consumed some computation units, which the gas owner pays on top of
+/// execution's run. Every validator judged it at execution and stored the same
+/// record. The checkpoint certifies it, so the fullnode stores it too, and it
+/// reaches the effects of `attestor`.
 #[cfg(msim)]
-fn assert_attestation_recorded_valid(
+fn assert_attestation_recorded_rerun_passed(
     test_cluster: &TestCluster,
     attestor: &AuthorityName,
     digest: &iota_sdk_types::TransactionDigest,
@@ -1666,7 +1667,7 @@ fn assert_attestation_recorded_valid(
 
         (record, effects_digest)
     };
-    let (attestor_index, attestor_effects) = test_cluster
+    let (attestor_index, (attestor_record, attestor_effects)) = test_cluster
         .swarm
         .node(attestor)
         .unwrap()
@@ -1682,27 +1683,33 @@ fn assert_attestation_recorded_valid(
 
             (
                 u8::try_from(index).expect("committee indices fit in a u8"),
-                read(node).1,
+                read(node),
             )
         });
-    let valid = AttestationRecord {
+    let rerun_passed = AttestationRecord {
         attestor: attestor_index,
-        verdict: AttestationVerdict::Valid,
+        verdict: match attestor_record.map(|record| record.verdict) {
+            Some(AttestationVerdict::RerunPassed { units }) if units > 0 => {
+                AttestationVerdict::RerunPassed { units }
+            }
+            verdict => panic!("expected a RerunPassed record with units, got {verdict:?}"),
+        },
     };
     for handle in test_cluster.all_validator_handles() {
         let (name, record) = handle.with(|node| (node.state().name, read(node).0));
         assert_eq!(
             record,
-            Some(valid),
-            "validator {} must record the attestation valid",
+            Some(rerun_passed),
+            "validator {} must record the attestation as RerunPassed",
             name.concise()
         );
     }
 
     let (record, effects_digest) = test_cluster.fullnode_handle.iota_node.with(read);
     assert_eq!(
-        record, None,
-        "the fullnode stores no record of a valid attestation"
+        record,
+        Some(rerun_passed),
+        "the fullnode stores the certified record"
     );
     assert_eq!(
         effects_digest, attestor_effects,
@@ -1723,8 +1730,8 @@ fn assert_attestation_recorded_valid(
 /// off. Without attestation, the account pays its own gas but did not
 /// authorize the transaction, so nobody is charged. With attestation, the
 /// validator attests the transaction at the account version it read. The judge
-/// re-runs authentication there, where it passes, so the attestation is valid
-/// and the account pays.
+/// re-runs authentication there, where it passes, so the account pays, also
+/// for the re-run.
 ///
 /// Staging: execution on one validator is paused before the owner key rotation
 /// executes there, so that validator still admits a transaction signed with
@@ -1875,8 +1882,8 @@ async fn run_stale_transaction_after_key_rotation(attestation: bool) -> Result<(
         "expected the abort of basic_keyed_aa::authenticate_ed25519 with error code 0, got {error:?}"
     );
     if attestation {
-        // The judge found the attestation valid, so the account pays, as for a
-        // failure it authorized.
+        // The judge's re-run passed, so the account pays, as for a failure it
+        // authorized.
         assert!(
             effects.gas_cost_summary().gas_used() > 0,
             "the account must be charged, got {:?}",
@@ -1909,7 +1916,11 @@ async fn run_stale_transaction_after_key_rotation(attestation: bool) -> Result<(
     )
     .await;
     if attestation {
-        assert_attestation_recorded_valid(&test_env.test_cluster, &paused_validator, &stale_digest);
+        assert_attestation_recorded_rerun_passed(
+            &test_env.test_cluster,
+            &paused_validator,
+            &stale_digest,
+        );
     }
 
     // The account can spend the gas coin at its next version with its new
@@ -1946,9 +1957,9 @@ async fn test_stale_abstract_account_tx_fails_with_effects_with_the_pcool_flow()
 }
 
 /// [`run_stale_transaction_after_key_rotation()`] with validator attestation
-/// on: the attestation is recorded valid and the account pays. A valid
-/// attestation is not certified, so the fullnode reaches the same effects
-/// without a record.
+/// on: the attestation is recorded as `RerunPassed` and the account pays, also
+/// for the judge's re-run. The checkpoint certifies the record, so the fullnode
+/// charges the re-run as well and reaches the same effects.
 ///
 /// Simulator only, because the pause is a fail point.
 #[cfg(msim)]
@@ -1966,8 +1977,8 @@ async fn attested_stale_abstract_account_tx_charges_account() -> Result<(), anyh
 /// off. Without attestation, the account's authenticator does not run, so
 /// nothing is charged. With attestation, the validator attests the transaction
 /// at the account version it read. The deletion superseded that version, so the
-/// judge re-runs authentication there, where it passes: the attestation is
-/// valid and the account pays.
+/// judge re-runs authentication there, where it passes, so the account pays,
+/// also for the re-run.
 ///
 /// Execution on one validator is paused so it still admits a transaction from
 /// the account after the deletion. Both reach consensus in that order, with
@@ -2081,8 +2092,8 @@ async fn run_stale_transaction_after_account_deletion(
         "expected InputObjectDeleted, got {error:?}"
     );
     if attestation {
-        // The judge found the attestation valid, so the account pays, as for a
-        // failure it authorized.
+        // The judge's re-run passed, so the account pays, as for a failure it
+        // authorized.
         assert!(
             effects.gas_cost_summary().gas_used() > 0,
             "the account must be charged, got {:?}",
@@ -2113,7 +2124,11 @@ async fn run_stale_transaction_after_account_deletion(
     )
     .await;
     if attestation {
-        assert_attestation_recorded_valid(&test_env.test_cluster, &paused_validator, &stale_digest);
+        assert_attestation_recorded_rerun_passed(
+            &test_env.test_cluster,
+            &paused_validator,
+            &stale_digest,
+        );
     }
 
     Ok(())
@@ -2131,9 +2146,9 @@ async fn test_stale_abstract_account_tx_after_deletion_fails_with_effects_pcool_
 }
 
 /// [`run_stale_transaction_after_account_deletion()`] with validator
-/// attestation on: the attestation is recorded valid and the account pays. A
-/// valid attestation is not certified, so the fullnode reaches the same effects
-/// without a record.
+/// attestation on: the attestation is recorded as `RerunPassed` and the account
+/// pays, also for the judge's re-run. The checkpoint certifies the record, so the
+/// fullnode charges the re-run as well and reaches the same effects.
 ///
 /// Simulator only, because the pause is a fail point.
 #[cfg(msim)]
@@ -6351,11 +6366,11 @@ impl StaleRun {
 
     /// Asserts that transaction `index` executed, failed authentication as a
     /// transaction signed with the old key fails after `rotation`, and charged
-    /// the account `units` computation units at a gas price of
-    /// `gas_price_factor` times the reference gas price, of which only the
-    /// part at the reference gas price is burned. Also asserts that the
-    /// validator built the checkpoint holding it, and that its attestation is
-    /// recorded valid.
+    /// the account `units` computation units, the judge's re-run included, at
+    /// a gas price of `gas_price_factor` times the reference gas price, of
+    /// which only the part at the reference gas price is burned. Also asserts
+    /// that the validator built the checkpoint holding it, and that its
+    /// attestation is recorded as `RerunPassed`.
     async fn assert_account_charged(
         &self,
         index: usize,
@@ -6372,7 +6387,11 @@ impl StaleRun {
             digest,
         )
         .await;
-        assert_attestation_recorded_valid(&self.test_env.test_cluster, &self.validator, digest);
+        assert_attestation_recorded_rerun_passed(
+            &self.test_env.test_cluster,
+            &self.validator,
+            digest,
+        );
     }
 }
 
@@ -6415,7 +6434,7 @@ const FREEZE_LARGE_OBJECTS_GAS_BUDGET: u64 = 40_000_000_000;
 ///   Execution fails it on every validator. The judge re-runs authentication at the recorded
 ///   version, where the built-in authenticator reads the account's key field as it was then, finds
 ///   the old key, and passes, also after `rotate_to_custom_authenticator_v1` deleted the field. So
-///   the attestation is valid and the account pays, as for a failure it authorized.
+///   the account pays, as for a failure it authorized, and also for the re-run.
 /// - off: the account pays its own gas but did not authorize the transaction, so nobody is charged.
 ///
 /// Staging: execution on one validator is paused before the rotation executes
@@ -6605,8 +6624,10 @@ async fn run_stale_smart_account_transactions(
 }
 
 /// [`run_stale_smart_account_transactions()`] after `rotate_public_key`: the
-/// attestation is recorded valid and the account pays the smallest charge,
-/// 1,000 computation units, and nothing for storage.
+/// attestation is recorded as `RerunPassed` and the account pays the smallest
+/// charge, 1,000 computation units, for execution's run and the judge's re-run
+/// together, and nothing for storage: both runs check one Ed25519 signature
+/// and cost far less than a rounding step.
 ///
 /// Simulator only, because the pause is a fail point.
 #[cfg(msim)]
@@ -6626,8 +6647,9 @@ async fn attested_stale_smart_account_tx_after_key_rotation_charges_account()
 }
 
 /// [`run_stale_smart_account_transactions()`] after
-/// `rotate_to_custom_authenticator_v1`: the attestation is recorded valid and
-/// the account pays the smallest charge, as after `rotate_public_key`.
+/// `rotate_to_custom_authenticator_v1`: the attestation is recorded as
+/// `RerunPassed` and the account pays the smallest charge for both runs
+/// together, as after `rotate_public_key`.
 ///
 /// Simulator only, because the pause is a fail point.
 #[cfg(msim)]
@@ -6688,8 +6710,8 @@ const SWEPT_GAS_PRICE_FACTORS: [u64; 7] = [1, 2, 5, 10, 20, 50, 100];
 /// own gas coin. `max_auth_gas` buys fewer units the higher the gas price, but
 /// even at `max_gas_price` it covers the built-in authenticator's check of an
 /// Ed25519 signature, so the validator admits each transaction, and the
-/// account pays the smallest charge, 1,000 computation units, at its gas
-/// price.
+/// account pays the smallest charge, 1,000 computation units, for execution's
+/// run and the judge's re-run together, at its gas price.
 ///
 /// Simulator only, because the pause is a fail point.
 #[cfg(msim)]
@@ -6756,7 +6778,7 @@ async fn attested_stale_smart_account_txs_on_one_gas_coin_charge_account_once()
 /// takes as inputs.
 #[cfg(msim)]
 const LARGE_INPUTS: usize = 10;
-/// The computation units the account pays for that transaction: reading
+/// The computation units execution's run of that transaction costs: reading
 /// [`LARGE_INPUTS`] objects of about 240,000 bytes each, at 15 internal units
 /// a byte, plus the authentication, rounded up to 1,000 units.
 #[cfg(msim)]
@@ -6766,7 +6788,9 @@ const LARGE_INPUTS_COMPUTATION_UNITS: u64 = 37_000;
 /// transaction that also takes [`LARGE_INPUTS`] large immutable objects as
 /// inputs. Execution charges reading the input objects after it runs the
 /// authentication, also when the authentication fails, and `max_auth_gas` does
-/// not cap that, so the account pays [`LARGE_INPUTS_COMPUTATION_UNITS`].
+/// not cap that, so the account pays [`LARGE_INPUTS_COMPUTATION_UNITS`]. The
+/// judge's re-run reads no input, and its few units fit in the same last
+/// rounding step.
 ///
 /// Simulator only, because the pause is a fail point.
 #[cfg(msim)]
@@ -6794,8 +6818,8 @@ async fn attested_stale_smart_account_tx_with_large_inputs_charges_their_reads()
 /// before `rotate_public_key`, as a faulty validator can. Only
 /// `attestation_freshness_window_commits` bounds how old that version may be:
 /// within it, the judge re-runs authentication there, finds the old key, and
-/// the attestation is valid, so the account pays. Outside it, the attestation
-/// is refuted and nobody pays.
+/// passes, so the account pays, also for the re-run.
+/// Outside it, the attestation is refuted and nobody pays.
 ///
 /// Runs `count` transactions signed with the old key one after the other,
 /// each paid at the reference gas price by the same gas coin at its next
@@ -6909,8 +6933,8 @@ async fn run_stale_smart_account_transactions_recorded_at_the_old_version(
 
 /// [`run_stale_smart_account_transactions_recorded_at_the_old_version()`] with
 /// three transactions right after the rotation: each attestation is recorded
-/// valid, and the account pays the smallest charge for each, all with the same
-/// gas coin.
+/// as `RerunPassed`, and the account pays the smallest charge for both runs of
+/// each transaction, all with the same gas coin.
 ///
 /// Simulator only, because the faulty validator acts through fail points.
 #[cfg(msim)]
@@ -6927,7 +6951,11 @@ async fn stale_smart_account_txs_recorded_at_the_old_version_charge_account_each
         let (digest, effects) = run.executed(index);
         assert_failed_authentication_after(Rotation::PublicKey, effects);
         assert_account_paid(effects, GAS_ROUNDING_STEP, 1, run.rgp);
-        assert_attestation_recorded_valid(&run.test_env.test_cluster, &run.validator, digest);
+        assert_attestation_recorded_rerun_passed(
+            &run.test_env.test_cluster,
+            &run.validator,
+            digest,
+        );
     }
 
     Ok(())

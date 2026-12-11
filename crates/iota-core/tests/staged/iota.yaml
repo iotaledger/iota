@@ -58,6 +58,10 @@ AttestationVerdict:
           - units: U64
     3:
       Undecided: UNIT
+    4:
+      RerunPassed:
+        STRUCT:
+          - units: U64
 AuthorityPublicKeyBytes:
   NEWTYPESTRUCT: BYTES
 AuthorityQuorumSignInfo:

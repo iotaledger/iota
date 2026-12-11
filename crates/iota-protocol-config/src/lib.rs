@@ -341,6 +341,9 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             in testnet.
 //             Accept `ClaimAccount` transactions, with the bounds on a claim's
 //             cost, in testnet.
+// Version 44: When the judge's re-run of a failed Move authentication passes,
+//             the gas owner also pays for the re-run, and the checkpoint
+//             certifies its units, in devnet and testnet.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -967,6 +970,14 @@ struct FeatureFlags {
     // Rework type layout cache to version 2.
     #[serde(skip_serializing_if = "is_false")]
     type_layout_cache_v2: bool,
+
+    // If true, when the Move authentication of an attested transaction fails
+    // at execution and the judge's re-run at the recorded versions passes, the
+    // gas owner pays for the re-run on top of execution's run, and the record
+    // certifies the re-run's units for a node executing from a checkpoint.
+    // Requires `refuted_attestation_charges_nobody`.
+    #[serde(skip_serializing_if = "is_false")]
+    charge_gas_owner_for_judge_rerun: bool,
 }
 
 fn is_true(b: &bool) -> bool {
@@ -2758,6 +2769,10 @@ impl ProtocolConfig {
     pub fn type_layout_cache_v2(&self) -> bool {
         self.feature_flags.type_layout_cache_v2
     }
+
+    pub fn charge_gas_owner_for_judge_rerun(&self) -> bool {
+        self.feature_flags.charge_gas_owner_for_judge_rerun
+    }
 }
 
 #[cfg(not(msim))]
@@ -2943,6 +2958,19 @@ impl ProtocolConfig {
                 "attestation_freshness_window_commits requires enable_validator_attestation"
             );
         }
+        // Only a gas owner that the engine asks about can be charged for the
+        // re-run, and without `refuted_attestation_charges_nobody` it does not
+        // ask about one that authorized the transaction.
+        if ret.charge_gas_owner_for_judge_rerun() {
+            assert!(
+                ret.enable_validator_attestation(),
+                "charge_gas_owner_for_judge_rerun requires enable_validator_attestation"
+            );
+            assert!(
+                ret.refuted_attestation_charges_nobody(),
+                "charge_gas_owner_for_judge_rerun requires refuted_attestation_charges_nobody"
+            );
+        }
         // A transaction without shared inputs that waits too long for its
         // dependency is cancelled through its gas object, which carries the
         // suggested gas price.
@@ -2957,11 +2985,12 @@ impl ProtocolConfig {
         ret
     }
 
-    /// Unsets the parameters [`Self::get_for_version`] accepts only with
-    /// `enable_validator_attestation`.
+    /// Unsets the parameters and flags [`Self::get_for_version`] accepts only
+    /// with `enable_validator_attestation`.
     fn unset_attestation_parameters(&mut self) {
         self.attestation_max_refuted_units_squared = None;
         self.attestation_freshness_window_commits = None;
+        self.feature_flags.charge_gas_owner_for_judge_rerun = false;
     }
 
     /// Get the value ProtocolConfig that are in effect during the given
@@ -4532,7 +4561,13 @@ impl ProtocolConfig {
                         cfg.feature_flags.enable_claim_account_transaction = true;
                     }
                 }
-                44 => {}
+                44 => {
+                    if chain != Chain::Mainnet {
+                        // When the judge's re-run passes, the gas owner pays
+                        // for it too.
+                        cfg.feature_flags.charge_gas_owner_for_judge_rerun = true;
+                    }
+                }
                 // Use this template when making changes:
                 //
                 //     // modify an existing constant.
@@ -5057,8 +5092,17 @@ impl ProtocolConfig {
         self.feature_flags.validate_identifier_inputs = val;
     }
 
+    /// Turning `refuted_attestation_charges_nobody` off also turns
+    /// `charge_gas_owner_for_judge_rerun` off, since it requires it.
     pub fn set_refuted_attestation_charges_nobody_for_testing(&mut self, val: bool) {
         self.feature_flags.refuted_attestation_charges_nobody = val;
+        if !val {
+            self.set_charge_gas_owner_for_judge_rerun_for_testing(false);
+        }
+    }
+
+    pub fn set_charge_gas_owner_for_judge_rerun_for_testing(&mut self, val: bool) {
+        self.feature_flags.charge_gas_owner_for_judge_rerun = val;
     }
 }
 

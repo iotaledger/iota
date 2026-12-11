@@ -7,7 +7,11 @@
 //! certified in the checkpoint summary unless `Valid`. The judge also decides
 //! who pays: it finds who is at fault, as an [`AuthenticationFailureBlame`],
 //! and the gas owner pays only when the account is, because authentication
-//! passes at the attested state. A gas owner that authorized the transaction
+//! passes at the attested state. Under `charge_gas_owner_for_judge_rerun` it
+//! then also pays for the judge's re-run, and the record is
+//! [`attestation::AttestationVerdict::RerunPassed`] with the re-run's units,
+//! certified so that a node executing from a checkpoint charges them as well.
+//! A gas owner that authorized the transaction
 //! is judged only under `refuted_attestation_charges_nobody`, and never for a
 //! cancellation or an invariant violation: otherwise it pays. When the judge
 //! cannot decide, the record is
@@ -330,7 +334,10 @@ pub(crate) enum AuthenticationFailureBlame {
 
     /// The account is at fault. Authentication passes at the recorded versions,
     /// so the account authorized the transaction at the attested state.
-    Account,
+    /// `rerun_computation_units` is what the judge's re-run consumed, not
+    /// rounded, so that execution's computation with the re-run on top is
+    /// rounded once; only a re-run finds the account at fault.
+    Account { rerun_computation_units: u64 },
 
     /// Nobody is charged or penalized. The failure is an invariant violation,
     /// an internal error, or a cancellation, which the judge does not re-run;
@@ -456,7 +463,8 @@ impl AttestationVerdictContext<'_> {
     /// the units it consumed, or with zero when the claimed units cannot fund a
     /// re-run, an authenticator cannot be resolved at the recorded state, or
     /// the account is immutable where execution rejects one;
-    /// [`AuthenticationFailureBlame::Account`] when the re-run passes;
+    /// [`AuthenticationFailureBlame::Account`] when the re-run passes, with the
+    /// units it consumed;
     /// [`AuthenticationFailureBlame::Undecided`] when the authenticators' inputs
     /// cannot be combined, or the re-run ends in a cancellation or an invariant
     /// violation: here, all three can only be internal errors.
@@ -466,7 +474,8 @@ impl AttestationVerdictContext<'_> {
     ) -> AuthenticationFailureBlame {
         // The re-run is metered on its own, capped by the attestor's claimed
         // computation units: exceeding them refutes the attestation by its own
-        // claim, and the cost never reaches the transaction's gas or effects.
+        // claim. Its cost reaches the transaction's gas only through the blame
+        // returned.
         let gas_price = self.gas_data.price;
         let attested_budget = self
             .attestation
@@ -610,9 +619,9 @@ impl AttestationVerdictContext<'_> {
         let (transaction_kind, _, _) = self.transaction.transaction().execution_parts();
 
         // The gas data execution has, gas coins included, so the re-run differs
-        // from execution only in the object versions. It charges nobody all the
-        // same: `authenticate_transaction` charges no gas coin, and the re-run
-        // is metered on `gas_status` alone, with its writes dropped.
+        // from execution only in the object versions. It charges no gas coin
+        // itself: `authenticate_transaction` charges none, and the re-run is
+        // metered on `gas_status` alone, with its writes dropped.
         let (gas_status, result) = self.executor.authenticate_transaction(
             self.store,
             self.protocol_config,
@@ -646,7 +655,9 @@ impl AttestationVerdictContext<'_> {
         });
 
         match result.into_inner() {
-            Ok(()) => AuthenticationFailureBlame::Account,
+            Ok(()) => AuthenticationFailureBlame::Account {
+                rerun_computation_units: gas_status.gas_used(),
+            },
             Err(error) => {
                 // The re-run carries no cancelled input, so a cancellation
                 // here is an internal error, like an invariant violation.
