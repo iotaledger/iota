@@ -144,8 +144,7 @@ impl TrafficControllerMetrics {
                     user, so that it took a forwarder as the client, grouped by the forwarder \
                     (its address, or its network) whose entry broke, and by the reason: no_header, too_few_entries, not_an_address, \
                     not_a_user (an unspecified address, or a loopback address while the forwarder \
-                    does not connect over loopback), too_many_forwarders, or other_header (a forwarder of the chain reads \
-                    another header). These \
+                    does not connect over loopback), or too_many_forwarders. These \
                     requests show a dropped header, a chain of forwarders that `max-hops` does not allow, or a health \
                     check. They do not show traffic on another path: a request from an address \
                     that is not listed is a direct client",
