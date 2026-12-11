@@ -183,7 +183,7 @@ export function Custom() {
                     {
                         icon: 'warn',
                         title: 'Hello-world only',
-                        text: 'The password travels in clear inside the transaction, so anyone who sees one transaction can send the next. Do not protect funds this way.',
+                        text: 'The password travels in clear inside the transaction, so anyone who sees one transaction can take over the account. Do not protect funds this way.',
                         warn: true,
                     },
                 ]}

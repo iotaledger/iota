@@ -132,7 +132,7 @@ The account switches to `password_authenticator`, a custom authenticator that th
 
 :::caution
 
-The password authenticator is a hello-world: the password is an argument of every transaction, so anyone who sees one transaction can send the next. It shows the calls, not a way to protect an account.
+The password authenticator is a hello-world: the password is an argument of every transaction, so anyone who sees one transaction can take over the account. It shows the calls, not a way to protect an account.
 
 :::
 
@@ -148,7 +148,7 @@ Switching back to the built-in authenticator attaches a key again, so it takes a
 
 The SDK sets a gas budget by itself through a simulation without gas coins. The node then simulates with another coin, which gives another nonce, so a key proof fails in it. The demo sets the gas coin of the proof and simulates with that. A simulation does not run the account's authenticator, so the demo adds a tenth of the simulated amount, as the state can change before execution, and the protocol parameter `max_auth_gas`, the most gas that authentication may use. For the other transactions the account sends, it adds `max_auth_gas` to the SDK's own estimate.
 
-```ts file=<rootDir>/examples/smart-account-demo/src/lib/transactions.ts#L93-L137
+```ts file=<rootDir>/examples/smart-account-demo/src/lib/transactions.ts#L93-L151
 ```
 
 The cost stage compares the gas of the same transfer signed the three ways: plain signature, built-in authenticator and password authenticator.

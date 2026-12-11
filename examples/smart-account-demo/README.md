@@ -62,7 +62,7 @@ Three details are easy to get wrong:
 
 [`password_authenticator.move`](move/password_authenticator/sources/password_authenticator.move) stores the hash of a password on the account and accepts a transaction that carries the password.
 
-It is a hello-world example and does not protect an account: the password is an argument of the transaction, so everyone who sees one transaction can send the next one. The demo suggests a random password for each wallet, so that no two demo accounts share one. `remove_password_hash` refuses to remove the hash while the account still uses the authenticator, so the switch back to a key removes it after the switch.
+It is a hello-world example and does not protect an account: the password is an argument of the transaction, so everyone who sees one transaction can take over the account. The demo suggests a random password for each wallet, so that no two demo accounts share one. `remove_password_hash` refuses to remove the hash while the account still uses the authenticator, so the switch back to a key removes it after the switch.
 
 The compiled package is checked in at `src/lib/generated/password_authenticator.json`, and the demo publishes it from the wallet in stage 06. To compile it again after a change, with an `iota` CLI of the network's version:
 

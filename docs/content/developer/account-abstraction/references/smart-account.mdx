@@ -44,7 +44,7 @@ A `PublicKey` holds a scheme flag and the raw key bytes, without the flag.
 `public_key::create(scheme, raw_bytes)` and `public_key::from_prefixed_bytes(flag ‖ raw_bytes)` abort unless:
 
 - the scheme is one of the five above;
-- the raw bytes are a valid point on the scheme's curve, which also rejects a wrong length;
+- for Ed25519, Secp256k1, Secp256r1 and Passkey: the raw bytes have the scheme's length and are a valid point on its curve. The curve checks of Secp256k1, Secp256r1 and Passkey also accept the 65-byte uncompressed form; the length check is what refuses it;
 - for MultiSig: the committee decodes, it has 1 to 10 members, no member is listed twice, every weight is above 0, the threshold is above 0 and at most the total weight, and it has no Ed25519 member next to members of other schemes. Member keys are not checked against their curves.
 
 ## Key ID
@@ -155,6 +155,7 @@ Move aborts, by module:
 | `builtin_authenticator_functions` | 20 | `EInvalidSignature` | The authenticator's argument is not a valid signature by the attached key. |
 | `builtin_authenticator_functions` | 30 | `EBuiltinAuthenticatorWithoutPublicKey` | The built-in authenticator would be set without a key. |
 | `builtin_authenticator_functions` | 31 | `EPublicKeyWithoutBuiltinAuthenticator` | A custom authenticator would be set while a key is attached. |
+| `authenticator_function` | 0 | `EAuthenticatorFunctionRefV1NotCompatibleWithAccount` | `create_auth_function_ref_v1<SmartAccount>` with a function whose authenticator metadata names another account type. |
 | `public_key` | 0 | `EPublicKeyBytesEmpty` | Empty key bytes. |
 | `public_key` | 2 | `EInvalidPublicKeyBytes` | The bytes are not a valid key for the scheme. |
 | `signature_scheme` | 0 | `EUnknownScheme` | Unknown scheme flag, for example in `public_key::from_prefixed_bytes`. |
@@ -195,7 +196,7 @@ The index behind each API follows the chain as checkpoints are processed: a new,
 | Name | Meaning |
 | --- | --- |
 | `enable_smart_accounts` | `SmartAccount` creation and claims create accounts. |
-| `enable_builtin_move_authenticators` | The built-in authenticator runs. |
+| `enable_builtin_move_authenticators` | The built-in authenticator can be set on an account (`builtin_authenticator_function_ref_v1` aborts without it, so account creation, claims and `rotate_to_builtin_authenticator_v1` do too) and runs. |
 | `enable_claim_account_transaction` | `ClaimAccount` transactions are accepted. |
 | `reject_plain_signatures_for_explicit_accounts` | Plain signatures for claimed addresses are refused. |
 | `max_auth_gas` | The most gas, in NANOS, that authentication may use. |
