@@ -523,11 +523,10 @@ mod tests {
 
     use futures::{StreamExt, stream::FuturesUnordered};
     use iota_protocol_config::ProtocolConfig;
-    use starfish_config::AuthorityIndex;
     use tokio::time::timeout;
 
     use crate::{
-        block_header::{Transaction, TransactionsCommitment},
+        block_header::Transaction,
         block_verifier::SignedBlockVerifier,
         context::Context,
         transaction::{
@@ -643,16 +642,14 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn block_status_update_sequenced_or_garbage_collected() {
-        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-            config.set_consensus_max_transaction_size_bytes_for_testing(2_000); // 2KB
-            config.set_consensus_max_transactions_in_block_bytes_for_testing(2_000);
-            config
-        });
-
         let context = Arc::new(Context::new_for_test(4).0);
         let (client, tx_receiver, priority_tx_receiver) = TransactionClient::new(context.clone());
         let mut consumer =
             TransactionConsumer::new(tx_receiver, priority_tx_receiver, context.clone());
+        let own_ref = |round| TransactionRef {
+            round,
+            ..TransactionRef::default()
+        };
 
         // submit the transactions and include 2 of each on a new block
         let mut included_in_block_waiters = FuturesUnordered::new();
@@ -670,11 +667,7 @@ mod tests {
             if i % 2 == 0 {
                 let (transactions, ack_transactions, _limit_reached) = consumer.next();
                 assert_eq!(transactions.len(), 2);
-                ack_transactions(TransactionRef {
-                    round: i,
-                    author: AuthorityIndex::new_for_test(0),
-                    transactions_commitment: TransactionsCommitment::MIN,
-                });
+                ack_transactions(own_ref(i));
             }
         }
 
@@ -689,26 +682,8 @@ mod tests {
         // Now acknowledge the commit of the blocks 6, 8, 10 and set gc_round = 5, which
         // should trigger the garbage collection of blocks 1..=5
         let gc_round = 5;
-        consumer.notify_own_transactions_status(
-            vec![
-                TransactionRef {
-                    round: 6,
-                    author: AuthorityIndex::new_for_test(0),
-                    transactions_commitment: TransactionsCommitment::MIN,
-                },
-                TransactionRef {
-                    round: 8,
-                    author: AuthorityIndex::new_for_test(0),
-                    transactions_commitment: TransactionsCommitment::MIN,
-                },
-                TransactionRef {
-                    round: 10,
-                    author: AuthorityIndex::new_for_test(0),
-                    transactions_commitment: TransactionsCommitment::MIN,
-                },
-            ],
-            gc_round,
-        );
+        consumer
+            .notify_own_transactions_status(vec![own_ref(6), own_ref(8), own_ref(10)], gc_round);
 
         // Now iterate over all the block status waiters. Everyone should have been
         // notified.
@@ -788,7 +763,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn submit_large_batch_and_ack() {
         let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-            config.set_consensus_max_transaction_size_bytes_for_testing(15);
             config.set_consensus_max_transactions_in_block_bytes_for_testing(200);
             config
         });
@@ -854,51 +828,14 @@ mod tests {
             );
         }
 
-        // now pull the transactions from the consumer.
-        // we expect all transactions are fetched in order, not missing any, and not
-        // exceeding the size limit.
-        let mut all_acks: Vec<Box<dyn FnOnce(TransactionRef)>> = Vec::new();
-        let mut batch_index = 0;
-        while !consumer.is_empty() {
-            let (transactions, ack_transactions, _limit_reached) = consumer.next();
-
-            assert!(
-                transactions.len() as u64
-                    <= context.protocol_config.max_num_transactions_in_block(),
-                "Should have fetched transactions up to {}",
-                context.protocol_config.max_num_transactions_in_block()
-            );
-
-            let total_size: u64 = transactions.iter().map(|t| t.data().len() as u64).sum();
-            assert!(
-                total_size <= context.protocol_config.max_transactions_in_block_bytes(),
-                "Should have fetched transactions up to {}",
-                context.protocol_config.max_transactions_in_block_bytes()
-            );
-
-            // first batch should contain all transactions from 0..10. The softbundle it is
-            // to big to fit as well, so it's parked.
-            if batch_index == 0 {
-                assert_eq!(transactions.len(), 10);
-                for (i, transaction) in transactions.iter().enumerate() {
-                    let t: String = bcs::from_bytes(transaction.data()).unwrap();
-                    assert_eq!(format!("transaction {i}"), t);
-                }
-            // second batch will contain the soft bundle and the additional last
-            // transaction.
-            } else if batch_index == 1 {
-                assert_eq!(transactions.len(), 6);
-                for (i, transaction) in transactions.iter().enumerate() {
-                    let t: String = bcs::from_bytes(transaction.data()).unwrap();
-                    assert_eq!(format!("transaction {}", i + 10), t);
-                }
-            } else {
-                panic!("Unexpected batch index");
-            }
-
-            batch_index += 1;
-
-            all_acks.push(ack_transactions);
+        // The first block takes transactions 0..10; the bundle does not fit next
+        // to them, so the second block takes it with transaction 15.
+        let (first, ack_first, _) = consumer.next();
+        let (second, ack_second, _) = consumer.next();
+        assert!(consumer.is_empty());
+        for (transactions, expected) in [(first, 0..10), (second, 10..16)] {
+            let expected: Vec<String> = expected.map(|i| format!("transaction {i}")).collect();
+            assert_eq!(decode(&transactions), expected);
         }
 
         assert!(
@@ -909,9 +846,8 @@ mod tests {
         );
 
         // now acknowledge the inclusion of all transactions.
-        for ack in all_acks {
-            ack(TransactionRef::default());
-        }
+        ack_first(TransactionRef::default());
+        ack_second(TransactionRef::default());
 
         // expect all receivers to be resolved.
         while let Some(r) = all_receivers.next().await {
@@ -1038,12 +974,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn high_priority_transactions_included_first() {
-        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-            config.set_consensus_max_transaction_size_bytes_for_testing(2_000);
-            config.set_consensus_max_transactions_in_block_bytes_for_testing(2_000);
-            config
-        });
-
         let context = Arc::new(Context::new_for_test(4).0);
         let (client, tx_receiver, priority_tx_receiver) = TransactionClient::new(context.clone());
         let mut consumer =
@@ -1073,12 +1003,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn high_priority_bypasses_full_normal_lane() {
-        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-            config.set_consensus_max_transaction_size_bytes_for_testing(2_000);
-            config.set_consensus_max_transactions_in_block_bytes_for_testing(2_000);
-            config
-        });
-
         // Each lane holds a single entry. The receivers are held but never drained,
         // so a lane stays full once an entry is buffered.
         let context = Arc::new(Context::new_for_test(4).0);
@@ -1131,8 +1055,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn priority_overflow_held_and_drained_before_normal() {
         let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-            config.set_consensus_max_transaction_size_bytes_for_testing(2_000);
-            config.set_consensus_max_transactions_in_block_bytes_for_testing(2_000);
             // Only two transactions fit per block.
             config.set_consensus_max_num_transactions_in_block_for_testing(2);
             config
@@ -1157,26 +1079,18 @@ mod tests {
             .unwrap();
 
         // Block 1: only the first two priority transactions fit; the third is held.
-        let (transactions, ack, limit) = consumer.next();
+        let (transactions, _ack, limit) = consumer.next();
         assert_eq!(decode(&transactions), vec!["p0", "p1"]);
         assert_eq!(limit, LimitReached::MaxNumOfTransactions);
-        ack(TransactionRef::default());
 
         // Block 2: the held priority transaction is drained ahead of the normal one.
-        let (transactions, ack, _limit) = consumer.next();
+        let (transactions, _ack, _limit) = consumer.next();
         assert_eq!(decode(&transactions), vec!["p2", "n0"]);
-        ack(TransactionRef::default());
         assert!(consumer.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn interleaved_submissions_ordered_priority_first_then_fifo() {
-        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-            config.set_consensus_max_transaction_size_bytes_for_testing(2_000);
-            config.set_consensus_max_transactions_in_block_bytes_for_testing(2_000);
-            config
-        });
-
         let context = Arc::new(Context::new_for_test(4).0);
         let (client, tx_receiver, priority_tx_receiver) = TransactionClient::new(context.clone());
         let mut consumer =

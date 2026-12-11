@@ -101,37 +101,27 @@ mod test {
         let monitor = CommitVoteMonitor::new(context);
 
         // Observe commit votes for indices 5, 6, 7, 8 from blocks.
-        let blocks = (0..4)
-            .map(|i| {
-                VerifiedBlockHeader::new_for_test(
-                    TestBlockHeader::new(10, i)
-                        .set_commit_votes(vec![CommitRef::new(5 + i as u32, CommitDigest::MIN)])
-                        .build(),
-                )
-            })
-            .collect::<Vec<_>>();
-        for b in blocks {
-            monitor.observe_block(&b);
+        for i in 0..4 {
+            monitor.observe_block(&VerifiedBlockHeader::new_for_test(
+                TestBlockHeader::new(10, i)
+                    .set_commit_votes(vec![CommitRef::new(5 + i as u32, CommitDigest::MIN)])
+                    .build(),
+            ));
         }
 
         // CommitIndex 6 is the highest index supported by a quorum.
         assert_eq!(monitor.quorum_commit_index(), 6);
 
         // Observe new blocks with new votes from authority 0 and 1.
-        let blocks = (0..2)
-            .map(|i| {
-                VerifiedBlockHeader::new_for_test(
-                    TestBlockHeader::new(11, i)
-                        .set_commit_votes(vec![
-                            CommitRef::new(6 + i as u32, CommitDigest::MIN),
-                            CommitRef::new(7 + i as u32, CommitDigest::MIN),
-                        ])
-                        .build(),
-                )
-            })
-            .collect::<Vec<_>>();
-        for b in blocks {
-            monitor.observe_block(&b);
+        for i in 0..2 {
+            monitor.observe_block(&VerifiedBlockHeader::new_for_test(
+                TestBlockHeader::new(11, i)
+                    .set_commit_votes(vec![
+                        CommitRef::new(6 + i as u32, CommitDigest::MIN),
+                        CommitRef::new(7 + i as u32, CommitDigest::MIN),
+                    ])
+                    .build(),
+            ));
         }
 
         // Highest commit index per authority should be 7, 8, 7, 8 now.

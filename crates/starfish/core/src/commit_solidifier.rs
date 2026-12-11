@@ -226,10 +226,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        block_header::{
-            TestBlockHeader, VerifiedBlockHeader, genesis_block_headers, genesis_blocks,
-        },
-        commit::{CommitRef, PendingSubDag},
+        block_header::{BlockRef, Round, TestBlockHeader, VerifiedBlockHeader},
+        commit::{CommitDigest, CommitRef, PendingSubDag},
         context::Context,
         dag_state::{DagState, DataSource},
         encoder::create_encoder,
@@ -237,7 +235,7 @@ mod tests {
         test_dag_builder::DagBuilder,
     };
 
-    /// Test helper struct to encapsulate common test setup and utilities
+    /// The blocks of a test DAG, and a DAG state holding them.
     struct TestSetup {
         dag_state: Arc<RwLock<DagState>>,
         dag_builder: DagBuilder,
@@ -245,20 +243,29 @@ mod tests {
     }
 
     impl TestSetup {
-        /// Creates a new test setup with a full DAG containing the specified
-        /// number of rounds
-        fn new(num_rounds: u32) -> Self {
+        /// Builds `num_rounds` rounds of blocks. The DAG state holds all their
+        /// headers, and the transactions of every block except the
+        /// `(round, block index)` pairs in `without_transactions`.
+        fn new(num_rounds: Round, without_transactions: &[(Round, usize)]) -> Self {
             let (context, _) = Context::new_for_test(2);
             let context = Arc::new(context);
             let dag_state = Arc::new(RwLock::new(DagState::new(
                 context.clone(),
-                Arc::new(crate::storage::mem_store::MemStore::new()),
+                Arc::new(MemStore::new()),
             )));
             let mut dag_builder = DagBuilder::new(context.clone());
-            dag_builder
-                .layers(1..=num_rounds)
-                .build()
-                .persist_layers(dag_state.clone());
+            dag_builder.layers(1..=num_rounds).build();
+
+            let mut state = dag_state.write();
+            state.accept_block_headers(dag_builder.block_headers(1..=num_rounds), DataSource::Test);
+            for round in 1..=num_rounds {
+                for (i, block) in dag_builder.blocks(round..=round).into_iter().enumerate() {
+                    if !without_transactions.contains(&(round, i)) {
+                        state.add_transactions(block.verified_transactions, DataSource::Test);
+                    }
+                }
+            }
+            drop(state);
 
             Self {
                 dag_state,
@@ -267,282 +274,57 @@ mod tests {
             }
         }
 
-        /// Creates a selective DAG state that only contains transactions from
-        /// specified rounds
-        ///
-        /// # Arguments
-        /// * `included_rounds` - Vector of round numbers whose transactions should be included
-        /// * `excluded_transactions` - Vector of (round, block_index) pairs to exclude transactions
-        ///   from specific blocks
-        fn create_selective_dag_state(
-            &self,
-            included_rounds: Vec<u32>,
-            excluded_transactions: Vec<(u32, usize)>,
-        ) -> Arc<RwLock<DagState>> {
-            let selective_dag_state = Arc::new(RwLock::new(DagState::new(
-                self.context.clone(),
-                Arc::new(MemStore::new()),
-            )));
-
-            let mut state = selective_dag_state.write();
-
-            // Add genesis blocks if round 0 is included
-            if included_rounds.contains(&0) {
-                let genesis_blocks = genesis_blocks(&self.context);
-                for (i, block) in genesis_blocks.iter().enumerate() {
-                    state
-                        .accept_block_header(block.verified_block_header.clone(), DataSource::Test);
-                    if !excluded_transactions.contains(&(0, i)) {
-                        state.add_transactions(
-                            block.verified_transactions.clone(),
-                            DataSource::Test,
-                        );
-                    }
-                }
-            }
-
-            // Add blocks from specified rounds
-            for &round in &included_rounds {
-                if round == 0 {
-                    continue;
-                } // Genesis blocks already handled
-
-                let blocks = self.dag_builder.blocks(round..=round);
-                for (i, block) in blocks.iter().enumerate() {
-                    state
-                        .accept_block_header(block.verified_block_header.clone(), DataSource::Test);
-                    if !excluded_transactions.contains(&(round, i)) {
-                        state.add_transactions(
-                            block.verified_transactions.clone(),
-                            DataSource::Test,
-                        );
-                    }
-                }
-            }
-
-            drop(state);
-            selective_dag_state
-        }
-
-        /// Creates a CommitSolidifier with a selective DAG state
-        fn create_selective_commit_solidifier(
-            &self,
-            included_rounds: Vec<u32>,
-            excluded_blocks: Vec<(u32, usize)>,
-        ) -> (CommitSolidifier, Arc<RwLock<DagState>>) {
-            let selective_dag_state =
-                self.create_selective_dag_state(included_rounds, excluded_blocks);
-            let commit_solidifier = CommitSolidifier::new(selective_dag_state.clone());
-            (commit_solidifier, selective_dag_state)
-        }
-
-        /// Adds missing transactions for specific blocks back to the DAG state
-        fn add_missing_transactions(
-            &self,
-            dag_state: &Arc<RwLock<DagState>>,
-            blocks: &[(u32, usize)],
-        ) {
-            let mut state = dag_state.write();
-            for &(round, block_index) in blocks {
-                if round == 0 {
-                    let genesis_blocks = genesis_blocks(&self.context);
-                    if let Some(block) = genesis_blocks.get(block_index) {
-                        state.add_transactions(
-                            block.verified_transactions.clone(),
-                            DataSource::Test,
-                        );
-                    }
-                } else {
-                    let blocks = self.dag_builder.blocks(round..=round);
-                    if let Some(block) = blocks.get(block_index) {
-                        state.add_transactions(
-                            block.verified_transactions.clone(),
-                            DataSource::Test,
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// Builder for creating PendingSubDag instances with a fluent API
-    struct SubDagBuilder {
-        index: u32,
-        leader_round: u32,
-        leader_index: usize,
-        block_specs: Vec<BlockSpec>,
-        committed_refs: Vec<TransactionRef>,
-        setup: Arc<TestSetup>,
-    }
-
-    #[derive(Clone)]
-    struct BlockSpec {
-        round: u32,
-        indices: Option<Vec<usize>>, // None means all blocks, Some(vec) means specific indices
-    }
-
-    impl BlockSpec {
-        fn all_from_round(round: u32) -> Self {
-            Self {
-                round,
-                indices: None,
+        /// Adds the transactions of the `(round, block index)` pairs to the DAG
+        /// state.
+        fn add_transactions(&self, blocks: &[(Round, usize)]) {
+            let mut state = self.dag_state.write();
+            for &(round, index) in blocks {
+                let transactions = self.dag_builder.blocks(round..=round)[index]
+                    .verified_transactions
+                    .clone();
+                state.add_transactions(transactions, DataSource::Test);
             }
         }
 
-        fn specific_from_round(round: u32, indices: Vec<usize>) -> Self {
-            Self {
-                round,
-                indices: Some(indices),
-            }
+        /// The transaction ref of the block at `index` in `round`.
+        fn transaction_ref(&self, round: Round, index: usize) -> TransactionRef {
+            self.dag_builder.block_headers(round..=round)[index].transaction_ref()
         }
 
-        fn skip_first_from_round(round: u32) -> Self {
-            // Helper to skip the first block
-            Self {
-                round,
-                indices: Some(vec![]),
-            } // Will be populated dynamically
-        }
-    }
-
-    impl SubDagBuilder {
-        fn new(setup: Arc<TestSetup>, index: u32) -> Self {
-            Self {
-                index,
-                leader_round: 0,
-                leader_index: 0,
-                block_specs: Vec::new(),
-                committed_refs: Vec::new(),
-                setup,
-            }
-        }
-
-        fn leader(mut self, round: u32, index: usize) -> Self {
-            self.leader_round = round;
-            self.leader_index = index;
-            self
-        }
-
-        fn with_blocks(mut self, specs: Vec<BlockSpec>) -> Self {
-            self.block_specs = specs;
-            self
-        }
-
-        fn with_committed_refs_from_round(mut self, round: u32) -> Self {
-            let refs = if round == 0 {
-                genesis_blocks(&self.setup.context)
-                    .iter()
-                    .map(|b| b.verified_block_header.transaction_ref())
-                    .collect()
-            } else {
-                self.setup
-                    .dag_builder
-                    .block_headers(round..=round)
-                    .iter()
-                    .map(|b| b.transaction_ref())
-                    .collect()
-            };
-            self.committed_refs = refs;
-            self
-        }
-
-        fn with_committed_refs(mut self, refs: Vec<TransactionRef>) -> Self {
-            self.committed_refs = refs;
-            self
-        }
-
-        fn build(self) -> PendingSubDag {
-            // Get leader block
-            let leader = if self.leader_round == 0 {
-                genesis_blocks(&self.setup.context)[self.leader_index].reference()
-            } else {
-                self.setup
-                    .dag_builder
-                    .block_headers(self.leader_round..=self.leader_round)[self.leader_index]
-                    .reference()
-            };
-
-            // Collect all blocks based on specs
-            let mut all_committed_block_headers = Vec::new();
-
-            for spec in &self.block_specs {
-                let headers = if spec.round == 0 {
-                    genesis_block_headers(&self.setup.context)
-                } else {
-                    self.setup
-                        .dag_builder
-                        .block_headers(spec.round..=spec.round)
-                };
-
-                match &spec.indices {
-                    None => all_committed_block_headers.extend(headers),
-                    Some(indices) => {
-                        if indices.is_empty() {
-                            // Special case: skip first
-                            all_committed_block_headers.extend(headers.into_iter().skip(1));
-                        } else {
-                            for &i in indices {
-                                if let Some(header) = headers.get(i) {
-                                    all_committed_block_headers.push(header.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Add a leader block if not already included
-            let leader_header = if self.leader_round == 0 {
-                genesis_blocks(&self.setup.context)[self.leader_index]
-                    .verified_block_header
-                    .clone()
-            } else {
-                self.setup
-                    .dag_builder
-                    .block_headers(self.leader_round..=self.leader_round)[self.leader_index]
-                    .clone()
-            };
-
-            if !all_committed_block_headers
+        /// The transaction refs of every block in `round`.
+        fn transaction_refs_of_round(&self, round: Round) -> Vec<TransactionRef> {
+            self.dag_builder
+                .block_headers(round..=round)
                 .iter()
-                .any(|b| b.reference() == leader)
-            {
-                all_committed_block_headers.push(leader_header);
-            }
-
-            PendingSubDag::new(
-                leader,
-                all_committed_block_headers.clone(),
-                all_committed_block_headers
-                    .iter()
-                    .map(|h| h.reference())
-                    .collect(),
-                self.committed_refs,
-                123456,
-                CommitRef {
-                    index: self.index,
-                    digest: crate::commit::CommitDigest::MIN,
-                },
-                vec![],
-            )
+                .map(|header| header.transaction_ref())
+                .collect()
         }
+    }
+
+    /// A commit at `index` of the transactions in `committed_transaction_refs`.
+    /// It has no leader or headers, which the solidifier only passes on.
+    fn pending_subdag(
+        index: CommitIndex,
+        committed_transaction_refs: Vec<TransactionRef>,
+    ) -> PendingSubDag {
+        PendingSubDag::new(
+            BlockRef::MIN,
+            vec![],
+            vec![],
+            committed_transaction_refs,
+            0,
+            CommitRef::new(index, CommitDigest::MIN),
+            vec![],
+        )
     }
 
     /// Tests the happy path where a single sub-dag is successfully committed.
     #[tokio::test]
     async fn test_happy_path_commit() {
-        let setup = Arc::new(TestSetup::new(3));
+        let setup = TestSetup::new(3, &[]);
         let mut commit_solidifier = CommitSolidifier::new(setup.dag_state.clone());
 
-        let subdag = SubDagBuilder::new(setup, 1)
-            .leader(3, 0)
-            .with_blocks(vec![
-                BlockSpec::all_from_round(0),
-                BlockSpec::all_from_round(1),
-                BlockSpec::all_from_round(2),
-            ])
-            .with_committed_refs_from_round(1)
-            .build();
+        let subdag = pending_subdag(1, setup.transaction_refs_of_round(1));
 
         let (committed, missing) = commit_solidifier.try_get_solid_sub_dags(&[subdag]);
         assert_eq!(committed.len(), 1);
@@ -556,28 +338,15 @@ mod tests {
     /// solidification nor enters the missing set.
     #[tokio::test]
     async fn test_empty_transactions_solidify_without_payload() {
-        let setup = Arc::new(TestSetup::new(3));
+        let setup = TestSetup::new(3, &[]);
         let mut commit_solidifier = CommitSolidifier::new(setup.dag_state.clone());
 
         let mut encoder = create_encoder(&setup.context);
         let empty_header = VerifiedBlockHeader::new_for_test(
             TestBlockHeader::new_with_commitment(1, 1, &setup.context, &mut encoder).build(),
         );
-        setup
-            .dag_state
-            .write()
-            .accept_block_header(empty_header.clone(), DataSource::Test);
-        let empty_ref = empty_header.transaction_ref();
 
-        let subdag = SubDagBuilder::new(setup.clone(), 1)
-            .leader(3, 0)
-            .with_blocks(vec![
-                BlockSpec::all_from_round(0),
-                BlockSpec::all_from_round(1),
-                BlockSpec::all_from_round(2),
-            ])
-            .with_committed_refs(vec![empty_ref])
-            .build();
+        let subdag = pending_subdag(1, vec![empty_header.transaction_ref()]);
 
         let (committed, missing) = commit_solidifier.try_get_solid_sub_dags(&[subdag]);
         assert_eq!(committed.len(), 1);
@@ -589,24 +358,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_commit_after_missing_blocks_arrive() {
-        let setup = Arc::new(TestSetup::new(3));
-        let (mut commit_solidifier, selective_dag_state) = setup
-            .create_selective_commit_solidifier(
-                vec![1, 2, 3],
-                vec![(1, 0)], // Exclude the first transactions from round 1
-            );
+        // Without the transactions of the first block of round 1.
+        let setup = TestSetup::new(3, &[(1, 0)]);
+        let mut commit_solidifier = CommitSolidifier::new(setup.dag_state.clone());
 
-        let committed_ref = setup.dag_builder.block_headers(1..=1)[0].transaction_ref();
-
-        let subdag = SubDagBuilder::new(setup.clone(), 1)
-            .leader(3, 0)
-            .with_blocks(vec![
-                BlockSpec::all_from_round(0),
-                BlockSpec::all_from_round(1),
-                BlockSpec::all_from_round(2),
-            ])
-            .with_committed_refs(vec![committed_ref])
-            .build();
+        let committed_ref = setup.transaction_ref(1, 0);
+        let subdag = pending_subdag(1, vec![committed_ref]);
 
         // The first attempt should fail due to a missing block
         let (committed, missing) =
@@ -617,7 +374,7 @@ mod tests {
         assert_eq!(commit_solidifier.last_solid_committed_index, 0);
 
         // Add the missing block
-        setup.add_missing_transactions(&selective_dag_state, &[(1, 0)]);
+        setup.add_transactions(&[(1, 0)]);
 
         // The second attempt should succeed
         let (committed, missing) = commit_solidifier.try_get_solid_sub_dags(&[]);
@@ -629,24 +386,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_multiple_subdags_in_order() {
-        let setup = Arc::new(TestSetup::new(4));
+        let setup = TestSetup::new(4, &[]);
         let mut commit_solidifier = CommitSolidifier::new(setup.dag_state.clone());
 
-        let subdag1 = SubDagBuilder::new(setup.clone(), 1)
-            .leader(3, 0)
-            .with_blocks(vec![
-                BlockSpec::all_from_round(0),
-                BlockSpec::all_from_round(1),
-                BlockSpec::all_from_round(2),
-            ])
-            .with_committed_refs_from_round(1)
-            .build();
-
-        let subdag2 = SubDagBuilder::new(setup, 2)
-            .leader(4, 0)
-            .with_blocks(vec![BlockSpec::skip_first_from_round(3)])
-            .with_committed_refs_from_round(2)
-            .build();
+        let subdag1 = pending_subdag(1, setup.transaction_refs_of_round(1));
+        let subdag2 = pending_subdag(2, setup.transaction_refs_of_round(2));
 
         let (committed, missing) = commit_solidifier.try_get_solid_sub_dags(&[subdag1, subdag2]);
         assert_eq!(committed.len(), 2);
@@ -657,24 +401,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_out_of_order_subdags() {
-        let setup = Arc::new(TestSetup::new(4));
+        let setup = TestSetup::new(4, &[]);
         let mut commit_solidifier = CommitSolidifier::new(setup.dag_state.clone());
 
-        let subdag1 = SubDagBuilder::new(setup.clone(), 1)
-            .leader(3, 0)
-            .with_blocks(vec![
-                BlockSpec::all_from_round(0),
-                BlockSpec::all_from_round(1),
-                BlockSpec::all_from_round(2),
-            ])
-            .with_committed_refs_from_round(1)
-            .build();
-
-        let subdag2 = SubDagBuilder::new(setup, 2)
-            .leader(4, 0)
-            .with_blocks(vec![BlockSpec::skip_first_from_round(3)])
-            .with_committed_refs_from_round(2)
-            .build();
+        let subdag1 = pending_subdag(1, setup.transaction_refs_of_round(1));
+        let subdag2 = pending_subdag(2, setup.transaction_refs_of_round(2));
 
         // Submit out of order
         let (committed, missing) = commit_solidifier.try_get_solid_sub_dags(&[subdag2, subdag1]);
@@ -693,8 +424,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_empty_subdag_commit() {
-        let setup = Arc::new(TestSetup::new(2));
-        let mut commit_solidifier = CommitSolidifier::new(setup.dag_state.clone());
+        let setup = TestSetup::new(2, &[]);
+        let mut commit_solidifier = CommitSolidifier::new(setup.dag_state);
 
         let (committed, missing) = commit_solidifier.try_get_solid_sub_dags(&[]);
         assert!(committed.is_empty());
@@ -705,18 +436,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_duplicate_subdag_commit() {
-        let setup = Arc::new(TestSetup::new(3));
+        let setup = TestSetup::new(3, &[]);
         let mut commit_solidifier = CommitSolidifier::new(setup.dag_state.clone());
 
-        let subdag1 = SubDagBuilder::new(setup, 1)
-            .leader(3, 0)
-            .with_blocks(vec![
-                BlockSpec::all_from_round(0),
-                BlockSpec::all_from_round(1),
-                BlockSpec::all_from_round(2),
-            ])
-            .with_committed_refs_from_round(1)
-            .build();
+        let subdag1 = pending_subdag(1, setup.transaction_refs_of_round(1));
 
         let (committed, missing) =
             commit_solidifier.try_get_solid_sub_dags(&[subdag1.clone(), subdag1]);
@@ -728,24 +451,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_out_of_order_commit_calls() {
-        let setup = Arc::new(TestSetup::new(4));
+        let setup = TestSetup::new(4, &[]);
         let mut commit_solidifier = CommitSolidifier::new(setup.dag_state.clone());
 
-        let subdag1 = SubDagBuilder::new(setup.clone(), 1)
-            .leader(3, 0)
-            .with_blocks(vec![
-                BlockSpec::all_from_round(0),
-                BlockSpec::all_from_round(1),
-                BlockSpec::all_from_round(2),
-            ])
-            .with_committed_refs_from_round(1)
-            .build();
-
-        let subdag2 = SubDagBuilder::new(setup, 2)
-            .leader(4, 0)
-            .with_blocks(vec![BlockSpec::skip_first_from_round(3)])
-            .with_committed_refs_from_round(2)
-            .build();
+        let subdag1 = pending_subdag(1, setup.transaction_refs_of_round(1));
+        let subdag2 = pending_subdag(2, setup.transaction_refs_of_round(2));
 
         // First submit subdag2 (index 2)
         let (committed, missing) =
@@ -768,37 +478,13 @@ mod tests {
     async fn test_all_missing_refs_are_collected() {
         telemetry_subscribers::init_for_testing();
 
-        let setup = Arc::new(TestSetup::new(4));
-        let (mut commit_solidifier, selective_dag_state) = setup
-            .create_selective_commit_solidifier(
-                vec![1, 2, 3, 4],
-                vec![(1, 0), (2, 0)], // Exclude the first transactions from rounds 1 and 2
-            );
+        // Without the transactions of the first blocks of rounds 1 and 2.
+        let setup = TestSetup::new(4, &[(1, 0), (2, 0)]);
+        let mut commit_solidifier = CommitSolidifier::new(setup.dag_state.clone());
 
-        let subdag1 = SubDagBuilder::new(setup.clone(), 1)
-            .leader(2, 0)
-            .with_blocks(vec![
-                BlockSpec::all_from_round(0),
-                BlockSpec::all_from_round(1),
-            ])
-            .with_committed_refs(vec![]) // No committed refs
-            .build();
-
-        let subdag2_committed_ref = setup.dag_builder.block_headers(1..=1)[0].transaction_ref();
-
-        let subdag2 = SubDagBuilder::new(setup.clone(), 2)
-            .leader(3, 0)
-            .with_blocks(vec![BlockSpec::skip_first_from_round(2)])
-            .with_committed_refs(vec![subdag2_committed_ref])
-            .build();
-
-        let subdag3_committed_ref = setup.dag_builder.block_headers(2..=2)[0].transaction_ref();
-
-        let subdag3 = SubDagBuilder::new(setup.clone(), 3)
-            .leader(4, 0)
-            .with_blocks(vec![BlockSpec::skip_first_from_round(3)])
-            .with_committed_refs(vec![subdag3_committed_ref])
-            .build();
+        let subdag1 = pending_subdag(1, vec![]);
+        let subdag2 = pending_subdag(2, vec![setup.transaction_ref(1, 0)]);
+        let subdag3 = pending_subdag(3, vec![setup.transaction_ref(2, 0)]);
 
         // Initial commit attempts
         let (committed, missing) =
@@ -821,14 +507,14 @@ mod tests {
         assert_eq!(commit_solidifier.pending_subdags.len(), 2);
 
         // Add missing block from round 1
-        setup.add_missing_transactions(&selective_dag_state, &[(1, 0)]);
+        setup.add_transactions(&[(1, 0)]);
         let (committed, _missing) = commit_solidifier.try_get_solid_sub_dags(&[]);
         assert_eq!(committed.len(), 1); // subdag2 commits
         assert_eq!(committed[0].commit_ref, subdag2.commit_ref);
         assert_eq!(commit_solidifier.last_solid_committed_index, 2);
 
         // Add missing block from round 2
-        setup.add_missing_transactions(&selective_dag_state, &[(2, 0)]);
+        setup.add_transactions(&[(2, 0)]);
         let (committed, _missing) = commit_solidifier.try_get_solid_sub_dags(&[]);
         assert_eq!(committed.len(), 1); // subdag3 commits
         assert_eq!(committed[0].commit_ref, subdag3.commit_ref);
@@ -838,43 +524,24 @@ mod tests {
 
     #[tokio::test]
     async fn test_duplicate_missing_refs_reported_once() {
-        let setup = Arc::new(TestSetup::new(4));
-        let (mut commit_solidifier, selective_dag_state) = setup
-            .create_selective_commit_solidifier(
-                vec![1, 2, 3, 4],
-                vec![(1, 0)], // Exclude the first transactions from round 1
-            );
+        // Without the transactions of the first block of round 1.
+        let setup = TestSetup::new(4, &[(1, 0)]);
+        let mut commit_solidifier = CommitSolidifier::new(setup.dag_state.clone());
 
-        let subdag1 = SubDagBuilder::new(setup.clone(), 1)
-            .leader(2, 0)
-            .with_blocks(vec![
-                BlockSpec::all_from_round(0),
-                BlockSpec::all_from_round(1),
-            ])
-            .with_committed_refs(vec![])
-            .build();
-
-        let missing_ref = setup.dag_builder.block_headers(1..=1)[0].transaction_ref();
-        let present_ref = setup.dag_builder.block_headers(2..=2)[0].transaction_ref();
+        let missing_ref = setup.transaction_ref(1, 0);
+        let present_ref = setup.transaction_ref(2, 0);
 
         // The missing ref is listed twice in one commit and again in the next.
-        let subdag2 = SubDagBuilder::new(setup.clone(), 2)
-            .leader(3, 0)
-            .with_blocks(vec![BlockSpec::skip_first_from_round(1)])
-            .with_committed_refs(vec![missing_ref, missing_ref])
-            .build();
-        let subdag3 = SubDagBuilder::new(setup.clone(), 3)
-            .leader(4, 0)
-            .with_blocks(vec![BlockSpec::skip_first_from_round(3)])
-            .with_committed_refs(vec![missing_ref, present_ref])
-            .build();
+        let subdag1 = pending_subdag(1, vec![]);
+        let subdag2 = pending_subdag(2, vec![missing_ref, missing_ref]);
+        let subdag3 = pending_subdag(3, vec![missing_ref, present_ref]);
 
         let (committed, missing) =
             commit_solidifier.try_get_solid_sub_dags(&[subdag1, subdag2, subdag3]);
         assert_eq!(committed.len(), 1);
         assert_eq!(missing, vec![missing_ref]);
 
-        setup.add_missing_transactions(&selective_dag_state, &[(1, 0)]);
+        setup.add_transactions(&[(1, 0)]);
 
         let (committed, missing) = commit_solidifier.try_get_solid_sub_dags(&[]);
         assert_eq!(committed.len(), 2);
@@ -884,43 +551,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_gaps_in_subdags_sequence() {
-        let setup = Arc::new(TestSetup::new(5));
-        let (mut commit_solidifier, selective_dag_state) = setup
-            .create_selective_commit_solidifier(
-                vec![1, 2, 3, 4, 5],
-                vec![(1, 0), (3, 0)], // Exclude first transactions from rounds 1 and 3
-            );
+        // Without the transactions of the first blocks of rounds 1 and 3.
+        let setup = TestSetup::new(5, &[(1, 0), (3, 0)]);
+        let mut commit_solidifier = CommitSolidifier::new(setup.dag_state.clone());
 
-        let subdag1 = SubDagBuilder::new(setup.clone(), 1)
-            .leader(1, 0)
-            .with_blocks(vec![BlockSpec::all_from_round(0)])
-            .with_committed_refs(vec![])
-            .build();
-
-        let subdag2 = SubDagBuilder::new(setup.clone(), 2)
-            .leader(2, 0)
-            .with_blocks(vec![BlockSpec::skip_first_from_round(1)])
-            .with_committed_refs(vec![])
-            .build();
-
-        let subdag3_committed_ref = setup.dag_builder.block_headers(1..=1)[0].transaction_ref();
-
-        let subdag3 = SubDagBuilder::new(setup.clone(), 3)
-            .leader(4, 0)
-            .with_blocks(vec![
-                BlockSpec::skip_first_from_round(2),
-                BlockSpec::specific_from_round(3, vec![0]),
-            ])
-            .with_committed_refs(vec![subdag3_committed_ref])
-            .build();
-
-        let subdag5_committed_ref = setup.dag_builder.block_headers(3..=3)[0].transaction_ref();
-
-        let subdag5 = SubDagBuilder::new(setup.clone(), 5) // Gap: missing index 4
-            .leader(5, 0)
-            .with_blocks(vec![BlockSpec::skip_first_from_round(4)])
-            .with_committed_refs(vec![subdag5_committed_ref])
-            .build();
+        let subdag1 = pending_subdag(1, vec![]);
+        let subdag2 = pending_subdag(2, vec![]);
+        let subdag3 = pending_subdag(3, vec![setup.transaction_ref(1, 0)]);
+        // Gap: missing index 4
+        let subdag5 = pending_subdag(5, vec![setup.transaction_ref(3, 0)]);
 
         // Initial commit - should commit first two, buffer the rest
         let (committed, missing) =
@@ -931,13 +570,13 @@ mod tests {
         assert_eq!(commit_solidifier.last_solid_committed_index, 2);
 
         // Add missing transaction for subdag3
-        setup.add_missing_transactions(&selective_dag_state, &[(1, 0)]);
+        setup.add_transactions(&[(1, 0)]);
         let (committed, _missing) = commit_solidifier.try_get_solid_sub_dags(&[]);
         assert_eq!(committed.len(), 1); // subdag3 commits
         assert_eq!(commit_solidifier.last_solid_committed_index, 3);
 
         // Add missing transaction for subdag5
-        setup.add_missing_transactions(&selective_dag_state, &[(3, 0)]);
+        setup.add_transactions(&[(3, 0)]);
         let (committed, _missing) = commit_solidifier.try_get_solid_sub_dags(&[]);
         assert!(committed.is_empty()); // subdag5 can't commit due to a gap (missing index 4)
         assert_eq!(commit_solidifier.pending_subdags.len(), 1); // subdag5 still pending
@@ -946,30 +585,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_missing_transaction_data() {
-        let setup = Arc::new(TestSetup::new(4));
-        let (mut commit_solidifier, selective_dag_state) = setup
-            .create_selective_commit_solidifier(
-                vec![1, 2, 3, 4],
-                vec![(1, 0), (2, 1)], /* Exclude transactions from round 1 block 0 and round 2
-                                       * block 1 */
-            );
+        // Without the transactions of round 1 block 0 and round 2 block 1.
+        let setup = TestSetup::new(4, &[(1, 0), (2, 1)]);
+        let mut commit_solidifier = CommitSolidifier::new(setup.dag_state.clone());
 
         // Create subdags that reference the missing transactions
-        let subdag1_committed_ref = setup.dag_builder.block_headers(1..=1)[0].transaction_ref();
-
-        let subdag1 = SubDagBuilder::new(setup.clone(), 1)
-            .leader(3, 0)
-            .with_blocks(vec![BlockSpec::all_from_round(1)])
-            .with_committed_refs(vec![subdag1_committed_ref])
-            .build();
-
-        let subdag2_committed_ref = setup.dag_builder.block_headers(2..=2)[1].transaction_ref();
-
-        let subdag2 = SubDagBuilder::new(setup.clone(), 2)
-            .leader(4, 0)
-            .with_blocks(vec![BlockSpec::all_from_round(2)])
-            .with_committed_refs(vec![subdag2_committed_ref])
-            .build();
+        let subdag1_committed_ref = setup.transaction_ref(1, 0);
+        let subdag1 = pending_subdag(1, vec![subdag1_committed_ref]);
+        let subdag2_committed_ref = setup.transaction_ref(2, 1);
+        let subdag2 = pending_subdag(2, vec![subdag2_committed_ref]);
 
         // Add subdags to commit_solidifier
         commit_solidifier.try_get_solid_sub_dags(&[subdag1, subdag2]);
@@ -981,7 +605,7 @@ mod tests {
         assert!(missing.contains(&subdag2_committed_ref));
 
         // Add one missing transaction
-        setup.add_missing_transactions(&selective_dag_state, &[(1, 0)]);
+        setup.add_transactions(&[(1, 0)]);
 
         // Check missing transactions again
         let missing = commit_solidifier.get_missing_transaction_data();
@@ -989,7 +613,7 @@ mod tests {
         assert!(missing.contains(&subdag2_committed_ref));
 
         // Add the remaining missing transaction
-        setup.add_missing_transactions(&selective_dag_state, &[(2, 1)]);
+        setup.add_transactions(&[(2, 1)]);
 
         // Should now have no missing transactions
         let missing = commit_solidifier.get_missing_transaction_data();
@@ -1000,31 +624,15 @@ mod tests {
     /// output once their transactions arrive.
     #[tokio::test]
     async fn test_remove_pending_subdags_up_to() {
-        let setup = Arc::new(TestSetup::new(4));
-        let (mut commit_solidifier, selective_dag_state) =
-            setup.create_selective_commit_solidifier(vec![1, 2, 3, 4], vec![(1, 0), (2, 0)]);
+        let setup = TestSetup::new(4, &[(1, 0), (2, 0)]);
+        let mut commit_solidifier = CommitSolidifier::new(setup.dag_state.clone());
 
-        let dropped_ref = setup.dag_builder.block_headers(1..=1)[0].transaction_ref();
-        let kept_ref = setup.dag_builder.block_headers(2..=2)[0].transaction_ref();
+        let dropped_ref = setup.transaction_ref(1, 0);
+        let kept_ref = setup.transaction_ref(2, 0);
 
-        let subdag1 = SubDagBuilder::new(setup.clone(), 1)
-            .leader(2, 0)
-            .with_blocks(vec![
-                BlockSpec::all_from_round(0),
-                BlockSpec::all_from_round(1),
-            ])
-            .with_committed_refs(vec![dropped_ref])
-            .build();
-        let subdag2 = SubDagBuilder::new(setup.clone(), 2)
-            .leader(3, 0)
-            .with_blocks(vec![BlockSpec::skip_first_from_round(2)])
-            .with_committed_refs(vec![])
-            .build();
-        let subdag3 = SubDagBuilder::new(setup.clone(), 3)
-            .leader(4, 0)
-            .with_blocks(vec![BlockSpec::skip_first_from_round(3)])
-            .with_committed_refs(vec![kept_ref])
-            .build();
+        let subdag1 = pending_subdag(1, vec![dropped_ref]);
+        let subdag2 = pending_subdag(2, vec![]);
+        let subdag3 = pending_subdag(3, vec![kept_ref]);
 
         let (committed, _missing) =
             commit_solidifier.try_get_solid_sub_dags(&[subdag1, subdag2, subdag3.clone()]);
@@ -1046,7 +654,7 @@ mod tests {
             BTreeSet::from([kept_ref])
         );
 
-        setup.add_missing_transactions(&selective_dag_state, &[(2, 0)]);
+        setup.add_transactions(&[(2, 0)]);
         let (committed, missing) = commit_solidifier.try_get_solid_sub_dags(&[]);
         assert!(missing.is_empty());
         assert_eq!(committed.len(), 1);

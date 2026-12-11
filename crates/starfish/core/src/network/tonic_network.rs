@@ -2613,8 +2613,8 @@ mod tests {
     /// A fetch response budget is the maximum number of entries the response
     /// may carry times the maximum entry size, whatever the local per-fetch
     /// caps are.
-    #[tokio::test]
-    async fn fetch_response_budgets_ignore_local_caps() {
+    #[test]
+    fn fetch_response_budgets_ignore_local_caps() {
         let (mut context, _keys) = Context::new_for_test(4);
         context.parameters.max_headers_per_commit_sync_fetch = 7;
         context.parameters.max_headers_per_header_sync_fetch = 11;
@@ -2622,11 +2622,10 @@ mod tests {
         context
             .parameters
             .max_transactions_per_transaction_sync_fetch = 9;
-        let committee_size = context.committee.size();
-        let context = Arc::new(context);
 
         // Every entry is budgeted with the descriptor it occupies once collected.
-        let header_entry = max_signed_block_header_bytes(committee_size) + size_of::<Bytes>();
+        let header_entry =
+            max_signed_block_header_bytes(context.committee.size()) + size_of::<Bytes>();
         // Commit sync and live header sync are budgeted at the headers they
         // requested, since the server returns only those.
         assert_eq!(
@@ -2749,13 +2748,11 @@ mod tests {
         use std::time::Duration;
 
         use http::uri::PathAndQuery;
-        use parking_lot::Mutex;
         use prometheus_filtered::core::Collector;
         use tonic::{Request, client::Grpc};
         use tonic_prost::ProstCodec;
 
-        use super::{Channel, FetchCommitsRequest, FetchCommitsResponse, TonicManager};
-        use crate::network::test_network::TestService;
+        use super::{Channel, FetchCommitsRequest, FetchCommitsResponse};
 
         const UNKNOWN_METHODS: usize = 128;
 
@@ -2782,24 +2779,8 @@ mod tests {
             .map(|_| ())
         }
 
-        let (context, keys) = Context::new_for_test(4);
-        let server_index = context.committee.to_authority_index(0).unwrap();
-        let server_context = Arc::new(context.clone().with_authority_index(server_index));
-        let mut server = TonicManager::new(server_context.clone(), keys[0].0.clone());
-        server
-            .install_service(
-                Arc::new(Mutex::new(TestService::new())),
-                Arc::new(MisbehaviorStore::new(&context)),
-            )
-            .await;
-
-        let client_context = Arc::new(
-            context
-                .clone()
-                .with_authority_index(context.committee.to_authority_index(1).unwrap()),
-        );
-        let client =
-            TonicManager::<Mutex<TestService>>::new(client_context, keys[1].0.clone()).client();
+        let (server, client, server_index, _) =
+            serve(Arc::new(Mutex::new(TestService::new()))).await;
         let channel = client
             .channel_pool
             .get_channel(
@@ -2818,7 +2799,7 @@ mod tests {
             assert_eq!(status.code(), tonic::Code::Unimplemented);
         }
 
-        let inbound = &server_context.metrics.network_metrics.inbound;
+        let inbound = &server.context.metrics.network_metrics.inbound;
         assert_eq!(routes(&inbound.requests), ["unknown"]);
         assert_eq!(routes(&inbound.inflight_requests), ["unknown"]);
         assert_eq!(routes(&inbound.request_latency), ["unknown"]);
@@ -2888,8 +2869,11 @@ mod tests {
                     .await
             }
         });
-        // Let the long caller take the connect lock first.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let lock = &client.channel_pool.connecting[peer.value()];
+        wait_until("the long caller never took the connect lock", || {
+            lock.try_lock().is_err()
+        })
+        .await;
 
         let short = tokio::time::timeout(
             Duration::from_secs(5),
@@ -3249,21 +3233,12 @@ mod tests {
         let reclaimed = metrics
             .admission_reclaimed
             .with_label_values(&["commit_fetch"]);
-        let settles = async |what: &str, holds: &dyn Fn() -> bool| {
-            for _ in 0..500 {
-                if holds() {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            panic!("{what}");
-        };
 
         // The peer's first fetch is outside the shared budget; its second takes
         // the whole budget.
         let first = fetch().await.expect("the first fetch is admitted");
         let second = fetch().await.expect("the second fetch is admitted");
-        settles("the unread fetches are not counted in use", &|| {
+        wait_until("the unread fetches are not counted in use", || {
             in_use.get() == 2
         })
         .await;
@@ -3275,7 +3250,7 @@ mod tests {
 
         // At the deadline the shared budget is free again; the peer's own slots
         // are not.
-        settles("the unread responses were not reclaimed", &|| {
+        wait_until("the unread responses were not reclaimed", || {
             reclaimed.get() == 2
         })
         .await;
@@ -3307,9 +3282,8 @@ mod tests {
                 tonic::Code::DeadlineExceeded
             );
         }
-        settles("the ended streams keep their slots", &|| in_use.get() == 0).await;
-        // The deadline fired once for each response that was never read.
-        tokio::time::sleep(SEND_TIMEOUT).await;
+        wait_until("the ended streams keep their slots", || in_use.get() == 0).await;
+        // The dropped fetch gave its slot back before its own deadline.
         assert_eq!(reclaimed.get(), 2);
     }
 
@@ -3322,14 +3296,8 @@ mod tests {
     async fn a_fast_sync_response_arrives_chunk_by_chunk() {
         use std::time::Duration;
 
-        use bytes::Bytes;
-        use parking_lot::Mutex;
+        use crate::network::NetworkClient as _;
 
-        use super::TonicManager;
-        use crate::network::{NetworkClient as _, test_network::TestService};
-
-        let (context, keys) = Context::new_for_test(4);
-        let server_index = context.committee.to_authority_index(0).unwrap();
         // Sized for four transaction references each, so the requester accepts
         // up to eight entries.
         let commits = vec![Bytes::from(vec![1u8; 4 * SERIALIZED_TRANSACTION_REF_BYTES]); 2];
@@ -3348,25 +3316,7 @@ mod tests {
             .map(Ok)
             .chain([Err(ConsensusError::Shutdown)])
             .collect();
-        let mut server = TonicManager::new(
-            Arc::new(context.clone().with_authority_index(server_index)),
-            keys[0].0.clone(),
-        );
-        server
-            .install_service(
-                Arc::new(Mutex::new(service)),
-                Arc::new(MisbehaviorStore::new(&context)),
-            )
-            .await;
-        let client = TonicManager::<Mutex<TestService>>::new(
-            Arc::new(
-                context
-                    .clone()
-                    .with_authority_index(context.committee.to_authority_index(1).unwrap()),
-            ),
-            keys[1].0.clone(),
-        )
-        .client();
+        let (_server, client, server_index, _) = serve(Arc::new(Mutex::new(service))).await;
 
         let response = client
             .fetch_commits_and_transactions(server_index, (1..=2).into(), Duration::from_secs(5))
@@ -3778,6 +3728,7 @@ mod tests {
 
     /// Opens a server-streaming call and returns its response stream without
     /// reading from it.
+    #[cfg(not(msim))]
     async fn unread_call<Req, Res>(
         client: &TonicClient,
         peer: AuthorityIndex,
@@ -3809,6 +3760,7 @@ mod tests {
 
     /// Opens a call whose request message never arrives, so it stays open until
     /// the server answers or the caller drops it.
+    #[cfg(not(msim))]
     async fn stalled_call<Req, Res>(
         client: &TonicClient,
         peer: AuthorityIndex,
@@ -3837,6 +3789,20 @@ mod tests {
         .await
     }
 
+    /// Waits until `holds` returns true, and panics with `what` if it does not
+    /// within 10 seconds.
+    async fn wait_until(what: &str, holds: impl Fn() -> bool) {
+        use std::time::Duration;
+
+        for _ in 0..500 {
+            if holds() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{what}");
+    }
+
     /// The deprecated method decodes its request like any served method, so
     /// admission answers it before its body is read.
     #[cfg(not(msim))]
@@ -3844,32 +3810,13 @@ mod tests {
     async fn the_deprecated_method_is_answered_without_reading_its_body() {
         use std::time::Duration;
 
-        use parking_lot::Mutex;
-
         use super::{
             DEPRECATED_METHOD, DEPRECATED_METHOD_MESSAGE, GetLatestRoundsRequest,
-            GetLatestRoundsResponse, TonicManager,
+            GetLatestRoundsResponse,
         };
-        use crate::network::test_network::TestService;
 
-        let (context, keys) = Context::new_for_test(4);
-        let server_index = context.committee.to_authority_index(0).unwrap();
-        let server_context = Arc::new(context.clone().with_authority_index(server_index));
-        let mut server = TonicManager::new(server_context, keys[0].0.clone());
-        server
-            .install_service(
-                Arc::new(Mutex::new(TestService::new())),
-                Arc::new(MisbehaviorStore::new(&context)),
-            )
-            .await;
-
-        let client_context = Arc::new(
-            context
-                .clone()
-                .with_authority_index(context.committee.to_authority_index(1).unwrap()),
-        );
-        let client =
-            TonicManager::<Mutex<TestService>>::new(client_context, keys[1].0.clone()).client();
+        let (_server, client, server_index, _) =
+            serve(Arc::new(Mutex::new(TestService::new()))).await;
 
         let path = format!("{CONSENSUS_SERVICE_PATH_PREFIX}{DEPRECATED_METHOD}");
         let Err(status) = tokio::time::timeout(
@@ -3961,8 +3908,13 @@ mod tests {
                     .await
             }
         });
-        // Let the retrying caller make its first attempt.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let failures = client
+            .context
+            .metrics
+            .node_metrics
+            .subscriber_connect_failures
+            .with_label_values(&[client.context.authority_hostname(peer)]);
+        wait_until("the first attempt was never refused", || failures.get() > 0).await;
 
         let result = tokio::time::timeout(
             Duration::from_secs(5),
@@ -4017,8 +3969,13 @@ mod tests {
                     .await
             }
         });
-        // Long enough for the first attempt to be refused.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let failures = client
+            .context
+            .metrics
+            .node_metrics
+            .subscriber_connect_failures
+            .with_label_values(&[client.context.authority_hostname(server_index)]);
+        wait_until("the first attempt was never refused", || failures.get() > 0).await;
         let mut server = TonicManager::new(
             Arc::new(context.clone().with_authority_index(server_index)),
             keys[0].0.clone(),

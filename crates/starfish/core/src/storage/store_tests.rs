@@ -53,90 +53,44 @@ async fn read_and_contain_block_headers(
 ) {
     let store = test_store.store();
 
-    let written_blocks: Vec<VerifiedBlock> = vec![
-        VerifiedBlock::new_for_test(TestBlockHeader::new(1, 1).build()),
-        VerifiedBlock::new_for_test(TestBlockHeader::new(1, 0).build()),
-        VerifiedBlock::new_for_test(TestBlockHeader::new(1, 2).build()),
-        VerifiedBlock::new_for_test(TestBlockHeader::new(2, 3).build()),
-    ];
-
-    // Write only headers
+    let headers = [(1, 1), (1, 0), (1, 2), (2, 3)]
+        .map(|(round, author)| {
+            VerifiedBlockHeader::new_for_test(TestBlockHeader::new(round, author).build())
+        })
+        .to_vec();
     store
-        .write(
-            WriteBatch::default().block_headers(
-                written_blocks
-                    .iter()
-                    .map(|b| b.verified_block_header.clone())
-                    .collect(),
-            ),
-        )
+        .write(WriteBatch::default().block_headers(headers.clone()))
         .unwrap();
 
-    // Test basic header read
-    let refs = vec![written_blocks[0].reference()];
-    let read_headers = store
-        .read_verified_block_headers(&refs)
-        .expect("Read headers should not fail");
-    assert_eq!(read_headers.len(), 1);
-    assert_eq!(
-        read_headers[0].as_ref().unwrap(),
-        &written_blocks[0].verified_block_header
+    // Out of write order, with a missing ref and a ref listed twice.
+    let missing = BlockRef::new(
+        1,
+        AuthorityIndex::new_for_test(3),
+        BlockHeaderDigest::default(),
     );
-
-    // Test multiple references including duplicates
-    let refs = vec![
-        written_blocks[2].reference(),
-        written_blocks[1].reference(),
-        written_blocks[1].reference(),
+    let refs = [
+        headers[3].reference(),
+        missing,
+        headers[0].reference(),
+        headers[2].reference(),
+        headers[1].reference(),
+        headers[1].reference(),
     ];
-    let read_headers = store
-        .read_verified_block_headers(&refs)
-        .expect("Read headers should not fail");
-    assert_eq!(read_headers.len(), 3);
     assert_eq!(
-        read_headers[0].as_ref().unwrap(),
-        &written_blocks[2].verified_block_header
+        store.read_verified_block_headers(&refs).unwrap(),
+        [
+            Some(headers[3].clone()),
+            None,
+            Some(headers[0].clone()),
+            Some(headers[2].clone()),
+            Some(headers[1].clone()),
+            Some(headers[1].clone()),
+        ]
     );
     assert_eq!(
-        read_headers[1].as_ref().unwrap(),
-        &written_blocks[1].verified_block_header
+        store.contains_block_headers(&refs).unwrap(),
+        [true, false, true, true, true, true]
     );
-    assert_eq!(
-        read_headers[2].as_ref().unwrap(),
-        &written_blocks[1].verified_block_header
-    );
-
-    // Test with missing references
-    let refs = vec![
-        written_blocks[3].reference(),
-        BlockRef::new(
-            1,
-            AuthorityIndex::new_for_test(3),
-            BlockHeaderDigest::default(),
-        ),
-        written_blocks[2].reference(),
-    ];
-    let read_headers = store
-        .read_verified_block_headers(&refs)
-        .expect("Read headers should not fail");
-    assert_eq!(read_headers.len(), 3);
-    assert_eq!(
-        read_headers[0].as_ref().unwrap(),
-        &written_blocks[3].verified_block_header
-    );
-    assert!(read_headers[1].is_none());
-    assert_eq!(
-        read_headers[2].as_ref().unwrap(),
-        &written_blocks[2].verified_block_header
-    );
-
-    let contains = store
-        .contains_block_headers(&refs)
-        .expect("Contains headers should not fail");
-    assert_eq!(contains.len(), 3);
-    assert!(contains[0]);
-    assert!(!contains[1]);
-    assert!(contains[2]);
 }
 
 #[rstest]
@@ -308,56 +262,23 @@ async fn read_and_scan_commits(
         assert!(last_commit.is_none(), "{last_commit:?}");
     }
 
-    let written_commits = vec![
-        TrustedCommit::new_for_test(
-            1,
-            CommitDigest::MIN,
-            1,
-            BlockRef::new(
-                1,
+    let written_commits: Vec<_> = (1..=4)
+        .map(|index| {
+            let leader = BlockRef::new(
+                index,
                 AuthorityIndex::new_for_test(0),
                 BlockHeaderDigest::default(),
-            ),
-            vec![],
-            vec![],
-        ),
-        TrustedCommit::new_for_test(
-            2,
-            CommitDigest::MIN,
-            2,
-            BlockRef::new(
-                2,
-                AuthorityIndex::new_for_test(0),
-                BlockHeaderDigest::default(),
-            ),
-            vec![],
-            vec![],
-        ),
-        TrustedCommit::new_for_test(
-            3,
-            CommitDigest::MIN,
-            3,
-            BlockRef::new(
-                3,
-                AuthorityIndex::new_for_test(0),
-                BlockHeaderDigest::default(),
-            ),
-            vec![],
-            vec![],
-        ),
-        TrustedCommit::new_for_test(
-            4,
-            CommitDigest::MIN,
-            4,
-            BlockRef::new(
-                4,
-                AuthorityIndex::new_for_test(0),
-                BlockHeaderDigest::default(),
-            ),
-            vec![],
-            vec![],
-        ),
-    ];
+            );
+            TrustedCommit::new_for_test(
+                index,
+                CommitDigest::MIN,
+                index.into(),
+                leader,
+                vec![],
+                vec![],
+            )
+        })
+        .collect();
     store
         .write(WriteBatch::default().commits(written_commits.clone()))
         .unwrap();
@@ -373,41 +294,17 @@ async fn read_and_scan_commits(
         );
     }
 
-    {
-        let scanned_commits = store
-            .scan_commits((20..=24).into())
-            .expect("Scan commits should not fail");
-        assert!(scanned_commits.is_empty(), "{scanned_commits:?}");
-    }
-
-    {
-        let scanned_commits = store
-            .scan_commits((3..=4).into())
-            .expect("Scan commits should not fail");
-        assert_eq!(scanned_commits.len(), 2, "{scanned_commits:?}");
+    for (range, expected) in [
+        (20..=24, &written_commits[..0]),
+        (3..=4, &written_commits[2..]),
+        (0..=2, &written_commits[..2]),
+        (0..=4, &written_commits[..]),
+    ] {
         assert_eq!(
-            scanned_commits,
-            vec![written_commits[2].clone(), written_commits[3].clone()]
+            store.scan_commits(range.clone().into()).unwrap(),
+            expected,
+            "{range:?}"
         );
-    }
-
-    {
-        let scanned_commits = store
-            .scan_commits((0..=2).into())
-            .expect("Scan commits should not fail");
-        assert_eq!(scanned_commits.len(), 2, "{scanned_commits:?}");
-        assert_eq!(
-            scanned_commits,
-            vec![written_commits[0].clone(), written_commits[1].clone()]
-        );
-    }
-
-    {
-        let scanned_commits = store
-            .scan_commits((0..=4).into())
-            .expect("Scan commits should not fail");
-        assert_eq!(scanned_commits.len(), 4, "{scanned_commits:?}");
-        assert_eq!(scanned_commits, written_commits,);
     }
 }
 
@@ -418,75 +315,38 @@ async fn test_voting_block_headers_storage(
 ) {
     let store = test_store.store();
 
-    // Create blocks with commit votes
-    let voting_blocks: Vec<VerifiedBlock> = vec![
-        VerifiedBlock::new_for_test(
-            TestBlockHeader::new(10, 0)
-                .set_commit_votes(vec![CommitRef::new(5, CommitDigest::MIN)])
-                .build(),
-        ),
-        VerifiedBlock::new_for_test(
-            TestBlockHeader::new(10, 1)
-                .set_commit_votes(vec![CommitRef::new(5, CommitDigest::MIN)])
-                .build(),
-        ),
-        VerifiedBlock::new_for_test(
-            TestBlockHeader::new(11, 0)
-                .set_commit_votes(vec![CommitRef::new(6, CommitDigest::MIN)])
-                .build(),
-        ),
-    ];
-
-    let voting_headers: Vec<_> = voting_blocks
-        .iter()
-        .map(|b| b.verified_block_header.clone())
-        .collect();
-
-    // Write to voting storage using WriteBatch
-    let write_batch = WriteBatch::default().voting_block_headers(voting_headers.clone());
+    let headers = [(10, 0), (10, 1), (11, 0)]
+        .map(|(round, author)| {
+            VerifiedBlockHeader::new_for_test(TestBlockHeader::new(round, author).build())
+        })
+        .to_vec();
     store
-        .write(write_batch)
+        .write(WriteBatch::default().voting_block_headers(headers.clone()))
         .expect("Write voting block headers should not fail");
 
-    // Read back
-    let refs: Vec<_> = voting_blocks.iter().map(|b| b.reference()).collect();
-    let read_headers = store
-        .read_voting_block_headers(&refs)
-        .expect("Read voting block headers should not fail");
+    // Not in the regular header storage.
+    let refs: Vec<_> = headers.iter().map(|header| header.reference()).collect();
+    assert_eq!(
+        store.read_verified_block_headers(&refs).unwrap(),
+        [None, None, None]
+    );
 
-    assert_eq!(read_headers.len(), 3);
-    assert_eq!(read_headers[0].as_ref().unwrap(), &voting_headers[0]);
-    assert_eq!(read_headers[1].as_ref().unwrap(), &voting_headers[1]);
-    assert_eq!(read_headers[2].as_ref().unwrap(), &voting_headers[2]);
-
-    // Verify NOT in regular storage (isolation)
-    let regular_headers = store
-        .read_verified_block_headers(&refs)
-        .expect("Read verified block headers should not fail");
-    assert!(regular_headers[0].is_none());
-    assert!(regular_headers[1].is_none());
-    assert!(regular_headers[2].is_none());
-
-    // Test missing ref returns None
-    let missing_ref = BlockRef::new(
+    let missing = BlockRef::new(
         99,
         AuthorityIndex::new_for_test(0),
         BlockHeaderDigest::default(),
     );
-    let missing = store
-        .read_voting_block_headers(&[missing_ref])
-        .expect("Read missing should not fail");
-    assert!(missing[0].is_none());
-
-    // Test reading subset with some missing
-    let mixed_refs = vec![refs[0], missing_ref, refs[2]];
-    let mixed_results = store
-        .read_voting_block_headers(&mixed_refs)
-        .expect("Read mixed should not fail");
-    assert_eq!(mixed_results.len(), 3);
-    assert!(mixed_results[0].is_some());
-    assert!(mixed_results[1].is_none());
-    assert!(mixed_results[2].is_some());
+    assert_eq!(
+        store
+            .read_voting_block_headers(&[refs[0], missing, refs[1], refs[2]])
+            .unwrap(),
+        [
+            Some(headers[0].clone()),
+            None,
+            Some(headers[1].clone()),
+            Some(headers[2].clone()),
+        ]
+    );
 }
 
 #[rstest]
@@ -496,97 +356,39 @@ async fn test_read_highest_commit_index_with_votes(
 ) {
     let store = test_store.store();
 
-    // Create blocks voting on commits at indexes 1, 2, 5, 10 (with gaps at 3, 4,
-    // 6-9)
-    let blocks_with_votes = [
-        VerifiedBlock::new_for_test(
-            TestBlockHeader::new(5, 0)
-                .set_commit_votes(vec![CommitRef::new(1, CommitDigest::MIN)])
-                .build(),
-        ),
-        VerifiedBlock::new_for_test(
-            TestBlockHeader::new(6, 0)
-                .set_commit_votes(vec![CommitRef::new(2, CommitDigest::MIN)])
-                .build(),
-        ),
-        VerifiedBlock::new_for_test(
-            TestBlockHeader::new(10, 0)
-                .set_commit_votes(vec![CommitRef::new(5, CommitDigest::MIN)])
-                .build(),
-        ),
-        VerifiedBlock::new_for_test(
-            TestBlockHeader::new(15, 0)
-                .set_commit_votes(vec![CommitRef::new(10, CommitDigest::MIN)])
-                .build(),
-        ),
-    ];
-
-    // Write blocks (this records commit votes in the commit_votes table)
+    // Blocks voting on commits 1, 2, 5 and 10, with gaps at 3-4 and 6-9.
+    let headers = [(5, 1), (6, 2), (10, 5), (15, 10)]
+        .map(|(round, vote)| {
+            VerifiedBlockHeader::new_for_test(
+                TestBlockHeader::new(round, 0)
+                    .set_commit_votes(vec![CommitRef::new(vote, CommitDigest::MIN)])
+                    .build(),
+            )
+        })
+        .to_vec();
+    // Writing the headers records their commit votes.
     store
-        .write(
-            WriteBatch::default().block_headers(
-                blocks_with_votes
-                    .iter()
-                    .map(|b| b.verified_block_header.clone())
-                    .collect(),
-            ),
-        )
+        .write(WriteBatch::default().block_headers(headers))
         .expect("Write should not fail");
 
-    // Test read_highest_commit_index_with_votes - should find highest index with
-    // votes
-    assert_eq!(
-        store.read_highest_commit_index_with_votes(10).unwrap(),
-        Some(10),
-        "Should find votes at index 10"
-    );
-    assert_eq!(
-        store.read_highest_commit_index_with_votes(9).unwrap(),
-        Some(5),
-        "Should skip gap 6-9 and find votes at index 5"
-    );
-    assert_eq!(
-        store.read_highest_commit_index_with_votes(7).unwrap(),
-        Some(5),
-        "Should skip gap and find votes at index 5"
-    );
-    assert_eq!(
-        store.read_highest_commit_index_with_votes(5).unwrap(),
-        Some(5),
-        "Should find votes at index 5"
-    );
-    assert_eq!(
-        store.read_highest_commit_index_with_votes(4).unwrap(),
-        Some(2),
-        "Should skip gap 3-4 and find votes at index 2"
-    );
-    assert_eq!(
-        store.read_highest_commit_index_with_votes(3).unwrap(),
-        Some(2),
-        "Should skip gap and find votes at index 2"
-    );
-    assert_eq!(
-        store.read_highest_commit_index_with_votes(2).unwrap(),
-        Some(2),
-        "Should find votes at index 2"
-    );
-    assert_eq!(
-        store.read_highest_commit_index_with_votes(1).unwrap(),
-        Some(1),
-        "Should find votes at index 1"
-    );
-    assert_eq!(
-        store.read_highest_commit_index_with_votes(0).unwrap(),
-        None,
-        "Should return None when no votes exist at or below index 0"
-    );
-
-    // Test with very high index
-    assert_eq!(
-        store.read_highest_commit_index_with_votes(1000).unwrap(),
-        Some(10),
-        "Should find highest votes at index 10 even when searching up to 1000"
-    );
+    for (up_to, highest) in [
+        (1000, Some(10)),
+        (10, Some(10)),
+        (9, Some(5)),
+        (7, Some(5)),
+        (5, Some(5)),
+        (4, Some(2)),
+        (3, Some(2)),
+        (2, Some(2)),
+        (1, Some(1)),
+        (0, None),
+    ] {
+        assert_eq!(
+            store.read_highest_commit_index_with_votes(up_to).unwrap(),
+            highest,
+            "up to {up_to}"
+        );
+    }
 }
 
 #[rstest]

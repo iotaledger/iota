@@ -1596,13 +1596,8 @@ mod tests {
     /// per-author header rounds.
     #[tokio::test]
     async fn test_evict_below_prunes_shard_knowledge_at_shard_round() {
-        let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let dag_state = Arc::new(RwLock::new(DagState::new(
-            context.clone(),
-            Arc::new(MemStore::new()),
-        )));
-        let mut connection_knowledge = ConnectionKnowledge::new(context.clone(), dag_state);
+        let (_, connections) = cordial_knowledge_for_test(4, |_| {});
+        let mut connection_knowledge = connections[1].write();
         let author = AuthorityIndex::new_for_test(1);
         for round in [3, 14, 15, 20] {
             connection_knowledge.process_one_message(ConnectionKnowledgeMessage::NewShard {
@@ -1616,7 +1611,7 @@ mod tests {
 
         connection_knowledge.process_one_message(ConnectionKnowledgeMessage::EvictBelow(
             EvictionRounds {
-                headers: vec![GENESIS_ROUND; context.committee.size()],
+                headers: vec![GENESIS_ROUND; 4],
                 shards: 14,
             },
         ));
@@ -1639,6 +1634,23 @@ mod tests {
         let store = Arc::new(MemStore::new());
         let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
         CordialKnowledge::new_for_test(context, dag_state)
+    }
+
+    /// A worker of 4 validators and a handle to it. The worker does not run,
+    /// so the messages the handle sends wait in its receiver.
+    fn cordial_knowledge_with_handle() -> (CordialKnowledge, CordialKnowledgeHandle) {
+        let (context, _key_pairs) = Context::new_for_test(4);
+        let context = Arc::new(context);
+        let store = Arc::new(MemStore::new());
+        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
+        let (cordial_knowledge, connection_knowledges, cordial_knowledge_sender, _) =
+            CordialKnowledge::new(context, dag_state);
+        let handle = CordialKnowledgeHandle {
+            cordial_knowledge_sender,
+            connection_knowledges,
+            cordial_knowledge_handle: Mutex::new(None),
+        };
+        (cordial_knowledge, handle)
     }
 
     /// Connections bundle the first own shard for a slot only once.
@@ -1991,21 +2003,7 @@ mod tests {
     async fn test_accepted_header_keeps_peer_asked() {
         let peer = AuthorityIndex::new_for_test(1);
         let author = AuthorityIndex::new_for_test(3);
-        let (context, _key_pairs) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let (
-            mut cordial_knowledge,
-            connection_knowledges,
-            cordial_knowledge_sender,
-            _eviction_rounds_sender,
-        ) = CordialKnowledge::new(context, dag_state);
-        let handle = CordialKnowledgeHandle {
-            cordial_knowledge_sender,
-            connection_knowledges,
-            cordial_knowledge_handle: Mutex::new(None),
-        };
+        let (mut cordial_knowledge, handle) = cordial_knowledge_with_handle();
 
         cordial_knowledge.latest_own_block_round = 10;
         report_missing(
@@ -2051,21 +2049,7 @@ mod tests {
     async fn test_missing_ancestor_author_shards_are_requested() {
         let peer = AuthorityIndex::new_for_test(1);
         let author = AuthorityIndex::new_for_test(3);
-        let (context, _key_pairs) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let (
-            mut cordial_knowledge,
-            connection_knowledges,
-            cordial_knowledge_sender,
-            _eviction_rounds_sender,
-        ) = CordialKnowledge::new(context, dag_state);
-        let handle = CordialKnowledgeHandle {
-            cordial_knowledge_sender,
-            connection_knowledges,
-            cordial_knowledge_handle: Mutex::new(None),
-        };
+        let (mut cordial_knowledge, handle) = cordial_knowledge_with_handle();
         cordial_knowledge.latest_own_block_round = 10;
 
         let missing = VerifiedBlockHeader::new_for_test(
@@ -2505,49 +2489,28 @@ mod tests {
                 },
                 Round 7 : { * },
              }";
+        // Round 6's blocks get transactions only once round 7 acknowledges
+        // them, and `blocks` returns only blocks with transactions.
         let final_round = 6;
-        let result = parse_dag(dag_str);
-        assert!(result.is_ok());
+        let dag_builder = parse_dag(dag_str).unwrap();
+        let all_blocks: Vec<Vec<VerifiedBlock>> = (0..=final_round)
+            .map(|round| dag_builder.blocks(round..=round))
+            .collect();
 
-        let dag_builder = result.unwrap();
-
-        // Get all blocks by rounds
-        let mut all_blocks: Vec<Vec<VerifiedBlock>> = vec![];
-        for round in 0..=final_round {
-            all_blocks.push(dag_builder.blocks(round..=round));
-        }
-
-        // Report useful info to connection knowledge corresponding to to_whom_index
+        // B reported C's and D's headers and shards useful.
         let connection_knowledge = cordial_knowledge.connection_knowledges[to_whom_index].clone();
-        // Inject useful info for connection knowledge of peer 1 (B)
-        // A says that C and D are useful for headers and shards when receiving from B
-        // B says that A and C are useful for headers and shards when sending from A
-        let msg = ConnectionKnowledgeMessage::UsefulAuthors {
-            useful_headers_to_peer: BTreeMap::from([
-                (AuthorityIndex::new_for_test(2), GENESIS_ROUND),
-                (AuthorityIndex::new_for_test(3), GENESIS_ROUND),
-            ]),
-            useful_shards_to_peer: BTreeMap::from([
-                (AuthorityIndex::new_for_test(2), GENESIS_ROUND),
-                (AuthorityIndex::new_for_test(3), GENESIS_ROUND),
-            ]),
-        };
-        {
-            let mut connection_knowledge = connection_knowledge.write();
-            connection_knowledge.process_one_message(msg);
-            connection_knowledge.process_one_message(
-                ConnectionKnowledgeMessage::SetUsefulHeadersFromPeer(BTreeMap::from([
-                    (AuthorityIndex::new_for_test(1), GENESIS_ROUND),
+        connection_knowledge.write().process_one_message(
+            ConnectionKnowledgeMessage::UsefulAuthors {
+                useful_headers_to_peer: BTreeMap::from([
+                    (AuthorityIndex::new_for_test(2), GENESIS_ROUND),
                     (AuthorityIndex::new_for_test(3), GENESIS_ROUND),
-                ])),
-            );
-            connection_knowledge.process_one_message(
-                ConnectionKnowledgeMessage::SetUsefulShardsFromPeer(BTreeMap::from([
-                    (AuthorityIndex::new_for_test(1), GENESIS_ROUND),
+                ]),
+                useful_shards_to_peer: BTreeMap::from([
+                    (AuthorityIndex::new_for_test(2), GENESIS_ROUND),
                     (AuthorityIndex::new_for_test(3), GENESIS_ROUND),
-                ])),
-            );
-        }
+                ]),
+            },
+        );
 
         // get all blocks of D. They will be injected to dag state at final_round
         let d_blocks = all_blocks
@@ -2555,25 +2518,21 @@ mod tests {
             .flat_map(|blocks| blocks.iter().filter(|b| b.author() == byzantine_index))
             .cloned()
             .collect::<Vec<VerifiedBlock>>();
+        // Accepts the block's header and a dummy shard of its transactions.
+        let add_to_dag_state = |block: &VerifiedBlock| {
+            let mut dag_state = dag_state.write();
+            dag_state.accept_block_header(block.verified_block_header.clone(), DataSource::Test);
+            dag_state.add_shard(VerifiedOwnShard {
+                serialized_shard: Bytes::from([0u8; 32].to_vec()),
+                transaction_ref: block.verified_transactions.transaction_ref(),
+            });
+        };
         // Add block to DAG state and automatically update cordial knowledge
         for round in 1..=final_round - 1 {
             if round == final_round - 1 {
                 // Add D's blocks to DAG state only at final_round-1
                 for block in d_blocks.iter() {
-                    let VerifiedBlock {
-                        verified_block_header,
-                        verified_transactions,
-                    } = block.clone();
-                    dag_state
-                        .write()
-                        .accept_block_header(verified_block_header, DataSource::Test);
-                    let transaction_ref = verified_transactions.transaction_ref();
-                    let shard_for_core = VerifiedOwnShard {
-                        serialized_shard: Bytes::from([0u8; 32].to_vec()), /* put some dummy
-                                                                            * shard data */
-                        transaction_ref,
-                    };
-                    dag_state.write().add_shard(shard_for_core);
+                    add_to_dag_state(block);
                 }
             }
             // add all blocks of this round and our block of next round to dag state
@@ -2582,19 +2541,7 @@ mod tests {
                 .filter(|b| b.author() != our_index && b.author() != byzantine_index)
                 .chain(std::iter::once(&all_blocks[round as usize + 1][our_index]))
             {
-                let VerifiedBlock {
-                    verified_block_header,
-                    verified_transactions,
-                } = block.clone();
-                dag_state
-                    .write()
-                    .accept_block_header(verified_block_header, DataSource::Test);
-                let transaction_ref = verified_transactions.transaction_ref();
-                let shard_for_core = VerifiedOwnShard {
-                    serialized_shard: Bytes::from([0u8; 32].to_vec()), // put some dummy shard data
-                    transaction_ref,
-                };
-                dag_state.write().add_shard(shard_for_core);
+                add_to_dag_state(block);
             }
             sleep(std::time::Duration::from_millis(10)).await; // give some time for cordial knowledge to update
             // By default, for MAX_ROUND_GAP_FOR_USEFUL_PARTS rounds, all unknown
@@ -2652,25 +2599,20 @@ mod tests {
     async fn test_referenced_ancestor_wins_the_slot() {
         telemetry_subscribers::init_for_testing();
 
-        let validators = 4;
         let our_index = AuthorityIndex::new_for_test(0);
-        let to_whom_index = AuthorityIndex::new_for_test(1);
         let equivocating_index = AuthorityIndex::new_for_test(2);
-        let (context, _key_pairs) = Context::new_for_test(validators);
+        let (context, _key_pairs) = Context::new_for_test(4);
         let context = Arc::new(context);
         let store = Arc::new(MemStore::new());
         let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let cordial_knowledge = CordialKnowledge::start(context, dag_state.clone());
-        let connection_knowledge = cordial_knowledge.connection_knowledges[to_whom_index].clone();
+        let mut connection_knowledge = ConnectionKnowledge::new(context, dag_state.clone());
 
         // Only the equivocating author's headers are useful to this peer, so the
         // bundle content is unambiguous.
-        connection_knowledge.write().process_one_message(
-            ConnectionKnowledgeMessage::UsefulAuthors {
-                useful_headers_to_peer: BTreeMap::from([(equivocating_index, GENESIS_ROUND)]),
-                useful_shards_to_peer: BTreeMap::new(),
-            },
-        );
+        connection_knowledge.process_one_message(ConnectionKnowledgeMessage::UsefulAuthors {
+            useful_headers_to_peer: BTreeMap::from([(equivocating_index, GENESIS_ROUND)]),
+            useful_shards_to_peer: BTreeMap::new(),
+        });
 
         // Two headers for slot (equivocating author, round 1), distinguished by
         // timestamp so their digests differ. Both are accepted, as they would be
@@ -2693,11 +2635,9 @@ mod tests {
         }
 
         // The slot is filled by arrival order first.
-        connection_knowledge
-            .write()
-            .process_one_message(ConnectionKnowledgeMessage::NewHeader {
-                block_ref: first_arrival.reference(),
-            });
+        connection_knowledge.process_one_message(ConnectionKnowledgeMessage::NewHeader {
+            block_ref: first_arrival.reference(),
+        });
 
         // Our own block references the other header of that slot, so the peer
         // needs that one to accept the block.
@@ -2708,7 +2648,7 @@ mod tests {
         );
         let BlockBundle {
             verified_headers, ..
-        } = connection_knowledge.write().create_bundle(own_block);
+        } = connection_knowledge.create_bundle(own_block);
 
         assert_eq!(
             verified_headers
@@ -2729,8 +2669,7 @@ mod tests {
         let validators = 4;
         let our_index = AuthorityIndex::new_for_test(0);
         let to_whom_index = AuthorityIndex::new_for_test(1);
-        let (context, key_pairs) = Context::new_for_test(validators);
-        let protocol_keypairs = key_pairs.iter().map(|kp| kp.1.clone()).collect();
+        let (context, _key_pairs) = Context::new_for_test(validators);
         let context = Arc::new(context);
         let final_round: Round = MAX_ROUND_GAP_FOR_USEFUL_PARTS / 2;
         let store = Arc::new(MemStore::new());
@@ -2767,8 +2706,7 @@ mod tests {
         }
         // Build DAG with blocks from all validators up to final_round and add to
         // dag_state
-        let mut dag_builder =
-            DagBuilder::new(context.clone()).set_protocol_keypair(protocol_keypairs);
+        let mut dag_builder = DagBuilder::new(context.clone());
         dag_builder
             .layers(1..=final_round)
             .build()
@@ -2778,24 +2716,19 @@ mod tests {
         let verified_block = VerifiedBlock::new_for_test(
             TestBlockHeader::new(final_round + 1, our_index.value() as u8).build(),
         );
-        let bundle = {
-            connection_knowledge
-                .write()
-                .create_bundle(verified_block.clone())
-        };
+        let bundle = connection_knowledge.write().create_bundle(verified_block);
         let BlockBundle {
             verified_headers: headers,
-            useful_shards_authors: useful_headers_authors_from_peer,
-            useful_headers_authors: useful_shards_authors_from_peer,
+            useful_headers_authors: useful_headers_authors_from_peer,
+            useful_shards_authors: useful_shards_authors_from_peer,
             ..
         } = bundle;
         // Only headers and shards from authorities 2 and 3 should be included
-        assert_eq!(headers.len(), 2);
-        assert!(
-            headers
-                .iter()
-                .all(|h| h.author() != our_index || h.author() == to_whom_index)
+        assert_eq!(
+            headers.iter().map(|h| h.author()).collect::<BTreeSet<_>>(),
+            BTreeSet::from([2, 3].map(AuthorityIndex::new_for_test))
         );
+        assert_eq!(headers.len(), 2);
         assert_eq!(
             useful_headers_authors_from_peer,
             BTreeSet::from([1, 3].map(AuthorityIndex::new_for_test))
@@ -2809,11 +2742,7 @@ mod tests {
         let verified_block = VerifiedBlock::new_for_test(
             TestBlockHeader::new(final_round + 1, our_index.value() as u8).build(),
         );
-        let bundle = {
-            connection_knowledge
-                .write()
-                .create_bundle(verified_block.clone())
-        };
+        let bundle = connection_knowledge.write().create_bundle(verified_block);
         let BlockBundle {
             verified_headers: headers,
             ..
@@ -2835,12 +2764,12 @@ mod tests {
         let verified_block = VerifiedBlock::new_for_test(
             TestBlockHeader::new(last_round + 1, our_index.value() as u8).build(),
         );
-        let bundle = { connection_knowledge.write().create_bundle(verified_block) };
+        let bundle = connection_knowledge.write().create_bundle(verified_block);
         let BlockBundle {
             verified_headers: headers,
             serialized_shards: shards,
-            useful_shards_authors: useful_headers_authors_from_peer,
-            useful_headers_authors: useful_shards_authors_from_peer,
+            useful_headers_authors: useful_headers_authors_from_peer,
+            useful_shards_authors: useful_shards_authors_from_peer,
             ..
         } = bundle;
         assert!(headers.is_empty());
@@ -2855,7 +2784,6 @@ mod tests {
     async fn test_voted_leader_header_sent_within_long_window() {
         telemetry_subscribers::init_for_testing();
         let our_index = AuthorityIndex::new_for_test(0);
-        let peer_index = AuthorityIndex::new_for_test(1);
         let leader_index = AuthorityIndex::new_for_test(2);
         let (context, _) = Context::new_for_test(4);
         let context = Arc::new(context);
@@ -2863,21 +2791,18 @@ mod tests {
             context.clone(),
             Arc::new(MemStore::new()),
         )));
-        let cordial_knowledge = CordialKnowledge::start(context, dag_state.clone());
-        let connection_knowledge = cordial_knowledge.connection_knowledges[peer_index].clone();
+        let mut connection_knowledge = ConnectionKnowledge::new(context, dag_state.clone());
 
         // The peer reported the leader's headers useful at round 1.
-        connection_knowledge.write().process_one_message(
-            ConnectionKnowledgeMessage::UsefulAuthors {
-                useful_headers_to_peer: BTreeMap::from([(leader_index, 1)]),
-                useful_shards_to_peer: BTreeMap::new(),
-            },
-        );
+        connection_knowledge.process_one_message(ConnectionKnowledgeMessage::UsefulAuthors {
+            useful_headers_to_peer: BTreeMap::from([(leader_index, 1)]),
+            useful_shards_to_peer: BTreeMap::new(),
+        });
 
         // Headers in the bundle for our block of the round after
         // `leader_round`, which references the leader block of that round and
         // votes for it or not.
-        let headers_sent = |leader_round: Round, votes: bool| {
+        let mut headers_sent = |leader_round: Round, votes: bool| {
             let leader = VerifiedBlockHeader::new_for_test(
                 TestBlockHeader::new(leader_round, leader_index.value() as u8).build(),
             );
@@ -2895,7 +2820,7 @@ mod tests {
                     .set_strong_vote(strong_vote)
                     .build(),
             );
-            let bundle = connection_knowledge.write().create_bundle(own_block);
+            let bundle = connection_knowledge.create_bundle(own_block);
             bundle
                 .verified_headers
                 .iter()

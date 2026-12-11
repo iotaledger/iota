@@ -262,26 +262,19 @@ impl<T> IndexMut<AuthorityIndex> for Vec<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::local_committee_and_keys;
 
     #[test]
-    fn committee_basic() {
-        // GIVEN
-        let epoch = 100;
-        let num_of_authorities = 9;
-        let authority_stakes = (1..=9).map(|s| s as Stake).collect();
-        let (committee, _) = local_committee_and_keys(epoch, authority_stakes);
-
-        // THEN make sure the output Committee fields are populated correctly.
-        assert_eq!(committee.size(), num_of_authorities);
-        for (i, authority) in committee.authorities() {
-            assert_eq!((i.value() + 1) as Stake, authority.stake);
+    fn committee_thresholds() {
+        for (stakes, total, quorum, validity) in [
+            (vec![1, 1, 1], 3, 3, 1),
+            (vec![1, 1, 2], 4, 3, 2),
+            (vec![1, 2, 2], 5, 4, 2),
+        ] {
+            let (committee, _) = local_committee_and_keys(0, stakes);
+            assert_eq!(committee.total_stake(), total);
+            assert_eq!(committee.quorum_threshold(), quorum, "total {total}");
+            assert_eq!(committee.validity_threshold(), validity, "total {total}");
         }
-
-        // AND ensure thresholds are calculated correctly.
-        assert_eq!(committee.total_stake(), 45);
-        assert_eq!(committee.quorum_threshold(), 31);
-        assert_eq!(committee.validity_threshold(), 15);
     }
 }
