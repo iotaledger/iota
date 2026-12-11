@@ -2793,9 +2793,10 @@ impl ProtocolConfig {
                 "attestation_freshness_window_commits requires enable_validator_attestation"
             );
         }
-        // A transaction without shared inputs that waits too long for its
-        // dependency is cancelled through its gas object, which carries the
-        // suggested gas price.
+        // Without `report_pending_transaction_dependency_error`, a transaction
+        // without shared inputs that waits too long for its dependency is
+        // cancelled through its gas object, which carries the suggested gas
+        // price.
         if ret.enable_transaction_dependencies() {
             assert!(
                 ret.congestion_control_gas_price_feedback_mechanism(),
