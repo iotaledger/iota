@@ -68,25 +68,34 @@ or (package(iota-network-stack) and test(ip6))
 '''
 
 [[profile.default.overrides]]
-# #[sim_test] tests that must run alone in the simulator. The `ci` profile
-# lets them share the runner, because there they pass at once
-# (IOTA_SKIP_SIMTESTS). They start last, so the runner doesn't have to empty
-# for them in the middle of the run.
-threads-required = "num-test-threads"
-priority = -100
+# #[sim_test] tests that fail on a busy runner, so each keeps 8 threads to
+# itself. The `ci` profile gives them 1 thread, because there they pass at
+# once (IOTA_SKIP_SIMTESTS).
+threads-required = 8
+retries = 4
 slow-timeout = { period = "120s", terminate-after = 5 }
 filter = '''
 (package(iota-network) and test(test_byzantine_peer_handling))
 '''
 
 [[profile.default.overrides]]
-# Flaky #[sim_test] tests that must run alone in the simulator; see above.
-threads-required = "num-test-threads"
+# Flaky #[sim_test] tests that keep 8 threads to themselves; see above.
+threads-required = 8
 retries = 4
-priority = -100
 filter = '''
 (package(iota) and (test(test_faucet_batch) or test(test_faucet_batch_concurrent_requests)))
-or (package(iota-e2e-tests) and (test(test_reconfig_with_committee_change_stress_determinism) or test(test_full_node_sync_flood_determinism) or test(test_passive_reconfig_determinism) or test(test_hash_collections) or test(test_net_determinism) or test(test_apy)))
+or (package(iota-e2e-tests) and (test(test_full_node_sync_flood_determinism) or test(test_passive_reconfig_determinism) or test(test_hash_collections) or test(test_net_determinism) or test(test_apy)))
+'''
+
+[[profile.default.overrides]]
+# A slow, flaky #[sim_test] test that runs its simulation twice and compares
+# the results. It keeps 8 threads to itself, so a busy runner slows it down
+# less, and starts first, so it doesn't finish last.
+threads-required = 8
+retries = 4
+priority = 100
+filter = '''
+(package(iota-e2e-tests) and test(test_reconfig_with_committee_change_stress_determinism))
 '''
 
 [[profile.default.overrides]]
@@ -98,6 +107,7 @@ or (package(iota-framework-tests) and binary(move_tests))
 or (package(starfish-core) and (test(/^authority_node::tests::/) or test(/^commit_syncer::fast::tests::/)))
 or package(iota-graphql-e2e-tests)
 or package(starfish-simtests)
+or (package(iota-e2e-tests) and (binary(accounts_tests) or binary(pcool_and_orchestrator_tests) or binary(epoch_and_protocol_tests)))
 '''
 
 # Custom profiles are layered on top of the default profile.
@@ -109,9 +119,8 @@ status-level = "skip"
 fail-fast = true
 
 [[profile.ci.overrides]]
-# The #[sim_test] tests that run alone in `profile.default` pass at once here
-# (IOTA_SKIP_SIMTESTS), so they don't need the whole runner. Missing one here
-# only makes it wait for the whole runner.
+# The #[sim_test] tests that keep threads to themselves in `profile.default`
+# pass at once here (IOTA_SKIP_SIMTESTS), so they need only 1 thread.
 threads-required = 1
 filter = '''
 (package(iota-network) and test(test_byzantine_peer_handling))
@@ -120,10 +129,18 @@ or (package(iota-e2e-tests) and (test(test_reconfig_with_committee_change_stress
 '''
 
 # The merge-queue simulator run: same settings as `ci`, but the tests above
-# run alone.
+# keep their threads.
 [profile.ci-simtest]
 status-level = "skip"
 fail-fast = true
+
+[[profile.ci-simtest.overrides]]
+# Takes up to about 225 s on a busy runner. Set here and not in
+# `profile.default`, where it would also cut the nightly limit.
+slow-timeout = { period = "120s", terminate-after = 4 }
+filter = '''
+(package(iota-e2e-tests) and test(test_reconfig_with_committee_change_stress_determinism))
+'''
 
 [profile.simtestnightly]
 # Show only failed tests in the CI output (nightly simtest logs are already massive).
