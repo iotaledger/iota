@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 use iota_sdk_move_types::{
-    iota_framework::{bag::Bag, object::UID},
+    iota_framework::{bag::Bag, balance::Balance, object::UID},
     stardust::{
         expiration_unlock_condition::ExpirationUnlockCondition,
         storage_deposit_return_unlock_condition::StorageDepositReturnUnlockCondition,
@@ -17,7 +17,7 @@ use iota_sdk_types::{Address, Identifier, StructTag};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 
-use crate::{balance::Balance, error::IotaError, object::Object};
+use crate::{error::IotaError, object::Object};
 
 pub const BASIC_OUTPUT_MODULE_NAME: Identifier = Identifier::from_static("basic_output");
 pub const BASIC_OUTPUT_STRUCT_NAME: Identifier = Identifier::from_static("BasicOutput");
@@ -30,7 +30,7 @@ pub struct BasicOutput {
     pub id: UID,
 
     /// The amount of coins held by the output.
-    pub balance: Balance,
+    pub balance: Balance<()>,
 
     /// The `Bag` holds native tokens, key-ed by the stringified type of the
     /// asset. Example: key: "0xabcded::soon::SOON", value:

@@ -16,7 +16,7 @@ mod checked {
 
     use iota_move_natives::object_runtime::ObjectRuntime;
     use iota_protocol_config::ProtocolConfig;
-    use iota_sdk_move_types::iota_framework::package::UpgradeTicket;
+    use iota_sdk_move_types::iota_framework::{coin::Coin, package::UpgradeTicket};
     use iota_sdk_types::{
         Address, Command, CommandArgumentError, Identifier, MovePackage, ObjectId,
         PackageUpgradeError, ProgrammableTransaction, StructTag, TypeTag,
@@ -27,7 +27,7 @@ mod checked {
             MoveLegacyTxContext, RESOLVED_ASCII_STR, RESOLVED_IOTA_ID, RESOLVED_STD_OPTION,
             RESOLVED_UTF8_STR, TxContext, TxContextKind,
         },
-        coin::Coin,
+        coin::CoinExt,
         error::{ExecutionError, ExecutionErrorKind, IotaError, command_argument_error},
         execution::{ExecutionTiming, ResultWithTimings},
         execution_config_utils::to_binary_config,

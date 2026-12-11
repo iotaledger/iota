@@ -260,7 +260,7 @@ impl CoinInfo {
             version: object.version(),
             digest: object.digest(),
             previous_transaction: object.previous_transaction,
-            balance: coin.value(),
+            balance: coin.balance.value(),
         })
     }
 }

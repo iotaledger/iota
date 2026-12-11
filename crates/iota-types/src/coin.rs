@@ -2,21 +2,17 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use iota_sdk_move_types::iota_framework::{balance::Supply, object::UID};
-use iota_sdk_types::{Identifier, ObjectData, ObjectId, StructTag, TypeTag};
-use move_core_types::{
-    account_address::AccountAddress,
-    annotated_value::{MoveFieldLayout, MoveStructLayout, MoveTypeLayout},
-    ident_str,
-    identifier::IdentStr,
+use iota_sdk_move_types::iota_framework::{
+    balance::{Balance, Supply},
+    coin::Coin,
+    object::UID,
 };
+use iota_sdk_types::{Identifier, ObjectId, StructTag, TypeTag};
+use move_core_types::{account_address::AccountAddress, ident_str, identifier::IdentStr};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    balance::Balance,
     error::{ExecutionError, ExecutionErrorKind, IotaError},
-    iota_sdk_types_conversions::struct_tag_sdk_to_core,
-    move_layout::MoveLayout,
     object::Object,
 };
 
@@ -31,74 +27,35 @@ pub const RESOLVED_COIN_STRUCT: (&AccountAddress, &IdentStr, &IdentStr) = (
     ident_str!("Coin"),
 );
 
-// Rust version of the Move iota::coin::Coin type
-#[derive(Debug, Serialize, Deserialize, Clone, Eq, PartialEq)]
-pub struct Coin {
-    pub id: UID,
-    pub balance: Balance,
+mod coin_ext {
+    pub trait Sealed {}
+    impl<T> Sealed for super::Coin<T> {}
 }
 
-impl Coin {
-    pub fn new(id: ObjectId, value: u64) -> Self {
-        Self {
-            id: UID::new(id),
-            balance: Balance::new(value),
-        }
-    }
-
-    /// Create a coin from BCS bytes
-    pub fn from_bcs_bytes(content: &[u8]) -> Result<Self, bcs::Error> {
-        bcs::from_bytes(content)
-    }
-
-    /// If the given object is a Coin, deserialize its contents and extract the
-    /// balance Ok(Some(u64)). If it's not a Coin, return Ok(None).
-    /// The cost is 2 comparisons if not a coin, and deserialization if its a
-    /// Coin.
-    pub fn extract_balance_if_coin(object: &Object) -> Result<Option<u64>, bcs::Error> {
-        let ObjectData::Struct(obj) = &object.data else {
-            return Ok(None);
-        };
-        let Some(_) = obj.struct_tag().opt_coin_type() else {
-            return Ok(None);
-        };
-
-        let coin = Self::from_bcs_bytes(obj.contents())?;
-        Ok(Some(coin.value()))
-    }
-
-    pub fn id(&self) -> &ObjectId {
-        self.id.object_id()
-    }
-
-    pub fn value(&self) -> u64 {
-        self.balance.value()
-    }
-
-    pub fn to_bcs_bytes(&self) -> Vec<u8> {
-        bcs::to_bytes(&self).unwrap()
-    }
-
-    pub fn layout(type_param: TypeTag) -> MoveStructLayout {
-        MoveStructLayout {
-            type_: struct_tag_sdk_to_core(&StructTag::new_coin(type_param.clone())),
-            fields: vec![
-                MoveFieldLayout::new(
-                    ident_str!("id").to_owned(),
-                    MoveTypeLayout::Struct(Box::new(UID::layout())),
-                ),
-                MoveFieldLayout::new(
-                    ident_str!("balance").to_owned(),
-                    MoveTypeLayout::Struct(Box::new(Balance::layout(type_param))),
-                ),
-            ],
-        }
-    }
-
+pub trait CoinExt<T>: Sized + coin_ext::Sealed {
     /// Add balance to this coin, erroring if the new total balance exceeds the
     /// maximum
-    pub fn add(&mut self, balance: Balance) -> Result<(), ExecutionError> {
-        let Some(new_value) = self.value().checked_add(balance.value()) else {
+    fn add(&mut self, balance: Balance<T>) -> Result<(), ExecutionError>;
+
+    // Split amount out of this coin to a new coin.
+    // Related coin objects need to be updated in temporary_store to persist the
+    // changes, including creating the coin object related to the newly created
+    // coin.
+    fn split(&mut self, amount: u64, new_coin_id: ObjectId) -> Result<Self, ExecutionError>;
+
+    /// BCS encoding of this coin.
+    ///
+    /// # Panics
+    ///
+    /// If BCS serialization fails, which it cannot for this type.
+    fn to_bcs_bytes(&self) -> Vec<u8>
+    where
+        T: Serialize;
+}
+
+impl<T> CoinExt<T> for Coin<T> {
+    fn add(&mut self, balance: Balance<T>) -> Result<(), ExecutionError> {
+        let Some(new_value) = self.balance.value().checked_add(balance.value()) else {
             return Err(ExecutionError::from_kind(
                 ExecutionErrorKind::CoinBalanceOverflow,
             ));
@@ -107,13 +64,23 @@ impl Coin {
         Ok(())
     }
 
-    // Split amount out of this coin to a new coin.
-    // Related coin objects need to be updated in temporary_store to persist the
-    // changes, including creating the coin object related to the newly created
-    // coin.
-    pub fn split(&mut self, amount: u64, new_coin_id: ObjectId) -> Result<Coin, ExecutionError> {
-        self.balance.withdraw(amount)?;
-        Ok(Coin::new(new_coin_id, amount))
+    fn split(&mut self, amount: u64, new_coin_id: ObjectId) -> Result<Self, ExecutionError> {
+        fp_ensure!(
+            self.balance.value >= amount,
+            ExecutionError::new_with_source(
+                ExecutionErrorKind::InsufficientCoinBalance,
+                format!("balance: {} required: {}", self.balance.value, amount)
+            )
+        );
+        self.balance.value -= amount;
+        Ok(Coin::new(UID::new(new_coin_id), Balance::new(amount)))
+    }
+
+    fn to_bcs_bytes(&self) -> Vec<u8>
+    where
+        T: Serialize,
+    {
+        bcs::to_bytes(self).expect("a coin always serializes to BCS")
     }
 }
 

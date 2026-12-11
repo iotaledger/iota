@@ -4651,9 +4651,11 @@ async fn rebuild_with_nothing_executed_writes_no_watermark() {
 /// `Coin`'s layout.
 #[test]
 fn coin_info_from_object_requires_coin_type() {
+    use iota_sdk_move_types::iota_framework::{balance::Balance, coin::Coin, object::UID};
+
     let owner = Owner::Address(Address::ZERO);
     let id = ObjectId::random();
-    let contents = iota_types::coin::Coin::new(id, 42).to_bcs_bytes();
+    let contents = bcs::to_bytes(&Coin::<()>::new(UID::new(id), Balance::new(42))).unwrap();
 
     let coin = Object::new_move(
         MoveStruct::new_coin(

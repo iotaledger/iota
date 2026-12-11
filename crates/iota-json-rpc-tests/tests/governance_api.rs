@@ -14,7 +14,7 @@ use iota_json_rpc_types::{
 };
 use iota_macros::sim_test;
 use iota_protocol_config::ProtocolConfig;
-use iota_sdk_move_types::iota_framework::object::UID;
+use iota_sdk_move_types::iota_framework::{balance::Balance, iota::IOTA, object::UID};
 use iota_sdk_types::{MoveStruct, ObjectData, ObjectId, Owner, StructTag, TransactionDigest};
 use iota_swarm_config::genesis_config::{
     AccountConfig, ValidatorGenesisConfig, ValidatorGenesisConfigBuilder,
@@ -558,9 +558,9 @@ async fn test_timelocked_staking() -> Result<(), anyhow::Error> {
         MoveStruct::new_from_execution(
             StructTag::new_timelocked_gas_balance(),
             OBJECT_START_VERSION,
-            TimeLock::<iota_types::balance::Balance>::new(
+            TimeLock::<Balance<IOTA>>::new(
                 UID::new(ObjectId::random()),
-                iota_types::balance::Balance::new(principal),
+                Balance::new(principal),
                 expiration_timestamp_ms,
                 label.clone(),
             )
@@ -717,9 +717,9 @@ async fn test_timelocked_unstaking() -> Result<(), anyhow::Error> {
         MoveStruct::new_from_execution(
             StructTag::new_timelocked_gas_balance(),
             OBJECT_START_VERSION,
-            TimeLock::<iota_types::balance::Balance>::new(
+            TimeLock::<Balance<IOTA>>::new(
                 UID::new(ObjectId::random()),
-                iota_types::balance::Balance::new(principal),
+                Balance::new(principal),
                 expiration_timestamp_ms,
                 label.clone(),
             )

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use iota_sdk_move_types::{
-    iota_framework::{bag::Bag, object::UID, vec_map::VecMap},
+    iota_framework::{bag::Bag, balance::Balance, object::UID, vec_map::VecMap},
     move_stdlib::fixed_point32::FixedPoint32,
     stardust::{
         expiration_unlock_condition::ExpirationUnlockCondition,
@@ -14,7 +14,7 @@ use iota_sdk_types::{Address, Identifier, StructTag};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 
-use crate::{balance::Balance, error::IotaError, object::Object};
+use crate::{error::IotaError, object::Object};
 
 pub const NFT_OUTPUT_MODULE_NAME: Identifier = Identifier::from_static("nft_output");
 pub const NFT_OUTPUT_STRUCT_NAME: Identifier = Identifier::from_static("NftOutput");
@@ -125,7 +125,7 @@ pub struct NftOutput {
     pub id: UID,
 
     /// The amount of IOTA coins held by the output.
-    pub balance: Balance,
+    pub balance: Balance<()>,
     /// The `Bag` holds native tokens, key-ed by the stringified type of the
     /// asset. Example: key: "0xabcded::soon::SOON", value:
     /// Balance<0xabcded::soon::SOON>.
