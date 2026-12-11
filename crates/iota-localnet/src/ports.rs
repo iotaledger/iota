@@ -280,15 +280,15 @@ fn fullnode_addresses(config: &NodeConfig) -> Vec<BoundAddress> {
         ),
     ];
 
-    if config.enable_grpc_api {
-        if let Some(grpc_api_config) = &config.grpc_api_config {
-            addresses.push(BoundAddress::overridable(
-                "fullnode",
-                "grpc-api-config.address",
-                grpc_api_config.address,
-                Transport::Tcp,
-            ));
-        }
+    if config.enable_grpc_api
+        && let Some(grpc_api_config) = &config.grpc_api_config
+    {
+        addresses.push(BoundAddress::overridable(
+            "fullnode",
+            "grpc-api-config.address",
+            grpc_api_config.address,
+            Transport::Tcp,
+        ));
     }
 
     addresses

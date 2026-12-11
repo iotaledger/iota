@@ -291,12 +291,12 @@ impl TransactionBuilder {
     ) -> anyhow::Result<Transaction> {
         let gas = gas.into();
 
-        if let Some(gas) = gas {
-            if input_coins.contains(&gas) {
-                bail!(
-                    "Gas coin is in input coins of Pay transaction, use PayIota transaction instead!"
-                );
-            }
+        if let Some(gas) = gas
+            && input_coins.contains(&gas)
+        {
+            bail!(
+                "Gas coin is in input coins of Pay transaction, use PayIota transaction instead!"
+            );
         }
 
         let coin_refs = self.input_refs(&input_coins).await?;
