@@ -2267,6 +2267,16 @@ struct SharedObjectSequencing {
 
 impl SharedObjectSequencing {
     async fn new(limit: u64, gas_objects: usize, workers: Option<u16>) -> Self {
+        Self::new_with_config(limit, gas_objects, workers, |_| {}).await
+    }
+
+    /// Like [`Self::new`], with `adjust` applied to the protocol config last.
+    async fn new_with_config(
+        limit: u64,
+        gas_objects: usize,
+        workers: Option<u16>,
+        adjust: impl FnOnce(&mut ProtocolConfig),
+    ) -> Self {
         let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
         let mut protocol_config =
             ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
@@ -2284,6 +2294,7 @@ impl SharedObjectSequencing {
             protocol_config
                 .set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
         }
+        adjust(&mut protocol_config);
         let authority = TestAuthorityBuilder::new()
             .with_reference_gas_price(TEST_ONLY_GAS_PRICE)
             .with_protocol_config(protocol_config)
@@ -3095,6 +3106,23 @@ async fn test_dependency_wait_records_no_suggested_gas_price() {
         )
         .await;
     assert_eq!(sequencing.dependency_deferrals(), 1);
+    // The wait is counted under its own reason.
+    for (reason, congested) in [
+        ("transaction_dependency", 1),
+        ("execution_worker_congestion", 0),
+        ("shared_object_congestion", 0),
+    ] {
+        assert_eq!(
+            sequencing
+                .authority
+                .metrics
+                .consensus_handler_congested_transactions
+                .with_label_values(&[reason])
+                .get(),
+            congested,
+            "{reason}"
+        );
+    }
     let next_key = DeferralKey::new_for_consensus_round(2, 1);
     let deferred = epoch_store.get_all_deferred_transactions_for_test();
     let (_, deferred_dependent) = deferred.iter().find(|(key, _)| *key == next_key).unwrap();
@@ -3157,4 +3185,47 @@ async fn test_congestion_control_metrics_are_exposed_with_the_default_metric_gro
             .unwrap();
         assert_eq!(family.get_metric().len(), reasons, "{name}");
     }
+}
+
+/// With an overshoot allowed, the execution workers are scheduled past the
+/// per-commit limit, and the debt gauge reports that time over all workers.
+#[tokio::test]
+async fn execution_worker_debt_gauge_reports_the_time_past_the_commit_limit() {
+    telemetry_subscribers::init_for_testing();
+    // Two workers, one transaction per worker and commit, and an overshoot
+    // of one: four transactions are scheduled, two of them past the limit.
+    let sequencing = SharedObjectSequencing::new_with_config(1, 5, Some(2), |config| {
+        config.set_max_congestion_limit_overshoot_per_commit_for_testing(1);
+    })
+    .await;
+    let transactions: Vec<_> = (0..5)
+        .map(|gas_index| sequencing.transaction(gas_index, &[], TEST_ONLY_GAS_PRICE, None, false))
+        .collect();
+
+    let (scheduled, _) = sequencing
+        .sequence(
+            transactions.iter().map(sequenced).collect(),
+            vec![],
+            PreviouslyDeferredTransactions::default(),
+            1,
+            None,
+        )
+        .await;
+    assert_eq!(scheduled.len(), 4);
+
+    let metrics = &sequencing.authority.metrics;
+    // Both workers are occupied from 1 to 2, one unit past the limit each.
+    assert_eq!(metrics.consensus_handler_execution_worker_debt.get(), 2);
+    // No shared object is used, so this is the execution workers' end time.
+    assert_eq!(
+        metrics
+            .consensus_handler_max_object_costs
+            .with_label_values(&["regular_commit"])
+            .get(),
+        2
+    );
+    assert_eq!(
+        metrics.consensus_handler_commit_deferred_transactions.get(),
+        1
+    );
 }
