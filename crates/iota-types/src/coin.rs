@@ -47,8 +47,7 @@ pub trait CoinExt<T>: Sized + coin_ext::Sealed {
     ///
     /// # Panics
     ///
-    /// If the coin does not serialize, which a `UID` and a `u64` cannot fail
-    /// to do.
+    /// If BCS serialization fails, which it cannot for this type.
     fn to_bcs_bytes(&self) -> Vec<u8>
     where
         T: Serialize;
