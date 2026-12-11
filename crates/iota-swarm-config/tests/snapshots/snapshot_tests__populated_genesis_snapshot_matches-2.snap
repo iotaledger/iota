@@ -179,7 +179,7 @@ validators:
           - 22
           - 240
           - 56
-        proof_of_possession_bytes:
+        proof_of_possession:
           - 185
           - 60
           - 204
@@ -228,13 +228,86 @@ validators:
           - 163
           - 186
           - 226
-        name: "0"
-        description: ""
-        image_url: ""
-        project_url: ""
-        net_address: /ip4/127.0.0.1/tcp/80
-        p2p_address: /ip4/127.0.0.1/udp/80
-        primary_address: /ip4/127.0.0.1/udp/80
+        name:
+          bytes:
+            - 48
+        description:
+          bytes: []
+        image_url:
+          url:
+            bytes: []
+        project_url:
+          url:
+            bytes: []
+        net_address:
+          bytes:
+            - 47
+            - 105
+            - 112
+            - 52
+            - 47
+            - 49
+            - 50
+            - 55
+            - 46
+            - 48
+            - 46
+            - 48
+            - 46
+            - 49
+            - 47
+            - 116
+            - 99
+            - 112
+            - 47
+            - 56
+            - 48
+        p2p_address:
+          bytes:
+            - 47
+            - 105
+            - 112
+            - 52
+            - 47
+            - 49
+            - 50
+            - 55
+            - 46
+            - 48
+            - 46
+            - 48
+            - 46
+            - 49
+            - 47
+            - 117
+            - 100
+            - 112
+            - 47
+            - 56
+            - 48
+        primary_address:
+          bytes:
+            - 47
+            - 105
+            - 112
+            - 52
+            - 47
+            - 49
+            - 50
+            - 55
+            - 46
+            - 48
+            - 46
+            - 48
+            - 46
+            - 49
+            - 47
+            - 117
+            - 100
+            - 112
+            - 47
+            - 56
+            - 48
         next_epoch_authority_pubkey_bytes: ~
         next_epoch_proof_of_possession: ~
         next_epoch_network_pubkey_bytes: ~
