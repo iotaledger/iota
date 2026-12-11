@@ -946,11 +946,11 @@ async fn read_errors_do_not_feed_the_error_policy() {
 }
 
 /// With the default action `deny`, the node serves only the clients that its
-/// allow rules name. The node resolves no client IP for a request of a
-/// forwarder that arrives without the `x-forwarded-for` header, so it refuses
-/// that request, and serves one that names an allowed client.
+/// allow rules name. A request of a forwarder that arrives without the
+/// `x-forwarded-for` header is a request of the forwarder, which no allow rule
+/// names, so the node refuses it, and serves one that names an allowed client.
 #[tokio::test]
-async fn the_default_deny_refuses_an_unidentified_request_over_grpc() {
+async fn the_default_deny_refuses_a_forwarder_request_with_no_header_over_grpc() {
     const LISTED: &str = "10.0.0.7";
     let handle = server_with_policy(
         PolicyConfig {
