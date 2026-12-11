@@ -496,7 +496,7 @@ impl CommitIndexedReader {
             authenticator_function_ref_v1_from_dynamic_field_object(account_id, field)?
                 .authenticator_function_ref;
         let package_id = match &function_ref {
-            AuthenticatorFunctionRef::V1(v1) => v1.package,
+            AuthenticatorFunctionRef::V1(v1) => v1.package.bytes,
         };
         Ok(match self.read_package(package_id)? {
             PackageVerdict::Visible(_) => Some(function_ref),

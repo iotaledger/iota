@@ -8391,6 +8391,7 @@ dependencies = [
  "iota-execution",
  "iota-macros",
  "iota-protocol-config",
+ "iota-sdk-move-types",
  "iota-sdk-types",
  "iota-types",
  "tracing",
