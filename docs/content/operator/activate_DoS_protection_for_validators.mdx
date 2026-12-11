@@ -360,7 +360,7 @@ After the setup, check that `traffic_control_forwarded_requests{forwarder="<addr
 
 A listed address can name any user, so list the addresses from which the CDN or the load balancer connects, and only those, and let the node accept connections only from them.
 
-- **Google Cloud load balancers** write `X-Forwarded-For: [SUPPLIED_VALUE,] CLIENT_IP, LOAD_BALANCER_IP`: two entries, and the address of the forwarding rule comes last. List the proxy source ranges from which the load balancer connects to your backends and the IP address of the forwarding rule, The node then passes the proxy, finds the forwarding rule IP as a listed forwarder, and takes `CLIENT_IP`.
+- **Google Cloud load balancers** write `X-Forwarded-For: [SUPPLIED_VALUE,] CLIENT_IP, LOAD_BALANCER_IP`: two entries, and the address of the forwarding rule comes last. List the proxy source ranges from which the load balancer connects to your backends and the IP address of the forwarding rule. The node then passes the proxy, finds the forwarding rule IP as a listed forwarder, and takes `CLIENT_IP`.
 - **Cloudflare** passes the visitor address in `CF-Connecting-IP`, and its `X-Forwarded-For` may keep entries that a client wrote. The IP ranges of Cloudflare are shared with other customers, so a connection from them does not prove that the request passed your zone. Cloudflare recommends that you authenticate the connection from Cloudflare to your origin, for example with Authenticated Origin Pulls (mutual TLS), before you rely on these headers for rate limiting. List a Cloudflare range as a forwarder only with this protection.
 - Check the format of the header that your provider writes against the entries that the node reads, with the counters of the section above.
 
