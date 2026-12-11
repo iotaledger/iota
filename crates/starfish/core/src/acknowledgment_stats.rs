@@ -16,13 +16,14 @@
 //! times how often our own blocks referenced its previous-round block, and is
 //! expected to hold a block if it acknowledged that author's recent blocks
 //! soon enough nearly every time. Both counts come from the headers this node
-//! accepts. What is left out stays pending for our later blocks; those that
-//! are not leader blocks acknowledge everything.
+//! accepts. What is left out stays pending for our later blocks.
 //!
 //! Our own transactions can be checked last the same way: if the voters
 //! expected to hold them and every pending acknowledgment not left out weigh
 //! less than a quorum, they wait for a later block, and every voter holds the
-//! leader block's empty payload without receiving it.
+//! leader block's empty payload without receiving it. Pending acknowledgments
+//! past the per-block cap count too, though the block does not carry them.
+//! Nothing is left out while all voters together weigh less than a quorum.
 
 use std::collections::BTreeSet;
 
@@ -182,10 +183,12 @@ impl AcknowledgmentStats {
 
     /// What our leader block at `clock_round` leaves out of the `pending`
     /// acknowledgments and, if `check_own_transactions` is set, of our own
-    /// transactions: as little as possible, while the voters expected to hold
-    /// everything not left out still weigh a quorum. Acknowledgments are
-    /// chosen first. Nothing is left out when all voters together weigh less
-    /// than a quorum.
+    /// transactions. Acknowledgments are taken one at a time, those the least
+    /// voter weight would lack first, and each is kept only if the voters
+    /// expected to hold it and every one kept before still weigh a quorum. Our
+    /// own transactions are then left out if the voters left expected to hold
+    /// them weigh less than a quorum. Nothing is left out when all voters
+    /// together weigh less than a quorum.
     pub(crate) fn to_defer(
         &self,
         context: &Context,

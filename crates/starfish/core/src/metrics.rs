@@ -1583,7 +1583,7 @@ impl NodeMetrics {
             ).unwrap(),
             adaptive_ack_own_transactions: register_int_counter_vec_with_registry!(
                 "adaptive_ack_own_transactions",
-                "Number of this node's leader blocks proposed while its own transactions were waiting, by outcome: kept, or deferred to a later block because the voters expected to hold them and every pending acknowledgment not left out would weigh less than a quorum while all voters together weigh at least a quorum",
+                "Number of this node's leader blocks proposed while its own transactions were waiting, by outcome: kept, or deferred to later blocks as enable_starfish_speed_adaptive_leader_transactions describes",
                 &["outcome"],
                 registry;
                 MetricLevel::Warn,

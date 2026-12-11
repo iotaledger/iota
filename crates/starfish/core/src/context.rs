@@ -117,9 +117,8 @@ impl Context {
             .enable_starfish_speed_adaptive_acknowledgments
     }
 
-    /// Whether leader blocks also leave out our own transactions when the
-    /// voters expected to hold them and the acknowledgments not left out weigh
-    /// less than a quorum.
+    /// Whether leader blocks also leave out our own transactions by what the
+    /// voters are expected to hold.
     pub(crate) fn adaptive_leader_transactions_enabled(&self) -> bool {
         self.adaptive_acknowledgments_enabled()
             && self
