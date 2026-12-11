@@ -1326,9 +1326,9 @@ impl CheckpointExecutor {
                         None
                     } else {
                         // A transaction without shared inputs normally needs no version
-                        // assignments, but one cancelled for congestion carries its
-                        // cancellation version on the gas object, which re-execution
-                        // must reproduce.
+                        // assignments, but one cancelled for congestion or for a pending
+                        // transaction dependency carries its cancellation version on the
+                        // gas object, which re-execution must reproduce.
                         let assigned_versions = if txn.contains_shared_object()
                             || gas_object_cancellation_version_from_effects(effects).is_some()
                         {
