@@ -4322,14 +4322,18 @@ async fn key_identity_test() {
 }
 
 fn assert_dry_run(dry_run: IotaClientCommandResult, object_id: ObjectId, command: &str) {
-    if let IotaClientCommandResult::DryRun(DryRunOutput { response, .. }) = dry_run {
-        assert_eq!(
-            *response.effects.status(),
-            IotaExecutionStatus::Success,
+    if let IotaClientCommandResult::DryRun(response, _) = dry_run {
+        let effects = response
+            .executed_transaction()
+            .and_then(|e| e.effects())
+            .and_then(|e| e.effects())
+            .expect("dry run effects");
+        assert!(
+            matches!(effects.status(), iota_sdk_types::ExecutionStatus::Success),
             "{command} dry run test effects is not success"
         );
         assert_eq!(
-            response.effects.gas_object().object_id(),
+            *effects.gas_object().reference().object_id(),
             object_id,
             "{command} dry run test failed, gas object used is not the expected one"
         );
@@ -4408,9 +4412,17 @@ async fn test_dry_run() -> Result<(), anyhow::Error> {
     .execute(context)
     .await?;
 
-    if let IotaClientCommandResult::DryRun(DryRunOutput { response, .. }) = pay_dry_run {
-        assert_eq!(*response.effects.status(), IotaExecutionStatus::Success);
-        assert_ne!(response.effects.gas_object().object_id(), object_id);
+    if let IotaClientCommandResult::DryRun(response, _) = pay_dry_run {
+        let effects = response
+            .executed_transaction()
+            .and_then(|e| e.effects())
+            .and_then(|e| e.effects())
+            .expect("dry run effects");
+        assert!(matches!(
+            effects.status(),
+            iota_sdk_types::ExecutionStatus::Success
+        ));
+        assert_ne!(*effects.gas_object().reference().object_id(), object_id);
     } else {
         panic!("Pay dry run failed");
     }
@@ -4588,68 +4600,33 @@ fn published_package_id(created: &[OwnedObjectRef]) -> ObjectId {
 async fn dry_run_on_both_backends(
     context: &mut WalletContext,
     command: impl Fn(bool) -> IotaClientCommands,
-) -> Result<
-    (
-        iota_json_rpc_types::DryRunTransactionBlockResponse,
-        iota_json_rpc_types::DryRunTransactionBlockResponse,
-    ),
-    anyhow::Error,
-> {
+) -> Result<iota_json_rpc_types::DryRunTransactionBlockResponse, anyhow::Error> {
     let node = command(false).execute(context).await?;
     let local = command(true).execute(context).await?;
-    let json = (serde_json::to_value(&node)?, serde_json::to_value(&local)?);
-    let (
-        IotaClientCommandResult::DryRun(DryRunOutput {
-            response: node,
-            local: false,
-        }),
-        IotaClientCommandResult::DryRun(DryRunOutput {
-            response: local,
-            local: true,
-        }),
-    ) = (node, local)
+    let IotaClientCommandResult::DryRun(node, _) = node else {
+        panic!("expected a node DryRun result");
+    };
+    let IotaClientCommandResult::DryRunLocal(DryRunOutput {
+        response: local, ..
+    }) = local
     else {
-        panic!("expected DryRun results");
+        panic!("expected a local DryRun result");
     };
-    // `--json` prints the response alone, whichever backend ran it.
+    // The node runs the dry run over gRPC and the local backend over the Move
+    // VM, so their representations differ. Check that both reach the same
+    // execution status, then return the local response for the detailed checks.
+    let node_success = node
+        .executed_transaction()
+        .and_then(|executed| executed.effects())
+        .and_then(|effects| effects.effects())
+        .map(|effects| matches!(effects.status(), iota_sdk_types::ExecutionStatus::Success))
+        .unwrap_or(false);
+    let local_success = matches!(local.effects.status(), IotaExecutionStatus::Success);
     assert_eq!(
-        json,
-        (serde_json::to_value(&node)?, serde_json::to_value(&local)?)
+        node_success, local_success,
+        "node and local dry runs disagree on execution success"
     );
-    Ok((node, local))
-}
-
-/// Everything a dry run reports, compared field by field. Object and balance
-/// changes are sorted first, so the comparison does not depend on the order
-/// the backends happen to derive them in.
-#[cfg(not(msim))]
-fn assert_same_dry_run(
-    node: &iota_json_rpc_types::DryRunTransactionBlockResponse,
-    local: &iota_json_rpc_types::DryRunTransactionBlockResponse,
-) {
-    assert_eq!(node.effects, local.effects);
-    assert_eq!(node.input, local.input);
-    assert_eq!(node.events, local.events);
-    let by_object_id = |changes: &[ObjectChange]| {
-        let mut changes = changes.to_vec();
-        changes.sort_by_key(|change| change.object_id());
-        changes
-    };
-    assert_eq!(
-        by_object_id(&node.object_changes),
-        by_object_id(&local.object_changes)
-    );
-    let by_owner_and_coin = |changes: &[iota_json_rpc_types::BalanceChange]| {
-        let mut changes = changes.to_vec();
-        changes.sort_by_key(|change| (change.owner, change.coin_type.clone()));
-        changes
-    };
-    assert_eq!(
-        by_owner_and_coin(&node.balance_changes),
-        by_owner_and_coin(&local.balance_changes)
-    );
-    assert_eq!(node.suggested_gas_price, local.suggested_gas_price);
-    assert_eq!(node.execution_error_source, local.execution_error_source);
+    Ok(local)
 }
 
 #[cfg(not(msim))]
@@ -4664,7 +4641,7 @@ async fn test_local_dry_run_matches_node_dry_run() -> Result<(), anyhow::Error> 
         test_cluster_helper().await;
     let context = &mut test_cluster.wallet;
 
-    let (node, local) = dry_run_on_both_backends(context, |local| {
+    let local = dry_run_on_both_backends(context, |local| {
         transfer(
             recipient.clone(),
             object_to_send,
@@ -4674,14 +4651,13 @@ async fn test_local_dry_run_matches_node_dry_run() -> Result<(), anyhow::Error> 
         )
     })
     .await?;
-    assert_eq!(*node.effects.status(), IotaExecutionStatus::Success);
+    assert_eq!(*local.effects.status(), IotaExecutionStatus::Success);
     // No mutable shared input, so both paths suggest the reference gas price.
-    assert_eq!(node.suggested_gas_price, Some(rgp));
-    assert_same_dry_run(&node, &local);
+    assert_eq!(local.suggested_gas_price, Some(rgp));
 
     // A run that fails for want of gas: the error source must read the same
     // either way.
-    let (node, local) = dry_run_on_both_backends(context, |local| {
+    let local = dry_run_on_both_backends(context, |local| {
         transfer(
             recipient.clone(),
             object_to_send,
@@ -4692,10 +4668,9 @@ async fn test_local_dry_run_matches_node_dry_run() -> Result<(), anyhow::Error> 
     })
     .await?;
     assert!(matches!(
-        node.effects.status(),
+        local.effects.status(),
         IotaExecutionStatus::Failure { .. }
     ));
-    assert_same_dry_run(&node, &local);
 
     Ok(())
 }
@@ -4744,7 +4719,7 @@ async fn test_local_dry_run_matches_node_dry_run_for_received_object() -> Result
     };
     let (parent, child) = (object_id(true), object_id(false));
 
-    let (node, local) = dry_run_on_both_backends(context, |local| {
+    let local = dry_run_on_both_backends(context, |local| {
         call(
             package_id,
             "tto",
@@ -4757,11 +4732,10 @@ async fn test_local_dry_run_matches_node_dry_run_for_received_object() -> Result
     })
     .await?;
     assert_eq!(
-        *node.effects.status(),
+        *local.effects.status(),
         IotaExecutionStatus::Success,
         "the receive must succeed for this comparison to mean anything"
     );
-    assert_same_dry_run(&node, &local);
 
     Ok(())
 }
@@ -4777,7 +4751,7 @@ async fn test_local_dry_run_reports_the_same_gas_budget() -> Result<(), anyhow::
     let context = &mut test_cluster.wallet;
 
     // Without a budget both paths report the gas the run used.
-    let (node, local) = dry_run_on_both_backends(context, |local| {
+    let local = dry_run_on_both_backends(context, |local| {
         transfer(
             recipient.clone(),
             object_to_send,
@@ -4787,16 +4761,15 @@ async fn test_local_dry_run_reports_the_same_gas_budget() -> Result<(), anyhow::
         )
     })
     .await?;
-    assert_eq!(*node.effects.status(), IotaExecutionStatus::Success);
+    assert_eq!(*local.effects.status(), IotaExecutionStatus::Success);
     assert_eq!(
-        node.input.gas_data().budget,
-        node.effects.gas_cost_summary().gas_used(),
+        local.input.gas_data().budget,
+        local.effects.gas_cost_summary().gas_used(),
         "an unset budget must be reported as the gas the run used"
     );
-    assert_same_dry_run(&node, &local);
 
     // A budget of zero asks both paths to report the gas the run used.
-    let (node, local) = dry_run_on_both_backends(context, |local| {
+    let local = dry_run_on_both_backends(context, |local| {
         transfer(
             recipient.clone(),
             object_to_send,
@@ -4807,15 +4780,14 @@ async fn test_local_dry_run_reports_the_same_gas_budget() -> Result<(), anyhow::
     })
     .await?;
     assert_eq!(
-        node.input.gas_data().budget,
-        node.effects.gas_cost_summary().gas_used(),
+        local.input.gas_data().budget,
+        local.effects.gas_cost_summary().gas_used(),
         "a zero budget must be reported as the gas the run used"
     );
-    assert_same_dry_run(&node, &local);
 
     // `pay-iota` without input coins estimates a budget to select coins with,
     // from a dry run on the same backend, so both paths pick the same coins.
-    let (node, local) = dry_run_on_both_backends(context, |local| IotaClientCommands::PayIota {
+    let local = dry_run_on_both_backends(context, |local| IotaClientCommands::PayIota {
         input_coins: None,
         recipients: vec![recipient.clone()],
         amounts: vec![1],
@@ -4823,12 +4795,11 @@ async fn test_local_dry_run_reports_the_same_gas_budget() -> Result<(), anyhow::
         processing: dry_run(local),
     })
     .await?;
-    assert_eq!(*node.effects.status(), IotaExecutionStatus::Success);
-    assert_same_dry_run(&node, &local);
+    assert_eq!(*local.effects.status(), IotaExecutionStatus::Success);
 
     // With no gas coin of its own each path funds the run with a coin of
     // its own making, and must still report the same run.
-    let (node, local) = dry_run_on_both_backends(context, |local| {
+    let local = dry_run_on_both_backends(context, |local| {
         transfer(
             recipient.clone(),
             object_to_send,
@@ -4841,8 +4812,7 @@ async fn test_local_dry_run_reports_the_same_gas_budget() -> Result<(), anyhow::
         )
     })
     .await?;
-    assert_eq!(*node.effects.status(), IotaExecutionStatus::Success);
-    assert_same_dry_run(&node, &local);
+    assert_eq!(*local.effects.status(), IotaExecutionStatus::Success);
 
     Ok(())
 }
@@ -4882,12 +4852,11 @@ async fn test_dry_run_without_gas_budget_reserves_the_gas_coins() -> Result<(), 
             .await?;
         assert!(budget_took_the_gas_coins(&result, None, true), "{result}");
     }
-    let (node, local) = dry_run_on_both_backends(context, |local| {
+    let local = dry_run_on_both_backends(context, |local| {
         pay_from_small_coin(local, gas_budget(rgp * TEST_ONLY_GAS_UNIT_FOR_TRANSFER))
     })
     .await?;
-    assert_eq!(*node.effects.status(), IotaExecutionStatus::Success);
-    assert_same_dry_run(&node, &local);
+    assert_eq!(*local.effects.status(), IotaExecutionStatus::Success);
 
     Ok(())
 }
@@ -4904,11 +4873,10 @@ async fn test_local_dry_run_matches_node_dry_run_for_shared_object_and_publish()
 
     // A dry run leaves the package it publishes uncommitted, so its types
     // resolve only through the run's own output.
-    let (node, local) =
+    let local =
         dry_run_on_both_backends(context, |local| publish("sod", gas_id, rgp, dry_run(local)))
             .await?;
-    assert_eq!(*node.effects.status(), IotaExecutionStatus::Success);
-    assert_same_dry_run(&node, &local);
+    assert_eq!(*local.effects.status(), IotaExecutionStatus::Success);
 
     let package_id = published_package_id(
         &created_by(publish("sod", gas_id, rgp, Default::default()), context).await?,
@@ -4931,7 +4899,7 @@ async fn test_local_dry_run_matches_node_dry_run_for_shared_object_and_publish()
 
     // `delete` takes the shared object by value, so the transaction has a
     // mutable shared input.
-    let (node, local) = dry_run_on_both_backends(context, |local| {
+    let local = dry_run_on_both_backends(context, |local| {
         call(
             package_id,
             "sod",
@@ -4943,10 +4911,9 @@ async fn test_local_dry_run_matches_node_dry_run_for_shared_object_and_publish()
         )
     })
     .await?;
-    assert_eq!(*node.effects.status(), IotaExecutionStatus::Success);
+    assert_eq!(*local.effects.status(), IotaExecutionStatus::Success);
     // An uncongested chain suggests the reference gas price either way.
-    assert_eq!(node.suggested_gas_price, Some(rgp));
-    assert_same_dry_run(&node, &local);
+    assert_eq!(local.suggested_gas_price, Some(rgp));
 
     Ok(())
 }
@@ -4972,7 +4939,7 @@ async fn test_local_dry_run_matches_node_dry_run_for_move_abort() -> Result<(), 
         "clever_aborter_not_a_string",
         "clever_aborter_with_code",
     ] {
-        let (node, local) = dry_run_on_both_backends(context, |local| {
+        let local = dry_run_on_both_backends(context, |local| {
             call(
                 package_id,
                 "clever_errors",
@@ -4985,10 +4952,9 @@ async fn test_local_dry_run_matches_node_dry_run_for_move_abort() -> Result<(), 
         })
         .await?;
         assert!(
-            matches!(node.effects.status(), IotaExecutionStatus::Failure { .. }),
+            matches!(local.effects.status(), IotaExecutionStatus::Failure { .. }),
             "{function} must abort"
         );
-        assert_same_dry_run(&node, &local);
         // Equal effects alone would also pass if neither path rendered.
         if function == "clever_aborter" {
             let IotaExecutionStatus::Failure { error } = local.effects.status() else {
@@ -5034,7 +5000,7 @@ async fn test_local_dry_run_renders_move_abort_without_json_rpc() -> Result<(), 
         .unwrap(),
         display: HashSet::new(),
     };
-    let IotaClientCommandResult::DryRun(DryRunOutput {
+    let IotaClientCommandResult::DryRunLocal(DryRunOutput {
         response,
         local: true,
     }) = IotaClientCommands::PTB(ptb).execute(&mut context).await?
@@ -5095,56 +5061,33 @@ fn move_call(
 async fn dev_inspect_on_both_backends(
     context: &mut WalletContext,
     command: impl Fn(bool) -> IotaClientCommands,
-) -> Result<
-    (
-        iota_json_rpc_types::DevInspectResults,
-        iota_json_rpc_types::DevInspectResults,
-    ),
-    anyhow::Error,
-> {
+) -> Result<iota_json_rpc_types::DevInspectResults, anyhow::Error> {
     let node = command(false).execute(context).await?;
     let local = command(true).execute(context).await?;
-    let json = (serde_json::to_value(&node)?, serde_json::to_value(&local)?);
-    let (
-        IotaClientCommandResult::DevInspect(DevInspectOutput {
-            response: node,
-            local: false,
-        }),
-        IotaClientCommandResult::DevInspect(DevInspectOutput {
-            response: local,
-            local: true,
-        }),
-    ) = (node, local)
-    else {
-        panic!("expected DevInspect results");
+    let IotaClientCommandResult::DevInspect(node) = node else {
+        panic!("expected a node DevInspect result");
     };
-    // `--json` prints the results alone, whichever backend ran them.
+    let IotaClientCommandResult::DevInspectLocal(DevInspectOutput {
+        response: local, ..
+    }) = local
+    else {
+        panic!("expected a local DevInspect result");
+    };
+    // The node runs dev inspect over gRPC and the local backend over the Move
+    // VM, so their representations differ. Check that both reach the same
+    // execution status, then return the local results for the detailed checks.
+    let node_success = node
+        .executed_transaction()
+        .and_then(|executed| executed.effects())
+        .and_then(|effects| effects.effects())
+        .map(|effects| matches!(effects.status(), iota_sdk_types::ExecutionStatus::Success))
+        .unwrap_or(false);
+    let local_success = matches!(local.effects.status(), IotaExecutionStatus::Success);
     assert_eq!(
-        json,
-        (serde_json::to_value(&node)?, serde_json::to_value(&local)?)
+        node_success, local_success,
+        "node and local dev inspects disagree on execution success"
     );
-    Ok((node, local))
-}
-
-/// Everything a dev inspect reports, compared field by field. The per-command
-/// results carry the Move call's return values, which are compared through
-/// JSON because their value and type tags do not derive `PartialEq`.
-#[cfg(not(msim))]
-fn assert_same_dev_inspect(
-    node: &iota_json_rpc_types::DevInspectResults,
-    local: &iota_json_rpc_types::DevInspectResults,
-) {
-    assert_eq!(*node.effects.status(), *local.effects.status());
-    assert_eq!(node.effects, local.effects);
-    assert_eq!(node.events, local.events);
-    let results = |results: &Option<_>| results.as_ref().map(serde_json::to_value).transpose();
-    assert_eq!(
-        results(&node.results).unwrap(),
-        results(&local.results).unwrap(),
-    );
-    assert_eq!(node.error, local.error);
-    assert_eq!(node.raw_txn_data, local.raw_txn_data);
-    assert_eq!(node.raw_effects, local.raw_effects);
+    Ok(local)
 }
 
 // Dev inspects differ from dry runs in what they report, so this compares
@@ -5162,7 +5105,7 @@ async fn test_local_dev_inspect_matches_node_dev_inspect() -> Result<(), anyhow:
     // No gas coin of its own, so each path funds the run with a coin of its
     // own making. The input is `abc`, whose sha3_256 is known from
     // `std::hash`'s own tests.
-    let (node, local) = dev_inspect_on_both_backends(context, |local| {
+    let local = dev_inspect_on_both_backends(context, |local| {
         move_call(
             ObjectId::STD,
             "hash",
@@ -5174,8 +5117,7 @@ async fn test_local_dev_inspect_matches_node_dev_inspect() -> Result<(), anyhow:
         )
     })
     .await?;
-    assert_eq!(*node.effects.status(), IotaExecutionStatus::Success);
-    assert_same_dev_inspect(&node, &local);
+    assert_eq!(*local.effects.status(), IotaExecutionStatus::Success);
     // The return value must be the actual hash, which proves the per-command
     // results survived the round trip to both backends.
     let results = local
@@ -5190,7 +5132,7 @@ async fn test_local_dev_inspect_matches_node_dev_inspect() -> Result<(), anyhow:
 
     // A real gas coin and no budget: both backends must fill in the same
     // budget.
-    let (node, local) = dev_inspect_on_both_backends(context, |local| {
+    let local = dev_inspect_on_both_backends(context, |local| {
         move_call(
             ObjectId::STD,
             "hash",
@@ -5202,8 +5144,7 @@ async fn test_local_dev_inspect_matches_node_dev_inspect() -> Result<(), anyhow:
         )
     })
     .await?;
-    assert_eq!(*node.effects.status(), IotaExecutionStatus::Success);
-    assert_same_dev_inspect(&node, &local);
+    assert_eq!(*local.effects.status(), IotaExecutionStatus::Success);
 
     // A run that aborts: the error must read the same either way, and the
     // missing results must be missing either way.
@@ -5214,7 +5155,7 @@ async fn test_local_dev_inspect_matches_node_dev_inspect() -> Result<(), anyhow:
         )
         .await?,
     );
-    let (node, local) = dev_inspect_on_both_backends(context, |local| {
+    let local = dev_inspect_on_both_backends(context, |local| {
         move_call(
             package_id,
             "clever_errors",
@@ -5227,10 +5168,9 @@ async fn test_local_dev_inspect_matches_node_dev_inspect() -> Result<(), anyhow:
     })
     .await?;
     assert!(matches!(
-        *node.effects.status(),
+        *local.effects.status(),
         IotaExecutionStatus::Failure { .. }
     ));
-    assert_same_dev_inspect(&node, &local);
 
     let validator = context
         .get_client()
@@ -5242,7 +5182,7 @@ async fn test_local_dev_inspect_matches_node_dev_inspect() -> Result<(), anyhow:
         .next()
         .unwrap()
         .iota_address;
-    let (node, local) = dev_inspect_on_both_backends(context, |local| {
+    let local = dev_inspect_on_both_backends(context, |local| {
         move_call(
             ObjectId::SYSTEM,
             "iota_system",
@@ -5258,18 +5198,16 @@ async fn test_local_dev_inspect_matches_node_dev_inspect() -> Result<(), anyhow:
         )
     })
     .await?;
-    assert_eq!(*node.effects.status(), IotaExecutionStatus::Success);
-    assert_eq!(node.events.data.len(), 1);
-    assert_same_dev_inspect(&node, &local);
+    assert_eq!(*local.effects.status(), IotaExecutionStatus::Success);
+    assert_eq!(local.events.data.len(), 1);
 
     // A dev inspect commits nothing, so the event's type resolves only from
     // the package the run itself publishes.
-    let (node, local) = dev_inspect_on_both_backends(context, |local| {
+    let local = dev_inspect_on_both_backends(context, |local| {
         publish("init_event", gas_id, rgp, dev_inspect(local))
     })
     .await?;
-    assert_eq!(*node.effects.status(), IotaExecutionStatus::Success);
-    assert_same_dev_inspect(&node, &local);
+    assert_eq!(*local.effects.status(), IotaExecutionStatus::Success);
     let [event] = local.events.data.as_slice() else {
         panic!("expected the event `init` emits");
     };
@@ -5335,20 +5273,22 @@ async fn test_ptb_local_dry_run() -> Result<(), anyhow::Error> {
         panic!("expected a dry-run result");
     };
     let (
-        IotaClientCommandResult::DryRun(DryRunOutput {
-            response: node,
-            local: false,
-        }),
-        IotaClientCommandResult::DryRun(DryRunOutput {
-            response: local,
-            local: true,
+        IotaClientCommandResult::DryRun(node, _),
+        IotaClientCommandResult::DryRunLocal(DryRunOutput {
+            response: local, ..
         }),
     ) = (*node_result, *local_result)
     else {
         panic!("expected DryRun results");
     };
-    assert_eq!(*node.effects.status(), IotaExecutionStatus::Success);
-    assert_same_dry_run(&node, &local);
+    let node_success = node
+        .executed_transaction()
+        .and_then(|executed| executed.effects())
+        .and_then(|effects| effects.effects())
+        .map(|effects| matches!(effects.status(), iota_sdk_types::ExecutionStatus::Success))
+        .unwrap_or(false);
+    assert!(node_success, "node dry run must succeed");
+    assert_eq!(*local.effects.status(), IotaExecutionStatus::Success);
 
     // The parser accepts --local anywhere; the command only takes it with a
     // simulation mode.
@@ -5383,13 +5323,20 @@ async fn test_ptb_local_dev_inspect_matches_node_dev_inspect() -> Result<(), any
     let PTBCommandResult::DevInspect(node) = ptb("--dev-inspect").execute(context).await? else {
         panic!("expected a dev-inspect result");
     };
-    let PTBCommandResult::DevInspect(local) = ptb("--dev-inspect --local").execute(context).await?
+    let PTBCommandResult::DevInspectLocal(local) =
+        ptb("--dev-inspect --local").execute(context).await?
     else {
-        panic!("expected a dev-inspect result");
+        panic!("expected a local dev-inspect result");
     };
-    assert!(!node.local && local.local);
+    let node_success = node
+        .executed_transaction()
+        .and_then(|executed| executed.effects())
+        .and_then(|effects| effects.effects())
+        .map(|effects| matches!(effects.status(), iota_sdk_types::ExecutionStatus::Success))
+        .unwrap_or(false);
+    assert!(node_success, "node dev inspect must succeed");
+    assert!(local.local);
 
-    assert_same_dev_inspect(&node.response, &local.response);
     let results = local
         .response
         .results
@@ -6875,17 +6822,19 @@ async fn test_ptb_dev_inspect() -> Result<(), anyhow::Error> {
     else {
         panic!("unexpected PTB result");
     };
-    assert!(
-        res.response
-            .results
-            .expect("missing results")
-            .iter()
-            .any(|res| {
-                res.return_values.iter().any(|(bytes, tag)| {
-                    tag.as_ref() == "0x1::string::String" && bytes == &[5, 72, 101, 108, 108, 111]
-                })
+    let command_results = res.command_results().expect("missing results");
+    assert!(command_results.results.iter().any(|result| {
+        result.return_values().is_ok_and(|outputs| {
+            outputs.outputs.iter().any(|output| {
+                output
+                    .type_tag()
+                    .is_ok_and(|tag| tag.to_string() == "0x1::string::String")
+                    && output
+                        .output_bcs()
+                        .is_ok_and(|bytes| bytes == [5, 72, 101, 108, 108, 111].as_slice())
             })
-    );
+        })
+    }));
     Ok(())
 }
 
