@@ -3861,11 +3861,15 @@ pub(crate) async fn build_auth_args_for_signing(
 
     let auth_info = fetch_auth_info(client, address).await?;
     let (type_args, json_args) = process_auth_args(auth_call_args, auth_type_args, address)?;
+    let module = String::try_from(auth_info.value.module_name)
+        .context("authenticator module name is not UTF-8")?;
+    let function = String::try_from(auth_info.value.function_name)
+        .context("authenticator function name is not UTF-8")?;
     let call_args = resolve_auth_call_args(
         client,
-        auth_info.value.package,
-        &auth_info.value.module,
-        &auth_info.value.function,
+        auth_info.value.package.bytes,
+        &module,
+        &function,
         &type_args,
         json_args,
     )

@@ -16,6 +16,9 @@ mod checked {
 
     use iota_move_natives::all_natives;
     use iota_protocol_config::{LimitThresholdCrossed, ProtocolConfig, check_limit_by_meter};
+    use iota_sdk_move_types::{
+        iota_framework::builtin_authenticator_functions, move_stdlib::ascii,
+    };
     use iota_sdk_types::{
         AccountClaimKind, Address, Argument, ChangeEpoch, ChangeEpochV2, ChangeEpochV3,
         ChangeEpochV4, ClaimAccountTransaction, Command, EndOfEpochTransactionKind,
@@ -27,13 +30,10 @@ mod checked {
     #[cfg(msim)]
     use iota_types::iota_system_state::advance_epoch_result_injection::maybe_modify_result;
     use iota_types::{
-        account_abstraction::{
-            authenticator_function::{
-                AuthenticatorFunctionRef, AuthenticatorFunctionRefForExecution,
-                AuthenticatorFunctionRefV1, MoveAuthenticatorForExecution,
-                MoveAuthenticatorsForExecution,
-            },
-            builtin_authenticator_functions,
+        account_abstraction::authenticator_function::{
+            AuthenticatorFunctionRef, AuthenticatorFunctionRefForExecution,
+            AuthenticatorFunctionRefV1, MoveAuthenticatorForExecution,
+            MoveAuthenticatorsForExecution,
         },
         auth_context::{AuthContext, AuthContextData},
         balance::{BALANCE_CREATE_REWARDS_FUNCTION_NAME, BALANCE_DESTROY_REBATES_FUNCTION_NAME},
@@ -2784,13 +2784,9 @@ mod checked {
         args.extend(authenticator.call_args().to_owned());
 
         let res = builder.move_call(
-            authenticator_function_ref.package,
-            Identifier::new(authenticator_function_ref.module.clone()).expect(
-                "`AuthenticatorFunctionRefV1::module` is expected to be a valid `Identifier`",
-            ),
-            Identifier::new(authenticator_function_ref.function).expect(
-                "`AuthenticatorFunctionRefV1::function` is expected to be a valid `Identifier`",
-            ),
+            authenticator_function_ref.package.bytes,
+            identifier_from_ascii(&authenticator_function_ref.module_name)?,
+            identifier_from_ascii(&authenticator_function_ref.function_name)?,
             authenticator.type_args().to_vec(),
             args,
         );
@@ -2801,6 +2797,16 @@ mod checked {
         );
 
         Ok(builder.finish())
+    }
+
+    fn identifier_from_ascii(name: &ascii::String) -> Result<Identifier, ExecutionError> {
+        let Some(identifier) = std::str::from_utf8(&name.bytes)
+            .ok()
+            .and_then(|name| Identifier::new(name).ok())
+        else {
+            invariant_violation!("the authenticator function name should be a valid identifier")
+        };
+        Ok(identifier)
     }
 
     /// Construct a PTB with a single call to the built-in authenticator
@@ -2834,13 +2840,9 @@ mod checked {
         args.extend(authenticator.call_args().to_owned());
 
         let res = builder.move_call(
-            authenticator_function_ref.package,
-            Identifier::new(authenticator_function_ref.module).expect(
-                "`AuthenticatorFunctionRefV1::module` is expected to be a valid `Identifier`",
-            ),
-            Identifier::new(authenticator_function_ref.function).expect(
-                "`AuthenticatorFunctionRefV1::function` is expected to be a valid `Identifier`",
-            ),
+            authenticator_function_ref.package.bytes,
+            identifier_from_ascii(&authenticator_function_ref.module_name)?,
+            identifier_from_ascii(&authenticator_function_ref.function_name)?,
             type_args,
             args,
         );

@@ -38,15 +38,24 @@ impl From<AuthenticatorFunctionRef> for Option<AuthenticatorFunctionRefV1> {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Eq, PartialEq)]
-pub struct AuthenticatorFunctionRefV1 {
-    pub package: ObjectId,
-    pub module: String,
-    pub function: String,
+pub type AuthenticatorFunctionRefV1 =
+    iota_sdk_move_types::iota_framework::authenticator_function::AuthenticatorFunctionRefV1<()>;
+
+mod authenticator_function_ref_v1_ext {
+    pub trait Sealed {}
+    impl Sealed for super::AuthenticatorFunctionRefV1 {}
 }
 
-impl AuthenticatorFunctionRefV1 {
-    pub fn type_(type_param: StructTag) -> StructTag {
+pub trait AuthenticatorFunctionRefV1Ext: Sized + authenticator_function_ref_v1_ext::Sealed {
+    fn type_(type_param: StructTag) -> StructTag;
+
+    fn from_bcs_bytes(content: &[u8]) -> Result<Self, IotaError>;
+
+    fn is_authenticator_function_ref_v1(tag: &StructTag) -> bool;
+}
+
+impl AuthenticatorFunctionRefV1Ext for AuthenticatorFunctionRefV1 {
+    fn type_(type_param: StructTag) -> StructTag {
         StructTag::new(
             Address::FRAMEWORK,
             AUTHENTICATOR_FUNCTION_MODULE_NAME,
@@ -55,13 +64,13 @@ impl AuthenticatorFunctionRefV1 {
         )
     }
 
-    pub fn from_bcs_bytes(content: &[u8]) -> Result<Self, IotaError> {
+    fn from_bcs_bytes(content: &[u8]) -> Result<Self, IotaError> {
         bcs::from_bytes(content).map_err(|err| IotaError::ObjectDeserialization {
             error: format!("Unable to deserialize AuthenticatorFunctionRefV1 object: {err}"),
         })
     }
 
-    pub fn is_authenticator_function_ref_v1(tag: &StructTag) -> bool {
+    fn is_authenticator_function_ref_v1(tag: &StructTag) -> bool {
         tag.address() == Address::FRAMEWORK
             && tag.module() == &AUTHENTICATOR_FUNCTION_MODULE_NAME
             && tag.name() == &AUTHENTICATOR_FUNCTION_REF_V1_STRUCT_NAME

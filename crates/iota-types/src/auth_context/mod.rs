@@ -296,6 +296,7 @@ pub struct AuthContextData {
 
 #[cfg(test)]
 mod tests {
+    use iota_sdk_move_types::{iota_framework::object::ID, move_stdlib::ascii};
     use iota_sdk_types::{
         Address, Argument, Command, Identifier, ObjectDigest, ObjectId, ObjectReference,
         ProgrammableTransaction, Transaction, TypeTag, Version,
@@ -323,16 +324,16 @@ mod tests {
             )],
         };
 
-        let sender_auth_fun_ref_v1 = AuthenticatorFunctionRefV1 {
-            package: ObjectId::from([0xAAu8; 32]),
-            module: "sender_mod".to_string(),
-            function: "authenticate".to_string(),
-        };
-        let sponsor_auth_fun_ref_v1 = AuthenticatorFunctionRefV1 {
-            package: ObjectId::from([0xBBu8; 32]),
-            module: "sponsor_mod".to_string(),
-            function: "authenticate".to_string(),
-        };
+        let sender_auth_fun_ref_v1 = AuthenticatorFunctionRefV1::new(
+            ID::new(ObjectId::from([0xAAu8; 32])),
+            ascii::String::new(b"sender_mod".to_vec()),
+            ascii::String::new(b"authenticate".to_vec()),
+        );
+        let sponsor_auth_fun_ref_v1 = AuthenticatorFunctionRefV1::new(
+            ID::new(ObjectId::from([0xBBu8; 32])),
+            ascii::String::new(b"sponsor_mod".to_vec()),
+            ascii::String::new(b"authenticate".to_vec()),
+        );
 
         let ctx = AuthContext::new_from_components(
             auth_digest,
