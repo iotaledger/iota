@@ -351,13 +351,14 @@ pub fn new_wallet_context_from_cluster(
     let config_dir = cluster.config_directory();
     let wallet_config_path = config_dir.join("client.yaml");
     let fullnode_url = cluster.fullnode_url();
-    info!("Use RPC: {fullnode_url}");
+    let grpc_url = cluster.grpc_url();
+    info!("Use RPC: {fullnode_url}, gRPC: {grpc_url:?}");
     let keystore_path = config_dir.join(IOTA_KEYSTORE_FILENAME);
     let mut keystore = Keystore::from(FileBasedKeystore::new(&keystore_path).unwrap());
     let address = private_key.public_key().derive_address();
     keystore.add_key(None, private_key).unwrap();
     IotaClientConfig::new(keystore)
-        .with_envs([IotaEnv::new("localnet", fullnode_url)])
+        .with_envs([IotaEnv::new("localnet", fullnode_url).with_grpc(grpc_url.map(str::to_string))])
         .with_active_address(address)
         .with_active_env("localnet".to_string())
         .persisted(&wallet_config_path)
