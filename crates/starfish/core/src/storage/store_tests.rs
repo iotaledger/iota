@@ -137,6 +137,33 @@ async fn read_and_contain_block_headers(
     assert!(contains[0]);
     assert!(!contains[1]);
     assert!(contains[2]);
+
+    // Two headers at one slot, and the same author's headers around it.
+    let twin = VerifiedBlock::new_for_test(TestBlockHeader::new(2, 3).set_timestamp_ms(1).build());
+    let round_3 = VerifiedBlockHeader::new_for_test(TestBlockHeader::new(3, 3).build());
+    store
+        .write(WriteBatch::default().block_headers(vec![
+            twin.verified_block_header.clone(),
+            VerifiedBlockHeader::new_for_test(TestBlockHeader::new(1, 3).build()),
+            round_3.clone(),
+            VerifiedBlockHeader::new_for_test(TestBlockHeader::new(4, 3).build()),
+        ]))
+        .unwrap();
+    let mut expected = vec![written_blocks[3].reference(), twin.reference()];
+    expected.sort();
+    expected.push(round_3.reference());
+    assert_eq!(
+        store
+            .scan_block_references_by_author_in_rounds(AuthorityIndex::new_for_test(3), 2..=3)
+            .expect("Scan rounds should not fail"),
+        expected
+    );
+    assert!(
+        store
+            .scan_block_references_by_author_in_rounds(AuthorityIndex::new_for_test(0), 2..=10)
+            .expect("Scan rounds should not fail")
+            .is_empty()
+    );
 }
 
 #[rstest]
@@ -174,6 +201,18 @@ async fn scan_block_headers(
         .scan_block_headers_by_author(AuthorityIndex::new_for_test(4), 20)
         .expect("Scan headers should not fail");
     assert!(scanned_headers.is_empty(), "{scanned_headers:?}");
+
+    let last_header_rounds = (0..5)
+        .map(|author| {
+            store
+                .read_last_block_header_round(AuthorityIndex::new_for_test(author))
+                .expect("Read last header round should not fail")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        last_header_rounds,
+        vec![Some(10), Some(13), Some(13), Some(11), None]
+    );
 
     // Test scanning with specific start round
     let scanned_headers = store

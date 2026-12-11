@@ -4,7 +4,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ops::Bound::Included,
+    ops::{Bound::Included, RangeInclusive},
     time::Duration,
 };
 
@@ -367,6 +367,23 @@ impl Store for RocksDBStore {
         Ok(exist)
     }
 
+    fn scan_block_references_by_author_in_rounds(
+        &self,
+        author: AuthorityIndex,
+        rounds: RangeInclusive<Round>,
+    ) -> ConsensusResult<Vec<BlockRef>> {
+        self.digests_by_authorities
+            .safe_range_iter((
+                Included((author, *rounds.start(), BlockHeaderDigest::MIN)),
+                Included((author, *rounds.end(), BlockHeaderDigest::MAX)),
+            ))
+            .map(|res| {
+                let ((author, round, digest), _) = res?;
+                Ok(BlockRef::new(round, author, digest))
+            })
+            .collect()
+    }
+
     fn scan_block_references_by_author(
         &self,
         author: AuthorityIndex,
@@ -382,6 +399,24 @@ impl Store for RocksDBStore {
                 Ok(BlockRef::new(round, author, digest))
             })
             .collect()
+    }
+
+    fn read_last_block_header_round(
+        &self,
+        author: AuthorityIndex,
+    ) -> ConsensusResult<Option<Round>> {
+        let Some(entry) = self
+            .digests_by_authorities
+            .safe_range_iter_reversed(
+                (author, Round::MIN, BlockHeaderDigest::MIN)
+                    ..=(author, Round::MAX, BlockHeaderDigest::MAX),
+            )
+            .next()
+        else {
+            return Ok(None);
+        };
+        let ((_, round, _), _) = entry?;
+        Ok(Some(round))
     }
 
     fn scan_transaction_references_by_author(

@@ -207,9 +207,8 @@ pub(crate) struct DagState {
     /// The genesis blocks
     genesis: BTreeMap<BlockRef, VerifiedBlock>,
 
-    /// Contains recent block headers within CACHED_ROUNDS from the last
-    /// traversed round per authority. Note: all uncommitted block headers
-    /// are kept in memory.
+    /// Contains the block headers above the evicted header round of their
+    /// authority.
     recent_block_headers: BTreeMap<BlockRef, VerifiedBlockHeader>,
 
     /// Contains recent verified transactions per authority. To access a
@@ -526,14 +525,18 @@ impl DagState {
     fn load_cached_data(&mut self, data_source: DataSource) {
         let mut block_headers = Vec::new();
         let mut transactions = Vec::new();
-        for (i, committed_round) in self.last_committed_rounds.clone().into_iter().enumerate() {
+        for i in 0..self.context.committee.size() {
             let authority_index = self.context.committee.to_authority_index(i).unwrap();
-            // Load everything above `cached_rounds` below the authority's last
-            // committed round. As in live eviction, never evict above the GC
-            // round of the last commit: headers there can still be sequenced,
-            // and misbehavior counts above it are recomputed from them.
-            let eviction_round = Self::eviction_round(committed_round, self.cached_rounds)
-                .min(self.gc_round_for_last_commit());
+            // Cut where live header eviction does. The committed round covers
+            // fast sync, which stores payloads and commits without their
+            // headers.
+            let last_header_round = self
+                .store
+                .read_last_block_header_round(authority_index)
+                .expect("Database error")
+                .unwrap_or(GENESIS_ROUND);
+            let committed_round = self.last_committed_rounds[authority_index];
+            let eviction_round = self.eviction_round(max(last_header_round, committed_round));
             self.evicted_header_rounds[authority_index] = eviction_round;
             self.evicted_transaction_rounds[authority_index] = eviction_round;
 
@@ -1069,72 +1072,32 @@ impl DagState {
             .expect("Exactly one element should be returned")
     }
 
-    /// Checks if verified block headers exist for the given transaction refs,
-    /// reading the store only for headers the DAG state lacks at or below the
-    /// evicted header round of their author.
+    /// Checks whether an accepted block header carries each of the transaction
+    /// refs, reading the store for those at or below the evicted transaction
+    /// round of their author.
     pub(crate) fn contains_verified_block_headers_for_transaction_refs(
         &self,
         tx_refs: &[TransactionRef],
     ) -> Vec<bool> {
         let mut results = vec![false; tx_refs.len()];
-
+        let mut indices = Vec::new();
+        let mut refs = Vec::new();
         for (index, tx_ref) in tx_refs.iter().enumerate() {
-            let round = tx_ref.round;
-
-            // Check genesis blocks
-            if round == GENESIS_ROUND {
+            if tx_ref.round == GENESIS_ROUND {
                 results[index] = self.get_genesis_block(tx_ref).is_some();
-                continue;
+            } else {
+                indices.push(index);
+                refs.push(*tx_ref);
             }
-
-            // Check recent block headers. We are guaranteed to have the block
-            // digest in tx_ref_to_block_digests_by_authority if the header is
-            // still in recent_block_headers, because both are inserted together
-            // and headers are evicted first.
-            results[index] = self
-                .resolve_block_refs(tx_ref)
-                .iter()
-                .any(|block_ref| self.recent_block_headers.contains_key(block_ref));
         }
 
-        let missing: Vec<(usize, TransactionRef)> = tx_refs
-            .iter()
-            .enumerate()
-            .filter(|(i, tx_ref)| {
-                !results[*i] && tx_ref.round <= self.evicted_header_rounds[tx_ref.author]
-            })
-            .map(|(i, tx)| (i, *tx))
-            .collect();
-
-        if !missing.is_empty() {
-            // Look up block digests from in-memory map
-            let refs_with_indices: Vec<_> = missing
-                .iter()
-                .flat_map(|(idx, tx)| {
-                    self.resolve_block_refs(tx)
-                        .into_iter()
-                        .map(move |br| (*idx, br))
-                })
-                .collect();
-
-            if !refs_with_indices.is_empty() {
-                // Batch: Check block headers exist in storage
-                let block_refs: Vec<_> = refs_with_indices.iter().map(|(_, br)| *br).collect();
-                let headers_exist = self
-                    .store
-                    .contains_block_headers(&block_refs)
-                    .unwrap_or_else(|e| {
-                        warn!("Failed to check block headers: {e:?}");
-                        vec![false; block_refs.len()]
-                    });
-
-                // Update results
-                for ((idx, _), exists) in refs_with_indices.iter().zip(headers_exist.iter()) {
-                    if *exists {
-                        results[*idx] = true;
-                    }
-                }
-            }
+        // A resolved ref is enough: an accepted header stays in memory until
+        // `flush` has written it to the store.
+        for (index, block_refs) in indices
+            .into_iter()
+            .zip(self.resolve_block_refs_with_store(&refs))
+        {
+            results[index] = !block_refs.is_empty();
         }
 
         results
@@ -1265,7 +1228,9 @@ impl DagState {
     }
 
     /// Resolves a `TransactionRef` to the `BlockRef` of every accepted header
-    /// carrying it; more than one header can share a `TransactionRef`.
+    /// carrying it; more than one header can share a `TransactionRef`. Misses
+    /// headers at or below the evicted transaction round of the author, use
+    /// `resolve_block_refs_with_store` for those.
     pub(crate) fn resolve_block_refs(&self, tx_ref: &TransactionRef) -> Vec<BlockRef> {
         let Some(digests) = self.tx_ref_to_block_digests_by_authority[tx_ref.author]
             .get(&(tx_ref.round, tx_ref.transactions_commitment))
@@ -1276,6 +1241,82 @@ impl DagState {
             .iter()
             .map(|&digest| BlockRef::new(tx_ref.round, tx_ref.author, digest))
             .collect()
+    }
+
+    /// Like `resolve_block_refs` for each of `tx_refs`, but also finds the
+    /// headers in the store at or below the evicted transaction round of the
+    /// author, where the in-memory lookup can miss them, such as after a
+    /// restart. The store is read with one scan per author and one batched
+    /// header read. A store error is logged and finds nothing there.
+    pub(crate) fn resolve_block_refs_with_store(
+        &self,
+        tx_refs: &[TransactionRef],
+    ) -> Vec<Vec<BlockRef>> {
+        let mut resolved: Vec<_> = tx_refs
+            .iter()
+            .map(|tx_ref| self.resolve_block_refs(tx_ref))
+            .collect();
+        let mut rounds_by_author: BTreeMap<AuthorityIndex, BTreeSet<Round>> = BTreeMap::new();
+        for (tx_ref, block_refs) in tx_refs.iter().zip(&resolved) {
+            if block_refs.is_empty()
+                && tx_ref.round <= self.evicted_transaction_rounds[tx_ref.author]
+            {
+                rounds_by_author
+                    .entry(tx_ref.author)
+                    .or_default()
+                    .insert(tx_ref.round);
+            }
+        }
+        if rounds_by_author.is_empty() {
+            return resolved;
+        }
+
+        self.context
+            .metrics
+            .node_metrics
+            .dag_state_store_read_count
+            .with_label_values(&["resolve_block_refs_with_store"])
+            .inc();
+        let headers = rounds_by_author
+            .iter()
+            .filter_map(|(&author, rounds)| {
+                let scanned_rounds = *rounds.first()?..=*rounds.last()?;
+                Some(
+                    self.store
+                        .scan_block_references_by_author_in_rounds(author, scanned_rounds)
+                        .map(|block_refs| {
+                            block_refs
+                                .into_iter()
+                                .filter(|block_ref| rounds.contains(&block_ref.round))
+                                .collect::<Vec<_>>()
+                        }),
+                )
+            })
+            .collect::<ConsensusResult<Vec<_>>>()
+            .and_then(|block_refs| self.store.read_verified_block_headers(&block_refs.concat()));
+        let headers = match headers {
+            Ok(headers) => headers,
+            Err(e) => {
+                warn!("Failed to read the block headers of evicted payloads: {e:?}");
+                return resolved;
+            }
+        };
+
+        let mut stored_block_refs: BTreeMap<TransactionRef, Vec<BlockRef>> = BTreeMap::new();
+        for header in headers.into_iter().flatten() {
+            stored_block_refs
+                .entry(header.transaction_ref())
+                .or_default()
+                .push(header.reference());
+        }
+        for (tx_ref, block_refs) in tx_refs.iter().zip(&mut resolved) {
+            if block_refs.is_empty() {
+                if let Some(stored) = stored_block_refs.get(tx_ref) {
+                    block_refs.clone_from(stored);
+                }
+            }
+        }
+        resolved
     }
 
     /// Gets cached block headers for a list of TransactionRefs by first looking
@@ -2523,18 +2564,19 @@ impl DagState {
             .last()
             .map(|block_ref| block_ref.round)
             .unwrap_or(GENESIS_ROUND);
-        // Keep at least cached_rounds of blocks and evict nothing above the GC
-        // round of the last commit. Never go below the current round: recovery
-        // loads no headers at or below it.
-        self.gc_round_for_last_commit()
-            .min(Self::eviction_round(last_round, self.cached_rounds))
+        // Never go below the current round: recovery loads no headers at or
+        // below it.
+        self.eviction_round(last_round)
             .max(self.evicted_header_rounds[authority_index])
     }
 
-    /// Calculates the last eviction round based on the provided `commit_round`.
-    /// Any blocks with round <= the evict round have been cleaned up.
-    fn eviction_round(commit_round: Round, cached_rounds: Round) -> Round {
-        commit_round.saturating_sub(cached_rounds)
+    /// Eviction round for an authority whose last header is at `last_round`.
+    /// Keeps `cached_rounds` rounds below it, and everything above the GC
+    /// round of the last commit: headers there can still be sequenced, and
+    /// misbehavior counts above it are recomputed from them.
+    fn eviction_round(&self, last_round: Round) -> Round {
+        self.gc_round_for_last_commit()
+            .min(last_round.saturating_sub(self.cached_rounds))
     }
 
     /// Computes misbehavior counts for all authorities and returns those whose
@@ -3077,11 +3119,15 @@ mod test {
 
     /// A restart during fast sync recovers the committed rounds from the
     /// commits stored after the last `CommitInfo`, which fast sync stores
-    /// without their headers.
+    /// without their headers, and derives the eviction rounds from them.
     #[tokio::test]
     async fn test_recovery_during_fast_sync_updates_committed_rounds_from_stored_commits() {
         telemetry_subscribers::init_for_testing();
-        let context = Arc::new(Context::new_for_test(4).0);
+        const CACHED_ROUNDS: Round = 2;
+        let (mut context, _) = Context::new_for_test(4);
+        context.parameters.dag_state_cached_rounds = CACHED_ROUNDS;
+        context.protocol_config.set_gc_depth_for_testing(1);
+        let context = Arc::new(context);
         let mut dag_builder = DagBuilder::new(context.clone());
         dag_builder.layers(1..=6).build();
 
@@ -3122,6 +3168,18 @@ mod test {
             dag_state.last_committed_rounds(),
             dag_builder.last_committed_rounds
         );
+        let evicted_rounds = dag_builder
+            .last_committed_rounds
+            .iter()
+            .map(|round| {
+                dag_state
+                    .gc_round_for_last_commit()
+                    .min(round.saturating_sub(CACHED_ROUNDS))
+            })
+            .collect::<Vec<_>>();
+        assert!(evicted_rounds.iter().all(|&round| round > GENESIS_ROUND));
+        assert_eq!(dag_state.evicted_header_rounds, evicted_rounds);
+        assert_eq!(dag_state.evicted_transaction_rounds, evicted_rounds);
     }
 
     #[tokio::test]
@@ -4189,6 +4247,162 @@ mod test {
         assert_eq!(
             cached_headers.last().map(|header| header.round()),
             Some(last_accepted_round)
+        );
+    }
+
+    /// Recovery, at startup and after fast sync, cuts the cache where live
+    /// eviction does, also for an authority whose blocks are never committed.
+    #[tokio::test]
+    async fn test_recovery_matches_live_eviction_of_uncommitted_authority() {
+        telemetry_subscribers::init_for_testing();
+        const CACHED_ROUNDS: Round = 10;
+        const GC_DEPTH: Round = 2;
+        const NUM_ROUNDS: Round = 30;
+
+        let (mut context, _) = Context::new_for_test(4);
+        context.parameters.dag_state_cached_rounds = CACHED_ROUNDS;
+        context.protocol_config.set_gc_depth_for_testing(GC_DEPTH);
+        let context = Arc::new(context);
+        let store = Arc::new(MemStore::new());
+        let mut dag_state = DagState::new(context.clone(), store.clone());
+
+        // `uncommitted` and the others never reference each other's blocks.
+        let uncommitted = AuthorityIndex::new_for_test(3);
+        let others = (0..3).map(AuthorityIndex::new_for_test).collect::<Vec<_>>();
+        let mut dag_builder = DagBuilder::new(context.clone());
+        dag_builder
+            .layers(1..=NUM_ROUNDS)
+            .authorities(others.clone())
+            .skip_ancestor_links(vec![uncommitted])
+            .build();
+        let mut uncommitted_builder = DagBuilder::new(context.clone());
+        uncommitted_builder
+            .layers(1..=NUM_ROUNDS)
+            .authorities(vec![uncommitted])
+            .skip_ancestor_links(others)
+            .build();
+        for builder in [&dag_builder, &uncommitted_builder] {
+            dag_state.accept_block_headers(builder.block_headers(1..=NUM_ROUNDS), DataSource::Test);
+            for transactions in builder.transactions(1..=NUM_ROUNDS) {
+                dag_state.add_transactions(transactions, DataSource::Test);
+            }
+        }
+        let subdags_and_commits = dag_builder.get_sub_dag_and_commits(1..=NUM_ROUNDS);
+        for (_, commit) in &subdags_and_commits {
+            dag_state.add_commit(commit.clone());
+        }
+        let (last_subdag, _) = subdags_and_commits.last().unwrap();
+        dag_state.update_last_solid_subdag_base(last_subdag.base.clone());
+        dag_state.flush();
+
+        assert_eq!(
+            dag_state.last_committed_rounds()[uncommitted],
+            GENESIS_ROUND
+        );
+        let live_rounds = vec![NUM_ROUNDS - CACHED_ROUNDS; 4];
+        assert_eq!(dag_state.evicted_header_rounds, live_rounds);
+        assert_eq!(dag_state.evicted_transaction_rounds, live_rounds);
+
+        let cached_data = |state: &DagState| {
+            (
+                state.evicted_header_rounds.clone(),
+                state.evicted_transaction_rounds.clone(),
+                state.recent_headers_refs_by_authority.clone(),
+                state
+                    .recent_transactions_by_authority
+                    .iter()
+                    .map(|transactions| transactions.keys().copied().collect::<Vec<_>>())
+                    .collect::<Vec<_>>(),
+                state.tx_ref_to_block_digests_by_authority.clone(),
+            )
+        };
+        let live = cached_data(&dag_state);
+        let recovered = DagState::new(context, store);
+        assert_eq!(cached_data(&recovered), live);
+        dag_state.reinitialize();
+        assert_eq!(cached_data(&dag_state), live);
+    }
+
+    /// After a restart, the headers of committed blocks whose commit is not
+    /// solid yet are still found from their payload refs.
+    #[tokio::test]
+    async fn test_recovery_resolves_headers_of_committed_blocks_not_solid_yet() {
+        const NUM_ROUNDS: Round = 30;
+        let (mut context, _) = Context::new_for_test(4);
+        context.parameters.dag_state_cached_rounds = 10;
+        context.protocol_config.set_gc_depth_for_testing(2);
+        let context = Arc::new(context);
+        let store = Arc::new(MemStore::new());
+        let mut dag_state = DagState::new(context.clone(), store.clone());
+
+        let mut dag_builder = DagBuilder::new(context.clone());
+        dag_builder.layers(1..=NUM_ROUNDS).build();
+        dag_state.accept_block_headers(dag_builder.block_headers(1..=NUM_ROUNDS), DataSource::Test);
+        // A second header at a slot of round 20, with another payload.
+        dag_state.accept_block_header(
+            VerifiedBlockHeader::new_for_test(TestBlockHeader::new(20, 1).build()),
+            DataSource::Test,
+        );
+        for transactions in dag_builder.transactions(1..=NUM_ROUNDS) {
+            dag_state.add_transactions(transactions, DataSource::Test);
+        }
+        let subdags_and_commits = dag_builder.get_sub_dag_and_commits(1..=24);
+        for (_, commit) in &subdags_and_commits {
+            dag_state.add_commit(commit.clone());
+        }
+        // Only the commits led at rounds up to 19 are solid.
+        dag_state.update_last_solid_subdag_base(subdags_and_commits[18].0.base.clone());
+        dag_state.flush();
+
+        // Rounds 18 and 20 but not 19, and a payload no header carries.
+        let unknown_tx_ref = TransactionRef {
+            round: 20,
+            author: AuthorityIndex::new_for_test(0),
+            transactions_commitment: TransactionsCommitment::MAX,
+        };
+        let tx_refs = dag_builder
+            .block_headers(18..=18)
+            .iter()
+            .chain(&dag_builder.block_headers(20..=20))
+            .map(|header| header.transaction_ref())
+            .chain([unknown_tx_ref])
+            .collect::<Vec<_>>();
+        let mut live_block_refs = tx_refs
+            .iter()
+            .map(|tx_ref| dag_state.resolve_block_refs(tx_ref))
+            .collect::<Vec<_>>();
+        assert!(live_block_refs.pop().unwrap().is_empty());
+        assert!(
+            live_block_refs
+                .iter()
+                .all(|block_refs| block_refs.len() == 1)
+        );
+        live_block_refs.push(Vec::new());
+        let mut found = vec![true; 8];
+        found.push(false);
+        assert_eq!(
+            dag_state.resolve_block_refs_with_store(&tx_refs),
+            live_block_refs
+        );
+        assert_eq!(
+            dag_state.contains_verified_block_headers_for_transaction_refs(&tx_refs),
+            found
+        );
+        assert_eq!(store_reads(&dag_state, "resolve_block_refs_with_store"), 0);
+
+        let recovered = DagState::new(context, store);
+        assert!(
+            tx_refs
+                .iter()
+                .all(|tx_ref| recovered.resolve_block_refs(tx_ref).is_empty())
+        );
+        assert_eq!(
+            recovered.resolve_block_refs_with_store(&tx_refs),
+            live_block_refs
+        );
+        assert_eq!(
+            recovered.contains_verified_block_headers_for_transaction_refs(&tx_refs),
+            found
         );
     }
 
