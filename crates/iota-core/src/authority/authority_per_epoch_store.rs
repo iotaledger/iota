@@ -5637,7 +5637,7 @@ impl AuthorityPerEpochStore {
         };
 
         system_transactions.extend(sequenced_transactions);
-        let sequenced_non_randomness_transactions = system_transactions;
+        let transactions = system_transactions;
 
         let (
             verified_non_randomness_transactions,
@@ -5650,7 +5650,7 @@ impl AuthorityPerEpochStore {
         ) = self
             .process_consensus_transactions(
                 &mut output,
-                &sequenced_non_randomness_transactions,
+                &transactions,
                 &sequenced_randomness_transactions,
                 &end_of_publish_transactions,
                 checkpoint_service,
@@ -6230,11 +6230,13 @@ impl AuthorityPerEpochStore {
     pub(crate) async fn process_consensus_transactions<C: CheckpointServiceNotify>(
         &self,
         output: &mut ConsensusCommitOutput,
-        // With the combined congestion tracker, this contains ALL
-        // transactions (including those using randomness) and
-        // `randomness_transactions` is empty. The returned lists are always
-        // split by randomness use.
-        non_randomness_transactions: &[VerifiedSequencedConsensusTransaction],
+        // The system transactions and the user transactions that
+        // `shared_object_congestion_tracker` schedules: with the combined
+        // congestion tracker, all of them, also those that use randomness.
+        // The returned lists are always split by randomness use.
+        transactions: &[VerifiedSequencedConsensusTransaction],
+        // The transactions that use randomness where a separate tracker
+        // schedules them. Empty with the combined congestion tracker.
         randomness_transactions: &[VerifiedSequencedConsensusTransaction],
         end_of_publish_transactions: &[VerifiedSequencedConsensusTransaction],
         checkpoint_service: &Arc<C>,
@@ -6283,7 +6285,7 @@ impl AuthorityPerEpochStore {
         {
             let commit_round = consensus_commit_info.round;
             let last_randomness_commit_round = self.get_randomness_last_commit_round()?;
-            for transaction in non_randomness_transactions
+            for transaction in transactions
                 .iter()
                 .chain(randomness_transactions)
                 .filter(|transaction| transaction.0.is_user_tx_with_randomness())
@@ -6312,7 +6314,7 @@ impl AuthorityPerEpochStore {
         }
 
         let mut notifications =
-            Vec::with_capacity(non_randomness_transactions.len() + randomness_transactions.len());
+            Vec::with_capacity(transactions.len() + randomness_transactions.len());
 
         let mut deferred_txns: BTreeMap<DeferralKey, Vec<DeferredTransaction>> = BTreeMap::new();
         let mut cancelled_txns: BTreeMap<TransactionDigest, CancelConsensusTransactionReason> =
@@ -6359,16 +6361,12 @@ impl AuthorityPerEpochStore {
         let mut sequenced_non_randomness = Vec::new();
         let mut sequenced_randomness = Vec::new();
         let mut dependency_state = if self.protocol_config.enable_transaction_dependencies() {
-            CommitDependencyState::new(
-                non_randomness_transactions
-                    .iter()
-                    .chain(randomness_transactions.iter()),
-            )
+            CommitDependencyState::new(transactions.iter().chain(randomness_transactions.iter()))
         } else {
             None
         };
 
-        for entry in non_randomness_transactions
+        for entry in transactions
             .iter()
             .map(Either::Left)
             .chain(randomness_transactions.iter().map(Either::Right))
