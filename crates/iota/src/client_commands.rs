@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    cmp::{Eq, min},
+    cmp::Eq,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::{Debug, Display, Formatter, Write},
     fs,
@@ -23,17 +23,14 @@ use iota_grpc_client::{
     GrpcClient,
     read_mask_fields::{
         DynamicFieldField, EpochField, ObjectField, OwnedObjectField, ServiceInfoField,
+        TransactionField,
     },
 };
 use iota_grpc_types::{
     read_mask_fields::SimulateField, v1::transaction_execution_service::SimulatedTransaction,
 };
 use iota_json::IotaJsonValue;
-use iota_json_rpc_types::{
-    IotaData, IotaExecutionStatus, IotaObjectDataOptions, IotaTransactionBlockEffects,
-    IotaTransactionBlockEffectsAPI, IotaTransactionBlockResponse,
-    IotaTransactionBlockResponseOptions, get_new_package_obj_from_response,
-};
+use iota_json_rpc_types::{IotaExecutionStatus, IotaTransactionBlockEffectsAPI};
 use iota_keys::keystore::{AccountKeystore, StoredKey};
 use iota_move::manage_package::resolve_lock_file_path;
 use iota_move_build::{
@@ -49,7 +46,6 @@ use iota_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
 use iota_sdk::{
     IOTA_DEVNET_GAS_URL, IOTA_DEVNET_URL, IOTA_LOCAL_NETWORK_GAS_URL, IOTA_LOCAL_NETWORK_URL,
     IOTA_LOCAL_NETWORK_URL_0, IOTA_TESTNET_GAS_URL, IOTA_TESTNET_URL, IotaClient,
-    apis::ReadApi,
     iota_client_config::{IotaClientConfig, IotaEnv},
     wallet_context::WalletContext,
 };
@@ -58,7 +54,7 @@ use iota_sdk_move_types::iota_framework::{
 };
 use iota_sdk_transaction_builder::{TransactionBuilderLedgerClient, unresolved};
 use iota_sdk_types::{
-    Address, Argument, Coin, Command, GasCostSummary, Identifier, MoveAuthenticatorV1, MovePackage,
+    Address, Argument, Command, GasCostSummary, Identifier, MoveAuthenticatorV1, MovePackage,
     MovePackageData, ObjectData, ObjectId, ObjectReference, ObjectType, Owner,
     SenderSignedTransaction, SharedObjectReference, SignatureScheme, StructTag, Transaction,
     TransactionDigest, TransactionKind, TypeTag, UserSignature, Version,
@@ -108,7 +104,6 @@ use tracing::{debug, warn};
 
 use crate::{
     PrintableResult,
-    clever_error_rendering::render_clever_error_opt,
     client_ptb::ptb::{PTB, PTBCommandResult},
     displays::{DevInspectOutput, DryRunOutput, Pretty},
     key_identity::{KeyIdentity, get_identity_address, get_identity_address_from_keystore},
@@ -761,6 +756,21 @@ pub enum DisplayOption {
     BalanceChanges,
 }
 
+impl DisplayOption {
+    /// Every section, i.e. the default when `--display` is not narrowed.
+    pub fn all() -> HashSet<DisplayOption> {
+        [
+            DisplayOption::Input,
+            DisplayOption::Effects,
+            DisplayOption::Events,
+            DisplayOption::ObjectChanges,
+            DisplayOption::BalanceChanges,
+        ]
+        .into_iter()
+        .collect()
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct FaucetResponse {
     error: Option<String>,
@@ -773,9 +783,9 @@ impl IotaClientCommands {
     ) -> Result<IotaClientCommandResult, anyhow::Error> {
         let ret = match self {
             IotaClientCommands::AddAccount { address, alias } => {
-                let client = context.get_client().await?;
+                let grpc_client = context.get_grpc_client().await?;
 
-                let _auth_info = fetch_auth_info(&client, address).await?;
+                let _auth_info = fetch_auth_info(&grpc_client, address).await?;
 
                 context
                     .config_mut()
@@ -869,15 +879,20 @@ impl IotaClientCommands {
 
                 let mut balances = Vec::with_capacity(coins_by_type.len());
                 for (coin_type, coins) in coins_by_type {
+                    // A coin whose `CoinMetadata`/`TreasuryCap` was never
+                    // published has no coin info; the server reports that as
+                    // `NOT_FOUND`. Treat it as absent metadata (rendered with
+                    // the unknown/9-decimals fallback below) rather than failing
+                    // the whole balance listing; any other error is propagated.
                     let metadata = match coins[0].coin_type().as_opt_struct_tag() {
-                        Some(tag) => client
-                            .coin_info(tag.clone())
-                            .await
-                            .ok()
-                            .and_then(|response| response.into_inner().metadata),
+                        Some(tag) => match client.coin_info(tag.clone()).await {
+                            Ok(response) => response.into_inner().metadata,
+                            Err(error) if error.is_not_found() => None,
+                            Err(error) => return Err(error.into()),
+                        },
                         None => None,
                     };
-                    let (name, symbol, decimals) = match &metadata {
+                    let (name, symbol, decimals, description, icon_url, id) = match &metadata {
                         Some(metadata) => (
                             metadata
                                 .name
@@ -888,14 +903,30 @@ impl IotaClientCommands {
                                 .clone()
                                 .unwrap_or_else(|| "unknown_symbol".to_string()),
                             metadata.decimals.unwrap_or(9) as u8,
+                            metadata.description.clone().unwrap_or_default(),
+                            metadata.icon_url.clone(),
+                            metadata
+                                .id
+                                .as_ref()
+                                .and_then(|id| ObjectId::try_from(id).ok()),
                         ),
-                        None => ("unknown".to_string(), "unknown_symbol".to_string(), 9),
+                        None => (
+                            "unknown".to_string(),
+                            "unknown_symbol".to_string(),
+                            9,
+                            String::new(),
+                            None,
+                            None,
+                        ),
                     };
                     balances.push(CoinTypeBalance {
                         coin_type,
                         name,
                         symbol,
                         decimals,
+                        description,
+                        icon_url,
+                        id,
                         coins: coins
                             .iter()
                             .map(|coin| CoinBalance {
@@ -917,7 +948,9 @@ impl IotaClientCommands {
                 let client = context.get_grpc_client().await?;
                 let mut query = client
                     .dynamic_fields(id)
-                    .read_mask(DynamicFieldField::ALL)
+                    // `json_name` is a derived field the server fills only when the
+                    // mask names it explicitly, so request it alongside `*`.
+                    .read_mask([DynamicFieldField::ALL, DynamicFieldField::JSON_NAME])
                     .page_size(limit as u32);
                 if let Some(cursor) = cursor {
                     // The server's page token is the BCS encoding of the
@@ -932,11 +965,14 @@ impl IotaClientCommands {
                     .as_ref()
                     .and_then(|token| bcs::from_bytes::<(ObjectId, ObjectId)>(token).ok())
                     .map(|(_parent, cursor)| cursor);
+                // Skip an entry the node could only partly resolve (for example a
+                // dynamic object field whose child was just deleted) rather than
+                // failing the whole page, matching the JSON-RPC behavior.
                 let data = page
                     .items
                     .iter()
-                    .map(dynamic_field_entry)
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .filter_map(|item| dynamic_field_entry(item).ok())
+                    .collect::<Vec<_>>();
                 IotaClientCommandResult::DynamicFieldQuery(DynamicFieldOutput {
                     has_next_page,
                     next_cursor,
@@ -960,12 +996,10 @@ impl IotaClientCommands {
                 } else {
                     context.infer_sender(&payment.gas).await?
                 };
-                let client = context.get_client().await?;
-                let read_api = client.read_api();
                 let grpc_client = context.get_grpc_client().await?;
-                let chain_id = read_api.get_chain_identifier().await.ok();
+                let chain_id = fetch_chain_id(&grpc_client).await.ok();
 
-                check_protocol_version_and_warn(read_api).await?;
+                check_protocol_version_and_warn(&grpc_client).await?;
 
                 if !package_path.exists() {
                     bail!("Package path '{}' does not exist", package_path.display());
@@ -993,7 +1027,6 @@ impl IotaClientCommands {
                     check_dep_verification_flags(skip_dependency_verification, verify_deps)?;
                 let upgrade_result = upgrade_package(
                     &grpc_client,
-                    read_api,
                     build_config.clone(),
                     &package_path,
                     upgrade_capability,
@@ -1023,8 +1056,9 @@ impl IotaClientCommands {
                 let package_id = compiled_package.published_at.clone()?;
 
                 if verify_compatibility {
-                    let protocol_version =
-                        read_api.get_protocol_config(None).await?.protocol_version;
+                    let protocol_version = fetch_network_build_config(&grpc_client)
+                        .await?
+                        .protocol_version;
 
                     ensure!(
                         ProtocolVersion::MAX >= protocol_version,
@@ -1046,7 +1080,7 @@ impl IotaClientCommands {
                     );
 
                     check_compatibility(
-                        read_api,
+                        &grpc_client,
                         package_id,
                         compiled_package,
                         package_path,
@@ -1075,13 +1109,13 @@ impl IotaClientCommands {
                 )
                 .await?;
 
-                if let IotaClientCommandResult::TransactionBlock(ref response) = result {
+                if let IotaClientCommandResult::ExecutedTransaction(ref out) = result {
                     if let Err(e) = update_lock_file(
                         context,
                         LockCommand::Upgrade,
                         build_config.install_dir,
                         build_config.lock_file,
-                        response,
+                        &out.executed,
                     )
                     .await
                     {
@@ -1125,12 +1159,10 @@ impl IotaClientCommands {
                 } else {
                     context.infer_sender(&payment.gas).await?
                 };
-                let client = context.get_client().await?;
-                let read_api = client.read_api();
                 let grpc_client = context.get_grpc_client().await?;
-                let chain_id = read_api.get_chain_identifier().await.ok();
+                let chain_id = fetch_chain_id(&grpc_client).await.ok();
 
-                check_protocol_version_and_warn(read_api).await?;
+                check_protocol_version_and_warn(&grpc_client).await?;
 
                 if !package_path.exists() {
                     bail!("Package path '{}' does not exist", package_path.display());
@@ -1157,7 +1189,6 @@ impl IotaClientCommands {
                     check_dep_verification_flags(skip_dependency_verification, verify_deps)?;
                 let compile_result = compile_package(
                     &grpc_client,
-                    read_api,
                     build_config.clone(),
                     &package_path,
                     with_unpublished_dependencies,
@@ -1195,13 +1226,13 @@ impl IotaClientCommands {
                 )
                 .await?;
 
-                if let IotaClientCommandResult::TransactionBlock(ref response) = result {
+                if let IotaClientCommandResult::ExecutedTransaction(ref out) = result {
                     if let Err(e) = update_lock_file(
                         context,
                         LockCommand::Publish,
                         build_config.install_dir,
                         build_config.lock_file,
-                        response,
+                        &out.executed,
                     )
                     .await
                     {
@@ -1309,9 +1340,17 @@ impl IotaClientCommands {
             }
             IotaClientCommands::Object { id, bcs } => {
                 let client = context.get_grpc_client().await?;
+                // `--bcs` only needs the raw bytes; the server-rendered json and
+                // display are requested only for the parsed view (and nodes that
+                // do not serve those fields can still answer `--bcs`).
+                let read_mask = if bcs {
+                    vec![ObjectField::BCS]
+                } else {
+                    vec![ObjectField::BCS, ObjectField::JSON, ObjectField::DISPLAY]
+                };
                 let proto_object = client
                     .objects([id])
-                    .read_mask([ObjectField::BCS, ObjectField::JSON])
+                    .read_mask(read_mask)
                     .await?
                     .into_inner()
                     .into_iter()
@@ -1319,32 +1358,48 @@ impl IotaClientCommands {
                     .ok_or_else(|| anyhow!("object {id} not found"))??;
                 let object = proto_object.object()?;
                 if !bcs {
-                    // The node renders the Move contents from its index, so the
-                    // parsed content is shown without decoding the type layout
-                    // client-side.
-                    IotaClientCommandResult::Object(object, proto_object.json().ok())
+                    // The node renders the Move contents and Display from its
+                    // index, so the parsed content and display are shown without
+                    // decoding the type layout client-side.
+                    let display = proto_object
+                        .display()
+                        .ok()
+                        .map(crate::object_response::display_response_from_proto);
+                    IotaClientCommandResult::Object(object, proto_object.json().ok(), display)
                 } else {
                     IotaClientCommandResult::RawObject(object)
                 }
             }
             IotaClientCommands::TransactionBlock { digest } => {
-                let client = context.get_client().await?;
-                let tx_read = client
-                    .read_api()
-                    .get_transaction_with_options(
-                        digest,
-                        IotaTransactionBlockResponseOptions {
-                            show_input: true,
-                            show_raw_input: false,
-                            show_effects: true,
-                            show_events: true,
-                            show_object_changes: true,
-                            show_balance_changes: false,
-                            show_raw_effects: false,
-                        },
-                    )
-                    .await?;
-                IotaClientCommandResult::TransactionBlock(tx_read)
+                let client = context.get_grpc_client().await?;
+                let executed = client
+                    .transactions([digest])
+                    .read_mask([
+                        TransactionField::TRANSACTION_DIGEST,
+                        TransactionField::TRANSACTION_BCS,
+                        TransactionField::SIGNATURES,
+                        TransactionField::EFFECTS_BCS,
+                        TransactionField::EVENTS_EVENTS_BCS,
+                        TransactionField::EVENTS_EVENTS_PACKAGE_ID,
+                        TransactionField::EVENTS_EVENTS_MODULE,
+                        TransactionField::EVENTS_EVENTS_SENDER,
+                        TransactionField::EVENTS_EVENTS_EVENT_TYPE,
+                        TransactionField::EVENTS_EVENTS_BCS_CONTENTS,
+                        TransactionField::EVENTS_EVENTS_JSON_CONTENTS,
+                        TransactionField::OBJECT_CHANGES,
+                        TransactionField::BALANCE_CHANGES,
+                        TransactionField::CHECKPOINT,
+                        TransactionField::TIMESTAMP,
+                    ])
+                    .await?
+                    .into_inner()
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| anyhow!("transaction {digest} not found"))??;
+                IotaClientCommandResult::ExecutedTransaction(ExecutedTransactionOutput {
+                    executed: Box::new(executed),
+                    sections: DisplayOption::all(),
+                })
             }
             IotaClientCommands::Call {
                 package,
@@ -1573,18 +1628,34 @@ impl IotaClientCommands {
                 let client = context.get_grpc_client().await?;
                 let objects = client
                     .owned_objects(address)
-                    .read_mask(OwnedObjectField::BCS)
+                    .read_mask([
+                        OwnedObjectField::BCS,
+                        OwnedObjectField::JSON,
+                        OwnedObjectField::DISPLAY,
+                    ])
                     .collect(None)
                     .await?
                     .into_inner()
                     .into_iter()
-                    .map(|proto_object| proto_object.object())
+                    .map(|proto_object| {
+                        let object = proto_object.object()?;
+                        let content = proto_object.json().ok();
+                        let display = proto_object
+                            .display()
+                            .ok()
+                            .map(crate::object_response::display_response_from_proto);
+                        Ok::<_, anyhow::Error>(OwnedObject {
+                            object,
+                            content,
+                            display,
+                        })
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 // Coins are ordered by balance, so a coin whose balance changes
                 // while the pages are read can come back on a later page, with
                 // a higher version.
-                let objects = newest_versions(objects, |object| {
-                    let object_ref = object.object_ref();
+                let objects = newest_versions(objects, |entry| {
+                    let object_ref = entry.object.object_ref();
                     Some((*object_ref.object_id(), object_ref.version()))
                 });
                 IotaClientCommandResult::Objects(objects)
@@ -1675,20 +1746,7 @@ impl IotaClientCommands {
             }
             IotaClientCommands::ChainIdentifier => {
                 let client = context.get_grpc_client().await?;
-                let chain_id = client
-                    .service_info()
-                    .read_mask(ServiceInfoField::CHAIN_ID)
-                    .await?
-                    .into_inner()
-                    .chain_id
-                    .ok_or_else(|| anyhow!("node did not return a chain identifier"))?
-                    .digest()?;
-                // The chain identifier is the first four bytes of the genesis
-                // checkpoint digest, hex-encoded.
-                let ci = chain_id.bytes()[..4]
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>();
+                let ci = fetch_chain_id(&client).await?;
                 IotaClientCommandResult::ChainIdentifier(ci)
             }
             IotaClientCommands::SplitCoin {
@@ -1888,13 +1946,19 @@ impl IotaClientCommands {
                 let transaction = TransactionEnvelope::from_user_sig_data(data, sigs);
 
                 let executed = context.execute_transaction_may_fail(transaction).await?;
-                IotaClientCommandResult::ExecutedTransaction(Box::new(executed))
+                IotaClientCommandResult::ExecutedTransaction(ExecutedTransactionOutput {
+                    executed: Box::new(executed),
+                    sections: DisplayOption::all(),
+                })
             }
             IotaClientCommands::ExecuteCombinedSignedTx { signed_tx_bytes } => {
                 let tx = SenderSignedTransaction::from_base64(&signed_tx_bytes).map_err(|_| anyhow!("Failed to parse SenderSignedTransaction bytes, check if it matches the output of iota client commands with --serialize-signed-transaction"))?;
                 let transaction = Envelope::<SenderSignedTransaction, EmptySignInfo>::new(tx);
                 let executed = context.execute_transaction_may_fail(transaction).await?;
-                IotaClientCommandResult::ExecutedTransaction(Box::new(executed))
+                IotaClientCommandResult::ExecutedTransaction(ExecutedTransactionOutput {
+                    executed: Box::new(executed),
+                    sections: DisplayOption::all(),
+                })
             }
             IotaClientCommands::Sign {
                 address,
@@ -1997,20 +2061,19 @@ impl IotaClientCommands {
 
                 build_config.implicit_dependencies = implicit_deps(latest_system_packages());
                 let build_config = resolve_lock_file_path(build_config, Some(&package_path))?;
-                let client = context.get_client().await?;
-                let chain_id = client.read_api().get_chain_identifier().await?;
-                let protocol_config = client.read_api().get_protocol_config(None).await?;
+                let grpc_client = context.get_grpc_client().await?;
+                let chain_id = fetch_chain_id(&grpc_client).await?;
+                let network_build_config = fetch_network_build_config(&grpc_client).await?;
                 let compiled_package = BuildConfig {
                     config: build_config,
                     run_bytecode_verifier: true,
                     print_diags_to_stderr: true,
                     chain_id: Some(chain_id),
-                    protocol_build_config: ProtocolBuildConfig::from(&protocol_config),
+                    protocol_build_config: network_build_config.protocol_build_config,
                 }
                 .build(&package_path)?;
 
-                let client = context.get_client().await?;
-                BytecodeSourceVerifier::new(client.read_api())
+                BytecodeSourceVerifier::new(&grpc_client)
                     .verify(&compiled_package, mode)
                     .await?;
 
@@ -2027,7 +2090,7 @@ impl IotaClientCommands {
                 }
             },
         };
-        Ok(ret.prerender_clever_errors(context).await)
+        Ok(ret)
     }
 
     pub fn switch_env(config: &mut IotaClientConfig, env: &str) -> Result<(), anyhow::Error> {
@@ -2107,7 +2170,11 @@ pub(crate) async fn fetch_network_build_config(
 ) -> Result<NetworkBuildConfig, anyhow::Error> {
     let epoch = grpc_client
         .epoch()
-        .read_mask(EpochField::PROTOCOL_CONFIG)
+        .read_mask([
+            EpochField::PROTOCOL_CONFIG_PROTOCOL_VERSION,
+            EpochField::PROTOCOL_CONFIG_FEATURE_FLAGS,
+            EpochField::PROTOCOL_CONFIG_ATTRIBUTES,
+        ])
         .await?
         .into_inner();
     let protocol_config = epoch.protocol_config()?;
@@ -2171,7 +2238,6 @@ async fn compile_package_simple(
 
 pub(crate) async fn upgrade_package(
     grpc_client: &GrpcClient,
-    read_api: &ReadApi,
     build_config: MoveBuildConfig,
     package_path: &Path,
     upgrade_capability: ObjectId,
@@ -2181,7 +2247,6 @@ pub(crate) async fn upgrade_package(
 ) -> Result<(u8, CompiledPackage), anyhow::Error> {
     let mut compiled_package = compile_package(
         grpc_client,
-        read_api,
         build_config,
         package_path,
         with_unpublished_dependencies,
@@ -2221,23 +2286,20 @@ pub(crate) async fn upgrade_package(
         }
     })?;
 
-    let resp = read_api
-        .get_object_with_options(
-            upgrade_capability,
-            IotaObjectDataOptions::default().with_bcs().with_owner(),
-        )
-        .await?;
+    let object = grpc_client
+        .objects([upgrade_capability])
+        .read_mask(ObjectField::BCS)
+        .await?
+        .into_inner()
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("Could not find upgrade capability at {upgrade_capability}"))??
+        .object()?;
 
-    let Some(data) = resp.data else {
-        bail!("Could not find upgrade capability at {upgrade_capability}");
+    let upgrade_cap: UpgradeCap = match object.data() {
+        ObjectData::Struct(move_struct) => bcs::from_bytes(move_struct.contents())?,
+        _ => bail!("Upgrade capability is not a Move Object"),
     };
-
-    let upgrade_cap: UpgradeCap = data
-        .bcs
-        .ok_or_else(|| anyhow!("Fetch upgrade capability object but no data was returned"))?
-        .try_as_move()
-        .ok_or_else(|| anyhow!("Upgrade capability is not a Move Object"))?
-        .deserialize()?;
     // We keep the existing policy -- no fancy policies or changing the upgrade
     // policy at the moment. To change the policy you can call a Move function in
     // the `package` module to change this policy.
@@ -2248,7 +2310,6 @@ pub(crate) async fn upgrade_package(
 
 pub(crate) async fn compile_package(
     grpc_client: &GrpcClient,
-    read_api: &ReadApi,
     mut build_config: MoveBuildConfig,
     package_path: &Path,
     with_unpublished_dependencies: bool,
@@ -2350,7 +2411,7 @@ pub(crate) async fn compile_package(
         compiled_package.verify_unpublished_dependencies(&dependencies.unpublished)?;
     }
     if !skip_dependency_verification {
-        let verifier = BytecodeSourceVerifier::new(read_api);
+        let verifier = BytecodeSourceVerifier::new(grpc_client);
         if let Err(e) = verifier
             .verify(&compiled_package, ValidationMode::deps())
             .await
@@ -2571,7 +2632,7 @@ impl Display for IotaClientCommandResult {
 
                 write!(f, "{table}")?
             }
-            IotaClientCommandResult::Object(object, content) => {
+            IotaClientCommandResult::Object(object, content, _display) => {
                 let mut object = ObjectOutput::from(object);
                 object.content = content.clone();
                 let json_obj = json!(&object);
@@ -2583,18 +2644,25 @@ impl Display for IotaClientCommandResult {
                 if object_refs.is_empty() {
                     writeln!(f, "This address has no owned objects.")?
                 } else {
-                    let objects = ObjectsOutput::from_vec(object_refs);
+                    let objects = object_refs
+                        .iter()
+                        .map(|entry| ObjectsOutput::from(&entry.object))
+                        .collect::<Vec<_>>();
                     let json_obj = json!(objects);
                     let mut table = json_to_table(&json_obj);
                     table.with(TableStyle::rounded().horizontals([]));
                     writeln!(f, "{table}")?
                 }
             }
-            IotaClientCommandResult::TransactionBlock(response) => {
-                write!(writer, "{response}")?;
-            }
-            IotaClientCommandResult::ExecutedTransaction(executed) => {
-                write!(writer, "{}", Pretty(&**executed))?;
+            IotaClientCommandResult::ExecutedTransaction(out) => {
+                write!(
+                    writer,
+                    "{}",
+                    crate::displays::ExecutedTransactionDisplay {
+                        executed: &out.executed,
+                        sections: &out.sections,
+                    }
+                )?;
             }
             IotaClientCommandResult::RawObject(object) => {
                 let raw_object = match object.data() {
@@ -2780,13 +2848,13 @@ impl Display for IotaClientCommandResult {
                 writeln!(f, "{table}")?;
             }
             IotaClientCommandResult::NoOutput => {}
-            IotaClientCommandResult::DryRun(simulated, transaction) => {
+            IotaClientCommandResult::DryRun(result) => {
                 writeln!(
                     f,
                     "{}",
                     crate::displays::DryRunDisplay {
-                        simulated,
-                        transaction,
+                        simulated: &result.simulated,
+                        transaction: &result.transaction,
                     }
                 )?;
             }
@@ -2794,10 +2862,10 @@ impl Display for IotaClientCommandResult {
                 writeln!(f, "{}", Pretty(&**simulated))?;
             }
             IotaClientCommandResult::DryRunLocal(output) => {
-                writeln!(f, "{}", Pretty(output))?;
+                writeln!(f, "{}", Pretty(output.as_ref()))?;
             }
             IotaClientCommandResult::DevInspectLocal(output) => {
-                writeln!(f, "{}", Pretty(output))?;
+                writeln!(f, "{}", Pretty(output.as_ref()))?;
             }
         }
         write!(f, "{}", writer.trim_end_matches('\n'))
@@ -2827,13 +2895,55 @@ impl Debug for IotaClientCommandResult {
                     .collect::<Vec<_>>();
                 Ok(serde_json::to_string_pretty(&gas_coins)?)
             }
-            IotaClientCommandResult::Object(object, content) => {
-                let mut output = ObjectOutput::from(object);
-                output.content = content.clone();
-                Ok(serde_json::to_string_pretty(&output)?)
+            IotaClientCommandResult::ExecutedTransaction(out) => {
+                // Convert here (not via the `Serialize` impl) so a conversion
+                // failure surfaces as an error rather than a success-looking
+                // `{"error": ...}` JSON object.
+                let response =
+                    crate::executed_transaction_response::executed_transaction_to_response(
+                        &out.executed,
+                    )?;
+                let response =
+                    crate::executed_transaction_response::narrow_response(response, &out.sections);
+                Ok(serde_json::to_string_pretty(&response)?)
+            }
+            IotaClientCommandResult::Object(object, content, display) => {
+                let data = crate::object_response::object_data_for_json(object, content, display);
+                Ok(serde_json::to_string_pretty(&data)?)
+            }
+            IotaClientCommandResult::Objects(objects) => {
+                let responses = objects
+                    .iter()
+                    .map(|entry| {
+                        crate::object_response::object_response_for_json(
+                            &entry.object,
+                            &entry.content,
+                            &entry.display,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                Ok(serde_json::to_string_pretty(&responses)?)
             }
             IotaClientCommandResult::RawObject(object) => {
-                Ok(serde_json::to_string_pretty(&object)?)
+                let data = crate::object_response::raw_object_data_for_json(object);
+                Ok(serde_json::to_string_pretty(&data)?)
+            }
+            IotaClientCommandResult::DryRun(result) => {
+                // Convert here (not via the `Serialize` impl) so a conversion
+                // failure surfaces as an error rather than a success-looking
+                // `{"error": ...}` JSON object.
+                let response = crate::executed_transaction_response::simulated_to_dry_run_response(
+                    &result.simulated,
+                    &result.transaction,
+                )?;
+                Ok(serde_json::to_string_pretty(&response)?)
+            }
+            IotaClientCommandResult::DevInspect(simulated) => {
+                let response =
+                    crate::executed_transaction_response::simulated_to_dev_inspect_results(
+                        simulated,
+                    )?;
+                Ok(serde_json::to_string_pretty(&response)?)
             }
             _ => Ok(serde_json::to_string_pretty(self)?),
         });
@@ -2845,115 +2955,14 @@ impl IotaClientCommandResult {
     pub fn objects_response(&self) -> Option<Vec<iota_sdk_types::Object>> {
         use IotaClientCommandResult::*;
         match self {
-            Object(o, _) | RawObject(o) => Some(vec![o.clone()]),
-            Objects(o) => Some(o.clone()),
+            Object(o, _, _) | RawObject(o) => Some(vec![o.clone()]),
+            Objects(entries) => Some(entries.iter().map(|e| e.object.clone()).collect()),
             _ => None,
         }
-    }
-
-    pub fn tx_block_response(&self) -> Option<&IotaTransactionBlockResponse> {
-        use IotaClientCommandResult::*;
-        match self {
-            TransactionBlock(b) => Some(b),
-            _ => None,
-        }
-    }
-
-    pub async fn prerender_clever_errors(mut self, context: &mut WalletContext) -> Self {
-        match &mut self {
-            IotaClientCommandResult::TransactionBlock(IotaTransactionBlockResponse {
-                effects: Some(effects),
-                ..
-            }) => {
-                let client = context.get_client().await.expect("Cannot connect to RPC");
-                prerender_clever_errors(effects, client.read_api()).await
-            }
-            IotaClientCommandResult::DryRunLocal(_)
-            | IotaClientCommandResult::DevInspectLocal(_)
-            | IotaClientCommandResult::TransactionBlock(IotaTransactionBlockResponse {
-                effects: None,
-                ..
-            }) => (),
-            IotaClientCommandResult::ActiveAddress(_)
-            | IotaClientCommandResult::ActiveEnv(_)
-            | IotaClientCommandResult::AddAccount(_)
-            | IotaClientCommandResult::Addresses(_)
-            | IotaClientCommandResult::Balance(_, _)
-            | IotaClientCommandResult::ComputeTransactionDigest(_)
-            | IotaClientCommandResult::ChainIdentifier(_)
-            | IotaClientCommandResult::DynamicFieldQuery(_)
-            | IotaClientCommandResult::DryRun(_, _)
-            | IotaClientCommandResult::DevInspect(_)
-            | IotaClientCommandResult::Envs(_, _)
-            | IotaClientCommandResult::ExecutedTransaction(_)
-            | IotaClientCommandResult::Gas(_)
-            | IotaClientCommandResult::NewAddress(_)
-            | IotaClientCommandResult::NewEnv(_)
-            | IotaClientCommandResult::NoOutput
-            | IotaClientCommandResult::Object(_, _)
-            | IotaClientCommandResult::Objects(_)
-            | IotaClientCommandResult::RawObject(_)
-            | IotaClientCommandResult::RemoveAddress(_)
-            | IotaClientCommandResult::SerializedSignedTransaction(_)
-            | IotaClientCommandResult::SerializedUnsignedTransaction(_)
-            | IotaClientCommandResult::Sign(_)
-            | IotaClientCommandResult::Switch(_)
-            | IotaClientCommandResult::SyncClientState
-            | IotaClientCommandResult::VerifyBytecodeMeter { .. }
-            | IotaClientCommandResult::VerifySource => (),
-        }
-        self
     }
 }
 
 impl PrintableResult for IotaClientCommandResult {}
-
-/// Serialize the parts of a gRPC execution result that the CLI surfaces as JSON:
-/// the transaction digest, effects, and events. Fields the read mask omitted are
-/// serialized as `null`.
-fn serialize_executed_transaction<S>(
-    executed: &iota_grpc_types::v1::transaction::ExecutedTransaction,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    use serde::ser::SerializeStruct;
-
-    let digest = executed.transaction().and_then(|t| t.digest()).ok();
-    let effects = executed.effects().and_then(|e| e.effects()).ok();
-    let events = executed.events().and_then(|e| e.events()).ok();
-
-    let mut state = serializer.serialize_struct("ExecutedTransaction", 3)?;
-    state.serialize_field("digest", &digest)?;
-    state.serialize_field("effects", &effects)?;
-    state.serialize_field("events", &events)?;
-    state.end()
-}
-
-/// Serialize the parts of a gRPC simulation result that the CLI surfaces as
-/// JSON: the simulated transaction's digest, effects, and events. Fields the
-/// read mask omitted are serialized as `null`.
-fn serialize_simulated_transaction<S>(
-    simulated: &SimulatedTransaction,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    use serde::ser::SerializeStruct;
-
-    let executed = simulated.executed_transaction().ok();
-    let digest = executed.and_then(|e| e.transaction().and_then(|t| t.digest()).ok());
-    let effects = executed.and_then(|e| e.effects().and_then(|e| e.effects()).ok());
-    let events = executed.and_then(|e| e.events().and_then(|e| e.events()).ok());
-
-    let mut state = serializer.serialize_struct("SimulatedTransaction", 3)?;
-    state.serialize_field("digest", &digest)?;
-    state.serialize_field("effects", &effects)?;
-    state.serialize_field("events", &events)?;
-    state.end()
-}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -3126,8 +3135,10 @@ pub struct ObjectOutput {
     pub object_id: ObjectId,
     pub version: Version,
     pub digest: String,
+    #[serde(rename = "type")]
     pub obj_type: String,
     pub owner: Owner,
+    #[serde(rename = "previousTransaction")]
     pub prev_tx: TransactionDigest,
     pub storage_rebate: u64,
     /// The object's Move contents, rendered as JSON by the node. Populated for
@@ -3210,9 +3221,6 @@ impl ObjectsOutput {
             object_type,
         }
     }
-    fn from_vec(objs: &[iota_sdk_types::Object]) -> Vec<Self> {
-        objs.iter().map(ObjectsOutput::from).collect()
-    }
 }
 
 #[derive(Serialize)]
@@ -3222,6 +3230,9 @@ pub struct CoinTypeBalance {
     pub name: String,
     pub symbol: String,
     pub decimals: u8,
+    pub description: String,
+    pub icon_url: Option<String>,
+    pub id: Option<ObjectId>,
     pub coins: Vec<CoinBalance>,
 }
 
@@ -3229,7 +3240,74 @@ pub struct CoinTypeBalance {
 #[serde(rename_all = "camelCase")]
 pub struct CoinBalance {
     pub coin_object_id: ObjectId,
+    #[serde(serialize_with = "serialize_u64_as_string")]
     pub balance: u64,
+}
+
+/// Serialize an integer as a decimal string, matching the JSON-RPC output that
+/// encoded large integers as strings to avoid JavaScript precision loss.
+fn serialize_u64_as_string<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.collect_str(value)
+}
+
+/// A successfully executed transaction plus the `--display` sections the user
+/// asked to render. For `--json` the executed transaction is serialized as the
+/// historical `IotaTransactionBlockResponse` shape, narrowed to the fields the
+/// `--display` sections select (an empty set keeps every field); the same
+/// sections drive the human-readable `Display`.
+pub struct ExecutedTransactionOutput {
+    pub executed: Box<iota_grpc_types::v1::transaction::ExecutedTransaction>,
+    pub sections: HashSet<DisplayOption>,
+}
+
+impl Serialize for ExecutedTransactionOutput {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        crate::executed_transaction_response::serialize_executed_transaction_narrowed(
+            &self.executed,
+            &self.sections,
+            serializer,
+        )
+    }
+}
+
+/// A dry-run result plus the transaction it simulated. Only the simulated
+/// transaction is serialized for `--json`; the transaction drives the
+/// human-readable `Display`.
+pub struct DryRunResult {
+    pub simulated: Box<SimulatedTransaction>,
+    pub transaction: Transaction,
+}
+
+impl Serialize for DryRunResult {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        crate::executed_transaction_response::serialize_dry_run(
+            &self.simulated,
+            &self.transaction,
+            serializer,
+        )
+    }
+}
+
+/// An owned object together with the server-rendered `content` and `display`
+/// that `objects --json` surfaces for it.
+///
+/// `Serialize` is only required to satisfy the untagged `IotaClientCommandResult`
+/// derive; the `objects --json` output is produced by the `Debug` impl, which
+/// builds `IotaObjectResponse`s from these fields.
+#[derive(Serialize)]
+pub struct OwnedObject {
+    pub object: iota_sdk_types::Object,
+    pub content: Option<serde_json::Value>,
+    pub display: Option<iota_json_rpc_types::DisplayFieldsResponse>,
 }
 
 #[derive(Serialize)]
@@ -3243,26 +3321,25 @@ pub enum IotaClientCommandResult {
     ChainIdentifier(String),
     ComputeTransactionDigest(Transaction),
     DynamicFieldQuery(DynamicFieldOutput),
-    DryRun(
-        #[serde(serialize_with = "serialize_simulated_transaction")] Box<SimulatedTransaction>,
-        Transaction,
-    ),
+    DryRun(DryRunResult),
     DevInspect(
-        #[serde(serialize_with = "serialize_simulated_transaction")] Box<SimulatedTransaction>,
+        #[serde(serialize_with = "crate::executed_transaction_response::serialize_dev_inspect")]
+        Box<SimulatedTransaction>,
     ),
-    DryRunLocal(DryRunOutput),
-    DevInspectLocal(DevInspectOutput),
+    DryRunLocal(Box<DryRunOutput>),
+    DevInspectLocal(Box<DevInspectOutput>),
     Envs(Vec<IotaEnv>, Option<String>),
-    ExecutedTransaction(
-        #[serde(serialize_with = "serialize_executed_transaction")]
-        Box<iota_grpc_types::v1::transaction::ExecutedTransaction>,
-    ),
+    ExecutedTransaction(ExecutedTransactionOutput),
     Gas(Vec<GasCoin>),
     NewAddress(NewAddressOutput),
     NewEnv(IotaEnv),
     NoOutput,
-    Object(iota_sdk_types::Object, Option<serde_json::Value>),
-    Objects(Vec<iota_sdk_types::Object>),
+    Object(
+        iota_sdk_types::Object,
+        Option<serde_json::Value>,
+        Option<iota_json_rpc_types::DisplayFieldsResponse>,
+    ),
+    Objects(Vec<OwnedObject>),
     RawObject(iota_sdk_types::Object),
     RemoveAddress(Address),
     SerializedSignedTransaction(SenderSignedTransaction),
@@ -3270,7 +3347,6 @@ pub enum IotaClientCommandResult {
     Sign(SignData),
     Switch(SwitchResponse),
     SyncClientState,
-    TransactionBlock(IotaTransactionBlockResponse),
     VerifyBytecodeMeter {
         success: bool,
         max_package_ticks: Option<u128>,
@@ -3452,6 +3528,13 @@ fn format_balance(
     };
 
     let mut coin_decimals = coin_decimals as u32;
+    // 10^(coin_decimals + 9) must fit in u128 (10^38 < u128::MAX < 10^39). A coin
+    // whose metadata declares an abnormally large `decimals` (attacker-settable)
+    // would otherwise overflow the `pow` below; skip the magnitude scaling and
+    // print the raw balance for such coins.
+    if coin_decimals + 9 > 38 {
+        return format!("{value}{suffix}");
+    }
     let billions = 10u128.pow(coin_decimals + 9);
     let millions = 10u128.pow(coin_decimals + 6);
     let thousands = 10u128.pow(coin_decimals + 3);
@@ -3493,36 +3576,11 @@ async fn simulate_dry_run(
     sponsor: Option<Address>,
 ) -> Result<(Transaction, SimulatedTransaction), anyhow::Error> {
     let client = context.get_grpc_client().await?;
-    let gas_budget = match gas_budget {
-        Some(gas_budget) => gas_budget,
-        None => {
-            let max_gas_budget = max_gas_budget(&client).await?;
-            if gas_payment.is_empty() {
-                max_gas_budget
-            } else {
-                let mut gas_budget = 0;
-                for object_ref in &gas_payment {
-                    let object_id = *object_ref.object_id();
-                    let object = client
-                        .object(object_id, None)
-                        .await?
-                        .ok_or_else(|| anyhow!("Gas coin {object_id} does not exist"))?;
-                    gas_budget += Coin::try_from_object(&object)
-                        .map_err(|_| anyhow!("Object {object_id} is not a gas coin"))?
-                        .balance();
-                }
-                let final_gas_budget = min(gas_budget, max_gas_budget);
-                if final_gas_budget == gas_budget {
-                    let warn_msg = format!(
-                        "Gas budget is equal to the total gas balance of the provided gas coins: {gas_budget}. Manually provide a lower --gas-budget if you need to split a coin from the gas coin."
-                    );
-                    warn!(warn_msg);
-                    eprintln!("{}", warn_msg.yellow().bold());
-                }
-                final_gas_budget
-            }
-        }
-    };
+    // An unset gas budget is sent as zero; the node fills it in during
+    // simulation. Computing it client-side from the gas coins' balances would
+    // add a protocol-config call and one object fetch per gas coin, and reprint
+    // the gas-balance warning on ordinary execution.
+    let gas_budget = gas_budget.unwrap_or(0);
     debug!("Gas budget for dry run: {gas_budget}");
     let tx = Transaction::new_with_gas_coins_allow_sponsor(
         kind,
@@ -3537,8 +3595,14 @@ async fn simulate_dry_run(
         .simulate_transaction(tx.clone())
         .read_mask([
             SimulateField::EXECUTED_TRANSACTION_TRANSACTION_DIGEST,
+            // The BCS transaction carries the gas data the node filled in, so
+            // the dry-run `input` reflects the budget actually used.
+            SimulateField::EXECUTED_TRANSACTION_TRANSACTION_BCS,
             SimulateField::EXECUTED_TRANSACTION_EFFECTS_BCS,
-            SimulateField::EXECUTED_TRANSACTION_EVENTS_EVENTS_BCS,
+            // The bare `events` parent pulls every event sub-field except the
+            // server-rendered `json_contents`, which is explicit-only.
+            SimulateField::EXECUTED_TRANSACTION_EVENTS,
+            SimulateField::EXECUTED_TRANSACTION_EVENTS_EVENTS_JSON_CONTENTS,
             SimulateField::EXECUTED_TRANSACTION_OBJECT_CHANGES,
             SimulateField::EXECUTED_TRANSACTION_BALANCE_CHANGES,
             SimulateField::EXECUTION_RESULT_EXECUTION_ERROR_SOURCE,
@@ -3569,7 +3633,10 @@ pub async fn execute_dry_run(
         sponsor,
     )
     .await?;
-    Ok(IotaClientCommandResult::DryRun(Box::new(simulated), tx))
+    Ok(IotaClientCommandResult::DryRun(DryRunResult {
+        simulated: Box::new(simulated),
+        transaction: tx,
+    }))
 }
 
 /// Call a dry run with the transaction data to estimate the gas budget.
@@ -3612,16 +3679,31 @@ pub fn budget_took_the_gas_coins(
     if gas_budget.is_some() || !takes_from_given_gas_coins {
         return false;
     }
-    let is_insufficient_balance = |error: &str| error.contains("Insufficient coin balance");
+    // "Insufficient coin balance" is the Move abort message the coin framework
+    // raises; both backends surface it only as text, so match it
+    // case-insensitively rather than depending on the node's exact casing.
+    let is_insufficient_balance =
+        |error: &str| error.to_lowercase().contains("insufficient coin balance");
     match result {
-        IotaClientCommandResult::DryRunLocal(DryRunOutput { response, .. }) => matches!(
-            response.effects.status(),
+        IotaClientCommandResult::DryRunLocal(output) => matches!(
+            output.response.effects.status(),
             IotaExecutionStatus::Failure { error } if is_insufficient_balance(error)
         ),
-        IotaClientCommandResult::DryRun(simulated, _) => simulated
-            .execution_error()
-            .and_then(|error| error.source.as_deref())
-            .is_some_and(is_insufficient_balance),
+        IotaClientCommandResult::DryRun(result) => result
+            .simulated
+            .executed_transaction()
+            .ok()
+            .and_then(|executed| executed.effects().ok())
+            .and_then(|effects| effects.effects().ok())
+            .is_some_and(|effects| {
+                matches!(
+                    effects.status(),
+                    iota_sdk_types::ExecutionStatus::Failure {
+                        error: iota_sdk_types::ExecutionError::InsufficientCoinBalance,
+                        ..
+                    }
+                )
+            }),
         _ => false,
     }
 }
@@ -3660,19 +3742,6 @@ pub fn estimate_gas_budget_from_gas_cost(
 
     let gas_usage = gas_cost_summary.net_gas_usage() + safe_overhead as i64;
     computation_cost_with_overhead.max(if gas_usage < 0 { 0 } else { gas_usage as u64 })
-}
-
-/// Queries the protocol config for the maximum gas allowed in a transaction.
-pub async fn max_gas_budget(client: &GrpcClient) -> Result<u64, anyhow::Error> {
-    let cfg = client.protocol_config().await?;
-    cfg.attribute("max_tx_gas")
-        .and_then(|value| value.parse::<u64>().ok())
-        .ok_or_else(|| {
-            anyhow!(
-                "Could not automatically find the maximum gas allowed in a transaction from the \
-                protocol config. Please provide a gas budget with the --gas-budget flag."
-            )
-        })
 }
 
 /// The gas coins paying for a transaction, either as object IDs to be resolved
@@ -3759,9 +3828,9 @@ pub(crate) async fn dry_run_or_execute_or_serialize(
         serialize_unsigned_transaction,
         serialize_signed_transaction,
         sender,
-        // The native `ExecutedTransaction` display always renders the full
-        // result, so the per-field selection no longer applies.
-        display: _,
+        // The sections (`--display`) the `ExecutedTransaction` result should
+        // render; carried into the result so the display honors the selection.
+        display,
         auth_call_args,
         auth_type_args,
         sponsor_auth_call_args,
@@ -3906,8 +3975,10 @@ pub(crate) async fn dry_run_or_execute_or_serialize(
     } else if tx_digest {
         Ok(IotaClientCommandResult::ComputeTransactionDigest(tx))
     } else {
+        let grpc_client = context.get_grpc_client().await?;
         let sender_auth_args = build_auth_args_for_signing(
             &client,
+            &grpc_client,
             signer,
             auth_call_args.as_ref(),
             auth_type_args.as_ref(),
@@ -3922,6 +3993,7 @@ pub(crate) async fn dry_run_or_execute_or_serialize(
             if gas_sponsor != signer {
                 let sponsor_auth_args = build_auth_args_for_signing(
                     &client,
+                    &grpc_client,
                     gas_sponsor,
                     sponsor_auth_call_args.as_ref(),
                     sponsor_auth_type_args.as_ref(),
@@ -3953,11 +4025,30 @@ pub(crate) async fn dry_run_or_execute_or_serialize(
                 .and_then(|e| e.effects())
                 .map_err(|e| anyhow!("missing effects in execution result: {e}"))?;
             if !matches!(effects.status(), iota_sdk_types::ExecutionStatus::Success) {
-                bail!("Error executing transaction: {:?}", effects.status());
+                let digest = effects.transaction_digest();
+                // Resolve a Move abort into a readable Clever Error where possible.
+                let grpc_client = context.get_grpc_client().await?;
+                match crate::clever_error_rendering::render_clever_error_opt(
+                    effects.status(),
+                    &grpc_client,
+                )
+                .await
+                {
+                    Some(rendered) => {
+                        bail!("Error executing transaction '{digest}': {rendered}")
+                    }
+                    None => bail!(
+                        "Error executing transaction '{digest}': {:?}",
+                        effects.status()
+                    ),
+                }
             }
-            Ok(IotaClientCommandResult::ExecutedTransaction(Box::new(
-                executed,
-            )))
+            Ok(IotaClientCommandResult::ExecutedTransaction(
+                ExecutedTransactionOutput {
+                    executed: Box::new(executed),
+                    sections: display,
+                },
+            ))
         }
     }
 }
@@ -3988,26 +4079,21 @@ async fn execute_dev_inspect(
         .simulate_transaction(tx)
         .skip_checks(skip_checks.unwrap_or(true))
         .read_mask([
+            // The digest is required to build the response; the BCS transaction
+            // backs `raw_txn_data`.
+            SimulateField::EXECUTED_TRANSACTION_TRANSACTION_DIGEST,
+            SimulateField::EXECUTED_TRANSACTION_TRANSACTION_BCS,
             SimulateField::EXECUTED_TRANSACTION_EFFECTS_BCS,
-            SimulateField::EXECUTED_TRANSACTION_EVENTS_EVENTS_BCS,
+            // The bare `events` parent pulls every event sub-field except the
+            // server-rendered `json_contents`, which is explicit-only.
+            SimulateField::EXECUTED_TRANSACTION_EVENTS,
+            SimulateField::EXECUTED_TRANSACTION_EVENTS_EVENTS_JSON_CONTENTS,
             SimulateField::EXECUTION_RESULT_COMMAND_RESULTS,
             SimulateField::EXECUTION_RESULT_EXECUTION_ERROR_SOURCE,
         ])
         .await?
         .into_inner();
     Ok(IotaClientCommandResult::DevInspect(Box::new(simulated)))
-}
-
-pub(crate) async fn prerender_clever_errors(
-    effects: &mut IotaTransactionBlockEffects,
-    read_api: &ReadApi,
-) {
-    let IotaTransactionBlockEffects::V1(effects) = effects;
-    if let IotaExecutionStatus::Failure { error } = &mut effects.status {
-        if let Some(rendered) = render_clever_error_opt(error, read_api).await {
-            *error = rendered;
-        }
-    }
 }
 
 pub(crate) fn parse_display_option(s: &str) -> Result<HashSet<DisplayOption>, String> {
@@ -4030,9 +4116,11 @@ pub(crate) fn parse_display_option(s: &str) -> Result<HashSet<DisplayOption>, St
 
 /// Warn the user if the CLI does not match the version of current on-chain
 /// protocol.
-async fn check_protocol_version_and_warn(read_api: &ReadApi) -> Result<(), anyhow::Error> {
-    let protocol_cfg = read_api.get_protocol_config(None).await?;
-    let on_chain_protocol_version = protocol_cfg.protocol_version.as_u64();
+async fn check_protocol_version_and_warn(grpc_client: &GrpcClient) -> Result<(), anyhow::Error> {
+    let on_chain_protocol_version = fetch_network_build_config(grpc_client)
+        .await?
+        .protocol_version
+        .as_u64();
     let cli_protocol_version = ProtocolVersion::MAX.as_u64();
 
     if cli_protocol_version != on_chain_protocol_version {
@@ -4195,6 +4283,7 @@ async fn select_coins_for_amount(
 /// accounts acting as either sender or gas sponsor.
 pub(crate) async fn build_auth_args_for_signing(
     client: &IotaClient,
+    grpc_client: &GrpcClient,
     address: Address,
     auth_call_args: Option<&Vec<String>>,
     auth_type_args: Option<&Vec<String>>,
@@ -4203,7 +4292,7 @@ pub(crate) async fn build_auth_args_for_signing(
         return Ok(None);
     }
 
-    let auth_info = fetch_auth_info(client, address).await?;
+    let auth_info = fetch_auth_info(grpc_client, address).await?;
     let (type_args, json_args) = process_auth_args(auth_call_args, auth_type_args, address)?;
     let call_args = resolve_auth_call_args(
         client,
@@ -4243,33 +4332,30 @@ pub(crate) async fn resolve_auth_call_args(
 
 /// Fetches AuthenticatorFunctionRefV1 for a signer.
 pub(crate) async fn fetch_auth_info(
-    client: &IotaClient,
+    grpc_client: &GrpcClient,
     signer: Address,
 ) -> Result<Field<AuthenticatorFunctionRefV1Key, AuthenticatorFunctionRefV1>, anyhow::Error> {
     let authenticator_function_ref_id =
         derive_authenticator_function_ref_v1_dynamic_field_id(signer)?;
 
-    let response = client
-        .read_api()
-        .get_object_with_options(
-            authenticator_function_ref_id,
-            IotaObjectDataOptions::new().with_bcs(),
-        )
-        .await?;
+    let object = grpc_client
+        .objects([authenticator_function_ref_id])
+        .read_mask(ObjectField::BCS)
+        .await?
+        .into_inner()
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            anyhow!("AuthenticatorFunctionRefV1 object {authenticator_function_ref_id} not found")
+        })??
+        .object()?;
 
-    if let Some(error) = response.error {
-        bail!("Failed to fetch AuthenticatorFunctionRefV1 object {error}");
+    match object.data() {
+        ObjectData::Struct(move_struct) => Ok(bcs::from_bytes::<
+            Field<AuthenticatorFunctionRefV1Key, AuthenticatorFunctionRefV1>,
+        >(move_struct.contents())?),
+        _ => bail!("invalid move type for AuthenticatorFunctionRefV1 object"),
     }
-
-    let auth_info = response
-        .into_object()?
-        .bcs
-        .ok_or_else(|| anyhow::anyhow!("missing bcs"))?
-        .try_into_move()
-        .ok_or_else(|| anyhow::anyhow!("invalid move type"))?
-        .deserialize::<Field<AuthenticatorFunctionRefV1Key, AuthenticatorFunctionRefV1>>()?;
-
-    Ok(auth_info)
 }
 
 /// Processes authentication arguments.
@@ -4327,7 +4413,7 @@ async fn create_move_authenticator_signature(
     auth_type_args: Option<&Vec<String>>,
 ) -> Result<UserSignature, anyhow::Error> {
     let (call_args, type_args) =
-        build_auth_args_for_signing(client, address, auth_call_args, auth_type_args)
+        build_auth_args_for_signing(client, grpc_client, address, auth_call_args, auth_type_args)
             .await?
             .ok_or_else(|| anyhow!("auth args are required to create a MoveAuthenticator"))?;
 
@@ -4353,18 +4439,29 @@ async fn update_lock_file(
     command: LockCommand,
     install_dir: Option<PathBuf>,
     lock_file: Option<PathBuf>,
-    response: &IotaTransactionBlockResponse,
+    executed: &iota_grpc_types::v1::transaction::ExecutedTransaction,
 ) -> Result<(), anyhow::Error> {
-    let object_ref = get_new_package_obj_from_response(response).context(
-        "Expected a valid published package response but didn't see \
-         one when attempting to update the `Move.lock`.",
+    use iota_grpc_types::v1::transaction::object_change::Kind as ObjectChangeKind;
+
+    let (package_id, version) = executed
+        .object_changes()
+        .ok()
+        .and_then(|changes| {
+            changes.object_changes.iter().find_map(|change| {
+                let ObjectChangeKind::Published(published) = change.kind.as_ref()? else {
+                    return None;
+                };
+                Some((published.package_id().ok()?, published.version?))
+            })
+        })
+        .context(
+            "Expected a valid published package response but didn't see \
+             one when attempting to update the `Move.lock`.",
+        )?;
+    let grpc_client = context.get_grpc_client().await.context(
+        "Network issue: couldn't use client to connect to chain when updating Move.lock",
     )?;
-    let chain_identifier = context
-        .get_client()
-        .await
-        .context("Network issue: couldn't use client to connect to chain when updating Move.lock")?
-        .read_api()
-        .get_chain_identifier()
+    let chain_identifier = fetch_chain_id(&grpc_client)
         .await
         .context("Network issue: couldn't determine chain identifier for updating Move.lock")?;
     let env = context.active_env().context(
@@ -4378,8 +4475,8 @@ async fn update_lock_file(
         command,
         install_dir,
         lock_file,
-        object_ref.object_id,
-        object_ref.version.as_u64(),
+        package_id,
+        version,
     )
 }
 

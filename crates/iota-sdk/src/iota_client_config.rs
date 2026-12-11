@@ -4,7 +4,7 @@
 
 use std::fmt::{Display, Formatter, Write};
 
-use anyhow::{anyhow, bail};
+use anyhow::anyhow;
 use getset::{Getters, MutGetters};
 use iota_config::Config;
 use iota_keys::keystore::{AccountKeystore, Keystore};
@@ -222,11 +222,11 @@ impl IotaEnv {
             builder = builder.request_timeout(request_timeout);
         }
         if let Some(basic_auth) = &self.basic_auth {
-            let fields: Vec<_> = basic_auth.split(':').collect();
-            if fields.len() != 2 {
-                bail!("Basic auth should be in the format `username:password`");
-            }
-            builder = builder.basic_auth(fields[0], fields[1]);
+            // Split on the first `:` only, so a password may itself contain `:`.
+            let (username, password) = basic_auth
+                .split_once(':')
+                .ok_or_else(|| anyhow!("Basic auth should be in the format `username:password`"))?;
+            builder = builder.basic_auth(username, password);
         }
 
         if let Some(max_concurrent_requests) = max_concurrent_requests {
@@ -239,11 +239,28 @@ impl IotaEnv {
     ///
     /// Errors if the env has no `grpc` URL configured.
     pub fn create_grpc_client(&self) -> Result<iota_grpc_client::GrpcClient, anyhow::Error> {
-        let grpc_url = self
-            .grpc
-            .as_deref()
-            .ok_or_else(|| anyhow!("gRPC is not configured for environment [{}]", self.alias))?;
-        Ok(iota_grpc_client::GrpcClient::new(grpc_url)?)
+        let grpc_url = self.grpc.as_deref().ok_or_else(|| {
+            anyhow!(
+                "Environment [{}] has no `grpc` URL configured, but the CLI now talks to the \
+                 node over gRPC. Add a `grpc` URL to this environment in your client config \
+                 (client.yaml), or recreate it with `iota client new-env --alias {} --rpc {} \
+                 --grpc <GRPC_URL>`. The JSON-RPC `rpc` URL alone is no longer sufficient.",
+                self.alias,
+                self.alias,
+                self.rpc
+            )
+        })?;
+        let mut client = iota_grpc_client::GrpcClient::new(grpc_url)?;
+        if let Some(basic_auth) = &self.basic_auth {
+            // Split on the first `:` only, so a password may itself contain `:`.
+            let (username, password) = basic_auth
+                .split_once(':')
+                .ok_or_else(|| anyhow!("Basic auth should be in the format `username:password`"))?;
+            let mut headers = iota_grpc_client::HeadersInterceptor::new();
+            headers.basic_auth(username, Some(password));
+            client = client.with_headers(headers);
+        }
+        Ok(client)
     }
 
     /// Create the env with the default mainnet configuration.

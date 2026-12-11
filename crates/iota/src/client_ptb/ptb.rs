@@ -323,9 +323,9 @@ impl PTB {
             dry_run_or_execute_or_serialize(sender, tx_kind, context, gas, gas_data, processing)
                 .await?;
 
-        let executed = match transaction_response {
+        let (executed, sections) = match transaction_response {
             IotaClientCommandResult::ComputeTransactionDigest(_)
-            | IotaClientCommandResult::DryRun(_, _)
+            | IotaClientCommandResult::DryRun(_)
             | IotaClientCommandResult::DryRunLocal(_)
             | IotaClientCommandResult::SerializedUnsignedTransaction(_)
             | IotaClientCommandResult::SerializedSignedTransaction(_) => {
@@ -333,12 +333,12 @@ impl PTB {
                     transaction_response,
                 )));
             }
-            IotaClientCommandResult::ExecutedTransaction(executed) => executed,
+            IotaClientCommandResult::ExecutedTransaction(out) => (out.executed, out.sections),
             IotaClientCommandResult::DevInspect(response) => {
                 return Ok(PTBCommandResult::DevInspect(response));
             }
             IotaClientCommandResult::DevInspectLocal(output) => {
-                return Ok(PTBCommandResult::DevInspectLocal(Box::new(output)));
+                return Ok(PTBCommandResult::DevInspectLocal(output));
             }
             _ => anyhow::bail!("Internal error, unexpected response from PTB execution."),
         };
@@ -374,7 +374,9 @@ impl PTB {
                 Ok(PTBCommandResult::Summary(summary))
             }
         } else {
-            let result = IotaClientCommandResult::ExecutedTransaction(executed);
+            let result = IotaClientCommandResult::ExecutedTransaction(
+                crate::client_commands::ExecutedTransactionOutput { executed, sections },
+            );
             if program_metadata.json_set {
                 Ok(PTBCommandResult::Json(
                     serde_json::to_value(&result)
@@ -402,7 +404,7 @@ impl PTB {
             .into_iter()
             .map(|(sa, alias)| (alias.alias.clone(), AccountAddress::new(sa.into_bytes())))
             .collect();
-        let builder = PTBBuilder::new(starting_addresses, context, &grpc_client);
+        let builder = PTBBuilder::new(starting_addresses, &grpc_client);
         builder.build(program).await
     }
 

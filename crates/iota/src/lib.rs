@@ -3,19 +3,21 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod clever_error_rendering;
 pub mod client_commands;
 #[macro_use]
 pub mod client_ptb;
-mod clever_error_rendering;
 #[cfg(feature = "gen-completions")]
 mod completions;
 pub mod displays;
+pub mod executed_transaction_response;
 pub mod iota_commands;
 pub mod key_identity;
 pub mod keytool;
 pub(crate) mod local_simulation;
 #[cfg(feature = "iota-names")]
 pub mod name_commands;
+pub mod object_response;
 mod signing;
 pub mod upgrade_compatibility;
 pub mod validator_commands;

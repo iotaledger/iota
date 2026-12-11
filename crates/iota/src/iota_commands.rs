@@ -220,12 +220,9 @@ impl IotaCommand {
                             context = context.with_env_override(env_override);
                         }
 
-                        let Ok(grpc_client) = context.get_grpc_client().await else {
-                            bail!(
-                                "`iota move build --dump-bytecode-as-base64` requires a connection to the network. Current active network is {} but failed to connect to it.",
-                                context.active_env().as_ref().unwrap()
-                            );
-                        };
+                        let grpc_client = context.get_grpc_client().await.context(
+                            "`iota move build --dump-bytecode-as-base64` needs a gRPC connection to the network",
+                        )?;
 
                         let chain_id = if build.ignore_chain {
                             // for tests it's useful to ignore the chain id!
@@ -313,12 +310,10 @@ impl IotaCommand {
                     if let Some(env_override) = &client_config.env {
                         context = context.with_env_override(env_override.clone());
                     }
-                    let Ok(grpc_client) = context.get_grpc_client().await else {
-                        bail!(
-                            "`iota move build` requires a connection to the network. Current active network is {} but failed to connect to it.",
-                            context.active_env().as_ref().unwrap()
-                        );
-                    };
+                    let grpc_client = context
+                        .get_grpc_client()
+                        .await
+                        .context("`iota move build` needs a gRPC connection to the network")?;
                     let chain_id = fetch_chain_id(&grpc_client).await.ok();
                     let network_build_config = fetch_network_build_config(&grpc_client).await?;
 
