@@ -427,9 +427,10 @@ pub struct AuthorityMetrics {
     /// Attested transactions dropped by post-consensus validation because
     /// their attestor is cut off for the rest of the epoch.
     pub(crate) consensus_handler_validation_attestor_cut_off_transactions: IntCounter,
-    /// Attested transactions that were cancelled for congestion, by attestor's
-    /// hostname and by whether the gas owner was charged. A transaction this
-    /// validator executes from a checkpoint is not counted.
+    /// Attested transactions that were cancelled for congestion or for a
+    /// pending transaction dependency, by attestor's hostname and by whether
+    /// the gas owner was charged. A transaction this validator executes from
+    /// a checkpoint is not counted.
     pub(crate) cancelled_attested_transactions: IntCounterVec,
     /// Number of verdicts on the attestations of the transactions this node
     /// executed, by attestor's hostname and by verdict: the verdict the node
@@ -1123,7 +1124,7 @@ impl AuthorityMetrics {
             ).unwrap(),
             cancelled_attested_transactions: register_int_counter_vec_with_registry!(
                 "cancelled_attested_transactions",
-                "Number of attested transactions cancelled for congestion, by attestor's hostname and by whether the gas owner was charged. A transaction this validator executes from a checkpoint is not counted.",
+                "Number of attested transactions cancelled for congestion or for a pending transaction dependency, by attestor's hostname and by whether the gas owner was charged. A transaction this validator executes from a checkpoint is not counted.",
                 &["authority", "charged"],
                 registry;
                 MetricLevel::Warn,
@@ -2771,7 +2772,8 @@ impl AuthorityState {
                 error:
                     ExecutionErrorKind::ExecutionCanceledDueToSharedObjectCongestion { .. }
                     | ExecutionErrorKind::ExecutionCanceledDueToSharedObjectCongestionV2 { .. }
-                    | ExecutionErrorKind::ExecutionCanceledDueToExecutionWorkerCongestion { .. },
+                    | ExecutionErrorKind::ExecutionCanceledDueToExecutionWorkerCongestion { .. }
+                    | ExecutionErrorKind::ExecutionCanceledDueToPendingTransactionDependency,
                 ..
             },
         ) = (&attestation_record, effects.status())
@@ -2791,7 +2793,7 @@ impl AuthorityState {
                 attestor = record.attestor,
                 ?hostname,
                 charged,
-                "attested transaction cancelled for congestion"
+                "attested transaction cancelled for congestion or a pending transaction dependency"
             );
         }
         let input_object_count = inner_temporary_store.input_objects.len();
