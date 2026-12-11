@@ -485,6 +485,8 @@ impl<C: NetworkClient> RegularCommitSyncer<C> {
     // Fetches commits and blocks from a single authority. At a high level, first
     // the commits are fetched and verified. After that, blocks referenced in
     // the certified commits are fetched and sent to Core for processing.
+    // When a header answer leaves out headers, returns only the commits before
+    // the first commit missing one, and fails if that is the first commit.
     async fn fetch_once(
         inner: Arc<Inner<C>>,
         target_authority: AuthorityIndex,
@@ -518,7 +520,7 @@ impl<C: NetworkClient> RegularCommitSyncer<C> {
         // and the returned commits are chained by digest, so earlier commits are
         // certified as well.
         let max_commits = inner.sync_type.max_commits_per_response(&commit_range);
-        let (commits, _) = spawn_blocking({
+        let (mut commits, _) = spawn_blocking({
             let inner = inner.clone();
             move || {
                 inner.verify_commits(
@@ -575,12 +577,13 @@ impl<C: NetworkClient> RegularCommitSyncer<C> {
                                 .misbehavior_store
                                 .record_fault(e, None, [target_authority]);
                         })?;
-                    // 5. Verify the returned headers are the requested ones.
+                    // 5. Verify the returned headers are among the requested ones.
                     verify_fetched_headers(
                         target_authority,
                         request_block_refs,
                         serialized_block_headers,
                     )
+                    .map(|block_headers| (request_block_refs.len(), block_headers))
                     .inspect_err(|e| {
                         inner
                             .misbehavior_store
@@ -626,9 +629,8 @@ impl<C: NetworkClient> RegularCommitSyncer<C> {
 
                         // 10. Verify that the number of returned transactions is not greater than
                         //     the number of requested transactions. It's OK if not all requested
-                        //     transactions are returned as long as the peer returns all the
-                        //     headers. We don't want to fail the whole fetch in this case.
-                        //     TransactionSynchronizer will take care of fetching missing
+                        //     transactions are returned. We don't want to fail the whole fetch in
+                        //     this case. TransactionSynchronizer will take care of fetching missing
                         //     transactions later.
                         if request_tx_refs.len() < serialized_transactions.len() {
                             let err = ConsensusError::TooManyFetchedTransactionsReturned(
@@ -689,25 +691,81 @@ impl<C: NetworkClient> RegularCommitSyncer<C> {
             FuturesOrdered::new()
         };
 
-        // 12. Process header and transaction requests concurrently
+        // 12. Process header and transaction requests concurrently. A short header answer keeps
+        //     only the commits before the first missing header, and the fetch waits only for the
+        //     requests that cover them.
+        let max_transactions_per_fetch = inner
+            .context
+            .parameters
+            .max_transactions_per_commit_sync_fetch;
         let mut fetched_block_headers = BTreeMap::new();
         let mut fetched_transactions = BTreeMap::new();
+        let mut num_kept_commits = commits.len();
+        let mut num_kept_tx_refs = committed_tx_refs.len();
+        let mut transaction_chunks_received = 0;
 
         loop {
             tokio::select! {
                 Some(result) = requests.next() => {
-                    for block_header in result? {
+                    let (num_requested, block_headers) = result?;
+                    let num_received = block_headers.len();
+                    for block_header in block_headers {
                         fetched_block_headers.insert(block_header.reference(), block_header);
                     }
+                    if num_received < num_requested {
+                        // Refs are requested in commit order, so the later requests only
+                        // ask for headers of commits that are not kept.
+                        requests = FuturesOrdered::new();
+                        num_kept_commits = commits
+                            .iter()
+                            .take_while(|commit| {
+                                commit
+                                    .block_headers()
+                                    .iter()
+                                    .all(|block_ref| fetched_block_headers.contains_key(block_ref))
+                            })
+                            .count();
+                        if num_kept_commits == 0 {
+                            return Err(ConsensusError::NotEnoughHeadersFetched {
+                                peer: target_authority,
+                                requested: num_requested,
+                                received: num_received,
+                            });
+                        }
+                        num_kept_tx_refs = commits[..num_kept_commits]
+                            .iter()
+                            .map(|commit| commit.committed_transactions().len())
+                            .sum();
+                        info!(
+                            "[{}] Authority {} returned {} of {} requested headers, keeping {} of {} commits",
+                            inner.sync_type.as_str(),
+                            target_authority,
+                            num_received,
+                            num_requested,
+                            num_kept_commits,
+                            commits.len(),
+                        );
+                    }
                 }
-                Some(result) = transaction_requests.next() => {
+                Some(result) = transaction_requests.next(),
+                    if transaction_chunks_received * max_transactions_per_fetch < num_kept_tx_refs =>
+                {
                     fetched_transactions.extend(result?);
+                    transaction_chunks_received += 1;
                 }
                 else => break,
             }
         }
 
-        // 13. Verify the transactions against their commitments
+        // 13. Drop the commits that are not kept, and the transactions fetched for them.
+        commits.truncate(num_kept_commits);
+        let kept_tx_refs = &committed_tx_refs[..num_kept_tx_refs];
+        let fetched_transactions: BTreeMap<_, _> = kept_tx_refs
+            .iter()
+            .filter_map(|tx_ref| fetched_transactions.remove_entry(tx_ref))
+            .collect();
+
+        // 14. Verify the transactions against their commitments
         let mut transactions_map = if !fetched_transactions.is_empty() {
             spawn_blocking({
                 let inner = inner.clone();
@@ -725,18 +783,14 @@ impl<C: NetworkClient> RegularCommitSyncer<C> {
             BTreeMap::new()
         };
 
-        // 14. Collect the block headers and transactions in commit order.
-        let block_headers = block_refs
+        // 15. Collect the block headers and transactions in commit order. Every header of a kept
+        //     commit was fetched.
+        let block_headers = commits
             .iter()
-            .map(|block_ref| {
-                fetched_block_headers
-                    .remove(block_ref)
-                    // safe to call .expect here as verify_fetched_headers makes sure every
-                    // header in block_refs was returned
-                    .expect("Block should exist")
-            })
+            .flat_map(|commit| commit.block_headers())
+            .filter_map(|block_ref| fetched_block_headers.remove(block_ref))
             .collect();
-        let transactions = committed_tx_refs
+        let transactions = kept_tx_refs
             .iter()
             .filter_map(|tx_ref| transactions_map.remove(tx_ref))
             .collect();
@@ -1017,7 +1071,11 @@ mod tests {
     }
 
     mod fetch_once {
-        use std::{sync::Arc, time::Duration};
+        use std::{
+            collections::{BTreeMap, BTreeSet},
+            sync::Arc,
+            time::Duration,
+        };
 
         use bytes::Bytes;
         use parking_lot::RwLock;
@@ -1027,7 +1085,7 @@ mod tests {
             CommitConsumerMonitor, Transaction,
             block_header::{TestBlockHeader, TransactionsCommitment, VerifiedBlockHeader},
             block_verifier::NoopBlockVerifier,
-            commit::{CommitDigest, TrustedCommit},
+            commit::{CommitAPI as _, CommitDigest, CommitRange, TrustedCommit},
             commit_syncer::{
                 Inner,
                 regular::{RegularCommitSyncer, RegularSyncOutput},
@@ -1047,10 +1105,10 @@ mod tests {
             transactions_synchronizer::TransactionsSynchronizer,
         };
 
-        fn make_inner(
+        fn make_syncer(
             context: Arc<Context>,
             network_client: Arc<FakeNetworkClient>,
-        ) -> Arc<Inner<FakeNetworkClient>> {
+        ) -> RegularCommitSyncer<FakeNetworkClient> {
             let block_verifier = Arc::new(NoopBlockVerifier {});
             let core_thread_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
             let store: Arc<dyn Store> = Arc::new(MemStore::new());
@@ -1088,21 +1146,22 @@ mod tests {
                 misbehavior_store,
                 None,
             )
-            .inner
         }
 
-        /// A complete regular-sync response set for commit range 1..=2: two
-        /// chained commits whose leader refs point at the returned headers,
-        /// vote headers from a quorum certifying the last commit, and both
-        /// committed transactions.
-        fn two_commit_response(
+        /// A complete regular-sync response set for commit range
+        /// 1..=`num_commits`: chained commits, each committing only its leader
+        /// header and one transaction, vote headers from a quorum certifying the
+        /// last commit, and every committed header and transaction in commit
+        /// order.
+        fn commit_response(
             context: &Arc<Context>,
+            num_commits: u32,
         ) -> ((Vec<Bytes>, Vec<Bytes>), Vec<Bytes>, Vec<Bytes>) {
             let mut encoder = create_encoder(context);
-
-            let mut transaction_refs = Vec::new();
-            let mut serialized_transactions = Vec::new();
-            for round in 1..=2u32 {
+            let mut commits: Vec<TrustedCommit> = Vec::new();
+            let mut block_headers = Vec::new();
+            let mut transactions = Vec::new();
+            for round in 1..=num_commits {
                 let serialized =
                     Transaction::serialize(&[Transaction::new(vec![round as u8; 16])]).unwrap();
                 let commitment = TransactionsCommitment::compute_transactions_commitment(
@@ -1111,39 +1170,41 @@ mod tests {
                     &mut encoder,
                 )
                 .unwrap();
-                transaction_refs.push(TransactionRef {
+                let transaction_ref = TransactionRef {
                     round,
                     author: AuthorityIndex::new_for_test(0),
                     transactions_commitment: commitment,
-                });
-                serialized_transactions.push(serialized);
+                };
+                let leader_header = VerifiedBlockHeader::new_for_test(
+                    TestBlockHeader::new(round, (round - 1) as u8).build(),
+                );
+                let previous_digest = commits
+                    .last()
+                    .map_or(CommitDigest::MIN, |commit| commit.digest());
+                commits.push(TrustedCommit::new_for_test(
+                    round,
+                    previous_digest,
+                    0,
+                    leader_header.reference(),
+                    vec![leader_header.reference()],
+                    vec![transaction_ref],
+                ));
+                block_headers.push(leader_header.serialized().clone());
+                transactions.push(
+                    bcs::to_bytes(&SerializedTransactionsV2 {
+                        transaction_ref,
+                        serialized_transactions: serialized,
+                    })
+                    .unwrap()
+                    .into(),
+                );
             }
 
-            let leader_header_1 =
-                VerifiedBlockHeader::new_for_test(TestBlockHeader::new(1, 0).build());
-            let leader_header_2 =
-                VerifiedBlockHeader::new_for_test(TestBlockHeader::new(2, 1).build());
-            let commit_1 = TrustedCommit::new_for_test(
-                1,
-                CommitDigest::MIN,
-                0,
-                leader_header_1.reference(),
-                vec![leader_header_1.reference()],
-                vec![transaction_refs[0]],
-            );
-            let commit_2 = TrustedCommit::new_for_test(
-                2,
-                commit_1.digest(),
-                0,
-                leader_header_2.reference(),
-                vec![leader_header_2.reference()],
-                vec![transaction_refs[1]],
-            );
-
+            let last_commit = commits.last().unwrap().reference();
             let vote_headers: Vec<Bytes> = (0..3)
                 .map(|author| {
-                    let header = TestBlockHeader::new(3, author)
-                        .set_commit_votes(vec![commit_2.reference()])
+                    let header = TestBlockHeader::new(num_commits + 1, author)
+                        .set_commit_votes(vec![last_commit])
                         .build();
                     VerifiedBlockHeader::new_for_test(header)
                         .serialized()
@@ -1151,29 +1212,16 @@ mod tests {
                 })
                 .collect();
 
-            let response_transactions: Vec<Bytes> = transaction_refs
-                .iter()
-                .zip(&serialized_transactions)
-                .map(|(transaction_ref, serialized)| {
-                    bcs::to_bytes(&SerializedTransactionsV2 {
-                        transaction_ref: *transaction_ref,
-                        serialized_transactions: serialized.clone(),
-                    })
-                    .unwrap()
-                    .into()
-                })
-                .collect();
-
             (
                 (
-                    vec![commit_1.serialized().clone(), commit_2.serialized().clone()],
+                    commits
+                        .iter()
+                        .map(|commit| commit.serialized().clone())
+                        .collect(),
                     vote_headers,
                 ),
-                vec![
-                    leader_header_1.serialized().clone(),
-                    leader_header_2.serialized().clone(),
-                ],
-                response_transactions,
+                block_headers,
+                transactions,
             )
         }
 
@@ -1195,7 +1243,7 @@ mod tests {
                 transactions: Some(transactions),
                 ..Default::default()
             });
-            let inner = make_inner(context, network_client);
+            let inner = make_syncer(context, network_client).inner;
             let result = RegularCommitSyncer::fetch_once(
                 inner.clone(),
                 AuthorityIndex::new_for_test(1),
@@ -1225,7 +1273,7 @@ mod tests {
         #[tokio::test]
         async fn tolerates_missing_transactions_without_misbehavior() {
             let context = Arc::new(Context::new_for_test(4).0);
-            let (commits, block_headers, mut transactions) = two_commit_response(&context);
+            let (commits, block_headers, mut transactions) = commit_response(&context, 2);
             transactions.truncate(1);
             let expected_block_headers = block_headers.clone();
             let returned_transaction_ref =
@@ -1262,7 +1310,7 @@ mod tests {
         #[tokio::test]
         async fn records_misbehavior_for_unrequested_transaction() {
             let context = Arc::new(Context::new_for_test(4).0);
-            let (commits, block_headers, _) = two_commit_response(&context);
+            let (commits, block_headers, _) = commit_response(&context, 2);
             // Serve a transaction for a round no commit in the range commits to.
             let serialized = Transaction::serialize(&[Transaction::new(vec![9u8; 16])]).unwrap();
             let mut encoder = create_encoder(&context);
@@ -1300,7 +1348,7 @@ mod tests {
         #[tokio::test]
         async fn records_misbehavior_for_unrequested_header() {
             let context = Arc::new(Context::new_for_test(4).0);
-            let (commits, mut block_headers, transactions) = two_commit_response(&context);
+            let (commits, mut block_headers, transactions) = commit_response(&context, 2);
             block_headers[1] =
                 VerifiedBlockHeader::new_for_test(TestBlockHeader::new(3, 2).build())
                     .serialized()
@@ -1317,23 +1365,164 @@ mod tests {
             assert_unprovable_faults(&inner, vec![0, 1, 0, 0]);
         }
 
-        /// A response missing a header fails the fetch but records no
-        /// misbehavior, since an honest response can arrive incomplete.
+        /// A response missing the header of the second commit keeps the first
+        /// commit with its header and only its transaction, and records no
+        /// misbehavior, since an honest peer leaves out the headers it does not
+        /// store.
         #[tokio::test]
-        async fn does_not_record_misbehavior_for_missing_headers() {
+        async fn keeps_the_commits_before_a_missing_header() {
             let context = Arc::new(Context::new_for_test(4).0);
-            let (commits, mut block_headers, transactions) = two_commit_response(&context);
+            let (commits, mut block_headers, transactions) = commit_response(&context, 2);
             block_headers.truncate(1);
+            let expected_block_headers = block_headers.clone();
+            let kept_transaction_ref =
+                bcs::from_bytes::<SerializedTransactionsV2>(&transactions[0])
+                    .unwrap()
+                    .transaction_ref;
 
             let (result, inner) =
                 run_fetch_once(commits, block_headers, transactions, context).await;
 
+            let output = result.unwrap();
+            assert_eq!(
+                output
+                    .commits
+                    .iter()
+                    .map(|commit| commit.index())
+                    .collect::<Vec<_>>(),
+                vec![1]
+            );
+            assert_eq!(
+                output
+                    .block_headers
+                    .iter()
+                    .map(|header| header.serialized().clone())
+                    .collect::<Vec<_>>(),
+                expected_block_headers
+            );
+            assert_eq!(
+                output
+                    .transactions
+                    .iter()
+                    .map(|transaction| transaction.transaction_ref())
+                    .collect::<Vec<_>>(),
+                vec![kept_transaction_ref]
+            );
+            assert_unprovable_faults(&inner, vec![0; 4]);
+        }
+
+        /// A response missing the header of the first commit keeps no commit,
+        /// so the fetch fails, still without recording misbehavior.
+        #[tokio::test]
+        async fn fails_when_the_first_commit_misses_a_header() {
+            let context = Arc::new(Context::new_for_test(4).0);
+            let (commits, block_headers, transactions) = commit_response(&context, 2);
+
+            let (result, inner) =
+                run_fetch_once(commits, block_headers[1..].to_vec(), transactions, context).await;
+
             let err = result.unwrap_err();
             assert!(
-                matches!(err, ConsensusError::NotEnoughHeadersFetched { .. }),
+                matches!(
+                    err,
+                    ConsensusError::NotEnoughHeadersFetched {
+                        requested: 2,
+                        received: 1,
+                        ..
+                    }
+                ),
                 "unexpected error: {err:?}"
             );
             assert_unprovable_faults(&inner, vec![0; 4]);
+        }
+
+        /// After a short header answer that arrives once the kept commit has
+        /// its transactions, the fetch sends no later header or transaction
+        /// request, and the rest of the range is queued again.
+        #[tokio::test(start_paused = true)]
+        async fn stops_requests_after_a_missing_header() {
+            let (mut context, _) = Context::new_for_test(4);
+            context.parameters.max_headers_per_commit_sync_fetch = 1;
+            context.parameters.max_transactions_per_commit_sync_fetch = 1;
+            let context = Arc::new(context);
+            let (commits, block_headers, transactions) = commit_response(&context, 3);
+            let header_refs: Vec<_> = block_headers
+                .iter()
+                .map(|bytes| {
+                    VerifiedBlockHeader::new_from_bytes(bytes.clone())
+                        .unwrap()
+                        .reference()
+                })
+                .collect();
+            let transaction_refs: Vec<_> = transactions
+                .iter()
+                .map(|bytes| {
+                    bcs::from_bytes::<SerializedTransactionsV2>(bytes)
+                        .unwrap()
+                        .transaction_ref
+                })
+                .collect();
+            // The peer does not store the header of the second commit.
+            let network_client = Arc::new(FakeNetworkClient {
+                commits: Some(commits),
+                stored_block_headers: [0, 2]
+                    .into_iter()
+                    .map(|i| (header_refs[i], block_headers[i].clone()))
+                    .collect(),
+                stored_transactions: transaction_refs
+                    .iter()
+                    .copied()
+                    .zip(transactions)
+                    .collect::<BTreeMap<_, _>>(),
+                ..Default::default()
+            });
+            let mut syncer = make_syncer(context, network_client.clone());
+
+            let output = RegularCommitSyncer::fetch_once(
+                syncer.inner.clone(),
+                AuthorityIndex::new_for_test(1),
+                (1..=3).into(),
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                output
+                    .commits
+                    .iter()
+                    .map(|commit| commit.index())
+                    .collect::<Vec<_>>(),
+                vec![1]
+            );
+            assert_eq!(
+                output
+                    .block_headers
+                    .iter()
+                    .map(|header| header.reference())
+                    .collect::<Vec<_>>(),
+                vec![header_refs[0]]
+            );
+            assert_eq!(
+                output
+                    .transactions
+                    .iter()
+                    .map(|transaction| transaction.transaction_ref())
+                    .collect::<Vec<_>>(),
+                vec![transaction_refs[0]]
+            );
+            assert_eq!(network_client.requested_header_peers.lock().len(), 2);
+            assert_eq!(
+                *network_client.requested_transaction_refs.lock(),
+                vec![transaction_refs[0]]
+            );
+            assert_unprovable_faults(&syncer.inner, vec![0; 4]);
+
+            syncer.handle_fetch_result(3, output).await;
+            assert_eq!(
+                syncer.pending_fetches,
+                BTreeSet::from([CommitRange::new(2..=3)])
+            );
         }
     }
 }
