@@ -179,9 +179,6 @@ jobs:
     if: (!cancelled() && inputs.runSimtest && (inputs.isRust || inputs.isPgIntegration || inputs.isMoveExampleUsedByOthers))
     timeout-minutes: 90
     runs-on: [self-hosted-x64]
-    # No Postgres: the tests that need it are behind the `pg_integration`
-    # feature, which the simtests don't enable, or are the iota-indexer
-    # rpc-tests, which they leave out.
     env:
       # Full debug info for every linked test binary makes the build several
       # times larger and slower to link. Limited debug info still gives file
