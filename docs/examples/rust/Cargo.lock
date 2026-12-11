@@ -1812,6 +1812,7 @@ dependencies = [
  "iota-keys",
  "iota-move-build",
  "iota-sdk",
+ "iota-sdk-move-types",
  "iota-sdk-types",
  "iota-types",
  "move-binary-format",

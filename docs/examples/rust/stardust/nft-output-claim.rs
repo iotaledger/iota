@@ -16,10 +16,10 @@ use iota_sdk::{
     types::{
         programmable_transaction_builder::ProgrammableTransactionBuilder,
         quorum_driver_types::ExecuteTransactionRequestType,
-        stardust::output::NftOutput,
         transaction::{CallArg, TransactionEnvelope},
     },
 };
+use iota_sdk_move_types::{iota_framework::iota::IOTA, stardust::nft_output::NftOutput};
 use iota_sdk_types::{
     Argument, Identifier, ObjectId, SignatureScheme, StructTag, Transaction, TypeTag,
     crypto::Intent,
@@ -73,7 +73,7 @@ async fn main() -> Result<(), anyhow::Error> {
 
     let nft_output_object_ref = nft_output_object.object_ref();
 
-    let nft_output = bcs::from_bytes::<NftOutput>(
+    let nft_output = bcs::from_bytes::<NftOutput<IOTA>>(
         &nft_output_object
             .bcs
             .expect("should contain bcs")
