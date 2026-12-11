@@ -5612,14 +5612,15 @@ mod test {
         }
     }
 
-    /// The penalty's value is calibrated for refuted attestations of at most
-    /// 2 × `gas_rounding_step` units, execution's run plus the judge's re-run.
-    /// That holds while `max_auth_gas` buys no more than one step per run at a
-    /// gas price of 1,000, and while a refuted attestation charges nobody: a
-    /// gas owner that pays is also charged for reading the inputs. Version 41
-    /// set the penalty before that flag existed.
+    /// The penalty's value is calibrated for refuted attestations of one to
+    /// two `gas_rounding_step`s, execution's run plus the judge's re-run.
+    /// At least one holds while the smallest gas budget, `base_tx_cost_fixed`,
+    /// covers a step. At most two holds while `max_auth_gas` buys no more than
+    /// one step per run at a gas price of 1,000, and while a refuted
+    /// attestation charges nobody: a gas owner that pays is also charged for
+    /// reading the inputs. Version 41 set the penalty before that flag existed.
     #[test]
-    fn refuted_attestation_penalty_requires_at_most_two_rounding_steps_per_attestation() {
+    fn refuted_attestation_penalty_requires_one_to_two_rounding_steps_per_attestation() {
         const GAS_PRICE: u64 = 1_000;
         for chain in [Chain::Unknown, Chain::Mainnet, Chain::Testnet] {
             for version in MIN_PROTOCOL_VERSION..=MAX_PROTOCOL_VERSION {
@@ -5628,6 +5629,11 @@ mod test {
                     .attestation_max_refuted_units_squared_as_option()
                     .is_some()
                 {
+                    assert!(
+                        config.base_tx_cost_fixed() >= config.gas_rounding_step(),
+                        "version {version} on {chain:?} penalizes refuted attestations while \
+                         the smallest gas budget covers less than one gas_rounding_step"
+                    );
                     assert!(
                         config.max_auth_gas() <= config.gas_rounding_step() * GAS_PRICE,
                         "version {version} on {chain:?} penalizes refuted attestations while \
