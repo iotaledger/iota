@@ -44,7 +44,7 @@ use iota_sdk_types::{
     InputSharedObject, MoveAuthenticator, ObjectDigest, ObjectId, ObjectReference, RandomnessRound,
     SenderSignedTransaction, StructTag, SystemPackage, Transaction, TransactionDigest,
     TransactionEffects, TransactionEffectsDigest, TransactionEvents, TransactionKind, TypeTag,
-    Version,
+    UserSignature, Version,
     crypto::{Intent, IntentScope},
 };
 use iota_storage::{
@@ -1917,7 +1917,8 @@ impl AuthorityState {
         debug!("handle_transaction");
 
         // Ensure an idempotent answer.
-        if let Some((_, status)) = self.get_transaction_status(&tx_digest, epoch_store)? {
+        if let Some((stored, status)) = self.get_transaction_status(&tx_digest, epoch_store)? {
+            check_signed_copy(&stored, transaction.signatures(), &status)?;
             return Ok(HandleTransactionResponse { status });
         }
 
@@ -1927,9 +1928,13 @@ impl AuthorityState {
             .start_timer();
         self.metrics.tx_orders.inc();
 
+        let user_signatures = transaction.signatures().to_vec();
         let signed = self.handle_transaction_impl(transaction, epoch_store).await;
         match signed {
             Ok(s) => {
+                if s.signatures() != user_signatures.as_slice() {
+                    return Err(IotaError::TxAlreadySignedWithDifferentUserSigs);
+                }
                 if self.is_committee_validator(epoch_store) {
                     if let Some(validator_tx_finalizer) = &self.validator_tx_finalizer {
                         let tx = s.clone();
@@ -1948,13 +1953,28 @@ impl AuthorityState {
             // It happens frequently that while we are checking the validity of the transaction, it
             // has just been executed.
             // In that case, we could still return Ok to avoid showing confusing errors.
-            Err(err) => Ok(HandleTransactionResponse {
-                status: self
-                    .get_transaction_status(&tx_digest, epoch_store)?
-                    .ok_or(err)?
-                    .1,
-            }),
+            Err(err) => {
+                self.handle_transaction_failure(&tx_digest, &user_signatures, err, epoch_store)
+            }
         }
+    }
+
+    /// Answers a request to sign the transaction `tx_digest`, sent with
+    /// `user_signatures`, whose signing failed with `err`. If this validator
+    /// has signed or executed the transaction in the meantime, it returns that
+    /// status, otherwise `err`.
+    fn handle_transaction_failure(
+        &self,
+        tx_digest: &TransactionDigest,
+        user_signatures: &[UserSignature],
+        err: IotaError,
+        epoch_store: &Arc<AuthorityPerEpochStore>,
+    ) -> IotaResult<HandleTransactionResponse> {
+        let (stored, status) = self
+            .get_transaction_status(tx_digest, epoch_store)?
+            .ok_or(err)?;
+        check_signed_copy(&stored, user_signatures, &status)?;
+        Ok(HandleTransactionResponse { status })
     }
 
     pub fn check_system_overload_at_signing(&self) -> bool {
@@ -8166,6 +8186,22 @@ impl From<MoveAccountCheckError> for IotaError {
             MoveAccountCheckError::Storage(error) => error,
         }
     }
+}
+
+/// Fails if `status` holds this validator's signature over a stored copy of a
+/// transaction whose user signatures differ from `user_signatures`.
+///
+/// The validator signs one copy per transaction digest, and its signature
+/// covers the user signatures, so it does not verify over another copy.
+fn check_signed_copy(
+    stored: &SenderSignedTransaction,
+    user_signatures: &[UserSignature],
+    status: &TransactionStatus,
+) -> IotaResult {
+    if matches!(status, TransactionStatus::Signed(_)) && stored.signatures() != user_signatures {
+        return Err(IotaError::TxAlreadySignedWithDifferentUserSigs);
+    }
+    Ok(())
 }
 
 /// The error that admission and the attestor give for a transaction whose
