@@ -525,9 +525,10 @@ const FORWARDED_CLIENT_IP_HEADER: &str = "x-forwarded-for";
 
 /// The headers of `fullnode_grpc_client`, with `client_ip` named in the
 /// `x-forwarded-for` header. Use it for each call that the indexer makes to
-/// the fullnode for a user. The fullnode has no client for a call from a
-/// listed indexer with no such header: it serves the call with no limit, or
-/// refuses it under the default action `deny`.
+/// the fullnode for a user. The fullnode takes a listed indexer as the client
+/// of a call with no such header: the call shares the limits of the indexer,
+/// and the default action `deny` refuses it unless an allow rule names the
+/// indexer.
 ///
 /// # Panics
 ///
