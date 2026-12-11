@@ -1,6 +1,5 @@
 ---
 source: external-crates/move/crates/move-transactional-test-runner/src/framework.rs
-assertion_line: 818
 ---
 processed 5 tasks
 
@@ -28,7 +27,7 @@ Contents: iota::transaction_deny_rules::TransactionDenyRules {
                 bytes: _,
             },
         },
-        version: 1u64,
+        version: 2u64,
     },
 }
 
@@ -36,15 +35,14 @@ task 4, line 16:
 //# view-object 2,0
 Owner: Object(_)
 Version: 2
-Contents: iota::dynamic_field::Field<u64, iota::transaction_deny_rules::TransactionDenyRulesInnerV1> {
+Contents: iota::dynamic_field::Field<u64, iota::transaction_deny_rules::TransactionDenyRulesInnerV2> {
     id: iota::object::UID {
         id: iota::object::ID {
             bytes: fake(2,0),
         },
     },
-    name: 1u64,
-    value: iota::transaction_deny_rules::TransactionDenyRulesInnerV1 {
-        version: 1u64,
+    name: 2u64,
+    value: iota::transaction_deny_rules::TransactionDenyRulesInnerV2 {
         denied_addresses: iota::linked_table::LinkedTable<address, bool> {
             id: iota::object::UID {
                 id: iota::object::ID {
@@ -87,11 +85,8 @@ Contents: iota::dynamic_field::Field<u64, iota::transaction_deny_rules::Transact
                 vec: vector[],
             },
         },
-        package_publish_disabled: false,
-        package_upgrade_disabled: false,
-        shared_object_disabled: false,
-        user_transaction_disabled: false,
-        receiving_objects_disabled: false,
-        move_authenticator_disabled: false,
+        switches: iota::vec_set::VecSet<std::string::String> {
+            contents: vector[],
+        },
     },
 }

@@ -14,8 +14,8 @@ use byteorder::{BigEndian, ReadBytesExt};
 use fastcrypto::{error::FastCryptoResult, groups::bls12381, hash::HashFunction};
 use fastcrypto_threshold::dkg_v1;
 use iota_sdk_types::{
-    DenyRuleSet, Digest, MisbehaviorReportDigest, ObjectReference, SenderSignedTransaction,
-    TransactionDigest, crypto::IntentScope,
+    DenyRuleSet, DenyRuleSetV2, Digest, MisbehaviorReportDigest, ObjectReference,
+    SenderSignedTransaction, TransactionDigest, crypto::IntentScope,
 };
 use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
@@ -262,16 +262,66 @@ impl TransactionDenyRuleProposal {
         proposed_rules: DenyRuleSet,
         last_generation: Option<u64>,
     ) -> Self {
-        let now: u64 = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("IOTA did not exist prior to 1970")
-            .as_millis()
-            .try_into()
-            .expect("This build of iota is not supported in the year 500,000,000");
         Self {
             authority,
-            generation: now.max(last_generation.map_or(0, |g| g.saturating_add(1))),
+            generation: next_deny_rule_proposal_generation(last_generation),
             proposed_rules,
+        }
+    }
+}
+
+/// The generation of a new deny rule proposal: the current wall-clock time in
+/// milliseconds, or one more than `last_generation` if the clock is not past
+/// it, so the new proposal always supersedes the last one.
+fn next_deny_rule_proposal_generation(last_generation: Option<u64>) -> u64 {
+    let now: u64 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("IOTA did not exist prior to 1970")
+        .as_millis()
+        .try_into()
+        .expect("This build of iota is not supported in the year 500,000,000");
+    now.max(last_generation.map_or(0, |g| g.saturating_add(1)))
+}
+
+/// A validator's full-state proposal for the network transaction deny rules,
+/// with the switches that are on named in one set.
+///
+/// Sent instead of [`TransactionDenyRuleProposal`] in epochs whose protocol
+/// config sets `transaction_deny_rules_v2`. The latest generation per
+/// authority supersedes earlier ones, as for the first version.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TransactionDenyRuleProposalV2 {
+    /// The authority announcing this proposal.
+    pub authority: AuthorityName,
+    /// Per-authority counter used to deduplicate proposals; a higher generation
+    /// supersedes earlier proposals from the same authority.
+    pub generation: u64,
+    /// The complete set of rules this authority proposes.
+    pub proposed_rules: DenyRuleSetV2,
+}
+
+impl TransactionDenyRuleProposalV2 {
+    /// Creates a proposal with a wall-clock generation, like
+    /// [`TransactionDenyRuleProposal::new`].
+    pub fn new(
+        authority: AuthorityName,
+        proposed_rules: DenyRuleSetV2,
+        last_generation: Option<u64>,
+    ) -> Self {
+        Self {
+            authority,
+            generation: next_deny_rule_proposal_generation(last_generation),
+            proposed_rules,
+        }
+    }
+}
+
+impl From<TransactionDenyRuleProposal> for TransactionDenyRuleProposalV2 {
+    fn from(proposal: TransactionDenyRuleProposal) -> Self {
+        Self {
+            authority: proposal.authority,
+            generation: proposal.generation,
+            proposed_rules: proposal.proposed_rules.into(),
         }
     }
 }
@@ -310,6 +360,9 @@ pub enum ConsensusTransactionKind {
     /// authenticated as the consensus block author and must match
     /// `TransactionDenyRuleProposal::authority`.
     TransactionDenyRuleProposal(TransactionDenyRuleProposal),
+    /// A validator's full-state deny rule proposal with the switches named in
+    /// one set. Unsigned, authenticated like `TransactionDenyRuleProposal`.
+    TransactionDenyRuleProposalV2(TransactionDenyRuleProposalV2),
     // New entries should be added at the end to preserve serialization compatibility. DO NOT
     // CHANGE THE ORDER OF EXISTING ENTRIES!
 }
@@ -337,7 +390,8 @@ impl ConsensusTransactionKind {
             | Self::RandomnessDkgConfirmation(..)
             | Self::MisbehaviorReport(_)
             | Self::OverloadNotificationV1(..)
-            | Self::TransactionDenyRuleProposal(_) => None,
+            | Self::TransactionDenyRuleProposal(_)
+            | Self::TransactionDenyRuleProposalV2(_) => None,
             #[allow(deprecated)]
             Self::NewJWKFetchedDeprecated => None,
         }
@@ -372,7 +426,8 @@ impl ConsensusTransactionKind {
             | Self::RandomnessDkgConfirmation(..)
             | Self::MisbehaviorReport(_)
             | Self::OverloadNotificationV1(..)
-            | Self::TransactionDenyRuleProposal(_) => None,
+            | Self::TransactionDenyRuleProposal(_)
+            | Self::TransactionDenyRuleProposalV2(_) => None,
             #[allow(deprecated)]
             Self::NewJWKFetchedDeprecated => None,
         }
@@ -405,7 +460,8 @@ impl ConsensusTransactionKind {
             | Self::SignedCapabilityNotificationV1(_)
             | Self::MisbehaviorReport(_)
             | Self::OverloadNotificationV1(..)
-            | Self::TransactionDenyRuleProposal(_) => false,
+            | Self::TransactionDenyRuleProposal(_)
+            | Self::TransactionDenyRuleProposalV2(_) => false,
             #[allow(deprecated)]
             Self::NewJWKFetchedDeprecated => false,
         }
@@ -808,6 +864,16 @@ impl ConsensusTransaction {
         }
     }
 
+    pub fn new_transaction_deny_rule_proposal_v2(proposal: TransactionDenyRuleProposalV2) -> Self {
+        let mut hasher = DefaultHasher::new();
+        proposal.hash(&mut hasher);
+        let tracking_id = hasher.finish().to_le_bytes();
+        Self {
+            tracking_id,
+            kind: ConsensusTransactionKind::TransactionDenyRuleProposalV2(proposal),
+        }
+    }
+
     pub fn new_attested_user_transaction(attested_tx: AttestedTransaction) -> Self {
         let mut hasher = DefaultHasher::new();
         attested_tx.digest().hash(&mut hasher);
@@ -872,6 +938,12 @@ impl ConsensusTransaction {
                 ConsensusTransactionKey::OverloadNotificationV1(*authority, *generation)
             }
             ConsensusTransactionKind::TransactionDenyRuleProposal(proposal) => {
+                ConsensusTransactionKey::TransactionDenyRuleProposal(
+                    proposal.authority,
+                    proposal.generation,
+                )
+            }
+            ConsensusTransactionKind::TransactionDenyRuleProposalV2(proposal) => {
                 ConsensusTransactionKey::TransactionDenyRuleProposal(
                     proposal.authority,
                     proposal.generation,
@@ -1078,6 +1150,75 @@ mod tests {
                  change (switch {hot})"
             );
         }
+    }
+
+    /// Pins `ConsensusTransactionKind::TransactionDenyRuleProposalV2`'s variant
+    /// tag (12) and body layout: `(authority, generation, DenyRuleSetV2)`,
+    /// whose switches are a sorted sequence of names.
+    #[test]
+    fn deny_rule_proposal_v2_consensus_kind_wire_format() {
+        use iota_sdk_types::{Address, DenyRuleSetV2, ObjectId, deny_switches};
+
+        let authority = AuthorityName::default();
+        let address = Address::new([7u8; 32]);
+        let object = ObjectId::new([8u8; 32]);
+        let package = ObjectId::new([9u8; 32]);
+        let proposal = TransactionDenyRuleProposalV2 {
+            authority,
+            generation: 42,
+            proposed_rules: DenyRuleSetV2 {
+                denied_addresses: [address].into(),
+                denied_objects: [object].into(),
+                denied_packages: [package].into(),
+                switches: [
+                    deny_switches::USER_TRANSACTION_DISABLED.to_owned(),
+                    deny_switches::CLAIM_ACCOUNT_DISABLED.to_owned(),
+                ]
+                .into(),
+            },
+        };
+        let bytes = bcs::to_bytes(&ConsensusTransactionKind::TransactionDenyRuleProposalV2(
+            proposal,
+        ))
+        .unwrap();
+
+        let mut expected = vec![12u8];
+        expected.extend(
+            bcs::to_bytes(&(
+                authority,
+                42u64,
+                (
+                    vec![address],
+                    vec![object],
+                    vec![package],
+                    vec!["claim_account_disabled", "user_transaction_disabled"],
+                ),
+            ))
+            .unwrap(),
+        );
+        assert_eq!(expected, bytes);
+    }
+
+    /// A first-version proposal becomes a second-version one naming its
+    /// switches.
+    #[test]
+    fn deny_rule_proposal_converts_to_v2() {
+        use iota_sdk_types::{DenyRuleSet, deny_switches};
+
+        let v1 = TransactionDenyRuleProposal {
+            authority: AuthorityName::default(),
+            generation: 42,
+            proposed_rules: DenyRuleSet {
+                user_transaction_disabled: true,
+                ..Default::default()
+            },
+        };
+        let v2 = TransactionDenyRuleProposalV2::from(v1);
+        assert_eq!(v2.generation, 42);
+        assert_eq!(
+            v2.proposed_rules.switches,
+            [deny_switches::USER_TRANSACTION_DISABLED.to_owned()].into()
+        );
     }
 
     /// The proposal round-trips through BCS unchanged.

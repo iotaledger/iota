@@ -10,6 +10,7 @@ use iota_metrics::monitored_scope;
 use iota_sdk_types::{SenderSignedTransaction, TransactionKind};
 use iota_types::{
     base_types::ConciseableName,
+    deny_rule_governance::find_unsupported_deny_switch,
     error::IotaError,
     messages_consensus::{ConsensusTransaction, ConsensusTransactionKind},
     move_authenticator::MoveAuthenticatorExt,
@@ -255,10 +256,35 @@ impl IotaTxValidator {
                 // bounded by `max_transaction_size_bytes` (256 KiB), enforced
                 // on every received block by starfish's block verifier.
                 ConsensusTransactionKind::TransactionDenyRuleProposal(_) => {
-                    if !self.epoch_store.protocol_config().enable_pcool_flow() {
+                    let protocol_config = self.epoch_store.protocol_config();
+                    if !protocol_config.enable_pcool_flow()
+                        || protocol_config.transaction_deny_rules_v2()
+                    {
                         return Err(IotaError::UnsupportedFeature {
                             error: "TransactionDenyRuleProposal not supported at current protocol version"
                                 .into(),
+                        });
+                    }
+                }
+                ConsensusTransactionKind::TransactionDenyRuleProposalV2(proposal) => {
+                    let protocol_config = self.epoch_store.protocol_config();
+                    if !protocol_config.enable_pcool_flow()
+                        || !protocol_config.transaction_deny_rules_v2()
+                    {
+                        return Err(IotaError::UnsupportedFeature {
+                            error: "TransactionDenyRuleProposalV2 not supported at current protocol version"
+                                .into(),
+                        });
+                    }
+                    if let Some(switch) = find_unsupported_deny_switch(
+                        &proposal.proposed_rules.switches,
+                        protocol_config,
+                    ) {
+                        return Err(IotaError::UnsupportedFeature {
+                            error: format!(
+                                "TransactionDenyRuleProposalV2 names the deny switch {switch:?}, \
+                                 which the current protocol version does not support"
+                            ),
                         });
                     }
                 }

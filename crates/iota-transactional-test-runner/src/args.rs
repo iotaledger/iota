@@ -274,9 +274,12 @@ pub struct AdvanceEpochCommand {
     pub create_deny_rules_object: bool,
 }
 
-/// Executes a `TransactionDenyRulesUpdate` system transaction applying the
-/// given add/remove delta and switch states. The deny-rules object must have
-/// been created first (`advance-epoch --create-deny-rules-object`).
+/// Executes a deny rules update system transaction applying the given
+/// add/remove delta and switch states: a `TransactionDenyRulesUpdateV2` when
+/// the protocol config enables `transaction_deny_rules_v2`, otherwise a
+/// `TransactionDenyRulesUpdate`, which has no field for the switches added
+/// after the first version. The deny-rules object must have been created
+/// first (`advance-epoch --create-deny-rules-object`).
 #[derive(Debug, clap::Parser)]
 pub struct UpdateDenyRulesCommand {
     /// Consensus round recorded in the update payload.
@@ -306,6 +309,10 @@ pub struct UpdateDenyRulesCommand {
     pub receiving_objects_disabled: bool,
     #[arg(long)]
     pub move_authenticator_disabled: bool,
+    #[arg(long)]
+    pub claim_account_disabled: bool,
+    #[arg(long)]
+    pub builtin_authenticator_disabled: bool,
 }
 
 #[derive(Debug, clap::Parser)]

@@ -2,9 +2,14 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use iota_sdk_types::{Command, ObjectId, ObjectReference, Transaction, UserSignature};
+use iota_sdk_types::{
+    Command, ObjectId, ObjectReference, Transaction, TransactionKind, UserSignature,
+};
 use iota_types::{
-    account_abstraction::authenticator_function::AuthenticatorFunctionRef,
+    account_abstraction::{
+        authenticator_function::AuthenticatorFunctionRef,
+        builtin_authenticator_functions::is_builtin_authenticator_function_ref,
+    },
     deny_rule_governance::DenyRuleConfig,
     error::{IotaError, IotaResult, UserInputError},
     storage::BackingPackageStore,
@@ -80,6 +85,12 @@ fn check_disabled_features(
     deny_if_true!(
         filter_config.user_transaction_disabled(),
         "Transaction signing is temporarily disabled"
+    );
+
+    deny_if_true!(
+        filter_config.claim_account_disabled()
+            && matches!(tx.kind(), TransactionKind::ClaimAccount(_)),
+        "ClaimAccount is temporarily disabled"
     );
 
     tx_signatures.iter().try_for_each(|s| {
@@ -231,6 +242,31 @@ pub fn check_authenticator_packages<'a>(
     Ok(())
 }
 
+/// Check that no `MoveAuthenticator` authenticates through the built-in
+/// authenticator function while `builtin_authenticator_disabled` is on.
+///
+/// The signature does not say which authenticate function an account uses;
+/// the account's `AuthenticatorFunctionRef` does. Call it with the same
+/// references as [`check_authenticator_packages`], before any authenticator
+/// runs. Only `builtin_authenticator_v1` is recognized.
+#[instrument(level = "trace", skip_all)]
+pub fn check_builtin_authenticator<'a>(
+    filter_config: &dyn DenyRuleConfig,
+    authenticator_function_refs: impl IntoIterator<Item = &'a AuthenticatorFunctionRef>,
+) -> IotaResult {
+    if !filter_config.builtin_authenticator_disabled() {
+        return Ok(());
+    }
+    for authenticator_function_ref in authenticator_function_refs {
+        let AuthenticatorFunctionRef::V1(v1) = authenticator_function_ref;
+        deny_if_true!(
+            is_builtin_authenticator_function_ref(v1),
+            "The built-in Move authenticator is temporarily disabled"
+        );
+    }
+    Ok(())
+}
+
 /// The ids the deny list has to see for a call into `package_id`: the package
 /// itself, and the upgraded id of each of its dependencies.
 ///
@@ -264,11 +300,14 @@ mod tests {
     use std::collections::{BTreeMap, HashMap};
 
     use iota_sdk_types::{
-        DenyRuleSet, MovePackage, ObjectId, TransactionDigest, UpgradeInfo, Version,
+        Address, ClaimAccountTransaction, DenyRuleSet, DenyRuleSetV2, GasPayment, MovePackage,
+        ObjectId, ProgrammableTransaction, SmartAccountClaim, TransactionDigest,
+        TransactionExpiration, TransactionV1, UpgradeInfo, Version, deny_switches,
     };
     use iota_types::{
-        account_abstraction::authenticator_function::{
-            AuthenticatorFunctionRef, AuthenticatorFunctionRefV1,
+        account_abstraction::{
+            authenticator_function::{AuthenticatorFunctionRef, AuthenticatorFunctionRefV1},
+            builtin_authenticator_functions::builtin_authenticator_function_ref_v1,
         },
         object::Object,
         storage::PackageObject,
@@ -437,5 +476,112 @@ mod tests {
                 error: UserInputError::ObjectNotFound { object_id, .. }
             } if object_id == missing
         ));
+    }
+
+    fn switch_on(name: &str) -> DenyRuleSetV2 {
+        let mut rules = DenyRuleSetV2::default();
+        rules.switches.insert(name.to_owned());
+        rules
+    }
+
+    fn transaction(kind: TransactionKind) -> Transaction {
+        let sender = Address::new([7; 32]);
+        Transaction::V1(TransactionV1 {
+            kind,
+            sender,
+            gas_payment: GasPayment {
+                objects: vec![],
+                owner: sender,
+                price: 1000,
+                budget: 1_000_000,
+            },
+            expiration: TransactionExpiration::None,
+        })
+    }
+
+    fn claim_account() -> Transaction {
+        transaction(TransactionKind::new_claim_account(
+            ClaimAccountTransaction::new_smart_account(SmartAccountClaim {
+                public_key_scheme: 0,
+                public_key_raw_bytes: vec![1; 32],
+            }),
+        ))
+    }
+
+    fn programmable() -> Transaction {
+        transaction(TransactionKind::new_programmable(ProgrammableTransaction {
+            inputs: vec![],
+            commands: vec![],
+        }))
+    }
+
+    fn check(rules: &dyn DenyRuleConfig, tx: &Transaction) -> IotaResult {
+        check_transaction_for_validation(tx, &[], &[], &[], rules, &TestPackageStore::default())
+    }
+
+    #[test]
+    fn claim_account_disabled_denies_only_claims() {
+        let rules = switch_on(deny_switches::CLAIM_ACCOUNT_DISABLED);
+        assert_denied(check(&rules, &claim_account()));
+        check(&rules, &programmable()).unwrap();
+        check(&DenyRuleSetV2::default(), &claim_account()).unwrap();
+    }
+
+    #[test]
+    fn first_version_rule_set_never_denies_claims() {
+        check(
+            &DenyRuleSet {
+                move_authenticator_disabled: true,
+                ..Default::default()
+            },
+            &claim_account(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn denied_sender_of_a_claim_is_refused() {
+        let rules = DenyRuleSetV2 {
+            denied_addresses: [Address::new([7; 32])].into(),
+            ..Default::default()
+        };
+        assert_denied(check(&rules, &claim_account()));
+    }
+
+    #[test]
+    fn builtin_authenticator_disabled_denies_only_the_builtin_function() {
+        let rules = switch_on(deny_switches::BUILTIN_AUTHENTICATOR_DISABLED);
+        let builtin = AuthenticatorFunctionRef::V1(builtin_authenticator_function_ref_v1());
+        let custom = authenticator_ref(id(1));
+
+        assert_denied(check_builtin_authenticator(&rules, [&builtin]));
+        // The sponsor's authenticator is judged as well as the sender's.
+        assert_denied(check_builtin_authenticator(&rules, [&custom, &builtin]));
+        check_builtin_authenticator(&rules, [&custom]).unwrap();
+        check_builtin_authenticator(&DenyRuleSetV2::default(), [&builtin]).unwrap();
+        // Turning every Move authenticator off is a separate switch.
+        check_builtin_authenticator(
+            &switch_on(deny_switches::MOVE_AUTHENTICATOR_DISABLED),
+            [&builtin],
+        )
+        .unwrap();
+    }
+
+    /// An authenticate function is the built-in one only if its package,
+    /// module and function all match: a function that differs in any one of
+    /// them is not denied.
+    #[test]
+    fn builtin_check_compares_package_module_and_function() {
+        let rules = switch_on(deny_switches::BUILTIN_AUTHENTICATOR_DISABLED);
+        let mut other_package = builtin_authenticator_function_ref_v1();
+        other_package.package = id(1);
+        let mut other_module = builtin_authenticator_function_ref_v1();
+        other_module.module = "another_module".to_string();
+        let mut other_function = builtin_authenticator_function_ref_v1();
+        other_function.function = "another_authenticator".to_string();
+        for function_ref in [other_package, other_module, other_function] {
+            check_builtin_authenticator(&rules, [&AuthenticatorFunctionRef::V1(function_ref)])
+                .unwrap();
+        }
     }
 }

@@ -361,7 +361,10 @@ pub fn consensus_transaction_feature_gate(
         // for serialization compatibility.
         ConsensusTransactionKind::NewJWKFetchedDeprecated => Some(false),
         ConsensusTransactionKind::TransactionDenyRuleProposal(_) => {
-            Some(config.enable_pcool_flow())
+            Some(config.enable_pcool_flow() && !config.transaction_deny_rules_v2())
+        }
+        ConsensusTransactionKind::TransactionDenyRuleProposalV2(_) => {
+            Some(config.enable_pcool_flow() && config.transaction_deny_rules_v2())
         }
     }
 }

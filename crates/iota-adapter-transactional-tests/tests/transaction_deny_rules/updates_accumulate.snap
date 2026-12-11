@@ -9,7 +9,7 @@ Epoch advanced: 1
 
 task 2, lines 18-20:
 //# update-deny-rules --added-addresses 0xBB --added-packages 0x2C
-events: Event { package_id: ObjectId("iota"), module: Identifier("transaction_deny_rules"), sender: Address("_"), struct_tag: StructTag { address: Address("iota"), module: Identifier("transaction_deny_rules"), name: Identifier("TransactionDenyRulesUpdated"), type_params: [] }, contents: "AQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALsAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACwAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAA" }
+events: Event { package_id: ObjectId("iota"), module: Identifier("transaction_deny_rules"), sender: Address("_"), struct_tag: StructTag { address: Address("iota"), module: Identifier("transaction_deny_rules"), name: Identifier("TransactionDenyRulesUpdatedV2"), type_params: [] }, contents: "AQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALsAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACwAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAA==" }
 created: object(2,0), object(2,1)
 mutated: 0x0000000000000000000000000000000000000000000000000000000000000de9, object(1,0)
 gas summary:
@@ -21,7 +21,7 @@ gas summary:
 
 task 3, lines 22-25:
 //# update-deny-rules --added-addresses 0xAA --added-objects 0x1A --added-packages 0x2B
-events: Event { package_id: ObjectId("iota"), module: Identifier("transaction_deny_rules"), sender: Address("_"), struct_tag: StructTag { address: Address("iota"), module: Identifier("transaction_deny_rules"), name: Identifier("TransactionDenyRulesUpdated"), type_params: [] }, contents: "AQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKoAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAaAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKwAAAAAAAAACAAAAAAAAAAEAAAAAAAAAAgAAAAAAAAA=" }
+events: Event { package_id: ObjectId("iota"), module: Identifier("transaction_deny_rules"), sender: Address("_"), struct_tag: StructTag { address: Address("iota"), module: Identifier("transaction_deny_rules"), name: Identifier("TransactionDenyRulesUpdatedV2"), type_params: [] }, contents: "AQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKoAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAaAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKwAAAgAAAAAAAAABAAAAAAAAAAIAAAAAAAAA" }
 created: object(3,0), object(3,1), object(3,2)
 mutated: 0x0000000000000000000000000000000000000000000000000000000000000de9, object(1,0), object(2,0), object(2,1)
 gas summary:
@@ -33,7 +33,7 @@ gas summary:
 
 task 4, lines 27-30:
 //# update-deny-rules --added-addresses 0xCC --removed-addresses 0xAA --removed-objects 0x1A --removed-packages 0x2B
-events: Event { package_id: ObjectId("iota"), module: Identifier("transaction_deny_rules"), sender: Address("_"), struct_tag: StructTag { address: Address("iota"), module: Identifier("transaction_deny_rules"), name: Identifier("TransactionDenyRulesUpdated"), type_params: [] }, contents: "AQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMwBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKoAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAaAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKwAAAAAAAAIAAAAAAAAAAAAAAAAAAAABAAAAAAAAAA==" }
+events: Event { package_id: ObjectId("iota"), module: Identifier("transaction_deny_rules"), sender: Address("_"), struct_tag: StructTag { address: Address("iota"), module: Identifier("transaction_deny_rules"), name: Identifier("TransactionDenyRulesUpdatedV2"), type_params: [] }, contents: "AQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMwBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKoAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAaAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKwACAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAA=" }
 created: object(4,0)
 mutated: 0x0000000000000000000000000000000000000000000000000000000000000de9, object(1,0), object(2,0), object(2,1)
 deleted: object(3,0), object(3,1), object(3,2)
@@ -48,15 +48,14 @@ task 5, lines 32-34:
 //# view-object 1,0
 Owner: Object(_)
 Version: 5
-Contents: iota::dynamic_field::Field<u64, iota::transaction_deny_rules::TransactionDenyRulesInnerV1> {
+Contents: iota::dynamic_field::Field<u64, iota::transaction_deny_rules::TransactionDenyRulesInnerV2> {
     id: iota::object::UID {
         id: iota::object::ID {
             bytes: fake(1,0),
         },
     },
-    name: 1u64,
-    value: iota::transaction_deny_rules::TransactionDenyRulesInnerV1 {
-        version: 1u64,
+    name: 2u64,
+    value: iota::transaction_deny_rules::TransactionDenyRulesInnerV2 {
         denied_addresses: iota::linked_table::LinkedTable<address, bool> {
             id: iota::object::UID {
                 id: iota::object::ID {
@@ -111,12 +110,9 @@ Contents: iota::dynamic_field::Field<u64, iota::transaction_deny_rules::Transact
                 ],
             },
         },
-        package_publish_disabled: false,
-        package_upgrade_disabled: false,
-        shared_object_disabled: false,
-        user_transaction_disabled: false,
-        receiving_objects_disabled: false,
-        move_authenticator_disabled: false,
+        switches: iota::vec_set::VecSet<std::string::String> {
+            contents: vector[],
+        },
     },
 }
 

@@ -17,7 +17,7 @@ use std::time::Duration;
 use iota_config::transaction_deny_config::TransactionDenyConfigBuilder;
 use iota_macros::sim_test;
 use iota_protocol_config::ProtocolConfig;
-use iota_sdk_types::{Address, DenyRuleSet};
+use iota_sdk_types::{Address, DenyRuleSetV2, deny_switches};
 use iota_types::{
     IOTA_TRANSACTION_DENY_RULES_OBJECT_ID, transaction_deny_rules::get_transaction_deny_rules,
 };
@@ -44,7 +44,7 @@ fn live_validator_handles(test_cluster: &TestCluster) -> Vec<iota_node::IotaNode
 
 /// The deny-rule state read back by walking the on-chain object on this
 /// node, or `None` while the object does not exist.
-fn walked_rules(handle: &iota_node::IotaNodeHandle) -> Option<DenyRuleSet> {
+fn walked_rules(handle: &iota_node::IotaNodeHandle) -> Option<DenyRuleSetV2> {
     handle.with(|node| {
         get_transaction_deny_rules(node.state().get_object_store().as_ref())
             .expect("walking the deny-rules object must succeed")
@@ -125,7 +125,7 @@ async fn restart_with_deny_config(
 /// has started, before any announcement is awaited.
 async fn cross_the_boundary_with_a_silent_validator(
     deny_config: iota_config::transaction_deny_config::TransactionDenyConfig,
-    injected: impl Fn(&DenyRuleSet) -> bool,
+    injected: impl Fn(&DenyRuleSetV2) -> bool,
     withdrawals: usize,
     configure: impl FnOnce(TestClusterBuilder) -> TestClusterBuilder,
 ) -> (TestCluster, iota_types::base_types::AuthorityName) {
@@ -216,7 +216,7 @@ async fn rejoin_the_silent_validator(
     .await;
 }
 
-/// The digests of all `TransactionDenyRulesUpdate` transactions found in
+/// The digests of all `TransactionDenyRulesUpdateV2` transactions found in
 /// this node's executed checkpoints, in checkpoint order.
 fn checkpointed_update_digests(
     handle: &iota_node::IotaNodeHandle,
@@ -257,7 +257,7 @@ fn checkpointed_update_digests(
                 };
                 if matches!(
                     transaction.data().transaction().kind(),
-                    TransactionKind::TransactionDenyRulesUpdate(_)
+                    TransactionKind::TransactionDenyRulesUpdateV2(_)
                 ) {
                     digests.push(execution_digests.transaction);
                 }
@@ -507,12 +507,12 @@ async fn deny_rule_object_is_created_at_the_first_epoch_boundary() {
     for handle in test_cluster.swarm.validator_node_handles() {
         let walked = walked_rules(&handle)
             .expect("the object must exist on every validator after the boundary");
-        assert_eq!(walked, DenyRuleSet::default());
+        assert_eq!(walked, DenyRuleSetV2::default());
         handle.with(|node| {
             let store = node.state().epoch_store_for_testing();
             assert_eq!(
                 *store.get_mirrored_transaction_deny_rules(),
-                DenyRuleSet::default()
+                DenyRuleSetV2::default()
             );
         });
     }
@@ -897,7 +897,7 @@ async fn deny_rule_fullnode_converges_and_crosses_the_boundary() {
         let store = node.state().epoch_store_for_testing();
         assert_eq!(
             store.epoch_start_config().transaction_deny_rules_state(),
-            Some(&fullnode_walked),
+            Some(fullnode_walked.clone()),
             "the fullnode's epoch seed must equal the object it executed"
         );
     });
@@ -925,12 +925,7 @@ async fn deny_rule_event_fold_matches_the_object() {
         removed_objects: Vec<ObjectId>,
         added_packages: Vec<ObjectId>,
         removed_packages: Vec<ObjectId>,
-        package_publish_disabled: bool,
-        package_upgrade_disabled: bool,
-        shared_object_disabled: bool,
-        user_transaction_disabled: bool,
-        receiving_objects_disabled: bool,
-        move_authenticator_disabled: bool,
+        switches: Vec<String>,
         denied_addresses_len: u64,
         denied_objects_len: u64,
         denied_packages_len: u64,
@@ -989,7 +984,7 @@ async fn deny_rule_event_fold_matches_the_object() {
             .expect("checkpoints must exist")
             .sequence_number();
 
-        let mut fold = DenyRuleSet::default();
+        let mut fold = DenyRuleSetV2::default();
         let mut event_count = 0usize;
         for sequence in 0..=highest {
             let Some(checkpoint) = checkpoint_store
@@ -1013,7 +1008,7 @@ async fn deny_rule_event_fold_matches_the_object() {
                 };
                 if !matches!(
                     transaction.data().transaction().kind(),
-                    TransactionKind::TransactionDenyRulesUpdate(_)
+                    TransactionKind::TransactionDenyRulesUpdateV2(_)
                 ) {
                     continue;
                 }
@@ -1023,7 +1018,7 @@ async fn deny_rule_event_fold_matches_the_object() {
                 for event in &events.0 {
                     assert_eq!(
                         event.struct_tag.name().as_str(),
-                        "TransactionDenyRulesUpdated"
+                        "TransactionDenyRulesUpdatedV2"
                     );
                     let event: TransactionDenyRulesUpdatedEvent =
                         bcs::from_bytes(&event.contents).unwrap();
@@ -1042,12 +1037,7 @@ async fn deny_rule_event_fold_matches_the_object() {
                     for id in &event.removed_packages {
                         fold.denied_packages.remove(id);
                     }
-                    fold.package_publish_disabled = event.package_publish_disabled;
-                    fold.package_upgrade_disabled = event.package_upgrade_disabled;
-                    fold.shared_object_disabled = event.shared_object_disabled;
-                    fold.user_transaction_disabled = event.user_transaction_disabled;
-                    fold.receiving_objects_disabled = event.receiving_objects_disabled;
-                    fold.move_authenticator_disabled = event.move_authenticator_disabled;
+                    fold.switches = event.switches.into_iter().collect();
 
                     // The advertised post-update lengths track the fold.
                     assert_eq!(
@@ -1582,7 +1572,11 @@ async fn deny_rule_switch_deactivation_waits_for_a_silent_validator() {
         .build();
     let (test_cluster, silent) = cross_the_boundary_with_a_silent_validator(
         deny_config,
-        |walked| walked.package_publish_disabled,
+        |walked| {
+            walked
+                .switches
+                .contains(deny_switches::PACKAGE_PUBLISH_DISABLED)
+        },
         1,
         |builder| builder,
     )
@@ -1592,7 +1586,10 @@ async fn deny_rule_switch_deactivation_waits_for_a_silent_validator() {
     tokio::time::sleep(Duration::from_secs(10)).await;
     for handle in live_validator_handles(&test_cluster) {
         assert!(
-            walked_rules(&handle).unwrap().package_publish_disabled,
+            walked_rules(&handle)
+                .unwrap()
+                .switches
+                .contains(deny_switches::PACKAGE_PUBLISH_DISABLED),
             "a deactivation must not reach the object while a validator is silent"
         );
         handle.with(|node| {
@@ -1600,12 +1597,14 @@ async fn deny_rule_switch_deactivation_waits_for_a_silent_validator() {
             assert!(
                 store
                     .get_mirrored_transaction_deny_rules()
-                    .package_publish_disabled
+                    .switches
+                    .contains(deny_switches::PACKAGE_PUBLISH_DISABLED)
             );
             assert!(
                 store
                     .get_active_transaction_deny_rules()
-                    .package_publish_disabled,
+                    .switches
+                    .contains(deny_switches::PACKAGE_PUBLISH_DISABLED),
                 "enforcement must not lapse while the deactivation is held"
             );
         });
@@ -1615,13 +1614,19 @@ async fn deny_rule_switch_deactivation_waits_for_a_silent_validator() {
     // object never cleared it.
     rejoin_the_silent_validator(&test_cluster, &silent).await;
     for handle in live_validator_handles(&test_cluster) {
-        assert!(walked_rules(&handle).unwrap().package_publish_disabled);
+        assert!(
+            walked_rules(&handle)
+                .unwrap()
+                .switches
+                .contains(deny_switches::PACKAGE_PUBLISH_DISABLED)
+        );
         handle.with(|node| {
             assert!(
                 node.state()
                     .epoch_store_for_testing()
                     .get_mirrored_transaction_deny_rules()
-                    .package_publish_disabled
+                    .switches
+                    .contains(deny_switches::PACKAGE_PUBLISH_DISABLED)
             );
         });
     }
@@ -1636,7 +1641,11 @@ async fn deny_rule_switch_deactivation_waits_for_a_silent_validator() {
     )
     .await;
     poll_all_validators(&test_cluster, "the switch deactivation", |handle| {
-        walked_rules(handle).is_some_and(|walked| !walked.package_publish_disabled)
+        walked_rules(handle).is_some_and(|walked| {
+            !walked
+                .switches
+                .contains(deny_switches::PACKAGE_PUBLISH_DISABLED)
+        })
     })
     .await;
 }
@@ -1658,7 +1667,11 @@ async fn deny_rule_switch_deactivation_clears_once_withdrawn() {
 
     test_cluster.force_new_epoch().await;
     poll_all_validators(&test_cluster, "the switch activation", |handle| {
-        walked_rules(handle).is_some_and(|walked| walked.package_publish_disabled)
+        walked_rules(handle).is_some_and(|walked| {
+            walked
+                .switches
+                .contains(deny_switches::PACKAGE_PUBLISH_DISABLED)
+        })
     })
     .await;
 
@@ -1672,7 +1685,11 @@ async fn deny_rule_switch_deactivation_clears_once_withdrawn() {
         .await;
     }
     poll_all_validators(&test_cluster, "the switch deactivation", |handle| {
-        walked_rules(handle).is_some_and(|walked| !walked.package_publish_disabled)
+        walked_rules(handle).is_some_and(|walked| {
+            !walked
+                .switches
+                .contains(deny_switches::PACKAGE_PUBLISH_DISABLED)
+        })
     })
     .await;
 }

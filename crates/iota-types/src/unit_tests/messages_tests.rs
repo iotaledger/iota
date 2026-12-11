@@ -18,7 +18,7 @@ use iota_sdk_crypto::{
 use iota_sdk_types::{
     Address, ExecutionStatus, GasCostSummary, GasPayment, MoveAuthenticatorV1, Owner,
     SharedObjectReference, SignatureScheme, StructTag, TransactionDenyRulesUpdate,
-    TransactionEventsDigest, crypto::SimpleSignature,
+    TransactionDenyRulesUpdateV2, TransactionEventsDigest, crypto::SimpleSignature, deny_switches,
 };
 use roaring::RoaringBitmap;
 
@@ -1985,13 +1985,14 @@ fn test_transaction_deny_rules_update_transaction() {
     );
 }
 
-/// Both deny rules kinds are unsupported while the flag is off, and even with
-/// it on they are system transactions that users cannot submit.
+/// Both deny rules kinds are unsupported while the P-COOL flow is off, and
+/// even with it on they are system transactions that users cannot submit.
 #[test]
 fn test_transaction_deny_rules_kinds_rejected_from_users() {
     let mut flag_off = ProtocolConfig::get_for_max_version_UNSAFE();
     flag_off.set_enable_pcool_flow_for_testing(false);
-    let flag_on = ProtocolConfig::get_for_max_version_UNSAFE();
+    let mut flag_on = ProtocolConfig::get_for_max_version_UNSAFE();
+    flag_on.set_transaction_deny_rules_v2_for_testing(false);
 
     let create =
         TransactionKind::EndOfEpoch(vec![EndOfEpochTransactionKind::TransactionDenyRulesCreate]);
@@ -2001,20 +2002,89 @@ fn test_transaction_deny_rules_kinds_rejected_from_users() {
             Err(UserInputError::Unsupported(_))
         ));
         kind.validity_check(&flag_on).unwrap();
-
-        let user_submission =
-            SenderSignedTransaction::new(Transaction::new_system_transaction(kind), vec![]);
-        let context = TxValidityCheckContext {
-            config: &flag_on,
-            epoch: 1,
-        };
-        assert!(matches!(
-            user_submission.validity_check(&context),
-            Err(IotaError::UserInput {
-                error: UserInputError::Unsupported(message)
-            }) if message == "SenderSignedTransaction must not contain system transaction"
-        ));
+        assert_rejected_from_users(kind, &flag_on);
     }
+}
+
+fn transaction_deny_rules_update_v2_kind(switches: &[&str]) -> TransactionKind {
+    TransactionKind::new_transaction_deny_rules_update_v2(TransactionDenyRulesUpdateV2 {
+        epoch: 1,
+        round: 42,
+        added_addresses: Default::default(),
+        removed_addresses: Default::default(),
+        added_objects: Default::default(),
+        removed_objects: Default::default(),
+        added_packages: Default::default(),
+        removed_packages: Default::default(),
+        switches: switches.iter().map(|name| name.to_string()).collect(),
+        deny_rules_obj_initial_shared_version: Version::INITIAL_SHARED_VERSION,
+    })
+}
+
+/// The second-version update takes the deny rules object as its only, mutable
+/// shared input, like the first version.
+#[test]
+fn test_transaction_deny_rules_update_v2_transaction() {
+    let kind = transaction_deny_rules_update_v2_kind(&[]);
+    assert_eq!(
+        kind.shared_input_objects().collect::<Vec<_>>(),
+        [SharedObjectReference::new(
+            ObjectId::TRANSACTION_DENY_RULES,
+            Version::INITIAL_SHARED_VERSION,
+            true,
+        )],
+    );
+    let data = Transaction::new_system_transaction(kind);
+    assert!(data.is_system_tx());
+    assert_eq!(data.input_objects().unwrap().len(), 1);
+}
+
+/// `TransactionDenyRulesUpdateV2` is supported only with the P-COOL flow and
+/// `transaction_deny_rules_v2`, which in turn rules out the first-version
+/// update. It names only switches the protocol version accepts, and users
+/// cannot submit it.
+#[test]
+fn test_transaction_deny_rules_update_v2_validity() {
+    let mut pcool_off = ProtocolConfig::get_for_max_version_UNSAFE();
+    pcool_off.set_enable_pcool_flow_for_testing(false);
+    let mut v2_off = ProtocolConfig::get_for_max_version_UNSAFE();
+    v2_off.set_transaction_deny_rules_v2_for_testing(false);
+    let v2_on = ProtocolConfig::get_for_max_version_UNSAFE();
+    assert!(v2_on.transaction_deny_rules_v2());
+
+    let update = transaction_deny_rules_update_v2_kind(&[
+        deny_switches::CLAIM_ACCOUNT_DISABLED,
+        deny_switches::BUILTIN_AUTHENTICATOR_DISABLED,
+    ]);
+    let unsupported = |kind: &TransactionKind, config| {
+        matches!(
+            kind.validity_check(config),
+            Err(UserInputError::Unsupported(_))
+        )
+    };
+
+    assert!(unsupported(&update, &pcool_off));
+    assert!(unsupported(&update, &v2_off));
+    update.validity_check(&v2_on).unwrap();
+    assert!(unsupported(&transaction_deny_rules_update_kind(), &v2_on));
+    assert!(unsupported(
+        &transaction_deny_rules_update_v2_kind(&["no_such_switch"]),
+        &v2_on
+    ));
+    assert_rejected_from_users(update, &v2_on);
+}
+
+/// `kind` wrapped in a user-signed transaction fails the validity check.
+fn assert_rejected_from_users(kind: TransactionKind, config: &ProtocolConfig) {
+    let user_submission =
+        SenderSignedTransaction::new(Transaction::new_system_transaction(kind), vec![]);
+    let context = TxValidityCheckContext { config, epoch: 1 };
+    assert!(matches!(
+        user_submission.validity_check(&context),
+        Err(IotaError::UserInput {
+            error: UserInputError::Unsupported(message)
+        }) if message == "SenderSignedTransaction must not contain system transaction"
+    ));
 }
 
 #[test]

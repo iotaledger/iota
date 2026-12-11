@@ -121,6 +121,7 @@ use iota_types::{
     base_types::{AuthorityName, ConciseableName, EpochId},
     committee::Committee,
     crypto::{AuthoritySignature, IotaAuthoritySignature, KeypairTraits},
+    deny_rule_governance::non_v1_deny_switches,
     digests::ChainIdentifier,
     error::{IotaError, IotaResult, UserInputError},
     executable_transaction::VerifiedExecutableTransaction,
@@ -132,7 +133,7 @@ use iota_types::{
     messages_checkpoint::CheckpointSummaryExt,
     messages_consensus::{
         AuthorityCapabilitiesV1, ConsensusTransaction, ConsensusTransactionKind,
-        SignedAuthorityCapabilitiesV1, TransactionDenyRuleProposal,
+        SignedAuthorityCapabilitiesV1, TransactionDenyRuleProposal, TransactionDenyRuleProposalV2,
     },
     messages_grpc::HandleCapabilityNotificationRequestV1,
     quorum_driver_types::QuorumDriverEffectsQueueResult,
@@ -2049,15 +2050,38 @@ impl IotaNode {
                 // attests its configuration each epoch, so silence means
                 // offline rather than "no rules".
                 if config.enable_pcool_flow() {
-                    let proposed_rules = self.config.transaction_deny_config.to_deny_rule_set();
-                    let recorded = cur_epoch_store.recorded_deny_rule_proposal(&self.state.name);
-                    let transaction = ConsensusTransaction::new_transaction_deny_rule_proposal(
-                        TransactionDenyRuleProposal::new(
-                            self.state.name,
-                            proposed_rules,
-                            recorded.map(|p| p.generation),
-                        ),
-                    );
+                    let deny_config = &self.config.transaction_deny_config;
+                    let last_generation = cur_epoch_store
+                        .recorded_deny_rule_proposal(&self.state.name)
+                        .map(|p| p.generation);
+                    let transaction = if config.transaction_deny_rules_v2() {
+                        ConsensusTransaction::new_transaction_deny_rule_proposal_v2(
+                            TransactionDenyRuleProposalV2::new(
+                                self.state.name,
+                                deny_config.to_deny_rule_set(),
+                                last_generation,
+                            ),
+                        )
+                    } else {
+                        // A first-version proposal has no field for the
+                        // switches added later, so they are left out and
+                        // the rest is still announced.
+                        for switch in non_v1_deny_switches(&deny_config.to_deny_rule_set().switches)
+                        {
+                            warn!(
+                                %switch,
+                                "the deny switch is not supported by the current protocol \
+                                 version, so it is not announced"
+                            );
+                        }
+                        ConsensusTransaction::new_transaction_deny_rule_proposal(
+                            TransactionDenyRuleProposal::new(
+                                self.state.name,
+                                deny_config.to_deny_rule_set_v1(),
+                                last_generation,
+                            ),
+                        )
+                    };
                     info!(
                         tracking_id = ?transaction.get_tracking_id(),
                         "submitting deny rule proposal to consensus"

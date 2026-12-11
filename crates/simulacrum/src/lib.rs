@@ -1083,7 +1083,7 @@ mod tests {
     fn walked_object_state_matches_applied_deltas() {
         use std::collections::BTreeSet;
 
-        use iota_sdk_types::TransactionDenyRulesUpdate;
+        use iota_sdk_types::{TransactionDenyRulesUpdateV2, deny_switches};
         use iota_types::transaction_deny_rules::{
             get_transaction_deny_rules, get_transaction_deny_rules_obj_initial_shared_version,
         };
@@ -1100,23 +1100,25 @@ mod tests {
         let removed_address = Address::new([0xBB; 32]);
         let denied_package = ObjectId::new([0x2B; 32]);
         let update = |round, added_addresses: BTreeSet<Address>, removed_addresses| {
-            VerifiedTransaction::new_transaction_deny_rules_update(TransactionDenyRulesUpdate {
-                epoch: 1,
-                round,
-                added_addresses,
-                removed_addresses,
-                added_objects: BTreeSet::new(),
-                removed_objects: BTreeSet::new(),
-                added_packages: [denied_package].into(),
-                removed_packages: BTreeSet::new(),
-                package_publish_disabled: false,
-                package_upgrade_disabled: false,
-                shared_object_disabled: true,
-                user_transaction_disabled: false,
-                receiving_objects_disabled: false,
-                move_authenticator_disabled: false,
-                deny_rules_obj_initial_shared_version: initial_shared_version,
-            })
+            VerifiedTransaction::new_transaction_deny_rules_update_v2(
+                TransactionDenyRulesUpdateV2 {
+                    epoch: 1,
+                    round,
+                    added_addresses,
+                    removed_addresses,
+                    added_objects: BTreeSet::new(),
+                    removed_objects: BTreeSet::new(),
+                    added_packages: [denied_package].into(),
+                    removed_packages: BTreeSet::new(),
+                    switches: [
+                        deny_switches::SHARED_OBJECT_DISABLED,
+                        deny_switches::CLAIM_ACCOUNT_DISABLED,
+                    ]
+                    .map(String::from)
+                    .into(),
+                    deny_rules_obj_initial_shared_version: initial_shared_version,
+                },
+            )
         };
 
         // Two entries in, then one removed again: the walk crosses re-linked
@@ -1139,8 +1141,15 @@ mod tests {
         assert_eq!(walked.denied_addresses, [denied_address].into());
         assert!(walked.denied_objects.is_empty());
         assert_eq!(walked.denied_packages, [denied_package].into());
-        assert!(walked.shared_object_disabled);
-        assert!(!walked.user_transaction_disabled);
+        assert_eq!(
+            walked.switches,
+            [
+                deny_switches::SHARED_OBJECT_DISABLED,
+                deny_switches::CLAIM_ACCOUNT_DISABLED,
+            ]
+            .map(String::from)
+            .into()
+        );
     }
 
     /// A chunk at the `deny_rule_update_max_entries_per_tx` ceiling executes:
@@ -1150,7 +1159,7 @@ mod tests {
     fn deny_rule_update_executes_at_the_chunk_ceiling() {
         use std::collections::BTreeSet;
 
-        use iota_sdk_types::TransactionDenyRulesUpdate;
+        use iota_sdk_types::TransactionDenyRulesUpdateV2;
         use iota_types::transaction_deny_rules::{
             get_transaction_deny_rules, get_transaction_deny_rules_obj_initial_shared_version,
         };
@@ -1178,23 +1187,20 @@ mod tests {
             })
             .collect();
         let update = |round, added_addresses, removed_addresses| {
-            VerifiedTransaction::new_transaction_deny_rules_update(TransactionDenyRulesUpdate {
-                epoch: 1,
-                round,
-                added_addresses,
-                removed_addresses,
-                added_objects: BTreeSet::new(),
-                removed_objects: BTreeSet::new(),
-                added_packages: BTreeSet::new(),
-                removed_packages: BTreeSet::new(),
-                package_publish_disabled: false,
-                package_upgrade_disabled: false,
-                shared_object_disabled: false,
-                user_transaction_disabled: false,
-                receiving_objects_disabled: false,
-                move_authenticator_disabled: false,
-                deny_rules_obj_initial_shared_version: initial_shared_version,
-            })
+            VerifiedTransaction::new_transaction_deny_rules_update_v2(
+                TransactionDenyRulesUpdateV2 {
+                    epoch: 1,
+                    round,
+                    added_addresses,
+                    removed_addresses,
+                    added_objects: BTreeSet::new(),
+                    removed_objects: BTreeSet::new(),
+                    added_packages: BTreeSet::new(),
+                    removed_packages: BTreeSet::new(),
+                    switches: BTreeSet::new(),
+                    deny_rules_obj_initial_shared_version: initial_shared_version,
+                },
+            )
         };
 
         let (_, error) = sim

@@ -26,7 +26,8 @@ use iota_execution::Executor;
 use iota_protocol_config::ProtocolConfig;
 use iota_sdk_types::{
     Address, Digest, GasPayment, MoveAuthenticator, ObjectId, SenderSignedTransaction,
-    TransactionDigest, TransactionEffects, TransactionKind, Version,
+    TransactionDenyRulesUpdateV2Kind, TransactionDigest, TransactionEffects, TransactionKind,
+    Version,
 };
 use iota_types::{
     account_abstraction::authenticator_function::{
@@ -214,6 +215,15 @@ impl AttestedObjectVersions<'_> {
             TransactionKind::TransactionDenyRulesUpdate(update) => {
                 return SupersededAt::Round(update.round);
             }
+            TransactionKind::TransactionDenyRulesUpdateV2(update) => match update {
+                TransactionDenyRulesUpdateV2Kind::V2(update) => {
+                    return SupersededAt::Round(update.round);
+                }
+                _ => unimplemented!(
+                    "a new TransactionDenyRulesUpdateV2Kind enum variant was added and needs to \
+                     be handled"
+                ),
+            },
             _ if transaction.is_system_tx() => return SupersededAt::Epoch,
             _ => {}
         }

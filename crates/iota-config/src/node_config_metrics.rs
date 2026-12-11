@@ -18,6 +18,8 @@ pub struct NodeConfigMetrics {
     tx_deny_config_num_denied_addresses: IntGauge,
     tx_deny_config_receiving_objects_disabled: IntGauge,
     tx_deny_config_move_authenticator_disabled: IntGauge,
+    tx_deny_config_claim_account_disabled: IntGauge,
+    tx_deny_config_builtin_authenticator_disabled: IntGauge,
 }
 
 impl NodeConfigMetrics {
@@ -86,6 +88,20 @@ impl NodeConfigMetrics {
                 MetricLevel::Warn
             )
             .unwrap(),
+            tx_deny_config_claim_account_disabled: register_int_gauge_with_registry!(
+                "tx_deny_config_claim_account_disabled",
+                "Whether all ClaimAccount transactions are disabled",
+                registry;
+                MetricLevel::Warn
+            )
+            .unwrap(),
+            tx_deny_config_builtin_authenticator_disabled: register_int_gauge_with_registry!(
+                "tx_deny_config_builtin_authenticator_disabled",
+                "Whether transactions through the built-in authenticator are disabled",
+                registry;
+                MetricLevel::Warn
+            )
+            .unwrap(),
         };
         Arc::new(this)
     }
@@ -109,5 +125,12 @@ impl NodeConfigMetrics {
             .set(config.transaction_deny_config.receiving_objects_disabled() as i64);
         self.tx_deny_config_move_authenticator_disabled
             .set(config.transaction_deny_config.move_authenticator_disabled() as i64);
+        self.tx_deny_config_claim_account_disabled
+            .set(config.transaction_deny_config.claim_account_disabled() as i64);
+        self.tx_deny_config_builtin_authenticator_disabled.set(
+            config
+                .transaction_deny_config
+                .builtin_authenticator_disabled() as i64,
+        );
     }
 }

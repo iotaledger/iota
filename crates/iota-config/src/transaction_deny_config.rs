@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use iota_sdk_types::{Address, DenyRuleSet, ObjectId};
+use iota_sdk_types::{Address, DenyRuleSet, DenyRuleSetV2, ObjectId, deny_switches};
 use iota_types::deny_rule_governance::DenyRuleConfig;
 use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
@@ -71,9 +71,21 @@ pub struct TransactionDenyConfig {
     #[serde(default)]
     receiving_objects_disabled: bool,
 
-    /// Whether `MoveAuthenticator` is disabled
+    /// Whether transactions signed with any `MoveAuthenticator` are disabled,
+    /// the built-in one included.
     #[serde(default)]
     move_authenticator_disabled: bool,
+
+    /// Whether `ClaimAccount` transactions are disabled. Addresses already
+    /// claimed keep working.
+    #[serde(default)]
+    claim_account_disabled: bool,
+
+    /// Whether transactions signed through an account that uses the built-in
+    /// authenticator function are disabled. Accounts with a custom
+    /// authenticator keep working.
+    #[serde(default)]
+    builtin_authenticator_disabled: bool,
     // TODO: We could consider add a deny list for types that we want to disable public transfer.
     // TODO: We could also consider disable more types of commands, such as transfer, split and
     // etc.
@@ -119,9 +131,68 @@ impl TransactionDenyConfig {
         self.move_authenticator_disabled
     }
 
-    /// The full-state [`DenyRuleSet`] equivalent of this config, for
+    pub fn claim_account_disabled(&self) -> bool {
+        self.claim_account_disabled
+    }
+
+    pub fn builtin_authenticator_disabled(&self) -> bool {
+        self.builtin_authenticator_disabled
+    }
+
+    /// The full-state [`DenyRuleSetV2`] equivalent of this config, for
     /// announcing it as a deny rule proposal.
-    pub fn to_deny_rule_set(&self) -> DenyRuleSet {
+    pub fn to_deny_rule_set(&self) -> DenyRuleSetV2 {
+        let switches = [
+            (
+                deny_switches::PACKAGE_PUBLISH_DISABLED,
+                self.package_publish_disabled,
+            ),
+            (
+                deny_switches::PACKAGE_UPGRADE_DISABLED,
+                self.package_upgrade_disabled,
+            ),
+            (
+                deny_switches::SHARED_OBJECT_DISABLED,
+                self.shared_object_disabled,
+            ),
+            (
+                deny_switches::USER_TRANSACTION_DISABLED,
+                self.user_transaction_disabled,
+            ),
+            (
+                deny_switches::RECEIVING_OBJECTS_DISABLED,
+                self.receiving_objects_disabled,
+            ),
+            (
+                deny_switches::MOVE_AUTHENTICATOR_DISABLED,
+                self.move_authenticator_disabled,
+            ),
+            (
+                deny_switches::CLAIM_ACCOUNT_DISABLED,
+                self.claim_account_disabled,
+            ),
+            (
+                deny_switches::BUILTIN_AUTHENTICATOR_DISABLED,
+                self.builtin_authenticator_disabled,
+            ),
+        ];
+        DenyRuleSetV2 {
+            denied_addresses: self.address_deny_list.iter().copied().collect(),
+            denied_objects: self.object_deny_list.iter().copied().collect(),
+            denied_packages: self.package_deny_list.iter().copied().collect(),
+            switches: switches
+                .into_iter()
+                .filter(|(_, on)| *on)
+                .map(|(name, _)| name.to_owned())
+                .collect(),
+        }
+    }
+
+    /// The first-version [`DenyRuleSet`] equivalent of this config, for
+    /// announcing it as a deny rule proposal before
+    /// `transaction_deny_rules_v2`. The switches added later have no field
+    /// in it and are left out.
+    pub fn to_deny_rule_set_v1(&self) -> DenyRuleSet {
         DenyRuleSet {
             denied_addresses: self.address_deny_list.iter().copied().collect(),
             denied_objects: self.object_deny_list.iter().copied().collect(),
@@ -194,6 +265,16 @@ impl TransactionDenyConfigBuilder {
         self.config.move_authenticator_disabled = true;
         self
     }
+
+    pub fn disable_claim_account(mut self) -> Self {
+        self.config.claim_account_disabled = true;
+        self
+    }
+
+    pub fn disable_builtin_authenticator(mut self) -> Self {
+        self.config.builtin_authenticator_disabled = true;
+        self
+    }
 }
 
 impl DenyRuleConfig for TransactionDenyConfig {
@@ -244,11 +325,19 @@ impl DenyRuleConfig for TransactionDenyConfig {
     fn move_authenticator_disabled(&self) -> bool {
         self.move_authenticator_disabled
     }
+
+    fn claim_account_disabled(&self) -> bool {
+        self.claim_account_disabled
+    }
+
+    fn builtin_authenticator_disabled(&self) -> bool {
+        self.builtin_authenticator_disabled
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use iota_sdk_types::{Address, DenyRuleSet, ObjectId};
+    use iota_sdk_types::{Address, DenyRuleSet, DenyRuleSetV2, ObjectId};
 
     use super::{DenyRuleConfig, TransactionDenyConfig, TransactionDenyConfigBuilder};
 
@@ -264,6 +353,7 @@ mod tests {
             .disable_user_transaction()
             .disable_shared_object_transaction()
             .disable_move_authenticator()
+            .disable_claim_account()
             .build();
 
         // Exercise the trait via dynamic dispatch, exactly as the deny checks do.
@@ -282,6 +372,8 @@ mod tests {
         assert!(!deny.package_publish_disabled());
         assert!(!deny.package_upgrade_disabled());
         assert!(!deny.receiving_objects_disabled());
+        assert!(deny.claim_account_disabled());
+        assert!(!deny.builtin_authenticator_disabled());
 
         let empty: &dyn DenyRuleConfig = &TransactionDenyConfig::default();
         assert!(!empty.has_denied_addresses());
@@ -304,56 +396,77 @@ mod tests {
         assert_eq!(rules.denied_objects, [obj].into());
         assert_eq!(rules.denied_packages, [pkg].into());
 
-        // One switch per config: a single sample can't distinguish the six
-        // boolean mappings, so pin each switch position separately.
+        // One switch per config, so each setter is pinned to its name.
         type Setter = fn(TransactionDenyConfigBuilder) -> TransactionDenyConfigBuilder;
-        type Getter = fn(&DenyRuleSet) -> bool;
-        let switches: [(&str, Setter, Getter); 6] = [
+        let switches: [(&str, Setter); 8] = [
             (
                 "package_publish_disabled",
                 TransactionDenyConfigBuilder::disable_package_publish,
-                |r| r.package_publish_disabled,
             ),
             (
                 "package_upgrade_disabled",
                 TransactionDenyConfigBuilder::disable_package_upgrade,
-                |r| r.package_upgrade_disabled,
             ),
             (
                 "shared_object_disabled",
                 TransactionDenyConfigBuilder::disable_shared_object_transaction,
-                |r| r.shared_object_disabled,
             ),
             (
                 "user_transaction_disabled",
                 TransactionDenyConfigBuilder::disable_user_transaction,
-                |r| r.user_transaction_disabled,
             ),
             (
                 "receiving_objects_disabled",
                 TransactionDenyConfigBuilder::disable_receiving_objects,
-                |r| r.receiving_objects_disabled,
             ),
             (
                 "move_authenticator_disabled",
                 TransactionDenyConfigBuilder::disable_move_authenticator,
-                |r| r.move_authenticator_disabled,
+            ),
+            (
+                "claim_account_disabled",
+                TransactionDenyConfigBuilder::disable_claim_account,
+            ),
+            (
+                "builtin_authenticator_disabled",
+                TransactionDenyConfigBuilder::disable_builtin_authenticator,
             ),
         ];
-        for (hot, (hot_name, set, _)) in switches.iter().enumerate() {
+        for (name, set) in switches {
             let rules = set(TransactionDenyConfigBuilder::new())
                 .build()
                 .to_deny_rule_set();
-            for (i, (name, _, get)) in switches.iter().enumerate() {
-                assert_eq!(get(&rules), i == hot, "set {hot_name}, checked {name}");
-            }
+            assert_eq!(rules.switches, [name.to_owned()].into(), "set {name}");
         }
 
         // An empty config produces the default (nothing denied) set — the node
         // uses this to decide whether to submit a proposal at all.
         assert_eq!(
             TransactionDenyConfig::default().to_deny_rule_set(),
-            DenyRuleSet::default()
+            DenyRuleSetV2::default()
+        );
+    }
+
+    /// The first-version set holds the same lists and first-version switches
+    /// as the full set, and leaves out the switches added later.
+    #[test]
+    fn to_deny_rule_set_v1_leaves_out_later_switches() {
+        let addr = Address::new([1u8; 32]);
+        let config = TransactionDenyConfigBuilder::new()
+            .add_denied_address(addr)
+            .disable_package_upgrade()
+            .disable_move_authenticator()
+            .disable_claim_account()
+            .disable_builtin_authenticator()
+            .build();
+        assert_eq!(
+            config.to_deny_rule_set_v1(),
+            DenyRuleSet {
+                denied_addresses: [addr].into(),
+                package_upgrade_disabled: true,
+                move_authenticator_disabled: true,
+                ..Default::default()
+            }
         );
     }
 }

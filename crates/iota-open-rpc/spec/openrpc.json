@@ -1288,15 +1288,15 @@
           "params": [
             {
               "name": "version",
-              "value": 42
+              "value": 43
             }
           ],
           "result": {
             "name": "Result",
             "value": {
               "minSupportedProtocolVersion": "1",
-              "maxSupportedProtocolVersion": "42",
-              "protocolVersion": "42",
+              "maxSupportedProtocolVersion": "43",
+              "protocolVersion": "43",
               "featureFlags": {
                 "accept_passkey_in_multisig": true,
                 "additional_borrow_checks": true,
@@ -1383,6 +1383,7 @@
                 "select_committee_supporting_next_epoch_version": true,
                 "separate_gas_price_feedback_mechanism_for_randomness": true,
                 "track_non_committee_eligible_validators": true,
+                "transaction_deny_rules_v2": true,
                 "type_layout_cache_v2": true,
                 "uncompressed_g1_group_elements": true,
                 "validate_identifier_inputs": true,
@@ -12101,6 +12102,78 @@
                 "enum": [
                   "ClaimAccount"
                 ]
+              }
+            }
+          },
+          {
+            "description": "A transaction which applies an add/remove delta to the on-chain transaction deny rules and names the switches that are on",
+            "type": "object",
+            "required": [
+              "added_addresses",
+              "added_objects",
+              "added_packages",
+              "epoch",
+              "kind",
+              "removed_addresses",
+              "removed_objects",
+              "removed_packages",
+              "round",
+              "switches"
+            ],
+            "properties": {
+              "added_addresses": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Address"
+                }
+              },
+              "added_objects": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ObjectID"
+                }
+              },
+              "added_packages": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ObjectID"
+                }
+              },
+              "epoch": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "TransactionDenyRulesUpdateV2"
+                ]
+              },
+              "removed_addresses": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Address"
+                }
+              },
+              "removed_objects": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ObjectID"
+                }
+              },
+              "removed_packages": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ObjectID"
+                }
+              },
+              "round": {
+                "type": "string"
+              },
+              "switches": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             }
           }

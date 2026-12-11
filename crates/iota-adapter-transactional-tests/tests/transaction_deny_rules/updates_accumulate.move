@@ -1,7 +1,7 @@
 // Copyright (c) 2026 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-// TransactionDenyRulesUpdate transactions apply add/remove deltas that
+// Deny rules update transactions apply add/remove deltas that
 // accumulate in the TransactionDenyRules object across updates.
 
 // Entries created in the same update with the same type are numbered in object

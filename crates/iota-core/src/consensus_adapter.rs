@@ -961,6 +961,7 @@ impl ConsensusAdapter {
                     | ConsensusTransactionKind::RandomnessDkgConfirmation(_, _)
                     | ConsensusTransactionKind::OverloadNotificationV1(_, _, _)
                     | ConsensusTransactionKind::TransactionDenyRuleProposal(_)
+                    | ConsensusTransactionKind::TransactionDenyRuleProposalV2(_)
             ) {
             let transaction_keys = transaction_keys.clone();
             Some(CancelOnDrop(spawn_monitored_task!(async {
@@ -1468,6 +1469,7 @@ pub(crate) fn is_high_priority(transaction: &ConsensusTransaction) -> bool {
             | ConsensusTransactionKind::MisbehaviorReport(_)
             | ConsensusTransactionKind::OverloadNotificationV1(..)
             | ConsensusTransactionKind::TransactionDenyRuleProposal(_)
+            | ConsensusTransactionKind::TransactionDenyRuleProposalV2(_)
     )
 }
 

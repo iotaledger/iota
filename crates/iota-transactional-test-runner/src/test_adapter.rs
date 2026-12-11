@@ -34,9 +34,9 @@ use iota_sdk_types::{
     Address, Argument, CheckpointContents, CheckpointContentsDigest, CheckpointDigest, Command,
     ConsensusCommitDigest, Event, ExecutionStatus, GasCostSummary, GasPayment, Identifier,
     MoveAuthenticatorV1, MovePackage, ObjectData, ObjectId, ObjectReference,
-    ProgrammableTransaction, RandomnessRound, Transaction, TransactionDenyRulesUpdate,
+    ProgrammableTransaction, RandomnessRound, Transaction, TransactionDenyRulesUpdateV2,
     TransactionDigest, TransactionEffects, TransactionEvents, TransactionExpiration,
-    TransactionKind, TransactionV1, TypeTag, UserSignature, Version,
+    TransactionKind, TransactionV1, TypeTag, UserSignature, Version, deny_switches,
 };
 use iota_storage::{
     key_value_store::TransactionKeyValueStore, key_value_store_metrics::KeyValueStoreMetrics,
@@ -47,6 +47,7 @@ use iota_types::{
     base_types::{IOTA_ADDRESS_LENGTH, VersionNumber},
     committee::EpochId,
     crypto::{AccountPrivateKey, get_authority_key_pair, get_key_pair_from_rng},
+    deny_rule_governance::transaction_deny_rules_update_to_v1,
     effects::TransactionEffectsAPI,
     iota_sdk_types_conversions::type_tag_core_to_sdk,
     messages_checkpoint::{CheckpointSequenceNumber, VerifiedCheckpoint},
@@ -178,6 +179,10 @@ pub struct IotaTestAdapter {
     /// `package_metadata_with_dynamic_module_metadata` feature flag: when set,
     /// published modules receive V2 (dynamic) runtime metadata, otherwise V1.
     dynamic_module_metadata: bool,
+    /// Mirror of the active protocol config's `transaction_deny_rules_v2`
+    /// feature flag: when set, `update-deny-rules` sends a
+    /// `TransactionDenyRulesUpdateV2`, otherwise a `TransactionDenyRulesUpdate`.
+    transaction_deny_rules_v2: bool,
     pub(crate) staged_modules: BTreeMap<Symbol, StagedPackage>,
     is_simulator: bool,
     /// If `is_simulator` is true, the executor will be a `Simulacrum`, and this
@@ -453,6 +458,7 @@ impl MoveTestAdapter<'_> for IotaTestAdapter {
             gas_price: default_gas_price.unwrap_or(DEFAULT_GAS_PRICE),
             dynamic_module_metadata: protocol_config
                 .package_metadata_with_dynamic_module_metadata(),
+            transaction_deny_rules_v2: protocol_config.transaction_deny_rules_v2(),
             staged_modules: BTreeMap::new(),
         };
 
@@ -852,25 +858,63 @@ impl MoveTestAdapter<'_> for IotaTestAdapter {
                     .into_opt_shared()
                     .ok_or_else(|| anyhow!("TransactionDenyRules object must be shared"))?;
 
-                let tx = VerifiedTransaction::new_transaction_deny_rules_update(
-                    TransactionDenyRulesUpdate {
-                        epoch,
-                        round: cmd.round.unwrap_or_default(),
-                        added_addresses: parse_entries(cmd.added_addresses)?,
-                        removed_addresses: parse_entries(cmd.removed_addresses)?,
-                        added_objects: parse_entries(cmd.added_objects)?,
-                        removed_objects: parse_entries(cmd.removed_objects)?,
-                        added_packages: parse_entries(cmd.added_packages)?,
-                        removed_packages: parse_entries(cmd.removed_packages)?,
-                        package_publish_disabled: cmd.package_publish_disabled,
-                        package_upgrade_disabled: cmd.package_upgrade_disabled,
-                        shared_object_disabled: cmd.shared_object_disabled,
-                        user_transaction_disabled: cmd.user_transaction_disabled,
-                        receiving_objects_disabled: cmd.receiving_objects_disabled,
-                        move_authenticator_disabled: cmd.move_authenticator_disabled,
-                        deny_rules_obj_initial_shared_version,
-                    },
-                );
+                let switches = [
+                    (
+                        deny_switches::PACKAGE_PUBLISH_DISABLED,
+                        cmd.package_publish_disabled,
+                    ),
+                    (
+                        deny_switches::PACKAGE_UPGRADE_DISABLED,
+                        cmd.package_upgrade_disabled,
+                    ),
+                    (
+                        deny_switches::SHARED_OBJECT_DISABLED,
+                        cmd.shared_object_disabled,
+                    ),
+                    (
+                        deny_switches::USER_TRANSACTION_DISABLED,
+                        cmd.user_transaction_disabled,
+                    ),
+                    (
+                        deny_switches::RECEIVING_OBJECTS_DISABLED,
+                        cmd.receiving_objects_disabled,
+                    ),
+                    (
+                        deny_switches::MOVE_AUTHENTICATOR_DISABLED,
+                        cmd.move_authenticator_disabled,
+                    ),
+                    (
+                        deny_switches::CLAIM_ACCOUNT_DISABLED,
+                        cmd.claim_account_disabled,
+                    ),
+                    (
+                        deny_switches::BUILTIN_AUTHENTICATOR_DISABLED,
+                        cmd.builtin_authenticator_disabled,
+                    ),
+                ]
+                .into_iter()
+                .filter(|(_, on)| *on)
+                .map(|(name, _)| name.to_string())
+                .collect();
+                let update = TransactionDenyRulesUpdateV2 {
+                    epoch,
+                    round: cmd.round.unwrap_or_default(),
+                    added_addresses: parse_entries(cmd.added_addresses)?,
+                    removed_addresses: parse_entries(cmd.removed_addresses)?,
+                    added_objects: parse_entries(cmd.added_objects)?,
+                    removed_objects: parse_entries(cmd.removed_objects)?,
+                    added_packages: parse_entries(cmd.added_packages)?,
+                    removed_packages: parse_entries(cmd.removed_packages)?,
+                    switches,
+                    deny_rules_obj_initial_shared_version,
+                };
+                let tx = if self.transaction_deny_rules_v2 {
+                    VerifiedTransaction::new_transaction_deny_rules_update_v2(update)
+                } else {
+                    VerifiedTransaction::new_transaction_deny_rules_update(
+                        transaction_deny_rules_update_to_v1(update)?,
+                    )
+                };
 
                 let summary = self.execute_txn(tx.into()).await?;
                 Ok(self.object_summary_output(&summary, /* summarize */ false))

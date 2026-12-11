@@ -37,10 +37,11 @@ use iota_sdk_move_types::iota_framework::{
     object::UID,
 };
 use iota_sdk_types::{
-    Address, Argument, Command, DenyRuleSet, ExecutionStatus, GasCostSummary, Identifier,
-    MoveAuthenticator, MoveAuthenticatorV1, MoveStruct, ObjectDigest, ObjectId, ObjectReference,
-    OwnedObjectReference, Owner, ProgrammableTransaction, SharedObjectReference, StructTag,
-    Transaction, TransactionDigest, TransactionEffects, TypeTag, UserSignature, Version,
+    Address, Argument, Command, DenyRuleSet, DenyRuleSetV2, ExecutionStatus, GasCostSummary,
+    Identifier, MoveAuthenticator, MoveAuthenticatorV1, MoveStruct, ObjectDigest, ObjectId,
+    ObjectReference, OwnedObjectReference, Owner, ProgrammableTransaction, SharedObjectReference,
+    StructTag, Transaction, TransactionDigest, TransactionEffects, TypeTag, UserSignature, Version,
+    deny_switches,
 };
 use iota_test_transaction_builder::TestTransactionBuilder;
 use iota_transaction_checks::VerifierLimitsSource;
@@ -56,6 +57,7 @@ use iota_types::{
     base_types::{EpochId, random_object_ref},
     crypto::{AccountPrivateKey, get_key_pair},
     deny_list_v1::{check_address_denied_by_config, get_per_type_coin_deny_list_v1},
+    deny_rule_governance::DenyRuleConfig,
     dynamic_field::{DynamicFieldInfo, get_dynamic_field_object_from_store},
     effects::{TestEffectsBuilder, TransactionEffectsAPI},
     error::{ExecutionErrorKind, IotaError, IotaResult, UserInputError},
@@ -2910,15 +2912,15 @@ async fn attested_tx_with_underfunded_gas_is_dropped() {
 /// higher `generation` supersedes a previously activated set.
 fn activate_deny_rules(
     epoch_store: &Arc<crate::authority::authority_per_epoch_store::AuthorityPerEpochStore>,
-    rules: iota_sdk_types::DenyRuleSet,
+    rules: impl Into<iota_sdk_types::DenyRuleSetV2>,
     generation: u64,
 ) {
     let mut output = ConsensusCommitOutput::new(0, 0);
     output.record_deny_rule_proposal(
-        iota_types::messages_consensus::TransactionDenyRuleProposal {
+        iota_types::messages_consensus::TransactionDenyRuleProposalV2 {
             authority: epoch_store.name,
             generation,
-            proposed_rules: rules,
+            proposed_rules: rules.into(),
         },
     );
     output.set_default_commit_stats_for_testing();
@@ -3073,7 +3075,7 @@ async fn post_consensus_validation_applies_relaxed_rules() {
     assert!(locks.is_empty());
 
     // Withdraw the rules with a newer-generation empty proposal.
-    activate_deny_rules(&epoch_store, Default::default(), 2);
+    activate_deny_rules(&epoch_store, iota_sdk_types::DenyRuleSetV2::default(), 2);
 
     // The dropped transaction did not execute, so the same object refs are
     // still current for a fresh transaction (distinct digest via a new
@@ -3845,7 +3847,7 @@ impl HandlerObjectStateSetup {
         &self,
         index: CommitIndex,
         tx: &VerifiedTransaction,
-        deny_rules: &DenyRuleSet,
+        deny_rules: &dyn DenyRuleConfig,
     ) -> IotaResult<ValidationAtCommit> {
         self.authority
             .handle_transaction_validation_checks_at_commit(
@@ -7332,15 +7334,29 @@ fn authenticator_function_ref_field(
     package: ObjectId,
     version: Version,
 ) -> Object {
-    let field_id = derive_authenticator_function_ref_v1_dynamic_field_id(account_id).unwrap();
-    let field = Field {
-        id: UID::from(field_id),
-        name: AuthenticatorFunctionRefV1Key::default(),
-        value: AuthenticatorFunctionRefV1 {
+    authenticator_function_ref_field_naming(
+        account_id,
+        AuthenticatorFunctionRefV1 {
             package,
             module: "object_basics".to_string(),
             function: "authenticate".to_string(),
         },
+        version,
+    )
+}
+
+/// The dynamic field of the account `account_id`, at `version`, naming
+/// `function_ref` as the account's authenticate function.
+fn authenticator_function_ref_field_naming(
+    account_id: ObjectId,
+    function_ref: AuthenticatorFunctionRefV1,
+    version: Version,
+) -> Object {
+    let field_id = derive_authenticator_function_ref_v1_dynamic_field_id(account_id).unwrap();
+    let field = Field {
+        id: UID::from(field_id),
+        name: AuthenticatorFunctionRefV1Key::default(),
+        value: function_ref,
     };
     let field_type = DynamicFieldInfo::dynamic_field_type(
         StructTag::new_authenticator_function_ref_v1_key().into(),
@@ -7461,6 +7477,78 @@ async fn validation_at_commit_checks_the_authenticator_package_against_the_deny_
     }
 
     assert_kept(s.validate_at_commit_under(12, &tx, &deny_package(ObjectId::random())));
+}
+
+/// With `builtin_authenticator_disabled` on, validation at the commit denies a
+/// transaction from an account whose authenticate function, as of the
+/// horizon, is the built-in one, with the error admission gives. An account
+/// with another function, and the same account without the switch, are kept.
+#[tokio::test]
+async fn validation_at_commit_denies_the_builtin_authenticator_while_it_is_disabled() {
+    use iota_types::account_abstraction::builtin_authenticator_functions::builtin_authenticator_function_ref_v1;
+
+    let (sponsor, sponsor_key): (Address, AccountPrivateKey) = get_key_pair();
+    let gas_id = ObjectId::random();
+    let builtin_account = ObjectId::random();
+    let other_account = ObjectId::random();
+    let s = setup_handler_object_state(
+        vec![
+            Object::with_id_owner_for_testing(gas_id, sponsor),
+            shared_object_with_id(builtin_account),
+            shared_object_with_id(other_account),
+        ],
+        true,
+    )
+    .await;
+    s.authority
+        .insert_genesis_object(authenticator_function_ref_field_naming(
+            builtin_account,
+            builtin_authenticator_function_ref_v1(),
+            Version::OBJECT_START,
+        ));
+    s.authority
+        .insert_genesis_object(authenticator_function_ref_field(
+            other_account,
+            s.package_id,
+            Version::OBJECT_START,
+        ));
+    let transfer_by = |account_id| {
+        s.build_account_authenticated_transfer(
+            account_authenticator(account_id),
+            &gas_id,
+            sponsor,
+            &sponsor_key,
+        )
+    };
+    let by_builtin = transfer_by(builtin_account);
+    let by_other = transfer_by(other_account);
+    let mut disabled = DenyRuleSetV2::default();
+    disabled
+        .switches
+        .insert(deny_switches::BUILTIN_AUTHENTICATOR_DISABLED.to_owned());
+
+    let denial =
+        authenticator_package_denial(&s.validate_at_commit_under(12, &by_builtin, &disabled));
+    assert_eq!(
+        denial,
+        UserInputError::TransactionDenied {
+            error: "The built-in Move authenticator is temporarily disabled".to_string(),
+        }
+        .into()
+    );
+    let at_admission = s
+        .authority
+        .handle_transaction_validation_checks(&by_builtin, &s.epoch_store, &disabled)
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(
+        denial, at_admission,
+        "admission and the commit must deny with the same error"
+    );
+
+    assert_kept(s.validate_at_commit_under(12, &by_other, &disabled));
+    assert_kept(s.validate_at_commit_under(12, &by_builtin, &DenyRuleSetV2::default()));
 }
 
 /// A package that post-consensus validation does not see at the commit cannot
@@ -8708,7 +8796,7 @@ async fn deferred_transaction_is_kept_without_being_validated_again() {
         }
     }
 
-    activate_deny_rules(&s.epoch_store, Default::default(), 2);
+    activate_deny_rules(&s.epoch_store, iota_sdk_types::DenyRuleSetV2::default(), 2);
     let kept_effects = s.execute(kept);
     let deferred_effects = s.execute(deferred);
     s.complete_commit(1, &[&kept_effects]);
@@ -14167,6 +14255,56 @@ async fn claim_is_dropped_once_the_account_row_is_at_the_horizon() {
         result.dropped,
         vec![(*second.digest(), already_explicit(sender))]
     );
+}
+
+/// While the active deny rules turn `claim_account_disabled` on, a claim is
+/// dropped at the commit with the error admission gives. Once a newer
+/// proposal withdraws the switch, a claim of the same address is kept.
+#[tokio::test]
+async fn claim_is_dropped_while_claim_account_is_disabled() {
+    let (sender, key): (Address, AccountPrivateKey) = get_key_pair();
+    let gas = [ObjectId::random(), ObjectId::random()];
+    let s = setup_handler_object_state(
+        gas.iter()
+            .map(|id| Object::with_id_owner_for_testing(*id, sender))
+            .collect(),
+        true,
+    )
+    .await;
+    let mut rules = DenyRuleSetV2::default();
+    rules
+        .switches
+        .insert(deny_switches::CLAIM_ACCOUNT_DISABLED.to_owned());
+    activate_deny_rules(&s.epoch_store, rules, 1);
+
+    let denied = s.build_claim(sender, &key, &gas[0]);
+    let result = s.validate_at(1, std::slice::from_ref(&denied)).await;
+    assert!(result.kept.is_empty());
+    let denial: IotaError = UserInputError::TransactionDenied {
+        error: "ClaimAccount is temporarily disabled".to_string(),
+    }
+    .into();
+    assert_eq!(result.dropped, vec![(*denied.digest(), denial.clone())]);
+    let at_admission = s
+        .authority
+        .handle_transaction_validation_checks(
+            &denied,
+            &s.epoch_store,
+            &*s.epoch_store.get_active_transaction_deny_rules(),
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(
+        denial, at_admission,
+        "admission and the commit must deny with the same error"
+    );
+
+    activate_deny_rules(&s.epoch_store, DenyRuleSetV2::default(), 2);
+    let kept = s.build_claim(sender, &key, &gas[1]);
+    let result = s.validate_at(2, std::slice::from_ref(&kept)).await;
+    assert_eq!(result.kept, vec![*kept.digest()]);
+    assert!(result.dropped.is_empty(), "{:?}", result.dropped);
 }
 
 /// An address the latest state holds no field for is answered without

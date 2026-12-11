@@ -942,6 +942,37 @@ TransactionDenyRulesUpdate:
     - receiving_objects_disabled: BOOL
     - move_authenticator_disabled: BOOL
     - deny_rules_obj_initial_shared_version: U64
+TransactionDenyRulesUpdateV2:
+  STRUCT:
+    - epoch: U64
+    - round: U64
+    - added_addresses:
+        SEQ:
+          TYPENAME: Address
+    - removed_addresses:
+        SEQ:
+          TYPENAME: Address
+    - added_objects:
+        SEQ:
+          TYPENAME: ObjectId
+    - removed_objects:
+        SEQ:
+          TYPENAME: ObjectId
+    - added_packages:
+        SEQ:
+          TYPENAME: ObjectId
+    - removed_packages:
+        SEQ:
+          TYPENAME: ObjectId
+    - switches:
+        SEQ: STR
+    - deny_rules_obj_initial_shared_version: U64
+TransactionDenyRulesUpdateV2Kind:
+  ENUM:
+    0:
+      V2:
+        NEWTYPE:
+          TYPENAME: TransactionDenyRulesUpdateV2
 TransactionDigest:
   NEWTYPESTRUCT:
     TYPENAME: Digest
@@ -1028,6 +1059,10 @@ TransactionKind:
       ClaimAccount:
         NEWTYPE:
           TYPENAME: ClaimAccountTransaction
+    8:
+      TransactionDenyRulesUpdateV2:
+        NEWTYPE:
+          TYPENAME: TransactionDenyRulesUpdateV2Kind
 TransactionV1:
   STRUCT:
     - kind:

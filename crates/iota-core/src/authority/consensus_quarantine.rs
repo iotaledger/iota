@@ -15,7 +15,9 @@ use iota_types::{
     base_types::AuthorityName,
     error::IotaResult,
     messages_checkpoint::{CheckpointContentsExt, CheckpointSequenceNumber},
-    messages_consensus::{TransactionDenyRuleProposal, VersionedDkgConfirmation},
+    messages_consensus::{
+        TransactionDenyRuleProposal, TransactionDenyRuleProposalV2, VersionedDkgConfirmation,
+    },
     transaction::SenderSignedTransactionAPI,
 };
 use moka::{policy::EvictionPolicy, sync::SegmentedCache as MokaCache};
@@ -116,14 +118,16 @@ pub(crate) struct ConsensusCommitOutput {
     overload_notifications: BTreeMap<AuthorityName, u8>,
 
     // Newest deny rule proposal from each authority received during this
-    // commit. Flushed to `deny_rule_proposals` atomically with
+    // commit. Flushed to `deny_rule_proposals_v2`, or `deny_rule_proposals`
+    // without `transaction_deny_rules_v2`, atomically with
     // `last_consensus_stats`.
-    deny_rule_proposals: BTreeMap<AuthorityName, TransactionDenyRuleProposal>,
+    deny_rule_proposals: BTreeMap<AuthorityName, TransactionDenyRuleProposalV2>,
 
     // The mirror state reached by this commit's injected updates, when it
-    // injected any. Written to `deny_rule_mirror` atomically with
+    // injected any. Written to `deny_rule_mirror_v2`, or `deny_rule_mirror`
+    // without `transaction_deny_rules_v2`, atomically with
     // `last_consensus_stats`.
-    deny_rule_mirror: Option<DenyRuleSet>,
+    deny_rule_mirror: Option<DenyRuleSetV2>,
 }
 
 impl ConsensusCommitOutput {
@@ -296,7 +300,7 @@ impl ConsensusCommitOutput {
     }
 
     /// Records `proposal`, keeping the newest generation per authority.
-    pub fn record_deny_rule_proposal(&mut self, proposal: TransactionDenyRuleProposal) {
+    pub fn record_deny_rule_proposal(&mut self, proposal: TransactionDenyRuleProposalV2) {
         if self
             .deny_rule_proposals
             .get(&proposal.authority)
@@ -310,12 +314,12 @@ impl ConsensusCommitOutput {
     /// The deny rule proposals recorded during this commit so far.
     pub(super) fn deny_rule_proposals(
         &self,
-    ) -> &BTreeMap<AuthorityName, TransactionDenyRuleProposal> {
+    ) -> &BTreeMap<AuthorityName, TransactionDenyRuleProposalV2> {
         &self.deny_rule_proposals
     }
 
     /// Records the mirror state reached by this commit's injected updates.
-    pub fn record_deny_rule_mirror(&mut self, rules: DenyRuleSet) {
+    pub fn record_deny_rule_mirror(&mut self, rules: DenyRuleSetV2) {
         self.deny_rule_mirror = Some(rules);
     }
 
@@ -499,9 +503,33 @@ impl ConsensusCommitOutput {
             self.overload_notifications,
         )?;
 
-        batch.insert_batch(&tables.deny_rule_proposals, self.deny_rule_proposals)?;
-        if let Some(mirror) = self.deny_rule_mirror {
-            batch.insert_batch(&tables.deny_rule_mirror, [((), mirror)])?;
+        if epoch_store.protocol_config().transaction_deny_rules_v2() {
+            batch.insert_batch(&tables.deny_rule_proposals_v2, self.deny_rule_proposals)?;
+            if let Some(mirror) = self.deny_rule_mirror {
+                batch.insert_batch(&tables.deny_rule_mirror_v2, [((), mirror)])?;
+            }
+        } else {
+            // Without the flag only first-version proposals are recorded, so
+            // each converts back; the tables keep the layout an earlier
+            // binary reads after a restart within the epoch.
+            batch.insert_batch(
+                &tables.deny_rule_proposals,
+                self.deny_rule_proposals
+                    .into_iter()
+                    .map(|(authority, proposal)| {
+                        (
+                            authority,
+                            TransactionDenyRuleProposal {
+                                authority: proposal.authority,
+                                generation: proposal.generation,
+                                proposed_rules: deny_rule_set_v1(proposal.proposed_rules),
+                            },
+                        )
+                    }),
+            )?;
+            if let Some(mirror) = self.deny_rule_mirror {
+                batch.insert_batch(&tables.deny_rule_mirror, [((), deny_rule_set_v1(mirror))])?;
+            }
         }
 
         Ok(())
@@ -699,7 +727,7 @@ pub(crate) struct ConsensusOutputQuarantine {
     // like `cached_overload_notifications`: seeded at construction, advanced
     // as commits are flushed, overlaid with queued commits by
     // `current_deny_rule_proposals`.
-    cached_deny_rule_proposals: BTreeMap<AuthorityName, TransactionDenyRuleProposal>,
+    cached_deny_rule_proposals: BTreeMap<AuthorityName, TransactionDenyRuleProposalV2>,
 
     metrics: Arc<EpochMetrics>,
 }
@@ -708,7 +736,7 @@ impl ConsensusOutputQuarantine {
     pub(super) fn new(
         highest_executed_checkpoint: CheckpointSequenceNumber,
         cached_overload_notifications: HashMap<AuthorityName, u8>,
-        cached_deny_rule_proposals: BTreeMap<AuthorityName, TransactionDenyRuleProposal>,
+        cached_deny_rule_proposals: BTreeMap<AuthorityName, TransactionDenyRuleProposalV2>,
         authority_metrics: Arc<EpochMetrics>,
     ) -> Self {
         Self {
@@ -1198,7 +1226,7 @@ impl ConsensusOutputQuarantine {
     /// (processed-but-not-yet-flushed) commit's proposals layered on top.
     pub(super) fn current_deny_rule_proposals(
         &self,
-    ) -> BTreeMap<AuthorityName, TransactionDenyRuleProposal> {
+    ) -> BTreeMap<AuthorityName, TransactionDenyRuleProposalV2> {
         let mut proposals = self.cached_deny_rule_proposals.clone();
         for output in &self.output_queue {
             for (authority, proposal) in &output.deny_rule_proposals {
@@ -1223,7 +1251,7 @@ impl ConsensusOutputQuarantine {
     #[cfg(test)]
     pub(super) fn apply_cached_deny_rule_proposal_for_test(
         &mut self,
-        proposal: TransactionDenyRuleProposal,
+        proposal: TransactionDenyRuleProposalV2,
     ) {
         self.cached_deny_rule_proposals
             .insert(proposal.authority, proposal);

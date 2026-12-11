@@ -142,6 +142,7 @@ impl ConsensusClient for LazyStarfishClient {
                     | ConsensusTransactionKind::RandomnessDkgConfirmation(_, _)
                     | ConsensusTransactionKind::OverloadNotificationV1(_, _, _)
                     | ConsensusTransactionKind::TransactionDenyRuleProposal(_)
+                    | ConsensusTransactionKind::TransactionDenyRuleProposalV2(_)
             )
         {
             let transaction_key = SequencedConsensusTransactionKey::External(transactions[0].key());

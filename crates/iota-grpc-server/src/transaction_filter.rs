@@ -49,6 +49,11 @@ impl From<&iota_sdk_types::TransactionKind> for TransactionKind {
                 TransactionKind::System
             }
             iota_sdk_types::TransactionKind::ClaimAccount(_) => TransactionKind::ClaimAccount,
+            // The filter proto has no dedicated value for this kind yet; the
+            // `System` filter still matches it.
+            iota_sdk_types::TransactionKind::TransactionDenyRulesUpdateV2(_) => {
+                TransactionKind::System
+            }
             _ => unimplemented!(
                 "a new TransactionKind enum variant was added and needs to be handled"
             ),

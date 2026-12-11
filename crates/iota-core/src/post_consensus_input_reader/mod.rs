@@ -358,8 +358,9 @@ pub enum ValidationAtCommit {
     Drop(InputObjectKind, DropReason),
     Missing(InputObjectKind, MissingReason),
     /// The deny rules deny the package holding an account's authenticate
-    /// function, named by the account's authenticator function field as of
-    /// the horizon. The accounts are the transaction's signers, so every copy
-    /// of the transaction is denied alike.
+    /// function, or the built-in authenticator function itself, named by the
+    /// account's authenticator function field as of the horizon. The accounts
+    /// are the transaction's signers, so every copy of the transaction is
+    /// denied alike.
     AuthenticatorPackageDenied(IotaError),
 }

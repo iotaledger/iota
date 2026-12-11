@@ -4234,16 +4234,31 @@ TransactionDenyRules
 TransactionDenyRulesInnerV1
 	public struct
 	0x2::transaction_deny_rules
+TransactionDenyRulesInnerV2
+	public struct
+	0x2::transaction_deny_rules
 TransactionDenyRulesUpdated
+	public struct
+	0x2::transaction_deny_rules
+TransactionDenyRulesUpdatedV2
 	public struct
 	0x2::transaction_deny_rules
 create
 	fun
 	0x2::transaction_deny_rules
+update
+	fun
+	0x2::transaction_deny_rules
+update_v2
+	fun
+	0x2::transaction_deny_rules
 load_inner_mut
 	fun
 	0x2::transaction_deny_rules
-update
+set_v1_switches
+	fun
+	0x2::transaction_deny_rules
+set_switch
 	fun
 	0x2::transaction_deny_rules
 apply_delta

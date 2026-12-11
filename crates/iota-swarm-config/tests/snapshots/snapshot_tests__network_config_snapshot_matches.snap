@@ -54,6 +54,8 @@ validator_configs:
       user-transaction-disabled: false
       receiving-objects-disabled: false
       move-authenticator-disabled: false
+      claim-account-disabled: false
+      builtin-authenticator-disabled: false
     certificate-deny-config: {}
     state-debug-dump-config: {}
     checkpoint-archive-config: ~
@@ -148,6 +150,8 @@ validator_configs:
       user-transaction-disabled: false
       receiving-objects-disabled: false
       move-authenticator-disabled: false
+      claim-account-disabled: false
+      builtin-authenticator-disabled: false
     certificate-deny-config: {}
     state-debug-dump-config: {}
     checkpoint-archive-config: ~
@@ -242,6 +246,8 @@ validator_configs:
       user-transaction-disabled: false
       receiving-objects-disabled: false
       move-authenticator-disabled: false
+      claim-account-disabled: false
+      builtin-authenticator-disabled: false
     certificate-deny-config: {}
     state-debug-dump-config: {}
     checkpoint-archive-config: ~
@@ -336,6 +342,8 @@ validator_configs:
       user-transaction-disabled: false
       receiving-objects-disabled: false
       move-authenticator-disabled: false
+      claim-account-disabled: false
+      builtin-authenticator-disabled: false
     certificate-deny-config: {}
     state-debug-dump-config: {}
     checkpoint-archive-config: ~
@@ -430,6 +438,8 @@ validator_configs:
       user-transaction-disabled: false
       receiving-objects-disabled: false
       move-authenticator-disabled: false
+      claim-account-disabled: false
+      builtin-authenticator-disabled: false
     certificate-deny-config: {}
     state-debug-dump-config: {}
     checkpoint-archive-config: ~
@@ -524,6 +534,8 @@ validator_configs:
       user-transaction-disabled: false
       receiving-objects-disabled: false
       move-authenticator-disabled: false
+      claim-account-disabled: false
+      builtin-authenticator-disabled: false
     certificate-deny-config: {}
     state-debug-dump-config: {}
     checkpoint-archive-config: ~
@@ -618,6 +630,8 @@ validator_configs:
       user-transaction-disabled: false
       receiving-objects-disabled: false
       move-authenticator-disabled: false
+      claim-account-disabled: false
+      builtin-authenticator-disabled: false
     certificate-deny-config: {}
     state-debug-dump-config: {}
     checkpoint-archive-config: ~

@@ -16,9 +16,9 @@ use iota_sdk_types::{
     ExecutionError as ExecutionFailureStatus, ExecutionStatus, GasCostSummary, GenesisObject,
     Identifier, MoveCall, ObjectDigest, ObjectId, ObjectReference, OwnedObjectReference, Owner,
     ProgrammableTransaction, SenderSignedTransaction, SharedObjectReference, Transaction,
-    TransactionDigest, TransactionEffects, TransactionEvents, TransactionEventsDigest,
-    TransactionKind, TransferObjects, TypeTag, UserSignature, Version, VersionAssignment,
-    WriteKind,
+    TransactionDenyRulesUpdateV2Kind, TransactionDigest, TransactionEffects, TransactionEvents,
+    TransactionEventsDigest, TransactionKind, TransferObjects, TypeTag, UserSignature, Version,
+    VersionAssignment, WriteKind,
 };
 use iota_types::{
     base_types::EpochId,
@@ -484,6 +484,9 @@ pub enum IotaTransactionBlockKind {
     EndOfEpochTransaction(IotaEndOfEpochTransaction),
     /// A transaction that claims an on-chain account object
     ClaimAccount(IotaClaimAccountTransaction),
+    /// A transaction which applies an add/remove delta to the on-chain
+    /// transaction deny rules and names the switches that are on
+    TransactionDenyRulesUpdateV2(IotaTransactionDenyRulesUpdateV2),
     // .. more transaction types go here
 }
 
@@ -531,6 +534,16 @@ impl Display for IotaTransactionBlockKind {
                         )?;
                     }
                 }
+            }
+            Self::TransactionDenyRulesUpdateV2(update) => {
+                writeln!(writer, "Transaction Kind: Transaction Deny Rules Update V2")?;
+                writeln!(
+                    writer,
+                    "Epoch: {}, Round: {}, Switches: [{}]",
+                    update.epoch,
+                    update.round,
+                    update.switches.join(", ")
+                )?;
             }
         }
         write!(f, "{writer}")
@@ -647,6 +660,26 @@ impl IotaTransactionBlockKind {
                     account_kind: kind,
                 }))
             }
+            TransactionKind::TransactionDenyRulesUpdateV2(update) => {
+                let TransactionDenyRulesUpdateV2Kind::V2(update) = update else {
+                    return Err(anyhow::anyhow!(
+                        "unknown TransactionDenyRulesUpdateV2Kind variant"
+                    ));
+                };
+                Ok(Self::TransactionDenyRulesUpdateV2(
+                    IotaTransactionDenyRulesUpdateV2 {
+                        epoch: update.epoch,
+                        round: update.round,
+                        added_addresses: update.added_addresses.into_iter().collect(),
+                        removed_addresses: update.removed_addresses.into_iter().collect(),
+                        added_objects: update.added_objects.into_iter().collect(),
+                        removed_objects: update.removed_objects.into_iter().collect(),
+                        added_packages: update.added_packages.into_iter().collect(),
+                        removed_packages: update.removed_packages.into_iter().collect(),
+                        switches: update.switches.into_iter().collect(),
+                    },
+                ))
+            }
             _ => Err(anyhow::anyhow!("unknown TransactionKind variant")),
         }
     }
@@ -697,6 +730,7 @@ impl IotaTransactionBlockKind {
             Self::TransactionDenyRulesUpdate(_) => "TransactionDenyRulesUpdate",
             Self::EndOfEpochTransaction(_) => "EndOfEpochTransaction",
             Self::ClaimAccount(_) => "ClaimAccount",
+            Self::TransactionDenyRulesUpdateV2(_) => "TransactionDenyRulesUpdateV2",
         }
     }
 }
@@ -2092,6 +2126,40 @@ pub struct IotaTransactionDenyRulesUpdate {
     pub move_authenticator_disabled: bool,
 }
 
+/// The add/remove delta a `TransactionDenyRulesUpdateV2` system transaction
+/// applies to the on-chain transaction deny rules, and the names of the
+/// switches that are on after it.
+#[serde_as]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct IotaTransactionDenyRulesUpdateV2 {
+    #[schemars(with = "String")]
+    #[serde_as(as = "DisplayFromStr")]
+    pub epoch: u64,
+
+    #[schemars(with = "String")]
+    #[serde_as(as = "DisplayFromStr")]
+    pub round: u64,
+    #[schemars(with = "Vec<AddressSchema>")]
+    #[serde_as(as = "Vec<AddressSchema>")]
+    pub added_addresses: Vec<Address>,
+    #[schemars(with = "Vec<AddressSchema>")]
+    #[serde_as(as = "Vec<AddressSchema>")]
+    pub removed_addresses: Vec<Address>,
+    #[schemars(with = "Vec<ObjectIdSchema>")]
+    #[serde_as(as = "Vec<ObjectIdSchema>")]
+    pub added_objects: Vec<ObjectId>,
+    #[schemars(with = "Vec<ObjectIdSchema>")]
+    #[serde_as(as = "Vec<ObjectIdSchema>")]
+    pub removed_objects: Vec<ObjectId>,
+    #[schemars(with = "Vec<ObjectIdSchema>")]
+    #[serde_as(as = "Vec<ObjectIdSchema>")]
+    pub added_packages: Vec<ObjectId>,
+    #[schemars(with = "Vec<ObjectIdSchema>")]
+    #[serde_as(as = "Vec<ObjectIdSchema>")]
+    pub removed_packages: Vec<ObjectId>,
+    pub switches: Vec<String>,
+}
+
 #[serde_as]
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct IotaEndOfEpochTransaction {
@@ -3086,6 +3154,7 @@ impl TryFrom<&TransactionKind> for IotaTransactionKind {
             TransactionKind::EndOfEpoch(_) => Self::EndOfEpochTransaction,
             TransactionKind::Programmable(_) => Self::ProgrammableTransaction,
             TransactionKind::ClaimAccount(_) => Self::ClaimAccount,
+            TransactionKind::TransactionDenyRulesUpdateV2(_) => Self::TransactionDenyRulesUpdate,
             _ => anyhow::bail!("unknown TransactionKind variant"),
         })
     }

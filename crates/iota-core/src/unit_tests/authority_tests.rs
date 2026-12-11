@@ -11543,18 +11543,6 @@ async fn overload_check_refuses_while_every_attestation_dry_run_is_taken() {
     check(true).unwrap();
 }
 
-/// Builds an authority with the P-COOL flow, and with it deny rule
-/// governance, toggled.
-async fn authority_with_pcool_flow(enabled: bool) -> Arc<AuthorityState> {
-    let mut protocol_config =
-        ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
-    protocol_config.set_enable_pcool_flow_for_testing(enabled);
-    TestAuthorityBuilder::new()
-        .with_protocol_config(protocol_config)
-        .build()
-        .await
-}
-
 /// The end-of-epoch transaction creates the `TransactionDenyRules` object
 /// exactly when the P-COOL flow is enabled and the object does
 /// not exist at epoch start.
@@ -11602,121 +11590,166 @@ async fn advance_epoch_tx_creates_deny_rules_object_under_flag(
     assert_eq!(created, enabled);
 }
 
-/// A `TransactionDenyRuleProposal` whose declared authority matches `author` is
-/// recorded through the consensus pipeline and its rules become active for the
-/// next commit; a proposal whose author does not match the consensus block
-/// author is dropped by `verify_consensus_transaction`.
+/// A deny rule proposal of the version the epoch accepts, whose declared
+/// authority matches its author, is recorded through the consensus pipeline
+/// and its rules become active for the next commit. A second-version proposal
+/// can also turn on a switch the first version has no field for. A proposal
+/// whose author does not match the consensus block author is dropped by
+/// `verify_consensus_transaction`.
+#[rstest::rstest]
+#[case::v1(DenyRuleProposalVersion::V1)]
+#[case::v2(DenyRuleProposalVersion::V2)]
 #[tokio::test]
-async fn deny_rule_proposal_through_consensus_updates_active_set() {
-    use iota_sdk_types::{Address, DenyRuleSet};
-    use iota_types::{
-        deny_rule_governance::DenyRuleConfig, messages_consensus::TransactionDenyRuleProposal,
-    };
+async fn deny_rule_proposal_through_consensus_updates_active_set(
+    #[case] version: DenyRuleProposalVersion,
+) {
+    use iota_sdk_types::Address;
+    use iota_types::deny_rule_governance::DenyRuleConfig;
 
-    let authority = TestAuthorityBuilder::new().build().await;
+    let is_v2 = version == DenyRuleProposalVersion::V2;
+    let authority = authority_with_deny_rules(true, is_v2).await;
     let epoch_store = authority.epoch_store_for_testing();
     // Single-validator test committee: this authority holds all stake and
     // clears both the f+1 and 2f+1 thresholds alone.
-    let me = epoch_store.name;
-    let checkpoint_service = Arc::new(CheckpointServiceNoop {});
+    let author = epoch_store.name;
 
-    // Drive a proposal through consensus, authored by this validator.
     let denied = Address::new([9u8; 32]);
-    let proposal = TransactionDenyRuleProposal {
-        authority: me,
-        generation: 1,
-        proposed_rules: DenyRuleSet {
-            denied_addresses: [denied].into(),
-            user_transaction_disabled: true,
-            ..Default::default()
-        },
-    };
-    let sequenced = SequencedConsensusTransaction {
-        certificate_author_index: 0,
-        certificate_author: me,
-        consensus_index: Default::default(),
-        transaction: crate::consensus_handler::SequencedConsensusTransactionKind::External(
-            ConsensusTransaction::new_transaction_deny_rule_proposal(proposal),
-        ),
-    };
-    epoch_store
-        .process_consensus_transactions_for_tests(
-            vec![sequenced],
-            &checkpoint_service,
-            authority.get_object_cache_reader().as_ref(),
-            &authority.metrics,
-            true,
-            authority.as_ref(),
-        )
-        .await
-        .unwrap();
+    let proposal = deny_rule_proposal(version, author, 1, denied);
+    process_deny_rule_proposal(&authority, author, proposal).await;
 
     // Recorded and aggregated: the rules are active for subsequent commits.
     let active = epoch_store.get_active_transaction_deny_rules();
     assert!(active.is_address_denied(&denied));
     assert!(active.user_transaction_disabled());
+    assert_eq!(active.claim_account_disabled(), is_v2);
 
     // A proposal whose declared authority does not match the consensus block
     // author is dropped before recording, leaving the active set unchanged.
-    let other = AuthorityName::ZERO;
-    let forged = TransactionDenyRuleProposal {
-        authority: other,
-        generation: 2,
-        proposed_rules: rules_denying(Address::new([1u8; 32])),
-    };
-    let sequenced = SequencedConsensusTransaction {
-        certificate_author_index: 0,
-        certificate_author: me, // author != forged.authority
-        consensus_index: Default::default(),
-        transaction: crate::consensus_handler::SequencedConsensusTransactionKind::External(
-            ConsensusTransaction::new_transaction_deny_rule_proposal(forged),
-        ),
-    };
-    epoch_store
-        .process_consensus_transactions_for_tests(
-            vec![sequenced],
-            &checkpoint_service,
-            authority.get_object_cache_reader().as_ref(),
-            &authority.metrics,
-            true,
-            authority.as_ref(),
-        )
-        .await
-        .unwrap();
+    let forged_denied = Address::new([1u8; 32]);
+    let forged = deny_rule_proposal(version, AuthorityName::ZERO, 2, forged_denied);
+    process_deny_rule_proposal(&authority, author, forged).await;
 
     let active = epoch_store.get_active_transaction_deny_rules();
-    assert!(!active.is_address_denied(&Address::new([1u8; 32])));
+    assert!(!active.is_address_denied(&forged_denied));
     assert!(active.is_address_denied(&denied)); // original still in force
 }
 
-/// With the feature flag disabled, a well-formed proposal is ignored by the
-/// consensus handler and never affects the active set.
+/// The consensus handler ignores a well-formed proposal of a version the
+/// epoch does not accept: either version without the P-COOL flow, the first
+/// version with `transaction_deny_rules_v2`, and the second without it.
+#[rstest::rstest]
+#[case::v1_without_pcool(false, false, DenyRuleProposalVersion::V1)]
+#[case::v2_without_pcool(false, false, DenyRuleProposalVersion::V2)]
+#[case::v1_with_transaction_deny_rules_v2(true, true, DenyRuleProposalVersion::V1)]
+#[case::v2_without_transaction_deny_rules_v2(true, false, DenyRuleProposalVersion::V2)]
 #[tokio::test]
-async fn deny_rule_proposal_ignored_when_flag_disabled() {
+async fn deny_rule_proposal_of_an_unaccepted_version_is_ignored(
+    #[case] enable_pcool_flow: bool,
+    #[case] transaction_deny_rules_v2: bool,
+    #[case] version: DenyRuleProposalVersion,
+) {
     use iota_sdk_types::Address;
-    use iota_types::{
-        deny_rule_governance::DenyRuleConfig, messages_consensus::TransactionDenyRuleProposal,
-    };
+    use iota_types::deny_rule_governance::DenyRuleConfig;
 
-    let authority = authority_with_pcool_flow(false).await;
+    let authority = authority_with_deny_rules(enable_pcool_flow, transaction_deny_rules_v2).await;
     let epoch_store = authority.epoch_store_for_testing();
-    let me = epoch_store.name;
+    let author = epoch_store.name;
 
     let denied = Address::new([9u8; 32]);
-    let proposal = TransactionDenyRuleProposal {
-        authority: me,
-        generation: 1,
-        proposed_rules: rules_denying(denied),
+    let proposal = deny_rule_proposal(version, author, 1, denied);
+    process_deny_rule_proposal(&authority, author, proposal).await;
+
+    let active = epoch_store.get_active_transaction_deny_rules();
+    assert!(!active.is_address_denied(&denied));
+    assert!(!active.user_transaction_disabled());
+}
+
+/// Which consensus transaction kind [`deny_rule_proposal`] builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DenyRuleProposalVersion {
+    /// `TransactionDenyRuleProposal`.
+    V1,
+    /// `TransactionDenyRuleProposalV2`.
+    V2,
+}
+
+/// An authority whose protocol config sets the P-COOL flow and
+/// `transaction_deny_rules_v2` as given.
+async fn authority_with_deny_rules(
+    enable_pcool_flow: bool,
+    transaction_deny_rules_v2: bool,
+) -> Arc<AuthorityState> {
+    let mut protocol_config =
+        ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+    protocol_config.set_enable_pcool_flow_for_testing(enable_pcool_flow);
+    protocol_config.set_transaction_deny_rules_v2_for_testing(transaction_deny_rules_v2);
+    TestAuthorityBuilder::new()
+        .with_protocol_config(protocol_config)
+        .build()
+        .await
+}
+
+/// A deny rule proposal of `version` denying `address`, with
+/// `user_transaction_disabled` on and, in the second version, also
+/// `claim_account_disabled`, which the first version has no field for.
+fn deny_rule_proposal(
+    version: DenyRuleProposalVersion,
+    authority: AuthorityName,
+    generation: u64,
+    address: iota_sdk_types::Address,
+) -> ConsensusTransaction {
+    use iota_sdk_types::{DenyRuleSet, DenyRuleSetV2, deny_switches};
+    use iota_types::messages_consensus::{
+        TransactionDenyRuleProposal, TransactionDenyRuleProposalV2,
     };
+
+    match version {
+        DenyRuleProposalVersion::V1 => {
+            ConsensusTransaction::new_transaction_deny_rule_proposal(TransactionDenyRuleProposal {
+                authority,
+                generation,
+                proposed_rules: DenyRuleSet {
+                    denied_addresses: [address].into(),
+                    user_transaction_disabled: true,
+                    ..Default::default()
+                },
+            })
+        }
+        DenyRuleProposalVersion::V2 => ConsensusTransaction::new_transaction_deny_rule_proposal_v2(
+            TransactionDenyRuleProposalV2 {
+                authority,
+                generation,
+                proposed_rules: DenyRuleSetV2 {
+                    denied_addresses: [address].into(),
+                    switches: [
+                        deny_switches::USER_TRANSACTION_DISABLED,
+                        deny_switches::CLAIM_ACCOUNT_DISABLED,
+                    ]
+                    .map(String::from)
+                    .into(),
+                    ..Default::default()
+                },
+            },
+        ),
+    }
+}
+
+/// Runs `proposal` through the consensus handler as a block from `author`.
+async fn process_deny_rule_proposal(
+    authority: &Arc<AuthorityState>,
+    author: AuthorityName,
+    proposal: ConsensusTransaction,
+) {
     let sequenced = SequencedConsensusTransaction {
         certificate_author_index: 0,
-        certificate_author: me,
+        certificate_author: author,
         consensus_index: Default::default(),
         transaction: crate::consensus_handler::SequencedConsensusTransactionKind::External(
-            ConsensusTransaction::new_transaction_deny_rule_proposal(proposal),
+            proposal,
         ),
     };
-    epoch_store
+    authority
+        .epoch_store_for_testing()
         .process_consensus_transactions_for_tests(
             vec![sequenced],
             &Arc::new(CheckpointServiceNoop {}),
@@ -11727,19 +11760,6 @@ async fn deny_rule_proposal_ignored_when_flag_disabled() {
         )
         .await
         .unwrap();
-
-    assert!(
-        !epoch_store
-            .get_active_transaction_deny_rules()
-            .is_address_denied(&denied)
-    );
-}
-
-fn rules_denying(address: iota_sdk_types::Address) -> iota_sdk_types::DenyRuleSet {
-    iota_sdk_types::DenyRuleSet {
-        denied_addresses: [address].into(),
-        ..Default::default()
-    }
 }
 
 #[tokio::test]

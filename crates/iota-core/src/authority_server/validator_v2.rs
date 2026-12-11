@@ -111,6 +111,14 @@ impl DenyRuleConfig for DenyRuleUnion<'_> {
     fn move_authenticator_disabled(&self) -> bool {
         self.first.move_authenticator_disabled() || self.second.move_authenticator_disabled()
     }
+
+    fn claim_account_disabled(&self) -> bool {
+        self.first.claim_account_disabled() || self.second.claim_account_disabled()
+    }
+
+    fn builtin_authenticator_disabled(&self) -> bool {
+        self.first.builtin_authenticator_disabled() || self.second.builtin_authenticator_disabled()
+    }
 }
 
 /// Maximum number of `submit_single_tx` futures allowed to run concurrently

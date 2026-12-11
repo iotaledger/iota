@@ -1,7 +1,7 @@
 ---
 source: external-crates/move/crates/move-transactional-test-runner/src/framework.rs
 ---
-processed 6 tasks
+processed 8 tasks
 
 task 1, line 10:
 //# advance-epoch --create-deny-rules-object
@@ -9,7 +9,7 @@ Epoch advanced: 1
 
 task 2, line 12:
 //# update-deny-rules --package-publish-disabled --shared-object-disabled --move-authenticator-disabled
-events: Event { package_id: ObjectId("iota"), module: Identifier("transaction_deny_rules"), sender: Address("_"), struct_tag: StructTag { address: Address("iota"), module: Identifier("transaction_deny_rules"), name: Identifier("TransactionDenyRulesUpdated"), type_params: [] }, contents: "AQAAAAAAAAAAAAAAAAABAAEAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" }
+events: Event { package_id: ObjectId("iota"), module: Identifier("transaction_deny_rules"), sender: Address("_"), struct_tag: StructTag { address: Address("iota"), module: Identifier("transaction_deny_rules"), name: Identifier("TransactionDenyRulesUpdatedV2"), type_params: [] }, contents: "AQAAAAAAAAAAAAAAAAADG21vdmVfYXV0aGVudGljYXRvcl9kaXNhYmxlZBhwYWNrYWdlX3B1Ymxpc2hfZGlzYWJsZWQWc2hhcmVkX29iamVjdF9kaXNhYmxlZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==" }
 mutated: 0x0000000000000000000000000000000000000000000000000000000000000de9, object(1,0)
 gas summary:
 ├── Computation Cost: 0
@@ -22,15 +22,14 @@ task 3, lines 14-16:
 //# view-object 1,0
 Owner: Object(_)
 Version: 3
-Contents: iota::dynamic_field::Field<u64, iota::transaction_deny_rules::TransactionDenyRulesInnerV1> {
+Contents: iota::dynamic_field::Field<u64, iota::transaction_deny_rules::TransactionDenyRulesInnerV2> {
     id: iota::object::UID {
         id: iota::object::ID {
             bytes: fake(1,0),
         },
     },
-    name: 1u64,
-    value: iota::transaction_deny_rules::TransactionDenyRulesInnerV1 {
-        version: 1u64,
+    name: 2u64,
+    value: iota::transaction_deny_rules::TransactionDenyRulesInnerV2 {
         denied_addresses: iota::linked_table::LinkedTable<address, bool> {
             id: iota::object::UID {
                 id: iota::object::ID {
@@ -73,18 +72,101 @@ Contents: iota::dynamic_field::Field<u64, iota::transaction_deny_rules::Transact
                 vec: vector[],
             },
         },
-        package_publish_disabled: true,
-        package_upgrade_disabled: false,
-        shared_object_disabled: true,
-        user_transaction_disabled: false,
-        receiving_objects_disabled: false,
-        move_authenticator_disabled: true,
+        switches: iota::vec_set::VecSet<std::string::String> {
+            contents: vector[
+                std::string::String {
+                    bytes: vector[
+                        109u8,
+                        111u8,
+                        118u8,
+                        101u8,
+                        95u8,
+                        97u8,
+                        117u8,
+                        116u8,
+                        104u8,
+                        101u8,
+                        110u8,
+                        116u8,
+                        105u8,
+                        99u8,
+                        97u8,
+                        116u8,
+                        111u8,
+                        114u8,
+                        95u8,
+                        100u8,
+                        105u8,
+                        115u8,
+                        97u8,
+                        98u8,
+                        108u8,
+                        101u8,
+                        100u8,
+                    ],
+                },
+                std::string::String {
+                    bytes: vector[
+                        112u8,
+                        97u8,
+                        99u8,
+                        107u8,
+                        97u8,
+                        103u8,
+                        101u8,
+                        95u8,
+                        112u8,
+                        117u8,
+                        98u8,
+                        108u8,
+                        105u8,
+                        115u8,
+                        104u8,
+                        95u8,
+                        100u8,
+                        105u8,
+                        115u8,
+                        97u8,
+                        98u8,
+                        108u8,
+                        101u8,
+                        100u8,
+                    ],
+                },
+                std::string::String {
+                    bytes: vector[
+                        115u8,
+                        104u8,
+                        97u8,
+                        114u8,
+                        101u8,
+                        100u8,
+                        95u8,
+                        111u8,
+                        98u8,
+                        106u8,
+                        101u8,
+                        99u8,
+                        116u8,
+                        95u8,
+                        100u8,
+                        105u8,
+                        115u8,
+                        97u8,
+                        98u8,
+                        108u8,
+                        101u8,
+                        100u8,
+                    ],
+                },
+            ],
+        },
     },
 }
 
 task 4, line 18:
 //# update-deny-rules --user-transaction-disabled
-events: Event { package_id: ObjectId("iota"), module: Identifier("transaction_deny_rules"), sender: Address("_"), struct_tag: StructTag { address: Address("iota"), module: Identifier("transaction_deny_rules"), name: Identifier("TransactionDenyRulesUpdated"), type_params: [] }, contents: "AQAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" }
+events: Event { package_id: ObjectId("iota"), module: Identifier("transaction_deny_rules"), sender: Address("_"), struct_tag: StructTag { address: Address("iota"), module: Identifier("transaction_deny_rules"), name: Identifier("TransactionDenyRulesUpdatedV2"), type_params: [] }, contents: "AQAAAAAAAAAAAAAAAAABGXVzZXJfdHJhbnNhY3Rpb25fZGlzYWJsZWQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" }
 mutated: 0x0000000000000000000000000000000000000000000000000000000000000de9, object(1,0)
 gas summary:
 ├── Computation Cost: 0
@@ -93,19 +175,18 @@ gas summary:
 ├── Storage Rebate: 0
 └── Non-Refundable Storage Fee: 0
 
-task 5, line 20:
+task 5, lines 20-22:
 //# view-object 1,0
 Owner: Object(_)
 Version: 4
-Contents: iota::dynamic_field::Field<u64, iota::transaction_deny_rules::TransactionDenyRulesInnerV1> {
+Contents: iota::dynamic_field::Field<u64, iota::transaction_deny_rules::TransactionDenyRulesInnerV2> {
     id: iota::object::UID {
         id: iota::object::ID {
             bytes: fake(1,0),
         },
     },
-    name: 1u64,
-    value: iota::transaction_deny_rules::TransactionDenyRulesInnerV1 {
-        version: 1u64,
+    name: 2u64,
+    value: iota::transaction_deny_rules::TransactionDenyRulesInnerV2 {
         denied_addresses: iota::linked_table::LinkedTable<address, bool> {
             id: iota::object::UID {
                 id: iota::object::ID {
@@ -148,11 +229,170 @@ Contents: iota::dynamic_field::Field<u64, iota::transaction_deny_rules::Transact
                 vec: vector[],
             },
         },
-        package_publish_disabled: false,
-        package_upgrade_disabled: false,
-        shared_object_disabled: false,
-        user_transaction_disabled: true,
-        receiving_objects_disabled: false,
-        move_authenticator_disabled: false,
+        switches: iota::vec_set::VecSet<std::string::String> {
+            contents: vector[
+                std::string::String {
+                    bytes: vector[
+                        117u8,
+                        115u8,
+                        101u8,
+                        114u8,
+                        95u8,
+                        116u8,
+                        114u8,
+                        97u8,
+                        110u8,
+                        115u8,
+                        97u8,
+                        99u8,
+                        116u8,
+                        105u8,
+                        111u8,
+                        110u8,
+                        95u8,
+                        100u8,
+                        105u8,
+                        115u8,
+                        97u8,
+                        98u8,
+                        108u8,
+                        101u8,
+                        100u8,
+                    ],
+                },
+            ],
+        },
+    },
+}
+
+task 6, line 24:
+//# update-deny-rules --claim-account-disabled --builtin-authenticator-disabled
+events: Event { package_id: ObjectId("iota"), module: Identifier("transaction_deny_rules"), sender: Address("_"), struct_tag: StructTag { address: Address("iota"), module: Identifier("transaction_deny_rules"), name: Identifier("TransactionDenyRulesUpdatedV2"), type_params: [] }, contents: "AQAAAAAAAAAAAAAAAAACHmJ1aWx0aW5fYXV0aGVudGljYXRvcl9kaXNhYmxlZBZjbGFpbV9hY2NvdW50X2Rpc2FibGVkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }
+mutated: 0x0000000000000000000000000000000000000000000000000000000000000de9, object(1,0)
+gas summary:
+├── Computation Cost: 0
+├── Computation Cost Burned: 0
+├── Storage Cost: 0
+├── Storage Rebate: 0
+└── Non-Refundable Storage Fee: 0
+
+task 7, line 26:
+//# view-object 1,0
+Owner: Object(_)
+Version: 5
+Contents: iota::dynamic_field::Field<u64, iota::transaction_deny_rules::TransactionDenyRulesInnerV2> {
+    id: iota::object::UID {
+        id: iota::object::ID {
+            bytes: fake(1,0),
+        },
+    },
+    name: 2u64,
+    value: iota::transaction_deny_rules::TransactionDenyRulesInnerV2 {
+        denied_addresses: iota::linked_table::LinkedTable<address, bool> {
+            id: iota::object::UID {
+                id: iota::object::ID {
+                    bytes: _,
+                },
+            },
+            size: 0u64,
+            head: std::option::Option<address> {
+                vec: vector[],
+            },
+            tail: std::option::Option<address> {
+                vec: vector[],
+            },
+        },
+        denied_objects: iota::linked_table::LinkedTable<iota::object::ID, bool> {
+            id: iota::object::UID {
+                id: iota::object::ID {
+                    bytes: _,
+                },
+            },
+            size: 0u64,
+            head: std::option::Option<iota::object::ID> {
+                vec: vector[],
+            },
+            tail: std::option::Option<iota::object::ID> {
+                vec: vector[],
+            },
+        },
+        denied_packages: iota::linked_table::LinkedTable<iota::object::ID, bool> {
+            id: iota::object::UID {
+                id: iota::object::ID {
+                    bytes: _,
+                },
+            },
+            size: 0u64,
+            head: std::option::Option<iota::object::ID> {
+                vec: vector[],
+            },
+            tail: std::option::Option<iota::object::ID> {
+                vec: vector[],
+            },
+        },
+        switches: iota::vec_set::VecSet<std::string::String> {
+            contents: vector[
+                std::string::String {
+                    bytes: vector[
+                        98u8,
+                        117u8,
+                        105u8,
+                        108u8,
+                        116u8,
+                        105u8,
+                        110u8,
+                        95u8,
+                        97u8,
+                        117u8,
+                        116u8,
+                        104u8,
+                        101u8,
+                        110u8,
+                        116u8,
+                        105u8,
+                        99u8,
+                        97u8,
+                        116u8,
+                        111u8,
+                        114u8,
+                        95u8,
+                        100u8,
+                        105u8,
+                        115u8,
+                        97u8,
+                        98u8,
+                        108u8,
+                        101u8,
+                        100u8,
+                    ],
+                },
+                std::string::String {
+                    bytes: vector[
+                        99u8,
+                        108u8,
+                        97u8,
+                        105u8,
+                        109u8,
+                        95u8,
+                        97u8,
+                        99u8,
+                        99u8,
+                        111u8,
+                        117u8,
+                        110u8,
+                        116u8,
+                        95u8,
+                        100u8,
+                        105u8,
+                        115u8,
+                        97u8,
+                        98u8,
+                        108u8,
+                        101u8,
+                        100u8,
+                    ],
+                },
+            ],
+        },
     },
 }

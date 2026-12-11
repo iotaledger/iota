@@ -967,6 +967,9 @@ pub(crate) fn classify(transaction: &ConsensusTransaction) -> &'static str {
         ConsensusTransactionKind::TransactionDenyRuleProposal(_) => {
             "transaction_deny_rule_proposal"
         }
+        ConsensusTransactionKind::TransactionDenyRuleProposalV2(_) => {
+            "transaction_deny_rule_proposal_v2"
+        }
     }
 }
 

@@ -1593,7 +1593,8 @@ impl AuthorityState {
     /// each account must have had its authenticator function field at the
     /// horizon, or the transaction is reported missing. The package that
     /// field names, and its dependencies, read as of the horizon, are checked
-    /// against the deny rules of the commit, and a denial is returned as
+    /// against the deny rules of the commit, as is whether the field names the
+    /// built-in authenticator function, and a denial is returned as
     /// [`ValidationAtCommit::AuthenticatorPackageDenied`], since it holds for
     /// every copy of the transaction. So an account whose function is changed
     /// to a denied package above the horizon is not caught here.
@@ -1731,10 +1732,12 @@ impl AuthorityState {
             })
             .collect::<IotaResult<Vec<_>>>()?;
 
-        // The package holding each authenticate function, as at admission,
-        // but named by the account's field as of the horizon, the same on
-        // every validator.
-        if protocol_config.deny_authenticator_packages() && deny_config.has_denied_packages() {
+        // The package holding each authenticate function, and whether it is
+        // the built-in one, as at admission, but named by the account's field
+        // as of the horizon, the same on every validator.
+        let check_packages =
+            protocol_config.deny_authenticator_packages() && deny_config.has_denied_packages();
+        if check_packages || deny_config.builtin_authenticator_disabled() {
             let mut function_refs = Vec::new();
             for (account_kind, verdict) in &accounts {
                 if let AccountVerdict::Account(field) = verdict {
@@ -1744,11 +1747,22 @@ impl AuthorityState {
                     );
                 }
             }
-            if let Err(error) = iota_transaction_checks::deny::check_authenticator_packages(
+            let denied = iota_transaction_checks::deny::check_builtin_authenticator(
                 deny_config,
                 &function_refs,
-                reader,
-            ) {
+            )
+            .and_then(|()| {
+                if check_packages {
+                    iota_transaction_checks::deny::check_authenticator_packages(
+                        deny_config,
+                        &function_refs,
+                        reader,
+                    )
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(error) = denied {
                 if error.is_storage_or_epoch_error() {
                     return Err(error);
                 }
@@ -4063,7 +4077,7 @@ impl AuthorityState {
             return;
         }
         let mirrored_deny_rules = cur_epoch_store.get_mirrored_transaction_deny_rules();
-        if *walked_deny_rules != *mirrored_deny_rules {
+        if walked_deny_rules != *mirrored_deny_rules {
             debug_fatal!(
                 "TransactionDenyRules object diverged from the mirrored state at the end of \
                  epoch {}; continuing from the object (walked: {walked_deny_rules:?}, mirrored: \
@@ -4095,6 +4109,7 @@ impl AuthorityState {
         if !matches!(
             transaction.transaction().kind(),
             TransactionKind::TransactionDenyRulesUpdate(_)
+                | TransactionKind::TransactionDenyRulesUpdateV2(_)
         ) || effects.status().is_success()
         {
             return;
@@ -7276,6 +7291,12 @@ impl AuthorityState {
                 self.get_backing_package_store().as_ref(),
             )?;
         }
+        iota_transaction_checks::deny::check_builtin_authenticator(
+            deny_config,
+            per_authenticator_checked_inputs
+                .iter()
+                .map(|(_, authenticator_function_ref)| authenticator_function_ref),
+        )?;
 
         // Step 5: coin deny list. Pass raw `&InputObjects` (the deny-list
         // check only reads coin types and does not need the

@@ -24,8 +24,9 @@ use iota_sdk_types::{
     Input, MakeMoveVector, MergeCoins, MoveAuthenticator, MoveCall, MoveStruct, ObjectDigest,
     ObjectId, ObjectReference, Owner, ProgrammableTransaction, Publish, RandomnessRound,
     RandomnessStateUpdate, SenderSignedTransaction, SharedObjectReference, SignatureScheme,
-    SplitCoins, Transaction, TransactionDenyRulesUpdate, TransactionDigest, TransactionExpiration,
-    TransactionKind, TransactionV1, TransferObjects, TypeTag, Upgrade, UserSignature, Version,
+    SplitCoins, Transaction, TransactionDenyRulesUpdate, TransactionDenyRulesUpdateV2Kind,
+    TransactionDigest, TransactionExpiration, TransactionKind, TransactionV1, TransferObjects,
+    TypeTag, Upgrade, UserSignature, Version,
     crypto::{Intent, IntentMessage, IntentScope, SimpleSignature},
 };
 use itertools::Either;
@@ -1053,6 +1054,22 @@ impl TransactionKindExt for TransactionKind {
                     true,
                 ))))
             }
+            Self::TransactionDenyRulesUpdateV2(update) => {
+                let initial_shared_version = match update {
+                    TransactionDenyRulesUpdateV2Kind::V2(update) => {
+                        update.deny_rules_obj_initial_shared_version
+                    }
+                    _ => unimplemented!(
+                        "a new TransactionDenyRulesUpdateV2Kind enum variant was added and needs \
+                         to be handled"
+                    ),
+                };
+                Either::Left(Either::Left(iter::once(SharedObjectReference::new(
+                    ObjectId::TRANSACTION_DENY_RULES,
+                    initial_shared_version,
+                    true,
+                ))))
+            }
             Self::EndOfEpoch(txns) => Either::Left(Either::Right(
                 txns.iter().flat_map(|txn| txn.shared_input_objects()),
             )),
@@ -1077,7 +1094,8 @@ impl TransactionKindExt for TransactionKind {
             | TransactionKind::RandomnessStateUpdate(_)
             | TransactionKind::TransactionDenyRulesUpdate(_)
             | TransactionKind::EndOfEpoch(_)
-            | TransactionKind::ClaimAccount(_) => vec![],
+            | TransactionKind::ClaimAccount(_)
+            | TransactionKind::TransactionDenyRulesUpdateV2(_) => vec![],
             TransactionKind::Programmable(pt) => pt.receiving_objects(),
             _ => unimplemented!(
                 "a new TransactionKind enum variant was added and needs to be handled"
@@ -1134,6 +1152,22 @@ impl TransactionKindExt for TransactionKind {
             }
             Self::Programmable(p) => return p.input_objects(),
             Self::ClaimAccount(_) => vec![],
+            Self::TransactionDenyRulesUpdateV2(update) => {
+                let initial_shared_version = match update {
+                    TransactionDenyRulesUpdateV2Kind::V2(update) => {
+                        update.deny_rules_obj_initial_shared_version
+                    }
+                    _ => unimplemented!(
+                        "a new TransactionDenyRulesUpdateV2Kind enum variant was added and needs \
+                         to be handled"
+                    ),
+                };
+                vec![InputObjectKind::SharedMoveObject {
+                    id: ObjectId::TRANSACTION_DENY_RULES,
+                    initial_shared_version,
+                    mutable: true,
+                }]
+            }
             _ => unimplemented!(
                 "a new TransactionKind enum variant was added and needs to be handled"
             ),
@@ -1176,12 +1210,21 @@ impl TransactionKindExt for TransactionKind {
             }
             TransactionKind::RandomnessStateUpdate(_) => (),
             TransactionKind::TransactionDenyRulesUpdate(_) => {
-                if !config.enable_pcool_flow() {
-                    return Err(UserInputError::Unsupported(
+                fp_ensure!(
+                    config.enable_pcool_flow(),
+                    UserInputError::Unsupported(
                         "on-chain deny rule governance not supported at current protocol version"
-                            .to_string(),
-                    ));
-                }
+                            .to_string()
+                    )
+                );
+                fp_ensure!(
+                    !config.transaction_deny_rules_v2(),
+                    UserInputError::Unsupported(
+                        "TransactionDenyRulesUpdate is replaced by TransactionDenyRulesUpdateV2 \
+                         at the current protocol version"
+                            .to_string()
+                    )
+                );
             }
             TransactionKind::ClaimAccount(claim) => {
                 fp_ensure!(
@@ -1216,6 +1259,38 @@ impl TransactionKindExt for TransactionKind {
                     }
                 }
             }
+            TransactionKind::TransactionDenyRulesUpdateV2(update) => {
+                fp_ensure!(
+                    config.enable_pcool_flow(),
+                    UserInputError::Unsupported(
+                        "on-chain deny rule governance not supported at current protocol version"
+                            .to_string()
+                    )
+                );
+                fp_ensure!(
+                    config.transaction_deny_rules_v2(),
+                    UserInputError::Unsupported(
+                        "TransactionDenyRulesUpdateV2 not supported at current protocol version"
+                            .to_string()
+                    )
+                );
+                let switches = match update {
+                    TransactionDenyRulesUpdateV2Kind::V2(update) => &update.switches,
+                    _ => {
+                        return Err(UserInputError::Unsupported(
+                            "unsupported TransactionDenyRulesUpdateV2 version".to_string(),
+                        ));
+                    }
+                };
+                if let Some(switch) =
+                    crate::deny_rule_governance::find_unsupported_deny_switch(switches, config)
+                {
+                    return Err(UserInputError::Unsupported(format!(
+                        "TransactionDenyRulesUpdateV2 names the deny switch {switch:?}, which the \
+                         current protocol version does not support"
+                    )));
+                }
+            }
             _ => unimplemented!(
                 "a new TransactionKind enum variant was added and needs to be handled"
             ),
@@ -1241,6 +1316,7 @@ impl TransactionKindExt for TransactionKind {
             Self::TransactionDenyRulesUpdate(_) => "TransactionDenyRulesUpdate",
             Self::EndOfEpoch(_) => "EndOfEpoch",
             Self::ClaimAccount(_) => "ClaimAccount",
+            Self::TransactionDenyRulesUpdateV2(_) => "TransactionDenyRulesUpdateV2",
             _ => unimplemented!(
                 "a new TransactionKind enum variant was added and needs to be handled"
             ),
@@ -2897,6 +2973,13 @@ impl VerifiedTransaction {
 
     pub fn new_transaction_deny_rules_update(update: TransactionDenyRulesUpdate) -> Self {
         TransactionKind::TransactionDenyRulesUpdate(update).pipe(Self::new_system_transaction)
+    }
+
+    pub fn new_transaction_deny_rules_update_v2(
+        update: impl Into<TransactionDenyRulesUpdateV2Kind>,
+    ) -> Self {
+        TransactionKind::new_transaction_deny_rules_update_v2(update)
+            .pipe(Self::new_system_transaction)
     }
 
     fn new_system_transaction(system_transaction: TransactionKind) -> Self {

@@ -19,7 +19,7 @@ use tracing::{info, warn};
 
 /// The minimum and maximum protocol versions supported by this build.
 const MIN_PROTOCOL_VERSION: u64 = 1;
-pub const MAX_PROTOCOL_VERSION: u64 = 42;
+pub const MAX_PROTOCOL_VERSION: u64 = 43;
 
 /// Protocol version that IIP8 took effect.
 pub const PROTOCOL_VERSION_IIP8: u64 = 20;
@@ -335,6 +335,10 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             transaction publishes, as it does for an unattested one, in
 //             devnet and testnet.
 //             Charge bcs::to_bytes for the size of its input.
+// Version 43: Validators propose deny rules, and update the on-chain
+//             TransactionDenyRules object, in the versions that name the switches
+//             in one set, with the switches claim_account_disabled and
+//             builtin_authenticator_disabled, in devnet and testnet.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -961,6 +965,16 @@ struct FeatureFlags {
     // Rework type layout cache to version 2.
     #[serde(skip_serializing_if = "is_false")]
     type_layout_cache_v2: bool,
+
+    // If true, validators send `TransactionDenyRuleProposalV2` and inject
+    // `TransactionDenyRulesUpdateV2`, which name the switches that are on in
+    // one set, and refuse the first versions. This adds the switches
+    // `claim_account_disabled` and `builtin_authenticator_disabled`, which
+    // have no effect where their features are off. Requires
+    // `enable_pcool_flow`. The `TransactionDenyRules` object moves to its
+    // second inner version on its first update whether or not this is set.
+    #[serde(skip_serializing_if = "is_false")]
+    transaction_deny_rules_v2: bool,
 }
 
 fn is_true(b: &bool) -> bool {
@@ -2752,6 +2766,15 @@ impl ProtocolConfig {
     pub fn type_layout_cache_v2(&self) -> bool {
         self.feature_flags.type_layout_cache_v2
     }
+
+    pub fn transaction_deny_rules_v2(&self) -> bool {
+        let transaction_deny_rules_v2 = self.feature_flags.transaction_deny_rules_v2;
+        assert!(
+            !transaction_deny_rules_v2 || self.enable_pcool_flow(),
+            "transaction_deny_rules_v2 requires enable_pcool_flow to be set"
+        );
+        transaction_deny_rules_v2
+    }
 }
 
 #[cfg(not(msim))]
@@ -4507,6 +4530,13 @@ impl ProtocolConfig {
 
                     cfg.feature_flags.type_layout_cache_v2 = true;
                 }
+                43 => {
+                    if chain != Chain::Mainnet {
+                        // Deny rule proposals and updates name the switches
+                        // that are on in one set.
+                        cfg.feature_flags.transaction_deny_rules_v2 = true;
+                    }
+                }
                 // Use this template when making changes:
                 //
                 //     // modify an existing constant.
@@ -4876,8 +4906,9 @@ impl ProtocolConfig {
     /// Turning the flow on also turns on the flags it requires, turns off
     /// `pre_consensus_sponsor_only_move_authentication`, which it excludes, and
     /// fills in the settings it requires when unset, whatever the version.
-    /// Turning the flow off also turns validator attestation and `ClaimAccount`
-    /// off, since neither can run without the flow.
+    /// Turning the flow off also turns validator attestation, `ClaimAccount`
+    /// and the second versions of the deny rule types off, since none can run
+    /// without the flow.
     pub fn set_enable_pcool_flow_for_testing(&mut self, val: bool) {
         self.feature_flags.enable_pcool_flow = val;
         if val {
@@ -4894,7 +4925,12 @@ impl ProtocolConfig {
         } else {
             self.set_enable_validator_attestation_for_testing(false);
             self.set_enable_claim_account_transaction_for_testing(false);
+            self.set_transaction_deny_rules_v2_for_testing(false);
         }
+    }
+
+    pub fn set_transaction_deny_rules_v2_for_testing(&mut self, val: bool) {
+        self.feature_flags.transaction_deny_rules_v2 = val;
     }
 
     pub fn set_reject_immutable_account_objects_for_testing(&mut self, val: bool) {

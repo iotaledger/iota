@@ -22,7 +22,8 @@ mod checked {
         ExecutionStatus, GasCostSummary, GasPayment, GenesisTransaction, Identifier,
         MoveAuthenticator, ObjectId, ProgrammableTransaction, RandomnessStateUpdate,
         SharedObjectReference, StructTag, SystemPackage, TransactionDenyRulesUpdate,
-        TransactionDigest, TransactionEffects, TransactionKind, TypeTag, Version,
+        TransactionDenyRulesUpdateV2Kind, TransactionDigest, TransactionEffects, TransactionKind,
+        TypeTag, Version,
     };
     #[cfg(msim)]
     use iota_types::iota_system_state::advance_epoch_result_injection::maybe_modify_result;
@@ -64,6 +65,7 @@ mod checked {
         transaction_deny_rules::{
             TRANSACTION_DENY_RULES_CREATE_FUNCTION_NAME, TRANSACTION_DENY_RULES_MODULE,
             TRANSACTION_DENY_RULES_UPDATE_FUNCTION_NAME,
+            TRANSACTION_DENY_RULES_UPDATE_V2_FUNCTION_NAME,
         },
     };
     use move_binary_format::CompiledModule;
@@ -1962,6 +1964,10 @@ mod checked {
                     protocol_config.enable_pcool_flow(),
                     "unexpected TransactionDenyRulesUpdate: on-chain deny rule governance is not enabled"
                 );
+                assert!(
+                    !protocol_config.transaction_deny_rules_v2(),
+                    "unexpected TransactionDenyRulesUpdate: deny rule updates use TransactionDenyRulesUpdateV2"
+                );
                 setup_transaction_deny_rules_update(
                     update,
                     temporary_store,
@@ -1978,6 +1984,28 @@ mod checked {
             TransactionKind::ClaimAccount(claim_tx) => {
                 setup_claim_account(
                     &claim_tx,
+                    temporary_store,
+                    tx_ctx,
+                    move_vm,
+                    gas_charger,
+                    protocol_config,
+                    metrics,
+                    trace_builder_opt,
+                )
+                .map_err(|e| (e, vec![]))?;
+                Ok((Mode::empty_results(), vec![]))
+            }
+            TransactionKind::TransactionDenyRulesUpdateV2(update) => {
+                assert!(
+                    protocol_config.enable_pcool_flow(),
+                    "unexpected TransactionDenyRulesUpdateV2: on-chain deny rule governance is not enabled"
+                );
+                assert!(
+                    protocol_config.transaction_deny_rules_v2(),
+                    "unexpected TransactionDenyRulesUpdateV2: deny rules V2 are not enabled"
+                );
+                setup_transaction_deny_rules_update_v2(
+                    update,
                     temporary_store,
                     tx_ctx,
                     move_vm,
@@ -2751,6 +2779,72 @@ mod checked {
             assert_invariant!(
                 res.is_ok(),
                 "Unable to generate transaction_deny_rules update transaction!"
+            );
+            builder.finish()
+        };
+        programmable_transactions::execution::execute::<execution_mode::System>(
+            protocol_config,
+            metrics,
+            move_vm,
+            temporary_store,
+            tx_ctx,
+            gas_charger,
+            pt,
+            trace_builder_opt,
+        )
+        .map(|(results, _timings)| results)
+        .map_err(|(error, _timings)| error)
+    }
+
+    /// Executes a `TransactionDenyRulesUpdateV2` system transaction: a single
+    /// call to `transaction_deny_rules::update_v2` applying the payload's
+    /// add/remove delta and the names of the switches that are on.
+    fn setup_transaction_deny_rules_update_v2(
+        update: TransactionDenyRulesUpdateV2Kind,
+        temporary_store: &mut TemporaryStore<'_>,
+        tx_ctx: Rc<RefCell<TxContext>>,
+        move_vm: &Arc<MoveVM>,
+        gas_charger: &mut GasCharger,
+        protocol_config: &ProtocolConfig,
+        metrics: Arc<LimitsMetrics>,
+        trace_builder_opt: &mut Option<MoveTraceBuilder>,
+    ) -> Result<(), ExecutionError> {
+        let update = match update {
+            TransactionDenyRulesUpdateV2Kind::V2(update) => *update,
+            // `TransactionKind::validity_check` rejects an unknown version.
+            _ => invariant_violation!(
+                "unknown version in a `TransactionDenyRulesUpdateV2` transaction"
+            ),
+        };
+        let pt = {
+            let mut builder = ProgrammableTransactionBuilder::new();
+            // Argument order must match `transaction_deny_rules::update_v2`.
+            // The set-typed lists BCS-encode identically to the `vector`
+            // parameters the Move function takes, and each switch name to a
+            // Move `String`.
+            let res = builder.move_call(
+                ObjectId::FRAMEWORK,
+                TRANSACTION_DENY_RULES_MODULE,
+                TRANSACTION_DENY_RULES_UPDATE_V2_FUNCTION_NAME,
+                vec![],
+                vec![
+                    CallArg::Shared(SharedObjectReference::new(
+                        ObjectId::TRANSACTION_DENY_RULES,
+                        update.deny_rules_obj_initial_shared_version,
+                        true,
+                    )),
+                    CallArg::pure(&update.added_addresses),
+                    CallArg::pure(&update.removed_addresses),
+                    CallArg::pure(&update.added_objects),
+                    CallArg::pure(&update.removed_objects),
+                    CallArg::pure(&update.added_packages),
+                    CallArg::pure(&update.removed_packages),
+                    CallArg::pure(&update.switches),
+                ],
+            );
+            assert_invariant!(
+                res.is_ok(),
+                "Unable to generate transaction_deny_rules update_v2 transaction!"
             );
             builder.finish()
         };

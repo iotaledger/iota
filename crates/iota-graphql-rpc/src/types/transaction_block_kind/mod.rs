@@ -3,13 +3,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use async_graphql::*;
-use iota_sdk_types::TransactionKind as NativeTransactionKind;
+use iota_sdk_types::{TransactionDenyRulesUpdateV2Kind, TransactionKind as NativeTransactionKind};
 
 use self::{
     claim_account::ClaimAccountTransaction,
     consensus_commit_prologue::ConsensusCommitPrologueTransaction, genesis::GenesisTransaction,
     randomness_state_update::RandomnessStateUpdateTransaction,
     transaction_deny_rules_update::TransactionDenyRulesUpdateTransaction,
+    transaction_deny_rules_update_v2::TransactionDenyRulesUpdateV2Transaction,
 };
 use crate::{
     error::Error,
@@ -25,6 +26,7 @@ pub(crate) mod genesis;
 pub(crate) mod programmable;
 pub(crate) mod randomness_state_update;
 pub(crate) mod transaction_deny_rules_update;
+pub(crate) mod transaction_deny_rules_update_v2;
 
 /// The kind of transaction block: a programmable transaction, a claim of the
 /// sender's address as an account object, or a system transaction.
@@ -37,6 +39,7 @@ pub(crate) enum TransactionBlockKind {
     TransactionDenyRulesUpdate(TransactionDenyRulesUpdateTransaction),
     EndOfEpoch(EndOfEpochTransaction),
     ClaimAccount(ClaimAccountTransaction),
+    TransactionDenyRulesUpdateV2(TransactionDenyRulesUpdateV2Transaction),
 }
 
 impl TransactionBlockKind {
@@ -88,6 +91,12 @@ impl TransactionBlockKind {
             K::ClaimAccount(claim) => {
                 Ok(T::ClaimAccount(ClaimAccountTransaction { native: claim }))
             }
+            K::TransactionDenyRulesUpdateV2(TransactionDenyRulesUpdateV2Kind::V2(update)) => Ok(
+                T::TransactionDenyRulesUpdateV2(TransactionDenyRulesUpdateV2Transaction {
+                    native: *update,
+                    checkpoint_viewed_at,
+                }),
+            ),
             _ => Err(Error::Internal(
                 "unknown TransactionKind variant".to_string(),
             )),

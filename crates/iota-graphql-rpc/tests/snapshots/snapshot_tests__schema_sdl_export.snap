@@ -4449,7 +4449,7 @@ input TransactionBlockFilter {
 The kind of transaction block: a programmable transaction, a claim of the
 sender's address as an account object, or a system transaction.
 """
-union TransactionBlockKind = ConsensusCommitPrologueTransaction | GenesisTransaction | ProgrammableTransactionBlock | RandomnessStateUpdateTransaction | TransactionDenyRulesUpdateTransaction | EndOfEpochTransaction | ClaimAccountTransaction
+union TransactionBlockKind = ConsensusCommitPrologueTransaction | GenesisTransaction | ProgrammableTransactionBlock | RandomnessStateUpdateTransaction | TransactionDenyRulesUpdateTransaction | EndOfEpochTransaction | ClaimAccountTransaction | TransactionDenyRulesUpdateV2Transaction
 
 """
 An input filter selecting transactions by kind: system transactions,
@@ -4566,6 +4566,54 @@ type TransactionDenyRulesUpdateTransaction {
 	Whether transactions signed with a Move authenticator are denied.
 	"""
 	moveAuthenticatorDisabled: Boolean!
+	"""
+	The initial version the deny rules object was shared at.
+	"""
+	denyRulesObjInitialSharedVersion: UInt53!
+}
+
+"""
+System transaction that applies an add/remove delta to the on-chain
+transaction deny rules and names every switch that is on after it.
+"""
+type TransactionDenyRulesUpdateV2Transaction {
+	"""
+	Epoch of the deny rules update transaction.
+	"""
+	epoch: Epoch
+	"""
+	Consensus round of the update.
+	"""
+	round: UInt53!
+	"""
+	Addresses added to the sender-or-sponsor deny list.
+	"""
+	addedAddresses: [IotaAddress!]!
+	"""
+	Addresses removed from the sender-or-sponsor deny list.
+	"""
+	removedAddresses: [IotaAddress!]!
+	"""
+	Objects added to the input-or-receiving deny list.
+	"""
+	addedObjects: [IotaAddress!]!
+	"""
+	Objects removed from the input-or-receiving deny list.
+	"""
+	removedObjects: [IotaAddress!]!
+	"""
+	Packages added to the dependency deny list.
+	"""
+	addedPackages: [IotaAddress!]!
+	"""
+	Packages removed from the dependency deny list.
+	"""
+	removedPackages: [IotaAddress!]!
+	"""
+	The names of the switches that are on after the update. A switch
+	that is not named is off.
+	"""
+	switches: [String!]!
 	"""
 	The initial version the deny rules object was shared at.
 	"""
