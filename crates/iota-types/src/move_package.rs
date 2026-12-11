@@ -40,7 +40,7 @@ use derive_more::Display;
 use iota_protocol_config::ProtocolConfig;
 use iota_sdk_move_types::iota_framework::{
     object::{ID, UID},
-    package::UpgradeTicket,
+    package::{UpgradeCap, UpgradeReceipt, UpgradeTicket},
     vec_map::{Entry, VecMap},
 };
 use iota_sdk_types::{
@@ -129,22 +129,6 @@ impl TryFrom<u8> for UpgradePolicy {
             _ => Err(()),
         }
     }
-}
-
-/// Rust representation of `iota::package::UpgradeCap`.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct UpgradeCap {
-    pub id: UID,
-    pub package: ID,
-    pub version: u64,
-    pub policy: u8,
-}
-
-/// Rust representation of `iota::package::UpgradeReceipt`.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct UpgradeReceipt {
-    pub cap: ID,
-    pub package: ID,
 }
 
 mod move_package_ext {
@@ -427,27 +411,38 @@ impl MovePackageExt for MovePackage {
     }
 }
 
-impl UpgradeCap {
-    /// Create an `UpgradeCap` for the newly published package at `package_id`,
-    /// and associate it with the fresh `uid`.
-    pub fn new(uid: ObjectId, package_id: ObjectId) -> Self {
-        UpgradeCap {
-            id: UID::new(uid),
-            package: ID::new(package_id),
-            version: 1,
-            policy: UpgradePolicy::COMPATIBLE,
-        }
+mod upgrade_cap_ext {
+    pub trait Sealed {}
+    impl Sealed for super::UpgradeCap {}
+}
+
+pub trait UpgradeCapExt: Sized + upgrade_cap_ext::Sealed {
+    fn new_initial(uid: ObjectId, package_id: ObjectId) -> Self;
+}
+
+impl UpgradeCapExt for UpgradeCap {
+    fn new_initial(uid: ObjectId, package_id: ObjectId) -> Self {
+        UpgradeCap::new(
+            UID::new(uid),
+            ID::new(package_id),
+            1,
+            UpgradePolicy::COMPATIBLE,
+        )
     }
 }
 
-impl UpgradeReceipt {
-    /// Create an `UpgradeReceipt` for the upgraded package at `package_id`
-    /// using the `UpgradeTicket` and newly published package id.
-    pub fn new(upgrade_ticket: UpgradeTicket, upgraded_package_id: ObjectId) -> Self {
-        UpgradeReceipt {
-            cap: upgrade_ticket.cap,
-            package: ID::new(upgraded_package_id),
-        }
+mod upgrade_receipt_ext {
+    pub trait Sealed {}
+    impl Sealed for super::UpgradeReceipt {}
+}
+
+pub trait UpgradeReceiptExt: Sized + upgrade_receipt_ext::Sealed {
+    fn from_ticket(upgrade_ticket: UpgradeTicket, upgraded_package_id: ObjectId) -> Self;
+}
+
+impl UpgradeReceiptExt for UpgradeReceipt {
+    fn from_ticket(upgrade_ticket: UpgradeTicket, upgraded_package_id: ObjectId) -> Self {
+        UpgradeReceipt::new(upgrade_ticket.cap, ID::new(upgraded_package_id))
     }
 }
 

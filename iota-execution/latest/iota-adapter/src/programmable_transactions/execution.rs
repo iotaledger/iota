@@ -16,7 +16,7 @@ mod checked {
 
     use iota_move_natives::object_runtime::ObjectRuntime;
     use iota_protocol_config::ProtocolConfig;
-    use iota_sdk_move_types::iota_framework::package::UpgradeTicket;
+    use iota_sdk_move_types::iota_framework::package::{UpgradeCap, UpgradeReceipt, UpgradeTicket};
     use iota_sdk_types::{
         Address, Command, CommandArgumentError, Identifier, MovePackage, ObjectId,
         PackageUpgradeError, ProgrammableTransaction, StructTag, TypeTag,
@@ -35,7 +35,7 @@ mod checked {
         metrics::LimitsMetrics,
         move_package::{
             IotaAttributeV2, MovePackageExt, ProtocolBuildConfig, RuntimeModuleMetadata,
-            UpgradeCap, UpgradePolicy, UpgradeReceipt,
+            UpgradeCapExt, UpgradePolicy, UpgradeReceiptExt,
             normalize_deserialized_modules_with_metadata, normalize_modules_with_metadata,
         },
         object::OBJECT_START_VERSION,
@@ -665,7 +665,7 @@ mod checked {
             }
 
             // Upgrade cap creation
-            let cap = &UpgradeCap::new(context.fresh_id()?, storage_id);
+            let cap = &UpgradeCap::new_initial(context.fresh_id()?, storage_id);
             vec![Value::Object(context.make_object_value(
                 StructTag::new_upgrade_cap(),
                 // used_in_non_entry_move_call
@@ -798,7 +798,7 @@ mod checked {
                 abilities: AbilitySet::EMPTY,
                 used_in_non_entry_move_call: false,
             },
-            bcs::to_bytes(&UpgradeReceipt::new(upgrade_ticket, storage_id)).unwrap(),
+            bcs::to_bytes(&UpgradeReceipt::from_ticket(upgrade_ticket, storage_id)).unwrap(),
         )])
     }
 
