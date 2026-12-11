@@ -198,7 +198,12 @@ async fn shared_object_deletion_multiple_times_pcool_flow() {
     let mut outcomes = outcomes_on_every_validator(&test_cluster, &digests).await;
     outcomes.extend(submit_tx_one_after_another(&test_cluster, one_after_another).await);
 
-    assert_deletion_outcomes(&mut test_cluster, counter.object_id, &outcomes).await;
+    let outcomes = assert_deletion_outcomes(&mut test_cluster, counter.object_id, &outcomes).await;
+    assert!(
+        outcomes.kept() > 0,
+        "a deletion in the winner's commit must be kept"
+    );
+    assert!(outcomes.dropped > 0, "the last deletion must be dropped");
 }
 
 #[sim_test]
@@ -259,19 +264,27 @@ async fn shared_object_deletion_multiple_times_cert_racing() {
 }
 
 /// The P-COOL counterpart of `shared_object_deletion_multiple_times_cert_racing`:
-/// each deletion is sent with `submit_tx` to every validator once the previous
-/// one is decided.
+/// deletions are sent with `submit_tx` to every validator one after another,
+/// each without waiting for the previous one to be decided. The first one to
+/// land succeeds, and the ones that land in later commits within the horizon
+/// distance of its commit are kept and fail on the deleted object one after
+/// another. Then, once those are decided and the horizon distance of commits
+/// has passed, the last deletions are sent and are dropped.
 #[sim_test]
-async fn shared_object_deletion_multiple_times_cert_racing_pcool_flow() {
-    let num_deletions = 10;
+async fn shared_object_deletion_multiple_times_one_after_another_pcool_flow() {
+    let num_in_flight = 8;
+    let num_after_horizon = 2;
     let mut test_cluster = TestClusterBuilder::new()
         .with_epoch_duration_ms(600_000)
         .with_accounts(vec![AccountConfig {
             address: None,
-            gas_amounts: vec![DEFAULT_GAS_AMOUNT; num_deletions],
+            gas_amounts: vec![DEFAULT_GAS_AMOUNT; num_in_flight + num_after_horizon],
         }])
         .build()
         .await;
+    let horizon_distance = test_cluster
+        .protocol_config()
+        .pcool_deterministic_validation_horizon_distance();
     let (package, counter) =
         publish_basics_package_and_make_counter_on_every_validator(&test_cluster).await;
     let deletions = sign_counter_deletions(
@@ -281,10 +294,44 @@ async fn shared_object_deletion_multiple_times_cert_racing_pcool_flow() {
         counter.version,
     )
     .await;
+    let (in_flight, after_horizon) = deletions.split_at(num_in_flight);
 
-    let outcomes = submit_tx_one_after_another(&test_cluster, &deletions).await;
+    let validators = test_cluster.get_validator_pubkeys();
+    for deletion in in_flight {
+        submit_tx_to_validators(&test_cluster, std::slice::from_ref(deletion), &validators).await;
+    }
+    let digests: Vec<_> = in_flight.iter().map(|tx| *tx.digest()).collect();
+    let mut outcomes = outcomes_on_every_validator(&test_cluster, &digests).await;
+    wait_for_commits(&test_cluster, horizon_distance).await;
+    outcomes.extend(submit_tx_one_after_another(&test_cluster, after_horizon).await);
 
-    assert_deletion_outcomes(&mut test_cluster, counter.object_id, &outcomes).await;
+    let outcomes = assert_deletion_outcomes(&mut test_cluster, counter.object_id, &outcomes).await;
+    assert!(
+        outcomes.kept_after_deletion_commit > 0,
+        "a deletion in a later commit within the horizon must be kept"
+    );
+    assert!(
+        outcomes.dropped >= num_after_horizon as u64,
+        "the deletions sent after the horizon must be dropped"
+    );
+}
+
+/// Waits until the first validator has handled `count` commits after the last
+/// one it handled when called.
+async fn wait_for_commits(test_cluster: &TestCluster, count: u64) {
+    let validator = test_cluster.swarm.validator_node_handles()[0].clone();
+    let leader_round =
+        || validator.with(|node| node.state().metrics.consensus_handler_leader_round.get());
+    timeout(Duration::from_secs(60), async {
+        for _ in 0..count {
+            let previous = leader_round();
+            while leader_round() <= previous {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+    })
+    .await
+    .expect("consensus must keep committing");
 }
 
 /// Test for execution of shared object certs that are sequenced after a shared
@@ -402,16 +449,20 @@ async fn shared_object_deletion_multi_certs() {
         .await;
 }
 
-/// The P-COOL counterpart of `shared_object_deletion_multi_certs`: a deletion,
-/// then two increments sent at once, all with `submit_tx` to every validator,
-/// while every node delays each execution by a random amount. Each increment
-/// is kept and fails or is dropped at the commit, the same way on every
-/// validator.
+/// The P-COOL counterpart of `shared_object_deletion_multi_certs`: a deletion
+/// and two increments are sent together with `submit_tx` to every validator,
+/// so they land in the same commit or in commits close enough to be kept.
+/// Every node delays each execution by a random amount, so validators execute
+/// in different orders. Both increments are kept and fail on the deleted
+/// object: the first reads the deletion's marker, the second the marker the
+/// first one leaves.
 #[sim_test]
-async fn shared_object_deletion_multi_certs_pcool_flow() {
+async fn shared_object_increments_after_deletion_pcool_flow() {
     register_fail_point_async("transaction_execution_delay", move || async move {
+        // Short enough for execution to keep up with the commits; a
+        // validator that falls 30 s behind refuses new transactions.
         let delay = {
-            let dist = rand::distr::Uniform::new(0, 1000).unwrap();
+            let dist = rand::distr::Uniform::new(0, 100).unwrap();
             let mut rng = rand::rng();
             dist.sample(&mut rng)
         };
@@ -435,10 +486,11 @@ async fn shared_object_deletion_multi_certs_pcool_flow() {
     let sender = accounts_and_gas[0].0;
     let gas = &accounts_and_gas[0].1;
 
+    // A commit orders its transactions by gas price, so the higher price puts
+    // the deletion first when it shares a commit with the increments.
+    let rgp = test_cluster.get_reference_gas_price().await;
     let delete_tx = test_cluster.sign_transaction(
-        &test_cluster
-            .test_transaction_builder_with_gas_object(sender, gas[0])
-            .await
+        &TestTransactionBuilder::new(sender, gas[0], 2 * rgp)
             .call_counter_delete(package_id, counter_id, counter_initial_shared_version)
             .build(),
     );
@@ -454,15 +506,52 @@ async fn shared_object_deletion_multi_certs_pcool_flow() {
             ),
         );
     }
+    let increments: [TransactionEnvelope; 2] = increments
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("two gas coins give two increments"));
 
-    let validators = test_cluster.get_validator_pubkeys();
-    submit_tx_to_validators(&test_cluster, std::slice::from_ref(&delete_tx), &validators).await;
-    let mut outcomes = outcomes_on_every_validator(&test_cluster, &[*delete_tx.digest()]).await;
-    submit_tx_to_validators(&test_cluster, &increments, &validators).await;
-    let increment_digests: Vec<_> = increments.iter().map(|tx| *tx.digest()).collect();
-    outcomes.extend(outcomes_on_every_validator(&test_cluster, &increment_digests).await);
+    // One request per validator, so every validator proposes all three in one
+    // block and they land in the same commit.
+    let transactions: Vec<_> = std::iter::once(delete_tx.clone())
+        .chain(increments.iter().cloned())
+        .collect();
+    let digests: Vec<_> = transactions.iter().map(|tx| *tx.digest()).collect();
+    submit_tx_to_validators(
+        &test_cluster,
+        &transactions,
+        &test_cluster.get_validator_pubkeys(),
+    )
+    .await;
+    let outcomes = outcomes_on_every_validator(&test_cluster, &digests).await;
 
-    assert_deletion_outcomes(&mut test_cluster, counter_id, &outcomes).await;
+    let deletion_outcomes =
+        assert_deletion_outcomes(&mut test_cluster, counter_id, &outcomes).await;
+    assert_eq!(
+        (deletion_outcomes.kept(), deletion_outcomes.dropped),
+        (2, 0),
+        "both increments must be kept"
+    );
+    let [first, second] = increments.map(|tx| {
+        outcomes[tx.digest()]
+            .as_ref()
+            .expect("a kept increment has effects")
+    });
+    // The increments have the same gas price, so which one the commit orders
+    // first is not known in advance. The one ordered first is the one that
+    // read the deletion's marker.
+    let (first, second) = if first.dependencies().contains(delete_tx.digest()) {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert!(
+        first.dependencies().contains(delete_tx.digest()),
+        "one increment must read the deletion's marker"
+    );
+    assert!(
+        second.dependencies().contains(first.transaction_digest()),
+        "the other increment must read the marker the first one left"
+    );
 }
 
 /// End-to-end shared transaction test for an IOTA validator. It does not test
@@ -991,8 +1080,9 @@ async fn replay_shared_object_transaction() {
 }
 
 /// Publishes the `basics` package and makes a counter, and returns once every
-/// validator has executed the counter's creation. A validator that has not
-/// executed it yet rejects a transaction that uses the counter.
+/// validator has executed the counter's creation and the counter is visible
+/// at the horizon of every later commit. A validator that has not executed it
+/// yet rejects a transaction that uses the counter.
 async fn publish_basics_package_and_make_counter_on_every_validator(
     test_cluster: &TestCluster,
 ) -> (ObjectReference, ObjectReference) {
@@ -1013,6 +1103,13 @@ async fn publish_basics_package_and_make_counter_on_every_validator(
         .await
         .expect("every validator must execute the counter's creation");
     }
+    // A transaction reads shared objects as of its commit's horizon, so one
+    // sent before the creation's commit is at the horizon of later commits
+    // is dropped as not visible there yet.
+    let horizon_distance = test_cluster
+        .protocol_config()
+        .pcool_deterministic_validation_horizon_distance();
+    wait_for_commits(test_cluster, horizon_distance).await;
     (package, counter)
 }
 
@@ -1178,14 +1275,15 @@ async fn outcomes_on_every_validator(
 /// object `object_id`: exactly one deleted it, and each other one was either
 /// kept and failed with `InputObjectDeleted`, in a commit whose horizon is
 /// below the deletion's commit, or dropped at a commit because the deletion
-/// was at or below its horizon, and at least one was dropped. Then checks that
-/// a new fullnode executes every kept transaction and that every node has the
-/// same checkpoints.
+/// was at or below its horizon. Then checks that a new fullnode executes every
+/// kept transaction and that every node has the same checkpoints. Returns how
+/// the other transactions ended, for the caller to check against what its
+/// setup forces.
 async fn assert_deletion_outcomes(
     test_cluster: &mut TestCluster,
     object_id: ObjectId,
     outcomes: &HashMap<TransactionDigest, Outcome>,
-) {
+) -> DeletionOutcomes {
     let horizon_distance = test_cluster
         .protocol_config()
         .pcool_deterministic_validation_horizon_distance();
@@ -1221,7 +1319,7 @@ async fn assert_deletion_outcomes(
     assert_eq!(tombstone.deleted_by, Some(*deletion.transaction_digest()));
     let deletion_commit = tombstone.produced_at;
 
-    let mut dropped = 0;
+    let mut counts = DeletionOutcomes::default();
     for (digest, outcome) in outcomes {
         match outcome {
             Ok(effects) if effects.transaction_digest() == deletion.transaction_digest() => {}
@@ -1255,6 +1353,11 @@ async fn assert_deletion_outcomes(
                     "{digest:?} was kept at commit {commit}, while the deletion at commit \
                      {deletion_commit} is at or below its horizon"
                 );
+                if commit == deletion_commit {
+                    counts.kept_in_deletion_commit += 1;
+                } else {
+                    counts.kept_after_deletion_commit += 1;
+                }
             }
             Err(error) => {
                 assert_eq!(
@@ -1265,14 +1368,10 @@ async fn assert_deletion_outcomes(
                     }),
                     "{digest:?} must be dropped for the deleted object"
                 );
-                dropped += 1;
+                counts.dropped += 1;
             }
         }
     }
-    assert!(
-        dropped > 0,
-        "at least one transaction must be dropped at a commit"
-    );
     for node in test_cluster.swarm.validator_node_handles() {
         let metrics = node.with(|node| node.state().metrics.clone());
         let deleted_at_or_below_horizon = metrics
@@ -1286,7 +1385,7 @@ async fn assert_deletion_outcomes(
                 .get(),
             "every drop at a commit must be of a shared object deleted at or below the horizon"
         );
-        assert!(deleted_at_or_below_horizon >= dropped);
+        assert!(deleted_at_or_below_horizon >= counts.dropped);
     }
 
     let executed: Vec<_> = outcomes
@@ -1305,6 +1404,26 @@ async fn assert_deletion_outcomes(
     .await
     .expect("a new fullnode must execute every kept transaction");
     assert_every_node_has_the_same_checkpoints(test_cluster, &fullnode).await;
+    counts
+}
+
+/// How the transactions other than the deletion ended, as counted by
+/// `assert_deletion_outcomes`.
+#[derive(Default)]
+struct DeletionOutcomes {
+    /// Kept and failed, in the deletion's commit.
+    kept_in_deletion_commit: u64,
+    /// Kept and failed, in a later commit within the horizon distance of the
+    /// deletion's.
+    kept_after_deletion_commit: u64,
+    /// Dropped at a commit.
+    dropped: u64,
+}
+
+impl DeletionOutcomes {
+    fn kept(&self) -> u64 {
+        self.kept_in_deletion_commit + self.kept_after_deletion_commit
+    }
 }
 
 /// Waits until every node has executed the highest checkpoint `fullnode` has
