@@ -49,7 +49,7 @@ use iota_sdk::{
     wallet_context::WalletContext,
 };
 use iota_sdk_move_types::iota_framework::{
-    account::AuthenticatorFunctionRefV1Key, dynamic_field::Field,
+    account::AuthenticatorFunctionRefV1Key, dynamic_field::Field, package::UpgradeCap,
 };
 use iota_sdk_transaction_builder::{TransactionBuilderLedgerClient, unresolved};
 use iota_sdk_types::{
@@ -73,7 +73,6 @@ use iota_types::{
     iota_serde,
     message_envelope::Envelope,
     metrics::BytecodeVerifierMetrics,
-    move_package::UpgradeCap,
     parse_iota_type_tag,
     quorum_driver_types::ExecuteTransactionRequestType,
     transaction::{
