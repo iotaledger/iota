@@ -2743,6 +2743,16 @@ impl ProtocolConfig {
             .reject_plain_signatures_for_explicit_accounts
     }
 
+    /// Whether an address whose kept `ClaimAccount` failed, a cancellation at
+    /// sequencing included, can be claimed again in the same epoch, with its
+    /// plain signatures accepted again. It can wherever claims are accepted
+    /// under `max_concurrent_execution_workers`, the only setting that
+    /// cancels a kept claim. Elsewhere a kept claim holds the lock on its
+    /// address until the epoch ends, whatever its outcome.
+    pub fn allow_claim_account_after_failed_claim(&self) -> bool {
+        self.enable_claim_account_transaction() && self.concurrent_execution_workers().is_some()
+    }
+
     pub fn refuted_attestation_charges_nobody(&self) -> bool {
         self.feature_flags.refuted_attestation_charges_nobody
     }
@@ -5786,12 +5796,11 @@ mod test {
         }
     }
 
-    /// No version and chain accepts `ClaimAccount` together with the execution
-    /// worker limit, and every one that accepts it sets the costs of the
-    /// natives the claim calls. A claim has no shared input, so only that limit
-    /// can defer or cancel it, and a kept claim that does not create its
-    /// account would leave the address unable to claim again or to sign with a
-    /// plain signature until the epoch ends. Overrides in tests are not
+    /// Every version and chain that accepts `ClaimAccount` sets the costs of
+    /// the natives the claim calls. A claim has no shared input, so only the
+    /// execution worker limit can defer or cancel it, and where that limit is
+    /// set the address of a failed claim can be claimed again (see
+    /// `allow_claim_account_after_failed_claim`). Overrides in tests are not
     /// covered.
     #[test]
     fn every_kept_claim_account_can_execute() {
@@ -5801,11 +5810,6 @@ mod test {
                 if !config.enable_claim_account_transaction() {
                     continue;
                 }
-                assert!(
-                    config.concurrent_execution_workers().is_none(),
-                    "version {version} on {chain:?} accepts ClaimAccount with an execution \
-                     worker limit, which can cancel a kept claim"
-                );
                 for (name, cost) in [
                     (
                         "ed25519_ed25519_validate_pubkey_cost_base",
@@ -5835,6 +5839,22 @@ mod test {
                 }
             }
         }
+    }
+
+    /// An address can be claimed again after a failed claim exactly where
+    /// claims are accepted under the execution worker limit.
+    #[test]
+    fn allow_claim_account_after_failed_claim_follows_the_execution_worker_limit() {
+        let mut config = ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Unknown);
+        assert!(config.enable_claim_account_transaction());
+        assert!(!config.allow_claim_account_after_failed_claim());
+
+        config.set_max_concurrent_execution_workers_for_testing(1);
+        config.set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
+        assert!(config.allow_claim_account_after_failed_claim());
+
+        config.set_enable_claim_account_transaction_for_testing(false);
+        assert!(!config.allow_claim_account_after_failed_claim());
     }
 
     /// Every version and chain that accepts `ClaimAccount` rejects plain

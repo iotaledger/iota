@@ -46,10 +46,11 @@
 //!    the digest is validated.
 //! 6. Three-tier lock conflict check (local HashMap → quarantine → DB) — drop with error, except a
 //!    lock held by the same transaction, which is exempt. Cheap; performed before expensive checks.
-//!    A `ClaimAccount` also probes the lock on the address it claims (see
-//!    [`claimed_address_lock`]); a lock held by another claim drops it with
-//!    `AccountAlreadyExplicit`. Every address that signs with a plain signature is probed the same
-//!    way; a held lock drops the copy with `PlainSignatureForExplicitAccount`.
+//!    A `ClaimAccount` also looks up the lock on the address it claims (see `claim_lock_lookup`); a
+//!    lock held by another claim drops it with `AccountAlreadyExplicit`, or with
+//!    `AccountClaimPending` while that claim's outcome is not known at the horizon. Every address
+//!    that signs with a plain signature is looked up the same way; a held lock drops the copy with
+//!    `PlainSignatureForExplicitAccount`.
 //! 7. Transaction dependency (transactions with a dependency input only): decided from consensus
 //!    state, see `dependency_verdict` — drop with error when the dependency failed or is not
 //!    sequenced yet. A dependency whose outcome is not known yet keeps the transaction: it is
@@ -381,7 +382,7 @@ pub async fn validate_and_resolve_conflicts(
 
         let digest = *transaction.digest();
         let signatures = transaction.data().signatures();
-        let claim_lock = claimed_address_lock(transaction.data().transaction());
+        let claimed_address = claimed_address(transaction.data().transaction());
 
         // Check #0: Dedup by digest.
         // The same UserTransactionV1 may appear in DAG blocks from multiple
@@ -485,8 +486,27 @@ pub async fn validate_and_resolve_conflicts(
             )?;
             // A claim's lock is no input its effects consume, and it holds
             // whether the claim succeeded or not, so it comes from the
-            // transaction: a restarted validator then holds the same lock
-            // as its peers.
+            // lookup the commit that kept the claim ran: a restarted
+            // validator then holds the same lock as its peers.
+            let claim_lock = match claimed_address {
+                Some(address) => match claim_lock_lookup(
+                    address,
+                    &digest,
+                    commit_index,
+                    &current_commit_locks,
+                    epoch_store,
+                    authority_state,
+                )? {
+                    ClaimLockLookup::Free { reference } => Some(reference),
+                    ClaimLockLookup::Pending { holder } | ClaimLockLookup::Held { holder } => {
+                        fatal!(
+                            "already-executed ClaimAccount {digest:?} of {address} has its \
+                             address locked by a different claim {holder:?}"
+                        )
+                    }
+                },
+                None => None,
+            };
             for obj_ref in owned_inputs.iter().chain(claim_lock.as_ref()) {
                 // A winner cannot be out-locked: after the effects filter,
                 // every reference here was consumed by this transaction, so a
@@ -627,29 +647,46 @@ pub async fn validate_and_resolve_conflicts(
             continue;
         }
         // A claim of an address that another claim, kept earlier in this
-        // epoch, holds the lock on. The lock follows from the transaction
-        // data alone, so the drop is final for every copy.
-        if let Some(claim_lock) = &claim_lock {
-            if let Some(locked_by) =
-                find_existing_lock(claim_lock, &current_commit_locks, epoch_store)?
-            {
-                if locked_by != digest {
-                    let address = transaction.data().transaction().sender();
-                    debug!(
-                        ?digest,
-                        %address,
-                        ?locked_by,
-                        "ClaimAccount of an address another claim holds the lock on, dropping"
-                    );
-                    decisions.drop_copy(
-                        digest,
-                        UserInputError::AccountAlreadyExplicit { address }.into(),
-                        false,
-                        false,
-                    );
-                    keep[i] = false;
-                    continue;
+        // epoch, holds the lock on. It follows from the transaction data
+        // alone, so the drop holds for every copy. While the holder's outcome
+        // is not known at the horizon, the drop is not final: the holder may
+        // still fail and leave the address claimable.
+        let mut claim_lock = None;
+        if let Some(address) = claimed_address {
+            // The error of a drop, and whether the drop is not final.
+            let dropped = match claim_lock_lookup(
+                address,
+                &digest,
+                commit_index,
+                &current_commit_locks,
+                epoch_store,
+                authority_state,
+            )? {
+                ClaimLockLookup::Free { reference } => {
+                    claim_lock = Some(reference);
+                    None
                 }
+                ClaimLockLookup::Held { .. } => {
+                    Some((UserInputError::AccountAlreadyExplicit { address }, false))
+                }
+                ClaimLockLookup::Pending { holder } => Some((
+                    UserInputError::AccountClaimPending {
+                        address,
+                        pending_transaction: holder,
+                    },
+                    true,
+                )),
+            };
+            if let Some((error, not_final)) = dropped {
+                debug!(
+                    ?digest,
+                    %address,
+                    ?error,
+                    "ClaimAccount of an address that cannot be claimed at this commit, dropping"
+                );
+                decisions.drop_copy(digest, error.into(), not_final, false);
+                keep[i] = false;
+                continue;
             }
         }
         // A plain signature for an address that a claim kept earlier in this
@@ -660,20 +697,31 @@ pub async fn validate_and_resolve_conflicts(
             .protocol_config()
             .reject_plain_signatures_for_explicit_accounts()
         {
+            // With the address and whether the claim's outcome is not known
+            // at the horizon yet: the claim may still fail, so that drop is
+            // not final.
             let mut explicit = None;
             for address in plain_signed_addresses(transaction.data()) {
-                if find_existing_lock(
-                    &claim_lock_reference(address),
+                match claim_lock_lookup(
+                    address,
+                    &digest,
+                    commit_index,
                     &current_commit_locks,
                     epoch_store,
-                )?
-                .is_some_and(|locked_by| locked_by != digest)
-                {
-                    explicit = Some(address);
-                    break;
+                    authority_state,
+                )? {
+                    ClaimLockLookup::Free { .. } => {}
+                    ClaimLockLookup::Held { .. } => {
+                        explicit = Some((address, false));
+                        break;
+                    }
+                    ClaimLockLookup::Pending { .. } => {
+                        explicit = Some((address, true));
+                        break;
+                    }
                 }
             }
-            if let Some(address) = explicit {
+            if let Some((address, not_final)) = explicit {
                 debug!(
                     ?digest,
                     %address,
@@ -682,7 +730,7 @@ pub async fn validate_and_resolve_conflicts(
                 decisions.drop_copy(
                     digest,
                     UserInputError::PlainSignatureForExplicitAccount { address }.into(),
-                    false,
+                    not_final,
                     from_signatures(FailedCheck::PlainSignature),
                 );
                 keep[i] = false;
@@ -1305,26 +1353,67 @@ fn dependency_verdict(
     if epoch_store.is_deferred_transaction(&dependency) {
         return Ok(DependencyVerdict::Pending);
     }
-    let Some(root_commit) = epoch_store.root_commit_of(&dependency)? else {
-        return Ok(DependencyVerdict::NotVisibleYet);
+    Ok(
+        match root_outcome(&dependency, commit_index, epoch_store, authority_state)? {
+            RootOutcome::NotARoot => DependencyVerdict::NotVisibleYet,
+            RootOutcome::AboveHorizon => DependencyVerdict::Pending,
+            RootOutcome::Succeeded => DependencyVerdict::Satisfied,
+            RootOutcome::Failed => DependencyVerdict::Failed,
+        },
+    )
+}
+
+/// What every validator knows at a commit about the execution of a
+/// transaction of this epoch; see [`root_outcome`].
+enum RootOutcome {
+    /// Not a root of a commit of this epoch so far.
+    NotARoot,
+    /// A root of a commit later than the horizon: not every validator may
+    /// have executed it yet.
+    AboveHorizon,
+    /// A root of the horizon or of an earlier commit that executed
+    /// successfully.
+    Succeeded,
+    /// A root of the horizon or of an earlier commit whose effects report a
+    /// failure, a cancellation at sequencing included.
+    Failed,
+}
+
+/// Reads the outcome of `digest` at `commit_index` from the commit each root
+/// of the epoch belongs to (`root_commits`), and from its effects only for a
+/// root of the horizon or of an earlier commit, which every validator has
+/// executed.
+///
+/// # Panics
+///
+/// Panics if `digest` is a root of the horizon or of an earlier commit but
+/// has no effects.
+fn root_outcome(
+    digest: &TransactionDigest,
+    commit_index: CommitIndex,
+    epoch_store: &Arc<AuthorityPerEpochStore>,
+    authority_state: &AuthorityState,
+) -> IotaResult<RootOutcome> {
+    let Some(root_commit) = epoch_store.root_commit_of(digest)? else {
+        return Ok(RootOutcome::NotARoot);
     };
     let horizon = horizon(epoch_store.protocol_config(), commit_index);
     if root_commit > horizon {
-        return Ok(DependencyVerdict::Pending);
+        return Ok(RootOutcome::AboveHorizon);
     }
     let effects = authority_state
         .get_transaction_cache_reader()
-        .try_get_executed_effects(&dependency)?
+        .try_get_executed_effects(digest)?
         .unwrap_or_else(|| {
             fatal!(
-                "transaction {dependency:?} is a root of commit {root_commit}, no later than \
+                "transaction {digest:?} is a root of commit {root_commit}, no later than \
                  commit {horizon}, the horizon of commit {commit_index}, but has no effects"
             )
         });
     Ok(if effects.status().is_success() {
-        DependencyVerdict::Satisfied
+        RootOutcome::Succeeded
     } else {
-        DependencyVerdict::Failed
+        RootOutcome::Failed
     })
 }
 
@@ -1518,21 +1607,28 @@ fn filter_locked_inputs_by_effects(
         .collect())
 }
 
-/// The lock a `ClaimAccount` takes on the address it claims; `None` for any
-/// other transaction.
+/// The address a `ClaimAccount` claims; `None` for any other transaction.
+fn claimed_address(transaction: &Transaction) -> Option<Address> {
+    matches!(transaction.kind(), TransactionKind::ClaimAccount(_)).then(|| transaction.sender())
+}
+
+/// The lock the first `ClaimAccount` of an address in an epoch takes on the
+/// address it claims; `None` for any other transaction. A validator also
+/// soft-locks it for every claim it admits, so that it does not forward two
+/// claims of one address at once.
 ///
 /// It is the account object's id at version 0 with the zero digest. No object
 /// has that reference: objects start at version 1, and the only object with
 /// that id is the shared account the claim creates. So a transaction naming
 /// it as an owned input never loads it and never takes the lock. Taken with
 /// the owned-object locks at the commit that keeps the claim, it holds until
-/// the epoch ends, so no later claim of the address is kept in that epoch.
+/// the epoch ends. Whether a later claim of the address is kept in that epoch
+/// is decided by [`claim_lock_lookup`].
 pub(crate) fn claimed_address_lock(transaction: &Transaction) -> Option<ObjectReference> {
-    matches!(transaction.kind(), TransactionKind::ClaimAccount(_))
-        .then(|| claim_lock_reference(transaction.sender()))
+    claimed_address(transaction).map(claim_lock_reference)
 }
 
-/// The reference a kept claim of `address` locks; see
+/// The reference the first kept claim of `address` in an epoch locks; see
 /// [`claimed_address_lock`].
 pub(crate) fn claim_lock_reference(address: Address) -> ObjectReference {
     ObjectReference::new(
@@ -1540,6 +1636,85 @@ pub(crate) fn claim_lock_reference(address: Address) -> ObjectReference {
         Version::from_u64(0),
         ObjectDigest::MIN,
     )
+}
+
+/// The reference a kept claim of `address` locks when the claim kept before
+/// it in the epoch, `failed_claim`, failed. Like [`claim_lock_reference`], no
+/// object has it. It differs for every failed claim, so each lock is written
+/// once and never replaced.
+pub(crate) fn claim_lock_reference_after(
+    address: Address,
+    failed_claim: &TransactionDigest,
+) -> ObjectReference {
+    ObjectReference::new(
+        ObjectId::from(address),
+        Version::from_u64(0),
+        ObjectDigest::new(failed_claim.into_bytes()),
+    )
+}
+
+/// Where [`claim_lock_lookup`] ends for an address at a commit.
+enum ClaimLockLookup {
+    /// No claim holds `reference`, and the claims of the address kept before
+    /// in this epoch all failed: the address is not claimed, and a claim kept
+    /// at this commit locks `reference`.
+    Free { reference: ObjectReference },
+    /// The claim `holder` holds the lock and its outcome is not known at the
+    /// horizon yet: it was kept earlier in this commit, it is deferred, or it
+    /// is a root of a commit later than the horizon.
+    Pending { holder: TransactionDigest },
+    /// The claim `holder` holds the lock until the epoch ends: it succeeded,
+    /// or the address of a failed claim cannot be claimed again.
+    Held { holder: TransactionDigest },
+}
+
+/// Finds the lock the kept claims of `address` in this epoch leave on it at
+/// `commit_index`, from consensus state only, as `dependency_verdict` decides
+/// a transaction dependency.
+///
+/// The lookup starts at [`claim_lock_reference`]. Where the protocol config's
+/// `allow_claim_account_after_failed_claim` holds, it moves on from a
+/// reference whose holder failed as a root of the horizon or of an earlier
+/// commit, a cancellation at sequencing included, to
+/// [`claim_lock_reference_after`] that holder, once for each failed claim of
+/// the address in the epoch. Elsewhere the first holder keeps the lock until
+/// the epoch ends, whatever its outcome.
+///
+/// A lock held by `validated`, the transaction being validated, counts as
+/// free: it is the lock that transaction took at the commit that kept it.
+///
+/// # Panics
+///
+/// Panics if a holder is a root of the horizon or of an earlier commit but
+/// has no effects.
+fn claim_lock_lookup(
+    address: Address,
+    validated: &TransactionDigest,
+    commit_index: CommitIndex,
+    current_commit_locks: &HashMap<ObjectReference, LockDetails>,
+    epoch_store: &Arc<AuthorityPerEpochStore>,
+    authority_state: &AuthorityState,
+) -> IotaResult<ClaimLockLookup> {
+    let claimable_after_failed_claims = epoch_store
+        .protocol_config()
+        .allow_claim_account_after_failed_claim();
+    let mut reference = claim_lock_reference(address);
+    loop {
+        let holder = match find_existing_lock(&reference, current_commit_locks, epoch_store)? {
+            Some(holder) if holder != *validated => holder,
+            _ => return Ok(ClaimLockLookup::Free { reference }),
+        };
+        if !claimable_after_failed_claims {
+            return Ok(ClaimLockLookup::Held { holder });
+        }
+        match root_outcome(&holder, commit_index, epoch_store, authority_state)? {
+            RootOutcome::NotARoot | RootOutcome::AboveHorizon => {
+                return Ok(ClaimLockLookup::Pending { holder });
+            }
+            RootOutcome::Succeeded => return Ok(ClaimLockLookup::Held { holder }),
+            RootOutcome::Failed => reference = claim_lock_reference_after(address, &holder),
+        }
+    }
 }
 
 /// The signers of `transaction` that sign with a plain signature, rather than

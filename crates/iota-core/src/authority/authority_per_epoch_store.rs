@@ -1082,11 +1082,13 @@ pub struct AuthorityEpochTables {
 
     /// The commit whose roots include the transaction, for every root of the
     /// epoch with a digest, system transactions included, when the epoch
-    /// enables transaction dependencies. Written when the
-    /// commit's output flushes and never deleted within the epoch, so
+    /// enables transaction dependencies or accepts claims under the execution
+    /// worker limit. Written when the commit's output flushes and never
+    /// deleted within the epoch, so
     /// post-consensus validation of a later commit places a transaction
-    /// dependency at its commit however far the flush or local execution has
-    /// got. Held in the quarantine overlay before the flush.
+    /// dependency, or the claim holding the lock on an address, at its commit
+    /// however far the flush or local execution has got. Held in the
+    /// quarantine overlay before the flush.
     pub(crate) root_commits: DBMap<TransactionDigest, CommitIndex>,
 
     /// Map stores pending transactions that this authority submitted to
@@ -5880,13 +5882,19 @@ impl AuthorityPerEpochStore {
 
             // The handler object state assigns the commit to exactly the
             // roots written to its pending checkpoints, and `root_commits`
-            // records the same roots when transaction dependencies are enabled.
+            // records the same roots when transaction dependencies are
+            // enabled, or when an address can be claimed again after a failed
+            // claim: both are decided from the commit and outcome of a root.
             if self.pcool_bookkeeping_enabled {
                 let mut commit_roots = non_randomness_roots.clone();
                 if should_write_random_checkpoint {
                     commit_roots.extend(randomness_roots.iter().copied());
                 }
-                if self.protocol_config.enable_transaction_dependencies() {
+                if self.protocol_config.enable_transaction_dependencies()
+                    || self
+                        .protocol_config
+                        .allow_claim_account_after_failed_claim()
+                {
                     output.set_root_transactions(
                         commit_roots
                             .iter()
