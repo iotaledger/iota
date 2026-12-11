@@ -5,7 +5,7 @@
 /// and a transaction is accepted when it carries the password.
 ///
 /// Do not use it to protect funds. The password is an argument of the transaction, so everyone
-/// who sees one transaction of the account can send the next one.
+/// who sees one transaction of the account can take the account over.
 module password_authenticator::password_authenticator;
 
 use iota::hash::blake2b256;
