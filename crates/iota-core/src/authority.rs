@@ -872,7 +872,7 @@ impl AuthorityMetrics {
                 .unwrap(),
             attestation_dry_runs_total: register_int_counter_with_registry!(
                 "attestation_dry_runs_total",
-                "Number of attestation dry runs started",
+                "Number of attestation dry runs that reached the transaction body",
                 registry,
             )
                 .unwrap(),
@@ -3297,6 +3297,7 @@ impl AuthorityState {
                     authenticators,
                     authenticator_and_tx_checked_input_objects,
                     gas_owner_pays,
+                    None, // before_body
                     kind,
                     signer,
                     tx_digest,

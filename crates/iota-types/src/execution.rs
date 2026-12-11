@@ -104,6 +104,12 @@ pub type AuthenticateThenExecuteOutput<R> = (
     Option<ExecutionErrorKind>,
 );
 
+/// Called by `authenticate_then_execute_transaction_to_effects` once the Move
+/// authenticators have passed, before the transaction body runs. An error
+/// fails the transaction there: the body does not run, and the effects carry
+/// the error, as for a failure before the first command.
+pub type BeforeBody<'a> = dyn FnMut() -> Result<(), ExecutionError> + 'a;
+
 /// Returns the error wrapped in an [`ExecutionErrorKind::MoveAuthentication`]
 /// status, the way the engine reports a failed authentication when the
 /// protocol feature flag `report_move_authentication_error` is on, so the

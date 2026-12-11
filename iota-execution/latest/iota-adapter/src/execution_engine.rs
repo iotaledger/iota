@@ -43,9 +43,9 @@ mod checked {
         digests::ChainIdentifier,
         error::{ExecutionError, ExecutionErrorKind},
         execution::{
-            AuthenticateThenExecuteOutput, ExecutionResults, ExecutionResultsV1, ExecutionTiming,
-            ResultWithTimings, SharedInput, is_any_invariant_violation, is_cancellation,
-            is_certificate_denied, unwrap_move_authentication_error,
+            AuthenticateThenExecuteOutput, BeforeBody, ExecutionResults, ExecutionResultsV1,
+            ExecutionTiming, ResultWithTimings, SharedInput, is_any_invariant_violation,
+            is_cancellation, is_certificate_denied, unwrap_move_authentication_error,
         },
         execution_config_utils::to_binary_config,
         gas::{IotaGasStatus, IotaGasStatusAPI},
@@ -309,8 +309,10 @@ mod checked {
     ///     produces transaction effects with the appropriate error status. With the P-COOL flow on,
     ///     nobody is charged when `charge_gas_owner` finds that the gas owner does not pay; see
     ///     `execute_without_gas_charge_to_effects`. Every owned input moves to its next version.
-    ///   - Else, if the authentication is successful, it continues with the normal transaction
-    ///     execution.
+    ///   - Else, if the authentication is successful, it calls `before_body`, if given, and
+    ///     continues with the normal transaction execution. An error of `before_body` fails the
+    ///     transaction before its first command, and the gas owner pays, as for any failed
+    ///     transaction.
     /// Unlike a transaction cancelled at sequencing, one whose transaction
     /// dependency did not succeed is authenticated, and its effects carry
     /// `TransactionDependencyFailed` from the checks on its inputs, as for a
@@ -348,6 +350,7 @@ mod checked {
         authenticators: MoveAuthenticatorsForExecution,
         authenticator_and_transaction_input_objects: CheckedInputObjects,
         gas_owner_pays: Option<&dyn Fn(&ExecutionErrorKind) -> bool>,
+        before_body: Option<&mut BeforeBody<'_>>,
         // Transaction
         transaction_kind: TransactionKind,
         transaction_signer: Address,
@@ -568,6 +571,10 @@ mod checked {
             }
             // The gas owner pays, as for any failed transaction.
             result => result,
+        };
+        let authentication_execution_result = match (authentication_execution_result, before_body) {
+            (Ok(()), Some(before_body)) => before_body(),
+            (result, _) => result,
         };
         // Transaction execution.
         // At this stage we arrive with gas charged for the execution of the

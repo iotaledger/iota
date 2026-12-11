@@ -28,7 +28,10 @@ use iota_types::{
     committee::EpochId,
     digests::ChainIdentifier,
     error::{ExecutionError, ExecutionErrorKind, IotaError, IotaResult},
-    execution::{AuthenticateThenExecuteOutput, ExecutionResult, ExecutionTiming, TypeLayoutStore},
+    execution::{
+        AuthenticateThenExecuteOutput, BeforeBody, ExecutionResult, ExecutionTiming,
+        TypeLayoutStore,
+    },
     gas::IotaGasStatus,
     inner_temporary_store::InnerTemporaryStore,
     layout_resolver::LayoutResolver,
@@ -204,6 +207,7 @@ impl executor::Executor for Executor {
         authenticators: MoveAuthenticatorsForExecution,
         authenticator_and_transaction_input_objects: CheckedInputObjects,
         gas_owner_pays: Option<&dyn Fn(&ExecutionErrorKind) -> bool>,
+        before_body: Option<&mut BeforeBody<'_>>,
         // Transaction
         transaction_kind: TransactionKind,
         transaction_signer: Address,
@@ -226,6 +230,7 @@ impl executor::Executor for Executor {
             authenticators,
             authenticator_and_transaction_input_objects,
             gas_owner_pays,
+            before_body,
             transaction_kind,
             transaction_signer,
             transaction_digest,

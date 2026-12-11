@@ -388,6 +388,7 @@ pub(super) fn execute_with_move_authenticators(
             MoveAuthenticatorsForExecution::Resolved(exec_authenticators),
             union_checked,
             None,
+            None,
             kind,
             signer,
             transaction.digest(),

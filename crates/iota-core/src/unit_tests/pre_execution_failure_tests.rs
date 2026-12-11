@@ -921,6 +921,7 @@ async fn pre_execution_failure_skips_execution_and_charges_gas() {
             },
             checked_input_objects,
             None,
+            None,
             kind,
             signer,
             *executable.digest(),
