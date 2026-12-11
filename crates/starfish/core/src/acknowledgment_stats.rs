@@ -16,8 +16,14 @@
 //! times how often our own blocks referenced its previous-round block, and is
 //! expected to hold a block if it acknowledged that author's recent blocks
 //! soon enough nearly every time. Both counts come from the headers this node
-//! accepts. What is left out waits for our next block, which is not a leader
-//! block and acknowledges everything.
+//! accepts. What is left out stays pending for our later blocks.
+//!
+//! Our own transactions can be checked last the same way: if the voters
+//! expected to hold them and every pending acknowledgment not left out weigh
+//! less than a quorum, they wait for a later block, and every voter holds the
+//! leader block's empty payload without receiving it. Pending acknowledgments
+//! past the per-block cap count too, though the block does not carry them.
+//! Nothing is left out while all voters together weigh less than a quorum.
 
 use std::collections::BTreeSet;
 
@@ -37,9 +43,18 @@ const ACK_DEPTH_BUCKETS: usize = 12;
 /// Clock rounds between halvings of the statistics.
 const ACK_STATS_HALVING_ROUNDS: Round = 400;
 /// Below this many samples a voter counts as on time.
-const ACK_STATS_MIN_SAMPLES: u32 = 8;
+pub(crate) const ACK_STATS_MIN_SAMPLES: u32 = 8;
 /// Share of samples, in percent, that must be on time.
 const ACK_STATS_ON_TIME_PERCENT: u32 = 95;
+
+/// What our leader block leaves for later blocks.
+#[derive(Debug, Default)]
+pub(crate) struct Deferred {
+    /// Pending acknowledgments left out.
+    pub(crate) acknowledgments: BTreeSet<BlockRef>,
+    /// Whether our own transactions are left out.
+    pub(crate) own_transactions: bool,
+}
 
 /// How soon each voter acknowledges each author's blocks, and how often our
 /// blocks reference each voter's block of the previous round.
@@ -166,15 +181,21 @@ impl AcknowledgmentStats {
         (weights, context.committee.quorum_threshold() * own_blocks)
     }
 
-    /// The `pending` acknowledgments our leader block at `clock_round` leaves
-    /// out: as few as possible, while the voters expected to hold everything
-    /// it keeps still weigh a quorum.
-    pub(crate) fn acknowledgments_to_defer(
+    /// What our leader block at `clock_round` leaves out of the `pending`
+    /// acknowledgments and, if `check_own_transactions` is set, of our own
+    /// transactions. Acknowledgments are taken one at a time, those the least
+    /// voter weight would lack first, and each is kept only if the voters
+    /// expected to hold it and every one kept before still weigh a quorum. Our
+    /// own transactions are then left out if the voters left expected to hold
+    /// them weigh less than a quorum. Nothing is left out when all voters
+    /// together weigh less than a quorum.
+    pub(crate) fn to_defer(
         &self,
         context: &Context,
         clock_round: Round,
         pending: &BTreeSet<BlockRef>,
-    ) -> BTreeSet<BlockRef> {
+        check_own_transactions: bool,
+    ) -> Deferred {
         let (weights, quorum) = self.voter_weights(context);
         let weight_of =
             |voters: &AuthoritySet| -> u64 { voters.iter().map(|voter| weights[voter]).sum() };
@@ -189,7 +210,7 @@ impl AcknowledgmentStats {
         };
         let mut voters = holders(&|_| true);
         let total = weight_of(&voters);
-        let mut deferred = BTreeSet::new();
+        let mut deferred = Deferred::default();
         // Each of our blocks references a quorum of the previous round, so
         // this fails only just after the counts are halved.
         if total < quorum {
@@ -218,8 +239,14 @@ impl AcknowledgmentStats {
             if weight_of(&kept) >= quorum {
                 voters = kept;
             } else {
-                deferred.insert(ack);
+                deferred.acknowledgments.insert(ack);
             }
+        }
+        if check_own_transactions {
+            // Voting at the next round, a voter holds our block's transactions
+            // if it acknowledges our blocks within one round.
+            let holders = holders(&|voter| self.acknowledges_within(voter, context.own_index, 1));
+            deferred.own_transactions = weight_of(&voters.intersection(&holders)) < quorum;
         }
         deferred
     }
@@ -307,7 +334,9 @@ mod test {
         context: &Context,
         pending: Vec<BlockRef>,
     ) -> BTreeSet<BlockRef> {
-        stats.acknowledgments_to_defer(context, 10, &pending.into_iter().collect())
+        stats
+            .to_defer(context, 10, &pending.into_iter().collect(), false)
+            .acknowledgments
     }
 
     #[tokio::test]
@@ -516,5 +545,42 @@ mod test {
                 "voter stake {voter_stake}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn leader_defers_own_transactions_most_voters_would_lack() {
+        let context = adaptive_ack_context();
+        let mut stats = AcknowledgmentStats::new(4);
+        let own_transactions_deferred = |stats: &AcknowledgmentStats, check_own_transactions| {
+            stats
+                .to_defer(&context, 10, &BTreeSet::new(), check_own_transactions)
+                .own_transactions
+        };
+        // Without history every voter counts as on time.
+        assert!(!own_transactions_deferred(&stats, true));
+
+        // Voter 1 alone lacking our transactions at the next round leaves 3 of
+        // 4 stake.
+        stats.set_acknowledgment_depth(1.into(), 0.into(), 2);
+        assert!(!own_transactions_deferred(&stats, true));
+
+        // Voters 1 and 2 lacking them leave 2 of 4 stake.
+        stats.set_acknowledgment_depth(2.into(), 0.into(), 2);
+        assert!(own_transactions_deferred(&stats, true));
+        assert!(!own_transactions_deferred(&stats, false));
+    }
+
+    #[tokio::test]
+    async fn leader_defers_own_transactions_after_choosing_acknowledgments() {
+        let context = adaptive_ack_context();
+        let mut stats = AcknowledgmentStats::new(4);
+        // Voter 1 lacks author 3's round-9 block and voter 2 our transactions.
+        // Either alone leaves 3 of 4 stake, both together 2: the
+        // acknowledgment is kept and our transactions are left out.
+        stats.set_acknowledgment_depth(1.into(), 3.into(), 4);
+        stats.set_acknowledgment_depth(2.into(), 0.into(), 2);
+        let deferred = stats.to_defer(&context, 10, &BTreeSet::from([block_ref(9, 3)]), true);
+        assert!(deferred.acknowledgments.is_empty());
+        assert!(deferred.own_transactions);
     }
 }
