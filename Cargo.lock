@@ -6601,6 +6601,7 @@ dependencies = [
  "iota-json",
  "iota-json-rpc-types",
  "iota-metrics",
+ "iota-move-build",
  "iota-network-stack",
  "iota-node-storage",
  "iota-node-transaction-builder",
@@ -6633,6 +6634,7 @@ dependencies = [
  "tonic 0.14.6",
  "tower 0.4.13",
  "tracing",
+ "tracing-subscriber",
  "typed-store-error",
 ]
 

@@ -21,7 +21,7 @@ use iota_grpc_types::{
             self as grpc_tx_service, ExecuteTransactionItem, ExecuteTransactionResult,
             ExecuteTransactionsRequest, ExecuteTransactionsResponse, SimulateTransactionsRequest,
             SimulateTransactionsResponse, ViewFunctionCallsRequest, ViewFunctionCallsResponse,
-            execute_transaction_result, simulate_transaction_result, view_function_call_result,
+            execute_transaction_result,
         },
     },
 };
@@ -29,9 +29,11 @@ use iota_node_transaction_builder::NodeTransactionBuilderLedgerClient;
 use iota_sdk_types::TransactionDigest;
 use iota_types::{
     effects::TransactionEffectsAPI,
+    error::IotaError,
     quorum_driver_types::{ExecuteTransactionRequestV1, ExecuteTransactionResponseV1},
-    transaction_executor::TransactionExecutor,
+    transaction_executor::{SimulateTransactionResult, TransactionExecutor, VmChecks},
 };
+use tokio_util::task::AbortOnDropHandle;
 use tonic::{Request, Response};
 pub(crate) use transaction::CommandOutputsReadSource;
 pub use transaction::{CommandResultsReadSource, TransactionReadSource};
@@ -106,25 +108,13 @@ impl grpc_tx_service::transaction_execution_service_server::TransactionExecution
         let response = simulate::simulate_transactions(
             &self.reader,
             &self.executor,
+            tally_handle.as_ref(),
             &self.config,
             request.into_inner(),
         )
         .await
         .map(Response::new)
         .map_err(tonic::Status::from)?;
-        // Each batch item is invisible to the transport-level traffic control:
-        // account for every item so a batch is charged per item, and its
-        // embedded per-item errors feed the error policy.
-        if let Some(tally_handle) = &tally_handle {
-            tally_handle.tally_items(response.get_ref().transaction_results.iter().map(|result| {
-                match &result.result {
-                    Some(simulate_transaction_result::Result::Error(error)) => {
-                        tonic::Code::from(error.code)
-                    }
-                    _ => tonic::Code::Ok,
-                }
-            }));
-        }
         Ok(append_info_headers!(response, self.reader.clone()))
     }
 
@@ -136,6 +126,7 @@ impl grpc_tx_service::transaction_execution_service_server::TransactionExecution
         let response = view::view_function_calls(
             &self.reader,
             &self.executor,
+            tally_handle.as_ref(),
             &self.builder_client,
             &self.config,
             request.into_inner(),
@@ -143,24 +134,47 @@ impl grpc_tx_service::transaction_execution_service_server::TransactionExecution
         .await
         .map(Response::new)
         .map_err(tonic::Status::from)?;
-        // Each batch item is invisible to the transport-level traffic control:
-        // account for every item so a batch is charged per item, and its
-        // embedded per-item errors feed the error policy.
-        if let Some(tally_handle) = &tally_handle {
-            tally_handle.tally_items(response.get_ref().call_results.iter().map(|result| {
-                match &result.result {
-                    Some(view_function_call_result::Result::Error(error)) => {
-                        tonic::Code::from(error.code)
-                    }
-                    _ => tonic::Code::Ok,
-                }
-            }));
-        }
         Ok(append_info_headers!(response, self.reader.clone()))
     }
 }
 
-// === Shared helpers for execute and simulate ===
+// === Shared helpers for execute, simulate and view ===
+
+/// Simulates `transaction` on the blocking thread pool, in the current span.
+/// When the returned future is dropped, a simulation that waits for a thread
+/// of the pool does not start. A running simulation runs to its end.
+async fn run_simulation(
+    executor: &Arc<dyn TransactionExecutor>,
+    transaction: iota_sdk_types::Transaction,
+    checks: VmChecks,
+) -> Result<SimulateTransactionResult, RpcError> {
+    let executor = executor.clone();
+    // A thread of the pool does not inherit the span of the request.
+    let span = tracing::Span::current();
+    // Off the serving threads, as a simulation can run long enough to stall the
+    // requests that share a serving thread with it.
+    let simulation_task = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+        span.in_scope(|| executor.simulate_transaction(transaction, checks))
+    }));
+    simulation_task
+        .await
+        .map_err(|e| {
+            // A panic message can hold internal state, so only the node log
+            // gets it.
+            tracing::error!("Transaction simulation task failed: {e}");
+            RpcError::new(tonic::Code::Internal, "transaction simulation task failed")
+        })?
+        .map_err(|e| {
+            RpcError::new(
+                if matches!(e, IotaError::UserInput { .. }) {
+                    tonic::Code::InvalidArgument
+                } else {
+                    tonic::Code::Internal
+                },
+                format!("transaction simulation failed: {e}"),
+            )
+        })
+}
 
 /// Validate that a batch is non-empty and within the size limit.
 fn validate_batch_size(items_len: usize, max_batch: usize) -> Result<(), RpcError> {
