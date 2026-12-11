@@ -2483,7 +2483,8 @@ mod tests {
                 max_hops: 4,
                 ..ROW
             },
-            // An inner forwarder that reads another header ends the walk.
+            // An inner forwarder reads its own header. The walk stops at it if that
+            // header holds no value.
             Row {
                 name: "C9 an inner forwarder reads its own header, which holds no value",
                 forwarders: &[(F, None), (S, Some(SERVICE_HEADER))],
