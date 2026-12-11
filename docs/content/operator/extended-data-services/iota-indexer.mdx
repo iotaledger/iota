@@ -99,7 +99,7 @@ At least one source must be configured. The CLI accepts:
 
 ### Limits of the fullnode
 
-A fullnode can limit how much each client asks of it (see [Activate DoS Protection](../activate_DoS_protection_for_validators.mdx)). It limits the writer as one client: the address from which the writer connects, unless that address is a listed forwarder. The writer names no users, so the calls of a listed writer have no client: the fullnode serves them with no limit under the default action `limit`, and refuses them under `deny`. Connect the writer from an address that is not listed, and give it an allow rule under `deny`. The JSON-RPC reader names its users to the fullnode, and can connect from another address; see [JSON-RPC](./json-rpc.mdx#limits-of-the-fullnode).
+A fullnode can limit how much each client asks of it (see [Activate DoS Protection](../activate_DoS_protection_for_validators.mdx)). It limits the writer as one client: the address from which the writer connects. The writer names no users, so when that address is a listed forwarder, the fullnode takes the forwarder as the client of each call and limits all of them together. Under the default action `deny` the fullnode refuses the writer unless an allow rule names its address. The JSON-RPC reader names its users to the fullnode, and can connect from another address; see [JSON-RPC](./json-rpc.mdx#limits-of-the-fullnode).
 
 ### Colocated fullnode
 
