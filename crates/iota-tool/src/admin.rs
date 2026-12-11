@@ -254,9 +254,8 @@ impl TrafficControlCommand {
     ) -> Result<()> {
         match self {
             Self::Status => {
-                let status: TrafficControlStatus =
-                    admin_api.get(TRAFFIC_CONTROL_ROUTE, &()).await?;
-                print_status(&status, output)?;
+                let answer = admin_api.get(TRAFFIC_CONTROL_ROUTE, &()).await?;
+                print_read(answer, TRAFFIC_CONTROL_ROUTE, output, print_status)?;
             }
             Self::Set(args) => {
                 let params = TrafficControlReconfigParams {
@@ -282,20 +281,24 @@ impl TrafficControlCommand {
                     .change(Method::POST, TRAFFIC_CONTROL_ROUTE, &params)
                     .await?;
                 write!(output.notes, "{answer}")?;
-                let status: TrafficControlStatus =
-                    admin_api.get(TRAFFIC_CONTROL_ROUTE, &()).await.context(
-                        "the node accepted the request, but reading the settings in force \
-                         failed; a node of an older version may have ignored the settings it \
-                         does not know",
-                    )?;
-                print_status(&status, output)?;
+                let answer = admin_api.get(TRAFFIC_CONTROL_ROUTE, &()).await.context(
+                    "the node accepted the request, but reading the settings in force \
+                     failed; a node of an older version may have ignored the settings it \
+                     does not know",
+                )?;
+                print_read(answer, TRAFFIC_CONTROL_ROUTE, output, print_status)?;
                 writeln!(output.notes, "{SAVE_HINT}")?;
             }
             Self::AccessRules(AccessRulesCommand::List) => {
-                let rules: AccessRules = admin_api
+                let answer = admin_api
                     .get(TRAFFIC_CONTROL_ACCESS_RULES_ROUTE, &())
                     .await?;
-                print_rules(&rules, output)?;
+                print_read(
+                    answer,
+                    TRAFFIC_CONTROL_ACCESS_RULES_ROUTE,
+                    output,
+                    print_rules,
+                )?;
             }
             Self::AccessRules(AccessRulesCommand::Add(change)) => {
                 change_rule(admin_api, Method::POST, change, output).await?;
@@ -307,14 +310,21 @@ impl TrafficControlCommand {
                 let dry_run = if output.json {
                     false
                 } else {
-                    let status: TrafficControlStatus =
-                        admin_api.get(TRAFFIC_CONTROL_ROUTE, &()).await?;
+                    let status: TrafficControlStatus = from_answer(
+                        admin_api.get(TRAFFIC_CONTROL_ROUTE, &()).await?,
+                        TRAFFIC_CONTROL_ROUTE,
+                    )?;
                     status.dry_run
                 };
-                let blocklist: BlockedClients = admin_api
+                let answer = admin_api
                     .get(TRAFFIC_CONTROL_BLOCKLIST_ROUTE, &BlocklistQuery { limit })
                     .await?;
-                print_blocklist(&blocklist, dry_run, output)?;
+                print_read(
+                    answer,
+                    TRAFFIC_CONTROL_BLOCKLIST_ROUTE,
+                    output,
+                    |blocklist, output| print_blocklist(blocklist, dry_run, output),
+                )?;
             }
             Self::Unblock { client } => {
                 let answer = admin_api
@@ -327,13 +337,18 @@ impl TrafficControlCommand {
                 print_answer(&answer, output)?;
             }
             Self::SimulationGasBalances { top } => {
-                let balances: SimulationGasBalances = admin_api
+                let answer = admin_api
                     .get(
                         TRAFFIC_CONTROL_SIMULATION_GAS_BALANCES_ROUTE,
                         &SimulationGasBalancesQuery { top },
                     )
                     .await?;
-                print_gas_balances(&balances, output)?;
+                print_read(
+                    answer,
+                    TRAFFIC_CONTROL_SIMULATION_GAS_BALANCES_ROUTE,
+                    output,
+                    print_gas_balances,
+                )?;
             }
             Self::Save {
                 config,
@@ -377,6 +392,31 @@ async fn change_rule(
     print_answer(&answer, output)?;
     writeln!(output.notes, "{SAVE_HINT}")?;
     Ok(())
+}
+
+/// Prints `answer`, what the node answers to a read of `path`: as it came with
+/// `--json`, otherwise with `print_table` once read as this tool knows it.
+fn print_read<T: DeserializeOwned>(
+    answer: serde_json::Value,
+    path: &str,
+    output: &mut Output<'_>,
+    print_table: impl FnOnce(&T, &mut Output<'_>) -> Result<()>,
+) -> Result<()> {
+    if output.json {
+        return print_json(&answer, output.out);
+    }
+    print_table(&from_answer(answer, path)?, output)
+}
+
+/// `answer`, what the node answers to a read of `path`, read as this tool knows
+/// it.
+fn from_answer<T: DeserializeOwned>(answer: serde_json::Value, path: &str) -> Result<T> {
+    serde_json::from_value(answer).with_context(|| {
+        format!(
+            "cannot read the answer of the node to {path}; use the iota-tool of the same \
+             version as the node"
+        )
+    })
 }
 
 /// Prints the text the node answers to a change.
@@ -794,7 +834,8 @@ impl AdminClient {
         format!("{}{path}", self.url.as_str().trim_end_matches('/'))
     }
 
-    async fn get<T: DeserializeOwned>(&self, path: &str, query: &impl Serialize) -> Result<T> {
+    /// Reads the JSON that the node answers to a read of `path`.
+    async fn get(&self, path: &str, query: &impl Serialize) -> Result<serde_json::Value> {
         let response = self
             .http
             .get(self.url(path))
@@ -864,9 +905,6 @@ fn threshold_or_off(threshold: Option<u64>) -> String {
 }
 
 fn print_status(status: &TrafficControlStatus, output: &mut Output<'_>) -> Result<()> {
-    if output.json {
-        return print_json(status, output.out);
-    }
     let mut table = Table::new();
     table.set_header(["Setting", "Value"]);
     for (setting, value) in [
@@ -919,9 +957,6 @@ fn default_action(action: DefaultAction) -> String {
 }
 
 fn print_rules(rules: &AccessRules, output: &mut Output<'_>) -> Result<()> {
-    if output.json {
-        return print_json(rules, output.out);
-    }
     let mut table = Table::new();
     table.set_header(["#", "Action", "Network"]);
     for (position, rule) in rules.rules.iter().enumerate() {
@@ -954,16 +989,13 @@ fn blocklist_table(blocklist: &BlockedClients) -> Table {
     table
 }
 
-/// Prints `blocklist` as JSON, or as a table that starts with a line on dry
-/// run when `dry_run` is set.
+/// Prints `blocklist` as a table that starts with a line on dry run when
+/// `dry_run` is set.
 fn print_blocklist(
     blocklist: &BlockedClients,
     dry_run: bool,
     output: &mut Output<'_>,
 ) -> Result<()> {
-    if output.json {
-        return print_json(blocklist, output.out);
-    }
     if dry_run {
         writeln!(output.out, "Dry run is on: the node serves these clients")?;
     }
@@ -979,9 +1011,6 @@ fn print_blocklist(
 }
 
 fn print_gas_balances(balances: &SimulationGasBalances, output: &mut Output<'_>) -> Result<()> {
-    if output.json {
-        return print_json(balances, output.out);
-    }
     let mut table = Table::new();
     table.set_header(["Client", "Simulation gas balance"]);
     for balance in &balances.balances {
@@ -1542,7 +1571,7 @@ mod tests {
         );
         let missing = AdminClient::new(&node.url)
             .unwrap()
-            .get::<serde_json::Value>("/no-such-route", &())
+            .get("/no-such-route", &())
             .await
             .unwrap_err();
         assert!(
@@ -1551,7 +1580,7 @@ mod tests {
         );
         let text = AdminClient::new(&node.url)
             .unwrap()
-            .get::<serde_json::Value>("/text", &())
+            .get("/text", &())
             .await
             .unwrap_err();
         assert_eq!(
@@ -1562,7 +1591,7 @@ mod tests {
         // Nothing listens on port 1.
         let down = AdminClient::new("127.0.0.1:1")
             .unwrap()
-            .get::<serde_json::Value>("/traffic-control", &())
+            .get("/traffic-control", &())
             .await
             .unwrap_err();
         assert!(down.to_string().contains("cannot be reached"), "{down}");
@@ -1741,6 +1770,61 @@ mod tests {
             serde_json::from_str::<SimulationGasBalances>(&out).unwrap(),
             SimulationGasBalances::default()
         );
+    }
+
+    /// The answer of `value` with the field `newer-field`, as a later node
+    /// answers it.
+    fn with_newer_field(value: &impl Serialize) -> serde_json::Value {
+        let mut answer = serde_json::to_value(value).unwrap();
+        answer["newer-field"] = serde_json::json!({ "count": 7 });
+        answer
+    }
+
+    #[tokio::test]
+    async fn json_prints_the_answer_of_a_later_node_with_its_new_fields() {
+        let node = start_admin_server(policy()).await;
+        let status = with_newer_field(&node.status());
+        let rules = with_newer_field(&node.state.traffic_control_access_rules().unwrap());
+        let blocklist = with_newer_field(&BlockedClients::default());
+        let balances = with_newer_field(&SimulationGasBalances::default());
+        let answered = |answer: &serde_json::Value| {
+            let answer = answer.clone();
+            get(move || async move { axum::Json(answer) })
+        };
+        let url = serve_on_a_free_port(
+            Router::new()
+                .route(
+                    TRAFFIC_CONTROL_ROUTE,
+                    answered(&status).post(|| async { "Traffic control configured.\n" }),
+                )
+                .route(TRAFFIC_CONTROL_ACCESS_RULES_ROUTE, answered(&rules))
+                .route(TRAFFIC_CONTROL_BLOCKLIST_ROUTE, answered(&blocklist))
+                .route(
+                    TRAFFIC_CONTROL_SIMULATION_GAS_BALANCES_ROUTE,
+                    answered(&balances),
+                ),
+        )
+        .await;
+        for (args, expected) in [
+            (&["traffic-control", "status"][..], &status),
+            (&["traffic-control", "access-rules", "list"], &rules),
+            (&["traffic-control", "blocklist"], &blocklist),
+            (&["traffic-control", "simulation-gas-balances"], &balances),
+            (
+                &["traffic-control", "set", "--spam-threshold", "5"],
+                &status,
+            ),
+        ] {
+            let mut with_json = vec!["--json"];
+            with_json.extend_from_slice(args);
+            let printed = run(&url, &with_json).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&printed.out).unwrap(),
+                *expected,
+                "{args:?}: {}",
+                printed.out
+            );
+        }
     }
 
     /// The value in the row of `setting` of the status table `table`.
