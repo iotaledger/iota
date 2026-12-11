@@ -500,6 +500,13 @@ const POSITIVE_INT_BUCKETS: &[f64] = &[
     7000000., 10000000.,
 ];
 
+// `POSITIVE_INT_BUCKETS` up to `max_gas_price` (100 000), which also caps the
+// suggested gas price.
+const GAS_PRICE_BUCKETS: &[f64] = &[
+    1., 2., 5., 7., 10., 20., 50., 70., 100., 200., 500., 700., 1000., 2000., 5000., 7000., 10000.,
+    20000., 50000., 70000., 100000.,
+];
+
 const LATENCY_SEC_BUCKETS: &[f64] = &[
     0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1., 2., 3., 4., 5., 6., 7., 8., 9.,
     10., 20., 30., 60., 90.,
@@ -1010,7 +1017,7 @@ impl AuthorityMetrics {
                 "consensus_handler_suggested_gas_price_increase",
                 "For each transaction cancelled at sequencing for congestion, its suggested gas price minus its own gas price (0 when the suggestion is not higher), by reason: shared_object_congestion, execution_worker_congestion or transaction_dependency",
                 &["reason"],
-                POSITIVE_INT_BUCKETS.to_vec(),
+                GAS_PRICE_BUCKETS.to_vec(),
                 registry;
                 MetricLevel::Warn,
             ).unwrap(),
