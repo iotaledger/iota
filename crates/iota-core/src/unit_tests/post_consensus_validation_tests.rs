@@ -32,9 +32,15 @@ use std::{collections::BTreeSet, path::PathBuf, str::FromStr, sync::Arc, time::D
 use iota_config::verifier_signing_config::VerifierSigningConfig;
 use iota_macros::sim_test;
 use iota_protocol_config::{OverrideGuard, ProtocolConfig};
-use iota_sdk_move_types::iota_framework::{
-    account::AuthenticatorFunctionRefV1Key, deny_list::AddressKey, dynamic_field::Field,
-    object::UID,
+use iota_sdk_move_types::{
+    iota_framework::{
+        account::AuthenticatorFunctionRefV1Key,
+        builtin_authenticator_functions::builtin_authenticator_function_ref_v1,
+        deny_list::AddressKey,
+        dynamic_field::Field,
+        object::{ID, UID},
+    },
+    move_stdlib::ascii,
 };
 use iota_sdk_types::{
     Address, Argument, Command, DenyRuleSet, ExecutionStatus, GasCostSummary, Identifier,
@@ -47,7 +53,8 @@ use iota_transaction_checks::VerifierLimitsSource;
 use iota_types::{
     IOTA_FRAMEWORK_PACKAGE_ID, IOTA_SYSTEM_STATE_OBJECT_ID,
     account_abstraction::authenticator_function::{
-        AuthenticatorFunctionRefV1, derive_authenticator_function_ref_v1_dynamic_field_id,
+        AuthenticatorFunctionRefV1, AuthenticatorFunctionRefV1Ext,
+        derive_authenticator_function_ref_v1_dynamic_field_id,
     },
     attestation::{
         Attestation, AttestationData, AttestationRecord, AttestationVerdict, AttestedTransaction,
@@ -7336,11 +7343,11 @@ fn authenticator_function_ref_field(
     let field = Field {
         id: UID::from(field_id),
         name: AuthenticatorFunctionRefV1Key::default(),
-        value: AuthenticatorFunctionRefV1 {
-            package,
-            module: "object_basics".to_string(),
-            function: "authenticate".to_string(),
-        },
+        value: AuthenticatorFunctionRefV1::new(
+            ID::new(package),
+            ascii::String::new(b"object_basics".to_vec()),
+            ascii::String::new(b"authenticate".to_vec()),
+        ),
     };
     let field_type = DynamicFieldInfo::dynamic_field_type(
         StructTag::new_authenticator_function_ref_v1_key().into(),
@@ -10845,11 +10852,11 @@ fn authenticator_field(account: &Object, function: &str) -> Object {
     let account_id = account.id();
     let field_id = derive_authenticator_function_ref_v1_dynamic_field_id(account_id).unwrap();
     let account_type = account.data.as_opt_struct().unwrap().struct_tag().clone();
-    let value = AuthenticatorFunctionRefV1 {
-        package: ObjectId::random(),
-        module: "account".to_string(),
-        function: function.to_string(),
-    };
+    let value = AuthenticatorFunctionRefV1::new(
+        ID::new(ObjectId::random()),
+        ascii::String::new(b"account".to_vec()),
+        ascii::String::new(function.as_bytes().to_vec()),
+    );
     let field_type = StructTag::new_dynamic_field(
         StructTag::new_authenticator_function_ref_v1_key(),
         AuthenticatorFunctionRefV1::type_(account_type),
@@ -15204,11 +15211,7 @@ impl HandlerObjectStateSetup {
             bcs::from_bytes(field.data.as_opt_struct().unwrap().contents()).unwrap();
         assert_eq!(
             authenticator,
-            AuthenticatorFunctionRefV1 {
-                package: ObjectId::FRAMEWORK,
-                module: "builtin_authenticator_functions".to_string(),
-                function: "builtin_authenticator_v1".to_string(),
-            },
+            builtin_authenticator_function_ref_v1(),
             "{scheme:?}"
         );
 

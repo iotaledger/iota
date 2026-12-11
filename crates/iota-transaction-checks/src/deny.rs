@@ -217,7 +217,7 @@ pub fn check_authenticator_packages<'a>(
     }
     for authenticator_function_ref in authenticator_function_refs {
         let package_id = match authenticator_function_ref {
-            AuthenticatorFunctionRef::V1(v1) => v1.package,
+            AuthenticatorFunctionRef::V1(v1) => v1.package.bytes,
         };
         for dep in package_and_dependency_ids(package_id, package_store)? {
             deny_if_true!(
@@ -263,6 +263,7 @@ fn package_and_dependency_ids(
 mod tests {
     use std::collections::{BTreeMap, HashMap};
 
+    use iota_sdk_move_types::{iota_framework::object::ID, move_stdlib::ascii};
     use iota_sdk_types::{
         DenyRuleSet, MovePackage, ObjectId, TransactionDigest, UpgradeInfo, Version,
     };
@@ -331,11 +332,11 @@ mod tests {
     }
 
     fn authenticator_ref(package: ObjectId) -> AuthenticatorFunctionRef {
-        AuthenticatorFunctionRef::V1(AuthenticatorFunctionRefV1 {
-            package,
-            module: "account".to_string(),
-            function: "authenticate".to_string(),
-        })
+        AuthenticatorFunctionRef::V1(AuthenticatorFunctionRefV1::new(
+            ID::new(package),
+            ascii::String::new(b"account".to_vec()),
+            ascii::String::new(b"authenticate".to_vec()),
+        ))
     }
 
     fn deny_packages(packages: impl IntoIterator<Item = ObjectId>) -> DenyRuleSet {

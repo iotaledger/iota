@@ -18,5 +18,8 @@ iota-protocol-config.workspace = true
 iota-sdk-types.workspace = true
 iota-types.workspace = true
 
+[dev-dependencies]
+iota-sdk-move-types.workspace = true
+
 [lints]
 workspace = true

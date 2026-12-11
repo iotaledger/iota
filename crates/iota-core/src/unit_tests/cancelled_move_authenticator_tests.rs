@@ -5,6 +5,7 @@
 //! consensus has cancelled the transaction.
 
 use iota_protocol_config::ProtocolConfig;
+use iota_sdk_move_types::{iota_framework::object::ID, move_stdlib::ascii};
 use iota_sdk_types::{
     Address, ExecutionStatus, GasCostSummary, MoveAuthenticator, MoveAuthenticatorV1, MoveStruct,
     ObjectId, Owner, SharedObjectReference, StructTag, Transaction, TransactionDigest,
@@ -13,7 +14,8 @@ use iota_sdk_types::{
 use iota_types::{
     IOTA_FRAMEWORK_PACKAGE_ID,
     account_abstraction::authenticator_function::{
-        AuthenticatorFunctionRefV1, derive_authenticator_function_ref_v1_dynamic_field_id,
+        AuthenticatorFunctionRefV1, AuthenticatorFunctionRefV1Ext,
+        derive_authenticator_function_ref_v1_dynamic_field_id,
     },
     crypto::AccountPrivateKey,
     effects::TransactionEffectsAPI,
@@ -37,11 +39,11 @@ fn authenticator_function_ref_field(account: &Object) -> Object {
         StructTag::new_authenticator_function_ref_v1_key(),
         AuthenticatorFunctionRefV1::type_(account_type),
     );
-    let authenticator_function_ref = AuthenticatorFunctionRefV1 {
-        package: IOTA_FRAMEWORK_PACKAGE_ID,
-        module: "authenticator".to_string(),
-        function: "authenticate".to_string(),
-    };
+    let authenticator_function_ref = AuthenticatorFunctionRefV1::new(
+        ID::new(IOTA_FRAMEWORK_PACKAGE_ID),
+        ascii::String::new(b"authenticator".to_vec()),
+        ascii::String::new(b"authenticate".to_vec()),
+    );
     // `Field { id: UID, name: AuthenticatorFunctionRefV1Key, value }`, where the
     // key is an empty struct encoded as one `bool`.
     let contents = bcs::to_bytes(&(field_id, false, authenticator_function_ref)).unwrap();
