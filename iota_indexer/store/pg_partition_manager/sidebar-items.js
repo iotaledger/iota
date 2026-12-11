@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["EpochPartitionKey","PgPartitionStrategy"],"struct":["EpochPartitionData","PgPartitionManager"]};

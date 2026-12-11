@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_DOWNLOAD_RETRY_TIMEOUT","LOG_TARGET_PROGRESS"],"enum":["ProgressUnit"],"fn":["fetch_total_bytes","make_multi_progress","println_or_log"],"struct":["DownloadProgressBar","ProgressTicker"]};

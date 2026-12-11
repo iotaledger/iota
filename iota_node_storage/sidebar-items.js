@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"struct":["PageIter"],"trait":["GrpcIndexes","GrpcStateReader","TransactionKeyValueStoreTrait"],"type":["KVStoreCheckpointData","KVStoreTransactionData"]};
