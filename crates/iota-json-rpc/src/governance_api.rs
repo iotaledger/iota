@@ -21,13 +21,15 @@ use iota_metrics::{spawn_monitored_blocking, spawn_monitored_task};
 use iota_open_rpc::Module;
 use iota_sdk_move_types::{
     iota_framework::{dynamic_field::Field, object::ID},
-    iota_system::validator_wrapper::Validator,
+    iota_system::{
+        staking_pool::StakedIota, timelocked_staking::TimelockedStakedIota,
+        validator_wrapper::Validator,
+    },
 };
 use iota_sdk_types::{Address, ObjectId};
 use iota_types::{
     committee::EpochId,
     error::{IotaError, UserInputError},
-    governance::StakedIota,
     iota_serde::BigInt,
     iota_system_state::{
         IotaSystemState, IotaSystemStateTrait, PoolTokenExchangeRate,
@@ -37,7 +39,6 @@ use iota_types::{
         validator_summary_from_wrapper,
     },
     object::{Object, ObjectRead},
-    timelock::timelocked_staked_iota::TimelockedStakedIota,
 };
 use itertools::Itertools;
 use jsonrpsee::{RpcModule, core::RpcResult};
@@ -245,7 +246,7 @@ impl GovernanceReadApi {
             BTreeMap::<_, Vec<_>>::new(),
             |mut pools, (stake, exists)| {
                 pools
-                    .entry(stake.pool_id())
+                    .entry(*stake.pool_id())
                     .or_default()
                     .push((stake, exists));
                 pools
@@ -281,17 +282,17 @@ impl GovernanceReadApi {
             for (stake, exists) in stakes {
                 let status = stake_status(
                     system_state_summary.epoch,
-                    stake.activation_epoch(),
+                    stake.stake_activation_epoch(),
                     stake.principal(),
                     exists,
                     current_rate,
                     rate_table,
                 );
                 delegations.push(Stake {
-                    staked_iota_id: stake.id(),
+                    staked_iota_id: *stake.id(),
                     // TODO: this might change when we implement warm up period.
-                    stake_request_epoch: stake.activation_epoch().saturating_sub(1),
-                    stake_active_epoch: stake.activation_epoch(),
+                    stake_request_epoch: stake.stake_activation_epoch().saturating_sub(1),
+                    stake_active_epoch: stake.stake_activation_epoch(),
                     principal: stake.principal(),
                     status,
                 })
@@ -313,7 +314,7 @@ impl GovernanceReadApi {
             BTreeMap::<_, Vec<_>>::new(),
             |mut pools, (stake, exists)| {
                 pools
-                    .entry(stake.pool_id())
+                    .entry(*stake.staked_iota.pool_id())
                     .or_default()
                     .push((stake, exists));
                 pools
@@ -349,21 +350,27 @@ impl GovernanceReadApi {
             for (stake, exists) in stakes {
                 let status = stake_status(
                     system_state_summary.epoch,
-                    stake.activation_epoch(),
-                    stake.principal(),
+                    stake.staked_iota.stake_activation_epoch(),
+                    stake.staked_iota.principal(),
                     exists,
                     current_rate,
                     rate_table,
                 );
                 delegations.push(TimelockedStake {
-                    timelocked_staked_iota_id: stake.id(),
+                    timelocked_staked_iota_id: *stake.id(),
                     // TODO: this might change when we implement warm up period.
-                    stake_request_epoch: stake.activation_epoch().saturating_sub(1),
-                    stake_active_epoch: stake.activation_epoch(),
-                    principal: stake.principal(),
+                    stake_request_epoch: stake.staked_iota.stake_activation_epoch().saturating_sub(1),
+                    stake_active_epoch: stake.staked_iota.stake_activation_epoch(),
+                    principal: stake.staked_iota.principal(),
                     status,
                     expiration_timestamp_ms: stake.expiration_timestamp_ms(),
-                    label: stake.label().clone(),
+                    label: stake
+                        .label
+                        .map(String::try_from)
+                        .transpose()
+                        .map_err(|err| IotaError::ObjectDeserialization {
+                            error: format!("TimelockedStakedIota label is not UTF-8: {err}"),
+                        })?,
                 })
             }
             delegated_stakes.push(DelegatedTimelockedStake {

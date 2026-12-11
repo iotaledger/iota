@@ -23,6 +23,7 @@ use iota_execution::{self, Executor};
 use iota_framework::{BuiltInFramework, SystemPackage};
 use iota_genesis_common::{execute_genesis_transaction, get_genesis_protocol_config};
 use iota_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
+use iota_sdk_move_types::iota_system::staking_pool::StakedIota;
 use iota_sdk_types::{
     Address, CheckpointContents, CheckpointSummary, Command, Event, GenesisObject, Identifier,
     ObjectId, Owner, TransactionDigest, TransactionEffects, TransactionEvents, Version,
@@ -39,7 +40,6 @@ use iota_types::{
     digests::ChainIdentifier,
     epoch_data::EpochData,
     gas_coin::GasCoin,
-    governance::StakedIota,
     in_memory_storage::InMemoryStorage,
     inner_temporary_store::InnerTemporaryStore,
     iota_system_state::{IotaSystemState, IotaSystemStateTrait, get_iota_system_state},
@@ -488,7 +488,7 @@ impl Builder {
                         };
                         *owner == allocation.recipient_address
                             && s.principal() == allocation.amount_nanos
-                            && s.pool_id() == staking_pool_id
+                            && *s.pool_id() == staking_pool_id
                     })
                     .map(|(k, _)| *k)
                     .expect("all allocations should be present");
@@ -499,8 +499,8 @@ impl Builder {
                     Owner::Address(allocation.recipient_address)
                 );
                 assert_eq!(staked_iota_object.1.principal(), allocation.amount_nanos);
-                assert_eq!(staked_iota_object.1.pool_id(), staking_pool_id);
-                assert_eq!(staked_iota_object.1.activation_epoch(), 0);
+                assert_eq!(*staked_iota_object.1.pool_id(), staking_pool_id);
+                assert_eq!(staked_iota_object.1.stake_activation_epoch(), 0);
             } else {
                 let gas_object_id = gas_objects
                     .iter()

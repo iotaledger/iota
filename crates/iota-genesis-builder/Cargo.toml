@@ -28,6 +28,7 @@ iota-framework-snapshot.workspace = true
 iota-genesis-common.workspace = true
 iota-multiaddr.workspace = true
 iota-protocol-config.workspace = true
+iota-sdk-move-types = { workspace = true, features = ["serde"] }
 iota-sdk-types.workspace = true
 iota-types.workspace = true
 move-binary-format.workspace = true

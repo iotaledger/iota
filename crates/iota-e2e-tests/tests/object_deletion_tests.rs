@@ -11,11 +11,12 @@ mod sim_only_tests {
     use iota_json_rpc_types::{IotaPastObjectResponse, StakeStatus};
     use iota_macros::sim_test;
     use iota_node::IotaNode;
+    use iota_sdk_move_types::iota_system::staking_pool::StakedIota;
     use iota_sdk_types::{Identifier, ObjectId, TransactionDigest, TransactionEffects, Version};
     use iota_test_transaction_builder::publish_package;
     use iota_types::{
-        effects::TransactionEffectsAPI, governance::StakedIota,
-        messages_checkpoint::CheckpointSequenceNumber, storage::ObjectKey, transaction::CallArg,
+        effects::TransactionEffectsAPI, messages_checkpoint::CheckpointSequenceNumber,
+        storage::ObjectKey, transaction::CallArg,
     };
     use test_cluster::{TestCluster, TestClusterBuilder, override_pcool_flow};
     use tokio::time::timeout;
