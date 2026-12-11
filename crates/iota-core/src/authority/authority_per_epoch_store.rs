@@ -7238,9 +7238,9 @@ impl AuthorityPerEpochStore {
                             && self
                                 .protocol_config
                                 .report_pending_transaction_dependency_error();
-                        let suggested_gas_price = if for_dependency
-                            && (within_limit || cancelled_for_dependency)
-                        {
+                        let suggested_gas_price = if cancelled_for_dependency {
+                            None
+                        } else if for_dependency && within_limit {
                             // The transaction waits for its dependency, not for its own
                             // objects, so this deferral records no price of its own. It
                             // keeps the one an earlier deferral recorded, if any.
