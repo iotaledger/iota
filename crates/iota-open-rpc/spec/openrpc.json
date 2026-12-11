@@ -1945,6 +1945,7 @@
                 "max_deferral_rounds_for_congestion_control": {
                   "u64": "10"
                 },
+                "max_deferral_rounds_for_congestion_control_for_randomness": null,
                 "max_dependency_depth": {
                   "u64": "100"
                 },
