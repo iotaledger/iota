@@ -1,15 +1,14 @@
 // Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use iota_sdk_move_types::iota_framework::object::UID;
+use iota_sdk_move_types::iota_framework::{
+    coin::{CoinMetadata, TreasuryCap},
+    object::UID,
+};
 use iota_sdk_types::ObjectData;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    coin::{CoinMetadata, TreasuryCap},
-    error::IotaError,
-    object::Object,
-};
+use crate::{error::IotaError, object::Object};
 
 /// The purpose of a CoinManager is to allow access to all
 /// properties of a Coin on-chain from within a single shared object
@@ -22,9 +21,9 @@ pub struct CoinManager {
     /// The unique identifier of the object.
     pub id: UID,
     /// The original TreasuryCap object as returned by `create_currency`
-    pub treasury_cap: TreasuryCap,
+    pub treasury_cap: TreasuryCap<()>,
     /// Metadata object, original one from the `coin` module, if available
-    pub metadata: Option<CoinMetadata>,
+    pub metadata: Option<CoinMetadata<()>>,
     /// Immutable Metadata object, only to be used as a last resort if the
     /// original metadata is frozen
     pub immutable_metadata: Option<ImmutableCoinMetadata>,

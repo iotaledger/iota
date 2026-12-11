@@ -2,12 +2,11 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use iota_sdk_move_types::iota_framework::balance::Supply;
+use std::string::FromUtf8Error;
+
+use iota_sdk_move_types::iota_framework::{balance::Supply, coin::CoinMetadata};
 use iota_sdk_types::{ObjectDigest, ObjectId, ObjectReference, TransactionDigest, Version};
-use iota_types::{
-    coin::CoinMetadata, error::IotaError, messages_checkpoint::CheckpointSequenceNumber,
-    object::Object,
-};
+use iota_types::{error::IotaError, messages_checkpoint::CheckpointSequenceNumber, object::Object};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
@@ -117,13 +116,14 @@ pub struct IotaCoinMetadata {
 impl TryFrom<Object> for IotaCoinMetadata {
     type Error = IotaError;
     fn try_from(object: Object) -> Result<Self, Self::Error> {
-        let metadata: CoinMetadata = object.try_into()?;
-        Ok(metadata.into())
+        let metadata: CoinMetadata<()> = object.try_into()?;
+        metadata.try_into()
     }
 }
 
-impl From<CoinMetadata> for IotaCoinMetadata {
-    fn from(metadata: CoinMetadata) -> Self {
+impl TryFrom<CoinMetadata<()>> for IotaCoinMetadata {
+    type Error = IotaError;
+    fn try_from(metadata: CoinMetadata<()>) -> Result<Self, Self::Error> {
         let CoinMetadata {
             decimals,
             name,
@@ -131,15 +131,23 @@ impl From<CoinMetadata> for IotaCoinMetadata {
             description,
             icon_url,
             id,
+            ..
         } = metadata;
-        Self {
+        let not_utf8 = |field: &str, err: FromUtf8Error| IotaError::ObjectDeserialization {
+            error: format!("CoinMetadata {field} is not UTF-8: {err}"),
+        };
+        Ok(Self {
             id: Some(*id.object_id()),
             decimals,
-            name,
-            symbol,
-            description,
-            icon_url,
-        }
+            name: String::try_from(name).map_err(|err| not_utf8("name", err))?,
+            symbol: String::try_from(symbol).map_err(|err| not_utf8("symbol", err))?,
+            description: String::try_from(description)
+                .map_err(|err| not_utf8("description", err))?,
+            icon_url: icon_url
+                .map(String::try_from)
+                .transpose()
+                .map_err(|err| not_utf8("icon_url", err))?,
+        })
     }
 }
 
@@ -155,4 +163,49 @@ pub struct IotaCirculatingSupply {
     pub circulating_supply_percentage: f64,
     /// Timestamp (UTC) when the circulating supply was calculated.
     pub at_checkpoint: CheckpointSequenceNumber,
+}
+
+#[cfg(test)]
+mod tests {
+    use iota_sdk_move_types::{
+        iota_framework::{coin::CoinMetadata, object::UID, url::Url},
+        move_stdlib::{ascii, string},
+    };
+    use iota_sdk_types::ObjectId;
+
+    use super::IotaCoinMetadata;
+
+    fn coin_metadata(name: Vec<u8>) -> CoinMetadata<()> {
+        CoinMetadata::new(
+            UID::new(ObjectId::ZERO),
+            6,
+            string::String::new(name),
+            ascii::String::new(b"TST".to_vec()),
+            string::String::new(b"a test coin".to_vec()),
+            Some(Url::try_from_ascii("https://example.com/icon.png").unwrap()),
+        )
+    }
+
+    #[test]
+    fn coin_metadata_fields_convert() {
+        let metadata = IotaCoinMetadata::try_from(coin_metadata(b"Test".to_vec())).unwrap();
+        assert_eq!(metadata.id, Some(ObjectId::ZERO));
+        assert_eq!(metadata.decimals, 6);
+        assert_eq!(metadata.name, "Test");
+        assert_eq!(metadata.symbol, "TST");
+        assert_eq!(metadata.description, "a test coin");
+        assert_eq!(
+            metadata.icon_url.as_deref(),
+            Some("https://example.com/icon.png")
+        );
+    }
+
+    #[test]
+    fn coin_metadata_non_utf8_name_is_an_error() {
+        let err = IotaCoinMetadata::try_from(coin_metadata(vec![0xff])).unwrap_err();
+        assert!(
+            err.to_string().contains("CoinMetadata name is not UTF-8"),
+            "{err}"
+        );
+    }
 }

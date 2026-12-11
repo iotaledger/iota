@@ -6,7 +6,11 @@ use fastcrypto::traits::ToFromBytes;
 use iota_multiaddr::Multiaddr;
 use iota_sdk_move_types::{
     iota_framework::{
-        bag::Bag, balance::Balance, iota::IOTA, object::ID, system_admin_cap::IotaSystemAdminCap,
+        bag::Bag,
+        balance::Balance,
+        iota::{IOTA, IotaTreasuryCap},
+        object::ID,
+        system_admin_cap::IotaSystemAdminCap,
         table::Table,
     },
     iota_system::validator_wrapper::Validator,
@@ -21,7 +25,6 @@ use crate::{
         AuthorityPublicKey, AuthorityPublicKeyBytes, NetworkPublicKey, network_pubkey_from_bytes,
     },
     error::IotaError,
-    gas_coin::IotaTreasuryCap,
     iota_system_state::{
         AdvanceEpochParams, IotaSystemStateTrait,
         epoch_start_iota_system_state::{EpochStartSystemState, EpochStartValidatorInfoV1},

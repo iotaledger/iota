@@ -7,12 +7,7 @@ use std::{
     fmt::{Display, Formatter},
 };
 
-use iota_sdk_move_types::iota_framework::{
-    balance::{Balance, Supply},
-    coin::Coin,
-    iota::IOTA,
-    object::UID,
-};
+use iota_sdk_move_types::iota_framework::{balance::Balance, coin::Coin, iota::IOTA, object::UID};
 use iota_sdk_types::{
     Address, MoveStruct, ObjectData, ObjectId, Owner, TransactionDigest, Version,
 };
@@ -20,7 +15,6 @@ use move_core_types::annotated_value::MoveStructLayout;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    coin::TreasuryCap,
     error::{ExecutionError, ExecutionErrorKind},
     move_layout::MoveLayout,
     object::{MoveStructExt, OBJECT_START_VERSION, Object},
@@ -157,24 +151,6 @@ mod checked {
     impl Display for GasCoin {
         fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
             write!(f, "Coin {{ id: {}, value: {} }}", self.id(), self.value())
-        }
-    }
-
-    // Rust version of the IotaTreasuryCap type
-    #[derive(Debug, Serialize, Deserialize, Clone, Eq, PartialEq)]
-    pub struct IotaTreasuryCap {
-        pub inner: TreasuryCap,
-    }
-
-    impl IotaTreasuryCap {
-        /// Returns the `TreasuryCap<IOTA>` object ID.
-        pub fn id(&self) -> &ObjectId {
-            self.inner.id.object_id()
-        }
-
-        /// Returns the total `Supply` of `Coin<IOTA>`.
-        pub fn total_supply(&self) -> &Supply<()> {
-            &self.inner.total_supply
         }
     }
 }

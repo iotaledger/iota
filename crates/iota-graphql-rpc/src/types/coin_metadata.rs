@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use async_graphql::{connection::Connection, *};
+use iota_sdk_move_types::iota_framework::coin::{CoinMetadata as NativeCoinMetadata, TreasuryCap};
 use iota_sdk_types::{StructTag, TypeTag};
-use iota_types::coin::{CoinMetadata as NativeCoinMetadata, TreasuryCap};
 
 use crate::{
     config::DEFAULT_PAGE_SIZE,
@@ -35,7 +35,7 @@ use crate::{
 
 pub(crate) struct CoinMetadata {
     pub super_: MoveObject,
-    pub native: NativeCoinMetadata,
+    pub native: NativeCoinMetadata<()>,
 }
 
 pub(crate) enum CoinMetadataDowncastError {
@@ -293,22 +293,26 @@ impl CoinMetadata {
     }
 
     /// Full, official name of the token.
-    async fn name(&self) -> Option<&str> {
-        Some(&self.native.name)
+    async fn name(&self) -> Result<Option<&str>> {
+        Ok(Some(utf8("name", &self.native.name.bytes)?))
     }
 
     /// The token's identifying abbreviation.
-    async fn symbol(&self) -> Option<&str> {
-        Some(&self.native.symbol)
+    async fn symbol(&self) -> Result<Option<&str>> {
+        Ok(Some(utf8("symbol", &self.native.symbol.bytes)?))
     }
 
     /// Optional description of the token, provided by the creator of the token.
-    async fn description(&self) -> Option<&str> {
-        Some(&self.native.description)
+    async fn description(&self) -> Result<Option<&str>> {
+        Ok(Some(utf8("description", &self.native.description.bytes)?))
     }
 
-    async fn icon_url(&self) -> Option<&str> {
-        self.native.icon_url.as_deref()
+    async fn icon_url(&self) -> Result<Option<&str>> {
+        self.native
+            .icon_url
+            .as_ref()
+            .map(|icon_url| utf8("icon_url", &icon_url.url.bytes))
+            .transpose()
     }
 
     /// The overall quantity of tokens that will be issued.
@@ -395,7 +399,7 @@ impl CoinMetadata {
             };
 
             let native = object.native_impl();
-            let treasury_cap = TreasuryCap::try_from(native.clone()).map_err(|e| {
+            let treasury_cap = TreasuryCap::<()>::try_from(native.clone()).map_err(|e| {
                 Error::Internal(format!(
                     "Error while deserializing treasury cap {}: {e}",
                     object.address,
@@ -421,4 +425,10 @@ impl TryFrom<&MoveObject> for CoinMetadata {
                 .map_err(CoinMetadataDowncastError::Bcs)?,
         })
     }
+}
+
+fn utf8<'a>(field: &str, bytes: &'a [u8]) -> Result<&'a str> {
+    std::str::from_utf8(bytes)
+        .map_err(|e| Error::Internal(format!("CoinMetadata {field} is not UTF-8: {e}")))
+        .extend()
 }
