@@ -1,0 +1,61 @@
+name: Update Rust SDK
+
+# Runs scripts/update_rust_sdk.sh on the branch the workflow is started from
+# and opens a draft PR against that branch with the result.
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "iota-rust-sdk commit to pin (leave empty to pin the latest crates.io releases)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  # Allow more retries for network requests in cargo (downloading crates) and
+  # rustup (installing toolchains). This should help to reduce flaky CI failures
+  # from transient network timeouts or other issues.
+  CARGO_NET_RETRY: 10
+  RUSTUP_MAX_RETRIES: 10
+
+jobs:
+  update-rust-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Run update_rust_sdk.sh
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          scripts/update_rust_sdk.sh "$COMMIT"
+          if [ -n "$COMMIT" ]; then
+            echo "SDK_TITLE_TARGET=\`${COMMIT:0:8}\`" >> "$GITHUB_ENV"
+            echo "SDK_BODY_TARGET=iotaledger/iota-rust-sdk@$COMMIT" >> "$GITHUB_ENV"
+          else
+            echo "SDK_TITLE_TARGET=their latest crates.io releases" >> "$GITHUB_ENV"
+            echo "SDK_BODY_TARGET=their latest crates.io releases" >> "$GITHUB_ENV"
+          fi
+
+      # Opened as a draft because a PR created with the workflow token does not
+      # start CI; marking it ready for review does.
+      - name: Create pull request
+        uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8.1.1
+        with:
+          branch: chore/update-rust-sdk-${{ github.ref_name }}
+          title: "chore(deps): pin the iota-rust-sdk crates to ${{ env.SDK_TITLE_TARGET }}"
+          commit-message: "chore(deps): pin the iota-rust-sdk crates to ${{ env.SDK_TITLE_TARGET }}"
+          body: |
+            # Description of change
+
+            Automated run of `scripts/update_rust_sdk.sh`, pinning the iota-rust-sdk crates to ${{ env.SDK_BODY_TARGET }}.
+
+            Opened as a draft: push any change the node needs to build against the new SDK, then mark the PR ready for review to start CI.
+          draft: true
+          delete-branch: true
+          sign-commits: true
