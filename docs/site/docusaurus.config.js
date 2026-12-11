@@ -328,6 +328,14 @@ const config = {
               to: '/users/iota-wallet/how-to/import/ledger',
             },
             {
+              from: '/developer/move/explanations/account-abstraction',
+              to: '/developer/account-abstraction/explanations',
+            },
+            {
+              from: '/developer/move/how-tos/account-abstraction',
+              to: '/developer/account-abstraction/how-tos',
+            },
+            {
               from: '/developer/iota-notarization/getting-started',
               to: '/developer/iota-notarization/single-notarization/getting-started',
             },
