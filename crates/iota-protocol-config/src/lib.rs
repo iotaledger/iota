@@ -341,6 +341,8 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             in testnet.
 //             Accept `ClaimAccount` transactions, with the bounds on a claim's
 //             cost, in testnet.
+// Version 44: Limit the input objects that post-consensus validation reads
+//             per commit on devnet.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -1895,6 +1897,13 @@ pub struct ProtocolConfig {
     /// from protocol version 39. Required by `enable_pcool_flow` from that
     /// version.
     pcool_deterministic_validation_horizon_distance: Option<u64>,
+
+    /// Maximum number of input objects that post-consensus validation reads
+    /// for the user transactions of one consensus commit. A transaction whose
+    /// declared inputs do not fit in what is left of it is dropped at that
+    /// commit and can be kept when sequenced again. Unset means no limit. Set
+    /// on Devnet from protocol version 44.
+    pcool_max_input_objects_validated_per_commit: Option<u64>,
 
     /// Scorer version. When set to `None`, MisbehaviorReports are not sent nor
     /// considered valid. When set to `Some(version)`, scores are included in
@@ -3500,6 +3509,7 @@ impl ProtocolConfig {
             max_concurrent_execution_workers: None,
 
             pcool_deterministic_validation_horizon_distance: None,
+            pcool_max_input_objects_validated_per_commit: None,
 
             scorer_version: None,
             consensus_absent_rounds_min_gap: None,
@@ -4532,7 +4542,13 @@ impl ProtocolConfig {
                         cfg.feature_flags.enable_claim_account_transaction = true;
                     }
                 }
-                44 => {}
+                44 => {
+                    if chain != Chain::Testnet && chain != Chain::Mainnet {
+                        // Limit the input objects that post-consensus validation
+                        // reads per commit.
+                        cfg.pcool_max_input_objects_validated_per_commit = Some(8_192);
+                    }
+                }
                 // Use this template when making changes:
                 //
                 //     // modify an existing constant.
