@@ -10,7 +10,7 @@ use iota_types::{
     is_object, is_object_vector, is_primitive,
     move_package::{FnInfoMap, is_test_fun},
     randomness_state::is_mutable_random,
-    transfer::Receiving,
+    transfer::is_receiving,
 };
 use move_binary_format::{
     CompiledModule,
@@ -246,7 +246,7 @@ fn verify_param_type(
     if is_primitive(view, function_type_args, param)
         || is_object(view, function_type_args, param)?
         || is_object_vector(view, function_type_args, param)?
-        || Receiving::is_receiving(view, param)
+        || is_receiving(view, param)
     {
         Ok(())
     } else {

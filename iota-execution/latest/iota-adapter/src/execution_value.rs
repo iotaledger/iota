@@ -2,12 +2,13 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
+use iota_sdk_move_types::iota_framework::{object::ID, transfer::Receiving};
 use iota_sdk_types::{Address, CommandArgumentError, ObjectId, Owner, Version};
 use iota_types::{
     coin::Coin,
     error::{ExecutionError, ExecutionErrorKind},
     storage::{BackingPackageStore, ChildObjectResolver, StorageView},
-    transfer::Receiving,
+    transfer::ReceivingExt,
 };
 use move_binary_format::file_format::AbilitySet;
 use move_core_types::identifier::IdentStr;
@@ -207,7 +208,7 @@ impl Value {
             Value::Object(obj_value) => obj_value.write_bcs_bytes(buf, bound)?,
             Value::Raw(_, bytes) => buf.extend(bytes),
             Value::Receiving(id, version, _) => {
-                buf.extend(Receiving::new(*id, *version).to_bcs_bytes())
+                buf.extend(Receiving::<()>::new(ID::new(*id), version.as_u64()).to_bcs_bytes())
             }
         }
         if let Some(bound) = bound {
