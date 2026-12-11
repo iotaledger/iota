@@ -3770,7 +3770,7 @@ async fn test_handle_transaction_impl_returns_the_stored_signature_for_another_c
     // A copy that passed the check at the top of `handle_transaction` before the
     // first copy was stored.
     let long_signed = authority_state
-        .handle_transaction_impl(long_copy, &epoch_store)
+        .handle_transaction_impl(long_copy.clone(), &epoch_store)
         .await
         .unwrap();
 
@@ -3783,6 +3783,26 @@ async fn test_handle_transaction_impl_returns_the_stored_signature_for_another_c
         .unwrap()
         .unwrap();
     assert_eq!(stored.signatures(), short_copy.signatures());
+
+    // A copy whose signing failed after the first copy was stored.
+    let err = {
+        let _reconfiguration_guard = authority_state.execution_lock_for_reconfiguration().await;
+        authority_state
+            .handle_transaction_impl(long_copy.clone(), &epoch_store)
+            .await
+            .unwrap_err()
+    };
+    assert!(matches!(err, IotaError::ValidatorHaltedAtEpochEnd));
+    let result = authority_state.handle_transaction_failure(
+        long_copy.digest(),
+        long_copy.signatures(),
+        err,
+        &epoch_store,
+    );
+    assert!(matches!(
+        result,
+        Err(IotaError::TxAlreadySignedWithDifferentUserSigs)
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3823,23 +3843,35 @@ async fn test_handle_transaction_signs_one_copy_of_a_transaction() {
                 let authority_state = authority_state.clone();
                 let epoch_store = epoch_store.clone();
                 tokio::spawn(async move {
-                    authority_state
-                        .handle_transaction(&epoch_store, transaction)
-                        .await
-                        .unwrap()
-                        .status
-                        .into_signed_for_testing()
+                    let result = authority_state
+                        .handle_transaction(&epoch_store, transaction.clone())
+                        .await;
+                    (transaction, result)
                 })
             })
             .collect();
-        let signatures: HashSet<_> = futures::future::join_all(tasks)
-            .await
-            .into_iter()
-            .map(|signature| bcs::to_bytes(&signature.unwrap()).unwrap())
-            .collect();
+        let results = futures::future::join_all(tasks).await;
+        let stored = epoch_store
+            .get_signed_transaction(short_copy.digest())
+            .unwrap()
+            .unwrap();
+        let mut signatures = HashSet::new();
+        for result in results {
+            let (transaction, result) = result.unwrap();
+            if transaction.signatures() == stored.signatures() {
+                let signature = result.unwrap().status.into_signed_for_testing();
+                signatures.insert(bcs::to_bytes(&signature).unwrap());
+            } else {
+                // The signature over the stored copy does not verify over this copy.
+                assert!(matches!(
+                    result,
+                    Err(IotaError::TxAlreadySignedWithDifferentUserSigs)
+                ));
+            }
+        }
         assert_eq!(
-            signatures.len(),
-            1,
+            signatures,
+            HashSet::from([bcs::to_bytes(stored.auth_sig()).unwrap()]),
             "the validator signed both copies of {}",
             short_copy.digest()
         );
