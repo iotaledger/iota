@@ -589,12 +589,12 @@ mod tests {
         );
     }
 
-    /// A forwarder request whose client IP header names no usable user has no
-    /// client, so the method sees the address of the connection: a deny rule
-    /// for the forwarder refuses it, and a deny rule for the address in the
-    /// header does not.
+    /// A forwarder request whose client IP header names no usable user has
+    /// the forwarder as its client, so the method sees the address of the
+    /// connection: a deny rule for the forwarder refuses it, and a deny rule
+    /// for the address in the header does not.
     #[tokio::test]
-    async fn a_forwarder_request_naming_no_usable_user_has_no_client() {
+    async fn a_forwarder_request_naming_no_usable_user_is_a_request_of_the_forwarder() {
         let (router, _) = router_with_policy_config_and_methods(
             with_the_test_client_as_forwarder(&["198.51.100.7"]),
             client_methods(),

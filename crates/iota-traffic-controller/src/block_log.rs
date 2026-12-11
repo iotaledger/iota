@@ -108,9 +108,8 @@ fn forwarder_block_warning(
     };
     format!(
         "A policy blocked {blocked} for {ttl_secs} seconds because of {reason}. The node refuses \
-         every request that takes it as the client until the block ends. It still serves the \
-         requests in which a forwarder names another user. It logs no block line, so that a \
-         firewall does not ban the forwarder."
+         the other clients of the key until the block ends. It still serves the forwarder. It \
+         logs no block line, so that a firewall does not ban the forwarder."
     )
 }
 
@@ -288,9 +287,9 @@ pub(crate) mod tests {
                 .map(|name| name.to_string())
                 .collect::<Vec<_>>()
         };
-        let tail = "The node refuses every request that takes it as the client until the block \
-            ends. It still serves the requests in which a forwarder names another user. It logs \
-            no block line, so that a firewall does not ban the forwarder.";
+        let tail = "The node refuses the other clients of the key until the block ends. It still \
+            serves the forwarder. It logs no block line, so that a firewall does not ban the \
+            forwarder.";
         assert_eq!(
             forwarder_block_warning(v4, 64, &forwarders(&["10.0.0.5"]), BlockReason::Spam, 120),
             format!(

@@ -407,20 +407,24 @@ pub enum DefaultAction {
 /// every request of the forwarder; an allow rule that decides for it does
 /// not. The header is ignored from any other client.
 ///
-/// The node starts at the last entry of the header of the forwarder that
-/// connects. While the address of an entry is a listed forwarder and an entry
-/// is left of it, the node takes that entry. The first address that is no
-/// listed forwarder is the client. `max-hops` is the most listed forwarders
-/// that the node passes, counting the one that connects. When the walk cannot
-/// go further, the client is the last listed forwarder that the node trusts.
-/// The walk cannot go further when the header is missing, when the entries end
-/// at a listed forwarder, when the entry is not an IP address, when it is an
-/// unspecified address, or a loopback address while the forwarder does not
-/// connect over loopback, when a listed forwarder of the chain reads another
-/// header, or when the chain is longer than `max-hops`. So a forwarder that
-/// sends no usable header puts all its requests into the limits of one client,
-/// itself. The default action decides for it as for any client: `limit` serves
-/// it with the limits, `deny` refuses it unless an allow rule names the
+/// The node follows the chain of forwarders. The client starts as the address
+/// that connects. While the client is a listed forwarder, and the node took
+/// fewer than `max-hops` steps, the node takes the next value from the header
+/// of that forwarder: the last entry that no earlier step used, one position
+/// for each header name. The first address that is no listed forwarder is the
+/// client. When the node took `max-hops` steps, the client is the address that
+/// the last step reached. Each listed forwarder must set or append to its own
+/// header on every request that passes it, and every forwarder must trust the
+/// one before it. A header that holds one value serves one forwarder only.
+/// When a listed forwarder has no value left, or its value is not an IP
+/// address, an unspecified address, or a loopback address while the forwarder
+/// does not connect over loopback, the client is that forwarder. So a
+/// forwarder that sends no usable header puts all its requests into the limits
+/// of one client, itself. The node never blocks a listed forwarder, and no
+/// spam or error policy counts it. The rules, the
+/// default action and the simulation gas limit still apply to it. The default
+/// action decides for it as for any client: `limit` serves it,
+/// `deny` refuses it unless an allow rule names the
 /// forwarder. A node does not start with a forwarder of prefix length 0, since
 /// every client could then name any user. Nor does it start with a forwarder whose host bits are
 /// set, such as `10.0.0.5/24`, since it could mean the network or the address, or
@@ -438,7 +442,7 @@ pub enum DefaultAction {
 ///     - network: "10.0.0.5"
 ///       header:
 ///         name: x-forwarded-for
-///   max-hops: 1
+///   max-hops: 5
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -451,7 +455,7 @@ pub struct AccessRules {
     pub forwarders: Vec<Forwarder>,
     /// The most listed forwarders that the node passes to find the client of
     /// a request, counting the forwarder that connects. At least 1. The
-    /// answers of the admin API leave it out when it is the default, 1.
+    /// answers of the admin API leave it out when it is the default, 5.
     #[serde(
         default = "default_max_hops",
         deserialize_with = "deserialize_max_hops",
@@ -472,7 +476,7 @@ impl Default for AccessRules {
 }
 
 pub fn default_max_hops() -> usize {
-    1
+    5
 }
 
 fn is_default_max_hops(max_hops: &usize) -> bool {
@@ -566,7 +570,7 @@ enum RemovedClientIdSource {
 /// that append to the header.
 fn client_id_source_removed(hops: usize) -> String {
     let proxies = hops.max(1);
-    let max_hops = if proxies >= 2 {
+    let max_hops = if proxies > default_max_hops() {
         format!("    max-hops: {proxies}\n")
     } else {
         String::new()
@@ -893,9 +897,9 @@ mod tests {
     /// `max-hops` counts the forwarder that connects, so 0 fails to load. It
     /// is left out of an answer when it is the default.
     #[test]
-    fn max_hops_defaults_to_1_refuses_0_and_is_left_out_at_its_default() {
+    fn max_hops_defaults_to_5_refuses_0_and_is_left_out_at_its_default() {
         let load = |json: &str| serde_json::from_str::<super::PolicyConfig>(json);
-        assert_eq!(load("{}").unwrap().access_rules.max_hops, 1);
+        assert_eq!(load("{}").unwrap().access_rules.max_hops, 5);
         assert_eq!(
             load(r#"{"access-rules": {"max-hops": 3}}"#)
                 .unwrap()
@@ -917,7 +921,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            serde_json::to_value(rules(1)).unwrap(),
+            serde_json::to_value(rules(5)).unwrap(),
             serde_json::json!({"default": "limit"})
         );
         assert_eq!(
@@ -1012,7 +1016,7 @@ mod tests {
             ],
             default: super::DefaultAction::Deny,
             forwarders: vec![],
-            max_hops: 1,
+            max_hops: 5,
         };
         let saved = serde_json::to_string(&access_rules).unwrap();
         assert_eq!(
@@ -1152,7 +1156,7 @@ mod tests {
     /// A config with `client-id-source: x-forwarded-for` would make every
     /// request the proxy's, so all clients would share one limit. It stops the
     /// node with the forwarders that replace it: one entry for each proxy, and
-    /// `max-hops` for two proxies or more.
+    /// `max-hops` for more proxies than its default.
     #[test]
     fn a_config_with_the_proxy_mode_fails_to_load_and_shows_the_forwarders() {
         let head = "`client-id-source: x-forwarded-for` is no longer supported. To read the \
@@ -1163,12 +1167,21 @@ mod tests {
              proxy connects>\n\n{PROXY_MODE_ENDING}"
         );
         let three = format!(
-            "{head}    max-hops: 3\n    forwarders:\n      - network: <IP address or CIDR network \
+            "{head}    forwarders:\n      - network: <IP address or CIDR network \
              from which proxy 1 connects>\n      - network: <IP address or CIDR network from \
              which proxy 2 connects>\n      - network: <IP address or CIDR network from which \
              proxy 3 connects>\n\n{PROXY_MODE_ENDING}"
         );
-        for (hops, expected) in [(1, &one), (3, &three), (0, &one)] {
+        let six = format!(
+            "{head}    max-hops: 6\n    forwarders:\n{entries}\n{PROXY_MODE_ENDING}",
+            entries = (1..=6)
+                .map(|proxy| format!(
+                    "      - network: <IP address or CIDR network from which proxy {proxy} \
+                     connects>\n"
+                ))
+                .collect::<String>()
+        );
+        for (hops, expected) in [(1, &one), (3, &three), (6, &six), (0, &one)] {
             let error = serde_json::from_str::<super::PolicyConfig>(&format!(
                 r#"{{"client-id-source": {{"x-forwarded-for": {hops}}}}}"#
             ))

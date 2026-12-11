@@ -2221,12 +2221,21 @@ mod tests {
              proxy connects>\n\n{ending}"
         );
         let three = format!(
-            "{head}    max-hops: 3\n    forwarders:\n      - network: <IP address or CIDR network \
+            "{head}    forwarders:\n      - network: <IP address or CIDR network \
              from which proxy 1 connects>\n      - network: <IP address or CIDR network from \
              which proxy 2 connects>\n      - network: <IP address or CIDR network from which \
              proxy 3 connects>\n\n{ending}"
         );
-        for (hops, expected) in [(1, &one), (3, &three)] {
+        let six = format!(
+            "{head}    max-hops: 6\n    forwarders:\n{entries}\n{ending}",
+            entries = (1..=6)
+                .map(|proxy| format!(
+                    "      - network: <IP address or CIDR network from which proxy {proxy} \
+                     connects>\n"
+                ))
+                .collect::<String>()
+        );
+        for (hops, expected) in [(1, &one), (3, &three), (6, &six)] {
             let yaml = node_config_yaml_with_policy_config(&format!(
                 "client-id-source:\n  x-forwarded-for: {hops}\n"
             ));

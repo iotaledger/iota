@@ -503,7 +503,7 @@ mod traffic_tally_tests {
     /// decorated handlers and on `pre_handle`, as on every other server: the
     /// first request of the user blocks the user, a request that names
     /// another user is served, and a request with no header is a request of
-    /// the forwarder, which its first request blocks.
+    /// the forwarder, which no request of its own blocks.
     #[tokio::test]
     async fn a_validator_charges_the_user_that_a_listed_forwarder_names() {
         let forwarder = test_request_client();
@@ -530,21 +530,19 @@ mod traffic_tally_tests {
                 _unused: false,
             }))
         };
-        no_header_request()
-            .await
-            .expect("the first request of the forwarder with no header is served");
-        let refused = no_header_request()
-            .await
-            .expect_err("the forwarder is blocked, as the client of its own request");
-        assert_eq!(refused.message(), "Too many requests", "{refused}");
+        for _ in 0..3 {
+            no_header_request()
+                .await
+                .expect("a request of the forwarder with no header is served, and never blocks");
+        }
         get_system_state(b"198.51.100.9")
             .await
-            .expect("a user that the blocked forwarder names is served");
+            .expect("a user that the forwarder names is served");
         assert_eq!(
             traffic_controller_metrics.unresolved_client_requests.get(),
             0
         );
-        assert!(traffic_controller.check(&Some(forwarder), &None).is_err());
+        assert!(traffic_controller.check(&Some(forwarder), &None).is_ok());
         assert!(
             traffic_controller
                 .check(&Some(user.parse().unwrap()), &None)

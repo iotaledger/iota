@@ -719,8 +719,8 @@ pub(crate) enum RequestClient {
         user: IpAddr,
     },
     /// A forwarder sent the request, and the walk over the forwarders stopped
-    /// before it found a user. `forwarder` is the last listed forwarder that
-    /// the node trusts, and it is the client.
+    /// at a listed forwarder. `forwarder` is that forwarder, and it is the
+    /// client.
     ForwarderTakenAsClient {
         forwarders: ForwarderChain,
         forwarder: IpAddr,
@@ -766,13 +766,13 @@ impl ClientResolution {
 /// What the node found when it followed the forwarders of a request.
 enum Followed {
     /// The client of the request: a user that the last forwarder names, or
-    /// the last forwarder itself.
+    /// the last forwarder itself when it names itself and has no entry left.
     Client {
         forwarders: ForwarderChain,
         user: IpAddr,
     },
-    /// The walk stopped before it found a user: `forwarder`, the last listed
-    /// forwarder that the node trusts, is the client.
+    /// The walk stopped at the listed forwarder `forwarder`, which is the
+    /// client.
     ForwarderTakenAsClient {
         forwarders: ForwarderChain,
         forwarder: IpAddr,
@@ -794,6 +794,12 @@ enum NotSelected {
     /// forwarder that wrote the entry.
     NoUser(NoUserReason, String),
     NotUtf8,
+}
+
+/// The entries of one header of a request, and how many of them the walk used.
+struct ReadHeader<'a> {
+    entries: Vec<&'a [u8]>,
+    used: usize,
 }
 
 /// The kind of the warning for a request whose selected entry is not UTF-8.
@@ -990,12 +996,19 @@ impl ClientAccessManager {
         client: &Option<IpAddr>,
         proxied_client: &Option<IpAddr>,
     ) -> Decision {
+        if rules.deciding_action(client).is_none() && self.blocklist.blocks(client, proxied_client)
+        {
+            return Decision::Refused(Refusal::Blocklist);
+        }
+        Self::decide_without_blocklist(rules, client)
+    }
+
+    /// What the access rules and the default action decide for `client` under
+    /// `rules`, with no regard to the blocklist.
+    fn decide_without_blocklist(rules: &RuleSet, client: &Option<IpAddr>) -> Decision {
         match rules.deciding_action(client) {
             Some(AccessRuleAction::Allow) => Decision::Allowed,
             Some(AccessRuleAction::Deny) => Decision::Refused(Refusal::DenyRule),
-            None if self.blocklist.blocks(client, proxied_client) => {
-                Decision::Refused(Refusal::Blocklist)
-            }
             None if rules.default == DefaultAction::Deny => Decision::Refused(Refusal::Default),
             None => Decision::Limited,
         }
@@ -1142,26 +1155,24 @@ impl ClientAccessManager {
     ///
     /// When no forwarder matches `peer`, the client is `peer`, and the node
     /// ignores every header. When a forwarder matches, the node follows the
-    /// forwarders: it reads the header of the forwarder that connects, all its
-    /// fields in order and split at the commas, and starts at the last entry.
-    /// Only the forwarder that connects gives the header name.
+    /// forwarders. The client starts as `peer`. While the client is a listed
+    /// forwarder and the node took fewer than `max-hops` steps, the node takes
+    /// the next value from the header of that forwarder: the last entry of the
+    /// header that no earlier step used, over all its fields in order and split
+    /// at the commas. The node keeps one position for each header name. The
+    /// first address that is no listed forwarder is the client.
     ///
-    /// When the address of the entry is no forwarder, it is the client. When
-    /// it is a listed forwarder and an entry is left of it, the node takes
-    /// that entry. When it is a listed forwarder and no entry is left, it is
-    /// the client.
-    ///
-    /// When the walk cannot go further, the client is the last listed
-    /// forwarder that the node trusts: the forwarder that connects when the
-    /// header is missing; the forwarder that wrote an entry that is no IP
-    /// address, an unspecified address, or a loopback address while that
-    /// forwarder does not connect over loopback itself; the forwarder that
-    /// reads another header than the one that the node reads; the last
-    /// forwarder within `max-hops`, counting the one that connects, when the
-    /// walk would pass more. The node counts such a request by its reason, and
+    /// When the node cannot take a value, the client is the forwarder that the
+    /// walk reached: when the forwarder has no entry left in its header, when
+    /// the entry is no IP address, an unspecified address, or a loopback
+    /// address while that forwarder does not connect over loopback itself, and
+    /// when the node took `max-hops` steps, so the client is the address that
+    /// the last step reached. A forwarder that names itself is the client when
+    /// it has no entry left. The node counts such a request by its reason, and
     /// logs a warning, at a limited rate, for a header that is missing or not
     /// usable. A forwarder that sends no usable header puts all its requests
-    /// into the limits of one client, itself.
+    /// into the limits of one client, itself. The node never charges a
+    /// forwarder to a policy: see [`ClientAccess::LimitedNotCharged`].
     pub(crate) fn resolve_client(
         &self,
         peer: Option<IpAddr>,
@@ -1274,14 +1285,13 @@ impl ClientAccessManager {
     /// decides for any of the forwarders refuses the request, whether or not it
     /// names a client. An allow rule that decides for a forwarder does not
     /// refuse it, and neither does a block that a policy gave the key of a
-    /// forwarder, unless the forwarder is the client. Otherwise `client` is
-    /// checked as [`Self::check`] checks a client: the rules, the blocklist
-    /// and the default action decide. A forwarder is the client when it named
-    /// itself, or when the walk stopped at it, so an allow rule of a forwarder
-    /// serves no user that it names. `named_by_header` is true when the header
-    /// named `client`: the request is then counted as forwarded. Under dry
-    /// run, a request that the forwarder check would refuse is counted once,
-    /// as refused for a forwarder.
+    /// forwarder. Otherwise `client` is checked as [`Self::check`] checks a
+    /// client: the rules, the blocklist and the default action decide. When
+    /// `client` is a listed forwarder, the blocklist does not decide, and a
+    /// served request is [`ClientAccess::LimitedNotCharged`]. `named_by_header`
+    /// is true when a header named `client`: the request is then counted as
+    /// forwarded. Under dry run, a request that the forwarder check would
+    /// refuse is counted once, as refused for a forwarder.
     fn check_forwarders_then_client(
         &self,
         rules: &RuleSet,
@@ -1311,12 +1321,21 @@ impl ClientAccessManager {
                 .with_label_values(&[&forwarder])
                 .inc();
         }
+        let client_is_a_forwarder = rules.lists_as_forwarder(client);
         let client = Some(client);
-        let client_decision = match self.decide(rules, &client, &None) {
+        let client_decision = if client_is_a_forwarder {
+            Self::decide_without_blocklist(rules, &client)
+        } else {
+            self.decide(rules, &client, &None)
+        };
+        let client_decision = match client_decision {
             Decision::Refused(_) if refusal_counted_for_forwarder => Decision::Limited,
             decision => decision,
         };
-        self.apply_decision(rules, &client, client_decision)
+        match self.apply_decision(rules, &client, client_decision) {
+            ClientAccess::Limited if client_is_a_forwarder => ClientAccess::LimitedNotCharged,
+            access => access,
+        }
     }
 
     /// Follows the forwarders of a request that `peer`, a listed forwarder,
@@ -1330,56 +1349,35 @@ impl ClientAccessManager {
         headers: &http::HeaderMap,
     ) -> Followed {
         let mut forwarders = ForwarderChain::empty();
-        forwarders.push(peer);
-        let stopped_at = |forwarders: ForwarderChain,
-                          forwarder: IpAddr,
-                          reason: NoUserReason,
-                          what: Option<String>| {
-            Followed::ForwarderTakenAsClient {
-                forwarders,
-                forwarder,
-                reason,
-                warning: what.map(|what| forwarder_taken_as_client_warning(&what, forwarder)),
-            }
-        };
-        let Some(entry) = rules.forwarder_of(peer) else {
-            return stopped_at(forwarders, peer, NoUserReason::NoHeader, None);
-        };
-        let name = &entry.header_name;
-        let entries = forwarded_entries(headers, name);
-        if entries.is_empty() {
-            let what = format!("The forwarder {peer} sent no {name} header");
-            return stopped_at(forwarders, peer, NoUserReason::NoHeader, Some(what));
-        }
-        let mut index = entries.len() - 1;
-        let mut previous = peer;
+        let mut headers_read: std::collections::HashMap<http::HeaderName, ReadHeader> =
+            std::collections::HashMap::new();
+        let mut current = peer;
+        let mut steps = 0;
+        let mut named_itself = false;
         loop {
-            let selected = match Self::address_of_entry(previous, entries[index], name) {
-                Ok(selected) => selected,
-                Err(NotSelected::NoUser(reason, what)) => {
-                    return stopped_at(forwarders, previous, reason, Some(what));
-                }
-                Err(NotSelected::NotUtf8) => {
-                    return Followed::NotUtf8 {
+            let Some(entry) = rules.forwarder_of(current) else {
+                return Followed::Client {
+                    forwarders,
+                    user: current,
+                };
+            };
+            if forwarders.last() != Some(current) {
+                forwarders.push(current);
+            }
+            let stopped_at_current =
+                |forwarders, reason, what: String| Followed::ForwarderTakenAsClient {
+                    forwarders,
+                    forwarder: current,
+                    reason,
+                    warning: Some(forwarder_taken_as_client_warning(&what, current)),
+                };
+            if steps >= rules.max_hops {
+                if named_itself {
+                    return Followed::Client {
                         forwarders,
-                        header: name.clone(),
+                        user: current,
                     };
                 }
-            };
-            let Some(selected_entry) = rules.forwarder_of(selected) else {
-                return Followed::Client {
-                    forwarders,
-                    user: selected,
-                };
-            };
-            if index == 0 && selected == previous {
-                return Followed::Client {
-                    forwarders,
-                    user: selected,
-                };
-            }
-            forwarders.push(selected);
-            if index > 0 && forwarders.addresses().len() > rules.max_hops {
                 let chain = forwarders
                     .addresses()
                     .iter()
@@ -1390,35 +1388,55 @@ impl ClientAccessManager {
                     "The request passes through more than {} forwarders: {chain}",
                     rules.max_hops
                 );
-                return stopped_at(
-                    forwarders,
-                    previous,
-                    NoUserReason::TooManyForwarders,
-                    Some(what),
-                );
+                return stopped_at_current(forwarders, NoUserReason::TooManyForwarders, what);
             }
-            if selected_entry.header_name != *name {
-                let other = &selected_entry.header_name;
-                let what = format!(
-                    "The forwarder {previous} named the forwarder {selected}, which reads {other} \
-                     and not {name}"
-                );
-                return stopped_at(forwarders, selected, NoUserReason::OtherHeader, Some(what));
-            }
-            let Some(next) = index.checked_sub(1) else {
-                let what = format!(
-                    "The forwarder {previous} named the forwarder {selected} in {name}, which \
-                     has no entry before it"
-                );
-                return stopped_at(
-                    forwarders,
-                    selected,
-                    NoUserReason::TooFewEntries,
-                    Some(what),
-                );
+            let name = &entry.header_name;
+            let read = headers_read
+                .entry(name.clone())
+                .or_insert_with(|| ReadHeader {
+                    entries: forwarded_entries(headers, name),
+                    used: 0,
+                });
+            let Some(index) = read.entries.len().checked_sub(read.used + 1) else {
+                if named_itself {
+                    return Followed::Client {
+                        forwarders,
+                        user: current,
+                    };
+                }
+                let (reason, what) = if read.entries.is_empty() {
+                    (
+                        NoUserReason::NoHeader,
+                        format!("The forwarder {current} sent no {name} header"),
+                    )
+                } else {
+                    (
+                        NoUserReason::TooFewEntries,
+                        format!(
+                            "The forwarder {current} found no entry left in {name}: the \
+                             forwarders before it used all of them"
+                        ),
+                    )
+                };
+                return stopped_at_current(forwarders, reason, what);
             };
-            index = next;
-            previous = selected;
+            read.used += 1;
+            match Self::address_of_entry(current, read.entries[index], name) {
+                Ok(selected) => {
+                    named_itself = selected == current;
+                    current = selected;
+                    steps += 1;
+                }
+                Err(NotSelected::NoUser(reason, what)) => {
+                    return stopped_at_current(forwarders, reason, what);
+                }
+                Err(NotSelected::NotUtf8) => {
+                    return Followed::NotUtf8 {
+                        forwarders,
+                        header: name.clone(),
+                    };
+                }
+            }
         }
     }
 
@@ -2643,7 +2661,10 @@ pub(crate) mod tests {
         let (request, warnings) = client_and_warnings(&manager, "10.0.0.5", &[]);
         assert_eq!(
             request,
-            (forwarder_as_client("10.0.0.5"), ClientAccess::Limited)
+            (
+                forwarder_as_client("10.0.0.5"),
+                ClientAccess::LimitedNotCharged
+            )
         );
         let [line] = warnings.try_into().unwrap();
         assert!(
@@ -2685,7 +2706,10 @@ pub(crate) mod tests {
             let (request, warnings) = client_and_warnings(&manager, "10.0.0.5", values);
             assert_eq!(
                 request,
-                (forwarder_as_client("10.0.0.5"), ClientAccess::Limited)
+                (
+                    forwarder_as_client("10.0.0.5"),
+                    ClientAccess::LimitedNotCharged
+                )
             );
             let [line] = warnings.try_into().unwrap();
             assert!(line.ends_with(warning), "{line}");
@@ -2703,7 +2727,10 @@ pub(crate) mod tests {
             let (request, warnings) = client_and_warnings(&manager, "10.0.0.5", &[user.as_bytes()]);
             assert_eq!(
                 request,
-                (forwarder_as_client("10.0.0.5"), ClientAccess::Limited),
+                (
+                    forwarder_as_client("10.0.0.5"),
+                    ClientAccess::LimitedNotCharged
+                ),
                 "{user}"
             );
             let [warning] = warnings.try_into().unwrap();
@@ -2741,7 +2768,10 @@ pub(crate) mod tests {
         for user in ["10.0.0.5", "::ffff:10.0.0.5", "10.0.0.5:8080"] {
             assert_eq!(
                 manager.resolve_and_check(ip("10.0.0.5"), &[user.as_bytes()]),
-                (named_by("10.0.0.5", "10.0.0.5"), ClientAccess::Limited),
+                (
+                    named_by("10.0.0.5", "10.0.0.5"),
+                    ClientAccess::LimitedNotCharged
+                ),
                 "{user}"
             );
         }
@@ -2752,7 +2782,7 @@ pub(crate) mod tests {
             request,
             (
                 taken_as_client(&["10.0.0.5", "10.0.1.7"], "10.0.1.7"),
-                ClientAccess::Limited
+                ClientAccess::LimitedNotCharged
             )
         );
         assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -2786,7 +2816,7 @@ pub(crate) mod tests {
             manager.resolve_and_check(ip("::1"), &[b"127.0.0.1"]),
             (
                 taken_as_client(&["::1", "127.0.0.1"], "127.0.0.1"),
-                ClientAccess::Limited
+                ClientAccess::LimitedNotCharged
             )
         );
         // A forwarder that does not connect over loopback names no loopback
@@ -2795,7 +2825,10 @@ pub(crate) mod tests {
         let (request, warnings) = client_and_warnings(&manager, "10.0.0.5", &[b"127.0.0.2"]);
         assert_eq!(
             request,
-            (forwarder_as_client("10.0.0.5"), ClientAccess::Limited)
+            (
+                forwarder_as_client("10.0.0.5"),
+                ClientAccess::LimitedNotCharged
+            )
         );
         let [warning] = warnings.try_into().unwrap();
         assert!(
@@ -2882,7 +2915,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_deny_rule_of_the_forwarder_refuses_the_users_it_names_and_a_policy_block_refuses_its_own_requests_only()
+    async fn a_deny_rule_of_the_forwarder_refuses_the_users_it_names_and_a_policy_block_refuses_none_of_its_requests()
      {
         let forwarder: IpAddr = "10.0.0.5".parse().unwrap();
         let user_request = |manager: &ClientAccessManager| {
@@ -2903,19 +2936,20 @@ pub(crate) mod tests {
             user_request(&manager),
             (named_by_forwarder("198.51.100.7"), ClientAccess::Limited)
         );
-        // A block that a policy gives the key of the forwarder refuses the
-        // requests that take the forwarder as the client, and no request that
-        // names a user.
+        // A block that a policy gives the key of the forwarder refuses no
+        // request of the forwarder: neither one that takes it as the client,
+        // nor one that names a user.
         manager.block_client(forwarder, BlockReason::Spam);
         assert_eq!(
             no_header_request(&manager, "10.0.0.5"),
-            ClientAccess::Refused
+            ClientAccess::LimitedNotCharged
         );
         assert_eq!(
             user_request(&manager),
             (named_by_forwarder("198.51.100.7"), ClientAccess::Limited)
         );
-        assert_eq!(manager.metrics.blocklist_requests.get(), 1);
+        assert_eq!(manager.metrics.blocklist_requests.get(), 0);
+        assert_eq!(manager.metrics.requests_blocked_at_protocol.get(), 0);
     }
 
     #[tokio::test]
@@ -3113,7 +3147,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_forwarder_request_with_no_header_is_decided_as_a_request_of_the_forwarder() {
         for (allow, default, access) in [
-            (&[][..], DefaultAction::Limit, ClientAccess::Limited),
+            (
+                &[][..],
+                DefaultAction::Limit,
+                ClientAccess::LimitedNotCharged,
+            ),
             (&[][..], DefaultAction::Deny, ClientAccess::Refused),
             (
                 &["10.0.0.5"][..],
@@ -3135,8 +3173,15 @@ pub(crate) mod tests {
                 access,
                 "{allow:?} {default:?}"
             );
-            // The same address as a direct client is decided alike.
-            assert_eq!(manager.check(&ip("10.0.0.5"), &None), access);
+            // The same address as a direct client is decided alike, and is
+            // charged to the policies, as the forwarder is not.
+            assert_eq!(
+                manager.check(&ip("10.0.0.5"), &None),
+                match access {
+                    ClientAccess::LimitedNotCharged => ClientAccess::Limited,
+                    access => access,
+                }
+            );
         }
     }
 
@@ -3166,7 +3211,7 @@ pub(crate) mod tests {
                 let forwarder_allowed = allow.contains(&"127.0.0.1");
                 let access = match (forwarder_allowed, default) {
                     (true, _) => ClientAccess::Allowed,
-                    (false, DefaultAction::Limit) => ClientAccess::Limited,
+                    (false, DefaultAction::Limit) => ClientAccess::LimitedNotCharged,
                     (false, DefaultAction::Deny) => ClientAccess::Refused,
                 };
                 for values in HEADERS_NAMING_NO_USER {
@@ -3220,7 +3265,10 @@ pub(crate) mod tests {
         for values in HEADERS_NAMING_NO_USER {
             assert_eq!(
                 manager.resolve_and_check(ip("127.0.0.1"), values),
-                (forwarder_as_client("127.0.0.1"), ClientAccess::Limited),
+                (
+                    forwarder_as_client("127.0.0.1"),
+                    ClientAccess::LimitedNotCharged
+                ),
                 "{values:?}"
             );
         }
@@ -3261,7 +3309,7 @@ pub(crate) mod tests {
             assert_eq!(
                 other,
                 match default {
-                    DefaultAction::Limit => ClientAccess::Limited,
+                    DefaultAction::Limit => ClientAccess::LimitedNotCharged,
                     DefaultAction::Deny => ClientAccess::Refused,
                 }
             );
@@ -3343,7 +3391,7 @@ pub(crate) mod tests {
         )));
         assert_eq!(
             no_header_request(&manager, "10.0.0.5"),
-            ClientAccess::Limited
+            ClientAccess::LimitedNotCharged
         );
         assert_eq!(manager.metrics.num_dry_run_default_deny_requests.get(), 1);
 
@@ -3353,7 +3401,7 @@ pub(crate) mod tests {
         )));
         assert_eq!(
             no_header_request(&manager, "10.0.0.5"),
-            ClientAccess::Limited
+            ClientAccess::LimitedNotCharged
         );
         assert_eq!(
             forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
@@ -4878,141 +4926,148 @@ pub(crate) mod tests {
         },
     }
 
-    /// A planted fault of [`reference_outcome`], to show that the inputs of
-    /// the oracle tell it from a correct reference.
+    /// A planted fault of [`reference_outcome`] and of the access that the
+    /// oracle expects, to show that the inputs of the oracle tell it from a
+    /// correct reference.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Fault {
         None,
         StopsAfterOneStep,
-        RestartsAtTheLastEntryAtEveryStep,
+        ReadsTheLastEntryAtEveryStep,
         ChainKeepsOnlyTheFirstForwarder,
-        ClientIsTheLastForwarderOfTheChain,
+        OneCursorForAllHeaders,
+        StopsAtAnotherHeader,
+        ClientIsThePreviousForwarderOnTheCap,
+        ForwarderIsCharged,
     }
 
-    /// The reference resolution: a plain recursion over strings, written from
-    /// the rule and not from the production code. `listed` holds the
-    /// forwarders by exact address, `other_header` those of them that read
-    /// another header than `x-forwarded-for`, `max_hops` is the most listed
-    /// forwarders that the walk passes, and `entries` are the entries of the
-    /// header in order.
+    /// The reference resolution: a plain walk over strings, written from the
+    /// rule and not from the production code. `listed` holds the forwarders by
+    /// exact address, `other_header` those of them that read `x-other-header`
+    /// and not `x-forwarded-for`, `max_hops` is the most steps that the walk
+    /// takes, and `entries` and `other_entries` are the entries of the two
+    /// headers in order.
     fn reference_outcome(
         listed: &[&str],
         other_header: &[&str],
         max_hops: usize,
-        entries: &[&[u8]],
+        headers: [&[&[u8]]; 2],
         peer: &str,
         fault: Fault,
     ) -> Outcome {
-        struct Walk<'a> {
-            listed: &'a [&'a str],
-            other_header: &'a [&'a str],
-            max_hops: usize,
-            entries: &'a [&'a [u8]],
-            fault: Fault,
-        }
-        fn walk(w: &Walk, index: usize, previous: &str, mut chain: Vec<String>) -> Outcome {
-            let Ok(text) = std::str::from_utf8(w.entries[index]) else {
-                return Outcome::NotUtf8 { chain };
-            };
-            let Ok(address) = text.parse::<IpAddr>() else {
-                return Outcome::ForwarderAsClient {
-                    client: previous.to_string(),
-                    reason: "not_an_address",
-                    chain,
-                };
-            };
-            let selected = address.to_string();
-            let remote_loopback =
-                address.is_loopback() && !previous.parse::<IpAddr>().unwrap().is_loopback();
-            if address.is_unspecified() || remote_loopback {
-                return Outcome::ForwarderAsClient {
-                    client: previous.to_string(),
-                    reason: "not_a_user",
-                    chain,
-                };
-            }
-            if !w.listed.contains(&selected.as_str()) || w.fault == Fault::StopsAfterOneStep {
-                return Outcome::Client {
-                    client: selected,
-                    chain,
-                };
-            }
-            if index == 0 && selected == previous {
-                return Outcome::Client {
-                    client: selected,
-                    chain,
-                };
-            }
-            if w.fault != Fault::ChainKeepsOnlyTheFirstForwarder {
-                chain.push(selected.clone());
-            }
-            if index > 0 && chain.len() > w.max_hops {
-                let client = if w.fault == Fault::ClientIsTheLastForwarderOfTheChain {
-                    chain.last().unwrap().clone()
-                } else {
-                    previous.to_string()
-                };
-                return Outcome::ForwarderAsClient {
-                    client,
-                    reason: "too_many_forwarders",
-                    chain,
-                };
-            }
-            if w.other_header.contains(&selected.as_str()) {
-                return Outcome::ForwarderAsClient {
-                    client: selected,
-                    reason: "other_header",
-                    chain,
-                };
-            }
-            let next = if w.fault == Fault::RestartsAtTheLastEntryAtEveryStep {
-                w.entries.len() - 1
-            } else if index == 0 {
-                return Outcome::ForwarderAsClient {
-                    client: selected,
-                    reason: "too_few_entries",
-                    chain,
-                };
-            } else {
-                index - 1
-            };
-            walk(w, next, &selected, chain)
-        }
         if !listed.contains(&peer) {
             return Outcome::Client {
                 client: peer.to_string(),
                 chain: vec![],
             };
         }
-        let chain = vec![peer.to_string()];
-        if entries.is_empty() || other_header.contains(&peer) {
-            return Outcome::ForwarderAsClient {
-                client: peer.to_string(),
-                reason: "no_header",
-                chain,
+        let mut chain: Vec<String> = vec![];
+        let mut used = [0usize; 2];
+        let mut current = peer.to_string();
+        let mut previous = peer.to_string();
+        let mut steps = 0;
+        let mut named_itself = false;
+        loop {
+            if !listed.contains(&current.as_str()) {
+                return Outcome::Client {
+                    client: current,
+                    chain,
+                };
+            }
+            let chain_keeps_current =
+                fault != Fault::ChainKeepsOnlyTheFirstForwarder || chain.is_empty();
+            if chain.last() != Some(&current) && chain_keeps_current {
+                chain.push(current.clone());
+            }
+            let stop = |chain: Vec<String>, client: &str, reason: &'static str| {
+                Outcome::ForwarderAsClient {
+                    client: client.to_string(),
+                    reason,
+                    chain,
+                }
             };
+            let itself = || Outcome::Client {
+                client: current.clone(),
+                chain: chain.clone(),
+            };
+            if steps >= max_hops {
+                if named_itself {
+                    return itself();
+                }
+                let client = if fault == Fault::ClientIsThePreviousForwarderOnTheCap {
+                    &previous
+                } else {
+                    &current
+                };
+                return stop(chain.clone(), client, "too_many_forwarders");
+            }
+            let header = usize::from(other_header.contains(&current.as_str()));
+            if fault == Fault::StopsAtAnotherHeader && header == 1 && current != peer {
+                return stop(chain.clone(), &current, "other_header");
+            }
+            let cursor = if fault == Fault::OneCursorForAllHeaders {
+                0
+            } else {
+                header
+            };
+            let entries = headers[header];
+            let Some(index) = entries.len().checked_sub(used[cursor] + 1) else {
+                if named_itself {
+                    return itself();
+                }
+                let reason = if entries.is_empty() {
+                    "no_header"
+                } else {
+                    "too_few_entries"
+                };
+                return stop(chain.clone(), &current, reason);
+            };
+            if fault != Fault::ReadsTheLastEntryAtEveryStep {
+                used[cursor] += 1;
+            }
+            let Ok(text) = std::str::from_utf8(entries[index]) else {
+                return Outcome::NotUtf8 { chain };
+            };
+            let Ok(address) = text.parse::<IpAddr>() else {
+                return stop(chain.clone(), &current, "not_an_address");
+            };
+            let writer_on_loopback = current.parse::<IpAddr>().unwrap().is_loopback();
+            if address.is_unspecified() || (address.is_loopback() && !writer_on_loopback) {
+                return stop(chain.clone(), &current, "not_a_user");
+            }
+            named_itself = address.to_string() == current;
+            previous = current;
+            current = address.to_string();
+            steps += 1;
+            if fault == Fault::StopsAfterOneStep {
+                return Outcome::Client {
+                    client: current,
+                    chain,
+                };
+            }
         }
-        let w = Walk {
-            listed,
-            other_header,
-            max_hops,
-            entries,
-            fault,
-        };
-        walk(&w, entries.len() - 1, peer, chain)
     }
 
     /// What the production resolution gives, as an [`Outcome`].
     fn production_outcome(
         manager: &ClientAccessManager,
         peer: &str,
-        entries: &[&[u8]],
+        headers: [&[&[u8]]; 2],
     ) -> (Outcome, RequestClient) {
-        let headers = if entries.is_empty() {
-            http::HeaderMap::new()
-        } else {
-            x_forwarded_for(&[&entries.join(&b","[..])])
-        };
+        let mut header_map = http::HeaderMap::new();
+        for (name, entries) in ["x-forwarded-for", "x-other-header"]
+            .into_iter()
+            .zip(headers)
+        {
+            if !entries.is_empty() {
+                header_map.append(
+                    name,
+                    http::HeaderValue::from_bytes(&entries.join(&b","[..]))
+                        .expect("a valid header value"),
+                );
+            }
+        }
+        let headers = header_map;
         let resolution = manager.resolve_client(ip(peer), &headers);
         let chain_of = |chain: ForwarderChain| {
             chain
@@ -5056,10 +5111,10 @@ pub(crate) mod tests {
     type OracleList = (Vec<&'static str>, Vec<&'static str>);
 
     /// The forwarder lists, `max-hops`, the peers and the header entries that
-    /// the oracle compares: every header of up to five entries over seven
-    /// symbols, which holds loops, the step limit, a listed loopback address,
-    /// an unspecified address, a text that is no address, and a byte that is
-    /// not UTF-8.
+    /// the oracle compares: every `x-forwarded-for` header of up to five
+    /// entries over seven symbols, which holds loops, the step limit, a listed
+    /// loopback address, an unspecified address, a text that is no address, and
+    /// a byte that is not UTF-8.
     fn oracle_inputs() -> (Vec<OracleList>, Vec<Vec<&'static [u8]>>) {
         let all = ["10.0.0.5", "10.0.0.6", "10.0.0.7", "10.0.0.8", "10.0.0.9"];
         let mut lists: Vec<OracleList> = (1..=5)
@@ -5114,43 +5169,80 @@ pub(crate) mod tests {
         manager(policy_config)
     }
 
+    /// The entries of `x-other-header` that the oracle pairs with each
+    /// `x-forwarded-for` header, for a list of forwarders that read it.
+    const OTHER_HEADERS: [&[&[u8]]; 4] = [
+        &[],
+        &[b"10.0.0.7"],
+        &[b"198.51.100.7", b"10.0.0.5"],
+        &[b"10.0.0.6", b"198.51.100.7", b"10.0.0.6"],
+    ];
+
     /// Every difference between the reference and the production resolution,
-    /// for the connecting forwarder `listed[0]` and for a peer that is no
-    /// forwarder. Each difference names its input.
-    fn oracle_differences(fault: Fault) -> Vec<String> {
+    /// and between the access that the oracle expects and the access that the
+    /// manager decides, for the connecting forwarder `listed[0]` and for a peer
+    /// that is no forwarder. Each difference names its input. It stops once it
+    /// holds more than `stop_after` differences.
+    fn oracle_differences(fault: Fault, stop_after: usize) -> Vec<String> {
         let (lists, headers) = oracle_inputs();
         let mut differences = Vec::new();
         for (listed, other_header) in &lists {
-            for max_hops in 1..=4 {
+            let other_headers: &[&[&[u8]]] = if other_header.is_empty() {
+                &OTHER_HEADERS[..1]
+            } else {
+                &OTHER_HEADERS
+            };
+            for max_hops in 1..=5 {
                 let manager = oracle_manager(listed, other_header, max_hops, &["10.0.0.6"]);
                 for entries in &headers {
-                    for peer in [listed[0], "203.0.113.9"] {
-                        let expected =
-                            reference_outcome(listed, other_header, max_hops, entries, peer, fault);
-                        let (actual, client) = production_outcome(&manager, peer, entries);
-                        if expected != actual {
-                            differences.push(format!(
-                                "{listed:?} max-hops {max_hops} peer {peer} {entries:?}: {expected:?} / {actual:?}"
-                            ));
-                        }
-                        let chain = match &expected {
-                            Outcome::Client { chain, .. }
-                            | Outcome::ForwarderAsClient { chain, .. }
-                            | Outcome::NotUtf8 { chain } => chain,
-                        };
-                        let named_client = matches!(
-                            &expected,
-                            Outcome::Client { client, .. }
-                                | Outcome::ForwarderAsClient { client, .. } if client == "10.0.0.6"
-                        );
-                        let refused =
-                            named_client || chain.iter().any(|forwarder| forwarder == "10.0.0.6");
-                        if !matches!(expected, Outcome::NotUtf8 { .. })
-                            && (manager.check_resolved(&client) == ClientAccess::Refused) != refused
-                        {
-                            differences.push(format!(
-                                "deny rule: {listed:?} max-hops {max_hops} peer {peer} {entries:?}"
-                            ));
+                    if differences.len() > stop_after {
+                        return differences;
+                    }
+                    for other_entries in other_headers {
+                        for peer in [listed[0], "203.0.113.9"] {
+                            let input = [entries.as_slice(), other_entries];
+                            let expected = reference_outcome(
+                                listed,
+                                other_header,
+                                max_hops,
+                                input,
+                                peer,
+                                fault,
+                            );
+                            let (actual, client) = production_outcome(&manager, peer, input);
+                            let label = format!(
+                                "{listed:?} {other_header:?} max-hops {max_hops} peer {peer} \
+                                 {entries:?} {other_entries:?}"
+                            );
+                            if expected != actual {
+                                differences.push(format!("{label}: {expected:?} / {actual:?}"));
+                            }
+                            let (chain, client_name) = match &expected {
+                                Outcome::Client { chain, client }
+                                | Outcome::ForwarderAsClient { chain, client, .. } => {
+                                    (chain, Some(client))
+                                }
+                                Outcome::NotUtf8 { chain } => (chain, None),
+                            };
+                            let refused = client_name.is_some_and(|client| client == "10.0.0.6")
+                                || chain.iter().any(|forwarder| forwarder == "10.0.0.6");
+                            let expected_access = match client_name {
+                                None => continue,
+                                Some(_) if refused => ClientAccess::Refused,
+                                Some(client)
+                                    if listed.contains(&client.as_str())
+                                        && fault != Fault::ForwarderIsCharged =>
+                                {
+                                    ClientAccess::LimitedNotCharged
+                                }
+                                Some(_) => ClientAccess::Limited,
+                            };
+                            let access = manager.check_resolved(&client);
+                            if access != expected_access {
+                                differences.push(format!(
+                                    "access {access:?}, expected {expected_access:?}: {label}"
+                                ));
+                            }
                         }
                     }
                 }
@@ -5159,12 +5251,13 @@ pub(crate) mod tests {
         differences
     }
 
-    /// The production resolution agrees with the reference on every input, and
-    /// a deny rule for 10.0.0.6 refuses a request exactly when 10.0.0.6 is a
-    /// forwarder of its chain.
+    /// The production resolution agrees with the reference on every input. A
+    /// deny rule for 10.0.0.6 refuses a request exactly when 10.0.0.6 is a
+    /// forwarder of its chain. A request is not charged exactly when its client
+    /// is a listed forwarder.
     #[tokio::test]
     async fn the_resolution_agrees_with_the_reference_on_every_input() {
-        let differences = oracle_differences(Fault::None);
+        let differences = oracle_differences(Fault::None, usize::MAX);
         assert!(
             differences.is_empty(),
             "{} differences, the first ones:\n{}",
@@ -5184,11 +5277,14 @@ pub(crate) mod tests {
     async fn the_oracle_finds_each_planted_fault_of_the_reference() {
         for fault in [
             Fault::StopsAfterOneStep,
-            Fault::RestartsAtTheLastEntryAtEveryStep,
+            Fault::ReadsTheLastEntryAtEveryStep,
             Fault::ChainKeepsOnlyTheFirstForwarder,
-            Fault::ClientIsTheLastForwarderOfTheChain,
+            Fault::OneCursorForAllHeaders,
+            Fault::StopsAtAnotherHeader,
+            Fault::ClientIsThePreviousForwarderOnTheCap,
+            Fault::ForwarderIsCharged,
         ] {
-            let differences = oracle_differences(fault);
+            let differences = oracle_differences(fault, 100);
             assert!(
                 differences.len() > 100,
                 "the planted fault is found in only {} inputs",
