@@ -8,9 +8,10 @@ use std::collections::{BTreeMap, HashMap};
 
 use iota_protocol_config::ProtocolConfig;
 use iota_sdk_types::{
-    Address, ExecutionStatus, GasCostSummary, MoveAuthenticator, MoveAuthenticatorV1, MoveStruct,
-    ObjectId, Owner, SharedObjectReference, StructTag, Transaction, TransactionDigest,
-    TransactionEffects, UserSignature, Version, VersionAssignment,
+    Address, ExecutionStatus, GasCostSummary, Input, MoveAuthenticator, MoveAuthenticatorV1,
+    MoveStruct, ObjectId, Owner, SharedObjectReference, StructTag, Transaction, TransactionDigest,
+    TransactionEffects, TransactionExpiration, TransactionKind, UserSignature, Version,
+    VersionAssignment,
 };
 use iota_types::{
     IOTA_FRAMEWORK_PACKAGE_ID,
@@ -67,6 +68,9 @@ enum Cancellation {
     /// Execution-worker congestion, with this suggested gas price; the
     /// account is the transaction's only shared input.
     ExecutionWorkerCongestion(u64),
+    /// The transaction dependency is still pending; the account is the
+    /// transaction's only shared input.
+    PendingTransactionDependency,
 }
 
 /// Executes a transaction sent by a Move account, which also pays for gas,
@@ -94,6 +98,7 @@ async fn execute_cancelled_move_account_transaction(
     let gas_ref = authority.get_object(&gas_id).unwrap().object_ref();
 
     let mut builder = ProgrammableTransactionBuilder::new();
+    let has_dependency = matches!(cancellation, Cancellation::PendingTransactionDependency);
     let (cancellation_reason, expected_versions) = match cancellation {
         Cancellation::RandomnessUnavailable => {
             let randomness_state = authority.get_object(&ObjectId::RANDOMNESS_STATE).unwrap();
@@ -130,8 +135,15 @@ async fn execute_cancelled_move_account_transaction(
                 ),
             ],
         ),
+        Cancellation::PendingTransactionDependency => (
+            CancelConsensusTransactionReason::PendingTransactionDependency,
+            vec![
+                VersionAssignment::new(account_id, Version::CANCELED_READ),
+                VersionAssignment::new(gas_id, Version::TRANSACTION_DEPENDENCY_PENDING),
+            ],
+        ),
     };
-    let tx = Transaction::new_programmable_allow_sponsor(
+    let mut tx = Transaction::new_programmable_allow_sponsor(
         sender,
         vec![gas_ref],
         builder.finish(),
@@ -139,6 +151,16 @@ async fn execute_cancelled_move_account_transaction(
         rgp,
         sender,
     );
+    if has_dependency {
+        // A dependency this node does not have.
+        let TransactionKind::Programmable(programmable) = tx.kind_mut() else {
+            panic!("the transaction is programmable");
+        };
+        programmable
+            .inputs
+            .push(Input::TransactionDependency(TransactionDigest::random()));
+        *tx.expiration_mut_for_testing() = TransactionExpiration::Epoch(epoch_store.epoch());
+    }
     let authenticator = MoveAuthenticatorV1::new(
         vec![],
         vec![],
@@ -241,6 +263,30 @@ async fn worker_congestion_cancelled_move_account_transaction_charges_nobody_wit
             } if *price == suggested_gas_price
         ),
         "expected execution-worker congestion cancellation effects, got {:?}",
+        effects.status()
+    );
+    assert_eq!(effects.gas_cost_summary(), &GasCostSummary::default());
+}
+
+/// With the P-COOL flow, a transaction cancelled because its transaction
+/// dependency was still pending charges nobody either when a Move account pays
+/// for its gas. The effects report the pending dependency.
+#[tokio::test]
+async fn pending_dependency_cancelled_move_account_transaction_charges_nobody_with_the_pcool_flow()
+{
+    let (effects, _) =
+        execute_cancelled_move_account_transaction(Cancellation::PendingTransactionDependency)
+            .await;
+
+    assert!(
+        matches!(
+            effects.status(),
+            ExecutionStatus::Failure {
+                error: iota_sdk_types::ExecutionError::ExecutionCanceledDueToPendingTransactionDependency,
+                ..
+            }
+        ),
+        "expected the cancellation for a pending transaction dependency, got {:?}",
         effects.status()
     );
     assert_eq!(effects.gas_cost_summary(), &GasCostSummary::default());

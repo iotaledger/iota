@@ -2910,7 +2910,7 @@ async fn test_dependent_of_a_deferred_dependency_is_cancelled_past_the_deferral_
 /// same cancellation, so it is carried on the gas object of either dependent,
 /// and a shared input is a cancelled read.
 #[tokio::test]
-async fn test_dependent_of_a_deferred_dependency_is_cancelled_for_its_pending_dependency() {
+async fn dependent_of_a_deferred_dependency_is_cancelled_for_its_pending_dependency() {
     let (sequencing, assigned, shared_dependent, owned_dependent, other) =
         sequence_dependents_of_a_deferred_dependency_past_the_deferral_limit(true).await;
 
@@ -3025,7 +3025,7 @@ async fn test_owned_object_only_dependent_cancelled_past_the_deferral_limit_exec
 /// With `report_pending_transaction_dependency_error`, the effects report the
 /// pending dependency.
 #[tokio::test]
-async fn test_owned_object_only_dependent_cancelled_for_its_pending_dependency_executes() {
+async fn owned_object_only_dependent_cancelled_for_its_pending_dependency_executes() {
     let effects = execute_owned_object_only_dependent_cancelled_past_the_deferral_limit(true).await;
     assert_eq!(
         effects.status(),

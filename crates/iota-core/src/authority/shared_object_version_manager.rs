@@ -1360,7 +1360,7 @@ mod tests {
     // object, with or without a shared input, on the same three assignment
     // paths.
     #[tokio::test]
-    async fn test_assign_versions_for_tx_cancelled_for_pending_transaction_dependency() {
+    async fn assign_versions_for_tx_cancelled_for_pending_transaction_dependency() {
         let shared_object = Object::shared_for_testing();
         let id = shared_object.id();
         let init_shared_version = shared_object
