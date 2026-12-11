@@ -28,8 +28,7 @@ use iota_types::{
     base_types::AuthorityName,
     deny_rule_governance::DenyRuleConfig,
     effects::TransactionEffectsAPI,
-    error::{ExecutionError, IotaResult, UserInputError},
-    gas::IotaGasStatus,
+    error::{ExecutionError, ExecutionErrorKind, IotaResult, UserInputError},
     move_authenticator::MoveAuthenticatorExt,
     transaction::{
         CheckedInputObjects, InputObjects, ObjectReadResult, ReceivingObjects, TransactionAPI,
@@ -67,18 +66,19 @@ impl AuthorityState {
     /// `TransactionEffects` including the accurate `computation_cost`.
     ///
     /// `lock_owned_objects` is called with the owned objects among the
-    /// transaction's inputs before the dry run, once they pass validation and
-    /// the signers have authorized the transaction; its error is returned
-    /// without running the dry run. A Move account has authorized the
-    /// transaction once its authenticators pass their own run. If they do not
-    /// run on their own, `lock_owned_objects` is not called: only the dry run
-    /// then shows that the account authorized the transaction.
+    /// transaction's inputs once they pass validation and the signers have
+    /// authorized the transaction, before the transaction body runs; its error
+    /// is returned without running the body. Signatures made with keys are
+    /// verified before the dry run, so it is called before the dry run. A Move
+    /// account has authorized the transaction once its authenticators pass,
+    /// and they run in the dry run, so it is called there, between the
+    /// authenticators and the body. When they fail, it is not called.
     pub(crate) fn attest_transaction(
         &self,
         transaction: &VerifiedTransaction,
         epoch_store: &Arc<AuthorityPerEpochStore>,
         deny_config: &dyn DenyRuleConfig,
-        lock_owned_objects: impl FnOnce(&[ObjectReference]) -> IotaResult,
+        mut lock_owned_objects: impl FnMut(&[ObjectReference]) -> IotaResult,
     ) -> IotaResult<(AttestationData, Vec<ObjectReference>)> {
         let protocol_config = epoch_store.protocol_config();
         let tx = transaction.data().transaction();
@@ -93,9 +93,8 @@ impl AuthorityState {
 
         // `aggregate_authenticator_input_objects()` asserts that the sets it
         // combines hold the same read result for every object they share, and
-        // a failed assert stops the validator. It is called in
-        // `authenticate_before_consensus()` and again before the dry run, so
-        // the sets are compared before both: if two of them differ, the
+        // a failed assert stops the validator. It is called before the dry
+        // run, so the sets are compared first: if two of them differ, the
         // transaction is rejected with an error.
         if !move_authenticators.is_empty() {
             let checked_input_sets: Vec<_> = std::iter::once(&tx_checked_input_objects)
@@ -137,62 +136,6 @@ impl AuthorityState {
             units_despite_failed_authentication.set(Some(units))
         });
 
-        // The dry run meters authentication and body against the whole budget,
-        // as execution does (the authenticators at most `max_auth_gas` of it),
-        // and a failed authentication is refused unpaid. So the authenticators first run on
-        // their own at the signing cap, as at admission: one that fails or
-        // exceeds `max_auth_gas` is refused before budget-sized work is done on
-        // it.
-        let authenticators_run_on_their_own =
-            !move_authenticators.is_empty() && units_despite_failed_authentication.get().is_none();
-        if authenticators_run_on_their_own {
-            let function_refs = extract_auth_fun_refs(signer, gas_data.owner, |address| {
-                move_authenticators
-                    .iter()
-                    .zip(per_authenticator_checked_inputs.iter())
-                    .find(|(move_authenticator, _)| move_authenticator.address() == address)
-                    .map(|(_, (_, auth_fun_ref))| auth_fun_ref.clone())
-            });
-            let authenticators = move_authenticators
-                .iter()
-                .zip(per_authenticator_checked_inputs.iter())
-                .map(|(move_authenticator, (input_objects, function_ref))| {
-                    (
-                        (*move_authenticator).to_owned(),
-                        function_ref.clone(),
-                        CheckedInputObjects::new_with_checked_transaction_inputs(
-                            input_objects.inner().clone(),
-                        ),
-                    )
-                })
-                .collect();
-            let capped_gas_status = IotaGasStatus::new(
-                protocol_config.max_auth_gas(),
-                gas_data.price,
-                epoch_store.reference_gas_price(),
-                protocol_config,
-            )?;
-            self.authenticate_before_consensus(
-                epoch_store,
-                transaction,
-                capped_gas_status,
-                authenticators,
-                function_refs,
-            )?;
-        }
-
-        // Validation checked that the signers own these objects, and by now
-        // the signers have authorized the transaction: signatures made with
-        // keys are verified, and the authenticators of a Move account have
-        // passed their own run. So the locks cannot hold anyone else's object,
-        // and a second transaction on the same objects is refused before it
-        // gets a dry run of its own.
-        if move_authenticators.is_empty() || authenticators_run_on_their_own {
-            lock_owned_objects(&owned_objects)?;
-        }
-
-        self.metrics.attestation_dry_runs_total.inc();
-
         // The sets agree on each object they share: with more than one set,
         // `check_input_read_consistency()` has checked it.
         let read_versions = collect_shared_object_versions(
@@ -202,6 +145,13 @@ impl AuthorityState {
         );
 
         let (effects, authentication_error) = if move_authenticators.is_empty() {
+            // Validation checked that the signers own these objects, and their
+            // signatures are verified by now. So the locks cannot hold anyone
+            // else's object, and a second transaction on the same objects is
+            // refused before it gets a dry run of its own.
+            lock_owned_objects(&owned_objects)?;
+            self.metrics.attestation_dry_runs_total.inc();
+
             // No Move authentication, execute directly.
             let (_, _, effects, _, _) = epoch_store.executor().execute_transaction_to_effects(
                 backing_store.as_ref(),
@@ -291,6 +241,27 @@ impl AuthorityState {
                 sponsor_authenticator_function_ref,
             };
 
+            // A Move account has authorized the transaction once its
+            // authenticators pass, so the locks are taken after them and
+            // before the body: a second transaction on the same objects is
+            // refused before its body runs. A refusal is kept in `lock_error`
+            // and returned in place of the dry run's outcome, so the kind that
+            // stops the body is never seen; `CertificateDenied` is the kind of
+            // a transaction this node does not execute.
+            let mut lock_error = None;
+            let mut lock_before_body = || {
+                lock_owned_objects(&owned_objects).map_err(|error| {
+                    let stop = ExecutionError::new_with_source(
+                        ExecutionErrorKind::CertificateDenied,
+                        error.to_string(),
+                    );
+                    lock_error = Some(error);
+                    stop
+                })?;
+                self.metrics.attestation_dry_runs_total.inc();
+                Ok(())
+            };
+
             let (_, _, effects, _, execution_result, authentication_error) = epoch_store
                 .executor()
                 .authenticate_then_execute_transaction_to_effects(
@@ -307,12 +278,17 @@ impl AuthorityState {
                     MoveAuthenticatorsForExecution::Resolved(authenticators_for_exec),
                     auth_and_tx_checked,
                     None, // gas_owner_pays
+                    Some(&mut lock_before_body),
                     kind,
                     signer,
                     tx_digest,
                     auth_context_data,
                     &mut None,
                 );
+
+            if let Some(error) = lock_error {
+                return Err(error);
+            }
 
             // The error of the dry run is that of the failed
             // authentication, with its source, unless another failure of

@@ -18,7 +18,10 @@ use iota_types::{
     committee::EpochId,
     digests::ChainIdentifier,
     error::{ExecutionError, ExecutionErrorKind},
-    execution::{AuthenticateThenExecuteOutput, ExecutionResult, ExecutionTiming, TypeLayoutStore},
+    execution::{
+        AuthenticateThenExecuteOutput, BeforeBody, ExecutionResult, ExecutionTiming,
+        TypeLayoutStore,
+    },
     gas::IotaGasStatus,
     inner_temporary_store::InnerTemporaryStore,
     layout_resolver::LayoutResolver,
@@ -122,6 +125,10 @@ pub trait Executor {
         // wrapping `MoveAuthentication` status removed. When not called, or
         // `None`, a gas owner pays only if it authorized the transaction.
         gas_owner_pays: Option<&dyn Fn(&ExecutionErrorKind) -> bool>,
+        // Called once the authenticators have passed, before the body runs.
+        // Its error fails the transaction before the first command. Not called
+        // when the authentication fails or the transaction is cancelled.
+        before_body: Option<&mut BeforeBody<'_>>,
         // Transaction
         transaction_kind: TransactionKind,
         transaction_signer: Address,

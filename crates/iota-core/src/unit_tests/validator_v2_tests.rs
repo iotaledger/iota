@@ -740,7 +740,7 @@ async fn wait_until_queued(validator: &TestValidator, count: i64) {
 /// Submits `first` and `second`, which use the same coin, at the same time on
 /// `validator`. Asserts that one is submitted to consensus, that the other is
 /// refused for the soft lock conflict at no weight, and that only one dry run
-/// ran.
+/// reached the transaction body.
 async fn assert_conflicting_submissions_get_one_dry_run(
     validator: &TestValidator,
     first: TransactionEnvelope,
@@ -780,7 +780,7 @@ async fn assert_conflicting_submissions_get_one_dry_run(
     assert_eq!(
         refused[0].1.value(),
         0.0,
-        "a refusal before the dry run weighs nothing"
+        "a refusal before the transaction body runs weighs nothing"
     );
     assert_eq!(validator.state.metrics.attestation_dry_runs_total.get(), 1);
 }
@@ -1049,11 +1049,11 @@ async fn move_account_transaction_on_held_coin_gets_no_dry_run() {
 }
 
 /// A Move account transaction whose authenticator needs more gas than
-/// `max_auth_gas` is refused by the authenticators' own run, before its locks
-/// are taken and before any dry run, with the error admission gives, which
-/// weighs one.
+/// `max_auth_gas` is refused by the authenticators in the dry run, before its
+/// locks are taken and before its body runs, with the error admission gives,
+/// which weighs one.
 #[tokio::test]
-async fn move_account_transaction_over_max_auth_gas_is_refused_before_any_dry_run() {
+async fn move_account_transaction_over_max_auth_gas_is_refused_before_its_locks_are_taken() {
     telemetry_subscribers::init_for_testing();
     // Ten gas units at the reference gas price, far below what the ed25519
     // verification of the account's authenticator costs.
@@ -1078,7 +1078,7 @@ async fn move_account_transaction_over_max_auth_gas_is_refused_before_any_dry_ru
         panic!("expected a failed Move authentication, got {update:?}");
     };
     assert!(
-        error.contains("Insufficient Gas"),
+        error.contains("Insufficient Gas") && error.contains("max_auth_gas"),
         "the authenticator must run out of max_auth_gas, got: {error}"
     );
     assert_eq!(
@@ -1089,7 +1089,7 @@ async fn move_account_transaction_over_max_auth_gas_is_refused_before_any_dry_ru
     assert_eq!(
         validator.state.metrics.attestation_dry_runs_total.get(),
         0,
-        "the authenticators' own run must refuse it before any dry run"
+        "the authenticators must refuse it before the transaction body runs"
     );
     assert_eq!(validator.soft_locks.lock_count(), 0);
     assert!(submitted.try_recv().is_err());
@@ -1199,6 +1199,68 @@ async fn dry_run_permit_is_held_until_soft_locks_are_taken() {
     assert!(submitted.try_recv().is_err());
 }
 
+/// A current-thread runtime whose blocking pool has one thread, for
+/// [`submit_locked_after_both_checks()`].
+#[cfg(not(msim))]
+fn runtime_with_one_blocking_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// Submits `transaction` on `validator` and, once the submission has passed
+/// both checks for conflicts, has the transaction with digest `lock_holder`
+/// lock the transaction's gas coin. Returns the submission's outcome. Must run
+/// on [`runtime_with_one_blocking_thread()`]: validation and the dry run need
+/// the pool's thread, and holding it keeps the transaction from taking its
+/// locks before the conflicting one is taken.
+#[cfg(not(msim))]
+async fn submit_locked_after_both_checks(
+    validator: &TestValidator,
+    transaction: TransactionEnvelope,
+    lock_holder: TransactionDigest,
+) -> (TxStatusUpdate, Weight) {
+    let gas = transaction.data().transaction().gas()[0];
+
+    // Hold the pool's only thread until the conflicting lock is taken.
+    let (running, is_running) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = tokio::task::spawn_blocking(move || {
+        running.send(()).unwrap();
+        released.recv().unwrap();
+    });
+    is_running.await.unwrap();
+
+    let submission = tokio::spawn({
+        let validator = validator.clone();
+
+        async move { validator.submit(transaction).await }
+    });
+    // A submission holds its permit from before its second check for
+    // conflicts until its dry run has ended. In between, it awaits only the
+    // blocking task that validates it, takes its locks and runs its dry run.
+    // The submission's task shares the test's single thread, so once the
+    // count rises, the submission has passed both checks and its blocking
+    // task waits for the pool's thread.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while validator.state.metrics.attestations_in_progress.get() < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the submission should get a dry run permit");
+    validator
+        .soft_locks
+        .try_acquire(lock_holder, &[gas])
+        .unwrap();
+    release.send(()).unwrap();
+    holder.await.unwrap();
+
+    submission.await.unwrap()
+}
+
 /// A transaction whose inputs another transaction locks after its two checks
 /// for conflicts is refused when it takes its own locks, before its dry run,
 /// and the refusal weighs nothing. Not under the simulator: it has no blocking
@@ -1206,15 +1268,7 @@ async fn dry_run_permit_is_held_until_soft_locks_are_taken() {
 #[cfg(not(msim))]
 #[test]
 fn lock_taken_after_both_checks_refuses_transaction_before_dry_run() {
-    // Validation and the dry run need a thread of the blocking pool. The pool
-    // gets one thread, and the test holds it, so the transaction cannot take
-    // its locks before the test has taken the conflicting one.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .max_blocking_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
+    runtime_with_one_blocking_thread().block_on(async {
         telemetry_subscribers::init_for_testing();
         let _guard = enable_attestation();
 
@@ -1223,43 +1277,9 @@ fn lock_taken_after_both_checks_refuses_transaction_before_dry_run() {
         let (validator, mut submitted) =
             TestValidator::new(&objects, AuthorityOverloadConfig::default()).await;
         let tx = transfer(&validator.state, sender, &sender_key, ids[0], ids[1]);
-        let gas = validator.state.get_object(&ids[1]).unwrap().object_ref();
 
-        // Hold the pool's only thread until the conflicting lock is taken.
-        let (running, is_running) = tokio::sync::oneshot::channel();
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let holder = tokio::task::spawn_blocking(move || {
-            running.send(()).unwrap();
-            released.recv().unwrap();
-        });
-        is_running.await.unwrap();
-
-        let submission = tokio::spawn({
-            let validator = validator.clone();
-
-            async move { validator.submit(tx).await }
-        });
-        // A submission holds its permit from before its second check for
-        // conflicts until its dry run has ended. In between, it awaits only
-        // the blocking task that validates it, takes its locks and runs its
-        // dry run. The submission's task shares the test's single thread, so
-        // once the count rises, the submission has passed both checks and its
-        // blocking task waits for the pool's thread.
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while validator.state.metrics.attestations_in_progress.get() < 1 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the submission should get a dry run permit");
-        validator
-            .soft_locks
-            .try_acquire(TransactionDigest::new([9; 32]), &[gas])
-            .unwrap();
-        release.send(()).unwrap();
-        holder.await.unwrap();
-
-        let (update, weight) = submission.await.unwrap();
+        let (update, weight) =
+            submit_locked_after_both_checks(&validator, tx, TransactionDigest::new([9; 32])).await;
         assert!(
             matches!(
                 update,
@@ -1278,6 +1298,76 @@ fn lock_taken_after_both_checks_refuses_transaction_before_dry_run() {
         assert_eq!(validator.soft_locks.lock_count(), 1);
         assert!(submitted.try_recv().is_err());
     });
+}
+
+/// Submits a Move account transaction whose gas coin the transaction with the
+/// digest `lock_holder` gives for it locks after its two checks for conflicts.
+/// Asserts that the transaction is refused when its dry run takes the locks,
+/// after its authenticators and before its body, that the refusal weighs
+/// nothing and that nothing reaches consensus. Returns the refusal's error.
+#[cfg(not(msim))]
+fn refuse_move_account_transaction_locked_after_both_checks(
+    lock_holder: fn(TransactionDigest) -> TransactionDigest,
+) -> IotaError {
+    runtime_with_one_blocking_thread().block_on(async {
+        telemetry_subscribers::init_for_testing();
+        let _guard = enable_attestation();
+
+        let mut env = AbstractAccountTestEnv::new().await;
+        let tx = env.account_transaction();
+        let lock_holder = lock_holder(*tx.digest());
+        let (validator, mut submitted) = TestValidator::from_state(env.authority.clone());
+
+        let (update, weight) = submit_locked_after_both_checks(&validator, tx, lock_holder).await;
+        let TxStatusUpdate::Rejected { error } = update else {
+            panic!("expected a refusal, got {update:?}");
+        };
+        assert_eq!(
+            weight.value(),
+            0.0,
+            "a refusal before the transaction body runs weighs nothing"
+        );
+        assert_eq!(
+            validator.state.metrics.attestation_dry_runs_total.get(),
+            0,
+            "the dry run must stop before the transaction body"
+        );
+        assert_eq!(validator.soft_locks.lock_count(), 1);
+        assert!(submitted.try_recv().is_err());
+
+        error
+    })
+}
+
+/// A Move account transaction whose gas coin another transaction locks after
+/// its two checks for conflicts is refused when its dry run takes the locks,
+/// once its authenticators have passed and before its body runs, and the
+/// refusal weighs nothing. Not under the simulator, as
+/// [`lock_taken_after_both_checks_refuses_transaction_before_dry_run()`].
+#[cfg(not(msim))]
+#[test]
+fn move_account_transaction_locked_after_both_checks_is_refused_before_its_body() {
+    let error = refuse_move_account_transaction_locked_after_both_checks(|_| {
+        TransactionDigest::new([9; 32])
+    });
+    assert!(
+        matches!(error, IotaError::ObjectLockConflict { .. }),
+        "expected a soft lock conflict, got {error:?}"
+    );
+}
+
+/// Like
+/// [`move_account_transaction_locked_after_both_checks_is_refused_before_its_body()`],
+/// with the gas coin locked by an earlier submission of the same transaction:
+/// the resubmission is refused as a duplicate.
+#[cfg(not(msim))]
+#[test]
+fn move_account_resubmission_locked_after_both_checks_is_refused_before_its_body() {
+    let error = refuse_move_account_transaction_locked_after_both_checks(|digest| digest);
+    assert!(
+        matches!(error, IotaError::RecentlyResubmitted { .. }),
+        "expected a duplicate, got {error:?}"
+    );
 }
 
 /// Two transactions that pay with the same coin and arrive together get one
@@ -1300,8 +1390,9 @@ async fn conflicting_submissions_get_one_dry_run_with_two_permits() {
 }
 
 /// Like [`conflicting_submissions_get_one_dry_run_with_two_permits()`], for
-/// two transactions of a Move account, which takes its locks once its
-/// authenticators have passed their own run.
+/// two transactions of a Move account, which takes its locks in the dry run,
+/// once its authenticators have passed and before its body runs. Only one of
+/// the two dry runs reaches the body.
 #[tokio::test]
 async fn conflicting_move_account_submissions_get_one_dry_run_with_two_permits() {
     telemetry_subscribers::init_for_testing();
