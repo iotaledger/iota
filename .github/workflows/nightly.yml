@@ -115,6 +115,10 @@ jobs:
     if: ${{ inputs.simTestsOnly || !inputs.rustTestsOnly }}
     timeout-minutes: 600
     runs-on: [self-hosted-x64]
+    env:
+      # Same as in the merge-queue simtest job: limited debug info still gives
+      # file and line numbers in backtraces, with a much smaller build.
+      CARGO_PROFILE_SIMULATOR_DEBUG: limited
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2

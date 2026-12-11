@@ -724,13 +724,17 @@ class RustTestOrchestrator:
                 #
                 # Normally the following line can't be run with "all-features", because it would execute the "pg_integration" tests as well,
                 # which rather should be run by "cargo nextest" and also not in parallel. "shared_test_runtime" feature flag should actually be used here,
-                # but since we filter by "rpc-tests", there are no "shared_test_runtime" tests in the scope and it is fine to run with "all-features" here,
+                # but since we filter by "rpc-tests", there are no "pg_integration" tests in the scope and it is fine to run with "all-features" here,
                 # which reduces compilation time because we already run the nextest tests with "all-features" beforehand.
-                rpc_test_cmd = "cargo test --profile simulator --package iota-indexer --test rpc-tests --all-features"
-                if self.config['no_capture']:
-                    rpc_test_cmd += " --nocapture"
+                # It runs over the whole workspace with all features under cargo's test profile, like the nextest run above, so in CI cargo
+                # reuses that build. This depends on the build-override debug setting in the rust-tests job of _rust_tests.yml: without it,
+                # for example when run locally, this step rebuilds most of the workspace.
+                rpc_test_cmd = "cargo test --workspace --all-features --test rpc-tests"
                 if self.config.get('no_fail_fast'):
                     rpc_test_cmd += " --no-fail-fast"
+                # `--nocapture` is an option of the test binaries, not of cargo, so it goes after `--`.
+                if self.config['no_capture']:
+                    rpc_test_cmd += " -- --nocapture"
                 result = self.print_and_run_command(rpc_test_cmd)
                 if (propagate := handle_result(result)) is not None:
                     return propagate
