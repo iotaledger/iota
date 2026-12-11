@@ -17,11 +17,12 @@ use iota_mainnet_unlocks::MainnetUnlocksStore;
 use iota_metrics::{spawn_monitored_blocking, spawn_monitored_task};
 use iota_open_rpc::Module;
 use iota_protocol_config::Chain;
-use iota_sdk_move_types::iota_framework::{balance::Supply, coin::TreasuryCap};
+use iota_sdk_move_types::iota_framework::{
+    balance::Supply, coin::TreasuryCap, coin_manager::CoinManager,
+};
 use iota_sdk_types::{Address, ObjectId, StructTag, TypeTag};
 use iota_storage::key_value_store::TransactionKeyValueStore;
 use iota_types::{
-    coin_manager::CoinManager,
     effects::TransactionEffectsAPI,
     iota_system_state::{
         IotaSystemStateTrait, iota_system_state_summary::IotaSystemStateSummaryV2,
@@ -216,17 +217,10 @@ impl CoinReadApiServer for CoinReadApi {
                         .ok();
 
                     Ok(manager_object.and_then(|v| {
-                        CoinManager::try_from(v).ok().and_then(|m| {
+                        CoinManager::<()>::try_from(v).ok().and_then(|m| {
                             match (m.metadata, m.immutable_metadata) {
                                 (Some(metadata), _) => metadata.try_into().ok(),
-                                (_, Some(immutable_metadata)) => Some(IotaCoinMetadata {
-                                    decimals: immutable_metadata.decimals,
-                                    name: immutable_metadata.name,
-                                    symbol: immutable_metadata.symbol,
-                                    description: immutable_metadata.description,
-                                    icon_url: immutable_metadata.icon_url,
-                                    id: None,
-                                }),
+                                (_, Some(immutable_metadata)) => immutable_metadata.try_into().ok(),
                                 (None, None) => None,
                             }
                         })
@@ -418,7 +412,7 @@ where
         )
         .await
     {
-        let cm = CoinManager::try_from(obj).map_err(Error::from)?;
+        let cm = CoinManager::<()>::try_from(obj).map_err(Error::from)?;
         return Ok(Some(cm.treasury_cap.total_supply));
     }
     Ok(None)
