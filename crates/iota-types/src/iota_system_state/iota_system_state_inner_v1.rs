@@ -2,6 +2,8 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
+use std::string::FromUtf8Error;
+
 use anyhow::Result;
 use fastcrypto::traits::ToFromBytes;
 use iota_multiaddr::Multiaddr;
@@ -13,7 +15,7 @@ use iota_sdk_move_types::{
     },
     iota_system::{
         iota_system_state_inner::SystemParametersV1, staking_pool::StakingPoolV1,
-        validator_wrapper::Validator,
+        validator::ValidatorMetadataV1, validator_wrapper::Validator,
     },
 };
 use iota_sdk_types::Address;
@@ -49,30 +51,6 @@ const E_METADATA_INVALID_NET_ADDR: u64 = 4;
 const E_METADATA_INVALID_P2P_ADDR: u64 = 5;
 const E_METADATA_INVALID_PRIMARY_ADDR: u64 = 6;
 
-#[derive(Debug, Serialize, Deserialize, Clone, Eq, PartialEq)]
-pub struct ValidatorMetadataV1 {
-    pub iota_address: Address,
-    pub authority_pubkey_bytes: Vec<u8>,
-    pub network_pubkey_bytes: Vec<u8>,
-    pub protocol_pubkey_bytes: Vec<u8>,
-    pub proof_of_possession_bytes: Vec<u8>,
-    pub name: String,
-    pub description: String,
-    pub image_url: String,
-    pub project_url: String,
-    pub net_address: String,
-    pub p2p_address: String,
-    pub primary_address: String,
-    pub next_epoch_authority_pubkey_bytes: Option<Vec<u8>>,
-    pub next_epoch_proof_of_possession: Option<Vec<u8>>,
-    pub next_epoch_network_pubkey_bytes: Option<Vec<u8>>,
-    pub next_epoch_protocol_pubkey_bytes: Option<Vec<u8>>,
-    pub next_epoch_net_address: Option<String>,
-    pub next_epoch_p2p_address: Option<String>,
-    pub next_epoch_primary_address: Option<String>,
-    pub extra_fields: Bag,
-}
-
 #[derive(derive_more::Debug, Clone, Eq, PartialEq)]
 pub struct VerifiedValidatorMetadataV1 {
     pub iota_address: Address,
@@ -103,15 +81,51 @@ impl VerifiedValidatorMetadataV1 {
     }
 }
 
-impl ValidatorMetadataV1 {
-    /// Verify validator metadata and return a verified version (on success) or
-    /// error code (on failure)
-    pub fn verify(&self, metadata_v2: bool) -> Result<VerifiedValidatorMetadataV1, u64> {
+mod validator_metadata_v1_ext {
+    pub trait Sealed {}
+    impl Sealed for super::ValidatorMetadataV1 {}
+}
+
+pub trait ValidatorMetadataV1Ext: Sized + validator_metadata_v1_ext::Sealed {
+    fn verify(
+        &self,
+        metadata_v2: bool,
+    ) -> Result<VerifiedValidatorMetadataV1, ValidatorMetadataError>;
+}
+
+impl ValidatorMetadataV1Ext for ValidatorMetadataV1 {
+    fn verify(
+        &self,
+        metadata_v2: bool,
+    ) -> Result<VerifiedValidatorMetadataV1, ValidatorMetadataError> {
+        let name = String::try_from(self.name.clone())?;
+        let description = String::try_from(self.description.clone())?;
+        let image_url = String::try_from(self.image_url.clone())?;
+        let project_url = String::try_from(self.project_url.clone())?;
+        let net_address = String::try_from(self.net_address.clone())?;
+        let p2p_address = String::try_from(self.p2p_address.clone())?;
+        let primary_address = String::try_from(self.primary_address.clone())?;
+        let next_epoch_net_address = self
+            .next_epoch_net_address
+            .clone()
+            .map(String::try_from)
+            .transpose()?;
+        let next_epoch_p2p_address = self
+            .next_epoch_p2p_address
+            .clone()
+            .map(String::try_from)
+            .transpose()?;
+        let next_epoch_primary_address = self
+            .next_epoch_primary_address
+            .clone()
+            .map(String::try_from)
+            .transpose()?;
+
         let authority_pubkey = AuthorityPublicKey::from_bytes(self.authority_pubkey_bytes.as_ref())
             .map_err(|_| E_METADATA_INVALID_AUTHORITY_PUBKEY)?;
 
         // Verify proof of possession for the authority key
-        let pop = AuthoritySignature::from_bytes(self.proof_of_possession_bytes.as_ref())
+        let pop = AuthoritySignature::from_bytes(self.proof_of_possession.as_ref())
             .map_err(|_| E_METADATA_INVALID_POP)?;
         verify_proof_of_possession(&pop, &authority_pubkey, self.iota_address)
             .map_err(|_| E_METADATA_INVALID_POP)?;
@@ -121,25 +135,25 @@ impl ValidatorMetadataV1 {
         let protocol_pubkey = network_pubkey_from_bytes(self.protocol_pubkey_bytes.as_ref())
             .map_err(|_| E_METADATA_INVALID_PROTOCOL_PUBKEY)?;
         if protocol_pubkey == network_pubkey {
-            return Err(E_METADATA_INVALID_PROTOCOL_PUBKEY);
+            return Err(E_METADATA_INVALID_PROTOCOL_PUBKEY.into());
         }
 
-        let net_address = Multiaddr::try_from(self.net_address.clone())
-            .map_err(|_| E_METADATA_INVALID_NET_ADDR)?;
+        let net_address =
+            Multiaddr::try_from(net_address).map_err(|_| E_METADATA_INVALID_NET_ADDR)?;
 
         // Ensure p2p and primary address are both Multiaddr's and valid
         // anemo addresses. The anemo check is node-only; on wasm we're
         // inspecting already-on-chain state, which the Move verifier
         // gated at validator creation time.
-        let p2p_address = Multiaddr::try_from(self.p2p_address.clone())
-            .map_err(|_| E_METADATA_INVALID_P2P_ADDR)?;
+        let p2p_address =
+            Multiaddr::try_from(p2p_address).map_err(|_| E_METADATA_INVALID_P2P_ADDR)?;
         #[cfg(not(target_arch = "wasm32"))]
         p2p_address
             .to_anemo_address()
             .map_err(|_| E_METADATA_INVALID_P2P_ADDR)?;
 
-        let primary_address = Multiaddr::try_from(self.primary_address.clone())
-            .map_err(|_| E_METADATA_INVALID_PRIMARY_ADDR)?;
+        let primary_address =
+            Multiaddr::try_from(primary_address).map_err(|_| E_METADATA_INVALID_PRIMARY_ADDR)?;
         #[cfg(not(target_arch = "wasm32"))]
         primary_address
             .to_anemo_address()
@@ -172,7 +186,7 @@ impl ValidatorMetadataV1 {
                     .map_err(|_| E_METADATA_INVALID_POP)?;
                 }
                 None => {
-                    return Err(E_METADATA_INVALID_POP);
+                    return Err(E_METADATA_INVALID_POP.into());
                 }
             }
         }
@@ -197,17 +211,17 @@ impl ValidatorMetadataV1 {
             match (&next_epoch_network_pubkey, &next_epoch_protocol_pubkey) {
                 (Some(next_epoch_network_pubkey), Some(next_epoch_protocol_pubkey)) => {
                     if next_epoch_network_pubkey == next_epoch_protocol_pubkey {
-                        return Err(E_METADATA_INVALID_PROTOCOL_PUBKEY);
+                        return Err(E_METADATA_INVALID_PROTOCOL_PUBKEY.into());
                     }
                 }
                 (Some(next_epoch_network_pubkey), None) => {
                     if next_epoch_network_pubkey == &protocol_pubkey {
-                        return Err(E_METADATA_INVALID_NET_PUBKEY);
+                        return Err(E_METADATA_INVALID_NET_PUBKEY.into());
                     }
                 }
                 (None, Some(next_epoch_protocol_pubkey)) => {
                     if next_epoch_protocol_pubkey == &network_pubkey {
-                        return Err(E_METADATA_INVALID_PROTOCOL_PUBKEY);
+                        return Err(E_METADATA_INVALID_PROTOCOL_PUBKEY.into());
                     }
                 }
                 (None, None) => (),
@@ -217,18 +231,18 @@ impl ValidatorMetadataV1 {
             if next_epoch_network_pubkey.is_some()
                 && next_epoch_network_pubkey == next_epoch_protocol_pubkey
             {
-                return Err(E_METADATA_INVALID_PROTOCOL_PUBKEY);
+                return Err(E_METADATA_INVALID_PROTOCOL_PUBKEY.into());
             }
         }
 
-        let next_epoch_net_address = match self.next_epoch_net_address.clone() {
+        let next_epoch_net_address = match next_epoch_net_address {
             None => Ok::<Option<Multiaddr>, u64>(None),
             Some(address) => Ok(Some(
                 Multiaddr::try_from(address).map_err(|_| E_METADATA_INVALID_NET_ADDR)?,
             )),
         }?;
 
-        let next_epoch_p2p_address = match self.next_epoch_p2p_address.clone() {
+        let next_epoch_p2p_address = match next_epoch_p2p_address {
             None => Ok::<Option<Multiaddr>, u64>(None),
             Some(address) => {
                 let address =
@@ -242,7 +256,7 @@ impl ValidatorMetadataV1 {
             }
         }?;
 
-        let next_epoch_primary_address = match self.next_epoch_primary_address.clone() {
+        let next_epoch_primary_address = match next_epoch_primary_address {
             None => Ok::<Option<Multiaddr>, u64>(None),
             Some(address) => {
                 let address =
@@ -261,11 +275,11 @@ impl ValidatorMetadataV1 {
             authority_pubkey,
             network_pubkey,
             protocol_pubkey,
-            proof_of_possession_bytes: self.proof_of_possession_bytes.clone(),
-            name: self.name.clone(),
-            description: self.description.clone(),
-            image_url: self.image_url.clone(),
-            project_url: self.project_url.clone(),
+            proof_of_possession_bytes: self.proof_of_possession.clone(),
+            name,
+            description,
+            image_url,
+            project_url,
             net_address,
             p2p_address,
             primary_address,
@@ -278,6 +292,31 @@ impl ValidatorMetadataV1 {
             next_epoch_primary_address,
         })
     }
+}
+
+#[derive(Debug)]
+pub enum ValidatorMetadataError {
+    AbortCode(u64),
+    Utf8(FromUtf8Error),
+}
+
+impl From<u64> for ValidatorMetadataError {
+    fn from(code: u64) -> Self {
+        Self::AbortCode(code)
+    }
+}
+
+impl From<FromUtf8Error> for ValidatorMetadataError {
+    fn from(err: FromUtf8Error) -> Self {
+        Self::Utf8(err)
+    }
+}
+
+fn rust_string<T>(value: T) -> String
+where
+    String: TryFrom<T, Error = FromUtf8Error>,
+{
+    String::try_from(value).expect("Move validates validator metadata text at construction")
 }
 
 /// Rust version of the Move iota::validator::ValidatorV1 type
@@ -323,7 +362,7 @@ impl ValidatorV1 {
                     authority_pubkey_bytes,
                     network_pubkey_bytes,
                     protocol_pubkey_bytes,
-                    proof_of_possession_bytes,
+                    proof_of_possession,
                     name,
                     description,
                     image_url,
@@ -378,21 +417,21 @@ impl ValidatorV1 {
             authority_pubkey_bytes,
             network_pubkey_bytes,
             protocol_pubkey_bytes,
-            proof_of_possession_bytes,
-            name,
-            description,
-            image_url,
-            project_url,
-            net_address,
-            p2p_address,
-            primary_address,
+            proof_of_possession_bytes: proof_of_possession,
+            name: rust_string(name),
+            description: rust_string(description),
+            image_url: rust_string(image_url),
+            project_url: rust_string(project_url),
+            net_address: rust_string(net_address),
+            p2p_address: rust_string(p2p_address),
+            primary_address: rust_string(primary_address),
             next_epoch_authority_pubkey_bytes,
             next_epoch_proof_of_possession,
             next_epoch_network_pubkey_bytes,
             next_epoch_protocol_pubkey_bytes,
-            next_epoch_net_address,
-            next_epoch_p2p_address,
-            next_epoch_primary_address,
+            next_epoch_net_address: next_epoch_net_address.map(rust_string),
+            next_epoch_p2p_address: next_epoch_p2p_address.map(rust_string),
+            next_epoch_primary_address: next_epoch_primary_address.map(rust_string),
             voting_power,
             operation_cap_id: operation_cap_id.bytes,
             gas_price,
