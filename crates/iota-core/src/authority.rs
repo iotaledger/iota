@@ -404,10 +404,6 @@ pub struct AuthorityMetrics {
     /// over all workers, the estimated execution duration scheduled past the
     /// per-commit limit. 0 when execution-worker congestion control is off.
     pub(crate) consensus_handler_execution_worker_debt: IntGauge,
-    /// End time of the last occupied execution-worker slot in the most recent
-    /// consensus commit, carried debt included. 0 when execution-worker
-    /// congestion control is off.
-    pub(crate) consensus_handler_execution_worker_end_time: IntGauge,
     /// Number of user transactions dropped during a consensus commit because
     /// post-consensus conflict/lock validation rejected them. Distinct from
     /// `consensus_handler_load_shedding_dropped_transactions`.
@@ -1027,12 +1023,6 @@ impl AuthorityMetrics {
                 registry;
                 MetricLevel::Warn,
             ).unwrap(),
-            consensus_handler_execution_worker_end_time: register_int_gauge_with_registry!(
-                "consensus_handler_execution_worker_end_time",
-                "End time of the last occupied execution-worker slot in the most recent consensus commit, carried debt included. 0 when execution-worker congestion control is off",
-                registry;
-                MetricLevel::Warn,
-            ).unwrap(),
             consensus_handler_validation_dropped_transactions: register_int_counter_with_registry!(
                 "consensus_handler_validation_dropped_transactions",
                 "Number of user transactions dropped by post-consensus validation",
@@ -1088,7 +1078,7 @@ impl AuthorityMetrics {
             ).unwrap(),
             consensus_handler_max_object_costs: register_int_gauge_vec_with_registry!(
                 "consensus_handler_max_congestion_control_object_costs",
-                "Max object costs for congestion control in the current consensus commit",
+                "Max object costs for congestion control in the current consensus commit. When execution-worker congestion control is active, the end time of the last occupied execution-worker slot is included",
                 &["commit_type"],
                 registry;
                 MetricLevel::Warn,

@@ -1307,7 +1307,13 @@ async fn test_combined_tracker_schedules_randomness_with_regular_transactions() 
         metrics.consensus_handler_commit_deferred_transactions.get(),
         1
     );
-    assert_eq!(metrics.consensus_handler_execution_worker_end_time.get(), 1);
+    assert_eq!(
+        metrics
+            .consensus_handler_max_object_costs
+            .with_label_values(&["regular_commit"])
+            .get(),
+        1
+    );
     assert_eq!(metrics.consensus_handler_execution_worker_debt.get(), 0);
     for (reason, congested) in [
         ("execution_worker_congestion", 2),
@@ -3133,7 +3139,6 @@ async fn test_congestion_control_metrics_are_exposed_with_the_default_metric_gro
         "consensus_handler_commit_deferred_transactions",
         "consensus_handler_suggested_gas_price_increase",
         "consensus_handler_execution_worker_debt",
-        "consensus_handler_execution_worker_end_time",
         "consensus_handler_load_shedding_dropped_transactions",
         "consensus_handler_load_shedding_percentage",
         "consensus_handler_max_congestion_control_object_costs",

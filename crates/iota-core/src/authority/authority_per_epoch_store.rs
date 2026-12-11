@@ -6495,13 +6495,6 @@ impl AuthorityPerEpochStore {
             .consensus_handler_max_object_costs
             .with_label_values(&["regular_commit"])
             .set(shared_object_congestion_tracker.max_occupied_slot_end_time() as i64);
-        authority_metrics
-            .consensus_handler_execution_worker_end_time
-            .set(
-                shared_object_congestion_tracker
-                    .max_worker_occupied_slot_end_time()
-                    .unwrap_or(0) as i64,
-            );
         if let Some(randomness_tracker) = &shared_object_using_randomness_congestion_tracker {
             authority_metrics
                 .consensus_handler_max_object_costs
