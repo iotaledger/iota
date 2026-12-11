@@ -4,7 +4,10 @@
 
 use std::collections::VecDeque;
 
-use iota_types::iota_system_state::iota_system_state_inner_v1::ValidatorMetadataV1;
+use iota_sdk_move_types::iota_system::validator::ValidatorMetadataV1;
+use iota_types::iota_system_state::iota_system_state_inner_v1::{
+    ValidatorMetadataError, ValidatorMetadataV1Ext,
+};
 use move_binary_format::errors::{PartialVMError, PartialVMResult};
 use move_core_types::{gas_algebra::InternalGas, vm_status::StatusCode};
 use move_vm_runtime::{native_charge_gas_early_exit, native_functions::NativeContext};
@@ -68,9 +71,10 @@ pub fn validate_metadata_bcs(
 
     let obj_runtime: &ObjectRuntime = context.extensions().get()?;
     let metadata_v2 = obj_runtime.protocol_config.validator_metadata_verify_v2();
-    if let Result::Err(err_code) = validator_metadata.verify(metadata_v2) {
-        return Ok(NativeResult::err(cost, err_code));
+    match validator_metadata.verify(metadata_v2) {
+        Ok(_) => Ok(NativeResult::ok(cost, smallvec![])),
+        Err(ValidatorMetadataError::AbortCode(code)) => Ok(NativeResult::err(cost, code)),
+        Err(ValidatorMetadataError::Utf8(_)) => Err(PartialVMError::new(StatusCode::MALFORMED)
+            .with_message("ValidatorMetadata text field is not UTF-8".to_string())),
     }
-
-    Ok(NativeResult::ok(cost, smallvec![]))
 }
