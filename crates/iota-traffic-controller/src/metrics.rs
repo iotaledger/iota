@@ -52,7 +52,7 @@ impl TrafficControllerMetrics {
                 .unwrap(),
             unresolved_client_requests: register_int_counter_with_registry!(
                 "traffic_control_unresolved_client_requests",
-                "Number of requests whose client IP the node could not resolve",
+                "Number of checks that got no client IP. No server makes such a check today: a forwarder request with no usable header has the forwarder as its client",
                 registry;
                 MetricLevel::Warn
             )
@@ -162,8 +162,8 @@ impl TrafficControllerMetrics {
             forwarder_requests_naming_no_user: register_int_counter_vec_with_registry!(
                 "traffic_control_forwarder_requests_naming_no_user",
                 "Number of requests that a listed forwarder sent and for which the node found no \
-                    client, grouped by the forwarder (its address, or its network) whose entry \
-                    broke, and by the reason: no_header, too_few_entries, not_an_address, \
+                    user, so that it took a forwarder as the client, grouped by the forwarder \
+                    (its address, or its network) whose entry broke, and by the reason: no_header, too_few_entries, not_an_address, \
                     not_a_user (an unspecified address, or a loopback address while the forwarder \
                     does not connect over loopback), too_many_forwarders, or other_header (a forwarder of the chain reads \
                     another header). These \
@@ -317,7 +317,8 @@ impl TrafficControllerMetrics {
         self.forwarded_series().values().sum()
     }
 
-    /// The requests with no client for `reason`, over every forwarder.
+    /// The requests that took a forwarder as the client for `reason`, over every
+    /// forwarder.
     pub(crate) fn naming_no_user_total(&self, reason: &str) -> u64 {
         self.naming_no_user_series()
             .iter()

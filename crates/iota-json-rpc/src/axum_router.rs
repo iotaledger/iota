@@ -781,11 +781,11 @@ mod tests {
         );
     }
 
-    /// The policies charge nobody for a request whose client IP the node
-    /// cannot resolve, so it reserves no simulation gas either. A request of a
-    /// forwarder with no header has no client.
+    /// A request of a forwarder with no header is a request of the forwarder,
+    /// so it reserves the simulation gas of the forwarder: it is refused once
+    /// the balance of the forwarder is used up.
     #[tokio::test]
-    async fn a_client_with_no_resolved_address_reserves_no_simulation_gas() {
+    async fn a_forwarder_request_with_no_header_reserves_the_simulation_gas_of_the_forwarder() {
         let (router, traffic_controller) = router_with_policy_config_and_methods(
             gas_limited(AccessRules {
                 forwarders: vec![Forwarder::new(CLIENT.ip().to_string())],
@@ -793,17 +793,24 @@ mod tests {
             }),
             simulating_methods(),
         );
-        // The balance of a resolved client is used up meanwhile.
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"test_simulate"}"#;
+        let (_, body) = send(&router, Some("application/json"), request).await;
+        assert!(body.contains(r#""result":true"#), "{body}");
+        // The balance of the forwarder, which is the client, is used up
+        // meanwhile.
         let _held = traffic_controller
             .check(&Some(CLIENT.ip()), &None)
             .unwrap()
             .reserve_simulation_gas()
             .unwrap()
             .expect("the limit is on");
-        let request = r#"{"jsonrpc":"2.0","id":1,"method":"test_simulate"}"#;
         for _ in 0..2 {
             let (_, body) = send(&router, Some("application/json"), request).await;
-            assert!(body.contains(r#""result":false"#), "{body}");
+            let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                response["error"]["data"]["reason"], "simulation_gas_limit_reached",
+                "{body}"
+            );
         }
     }
 

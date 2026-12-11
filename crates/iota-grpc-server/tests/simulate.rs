@@ -691,12 +691,11 @@ async fn simulations_over_the_gas_limit_are_refused() {
     assert_eq!(status.code(), Code::Internal, "{status:?}");
 }
 
-/// The policies charge nobody for a request whose client IP the node cannot
-/// resolve, so the gas limit does not either: such requests are served past
-/// any balance, and are charged nothing, also after the balance of a client
-/// that the node resolves is used up.
+/// A request of a forwarder with no header is a request of the forwarder, so
+/// it has the gas limit of the forwarder, and the balance of a user that the
+/// forwarder names does not serve it.
 #[tokio::test]
-async fn a_client_with_no_resolved_address_has_no_simulation_gas_limit() {
+async fn a_forwarder_request_with_no_header_has_the_simulation_gas_limit_of_the_forwarder() {
     // Each simulation is charged the whole balance of its client.
     let executor = Arc::new(SimulationExecutor::costing(10 * MAX_COMPUTATION, 10));
     let traffic_controller = Arc::new(TrafficController::init_for_test(PolicyConfig {
@@ -728,12 +727,13 @@ async fn a_client_with_no_resolved_address_has_no_simulation_gas_limit() {
         item_codes(client.simulate_transactions(named).await.unwrap()),
         [Code::Ok, Code::ResourceExhausted, Code::ResourceExhausted]
     );
-    // Without the header the node resolves no client.
+    // Without the header the forwarder is the client, with a balance of its
+    // own: the first simulation is served, the others are over the limit.
     assert_eq!(
         simulate(&mut client, 3).await.unwrap(),
-        [Code::Ok, Code::Ok, Code::Ok]
+        [Code::Ok, Code::ResourceExhausted, Code::ResourceExhausted]
     );
-    assert_eq!(executor.threads.lock().unwrap().len(), 4);
+    assert_eq!(executor.threads.lock().unwrap().len(), 2);
 }
 
 /// A simulation that panics gives back the gas it reserved, and the server

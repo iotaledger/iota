@@ -2027,7 +2027,7 @@ mod tests {
         assert!(body.contains(DEFAULT_DENY_WARNING), "{body}");
         for advice in [
             "On a validator, the other nodes that send it requests need allow rules too.",
-            "A request of a forwarder that names no user has no client, and the node refuses it too.",
+            "A request of a forwarder that names no usable user is a request of the forwarder, and the node refuses it too, unless an allow rule names the forwarder.",
         ] {
             assert!(body.contains(advice), "{body}");
         }

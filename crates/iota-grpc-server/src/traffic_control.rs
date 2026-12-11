@@ -405,11 +405,11 @@ mod tests {
         Status::from_header_map(response.headers())
     }
 
-    /// A forwarder request whose client IP header names no usable user has no
-    /// client: it reaches the handler, and a deny rule for the forwarder
-    /// refuses it with the text of every refusal.
+    /// A forwarder request whose client IP header names no usable user is a
+    /// request of the forwarder: it reaches the handler, and a deny rule for
+    /// the forwarder refuses it with the text of every refusal.
     #[tokio::test]
-    async fn a_forwarder_request_naming_no_usable_user_has_no_client() {
+    async fn a_forwarder_request_naming_no_usable_user_is_a_request_of_the_forwarder() {
         let mut header_naming_no_user = http::HeaderMap::new();
         header_naming_no_user.insert(
             "x-forwarded-for",

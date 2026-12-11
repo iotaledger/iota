@@ -758,8 +758,8 @@ fn grpc_client_for(test_cluster: &TestCluster, user: &str) -> iota_grpc_client::
 
 /// A fullnode charges the simulations of a forwarder to the users it names:
 /// a user over the gas limit is refused, while another user behind the same
-/// forwarder is served, and so are the requests of the forwarder with no
-/// header, which have no client.
+/// forwarder is served. A request of the forwarder with no header is a request
+/// of the forwarder, which has a balance of its own.
 #[tokio::test]
 async fn test_fullnode_charges_a_forwarded_simulation_to_its_user() -> Result<(), anyhow::Error> {
     telemetry_subscribers::init_for_testing();
@@ -786,16 +786,22 @@ async fn test_fullnode_charges_a_forwarded_simulation_to_its_user() -> Result<()
         .simulate_transaction(transaction.clone())
         .await
         .expect("another user behind the forwarder has its own balance");
-    // A request of the forwarder with no header has no client, so no balance
-    // limits it: two simulations are both served, while a user is refused its
-    // second one.
-    for _ in 0..2 {
-        test_cluster
-            .grpc_client()
-            .simulate_transaction(transaction.clone())
-            .await
-            .expect("a request of the forwarder without the header has no client");
-    }
+    // A request of the forwarder with no header is charged to the forwarder:
+    // its second simulation is over its limit, as the second one of a user.
+    test_cluster
+        .grpc_client()
+        .simulate_transaction(transaction.clone())
+        .await
+        .expect("the first simulation of the forwarder is within its limit");
+    let error = test_cluster
+        .grpc_client()
+        .simulate_transaction(transaction)
+        .await
+        .expect_err("the second simulation of the forwarder is over its limit");
+    assert!(
+        error.to_string().contains("too many simulations"),
+        "{error}"
+    );
     Ok(())
 }
 

@@ -502,7 +502,8 @@ mod traffic_tally_tests {
     /// A listed forwarder names the user that a validator charges, on the
     /// decorated handlers and on `pre_handle`, as on every other server: the
     /// first request of the user blocks the user, a request that names
-    /// another user is served, and a request with no header has no client.
+    /// another user is served, and a request with no header is a request of
+    /// the forwarder, which its first request blocks.
     #[tokio::test]
     async fn a_validator_charges_the_user_that_a_listed_forwarder_names() {
         let forwarder = test_request_client();
@@ -524,18 +525,26 @@ mod traffic_tally_tests {
         get_system_state(b"198.51.100.8")
             .await
             .expect("another user is served");
-        service
-            .get_system_state_object(make_tonic_request_for_testing(SystemStateRequest {
+        let no_header_request = || {
+            service.get_system_state_object(make_tonic_request_for_testing(SystemStateRequest {
                 _unused: false,
             }))
+        };
+        no_header_request()
             .await
-            .expect("a request with no header has no client and is served");
+            .expect("the first request of the forwarder with no header is served");
+        let refused = no_header_request()
+            .await
+            .expect_err("the forwarder is blocked, as the client of its own request");
+        assert_eq!(refused.message(), "Too many requests", "{refused}");
+        get_system_state(b"198.51.100.9")
+            .await
+            .expect("a user that the blocked forwarder names is served");
         assert_eq!(
             traffic_controller_metrics.unresolved_client_requests.get(),
-            1
+            0
         );
-        // The forwarder is charged for none of it, nor blocked.
-        assert!(traffic_controller.check(&Some(forwarder), &None).is_ok());
+        assert!(traffic_controller.check(&Some(forwarder), &None).is_err());
         assert!(
             traffic_controller
                 .check(&Some(user.parse().unwrap()), &None)

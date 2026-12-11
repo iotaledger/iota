@@ -11,7 +11,7 @@
 use std::net::IpAddr;
 
 use iota_types::traffic_control::BlockReason;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::client_access::ipv6_prefix_len_of;
 
@@ -49,6 +49,25 @@ pub(crate) fn log_unblock(client: IpAddr, ipv6_prefix_len: u8) {
     );
 }
 
+/// Logs a warning that a policy blocked `client`, a blocklist key that holds
+/// the listed forwarders `forwarders`, for the next `ttl_secs` seconds. The
+/// node logs no block line for such a key, so that a firewall does not ban the
+/// forwarder. This line must not match a filter for the block line: it carries
+/// neither the target nor the words of [`log_block`].
+pub(crate) fn log_forwarder_block(
+    client: IpAddr,
+    ipv6_prefix_len: u8,
+    forwarders: &[String],
+    reason: BlockReason,
+    ttl_secs: u64,
+) {
+    warn!(
+        parent: None,
+        "{}",
+        forwarder_block_warning(client, ipv6_prefix_len, forwarders, reason, ttl_secs)
+    );
+}
+
 /// The blocklist key `client` as the log lines and the admin API name it: an
 /// IPv4 address, an IPv6 address kept whole, or an IPv6 prefix with its
 /// length, as in `2001:db8:1:2::/64`. An IPv4 client that reached a dual-stack
@@ -72,6 +91,27 @@ fn block_log_line(
 ) -> String {
     let client = client_name(client, ipv6_prefix_len);
     format!("client_blocked client={client} reason={reason} ttl_secs={ttl_secs}")
+}
+
+fn forwarder_block_warning(
+    client: IpAddr,
+    ipv6_prefix_len: u8,
+    forwarders: &[String],
+    reason: BlockReason,
+    ttl_secs: u64,
+) -> String {
+    let key = client_name(client, ipv6_prefix_len);
+    let blocked = match forwarders {
+        [forwarder] if *forwarder == key => format!("the forwarder {forwarder}"),
+        [forwarder] => format!("{key} (it holds the forwarder {forwarder})"),
+        forwarders => format!("{key} (it holds the forwarders {})", forwarders.join(", ")),
+    };
+    format!(
+        "A policy blocked {blocked} for {ttl_secs} seconds because of {reason}. The node refuses \
+         every request that takes it as the client until the block ends. It still serves the \
+         requests in which a forwarder names another user. It logs no block line, so that a \
+         firewall does not ban the forwarder."
+    )
 }
 
 fn unblock_log_line(client: IpAddr, ipv6_prefix_len: u8) -> String {
@@ -230,6 +270,89 @@ pub(crate) mod tests {
                  client_blocked client=203.0.113.7 reason=spam ttl_secs=300"
             ),
             "{line}"
+        );
+    }
+
+    /// The filter that the operator docs give a firewall: the line text
+    /// `client_blocked client=` under the target of the block line.
+    fn matches_the_firewall_filter(line: &str) -> bool {
+        line.contains("client_blocked client=") && line.contains(BLOCK_LOG_TARGET)
+    }
+
+    #[test]
+    fn the_warning_for_a_forwarder_names_the_key_the_reason_and_the_ttl() {
+        let v4 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+        let forwarders = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let tail = "The node refuses every request that takes it as the client until the block \
+            ends. It still serves the requests in which a forwarder names another user. It logs \
+            no block line, so that a firewall does not ban the forwarder.";
+        assert_eq!(
+            forwarder_block_warning(v4, 64, &forwarders(&["10.0.0.5"]), BlockReason::Spam, 120),
+            format!(
+                "A policy blocked the forwarder 10.0.0.5 for 120 seconds because of spam. {tail}"
+            )
+        );
+        let prefix = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0, 0, 0, 0));
+        assert_eq!(
+            forwarder_block_warning(
+                prefix,
+                64,
+                &forwarders(&["2001:db8:1:2::5"]),
+                BlockReason::Error,
+                60
+            ),
+            format!(
+                "A policy blocked 2001:db8:1:2::/64 (it holds the forwarder 2001:db8:1:2::5) for \
+                 60 seconds because of error. {tail}"
+            )
+        );
+        assert_eq!(
+            forwarder_block_warning(
+                prefix,
+                64,
+                &forwarders(&["2001:db8:1:2::5", "2001:db8:1:2::/80"]),
+                BlockReason::Spam,
+                60
+            ),
+            format!(
+                "A policy blocked 2001:db8:1:2::/64 (it holds the forwarders 2001:db8:1:2::5, \
+                 2001:db8:1:2::/80) for 60 seconds because of spam. {tail}"
+            )
+        );
+    }
+
+    /// A firewall that acts on the block line must not act on the warning for
+    /// a forwarder, since it would ban the forwarder and all its users.
+    #[test]
+    fn the_warning_for_a_forwarder_does_not_match_the_filter_of_the_block_line() {
+        let client = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+        let block = capture_plain(|| log_block(client, 64, BlockReason::Spam, 120));
+        let warning = capture_plain(|| {
+            log_forwarder_block(
+                client,
+                64,
+                &["10.0.0.5".to_string()],
+                BlockReason::Spam,
+                120,
+            )
+        });
+        let [block_line] = block.lines().try_into().unwrap();
+        let [warning_line] = warning.lines().try_into().unwrap();
+        assert!(matches_the_firewall_filter(&block_line), "{block_line}");
+        assert!(
+            !matches_the_firewall_filter(&warning_line),
+            "{warning_line}"
+        );
+        assert!(!warning_line.contains("client_blocked"), "{warning_line}");
+        assert!(!warning_line.contains(BLOCK_LOG_TARGET), "{warning_line}");
+        assert!(
+            warning_line.contains(" WARN iota_traffic_controller::block_log: A policy blocked the forwarder 10.0.0.5 for 120 seconds because of spam."),
+            "{warning_line}"
         );
     }
 

@@ -25,9 +25,9 @@ pub struct TrafficControlReconfigParams {
     pub simulation_burst_gas: Option<u64>,
     /// Sets the default action of the access rules. Outside dry run, `deny`
     /// refuses every client that no allow rule names, also each user that a
-    /// forwarder names, and each request of a forwarder that names no user.
-    /// On a validator, the other nodes that send it requests need allow rules
-    /// too.
+    /// forwarder names, and each request of a forwarder that names no usable
+    /// user, unless an allow rule names the forwarder. On a validator, the
+    /// other nodes that send it requests need allow rules too.
     pub default_action: Option<DefaultAction>,
 }
 
@@ -35,8 +35,9 @@ pub struct TrafficControlReconfigParams {
 /// answer and the node log give it.
 pub const DEFAULT_DENY_WARNING: &str = "Outside dry run, the default action deny refuses every \
     client that no allow rule names, also each user that a forwarder names. A request of a \
-    forwarder that names no user has no client, and the node refuses it too. On a validator, the \
-    other nodes that send it requests need allow rules too.";
+    forwarder that names no usable user is a request of the forwarder, and the node refuses it \
+    too, unless an allow rule names the forwarder. On a validator, the other nodes that send it \
+    requests need allow rules too.";
 
 /// The query of the admin API routes `POST` and `DELETE
 /// /traffic-control/access-rules`.
@@ -378,7 +379,7 @@ pub enum DefaultAction {
 /// 2. The blocklist: when no rule matches, the node refuses a client that a policy blocked, until
 ///    the block expires.
 /// 3. `default`: what the node does with every other client, also a user that a forwarder names,
-///    and a request that has no client.
+///    and a forwarder that is the client of its own request.
 ///
 /// A rule is an IP address, or a network in CIDR notation such as
 /// `198.51.100.0/24`. It matches the full address of the client that connects
@@ -410,15 +411,19 @@ pub enum DefaultAction {
 /// connects. While the address of an entry is a listed forwarder and an entry
 /// is left of it, the node takes that entry. The first address that is no
 /// listed forwarder is the client. `max-hops` is the most listed forwarders
-/// that the node passes, counting the one that connects. A forwarder request
-/// with no usable header has no client. The header is not usable when it is
-/// missing, when the entries end at a listed forwarder, when the entry is not
-/// an IP address, or when it is an unspecified address, or a loopback address
-/// while the forwarder does not connect over loopback. The node serves such a request with no limit
-/// under the default action `limit`, and refuses it under `deny`. A node does not
-/// start with a forwarder of prefix length 0, since every client could then
-/// name any user. Nor does it start with a forwarder whose host bits are set,
-/// such as `10.0.0.5/24`, since it could mean the network or the address, or
+/// that the node passes, counting the one that connects. When the walk cannot
+/// go further, the client is the last listed forwarder that the node trusts.
+/// The walk cannot go further when the header is missing, when the entries end
+/// at a listed forwarder, when the entry is not an IP address, when it is an
+/// unspecified address, or a loopback address while the forwarder does not
+/// connect over loopback, when a listed forwarder of the chain reads another
+/// header, or when the chain is longer than `max-hops`. So a forwarder that
+/// sends no usable header puts all its requests into the limits of one client,
+/// itself. The default action decides for it as for any client: `limit` serves
+/// it with the limits, `deny` refuses it unless an allow rule names the
+/// forwarder. A node does not start with a forwarder of prefix length 0, since
+/// every client could then name any user. Nor does it start with a forwarder whose host bits are
+/// set, such as `10.0.0.5/24`, since it could mean the network or the address, or
 /// with two forwarders that share an address.
 ///
 /// ```yaml
