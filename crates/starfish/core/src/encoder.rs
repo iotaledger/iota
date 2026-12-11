@@ -158,50 +158,13 @@ mod tests {
     use super::*;
     use crate::{Transaction, context::Context, decoder::create_decoder};
 
-    // Test encoding and decoding with trivial encoder/decoder (no redundancy)
-    // for various counts and lengths of random transactions
+    // Test encoding and decoding for various counts and lengths of random
+    // transactions, randomly dropping up to parity_length shards to simulate
+    // successful decoding using parity shards. Committee sizes 1 to 3 have no
+    // parity and use the trivial encoder/decoder; larger ones use Reed-Solomon.
     #[tokio::test]
-    async fn trivial_encoding_decoding_random_transactions() {
-        // Committee size == info_length → no parity
-        let (context, _) = Context::new_for_test(2);
-        let context = Arc::new(context);
-        let info_length = context.committee.info_length();
-        let parity_length = context.committee.parity_length();
-        assert_eq!(info_length, 2);
-        assert_eq!(parity_length, 0);
-
-        let mut encoder = create_encoder(&context);
-        let mut decoder = create_decoder(&context);
-
-        for count in 1..8 {
-            for max_len in 0..64 {
-                let transactions = Transaction::random_transactions(count, max_len);
-                let serialized = Transaction::serialize(&transactions)
-                    .expect("We should expect serialization to work");
-
-                let shards = encoder
-                    .encode_serialized_data(&serialized, info_length, parity_length)
-                    .expect("We should expect that the encoder can succeed");
-
-                let shards_collection: Vec<Option<Shard>> = shards.into_iter().map(Some).collect();
-
-                let decoded = decoder
-                    .decode_shards(context.committee.info_length(), 0, shards_collection)
-                    .expect("We should expect that the decoder can succeed");
-
-                // Check that decoded transactions match original transactions
-                assert_eq!(decoded, transactions);
-            }
-        }
-    }
-
-    // Test encoding and decoding with Reed-Solomon encoder/decoder for various
-    // counts and lengths of random transactions, randomly dropping up to
-    // parity_length shards to simulate successful decoding using parity shards
-
-    #[tokio::test]
-    async fn reed_solomon_encoding_decoding_random_transactions() {
-        for committee_size in 4..10 {
+    async fn encoding_decoding_random_transactions() {
+        for committee_size in 1..10 {
             let (context, _) = Context::new_for_test(committee_size);
             let parity_length = context.committee.parity_length();
             let info_length = context.committee.info_length();
