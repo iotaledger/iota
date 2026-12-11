@@ -825,8 +825,8 @@ pub enum NoClientReason {
     TooFewEntries,
     /// The selected entry is not an IP address.
     NotAnAddress,
-    /// The selected entry is a forwarder, an unspecified address, or a
-    /// loopback address while the forwarder does not connect over loopback.
+    /// The selected entry is an unspecified address, or a loopback address
+    /// while the forwarder does not connect over loopback.
     NotAUser,
     /// The request passes through more forwarders than the node follows.
     TooManyForwarders,

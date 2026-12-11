@@ -1120,8 +1120,8 @@ impl ClientAccessManager {
     /// itself, when a listed forwarder of the chain reads another header, or
     /// when the walk would pass more than `max-hops` listed forwarders,
     /// counting the one that connects. The node counts such a request by its
-    /// reason, and logs a warning for a header that is there and is not
-    /// usable.
+    /// reason, and logs a warning, at a limited rate, for a header that is
+    /// missing or not usable.
     pub(crate) fn resolve_client(
         &self,
         peer: Option<IpAddr>,
@@ -1271,9 +1271,9 @@ impl ClientAccessManager {
     }
 
     /// Follows the forwarders of a request that `peer`, a listed forwarder,
-    /// sent with `headers`, as [`Self::resolve_client`] describes. Logs a
-    /// warning for a header that is there and is not usable. A missing header
-    /// gets no line, since the own calls of a service have none.
+    /// sent with `headers`, as [`Self::resolve_client`] describes. Returns a
+    /// warning for a header that is missing or not usable, which the caller
+    /// logs at a limited rate.
     fn follow_forwarders(
         &self,
         rules: &RuleSet,
@@ -2525,7 +2525,7 @@ pub(crate) mod tests {
         assert_eq!(forwarded(b"198.51.100.7"), ip("198.51.100.7"));
         assert_eq!(forwarded(b" 2001:db8::1 "), ip("2001:db8::1"));
         assert_eq!(forwarded(b"::ffff:198.51.100.7"), ip("198.51.100.7"));
-        // The entry that `hops` selects: the last, whatever the client wrote
+        // The entry that the node selects: the last, whatever the client wrote
         // before it, in one field or in several, and with a port.
         assert_eq!(forwarded(b"203.0.113.9, 198.51.100.7"), ip("198.51.100.7"));
         assert_eq!(forwarded(b"198.51.100.7:8080"), ip("198.51.100.7"));
