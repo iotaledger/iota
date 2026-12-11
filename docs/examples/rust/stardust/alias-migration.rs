@@ -17,10 +17,10 @@ use iota_sdk::{
     types::{
         programmable_transaction_builder::ProgrammableTransactionBuilder,
         quorum_driver_types::ExecuteTransactionRequestType,
-        stardust::output::AliasOutput,
         transaction::{CallArg, TransactionEnvelope},
     },
 };
+use iota_sdk_move_types::{iota_framework::iota::IOTA, stardust::alias_output::AliasOutput};
 use iota_sdk_types::{
     Argument, Identifier, ObjectId, SignatureScheme, StructTag, Transaction, TypeTag,
     crypto::Intent,
@@ -81,7 +81,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let alias_output_object_ref = alias_output_object.object_ref();
 
     // Convert the AliasOutput object into its Rust representation.
-    let alias_output = bcs::from_bytes::<AliasOutput>(
+    let alias_output = bcs::from_bytes::<AliasOutput<IOTA>>(
         &alias_output_object
             .bcs
             .expect("should contain bcs")

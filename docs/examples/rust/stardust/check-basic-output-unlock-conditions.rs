@@ -9,8 +9,8 @@ use anyhow::anyhow;
 use iota_sdk::{
     IotaClientBuilder,
     rpc_types::{IotaData, IotaObjectDataOptions},
-    types::stardust::output::BasicOutput,
 };
+use iota_sdk_move_types::{iota_framework::iota::IOTA, stardust::basic_output::BasicOutput};
 use iota_sdk_types::ObjectId;
 
 #[tokio::main]
@@ -34,7 +34,7 @@ async fn main() -> Result<(), anyhow::Error> {
         .ok_or(anyhow!("Basic output not found"))?;
 
     // Convert the basic output object into its Rust representation
-    let basic_output = bcs::from_bytes::<BasicOutput>(
+    let basic_output = bcs::from_bytes::<BasicOutput<IOTA>>(
         &basic_output_object
             .bcs
             .expect("should contain bcs")
@@ -45,13 +45,13 @@ async fn main() -> Result<(), anyhow::Error> {
 
     println!("Basic Output infos: {basic_output:?}");
 
-    if let Some(sdruc) = basic_output.storage_deposit_return {
+    if let Some(sdruc) = basic_output.storage_deposit_return_uc {
         println!("Storage Deposit Return Unlock Condition infos: {sdruc:?}");
     }
-    if let Some(tuc) = basic_output.timelock {
+    if let Some(tuc) = basic_output.timelock_uc {
         println!("Timelocked until: {}", tuc.unix_time);
     }
-    if let Some(euc) = basic_output.expiration {
+    if let Some(euc) = basic_output.expiration_uc {
         println!("Expiration Unlock Condition infos: {euc:?}");
     }
 
