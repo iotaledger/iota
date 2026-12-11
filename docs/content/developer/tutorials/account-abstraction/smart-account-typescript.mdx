@@ -1,0 +1,167 @@
+---
+title: 'Use a SmartAccount from TypeScript'
+description: 'Run the SmartAccount demo, a TypeScript browser page, on a local network, and follow its code: claim an address, send from the account, find it by its key, rotate the key, switch authenticators and set gas budgets.'
+tags:
+  - tutorial
+  - account-abstraction
+  - ts-sdk
+  - localnet
+---
+
+import SmartAccountAvailability from '../../../_snippets/developer/move/smart-account.mdx';
+
+<SmartAccountAvailability />
+
+## Introduction
+
+In this tutorial you run the SmartAccount demo, a browser page written in TypeScript, against a local network, and follow its code step by step. The page takes one key from a plain address to a [`SmartAccount`](../../account-abstraction/explanations/smart-account/overview.mdx) and through everything an account can do:
+
+1. claim the key's address, so that it becomes a `SmartAccount` at the same address;
+2. send from the account, through its `MoveAuthenticator`;
+3. find the account from the key alone;
+4. replace the account's key, with a key proof;
+5. switch to a custom authenticator and back;
+6. set gas budgets for these transactions;
+7. read what the account holds.
+
+The demo uses `@iota/iota-sdk` 1.17. That version signs with a `MoveAuthenticator`, but it has no function for the key proof text, the transaction nonce, the `ClaimAccount` transaction or the lookup of accounts by key. The demo writes them itself, in `src/lib/`, and the code in this tutorial shows how.
+
+## Prerequisites
+
+- [Node.js](https://nodejs.org/) and [pnpm](https://pnpm.io/installation).
+- The `iota-localnet` binary of an IOTA release that has `SmartAccount`. See [Install IOTA](/developer/getting-started/install-iota.mdx).
+- A checkout of the [IOTA repository](https://github.com/iotaledger/iota). The demo is in `examples/smart-account-demo`.
+
+## 1. Start a Local Network
+
+In a terminal of its own, start a new local network with a faucet. `--with-faucet` also turns on the full node's gRPC API.
+
+```sh
+iota-localnet start --force-regenesis --with-faucet
+```
+
+## 2. Run the Demo
+
+Install the demo's dependencies and start it:
+
+```sh
+cd examples/smart-account-demo
+pnpm install
+pnpm dev
+```
+
+Open `http://localhost:5199/?network=localnet`. A rail at the top lists the stages of the demo; a panel on the left shows what the wallet's address is on chain right now. The wallet's keys live in the browser's `localStorage`: they are test keys.
+
+The page talks to the chain only through the files in `src/lib`; the React components in `src/ui` only show what they return. The steps below follow those files. To run every step from Node instead of the browser, and check each outcome:
+
+```sh
+pnpm e2e
+```
+
+## 3. Claim the Address
+
+The first stage sends from a plain address, with the key's plain signature. The second claims that address with a `ClaimAccount` transaction, which turns it into a `SmartAccount` at the same address, controlled by the same key.
+
+`@iota/iota-sdk` 1.17 has no `ClaimAccount` transaction kind, so the demo declares its BCS layout. `ClaimAccount` is variant 7, the eighth, of the transaction kind; the variants before it are named only to give it that number.
+
+```ts file=<rootDir>/examples/smart-account-demo/src/lib/claim.ts#L15-L92
+```
+
+A claim must declare at least a minimum gas budget, computed from the transaction's gas price, four protocol parameters and the length of the key:
+
+```ts file=<rootDir>/examples/smart-account-demo/src/lib/claim.ts#L101-L125
+```
+
+The key signs the claim with a plain signature, as it signed for the address before:
+
+```ts file=<rootDir>/examples/smart-account-demo/src/lib/session.ts#L338-L369
+```
+
+After the claim, the node refuses a second claim of the address and any plain signature for it. The stage shows both refusals.
+
+## 4. Send from the Account
+
+From now on, the address sends as a `SmartAccount`. The key signs the transaction bytes exactly as before, but the signature goes into a `MoveAuthenticator` for the account: BCS-encoded as a `vector<u8>`, it is the one argument of the built-in authenticator. `MoveAuthenticatorBuilder` reads the account object to fill in its initial shared version, and `MoveSigner` turns the result into the transaction's signature.
+
+```ts file=<rootDir>/examples/smart-account-demo/src/lib/authenticate.ts#L117-L145
+```
+
+The `builtin` branch is the built-in authenticator; the `password` branch belongs to the custom authenticator of step 7.
+
+## 5. Find the Account by Its Key
+
+A wallet that restores a key needs the accounts the key controls. JSON-RPC and GraphQL take the key's hash, its key ID:
+
+```ts file=<rootDir>/examples/smart-account-demo/src/lib/encoding.ts#L43-L51
+```
+
+The demo calls both with plain requests:
+
+```ts file=<rootDir>/examples/smart-account-demo/src/lib/discovery.ts#L48-L105
+```
+
+gRPC takes the key itself. A web page cannot call a node's native gRPC API, so the demo's dev server makes that call, with `@grpc/grpc-js` and the `.proto` files of the `iota-sdk-grpc-types` crate:
+
+```ts file=<rootDir>/examples/smart-account-demo/server/grpc-relay.ts#L74-L134
+```
+
+A local network started as in step 1 has no GraphQL service, so the GraphQL lookup shows as unreachable there.
+
+## 6. Rotate the Key
+
+The account replaces its key with `rotate_public_key`. The current key authenticates the transaction; the new key's holder signs a [key proof](../../account-abstraction/explanations/smart-account/key-proof.mdx), a text that names the network, the account and the transaction's nonce. The demo computes the nonce from the first gas coin and writes the text that `key_proof_message_v1` of the Rust SDK writes:
+
+```ts file=<rootDir>/examples/smart-account-demo/src/lib/encoding.ts#L53-L108
+```
+
+Because the nonce comes from the gas coin, the demo picks the coin before the key signs, and the transaction must pay with it:
+
+```ts file=<rootDir>/examples/smart-account-demo/src/lib/transactions.ts#L53-L91
+```
+
+The key goes to `public_key::from_prefixed_bytes` as its flag-prefixed bytes, and the rotation calls `rotate_public_key` with the proof:
+
+```ts file=<rootDir>/examples/smart-account-demo/src/lib/transactions.ts#L153-L185
+```
+
+The old key is refused from now on, and the lookup of step 5 returns the account for the new key.
+
+## 7. Switch to a Custom Authenticator and Back
+
+The account switches to `password_authenticator`, a custom authenticator that the demo publishes from `move/password_authenticator`. One transaction stores what the authenticator checks on the account, creates the `AuthenticatorFunctionRefV1<SmartAccount>` from the package's metadata object, and calls `rotate_to_custom_authenticator_v1`, which detaches the key.
+
+:::caution
+
+The password authenticator is a hello-world: the password is an argument of every transaction, so anyone who sees one transaction can take over the account. It shows the calls, not a way to protect an account.
+
+:::
+
+```ts file=<rootDir>/examples/smart-account-demo/src/lib/transactions.ts#L224-L257
+```
+
+Switching back to the built-in authenticator attaches a key again, so it takes a key proof for the existing account:
+
+```ts file=<rootDir>/examples/smart-account-demo/src/lib/transactions.ts#L259-L287
+```
+
+## 8. Set the Gas Budget
+
+The SDK sets a gas budget by itself through a simulation without gas coins. The node then simulates with another coin, which gives another nonce, so a key proof fails in it. The demo sets the gas coin of the proof and simulates with that. A simulation does not run the account's authenticator, so the demo adds a tenth of the simulated amount, as the state can change before execution, and the protocol parameter `max_auth_gas`, the most gas that authentication may use. For the other transactions the account sends, it adds `max_auth_gas` to the SDK's own estimate.
+
+```ts file=<rootDir>/examples/smart-account-demo/src/lib/transactions.ts#L93-L151
+```
+
+The cost stage compares the gas of the same transfer signed the three ways: plain signature, built-in authenticator and password authenticator.
+
+## 9. Read the Account
+
+The panel on the left reads the address on chain: whether an object of type `0x2::smart_account::SmartAccount` has the address as its ID, the authenticator in its dynamic field, and the public key while the built-in authenticator is set.
+
+```ts file=<rootDir>/examples/smart-account-demo/src/lib/account.ts#L46-L116
+```
+
+## Next Steps
+
+- Learn why `SmartAccount` works this way in the [SmartAccount explanation](../../account-abstraction/explanations/smart-account/overview.mdx), [Key Proof](../../account-abstraction/explanations/smart-account/key-proof.mdx) and [Claiming an Address](../../account-abstraction/explanations/smart-account/claim-account.mdx).
+- See each step with the Rust SDK, and the cases the demo leaves out (other key schemes, MultiSig, sponsored claims), in the [SmartAccount how-tos](/developer/account-abstraction/how-tos/smart-account).
+- Look up formats, errors and APIs in the [SmartAccount reference](../../account-abstraction/references/smart-account.mdx).

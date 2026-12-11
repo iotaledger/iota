@@ -1,0 +1,80 @@
+---
+description: 'How to replace the public key of a SmartAccount, with the new key holder''s key proof, while the account keeps its address, with the Rust SDK.'
+tags:
+  - how-to
+  - move-sc
+  - account-abstraction
+  - rust-sdk
+---
+
+# Rotate the Public Key of a SmartAccount
+
+import SmartAccountAvailability from '../../../../_snippets/developer/move/smart-account.mdx';
+import SmartAccountExamples from '../../../../_snippets/developer/move/smart-account-examples.mdx';
+
+<SmartAccountAvailability />
+
+This how-to demonstrates how to replace the public key of a [`SmartAccount`](../../explanations/smart-account/overview.mdx) that uses the built-in authenticator, for example after a key is lost or exposed. The account keeps its address, its objects and its authenticator; only the key it checks signatures against changes.
+
+The rotation is a transaction sent by the account, so the **current** key authenticates it. It calls [`smart_account_builtin_authenticator::rotate_public_key`](../../../references/framework/devnet/iota/smart_account_builtin_authenticator.mdx#iota_smart_account_builtin_authenticator_rotate_public_key) with the **new** key and the new key holder's [key proof](../../explanations/smart-account/key-proof.mdx).
+
+<SmartAccountExamples />
+
+## Example Code
+
+1. Choose the account's gas coin for the rotation, and read the chain identifier and epoch for the key proof.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/rotate_public_key.rs#L29-L32
+```
+
+2. Build the transaction: the account as a mutable shared input at its initial shared version, the new key as a `PublicKey`, then `rotate_public_key` with the key proof and its last valid epoch.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/rotate_public_key.rs#L33-L49
+```
+
+3. The new key's holder signs the key proof. For an existing account, the proof names the account's address and `new_account` is `false`.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/rotate_public_key.rs#L51-L64
+```
+
+4. The current key signs the transaction, through the account's `MoveAuthenticator`.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/rotate_public_key.rs#L66-L73
+```
+
+5. From now on, the new key signs for the account and the old one is refused.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/rotate_public_key.rs#L75-L83
+```
+
+:::caution
+
+Rotate the key **before** the old one is gone: the rotation needs the old key's signature, as the account's sender, and the new key's proof. An account whose only key is lost cannot be rotated.
+
+:::
+
+## Expected Behavior
+
+- The transaction emits `PublicKeyRotated` with the old and the new key. `rotate_public_key` returns the old key, which the transaction may drop.
+- A transaction signed with the old key is refused before it runs, with a Move authentication failure in `builtin_authenticator_functions::builtin_authenticator_v1`. With validator attestation, a lagging or faulty validator can still make the account pay the gas of such a transaction, for at most `attestation_freshness_window_commits` commits after the rotation and never past the end of the epoch.
+- [Finding the accounts of a key](./find-accounts-by-key.mdx) returns the account for the new key, and no longer for the old one, about one checkpoint after the rotation.
+- `rotate_public_key` aborts with `EBuiltinAuthenticatorNotSet` on an account with a custom authenticator; use [`rotate_to_builtin_authenticator_v1`](./switch-authenticator.mdx) there.
+
+## Full Example Code
+
+The example's name is `smart-account-rotate-public-key`.
+
+<Tabs groupId="file" queryString>
+<TabItem value="example" label="rotate_public_key.rs">
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/rotate_public_key.rs
+```
+
+</TabItem>
+<TabItem value="shared" label="smart_account.rs (shared steps)">
+
+```rust file=<rootDir>/docs/examples/rust/src/smart_account.rs
+```
+
+</TabItem>
+</Tabs>
