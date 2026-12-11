@@ -22,7 +22,8 @@ use iota_open_rpc::Module;
 use iota_sdk_move_types::{
     iota_framework::{dynamic_field::Field, object::ID},
     iota_system::{
-        staking_pool::StakedIota, timelocked_staking::TimelockedStakedIota,
+        staking_pool::{PoolTokenExchangeRate, StakedIota},
+        timelocked_staking::TimelockedStakedIota,
         validator_wrapper::Validator,
     },
 };
@@ -32,7 +33,7 @@ use iota_types::{
     error::{IotaError, UserInputError},
     iota_serde::BigInt,
     iota_system_state::{
-        IotaSystemState, IotaSystemStateTrait, PoolTokenExchangeRate,
+        IotaSystemState, IotaSystemStateTrait,
         iota_system_state_summary::{
             IotaSystemStateSummary, IotaSystemStateSummaryV1, IotaSystemStateSummaryV2,
         },
@@ -955,8 +956,8 @@ impl IotaRpcModule for GovernanceReadApi {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use iota_types::iota_system_state::PoolTokenExchangeRate;
     use jsonrpsee::types::error::INVALID_PARAMS_CODE;
+    use serde::Deserialize;
 
     use super::*;
     use crate::authority_state::MockStateRead;
@@ -1046,13 +1047,38 @@ mod tests {
         assert_eq!(reads.load(Ordering::Relaxed), 2 * *QUERY_MAX_RESULT_LIMIT);
     }
 
+    fn rates_fixture(path: &str) -> BTreeMap<String, Vec<(u64, PoolTokenExchangeRate)>> {
+        #[derive(Deserialize)]
+        struct RawRate {
+            iota_amount: u64,
+            pool_token_amount: u64,
+        }
+
+        let file = std::fs::File::open(path).unwrap();
+        let rates: BTreeMap<String, Vec<(u64, RawRate)>> = serde_json::from_reader(file).unwrap();
+        rates
+            .into_iter()
+            .map(|(validator, rates)| {
+                let rates = rates
+                    .into_iter()
+                    .map(|(epoch, rate)| {
+                        (
+                            epoch,
+                            PoolTokenExchangeRate {
+                                iota_amount: rate.iota_amount,
+                                pool_token_amount: rate.pool_token_amount,
+                            },
+                        )
+                    })
+                    .collect();
+                (validator, rates)
+            })
+            .collect()
+    }
+
     #[test]
     fn calculate_apys_with_outliers() {
-        let file =
-            std::fs::File::open("src/unit_tests/data/validator_exchange_rate/rates-test.json")
-                .unwrap();
-        let rates: BTreeMap<String, Vec<(u64, PoolTokenExchangeRate)>> =
-            serde_json::from_reader(file).unwrap();
+        let rates = rates_fixture("src/unit_tests/data/validator_exchange_rate/rates-test.json");
 
         let mut address_map = BTreeMap::new();
 
@@ -1080,11 +1106,7 @@ mod tests {
 
     #[test]
     fn calculate_apys_without_outliers() {
-        let file =
-            std::fs::File::open("src/unit_tests/data/validator_exchange_rate/rates-feb26.json")
-                .unwrap();
-        let rates: BTreeMap<String, Vec<(u64, PoolTokenExchangeRate)>> =
-            serde_json::from_reader(file).unwrap();
+        let rates = rates_fixture("src/unit_tests/data/validator_exchange_rate/rates-feb26.json");
 
         let mut address_map = BTreeMap::new();
 
@@ -1129,8 +1151,8 @@ mod tests {
         ];
 
         for ((i_old, t_old), (i_new, t_new)) in cases {
-            let er = PoolTokenExchangeRate::new_for_testing(i_old, t_old);
-            let er_next = PoolTokenExchangeRate::new_for_testing(i_new, t_new);
+            let er = PoolTokenExchangeRate::new(i_old, t_old);
+            let er_next = PoolTokenExchangeRate::new(i_new, t_new);
             let apy = calculate_apy(&er, &er_next);
             assert!(
                 (0.0..APY_DUST_THRESHOLD).contains(&apy),
@@ -1147,9 +1169,9 @@ mod tests {
 
     #[test]
     fn test_backfill_rates_no_gaps() {
-        let rate1 = PoolTokenExchangeRate::new_for_testing(100, 100);
-        let rate2 = PoolTokenExchangeRate::new_for_testing(200, 220);
-        let rate3 = PoolTokenExchangeRate::new_for_testing(300, 330);
+        let rate1 = PoolTokenExchangeRate::new(100, 100);
+        let rate2 = PoolTokenExchangeRate::new(200, 220);
+        let rate3 = PoolTokenExchangeRate::new(300, 330);
         let rates = vec![(2, rate2.clone()), (3, rate3.clone()), (1, rate1.clone())];
 
         let expected: Vec<(u64, PoolTokenExchangeRate)> = vec![(3, rate3), (2, rate2), (1, rate1)];
@@ -1158,7 +1180,7 @@ mod tests {
 
     #[test]
     fn test_backfill_single_rate() {
-        let rate1 = PoolTokenExchangeRate::new_for_testing(100, 100);
+        let rate1 = PoolTokenExchangeRate::new(100, 100);
         let rates = vec![(1, rate1.clone())];
         let expected = vec![(1, rate1)];
         assert_eq!(backfill_rates(rates), expected);
@@ -1166,9 +1188,9 @@ mod tests {
 
     #[test]
     fn test_backfill_rates_with_gaps() {
-        let rate1 = PoolTokenExchangeRate::new_for_testing(100, 100);
-        let rate3 = PoolTokenExchangeRate::new_for_testing(300, 330);
-        let rate5 = PoolTokenExchangeRate::new_for_testing(500, 550);
+        let rate1 = PoolTokenExchangeRate::new(100, 100);
+        let rate3 = PoolTokenExchangeRate::new(300, 330);
+        let rate5 = PoolTokenExchangeRate::new(500, 550);
         let rates = vec![(3, rate3.clone()), (1, rate1.clone()), (5, rate5.clone())];
 
         let expected = vec![
@@ -1183,8 +1205,8 @@ mod tests {
 
     #[test]
     fn test_backfill_rates_missing_middle_epoch() {
-        let rate1 = PoolTokenExchangeRate::new_for_testing(100, 100);
-        let rate3 = PoolTokenExchangeRate::new_for_testing(300, 330);
+        let rate1 = PoolTokenExchangeRate::new(100, 100);
+        let rate3 = PoolTokenExchangeRate::new(300, 330);
         let rates = vec![(1, rate1.clone()), (3, rate3.clone())];
         let expected = vec![(3, rate3), (2, rate1.clone()), (1, rate1)];
         assert_eq!(backfill_rates(rates), expected);
@@ -1192,8 +1214,8 @@ mod tests {
 
     #[test]
     fn test_backfill_rates_missing_middle_epochs() {
-        let rate1 = PoolTokenExchangeRate::new_for_testing(100, 100);
-        let rate4 = PoolTokenExchangeRate::new_for_testing(400, 440);
+        let rate1 = PoolTokenExchangeRate::new(100, 100);
+        let rate4 = PoolTokenExchangeRate::new(400, 440);
         let rates = vec![(1, rate1.clone()), (4, rate4.clone())];
         let expected = vec![
             (4, rate4),
@@ -1206,9 +1228,9 @@ mod tests {
 
     #[test]
     fn test_backfill_rates_unordered_input() {
-        let rate1 = PoolTokenExchangeRate::new_for_testing(100, 100);
-        let rate3 = PoolTokenExchangeRate::new_for_testing(300, 330);
-        let rate4 = PoolTokenExchangeRate::new_for_testing(400, 440);
+        let rate1 = PoolTokenExchangeRate::new(100, 100);
+        let rate3 = PoolTokenExchangeRate::new(300, 330);
+        let rate4 = PoolTokenExchangeRate::new(400, 440);
         let rates = vec![(3, rate3.clone()), (1, rate1.clone()), (4, rate4.clone())];
         let expected = vec![(4, rate4), (3, rate3), (2, rate1.clone()), (1, rate1)];
         assert_eq!(backfill_rates(rates), expected);
