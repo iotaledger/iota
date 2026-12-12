@@ -1509,14 +1509,15 @@ mod tests {
                 bag::Bag, balance::Balance, object::UID, table::Table, table_vec::TableVec,
                 vec_map::VecMap,
             },
-            iota_system::iota_system_state_inner::SystemParametersV1,
+            iota_system::{
+                iota_system_state_inner::SystemParametersV1, storage_fund::StorageFundV1,
+            },
         };
         use iota_types::{
             coin::CoinMetadata,
             gas_coin::IotaTreasuryCap,
             iota_system_state::{
                 IotaSystemState,
-                iota_system_state_inner_v1::StorageFundV1,
                 iota_system_state_inner_v2::{IotaSystemStateV2, ValidatorSetV2},
             },
         };

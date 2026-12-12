@@ -41,6 +41,7 @@ use iota_protocol_config::ProtocolConfig;
 use iota_sdk_move_types::iota_framework::{
     object::{ID, UID},
     package::UpgradeTicket,
+    package_metadata::PackageMetadataKey,
     vec_map::{Entry, VecMap},
 };
 use iota_sdk_types::{
@@ -1144,25 +1145,11 @@ impl PackageMetadata {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize, Clone, Eq, PartialEq)]
-pub struct PackageMetadataKey {
-    // This field is required to make a Rust struct compatible with an empty Move one.
-    // An empty Move struct contains a 1-byte dummy bool field because empty fields are not
-    // allowed in the bytecode.
-    dummy_field: bool,
-}
-
-impl PackageMetadataKey {
-    pub fn to_bcs_bytes(&self) -> Vec<u8> {
-        // Safe unwrap as the PackageMetadataKey struct is always serializable
-        bcs::to_bytes(&self).unwrap()
-    }
-}
-
 pub fn derive_package_metadata_id(package_storage_id: ObjectId) -> ObjectId {
     package_storage_id.derive_object_id(
         &StructTag::new_package_metadata_key().into(),
-        &PackageMetadataKey::default().to_bcs_bytes(),
+        &bcs::to_bytes(&PackageMetadataKey::default())
+            .expect("a PackageMetadataKey always serializes to BCS"),
     )
 }
 
