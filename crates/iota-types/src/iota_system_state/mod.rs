@@ -245,16 +245,16 @@ impl IotaSystemState {
                 table_vec::TableVec,
                 vec_map::VecMap,
             },
-            iota_system::iota_system_state_inner::SystemParametersV1,
+            iota_system::{
+                iota_system_state_inner::SystemParametersV1, storage_fund::StorageFundV1,
+            },
         };
         use iota_sdk_types::ObjectId;
 
         use crate::{
             coin::TreasuryCap,
             gas_coin::IotaTreasuryCap,
-            iota_system_state::iota_system_state_inner_v1::{
-                IotaSystemStateV1, StorageFundV1, ValidatorSetV1,
-            },
+            iota_system_state::iota_system_state_inner_v1::{IotaSystemStateV1, ValidatorSetV1},
         };
         IotaSystemState::V1(IotaSystemStateV1 {
             epoch,

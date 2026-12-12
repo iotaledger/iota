@@ -11,7 +11,10 @@ use iota_sdk_move_types::{
         bag::Bag, balance::Balance, iota::IOTA, object::ID, system_admin_cap::IotaSystemAdminCap,
         table::Table, table_vec::TableVec, vec_map::VecMap, vec_set::VecSet,
     },
-    iota_system::{iota_system_state_inner::SystemParametersV1, validator_wrapper::Validator},
+    iota_system::{
+        iota_system_state_inner::SystemParametersV1, storage_fund::StorageFundV1,
+        validator_wrapper::Validator,
+    },
 };
 use iota_sdk_types::{Address, ObjectId};
 use once_cell::sync::OnceCell;
@@ -441,13 +444,6 @@ pub struct ValidatorSetV1 {
     pub validator_candidates: Table<Address, Validator>,
     pub at_risk_validators: VecMap<Address, u64>,
     pub extra_fields: Bag,
-}
-
-/// Rust version of the Move iota_system::storage_fund::StorageFundV1 type
-#[derive(Debug, Serialize, Deserialize, Clone, Eq, PartialEq)]
-pub struct StorageFundV1 {
-    pub total_object_storage_rebates: Balance<IOTA>,
-    pub non_refundable_balance: Balance<IOTA>,
 }
 
 /// Rust version of the Move iota_system::iota_system::IotaSystemStateV1 type
