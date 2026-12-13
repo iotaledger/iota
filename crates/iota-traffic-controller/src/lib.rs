@@ -1560,6 +1560,7 @@ mod tests {
     const FIFTH: &str = "10.0.0.9";
     const SIXTH: &str = "10.0.0.10";
     const REAL_IP_HEADER: &str = "x-real-ip";
+    const CLIENT_IP_HEADER: &str = "cf-connecting-ip";
     const SERVICE_HEADER: &str = "x-service-client-ip";
     const U: &str = "198.51.100.7";
     const D: &str = "203.0.113.9";
@@ -1652,6 +1653,16 @@ mod tests {
         const CHAIN: &[ForwarderSpec] = &[(F, None), (S, None)];
         const CHAIN3_TWO_HEADERS: &[ForwarderSpec] =
             &[(F, None), (S, Some(REAL_IP_HEADER)), (T, None)];
+        const CHAIN3: &[ForwarderSpec] = &[(F, None), (S, None), (T, None)];
+        const CHAIN3_THREE_HEADERS: &[ForwarderSpec] = &[
+            (F, Some(CLIENT_IP_HEADER)),
+            (S, Some(REAL_IP_HEADER)),
+            (T, None),
+        ];
+        const CHAIN3_CONNECTING_APART: &[ForwarderSpec] =
+            &[(F, Some(REAL_IP_HEADER)), (S, None), (T, None)];
+        const CHAIN3_NEAREST_USER_APART: &[ForwarderSpec] =
+            &[(F, None), (S, None), (T, Some(REAL_IP_HEADER))];
         const CHAIN4: &[ForwarderSpec] = &[(F, None), (S, None), (T, None), (W, None)];
         const CHAIN5: &[ForwarderSpec] =
             &[(F, None), (S, None), (T, None), (W, None), (FIFTH, None)];
@@ -2513,6 +2524,74 @@ mod tests {
                 fields: &[
                     (XFF, b"198.51.100.7, 10.0.0.6"),
                     (REAL_IP_HEADER, b"10.0.0.7"),
+                ],
+                decision: Decision::LimitedAs(U),
+                counters: named,
+                block_line: Some(BLOCK_LINE_OF_U),
+                counted_for: T,
+                ..ROW
+            },
+            // Three forwarders: the user passes through T, S and F, which connects. The
+            // user writes a victim and a listed forwarder at the left of each header.
+            Row {
+                name: "C10 three forwarders, all on one header",
+                forwarders: CHAIN3,
+                fields: &[(
+                    XFF,
+                    b"198.51.100.66, 10.0.0.5, 198.51.100.7, 10.0.0.7, 10.0.0.6",
+                )],
+                decision: Decision::LimitedAs(U),
+                counters: named,
+                block_line: Some(BLOCK_LINE_OF_U),
+                counted_for: T,
+                ..ROW
+            },
+            Row {
+                name: "C10 three forwarders, each on its own header",
+                forwarders: CHAIN3_THREE_HEADERS,
+                fields: &[
+                    (XFF, b"198.51.100.66, 10.0.0.5, 198.51.100.7"),
+                    (REAL_IP_HEADER, b"198.51.100.66, 10.0.0.5, 10.0.0.7"),
+                    (CLIENT_IP_HEADER, b"198.51.100.66, 10.0.0.5, 10.0.0.6"),
+                ],
+                decision: Decision::LimitedAs(U),
+                counters: named,
+                block_line: Some(BLOCK_LINE_OF_U),
+                counted_for: T,
+                ..ROW
+            },
+            Row {
+                name: "C10 three forwarders, the two nearest the user on one header, the connecting one on another",
+                forwarders: CHAIN3_CONNECTING_APART,
+                fields: &[
+                    (XFF, b"198.51.100.66, 10.0.0.5, 198.51.100.7, 10.0.0.7"),
+                    (REAL_IP_HEADER, b"198.51.100.66, 10.0.0.5, 10.0.0.6"),
+                ],
+                decision: Decision::LimitedAs(U),
+                counters: named,
+                block_line: Some(BLOCK_LINE_OF_U),
+                counted_for: T,
+                ..ROW
+            },
+            Row {
+                name: "C10 three forwarders, the nearest the user and the connecting one on one header, the middle one on another",
+                forwarders: CHAIN3_TWO_HEADERS,
+                fields: &[
+                    (XFF, b"198.51.100.66, 10.0.0.5, 198.51.100.7, 10.0.0.6"),
+                    (REAL_IP_HEADER, b"198.51.100.66, 10.0.0.5, 10.0.0.7"),
+                ],
+                decision: Decision::LimitedAs(U),
+                counters: named,
+                block_line: Some(BLOCK_LINE_OF_U),
+                counted_for: T,
+                ..ROW
+            },
+            Row {
+                name: "C10 three forwarders, the two nearest the node on one header, the nearest the user on another",
+                forwarders: CHAIN3_NEAREST_USER_APART,
+                fields: &[
+                    (XFF, b"198.51.100.66, 10.0.0.5, 10.0.0.7, 10.0.0.6"),
+                    (REAL_IP_HEADER, b"198.51.100.66, 10.0.0.5, 198.51.100.7"),
                 ],
                 decision: Decision::LimitedAs(U),
                 counters: named,

@@ -5013,6 +5013,8 @@ pub(crate) mod tests {
             .collect();
         lists.push((vec!["10.0.0.5", "127.0.0.1"], vec![]));
         lists.push((all[..3].to_vec(), vec!["10.0.0.6"]));
+        lists.push((all[..3].to_vec(), vec!["10.0.0.5"]));
+        lists.push((all[..3].to_vec(), vec!["10.0.0.6", "10.0.0.7"]));
         lists.push((all[..4].to_vec(), vec!["10.0.0.7"]));
         let symbols: [&[u8]; 7] = [
             b"10.0.0.5",
@@ -5182,6 +5184,132 @@ pub(crate) mod tests {
                 differences.len()
             );
         }
+    }
+
+    const PROXY_HEADER_NAMES: [&str; 3] = ["x-forwarded-for", "x-real-ip", "cf-connecting-ip"];
+    /// The user, then the forwarders P1 (nearest the user), P2 and P3, which
+    /// connects to the node.
+    const PROXY_CHAIN: [&str; 4] = ["198.51.100.7", "10.0.0.7", "10.0.0.6", "10.0.0.5"];
+    const SPOOFED_ENTRIES: &str = "198.51.100.66, 10.0.0.5";
+
+    /// The headers that the node receives when the user writes
+    /// [`SPOOFED_ENTRIES`] into each of [`PROXY_HEADER_NAMES`], and each
+    /// forwarder, from P1 to P3, writes the address of its peer into its own
+    /// header `names[i]`: it appends to the header, or it sets the header.
+    fn proxy_chain_headers(names: [&str; 3], proxies_set_their_header: bool) -> http::HeaderMap {
+        let mut values = PROXY_HEADER_NAMES.map(|_| SPOOFED_ENTRIES.to_string());
+        for (name, peer) in names.iter().zip(PROXY_CHAIN) {
+            let index = PROXY_HEADER_NAMES.iter().position(|n| n == name).unwrap();
+            if proxies_set_their_header {
+                values[index] = peer.to_string();
+            } else {
+                values[index] = format!("{}, {peer}", values[index]);
+            }
+        }
+        let mut headers = http::HeaderMap::new();
+        for (name, value) in PROXY_HEADER_NAMES.into_iter().zip(values) {
+            headers.append(name, http::HeaderValue::from_str(&value).unwrap());
+        }
+        headers
+    }
+
+    /// The access that the goal gives for a request through three forwarders
+    /// with `max_hops` and a deny rule for `denied`: with 3 or more steps the
+    /// user is the client and is charged; with 2 the client is P1, and with 1
+    /// it is P2, and a forwarder is never charged. A deny rule refuses the
+    /// request when the walk passes the forwarder, and the walk passes P3, P2
+    /// and P1 in this order up to `max_hops` steps.
+    fn proxy_chain_goal(max_hops: usize, denied: &str) -> (RequestClient, ClientAccess) {
+        let [user, p1, p2, p3] = PROXY_CHAIN;
+        let (client, access, chain) = match max_hops {
+            1 => (
+                taken_as_client(&[p3, p2], p2),
+                ClientAccess::LimitedNotCharged,
+                vec![p3, p2],
+            ),
+            2 => (
+                taken_as_client(&[p3, p2, p1], p1),
+                ClientAccess::LimitedNotCharged,
+                vec![p3, p2, p1],
+            ),
+            _ => (
+                RequestClient::NamedByForwarder {
+                    forwarders: chain_of(&[p3, p2, p1]),
+                    user: user.parse().unwrap(),
+                },
+                ClientAccess::Limited,
+                vec![p3, p2, p1],
+            ),
+        };
+        let access = if chain.contains(&denied) {
+            ClientAccess::Refused
+        } else {
+            access
+        };
+        (client, access)
+    }
+
+    /// Every assignment of three header names to the three forwarders of a
+    /// chain, that is, every way that they can share header names, resolves
+    /// to the user for 3 or more steps, to P1 for 2, and to P2 for 1, whether
+    /// the forwarders append to their header or set it. The user wrote
+    /// entries into all three headers first.
+    #[tokio::test]
+    async fn three_forwarders_in_every_assignment_of_header_names_resolve_to_the_user() {
+        let [_, p1, p2, p3] = PROXY_CHAIN;
+        let mut checked = 0;
+        for names in every_assignment_of_three_header_names(PROXY_HEADER_NAMES) {
+            let all_apart = names[0] != names[1] && names[1] != names[2] && names[0] != names[2];
+            for proxies_set_their_header in [false, true] {
+                if proxies_set_their_header && !all_apart {
+                    continue;
+                }
+                let headers = proxy_chain_headers(names, proxies_set_their_header);
+                for max_hops in 1..=5 {
+                    for denied in ["10.0.0.99", p1, p2, p3] {
+                        let mut policy_config = with_rules(&[], &[denied], DefaultAction::Limit);
+                        policy_config.access_rules.max_hops = max_hops;
+                        policy_config.access_rules.forwarders =
+                            [(p3, names[2]), (p2, names[1]), (p1, names[0])]
+                                .into_iter()
+                                .map(|(address, name)| Forwarder {
+                                    network: address.to_string(),
+                                    header: Some(ForwarderHeader {
+                                        name: name.to_string(),
+                                    }),
+                                })
+                                .collect();
+                        let manager = manager(policy_config);
+                        let resolution = manager.resolve_client(ip(p3), &headers);
+                        let access = manager.check_resolved(&resolution.client);
+                        let label = format!(
+                            "P1 {} P2 {} P3 {} set {proxies_set_their_header} max-hops {max_hops} \
+                             deny {denied}: {headers:?}",
+                            names[0], names[1], names[2]
+                        );
+                        assert_eq!(
+                            (resolution.client, access),
+                            proxy_chain_goal(max_hops, denied),
+                            "{label}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 27 * 20 + 6 * 20);
+    }
+
+    fn every_assignment_of_three_header_names(names: [&'static str; 3]) -> Vec<[&'static str; 3]> {
+        let mut all = Vec::new();
+        for first in names {
+            for second in names {
+                for third in names {
+                    all.push([first, second, third]);
+                }
+            }
+        }
+        all
     }
 
     /// A warning for a forwarder comes once for each reason, then the node
