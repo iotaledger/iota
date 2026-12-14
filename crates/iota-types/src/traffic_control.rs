@@ -35,9 +35,11 @@ pub struct TrafficControlReconfigParams {
     /// answer, the threshold, also while the limit is off.
     pub response_items_threshold: Option<u64>,
     /// Turns the response-item limit of the spam policy on or off. Off keeps
-    /// the threshold. Refused when the limit has no threshold to turn on.
-    /// `true` is refused on a validator. In an answer, whether the limit is
-    /// on; `None` for a spam policy other than `freq-threshold`.
+    /// the threshold. Refused for a spam policy other than `freq-threshold`,
+    /// whether `true` or `false`, and when the limit has no threshold to turn
+    /// on. `true` is refused on a validator. In an answer, whether the limit is
+    /// on; `None` for a spam policy other than `freq-threshold`, and on a
+    /// validator.
     pub response_items_enabled: Option<bool>,
     /// As `response_items_threshold`, for `rendered-fields-threshold`.
     pub rendered_fields_threshold: Option<u64>,
@@ -291,8 +293,8 @@ pub struct TrafficControlStatus {
     /// while the limit is off.
     pub response_items_threshold: Option<u64>,
     /// Whether the response-item limit of the spam policy is on. `None` for a
-    /// spam policy other than `freq-threshold`, and from a node of an older
-    /// version.
+    /// spam policy other than `freq-threshold`, on a validator, and from a node
+    /// of an older version.
     pub response_items_enabled: Option<bool>,
     /// As `response_items_threshold`, for the rendered-field limit.
     pub rendered_fields_threshold: Option<u64>,
