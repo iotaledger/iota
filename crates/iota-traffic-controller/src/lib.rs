@@ -313,11 +313,6 @@ impl TrafficController {
         self.client_access.blocklist(limit)
     }
 
-    /// Whether dry run is on, in which case the node serves every client.
-    pub fn dry_run(&self) -> bool {
-        self.client_access.dry_run()
-    }
-
     /// Drops the blocks of `client`, as a direct client and as one that
     /// reached this node through a fullnode, and returns whether it had one in
     /// force. `client` is an IP address, or an IPv6 prefix as the blocklist

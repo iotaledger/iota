@@ -2679,16 +2679,6 @@ impl AuthorityState {
         Ok(self.traffic_controller_for_admin()?.status())
     }
 
-    /// Whether traffic control runs in dry run, in which case the node serves
-    /// every client.
-    ///
-    /// # Errors
-    ///
-    /// `InvalidAdminRequest` when traffic control is off on this node.
-    pub fn traffic_control_dry_run(&self) -> IotaResult<bool> {
-        Ok(self.traffic_controller_for_admin()?.dry_run())
-    }
-
     /// The traffic control settings in force, in the shape of `policy-config`.
     ///
     /// # Errors
