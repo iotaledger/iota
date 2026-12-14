@@ -878,8 +878,7 @@ impl WarningLimiter {
         match self.admit(entry.network, kind, now)? {
             0 => Some(text.to_string()),
             left_out => Some(format!(
-                "{text}. The node left out {left_out} such warnings in the last {} seconds",
-                WARNING_INTERVAL.as_secs()
+                "{text}. The node left out {left_out} such warnings since the last such warning"
             )),
         }
     }
@@ -5577,11 +5576,21 @@ pub(crate) mod tests {
         assert_eq!(
             line("10.0.0.8", 60),
             Some(
-                "text of 10.0.0.8. The node left out 2 such warnings in the last 60 seconds"
+                "text of 10.0.0.8. The node left out 2 such warnings since the last such \
+                 warning"
                     .to_string()
             )
         );
         assert_eq!(line("10.0.0.5", 61), None);
+        // The count is since the last logged line, however long ago that was.
+        assert_eq!(
+            line("10.0.0.5", 200),
+            Some(
+                "text of 10.0.0.5. The node left out 1 such warnings since the last such \
+                 warning"
+                    .to_string()
+            )
+        );
     }
 
     /// The node warns at startup when the default action is deny and
