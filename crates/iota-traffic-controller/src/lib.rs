@@ -457,8 +457,9 @@ impl TrafficController {
     /// address or a CIDR network, and returns where the node put it. The next
     /// check applies it. The node puts the rule before the first rule that
     /// holds `network`, or at the end. The rule lasts until
-    /// the node restarts. Drops the block of each client that an allow rule
-    /// then decides for as a whole, and logs its unblock line.
+    /// the node restarts. Drops the direct block of each client that an allow
+    /// rule then decides for as a whole. Logs the unblock line only for a
+    /// block in force whose block line was logged.
     ///
     /// # Errors
     ///
@@ -480,9 +481,10 @@ impl TrafficController {
 
     /// Removes the access rule `action` `network`, and returns whether the
     /// rules held it. The network is compared in its canonical form, so
-    /// `::ffff:198.51.100.0/120` removes `198.51.100.0/24`. Drops the block of
-    /// each client that an allow rule then decides for as a whole, and logs
-    /// its unblock line.
+    /// `::ffff:198.51.100.0/120` removes `198.51.100.0/24`. Drops the direct
+    /// block of each client that an allow rule then decides for as a whole.
+    /// Logs the unblock line only for a block in force whose block line was
+    /// logged.
     ///
     /// # Errors
     ///

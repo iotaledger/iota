@@ -310,7 +310,9 @@ impl Blocklist {
     }
 
     /// Drops the block of each direct client that an allow rule of `rules`
-    /// decides for as a whole, as [`Self::unblock`] does.
+    /// decides for as a whole. It leaves a block of a client that reached this
+    /// node through a fullnode, and logs the unblock line only as
+    /// [`Self::unblock_direct_client`] does.
     fn unblock_clients_that_an_allow_rule_decides_for(&self, rules: &RuleSet) {
         let _log_lines = self.log_lines.lock();
         let now = SystemTime::now();
@@ -644,8 +646,9 @@ impl ClientAccessManager {
     /// Adds the rule `action` `network`, and returns where it went. The next
     /// check applies it. The node puts the rule directly before the first rule
     /// that holds the network, or at the end when no rule holds it, so that
-    /// the rules stay in a valid order. Drops the block of each client that an
-    /// allow rule then decides for as a whole, and logs its unblock line.
+    /// the rules stay in a valid order. Drops the direct block of each client
+    /// that an allow rule then decides for as a whole. Logs the unblock line
+    /// only for a block in force whose block line was logged.
     /// Rejects a network that a rule with the other action holds as the same
     /// network, and then changes nothing.
     pub(crate) fn add_rule(
@@ -682,8 +685,9 @@ impl ClientAccessManager {
     }
 
     /// Removes the rule `action` `network`, and returns whether it was there.
-    /// The next check applies the change. Drops the block of each client that
-    /// an allow rule then decides for as a whole, and logs its unblock line.
+    /// The next check applies the change. Drops the direct block of each
+    /// client that an allow rule then decides for as a whole. Logs the unblock
+    /// line only for a block in force whose block line was logged.
     pub(crate) fn remove_rule(&self, action: AccessRuleAction, network: IpNet) -> bool {
         self.update_rules(|rules| {
             let len = rules.rules.len();
@@ -696,8 +700,8 @@ impl ClientAccessManager {
 
     /// Applies `update` to a copy of the rules in force, puts the copy in
     /// force, and returns what `update` returns. When the allow or the deny
-    /// rules changed, then drops the block of each client that an allow rule
-    /// of the copy decides for as a whole. The default action and dry run do
+    /// rules changed, then drops the direct block of each client that an allow
+    /// rule of the copy decides for as a whole. The default action and dry run do
     /// not change what an allow rule decides for.
     fn update_rules<T>(&self, update: impl FnOnce(&mut RuleSet) -> T) -> T {
         let _update = self.rules_update.lock();
