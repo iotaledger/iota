@@ -2035,7 +2035,11 @@ fn real_class(verdict: &SavedPostConsensusDecision) -> VerdictClass {
     // The histories declare far fewer input objects than a commit may
     // validate, and the oracle does not model the limit.
     assert!(
-        verdict.decision != PostConsensusDecision::DroppedOverInputLimit,
+        !matches!(
+            verdict.decision,
+            PostConsensusDecision::DroppedOverInputLimit
+                | PostConsensusDecision::DroppedCopyOverInputLimit
+        ),
         "a generated history reached the limit on input objects per commit"
     );
     match verdict.error() {

@@ -5621,7 +5621,8 @@ impl AuthorityPerEpochStore {
                         }
                         // The client is told too: the copy can be kept when
                         // sequenced again.
-                        PostConsensusDecision::DroppedCopyInputNotVisibleYet => {
+                        PostConsensusDecision::DroppedCopyInputNotVisibleYet
+                        | PostConsensusDecision::DroppedCopyOverInputLimit => {
                             if own_copies.contains(&digest) {
                                 not_final.push((digest, error))
                             }

@@ -60,10 +60,10 @@
 //!    fit in what is left of it is dropped with a retriable error, and the loop goes on. The count
 //!    depends only on the commit's transactions and the checks before it, so every validator drops
 //!    the same ones. The count includes the inputs of the copy's Move authenticators, which another
-//!    copy of the digest need not carry, so the drop of a copy with one leaves the digest open for
-//!    a later copy. `ReadAhead` counts the transactions it picks against the same limit, so a
-//!    commit reads at most twice the limit. A replayed commit repeats these drops as saved and
-//!    counts nothing.
+//!    copy of the digest need not carry, so the drop of a copy with one is saved as
+//!    `DroppedCopyOverInputLimit` and leaves the digest open for a later copy. `ReadAhead` counts
+//!    the transactions it picks against the same limit, so a commit reads at most twice the limit.
+//!    A replayed commit repeats these drops as saved and counts nothing.
 //! 9. `handle_transaction_validation_checks_at_commit()` — drop with error. An attested transaction
 //!    runs the input checks execution runs, gas included, and the checks on receiving objects; the
 //!    publish verifier stays at execution. Only reached when all locks are free. Its result may
@@ -165,6 +165,10 @@ pub enum PostConsensusDecision {
     /// digest can be kept when sequenced again, so the drop is not its final
     /// status.
     DroppedOverInputLimit,
+    /// Like [`Self::DroppedOverInputLimit`], for a copy whose count includes
+    /// the inputs of its own Move authenticators: another copy can be kept
+    /// when sequenced, and so can this one when sequenced again.
+    DroppedCopyOverInputLimit,
 }
 
 /// Retry-after hint of a transaction dropped at the limit on input objects
@@ -1429,7 +1433,8 @@ fn dependency_verdict(
             PostConsensusDecision::DroppedInputNotVisibleYet
             | PostConsensusDecision::DroppedCopy
             | PostConsensusDecision::DroppedCopyInputNotVisibleYet
-            | PostConsensusDecision::DroppedOverInputLimit => DependencyVerdict::NotVisibleYet,
+            | PostConsensusDecision::DroppedOverInputLimit
+            | PostConsensusDecision::DroppedCopyOverInputLimit => DependencyVerdict::NotVisibleYet,
         });
     }
     // One reloaded from deferral at this commit is decided above, as it is
@@ -1528,11 +1533,20 @@ impl CommitDecisions {
         error: IotaError,
         from_signatures: bool,
     ) {
-        let decision = PostConsensusDecision::DroppedOverInputLimit;
         if from_signatures {
-            self.verdicts.insert(digest, (decision, Some(error)));
+            self.verdicts.insert(
+                digest,
+                (
+                    PostConsensusDecision::DroppedCopyOverInputLimit,
+                    Some(error),
+                ),
+            );
         } else {
-            self.decide(digest, decision, Some(error));
+            self.decide(
+                digest,
+                PostConsensusDecision::DroppedOverInputLimit,
+                Some(error),
+            );
         }
     }
 }

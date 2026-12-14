@@ -7431,6 +7431,30 @@ impl SponsoredAccount {
             &self.sponsor_key,
         )
     }
+
+    /// Two copies of the account's transfer. The first declares three input
+    /// objects: the gas coin, the account and a shared object its
+    /// authenticator takes as an argument. The second declares the first two.
+    fn copies_over_and_within_a_limit_of_two(
+        &self,
+        s: &HandlerObjectStateSetup,
+    ) -> [VerifiedTransaction; 2] {
+        let over = self.transfer_authenticated_by(
+            s,
+            MoveAuthenticatorV1::new(
+                vec![CallArg::Shared(SharedObjectReference::new(
+                    ObjectId::random(),
+                    Version::OBJECT_START,
+                    false,
+                ))],
+                vec![],
+                SharedObjectReference::new(self.id, Version::OBJECT_START, false),
+            ),
+        );
+        let fits = self.transfer_authenticated_by(s, account_authenticator(self.id));
+        assert_eq!(over.digest(), fits.digest());
+        [over, fits]
+    }
 }
 
 async fn setup_sponsored_account_in_object_basics(
@@ -8397,6 +8421,10 @@ fn saved_post_consensus_decision_encoding_is_stable() {
     assert_eq!(
         bcs::to_bytes(&PostConsensusDecision::DroppedOverInputLimit).unwrap(),
         [5]
+    );
+    assert_eq!(
+        bcs::to_bytes(&PostConsensusDecision::DroppedCopyOverInputLimit).unwrap(),
+        [6]
     );
     assert_eq!(
         bcs::to_bytes(&SavedPostConsensusDecision {
@@ -9859,22 +9887,7 @@ async fn account_of_a_move_authenticator_counts_toward_the_limit() {
 async fn copy_over_the_limit_with_a_move_authenticator_leaves_the_digest_open() {
     let (s, account) =
         setup_sponsored_account_in_object_basics(Some(limit_input_objects_per_commit(2))).await;
-    // A shared object as an argument: three input objects with the gas coin
-    // and the account.
-    let over = account.transfer_authenticated_by(
-        &s,
-        MoveAuthenticatorV1::new(
-            vec![CallArg::Shared(SharedObjectReference::new(
-                ObjectId::random(),
-                Version::OBJECT_START,
-                false,
-            ))],
-            vec![],
-            SharedObjectReference::new(account.id, Version::OBJECT_START, false),
-        ),
-    );
-    let fits = account.transfer_authenticated_by(&s, account_authenticator(account.id));
-    assert_eq!(over.digest(), fits.digest());
+    let [over, fits] = account.copies_over_and_within_a_limit_of_two(&s);
     let copies = [over, fits.clone()];
 
     let first = s.validate_at(1, &copies).await;
@@ -9893,6 +9906,51 @@ async fn copy_over_the_limit_with_a_move_authenticator_leaves_the_digest_open() 
         Some(PostConsensusDecision::Kept)
     );
     assert_eq!(s.validate_at(1, &copies).await, first);
+}
+
+/// The drop of a copy at the limit that leaves the digest open is not the
+/// transaction's status: only the validator whose block holds the copy is
+/// told. A copy that fits is kept at a later commit.
+#[tokio::test]
+async fn copy_dropped_at_the_input_limit_is_told_only_where_the_block_holds_it() {
+    let (s, account) =
+        setup_sponsored_account_in_object_basics(Some(limit_input_objects_per_commit(2))).await;
+    let [over, fits] = account.copies_over_and_within_a_limit_of_two(&s);
+    let at_the_limit = IotaError::ValidatorOverloadedRetryAfter {
+        retry_after_secs: 1,
+    };
+
+    let waiters = s.drop_waiters(*over.digest()).await;
+    assert!(
+        s.process_at_promptly(1, std::slice::from_ref(&over))
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        s.saved_decision(1, over.digest()),
+        Some(PostConsensusDecision::DroppedCopyOverInputLimit)
+    );
+    assert_eq!(waiters.told().await, (None, None));
+
+    let waiters = s.drop_waiters(*over.digest()).await;
+    assert!(
+        s.process_own_copies_at_promptly(2, std::slice::from_ref(&over))
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        waiters.told().await,
+        (Some(at_the_limit.clone()), Some(at_the_limit))
+    );
+    assert_eq!(
+        s.drop_waiters(*over.digest()).await.told().await,
+        (None, None)
+    );
+
+    assert_eq!(
+        s.kept_signatures_at(3, std::slice::from_ref(&fits)).await,
+        vec![fits.data().signatures().to_vec()]
+    );
 }
 
 /// A drop at the limit on input objects is not the transaction's status. The
