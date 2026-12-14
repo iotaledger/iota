@@ -30,8 +30,8 @@ To deploy the setup, simply run `docker compose up -d`.
   has no method label.
 
 These files are provisioned by the local Docker Compose setup. Deployment
-provisioning and live-dashboard changes in
-`iotaledger/grafana-dashboards-provisioning` are managed separately.
+provisioning and live-dashboard changes are managed in a separate private
+repository.
 
 ## Span tracing with Tempo
 
