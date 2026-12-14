@@ -1055,7 +1055,7 @@ mod tests {
 
     /// The keys `allow` and `deny` of `access-rules` load and add no rule.
     #[test]
-    fn the_two_lists_of_an_earlier_form_load_and_add_no_rule() {
+    fn the_allow_and_deny_keys_of_access_rules_load_and_add_no_rule() {
         for key in ["allow", "deny"] {
             let config = serde_json::from_str::<super::PolicyConfig>(&format!(
                 r#"{{"access-rules": {{"{key}": ["198.51.100.0/24"]}}}}"#
