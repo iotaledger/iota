@@ -2,15 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The unary transaction-execution handlers check the encoded size of a
-//! response before they return it, so that a client that does not read
-//! cannot make the server hold an oversized response.
+//! response before they return it.
 //!
 //! Without the check, the handler returns the full response, and tonic
-//! rejects it only when it encodes it, once hyper polls the response body to
-//! send it (`max_encoding_message_size`, `tonic::codec::encode::finish_encoding`).
-//! Until then the server holds the oversized response in memory. The tests
-//! use the error message to tell which of the two rejected a response: the
-//! message of tonic starts with "Error, encoded message length too large".
+//! rejects it only when it encodes it for sending
+//! (`max_encoding_message_size`, `tonic::codec::encode::finish_encoding`). The
+//! tests use the error message to tell which of the two rejected a response:
+//! the message of tonic starts with "Error, encoded message length too large".
 
 mod common;
 
@@ -25,16 +23,18 @@ use std::{
 };
 
 use common::{
-    EXECUTE_TRANSACTIONS_PATH, MockGrpcStateReader, execute_transactions_request,
+    EXECUTE_TRANSACTIONS_PATH, MockGrpcStateReader, send_grpc_request_and_read_status_in_headers,
     start_test_server_with,
 };
 use iota_grpc_server::{GrpcServerHandle, GrpcServerMetrics};
 use iota_grpc_types::{
     field::FieldMaskUtil,
     v1::{
+        signatures::UserSignatures,
         transaction::Transaction as ProtoTransaction,
         transaction_execution_service::{
-            ExecuteTransactionItem, SimulateTransactionItem, SimulateTransactionsRequest,
+            ExecuteTransactionItem, ExecuteTransactionsRequest, SimulateTransactionItem,
+            SimulateTransactionsRequest,
             transaction_execution_service_client::TransactionExecutionServiceClient,
         },
     },
@@ -166,7 +166,7 @@ impl TransactionExecutor for SizedOutputObjectExecutor {
 
 /// The BCS of a transaction with fixed addresses and objects. The executor is
 /// mocked, so the transaction needs no signature.
-fn simulated_transaction_bcs() -> Vec<u8> {
+fn transaction_bcs() -> Vec<u8> {
     let sender = Address::new([3; 32]);
     let gas = ObjectReference::new(
         ObjectId::new([4; 32]),
@@ -182,6 +182,47 @@ fn simulated_transaction_bcs() -> Vec<u8> {
         .transfer(object, sender)
         .build();
     bcs::to_bytes(&transaction).expect("serialize transaction")
+}
+
+/// An `ExecuteTransactions` request with `transaction_count` copies of the
+/// transaction of [`transaction_bcs`], followed by `invalid_item_count` empty
+/// items that fail validation. It asks only for the output objects.
+fn execute_transactions_request(
+    transaction_count: usize,
+    invalid_item_count: usize,
+) -> ExecuteTransactionsRequest {
+    let item = ExecuteTransactionItem::default()
+        .with_transaction(ProtoTransaction::default().with_bcs(transaction_bcs()))
+        .with_signatures(UserSignatures::default());
+    ExecuteTransactionsRequest::default()
+        .with_transactions(
+            [
+                vec![item; transaction_count],
+                vec![ExecuteTransactionItem::default(); invalid_item_count],
+            ]
+            .concat(),
+        )
+        .with_read_mask(prost_types::FieldMask::from_str("output_objects.bcs"))
+}
+
+/// Like [`execute_transactions_request`], for `SimulateTransactions`.
+fn simulate_transactions_request(
+    transaction_count: usize,
+    invalid_item_count: usize,
+) -> SimulateTransactionsRequest {
+    let item = SimulateTransactionItem::default()
+        .with_transaction(ProtoTransaction::default().with_bcs(transaction_bcs()));
+    SimulateTransactionsRequest::default()
+        .with_transactions(
+            [
+                vec![item; transaction_count],
+                vec![SimulateTransactionItem::default(); invalid_item_count],
+            ]
+            .concat(),
+        )
+        .with_read_mask(prost_types::FieldMask::from_str(
+            "executed_transaction.output_objects.bcs",
+        ))
 }
 
 /// A method of the transaction execution service that returns the output
@@ -200,10 +241,9 @@ impl Method {
         }
     }
 
-    /// Calls the method with `transaction_count` transactions that reach the
-    /// executor, followed by `invalid_item_count` empty items that fail
-    /// validation. Asks only for the output objects. Returns the encoded size
-    /// of the response.
+    /// Calls the method with the request of [`execute_transactions_request`]
+    /// or [`simulate_transactions_request`]. Returns the encoded size of the
+    /// response.
     async fn call(
         self,
         client: &mut TransactionExecutionServiceClient<Channel>,
@@ -212,34 +252,46 @@ impl Method {
     ) -> Result<usize, tonic::Status> {
         match self {
             Self::ExecuteTransactions => {
-                let mut request = execute_transactions_request()
-                    .with_read_mask(prost_types::FieldMask::from_str("output_objects.bcs"));
-                let item = request.transactions[0].clone();
-                request.transactions = [
-                    vec![item; transaction_count],
-                    vec![ExecuteTransactionItem::default(); invalid_item_count],
-                ]
-                .concat();
+                let request = execute_transactions_request(transaction_count, invalid_item_count);
                 let response = client.execute_transactions(request).await?;
                 Ok(response.get_ref().encoded_len())
             }
             Self::SimulateTransactions => {
-                let item = SimulateTransactionItem::default().with_transaction(
-                    ProtoTransaction::default().with_bcs(simulated_transaction_bcs()),
-                );
-                let request = SimulateTransactionsRequest::default()
-                    .with_transactions(
-                        [
-                            vec![item; transaction_count],
-                            vec![SimulateTransactionItem::default(); invalid_item_count],
-                        ]
-                        .concat(),
-                    )
-                    .with_read_mask(prost_types::FieldMask::from_str(
-                        "executed_transaction.output_objects.bcs",
-                    ));
+                let request = simulate_transactions_request(transaction_count, invalid_item_count);
                 let response = client.simulate_transactions(request).await?;
                 Ok(response.get_ref().encoded_len())
+            }
+        }
+    }
+
+    /// Calls the method with one transaction over a new HTTP/2 connection that
+    /// `connection` configures. Returns the gRPC status in the response
+    /// headers, without reading the response body.
+    async fn call_and_read_status_in_headers(
+        self,
+        address: SocketAddr,
+        connection: &hyper::client::conn::http2::Builder<hyper_util::rt::TokioExecutor>,
+    ) -> Option<tonic::Status> {
+        match self {
+            Self::ExecuteTransactions => {
+                send_grpc_request_and_read_status_in_headers(
+                    address,
+                    connection,
+                    self.path(),
+                    &[],
+                    &execute_transactions_request(1, 0),
+                )
+                .await
+            }
+            Self::SimulateTransactions => {
+                send_grpc_request_and_read_status_in_headers(
+                    address,
+                    connection,
+                    self.path(),
+                    &[],
+                    &simulate_transactions_request(1, 0),
+                )
+                .await
             }
         }
     }
@@ -248,7 +300,7 @@ impl Method {
 /// A server with a [`SizedOutputObjectExecutor`], and a client that accepts a
 /// response of any size.
 struct TestServer {
-    _handle: GrpcServerHandle,
+    handle: GrpcServerHandle,
     client: TransactionExecutionServiceClient<Channel>,
     metrics: MetricsReader,
 }
@@ -276,7 +328,7 @@ impl TestServer {
             .await
             .expect("connect");
         Self {
-            _handle: handle,
+            handle,
             client: TransactionExecutionServiceClient::new(channel)
                 .max_decoding_message_size(usize::MAX),
             metrics: MetricsReader::new(&registry).with_prefix("node_grpc"),
@@ -451,4 +503,30 @@ async fn each_item_of_an_oversized_execute_response_is_tallied() {
 #[tokio::test]
 async fn each_item_of_an_oversized_simulate_response_is_tallied() {
     assert_each_item_of_an_oversized_response_is_tallied(Method::SimulateTransactions).await;
+}
+
+/// The size error comes in the response headers, which need no flow-control
+/// window: the client sets its HTTP/2 stream window to zero.
+async fn assert_the_size_error_comes_in_the_response_headers(method: Method) {
+    let executor = Arc::new(SizedOutputObjectExecutor::new(6 * 1024 * 1024));
+    let server = TestServer::start(executor, MAX_MESSAGE_SIZE_BYTES, None).await;
+    let mut connection =
+        hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
+    connection.initial_stream_window_size(0);
+
+    let status = method
+        .call_and_read_status_in_headers(server.handle.address(), &connection)
+        .await
+        .expect("the response headers must carry the gRPC status");
+    assert_rejected_by_the_handler(&status);
+}
+
+#[tokio::test]
+async fn the_execute_size_error_comes_in_the_response_headers() {
+    assert_the_size_error_comes_in_the_response_headers(Method::ExecuteTransactions).await;
+}
+
+#[tokio::test]
+async fn the_simulate_size_error_comes_in_the_response_headers() {
+    assert_the_size_error_comes_in_the_response_headers(Method::SimulateTransactions).await;
 }

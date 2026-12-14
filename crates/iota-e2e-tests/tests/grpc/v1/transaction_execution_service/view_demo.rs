@@ -696,7 +696,9 @@ async fn oversized_view_response_is_rejected_by_the_handler() {
         .expect_err("the oversized response must be rejected");
     assert_eq!(status.code(), tonic::Code::OutOfRange, "{status:?}");
     assert!(
-        status.message().contains("exceeds max message size"),
+        status.message().contains(&format!(
+            "exceeds max message size ({MAX_MESSAGE_SIZE_BYTES} bytes)"
+        )),
         "expected the handler's own size-limit message, got: {status:?}"
     );
 }
