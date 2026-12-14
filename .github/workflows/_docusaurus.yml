@@ -31,6 +31,11 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Build
         run: pnpm iota-docs build
+        env:
+          # Docusaurus starts one rendering thread per CPU by default, each
+          # with its own copy of the site; on a runner with many CPUs they run
+          # out of memory.
+          DOCUSAURUS_SSG_WORKER_THREAD_COUNT: 8
 
   build-cancel:
     needs: [build]
