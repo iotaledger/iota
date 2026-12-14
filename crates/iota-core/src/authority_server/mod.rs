@@ -417,7 +417,7 @@ mod traffic_tally_tests {
     };
     use crate::{
         authority::test_authority_builder::TestAuthorityBuilder,
-        consensus_adapter::ConsensusAdapter, handle_with_decoration,
+        consensus_adapter::ConsensusAdapter,
     };
 
     const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
