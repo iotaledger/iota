@@ -59,9 +59,9 @@ impl ExpectedCheckpoints {
         }
     }
 
-    /// Returns the number of checkpoints in the whole range.
-    pub(crate) fn total(&self) -> u64 {
-        self.first().abs_diff(self.last()) + 1
+    /// Returns `true` if all checkpoints in the range have been processed.
+    pub(crate) fn is_range_processed(&self, processed: u64) -> bool {
+        processed > self.first().abs_diff(self.last())
     }
 
     /// Returns the checkpoint at `index` in ingestion order.
@@ -104,5 +104,21 @@ impl ExpectedCheckpoints {
     /// Returns `true` once the store has returned every checkpoint of the range.
     pub(crate) fn is_finished(&self) -> bool {
         self.remaining.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_processed_does_not_overflow_for_the_full_range() {
+        for order in [IngestionOrder::Ascending, IngestionOrder::Descending] {
+            let expected = ExpectedCheckpoints::new(0..=20, order);
+            assert!(!expected.is_range_processed(20));
+            assert!(expected.is_range_processed(21));
+            let expected = ExpectedCheckpoints::new(0..=u64::MAX, order);
+            assert!(!expected.is_range_processed(u64::MAX));
+        }
     }
 }
