@@ -24,8 +24,8 @@ use iota_test_transaction_builder::TestTransactionBuilder;
 use iota_types::{
     base_types::{AuthorityName, dbg_addr, dbg_object_id, random_object_ref},
     crypto::{
-        AccountPrivateKey, AuthorityKeyPair, AuthoritySignInfo, AuthoritySignature,
-        IotaAuthoritySignature, get_authority_key_pair, get_key_pair,
+        AccountPrivateKey, AuthorityKeyPair, AuthorityPublicKeyBytes, AuthoritySignInfo,
+        AuthoritySignature, IotaAuthoritySignature, get_authority_key_pair, get_key_pair,
     },
     error::{IotaError, UserInputError},
     executable_transaction::VerifiedExecutableTransaction,
@@ -2468,7 +2468,9 @@ async fn oversized_capability_notification_refused_without_holding_submit_permit
     let mut active_validators = committee_validators.clone();
     active_validators.push(EpochStartValidatorInfoV1 {
         iota_address: sender_address,
-        authority_pubkey: sender_key.public().clone(),
+        authority_pubkey: AuthorityPublicKeyBytes::from(&sender_key)
+            .try_into()
+            .unwrap(),
         network_pubkey: sender_network_key.public_key(),
         protocol_pubkey: sender_network_key.public_key(),
         iota_net_address: Multiaddr::empty(),
@@ -2539,7 +2541,7 @@ async fn oversized_capability_notification_refused_without_holding_submit_permit
         Arc::new(ValidatorServiceMetrics::new_for_tests()),
     );
 
-    let sender_name: AuthorityName = sender_key.public().into();
+    let sender_name: AuthorityName = (&sender_key).into();
     let sign = |capabilities: AuthorityCapabilitiesV1| {
         let signature = AuthoritySignature::new_secure(
             &IntentMessage::new(Intent::iota_app(AuthorityCapabilities), &capabilities),
