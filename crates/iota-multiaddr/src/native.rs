@@ -288,10 +288,20 @@ impl std::fmt::Display for Multiaddr {
     }
 }
 
+/// Longest text accepted as the value of a `/p2p/`, `/ipfs/` or `/certhash/`
+/// component. A longer value cannot decode to a valid multihash.
+const MAX_HASH_COMPONENT_TEXT_LEN: usize = 4096;
+
 impl std::str::FromStr for Multiaddr {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let parts = s.split('/');
+        if parts.clone().zip(parts.skip(1)).any(|(name, value)| {
+            matches!(name, "p2p" | "ipfs" | "certhash") && value.len() > MAX_HASH_COMPONENT_TEXT_LEN
+        }) {
+            return Err(Error::InvalidMultiaddr);
+        }
         ::multiaddr::Multiaddr::from_str(s).map(Self)
     }
 }
@@ -327,8 +337,7 @@ impl<'de> serde::Deserialize<'de> for Multiaddr {
         D: serde::Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
-        s.parse()
-            .map(Self)
+        s.parse::<Self>()
             .map_err(|e| serde::de::Error::custom(e.to_string()))
     }
 }
