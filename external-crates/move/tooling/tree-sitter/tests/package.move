@@ -48,8 +48,8 @@ module iota::package {
         id: UID,
         /// (Mutable) ID of the package that can be upgraded.
         package: ID,
-        /// (Mutable) The number of upgrades that have been applied
-        /// successively to the original package.  Initially 0.
+        /// (Mutable) The version of the package at `package`: 1 when the
+        /// package is published, plus one for each upgrade applied to it.
         version: u64,
         /// What kind of upgrades are allowed.
         policy: u8,
