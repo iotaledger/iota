@@ -295,9 +295,9 @@ async fn query_transaction_blocks_reports_oldest_available_checkpoint() {
                 .filter(|cp| *cp > 0)
         })
         .await
-        .unwrap_or_else(|_| {
+        .unwrap_or_else(|error| {
             panic!(
-                "timeout waiting for {filter:?} to report a checkpoint above the pruned genesis one"
+                "timeout waiting for {filter:?} to report a checkpoint above the pruned genesis one: {error}"
             )
         });
     }
