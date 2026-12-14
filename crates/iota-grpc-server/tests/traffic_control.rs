@@ -25,9 +25,9 @@ use common::{
     GatedExecutor, MockGrpcStateReader, PendingExecutor, SIMULATE_TRANSACTIONS_PATH,
     TestCertificate, UnreachableExecutor, UserInputErrorExecutor, VIEW_FUNCTION_CALLS_PATH,
     call_execute_transactions_with_grpc_timeout, call_with_grpc_timeout, create_large_object,
-    execute_transactions_request, make_coin_mock, object_id_proto, owner_proto,
-    reader_with_view_function, simulate_request, start_test_server, start_test_server_with,
-    start_test_server_with_traffic_controller,
+    execute_transactions_request, make_coin_mock, make_smart_account_mock, object_id_proto,
+    owner_proto, reader_with_view_function, simulate_request, start_test_server,
+    start_test_server_with, start_test_server_with_traffic_controller,
 };
 use futures::StreamExt;
 use iota_grpc_server::{
@@ -42,7 +42,7 @@ use iota_grpc_types::{
             TransactionRequest, TransactionRequests, ledger_service_client::LedgerServiceClient,
         },
         state_service::{
-            ListDynamicFieldsRequest, ListOwnedObjectsRequest,
+            ListDynamicFieldsRequest, ListOwnedObjectsRequest, ListSmartAccountsByKeyRequest,
             state_service_client::StateServiceClient,
         },
         transaction_execution_service::{
@@ -54,7 +54,8 @@ use iota_grpc_types::{
         types::{Address as ProtoAddress, ObjectId as ProtoObjectId, ObjectReference},
     },
 };
-use iota_sdk_types::{Address, ObjectId};
+use iota_sdk_move_types::iota_framework::public_key::PublicKey;
+use iota_sdk_types::{Address, ObjectId, SignatureScheme};
 use iota_traffic_controller::TrafficController;
 use iota_types::{
     storage::DynamicFieldKey,
@@ -1352,6 +1353,7 @@ fn get_transactions_under(mask: &str, n: usize) -> GetTransactionsRequest {
 }
 
 const OWNER: Address = Address::new([7; 32]);
+const ACCOUNT_KEY: [u8; 32] = [9; 32];
 const PARENT: ObjectId = ObjectId::new([8; 32]);
 
 /// Reads the whole stream, as a client does.
@@ -1377,13 +1379,19 @@ async fn probe(mut client: LedgerServiceClient<Channel>) -> Result<(), tonic::St
     .await
 }
 
-/// One of the four reads that return items.
+/// The key that `Read::SmartAccounts` lists the accounts of.
+fn account_key() -> PublicKey {
+    PublicKey::new(SignatureScheme::Ed25519, ACCOUNT_KEY.to_vec()).unwrap()
+}
+
+/// One of the five reads that return items.
 #[derive(Clone, Copy)]
 enum Read {
     Objects(&'static str, usize),
     Transactions(&'static str, usize),
     OwnedObjects(&'static str, usize),
     DynamicFields(&'static str, usize),
+    SmartAccounts(&'static str, u8),
 }
 
 impl Read {
@@ -1393,6 +1401,7 @@ impl Read {
         match self {
             Self::Objects(..) | Self::Transactions(..) => MockGrpcStateReader::default(),
             Self::OwnedObjects(_, n) => make_coin_mock(OWNER, n).0,
+            Self::SmartAccounts(_, n) => make_smart_account_mock(&account_key(), n),
             Self::DynamicFields(_, n) => MockGrpcStateReader {
                 dynamic_fields: (1..=n as u8)
                     .map(|i| DynamicFieldKey::new(PARENT, ObjectId::new([i; 32])))
@@ -1437,6 +1446,17 @@ impl Read {
                 .await?
                 .into_inner()
                 .objects
+                .len()),
+            Self::SmartAccounts(mask, _) => Ok(StateServiceClient::new(channel.clone())
+                .list_smart_accounts_by_key(
+                    ListSmartAccountsByKeyRequest::default()
+                        .with_scheme(SignatureScheme::Ed25519.to_u8().into())
+                        .with_raw_bytes(ACCOUNT_KEY.to_vec())
+                        .with_read_mask(FieldMask::from_str(mask)),
+                )
+                .await?
+                .into_inner()
+                .smart_accounts
                 .len()),
             Self::DynamicFields(mask, _) => Ok(StateServiceClient::new(channel.clone())
                 .list_dynamic_fields(
@@ -1508,6 +1528,24 @@ fn read_cases() -> Vec<ReadCase> {
             3,
             0,
         ),
+        case(
+            "get_transactions, json of the input and output objects",
+            Read::Transactions("input_objects.json,output_objects.json", 3),
+            3,
+            3 * (1 + 1),
+        ),
+        case(
+            "get_transactions, display of the input and output objects",
+            Read::Transactions("input_objects.display,output_objects.display", 3),
+            3,
+            3 * (2 + 2),
+        ),
+        case(
+            "get_transactions, a bare input_objects",
+            Read::Transactions("input_objects,output_objects", 3),
+            3,
+            0,
+        ),
         list_case(
             "list_owned_objects, json",
             Read::OwnedObjects("json", 3),
@@ -1517,6 +1555,18 @@ fn read_cases() -> Vec<ReadCase> {
         list_case(
             "list_owned_objects",
             Read::OwnedObjects("reference", 3),
+            3,
+            0,
+        ),
+        list_case(
+            "list_smart_accounts_by_key, json and display",
+            Read::SmartAccounts("json,display", 3),
+            3,
+            3 * (1 + 2),
+        ),
+        list_case(
+            "list_smart_accounts_by_key",
+            Read::SmartAccounts("reference", 3),
             3,
             0,
         ),
@@ -1627,6 +1677,12 @@ async fn a_page_of_many_items_costs_one_spam_request() {
             Read::DynamicFields("field_id", 20),
             20,
             0,
+        ),
+        list_case(
+            "list_smart_accounts_by_key, 20 items",
+            Read::SmartAccounts("json", 20),
+            20,
+            20,
         ),
     ] {
         assert_eq!(case.cells.requests, 1);

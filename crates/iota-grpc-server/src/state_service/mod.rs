@@ -112,16 +112,27 @@ impl grpc_state_service::state_service_server::StateService for StateGrpcService
         tonic::Response<grpc_state_service::ListSmartAccountsByKeyResponse>,
         tonic::Status,
     > {
+        let tally_handle = request.extensions().get::<TallyHandle>().cloned();
         let metrics = RequestMetrics::from_extensions(request.extensions());
+        let request = request.into_inner();
+        let rendered_fields =
+            crate::utils::object_rendered_field_weight(request.read_mask.as_ref()) as u32;
         let response = list_smart_accounts_by_key::list_smart_accounts_by_key(
             self.reader.clone(),
             self.config.max_json_move_value_size,
             &metrics,
-            request.into_inner(),
+            request,
         )
-        .map(Response::new)
         .map_err(tonic::Status::from)?;
-        Ok(append_info_headers!(response, self.reader.clone()))
+        tally_list_read(
+            tally_handle.as_ref(),
+            response.smart_accounts.len(),
+            rendered_fields,
+        );
+        Ok(append_info_headers!(
+            Response::new(response),
+            self.reader.clone()
+        ))
     }
 
     async fn get_coin_info(
