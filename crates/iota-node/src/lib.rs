@@ -706,7 +706,7 @@ impl IotaNode {
             Self::sync_summaries_to_epoch_end(&config, &epoch_store),
         ));
         let (p2p_network, discovery_handle, state_sync_handle, randomness_handle) =
-            Self::create_p2p_network(
+            Self::start_p2p_network_and_services(
                 &config,
                 state_sync_store.clone(),
                 chain_identifier,
@@ -1109,7 +1109,15 @@ impl IotaNode {
         config.is_validator() && epoch_store.pcool_bookkeeping_enabled()
     }
 
-    fn create_p2p_network(
+    /// Starts the p2p network and the discovery, state sync and randomness
+    /// services on it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `prometheus_registry` already has a metric that state sync,
+    /// randomness or the network registers, or if the authority or the network
+    /// key file of `config` cannot be read or is invalid.
+    fn start_p2p_network_and_services(
         config: &NodeConfig,
         state_sync_store: RocksDbStore,
         chain_identifier: ChainIdentifier,
