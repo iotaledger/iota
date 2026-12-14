@@ -975,7 +975,6 @@ async fn the_default_deny_refuses_an_unidentified_request_over_grpc() {
                     network: LISTED.to_string(),
                 }],
                 default: DefaultAction::Deny,
-                ..Default::default()
             },
             dry_run: false,
             ..Default::default()
