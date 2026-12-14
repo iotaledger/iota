@@ -37,6 +37,7 @@ use crate::name_commands;
 use crate::{
     PrintableResult,
     client_commands::{IotaClientCommands, implicit_deps_for_protocol_version, pkg_tree_shake},
+    global_options::{GlobalOptions, with_global_options},
     keytool::{KeyToolCommand, lowercase_key_scheme},
     validator_commands::IotaValidatorCommand,
 };
@@ -164,7 +165,10 @@ impl IotaCommand {
                     if let Some(env_override) = config.env {
                         context = context.with_env_override(env_override);
                     }
-                    (*cmd).execute(&mut context).await?.print(!json);
+                    let options = GlobalOptions { accept_defaults };
+                    with_global_options(options, (*cmd).execute(&mut context))
+                        .await?
+                        .print(!json);
                 } else {
                     // Print help
                     let mut app: Command = IotaCommand::command();
@@ -183,7 +187,10 @@ impl IotaCommand {
                 prompt_if_no_config(&config_path, accept_defaults, true, true)?;
                 let mut context = WalletContext::new(&config_path)?;
                 if let Some(cmd) = cmd {
-                    cmd.execute(&mut context, json).await?.print(!json);
+                    let options = GlobalOptions { accept_defaults };
+                    with_global_options(options, cmd.execute(&mut context, json))
+                        .await?
+                        .print(!json);
                 } else {
                     // Print help
                     let mut app: Command = IotaCommand::command();

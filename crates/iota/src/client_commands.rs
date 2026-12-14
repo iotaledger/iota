@@ -108,6 +108,7 @@ use crate::{
     clever_error_rendering::render_clever_error_opt,
     client_ptb::ptb::{PTB, PTBCommandResult},
     displays::{DevInspectOutput, DryRunOutput, Pretty},
+    global_options::global_options,
     key_identity::{KeyIdentity, get_identity_address, get_identity_address_from_keystore},
     keytool::{Key, lowercase_key_scheme},
     local_simulation::{
@@ -3346,9 +3347,9 @@ impl GasPayment {
 /// [`WalletContext::get_grpc_client`].
 ///
 /// Config files created before gRPC support have no gRPC URLs. If the active
-/// env has none but uses the RPC URL of a known network, and stdin is a
-/// terminal, the user is asked whether to save the default gRPC URL of every
-/// such env to the config file.
+/// env has none but uses the RPC URL of a known network, the default gRPC URL
+/// of every such env is saved to the config file: without asking with `--yes`,
+/// otherwise if the user accepts when asked on a terminal.
 pub(crate) async fn grpc_client(context: &WalletContext) -> Result<GrpcClient, anyhow::Error> {
     let env = context.active_env()?;
     if env.grpc().is_some() {
@@ -3377,7 +3378,8 @@ fn prompt_for_missing_grpc_urls(
     if let Some(grpc) = config.get_env(env.alias()).and_then(|e| e.grpc().clone()) {
         return Ok(Some(grpc));
     }
-    if !io::stdin().is_terminal() {
+    let accept_defaults = global_options().accept_defaults;
+    if !accept_defaults && !io::stdin().is_terminal() {
         return Ok(None);
     }
     let urls = config
@@ -3390,19 +3392,26 @@ fn prompt_for_missing_grpc_urls(
         .collect::<Vec<_>>()
         .join("\n");
 
-    // Prompt on stderr so that it doesn't mix with `--json` output.
-    eprint!(
-        "Environment [{}] has no gRPC URL, which this command needs. Default gRPC URLs:\n\
-         {urls}\nSave them to [{}]? [Y/n]: ",
-        env.alias(),
-        config_path.display()
-    );
-    let mut answer = String::new();
-    // End of input counts as "no", only an empty line takes the default.
-    if io::stdin().read_line(&mut answer)? == 0
-        || !matches!(answer.trim().to_lowercase().as_str(), "" | "y" | "yes")
-    {
-        return Ok(None);
+    if accept_defaults {
+        eprintln!(
+            "Saving default gRPC URLs to [{}]:\n{urls}",
+            config_path.display()
+        );
+    } else {
+        // Prompt on stderr so that it doesn't mix with `--json` output.
+        eprint!(
+            "Environment [{}] has no gRPC URL, which this command needs. Default gRPC URLs:\n\
+             {urls}\nSave them to [{}]? [Y/n]: ",
+            env.alias(),
+            config_path.display()
+        );
+        let mut answer = String::new();
+        // End of input counts as "no", only an empty line takes the default.
+        if io::stdin().read_line(&mut answer)? == 0
+            || !matches!(answer.trim().to_lowercase().as_str(), "" | "y" | "yes")
+        {
+            return Ok(None);
+        }
     }
     config.save(config_path)?;
     Ok(Some(default_grpc.to_owned()))

@@ -1,0 +1,54 @@
+// Copyright (c) 2026 IOTA Stiftung
+// SPDX-License-Identifier: Apache-2.0
+
+//! Command line options that apply to a whole command, readable anywhere
+//! while the command runs without passing them through each function.
+
+use std::future::Future;
+
+/// Options given on the command line for the running command.
+#[derive(Clone, Debug, Default)]
+pub struct GlobalOptions {
+    /// `-y` / `--yes`: accept the default answer instead of prompting.
+    pub accept_defaults: bool,
+}
+
+tokio::task_local! {
+    static GLOBAL_OPTIONS: GlobalOptions;
+}
+
+/// Run `future` with `options` available through [`global_options`].
+///
+/// The options are only visible in the task that polls `future`, not in tasks
+/// it spawns.
+pub async fn with_global_options<F: Future>(options: GlobalOptions, future: F) -> F::Output {
+    GLOBAL_OPTIONS.scope(options, future).await
+}
+
+/// The options of the running command, or the defaults when called outside
+/// [`with_global_options`], such as from a test that runs a command directly.
+pub fn global_options() -> GlobalOptions {
+    GLOBAL_OPTIONS.try_with(Clone::clone).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn options_are_visible_only_inside_the_scope() {
+        assert!(!global_options().accept_defaults);
+        let inside = with_global_options(
+            GlobalOptions {
+                accept_defaults: true,
+            },
+            async {
+                tokio::task::yield_now().await;
+                global_options().accept_defaults
+            },
+        )
+        .await;
+        assert!(inside);
+        assert!(!global_options().accept_defaults);
+    }
+}
