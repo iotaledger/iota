@@ -13,6 +13,7 @@ path = "src/lib.rs"
 # external dependencies
 anyhow.workspace = true
 thiserror.workspace = true
+toml.workspace = true
 
 # internal dependencies
 iota-protocol-config.workspace = true
