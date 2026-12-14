@@ -52,10 +52,11 @@ pub(crate) fn log_unblock(client: IpAddr, ipv6_prefix_len: u8) {
 }
 
 /// Logs a warning that a policy blocked `client`, a blocklist key that holds
-/// the listed forwarders `forwarders` or lies inside the one of them, for the
-/// next `ttl_secs` seconds. The node logs no block line for such a key, so that a firewall does not
-/// ban the forwarder. This line must not match a filter for the block line: it carries
-/// neither the target nor the words of [`log_block`].
+/// the listed forwarders `forwarders` or lies inside one of them, for the next
+/// `ttl_secs` seconds. The node logs no block line for such a key, so that a
+/// firewall does not ban the forwarder. The warning does not match a filter
+/// for the block line: it has neither the target nor the words of
+/// [`log_block`].
 pub(crate) fn log_forwarder_block(
     client: IpAddr,
     ipv6_prefix_len: u8,
