@@ -1,0 +1,118 @@
+// Copyright (c) Mysten Labs, Inc.
+// Modifications Copyright (c) 2026 IOTA Stiftung
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package iota.grpc.v1.epoch;
+
+import "google/protobuf/timestamp.proto";
+
+import "iota/grpc/options.proto";
+import "iota/grpc/v1/bcs.proto";
+import "iota/grpc/v1/checkpoint.proto";
+import "iota/grpc/v1/transaction.proto";
+
+// A member of a validator committee.
+message ValidatorCommitteeMember {
+  option (iota.grpc.message_accessors) = "with";
+
+  // The 96-byte Bls12381 public key for this validator.
+  optional bytes public_key = 1;
+
+  // voting weight this validator possesses.
+  optional uint64 weight = 2;
+}
+
+message ValidatorCommitteeMembers {
+  option (iota.grpc.message_accessors) = "with";
+
+  repeated ValidatorCommitteeMember members = 1;
+}
+
+// The validator set for a particular epoch.
+message ValidatorCommittee {
+  option (iota.grpc.message_accessors) = "with";
+
+  // The epoch where this committee governs.
+  optional uint64 epoch = 1;
+
+  // The committee members.
+  optional ValidatorCommitteeMembers members = 2;
+}
+
+message ProtocolFeatureFlags {
+  option (iota.grpc.message_accessors) = "with";
+  option (iota.grpc.field_mask_transparent) = true;
+
+  map<string, bool> flags = 1;
+}
+
+message ProtocolAttributes {
+  option (iota.grpc.message_accessors) = "with";
+  option (iota.grpc.field_mask_transparent) = true;
+
+  map<string, string> attributes = 1;
+}
+
+message ProtocolConfig {
+  option (iota.grpc.message_accessors) = "with";
+
+  optional uint64 protocol_version = 1;
+  optional ProtocolFeatureFlags feature_flags = 2;
+  optional ProtocolAttributes attributes = 3;
+}
+
+message Epoch {
+  option (iota.grpc.message_accessors) = "with";
+
+  optional uint64 epoch = 1;
+
+  // The committee governing this epoch.
+  optional ValidatorCommittee committee = 2;
+
+  // Snapshot of IOTA's SystemState (`0x3::iota_system::SystemState`) at the
+  // beginning of the epoch, for past epochs, or the current state for the
+  // current epoch.
+  optional iota.grpc.v1.bcs.BcsData bcs_system_state = 3;
+
+  optional uint64 first_checkpoint = 4;
+  optional uint64 last_checkpoint = 5;
+
+  optional google.protobuf.Timestamp start = 6;
+  optional google.protobuf.Timestamp end = 7;
+
+  // Reference gas price denominated in NANOS
+  optional uint64 reference_gas_price = 8;
+
+  optional ProtocolConfig protocol_config = 9;
+
+  // Proof of how this epoch closed: the certified closing checkpoint, the
+  // epoch-change transaction's effects and events, and the system-state
+  // objects it wrote for the next epoch's start state.
+  //
+  // Absent until the epoch closes.
+  optional EpochCloseProof epoch_close_proof = 10;
+}
+
+message EpochCloseProof {
+  option (iota.grpc.message_accessors) = "with";
+
+  // The certified checkpoint that closed the epoch.
+  optional iota.grpc.v1.checkpoint.Checkpoint checkpoint = 1;
+
+  // Effects of the epoch-change transaction (the last transaction of the
+  // closing checkpoint).
+  optional iota.grpc.v1.transaction.TransactionEffects end_of_epoch_transaction_effects = 2;
+
+  // Events emitted by the epoch-change transaction. Empty on safe-mode
+  // boundaries, which mutate the system state without emitting events.
+  optional iota.grpc.v1.transaction.TransactionEvents end_of_epoch_transaction_events = 3;
+
+  // Raw BCS bytes of the system-state wrapper object (`0x5`) and its inner
+  // state object, as written by this epoch boundary — byte-for-byte as
+  // originally written (not wrapped, unlike `Object.bcs` elsewhere in this
+  // API), so their digests can be verified against the written-object
+  // digests in `end_of_epoch_transaction_effects`.
+  repeated iota.grpc.v1.bcs.BcsData bcs_next_epoch_system_state_objects = 4;
+}

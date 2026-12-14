@@ -1,0 +1,81 @@
+---
+description: 'How to create a SmartAccount with a public key and the built-in authenticator, including the key proof, with the Rust SDK.'
+tags:
+  - how-to
+  - move-sc
+  - account-abstraction
+  - rust-sdk
+  - transaction
+---
+
+# Create a SmartAccount with a Public Key
+
+import SmartAccountAvailability from '../../../../_snippets/developer/move/smart-account.mdx';
+import SmartAccountExamples from '../../../../_snippets/developer/move/smart-account-examples.mdx';
+
+<SmartAccountAvailability />
+
+This how-to demonstrates how to create a [`SmartAccount`](../../explanations/smart-account/overview.mdx) controlled by a public key through the built-in authenticator. The account gets a new address. To turn an address that a key already uses into a `SmartAccount` instead, see [Claim an Address with ClaimAccount](./claim-address.mdx).
+
+The transaction calls two framework functions: [`smart_account_builtin_authenticator::builder_v1`](../../../references/framework/devnet/iota/smart_account_builtin_authenticator.mdx#iota_smart_account_builtin_authenticator_builder_v1), which takes the key and its [key proof](../../explanations/smart-account/key-proof.mdx), and [`smart_account::build_v1`](../../../references/framework/devnet/iota/smart_account.mdx#iota_smart_account_build_v1), which shares the account.
+
+<SmartAccountExamples />
+
+## Example Code
+
+1. Pick the key the account will hold and the address that pays for creating it, and choose the gas coin now: the key proof names the transaction's nonce, which comes from the gas coin.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/create.rs#L20-L26
+```
+
+2. Read the network's chain identifier and the current epoch. The proof names the network, and it is accepted until the epoch you choose.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/create.rs#L28-L31
+```
+
+3. Build the transaction. The key goes in as its scheme flag followed by its raw bytes, which [`public_key::from_prefixed_bytes`](../../../references/framework/devnet/iota/public_key.mdx#iota_public_key_from_prefixed_bytes) turns into a `PublicKey`. Build it once without the proof to compute the nonce: the nonce depends only on the gas payment, so it is the same in the final transaction. Then have the key holder sign the proof and build the transaction again with it.
+
+```rust file=<rootDir>/docs/examples/rust/src/smart_account.rs#L357-L410
+```
+
+4. The key holder signs the key proof as an IOTA personal message over the text that `key_proof_message_v1` writes. For a new account, the proof names the transaction's sender and `new_account` is `true`.
+
+```rust file=<rootDir>/docs/examples/rust/src/smart_account.rs#L68-L91
+```
+
+5. The paying address signs the transaction as usual and sends it. The account is the shared object that the transaction creates; its object ID is the account's address, and the version it was created at is its initial shared version, which every transaction from the account names.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/create.rs#L33-L46
+```
+
+:::tip
+
+In a wallet, the key holder and the paying address are often the same user. They are still two signatures: the key proof, a personal message by the account's key, and the transaction signature, by the address that pays. A wallet can show the key proof text to the user before they sign it.
+
+:::
+
+## Expected Behavior
+
+- The transaction creates a shared `SmartAccount` and two dynamic field objects, the authenticator and the public key, and emits `PublicKeyAttached` and `MutableAccountCreated`.
+- A proof signed for another network, sender, gas coin or key fails the transaction with `EInvalidKeyProof`. A proof used after its `valid until epoch` fails with `EKeyProofExpired`.
+- On Mainnet the transaction fails: `SmartAccount` is not available there.
+- A transaction that the new account sends right after its creation is executed once the account is a few commits old, a short delay with no error. Build its `MoveAuthenticator` once the creation is in a checkpoint, if the SDK builder reads the account from the node.
+
+## Full Example Code
+
+The example's name is `smart-account-create`.
+
+<Tabs groupId="file" queryString>
+<TabItem value="example" label="create.rs">
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/create.rs
+```
+
+</TabItem>
+<TabItem value="shared" label="smart_account.rs (shared steps)">
+
+```rust file=<rootDir>/docs/examples/rust/src/smart_account.rs
+```
+
+</TabItem>
+</Tabs>

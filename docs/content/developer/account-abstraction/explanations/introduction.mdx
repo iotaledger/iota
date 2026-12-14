@@ -51,6 +51,12 @@ An abstract account can also act as a **gas sponsor**: it pays for another accou
 
 :::
 
+:::tip An account type you do not have to write
+
+To give users a stable address with key rotation and standard signatures, you do not need a package of your own: [`SmartAccount`](./smart-account/overview.mdx) is an account type of the IOTA framework with a built-in authenticator for the IOTA signature schemes. It is available on Devnet, Testnet and local networks.
+
+:::
+
 ## The Authentication Lifecycle
 
 The following diagrams illustrate how the components interact from package publication through transaction execution:
