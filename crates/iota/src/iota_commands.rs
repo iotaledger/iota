@@ -37,7 +37,7 @@ use crate::name_commands;
 use crate::{
     PrintableResult,
     client_commands::{IotaClientCommands, implicit_deps_for_protocol_version, pkg_tree_shake},
-    global_options::{GlobalOptions, global_options},
+    global_options::{GlobalOptions, global_options, print_message},
     keytool::{KeyToolCommand, lowercase_key_scheme},
     validator_commands::IotaValidatorCommand,
 };
@@ -391,13 +391,13 @@ fn prompt_for_environment(wallet_conf_path: &Path) -> anyhow::Result<IotaEnv> {
     }
 
     if global_options().accept_defaults {
-        print!(
+        print_message(format!(
             "Creating config file [{wallet_conf_path:?}] with default (Testnet) full node server and ed25519 key scheme."
-        );
+        ));
         return Ok(IotaEnv::testnet());
     }
 
-    print!(
+    eprint!(
         "Select a default network [mainnet|testnet|devnet|localnet], or enter a custom IOTA full node server URL (defaults to testnet if not specified): "
     );
     match read_line()?.trim().to_lowercase().as_str() {
@@ -407,7 +407,7 @@ fn prompt_for_environment(wallet_conf_path: &Path) -> anyhow::Result<IotaEnv> {
         "localnet" => Ok(IotaEnv::localnet()),
         input => {
             if Url::parse(input).is_ok() {
-                print!("Environment alias for [{input}]: ");
+                eprint!("Environment alias for [{input}]: ");
                 let alias = read_line()?;
                 let alias = if alias.trim().is_empty() {
                     "custom".to_string()
@@ -454,13 +454,15 @@ fn prompt_if_no_config(
         }
         // Get an existing address or generate a new one
         if let Some(existing_address) = config.keystore().addresses().first() {
-            println!("Using existing address {existing_address} as active address.");
+            print_message(format!(
+                "Using existing address {existing_address} as active address."
+            ));
             config = config.with_active_address(*existing_address);
         } else if generate_address {
             let key_scheme = if global_options().accept_defaults {
                 SignatureScheme::Ed25519
             } else {
-                print!(
+                eprint!(
                     "Select key scheme to generate keypair (0 for ed25519, 1 for secp256k1, 2: for secp256r1): "
                 );
                 let flag = match read_line()?.trim().parse::<u8>() {
@@ -476,11 +478,11 @@ fn prompt_if_no_config(
                 .keystore_mut()
                 .generate_and_add_new_key(key_scheme, None, None, None)?;
             let alias = config.keystore().get_alias_by_address(&new_address)?;
-            println!(
+            print_message(format!(
                 "Generated new keypair and alias for address with scheme {:?}:\n[{alias}: {new_address}]",
                 lowercase_key_scheme(scheme)
-            );
-            println!("Secret Recovery Phrase:\n[{phrase}]");
+            ));
+            print_message(format!("Secret Recovery Phrase:\n[{phrase}]"));
             config = config.with_active_address(new_address);
         }
         config.persisted(wallet_conf_path).save()?;
