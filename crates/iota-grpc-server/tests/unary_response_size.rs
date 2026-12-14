@@ -5,70 +5,114 @@
 //! response before they return it, so that a client that does not read
 //! cannot make the server hold an oversized response.
 //!
-//! Without the check, tonic builds and returns the full response from the
-//! handler, and only rejects it once hyper polls the response body to send
-//! it (`max_encoding_message_size`, `tonic::codec::encode::finish_encoding`).
-//! By then the oversized response has already been held in memory. This
-//! test asserts the rejection comes from the handler itself: its error
-//! message differs from tonic's own ("Error, encoded message length too
-//! large: ..."), so a version of the handler without the check would either
-//! return the oversized response (if under tonic's own limit) or fail with
-//! tonic's message instead of the handler's.
+//! Without the check, the handler returns the full response, and tonic
+//! rejects it only when it encodes it, once hyper polls the response body to
+//! send it (`max_encoding_message_size`, `tonic::codec::encode::finish_encoding`).
+//! Until then the server holds the oversized response in memory. The tests
+//! use the error message to tell which of the two rejected a response: the
+//! message of tonic starts with "Error, encoded message length too large".
 
 mod common;
 
-use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
-use common::{create_large_object, start_test_server_with_executor};
-use iota_grpc_server::GrpcServerHandle;
+use common::{
+    EXECUTE_TRANSACTIONS_PATH, MockGrpcStateReader, execute_transactions_request,
+    start_test_server_with,
+};
+use iota_grpc_server::{GrpcServerHandle, GrpcServerMetrics};
 use iota_grpc_types::{
     field::FieldMaskUtil,
     v1::{
-        bcs::BcsData,
-        signatures::{UserSignature, UserSignatures},
         transaction::Transaction as ProtoTransaction,
         transaction_execution_service::{
-            ExecuteTransactionItem, ExecuteTransactionsRequest, SimulateTransactionItem,
-            SimulateTransactionsRequest,
+            ExecuteTransactionItem, SimulateTransactionItem, SimulateTransactionsRequest,
             transaction_execution_service_client::TransactionExecutionServiceClient,
         },
     },
 };
-use iota_sdk_types::{Address, GasPayment, Transaction, TransactionDigest, TransactionEffects};
+use iota_metrics::test_utils::MetricsReader;
+use iota_sdk_types::{
+    Address, GasPayment, MoveStruct, ObjectDigest, ObjectId, ObjectReference, Owner, StructTag,
+    Transaction, TransactionDigest, TransactionEffects,
+};
 use iota_test_transaction_builder::TestTransactionBuilder;
+use iota_traffic_controller::{TrafficController, metrics::TrafficControllerMetrics};
 use iota_types::{
-    base_types::random_object_ref,
-    crypto::{AccountPrivateKey, get_key_pair},
     effects::TransactionEffectsExtForTesting as _,
     error::IotaError,
     messages_checkpoint::CheckpointSequenceNumber,
+    object::{MoveStructExt as _, OBJECT_START_VERSION, Object},
     quorum_driver_types::{
         EffectsFinalityInfo, ExecuteTransactionRequestV1, ExecuteTransactionResponseV1,
         FinalizedEffects, QuorumDriverError,
     },
+    traffic_control::PolicyConfig,
     transaction_executor::{SimulateTransactionResult, TransactionExecutor, VmChecks},
 };
+use prometheus_filtered::Registry;
+use prost::Message as _;
 use tonic::{Code, transport::Channel};
 
-/// The gRPC config floor for `max_message_size_bytes`, see
-/// `GrpcApiConfig::GRPC_MIN_CLIENT_MAX_MESSAGE_SIZE_BYTES`. The test
-/// configures the server at exactly this floor: it is the smallest `M` an
-/// operator can configure, so it is the strictest case the handler-level
-/// check must still catch.
-const MAX_MESSAGE_SIZE_BYTES: u32 = 4 * 1024 * 1024;
+/// The operator `max-message-size-bytes` of the server. It is above the floor
+/// of the operator value and above the size a client gets when it sets none
+/// (both 4 MiB), so only the operator value can set this limit.
+const MAX_MESSAGE_SIZE_BYTES: u32 = 5 * 1024 * 1024;
 
-/// Comfortably more than [`MAX_MESSAGE_SIZE_BYTES`] so the single output
-/// object alone pushes the response over the limit.
-const OVERSIZED_OBJECT_PADDING_BYTES: usize = 5 * 1024 * 1024;
+const SIMULATE_TRANSACTIONS_PATH: &str =
+    "/iota.grpc.v1.transaction_execution_service.TransactionExecutionService/SimulateTransactions";
 
-/// A `TransactionExecutor` whose `execute_transaction` and
-/// `simulate_transaction` return a single output object bigger than
-/// [`MAX_MESSAGE_SIZE_BYTES`], so the response built from it exceeds the
-/// configured limit.
-struct OversizedExecutor;
+const OUTPUT_OBJECT_ID: ObjectId = ObjectId::new([1; 32]);
+const OUTPUT_OBJECT_OWNER: Address = Address::new([2; 32]);
+
+/// A `TransactionExecutor` whose every execution and simulation outputs one
+/// object with `output_object_contents_len` bytes of contents.
+struct SizedOutputObjectExecutor {
+    output_object_contents_len: AtomicUsize,
+}
+
+impl SizedOutputObjectExecutor {
+    fn new(output_object_contents_len: usize) -> Self {
+        Self {
+            output_object_contents_len: AtomicUsize::new(output_object_contents_len),
+        }
+    }
+
+    fn set_output_object_contents_len(&self, output_object_contents_len: usize) {
+        self.output_object_contents_len
+            .store(output_object_contents_len, Ordering::SeqCst);
+    }
+
+    fn output_object(&self) -> Object {
+        let contents_len = self.output_object_contents_len.load(Ordering::SeqCst);
+        // A Move object's contents start with its id.
+        let mut contents = OUTPUT_OBJECT_ID.into_bytes().to_vec();
+        contents.resize(contents_len, 0);
+        let move_struct = MoveStruct::new_from_execution_with_limit(
+            StructTag::new_gas_coin(),
+            OBJECT_START_VERSION,
+            contents,
+            u64::try_from(contents_len).unwrap(),
+        )
+        .unwrap();
+        Object::new_move(
+            move_struct,
+            Owner::Address(OUTPUT_OBJECT_OWNER),
+            TransactionDigest::GENESIS_MARKER,
+        )
+    }
+}
 
 #[async_trait::async_trait]
-impl TransactionExecutor for OversizedExecutor {
+impl TransactionExecutor for SizedOutputObjectExecutor {
     async fn execute_transaction(
         &self,
         request: ExecuteTransactionRequestV1,
@@ -76,7 +120,6 @@ impl TransactionExecutor for OversizedExecutor {
         _client_addr: Option<SocketAddr>,
     ) -> Result<ExecuteTransactionResponseV1, QuorumDriverError> {
         let digest = *request.transaction.digest();
-        let (_, object) = create_large_object(OVERSIZED_OBJECT_PADDING_BYTES);
         Ok(ExecuteTransactionResponseV1 {
             effects: FinalizedEffects {
                 effects: TransactionEffects::new_empty_v1_for_testing(digest),
@@ -84,7 +127,7 @@ impl TransactionExecutor for OversizedExecutor {
             },
             events: None,
             input_objects: None,
-            output_objects: Some(vec![object]),
+            output_objects: Some(vec![self.output_object()]),
             auxiliary_data: None,
         })
     }
@@ -95,18 +138,17 @@ impl TransactionExecutor for OversizedExecutor {
         _checks: VmChecks,
     ) -> Result<SimulateTransactionResult, IotaError> {
         let digest = transaction.digest();
-        let (object_id, object) = create_large_object(OVERSIZED_OBJECT_PADDING_BYTES);
         Ok(SimulateTransactionResult {
             effects: TransactionEffects::new_empty_v1_for_testing(digest),
             events: None,
             input_objects: BTreeMap::new(),
-            output_objects: BTreeMap::from([(object_id, object)]),
+            output_objects: BTreeMap::from([(OUTPUT_OBJECT_ID, self.output_object())]),
             execution_result: Ok(Vec::new()),
             mock_gas_id: None,
             suggested_gas_price: None,
             gas_data: GasPayment {
                 objects: Vec::new(),
-                owner: Address::random(),
+                owner: Address::ZERO,
                 price: 1,
                 budget: 1,
             },
@@ -122,115 +164,291 @@ impl TransactionExecutor for OversizedExecutor {
     }
 }
 
-/// A `SimulateTransactionsRequest` with one syntactically valid transaction,
-/// asking only for the output objects (where the oversized data lives).
-fn oversized_simulate_request() -> SimulateTransactionsRequest {
-    // The executor is mocked, so the transaction never needs a signature.
-    let (sender, _): (_, AccountPrivateKey) = get_key_pair();
-    let gas = random_object_ref();
-    let transaction = TestTransactionBuilder::new(sender, gas, 1000)
-        .transfer(random_object_ref(), sender)
-        .build();
-    let transaction_bytes = bcs::to_bytes(&transaction).expect("serialize transaction");
-
-    SimulateTransactionsRequest::default()
-        .with_transactions(vec![
-            SimulateTransactionItem::default()
-                .with_transaction(ProtoTransaction::default().with_bcs(transaction_bytes)),
-        ])
-        .with_read_mask(prost_types::FieldMask::from_str(
-            "executed_transaction.output_objects.bcs",
-        ))
-}
-
-/// An `ExecuteTransactionsRequest` with one signed transaction, asking only
-/// for the output objects (where the oversized data lives).
-fn oversized_execute_request() -> ExecuteTransactionsRequest {
-    // The executor is mocked, so the signature is never checked.
-    let (sender, key): (_, AccountPrivateKey) = get_key_pair();
-    let transaction = TestTransactionBuilder::new(sender, random_object_ref(), 1000)
-        .transfer(random_object_ref(), sender)
-        .build_and_sign(&key);
-    let signatures = UserSignatures::default().with_signatures(
-        transaction
-            .signatures()
-            .iter()
-            .map(|signature| {
-                UserSignature::default().with_bcs(
-                    BcsData::default().with_data(bcs::to_bytes(signature).expect("serialize")),
-                )
-            })
-            .collect(),
+/// The BCS of a transaction with fixed addresses and objects. The executor is
+/// mocked, so the transaction needs no signature.
+fn simulated_transaction_bcs() -> Vec<u8> {
+    let sender = Address::new([3; 32]);
+    let gas = ObjectReference::new(
+        ObjectId::new([4; 32]),
+        OBJECT_START_VERSION,
+        ObjectDigest::new([5; 32]),
     );
-
-    ExecuteTransactionsRequest::default()
-        .with_transactions(vec![
-            ExecuteTransactionItem::default()
-                .with_transaction(
-                    ProtoTransaction::default().with_bcs(
-                        BcsData::default().with_data(
-                            bcs::to_bytes(transaction.transaction()).expect("serialize"),
-                        ),
-                    ),
-                )
-                .with_signatures(signatures),
-        ])
-        .with_read_mask(prost_types::FieldMask::from_str("output_objects.bcs"))
+    let object = ObjectReference::new(
+        ObjectId::new([6; 32]),
+        OBJECT_START_VERSION,
+        ObjectDigest::new([7; 32]),
+    );
+    let transaction = TestTransactionBuilder::new(sender, gas, 1000)
+        .transfer(object, sender)
+        .build();
+    bcs::to_bytes(&transaction).expect("serialize transaction")
 }
 
-/// Starts a server with [`OversizedExecutor`] and returns a client of its
-/// transaction execution service.
-async fn start_oversized_server() -> (GrpcServerHandle, TransactionExecutionServiceClient<Channel>)
-{
-    let (handle, _reader) = start_test_server_with_executor(
-        Arc::new(common::MockGrpcStateReader::default()),
-        Arc::new(OversizedExecutor),
-        |config| config.max_message_size_bytes = MAX_MESSAGE_SIZE_BYTES,
-    )
-    .await;
-    let channel = Channel::from_shared(format!("http://{}", handle.address()))
-        .unwrap()
-        .connect()
-        .await
-        .expect("connect");
-    (handle, TransactionExecutionServiceClient::new(channel))
+/// A method of the transaction execution service that returns the output
+/// objects of the transactions it gets.
+#[derive(Clone, Copy)]
+enum Method {
+    ExecuteTransactions,
+    SimulateTransactions,
 }
 
-/// Checks that the handler itself rejected the oversized response.
-fn assert_rejected_by_the_handler(status: tonic::Status) {
+impl Method {
+    fn path(self) -> &'static str {
+        match self {
+            Self::ExecuteTransactions => EXECUTE_TRANSACTIONS_PATH,
+            Self::SimulateTransactions => SIMULATE_TRANSACTIONS_PATH,
+        }
+    }
+
+    /// Calls the method with `transaction_count` transactions that reach the
+    /// executor, followed by `invalid_item_count` empty items that fail
+    /// validation. Asks only for the output objects. Returns the encoded size
+    /// of the response.
+    async fn call(
+        self,
+        client: &mut TransactionExecutionServiceClient<Channel>,
+        transaction_count: usize,
+        invalid_item_count: usize,
+    ) -> Result<usize, tonic::Status> {
+        match self {
+            Self::ExecuteTransactions => {
+                let mut request = execute_transactions_request()
+                    .with_read_mask(prost_types::FieldMask::from_str("output_objects.bcs"));
+                let item = request.transactions[0].clone();
+                request.transactions = [
+                    vec![item; transaction_count],
+                    vec![ExecuteTransactionItem::default(); invalid_item_count],
+                ]
+                .concat();
+                let response = client.execute_transactions(request).await?;
+                Ok(response.get_ref().encoded_len())
+            }
+            Self::SimulateTransactions => {
+                let item = SimulateTransactionItem::default().with_transaction(
+                    ProtoTransaction::default().with_bcs(simulated_transaction_bcs()),
+                );
+                let request = SimulateTransactionsRequest::default()
+                    .with_transactions(
+                        [
+                            vec![item; transaction_count],
+                            vec![SimulateTransactionItem::default(); invalid_item_count],
+                        ]
+                        .concat(),
+                    )
+                    .with_read_mask(prost_types::FieldMask::from_str(
+                        "executed_transaction.output_objects.bcs",
+                    ));
+                let response = client.simulate_transactions(request).await?;
+                Ok(response.get_ref().encoded_len())
+            }
+        }
+    }
+}
+
+/// A server with a [`SizedOutputObjectExecutor`], and a client that accepts a
+/// response of any size.
+struct TestServer {
+    _handle: GrpcServerHandle,
+    client: TransactionExecutionServiceClient<Channel>,
+    metrics: MetricsReader,
+}
+
+impl TestServer {
+    async fn start(
+        executor: Arc<SizedOutputObjectExecutor>,
+        operator_max_message_size_bytes: u32,
+        traffic_controller: Option<Arc<TrafficController>>,
+    ) -> Self {
+        let registry = Registry::new();
+        let (handle, _reader) = start_test_server_with(
+            Arc::new(MockGrpcStateReader::default()),
+            Some(executor),
+            traffic_controller,
+            None,
+            Some(GrpcServerMetrics::new(&registry)),
+            None,
+            |config| config.max_message_size_bytes = operator_max_message_size_bytes,
+        )
+        .await;
+        let channel = Channel::from_shared(format!("http://{}", handle.address()))
+            .unwrap()
+            .connect()
+            .await
+            .expect("connect");
+        Self {
+            _handle: handle,
+            client: TransactionExecutionServiceClient::new(channel)
+                .max_decoding_message_size(usize::MAX),
+            metrics: MetricsReader::new(&registry).with_prefix("node_grpc"),
+        }
+    }
+
+    /// The number of calls of `method` that the metrics of the server count
+    /// with the status `status`.
+    fn calls_with_status(&self, method: Method, status: &str) -> f64 {
+        self.metrics
+            .value("requests", &[("method", method.path()), ("status", status)])
+    }
+}
+
+/// Asserts that the handler rejected the response for its size, with its own
+/// message and the limit of the server.
+fn assert_rejected_by_the_handler(status: &tonic::Status) {
     assert_eq!(
         status.code(),
         Code::OutOfRange,
         "unexpected error: {status:?}"
     );
     assert!(
-        status.message().contains("exceeds max message size"),
-        "expected the handler's own size-limit message, got: {status:?}"
+        status.message().contains(&format!(
+            "exceeds max message size ({MAX_MESSAGE_SIZE_BYTES} bytes)"
+        )),
+        "expected the size-limit message of the handler, got: {status:?}"
     );
 }
 
-/// A response whose only requested field is bigger than the configured
-/// `max_message_size_bytes` must be rejected by the handler itself, not left
-/// for tonic to build in full and reject only once the transport tries to
-/// send it.
-#[tokio::test]
-async fn oversized_simulate_response_is_rejected_by_the_handler() {
-    let (_handle, mut client) = start_oversized_server().await;
-    let status = client
-        .simulate_transactions(oversized_simulate_request())
+/// A response of exactly the limit reaches the client. A response one byte
+/// larger is rejected by the handler, and the metrics count the call as
+/// `OutOfRange`.
+async fn assert_response_of_the_limit_reaches_the_client_and_one_byte_more_is_rejected(
+    method: Method,
+) {
+    let limit = usize::try_from(MAX_MESSAGE_SIZE_BYTES).unwrap();
+    // Above 2 MiB, so that the length prefixes in the response have the same
+    // size as at the limit.
+    let calibration_contents_len = 2 * 1024 * 1024 + 256 * 1024;
+    let executor = Arc::new(SizedOutputObjectExecutor::new(calibration_contents_len));
+    let mut server = TestServer::start(executor.clone(), MAX_MESSAGE_SIZE_BYTES, None).await;
+
+    let calibration_response_len = method
+        .call(&mut server.client, 1, 0)
         .await
-        .expect_err("oversized response should be rejected");
-    assert_rejected_by_the_handler(status);
+        .expect("a response under the limit must reach the client");
+    let contents_len_at_the_limit = calibration_contents_len + (limit - calibration_response_len);
+
+    executor.set_output_object_contents_len(contents_len_at_the_limit);
+    let response_len = method
+        .call(&mut server.client, 1, 0)
+        .await
+        .expect("a response of exactly the limit must reach the client");
+    assert_eq!(response_len, limit);
+
+    executor.set_output_object_contents_len(contents_len_at_the_limit + 1);
+    let status = method
+        .call(&mut server.client, 1, 0)
+        .await
+        .expect_err("a response one byte over the limit must be rejected");
+    assert_rejected_by_the_handler(&status);
+    assert!(
+        status
+            .message()
+            .starts_with(&format!("response size ({} bytes) ", limit + 1)),
+        "unexpected size in the message: {status:?}"
+    );
+    assert_eq!(
+        (
+            server.calls_with_status(method, "Ok"),
+            server.calls_with_status(method, "OutOfRange")
+        ),
+        (2.0, 1.0),
+        "(Ok, OutOfRange)"
+    );
 }
 
-/// The same as [`oversized_simulate_response_is_rejected_by_the_handler`],
-/// for `ExecuteTransactions`.
 #[tokio::test]
-async fn oversized_execute_response_is_rejected_by_the_handler() {
-    let (_handle, mut client) = start_oversized_server().await;
-    let status = client
-        .execute_transactions(oversized_execute_request())
+async fn execute_response_of_the_limit_reaches_the_client_and_one_byte_more_is_rejected() {
+    assert_response_of_the_limit_reaches_the_client_and_one_byte_more_is_rejected(
+        Method::ExecuteTransactions,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn simulate_response_of_the_limit_reaches_the_client_and_one_byte_more_is_rejected() {
+    assert_response_of_the_limit_reaches_the_client_and_one_byte_more_is_rejected(
+        Method::SimulateTransactions,
+    )
+    .await;
+}
+
+/// The server raises an operator value below the floor to the floor (4 MiB),
+/// so a response between the operator value and the floor reaches the client.
+async fn assert_response_above_an_operator_value_below_the_floor_reaches_the_client(
+    method: Method,
+) {
+    const OPERATOR_MAX_MESSAGE_SIZE_BELOW_THE_FLOOR_BYTES: u32 = 1024 * 1024;
+    let executor = Arc::new(SizedOutputObjectExecutor::new(3 * 1024 * 1024));
+    let mut server = TestServer::start(
+        executor,
+        OPERATOR_MAX_MESSAGE_SIZE_BELOW_THE_FLOOR_BYTES,
+        None,
+    )
+    .await;
+
+    let response_len = method
+        .call(&mut server.client, 1, 0)
         .await
-        .expect_err("oversized response should be rejected");
-    assert_rejected_by_the_handler(status);
+        .expect("a response under the floor must reach the client");
+    assert!(
+        response_len > usize::try_from(OPERATOR_MAX_MESSAGE_SIZE_BELOW_THE_FLOOR_BYTES).unwrap(),
+        "the response of {response_len} bytes must be larger than the operator value"
+    );
+}
+
+#[tokio::test]
+async fn execute_response_above_an_operator_value_below_the_floor_reaches_the_client() {
+    assert_response_above_an_operator_value_below_the_floor_reaches_the_client(
+        Method::ExecuteTransactions,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn simulate_response_above_an_operator_value_below_the_floor_reaches_the_client() {
+    assert_response_above_an_operator_value_below_the_floor_reaches_the_client(
+        Method::SimulateTransactions,
+    )
+    .await;
+}
+
+/// The handler tallies each item of a response that it rejects for its size:
+/// the items are already processed. Each item counts as one request, and an
+/// item that fails validation feeds the error policy.
+async fn assert_each_item_of_an_oversized_response_is_tallied(method: Method) {
+    let traffic_controller_metrics = Arc::new(TrafficControllerMetrics::new_for_tests());
+    let traffic_controller = Arc::new(TrafficController::init(
+        PolicyConfig::default(),
+        traffic_controller_metrics.clone(),
+    ));
+    // Two output objects of 3 MiB are together over the limit.
+    let executor = Arc::new(SizedOutputObjectExecutor::new(3 * 1024 * 1024));
+    let mut server =
+        TestServer::start(executor, MAX_MESSAGE_SIZE_BYTES, Some(traffic_controller)).await;
+
+    let status = method
+        .call(&mut server.client, 2, 1)
+        .await
+        .expect_err("the response is over the limit");
+    assert_rejected_by_the_handler(&status);
+    assert_eq!(
+        (
+            traffic_controller_metrics.tallies.get(),
+            traffic_controller_metrics
+                .tally_error_types
+                .with_label_values(&["InvalidArgument"])
+                .get()
+        ),
+        (3, 1),
+        "(tallies, InvalidArgument tallies)"
+    );
+}
+
+#[tokio::test]
+async fn each_item_of_an_oversized_execute_response_is_tallied() {
+    assert_each_item_of_an_oversized_response_is_tallied(Method::ExecuteTransactions).await;
+}
+
+#[tokio::test]
+async fn each_item_of_an_oversized_simulate_response_is_tallied() {
+    assert_each_item_of_an_oversized_response_is_tallied(Method::SimulateTransactions).await;
 }
