@@ -210,12 +210,24 @@ impl Default for FreqThresholdConfig {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct FreqThresholdInConfig {
+    #[serde(default, deserialize_with = "set_threshold")]
     client_threshold: Option<u64>,
+    #[serde(default, deserialize_with = "set_threshold")]
     proxied_client_threshold: Option<u64>,
-    #[serde(alias = "window-size-secs")]
+    #[serde(
+        default,
+        deserialize_with = "set_threshold",
+        alias = "window-size-secs"
+    )]
     burst_secs: Option<u64>,
     response_items_threshold: Option<u64>,
     rendered_fields_threshold: Option<u64>,
+}
+
+/// Reads a key that the config sets. A key that is not there is `None`, and a
+/// null value is an error.
+fn set_threshold<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(deserializer).map(Some)
 }
 
 impl FreqThresholdInConfig {

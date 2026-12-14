@@ -2305,8 +2305,39 @@ mod tests {
         }
     }
 
+    /// A key that the config sets to null is not a key that the config does
+    /// not set: it fails to load, so that a key at the wrong indentation does
+    /// not take a default silently.
+    #[test]
+    fn a_threshold_that_is_null_fails_to_load() {
+        for policy_key in ["spam-policy-type", "error-policy-type"] {
+            for key in [
+                "client-threshold",
+                "proxied-client-threshold",
+                "burst-secs",
+                "window-size-secs",
+            ] {
+                let section = format!("{{{policy_key}: {{freq-threshold: {{{key}: ~}}}}}}");
+                let error = serde_yaml::from_str::<NodeConfig>(&format!(
+                    "{TEMPLATE}\npolicy-config: {section}"
+                ))
+                .unwrap_err()
+                .to_string();
+                assert!(error.contains("expected u64"), "{section}: {error}");
+                let json = serde_json::to_string(
+                    &serde_yaml::from_str::<serde_json::Value>(&section).unwrap(),
+                )
+                .unwrap();
+                let error = serde_json::from_str::<PolicyConfig>(&json)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("expected u64"), "{json}: {error}");
+            }
+        }
+    }
+
     /// A config cannot write a `freq-threshold` policy as a bare name: the
-    /// policy needs a map, also an empty one. Develop refuses it the same way.
+    /// policy needs a map, also an empty one.
     #[test]
     fn a_freq_threshold_policy_as_a_bare_name_fails_to_load() {
         let error = serde_yaml::from_str::<NodeConfig>(&format!(
