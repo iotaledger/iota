@@ -143,8 +143,8 @@ where
 /// per-item errors are embedded in an otherwise successful response, and a
 /// batch would otherwise count as a single request no matter how many items it
 /// carries. Reporting each item of a batch makes it count as one request for
-/// the spam policy and, on a client error, feeds the error policy — so
-/// batching cannot dilute a client's request rate or hide its errors. A list
+/// the spam policy and, on a client error, feeds the error policy. So batching
+/// cannot dilute a client's request rate or hide its errors. A list
 /// read is not a batch: it counts one request for the call, and its items count
 /// as response items.
 ///
