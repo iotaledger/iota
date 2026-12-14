@@ -671,7 +671,7 @@ mod checked {
             let cap = &UpgradeCap::new(
                 UID::new(context.fresh_id()?),
                 ID::new(storage_id),
-                1,
+                OBJECT_START_VERSION.as_u64(),
                 UpgradePolicy::COMPATIBLE,
             );
             vec![Value::Object(context.make_object_value(
