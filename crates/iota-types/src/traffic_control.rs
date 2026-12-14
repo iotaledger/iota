@@ -420,14 +420,12 @@ pub enum DefaultAction {
 /// address, an unspecified address, or a loopback address while the forwarder
 /// does not connect over loopback, the client is that forwarder. So a
 /// forwarder that sends no usable header puts all its requests into the limits
-/// of one client, itself. The node never blocks a listed forwarder, and no
-/// spam or error policy counts it. The rules, the
-/// default action and the simulation gas limit still apply to it. The default
-/// action decides for it as for any client: `limit` serves it,
-/// `deny` refuses it unless an allow rule names the
-/// forwarder. A node does not start with a forwarder of prefix length 0, since
-/// every client could then name any user. Nor does it start with a forwarder whose host bits are
-/// set, such as `10.0.0.5/24`, since it could mean the network or the address, or
+/// of one client, itself. The policies, the blocklist, the rules, the default
+/// action and the simulation gas limit apply to it as to any client. The
+/// default action decides for it: `limit` serves it, `deny` refuses it unless
+/// an allow rule names the forwarder. A node does not start with a forwarder of prefix length 0,
+/// since every client could then name any user. Nor does it start with a forwarder whose host bits
+/// are set, such as `10.0.0.5/24`, since it could mean the network or the address, or
 /// with two forwarders that share an address.
 ///
 /// ```yaml
