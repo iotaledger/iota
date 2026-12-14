@@ -686,7 +686,7 @@ async fn test_timelocked_unstaking() -> Result<(), anyhow::Error> {
                 UID::new(ObjectId::random()),
                 iota_types::balance::Balance::new(principal),
                 expiration_timestamp_ms,
-                label.clone().map(|s| string::String::new(s.into_bytes())),
+                label.map(|s| string::String::new(s.into_bytes())),
             ))
             .unwrap(),
             &ProtocolConfig::get_for_min_version(),

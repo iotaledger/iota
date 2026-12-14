@@ -785,7 +785,7 @@ async fn create_cluster_with_timelocked_iota(
                 UID::new(ObjectId::random()),
                 iota_types::balance::Balance::new(principal),
                 expiration_timestamp_ms,
-                label.clone().map(|s| string::String::new(s.into_bytes())),
+                label.map(|s| string::String::new(s.into_bytes())),
             ))
             .unwrap(),
             &ProtocolConfig::get_for_min_version(),
