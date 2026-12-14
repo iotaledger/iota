@@ -201,10 +201,13 @@ impl TrafficController {
     ///
     /// If an access rule is neither an IP address nor a CIDR network, if it
     /// has host bits set or an IPv4 part with a leading zero, if
-    /// `access-rules.rules` holds the same network twice or a rule after a rule
-    /// that holds all of its addresses, if a forwarder is a network of prefix
-    /// length 0 or has host bits set, if a blocklist TTL exceeds the maximum,
-    /// if `ipv6-prefix-len` is out of range, if a
+    /// `access-rules.rules` holds the same network twice
+    /// or a rule after a rule that holds all of its addresses, if a forwarder is
+    /// a network of prefix length 0 or has host bits set, if two forwarders
+    /// share an address, if the header name of a forwarder is not a valid HTTP
+    /// header name, ends in `-bin`, or is `forwarded`, if `access-rules.max-hops`
+    /// is 0, if a blocklist TTL exceeds the maximum, if `ipv6-prefix-len` is
+    /// out of range, if a
     /// `freq-threshold` policy has a `burst-secs` of 0, or if a value of
     /// `simulation-gas-limit` is 0.
     pub fn init(policy_config: PolicyConfig, metrics: Arc<TrafficControllerMetrics>) -> Self {
