@@ -989,7 +989,7 @@ impl NodeConfig {
     /// Whether this node builds the RPC indexes: only a fullnode with the
     /// JSON-RPC or gRPC API enabled does.
     pub fn maintains_rpc_indexes(&self) -> bool {
-        self.consensus_config().is_none() && (self.enable_jsonrpc_api || self.enable_grpc_api)
+        self.serves_jsonrpc_api() || self.serves_grpc_api()
     }
 
     pub fn genesis(&self) -> Result<&genesis::Genesis> {
@@ -1024,6 +1024,18 @@ impl NodeConfig {
     /// config.
     pub fn is_validator(&self) -> bool {
         self.consensus_config.is_some()
+    }
+
+    /// Whether the node serves the JSON-RPC API: only a fullnode with
+    /// `enable-jsonrpc-api` set does.
+    pub fn serves_jsonrpc_api(&self) -> bool {
+        !self.is_validator() && self.enable_jsonrpc_api
+    }
+
+    /// Whether the node serves the gRPC API: only a fullnode with
+    /// `enable-grpc-api` set does.
+    pub fn serves_grpc_api(&self) -> bool {
+        !self.is_validator() && self.enable_grpc_api
     }
 
     /// Validate the node config. The checks reject a config a node could

@@ -26,6 +26,7 @@ pub use handle::IotaNodeHandle;
 use iota_common::{debug_fatal, fatal};
 use iota_config::{
     ConsensusConfig, NodeConfig, node::RunWithRange, node_config_metrics::NodeConfigMetrics,
+    object_storage_config::ObjectStoreConfig,
 };
 use iota_core::{
     authority::{
@@ -647,10 +648,10 @@ impl IotaNode {
         );
 
         let mut index_groups = BTreeSet::new();
-        if is_full_node && config.enable_jsonrpc_api {
+        if config.serves_jsonrpc_api() {
             index_groups.insert(IndexGroup::JsonRpc);
         }
-        if is_full_node && config.enable_grpc_api {
+        if config.serves_grpc_api() {
             index_groups.insert(IndexGroup::Grpc);
         }
         let rpc_indexes_store = if index_groups.is_empty() {
@@ -726,21 +727,27 @@ impl IotaNode {
         );
 
         info!("start snapshot upload");
-        // The state snapshot writer is the consumer of the epoch end database
-        // snapshot: the boundary hands each epoch to it on this channel. A
-        // depth of one is enough, because an epoch arriving while the writer
-        // is still busy is skipped rather than queued.
-        let (state_snapshot_requests, state_snapshot_receiver) = mpsc::channel(1);
-        let state_snapshot_handle = Self::start_state_snapshot(
-            &config,
-            &prometheus_registry,
-            checkpoint_store.clone(),
-            perpetual_tables_for_snapshots,
-            state_snapshot_receiver,
-        )?;
-        let epoch_end_db_snapshots = state_snapshot_handle
-            .is_some()
-            .then(|| EpochEndDbSnapshotHandle::new(state_snapshot_requests));
+        let (state_snapshot_handle, epoch_end_db_snapshots) =
+            match &config.state_snapshot_write_config.object_store_config {
+                Some(remote_store_config) => {
+                    // The state snapshot writer is the consumer of the epoch end
+                    // database snapshot: the boundary hands each epoch to it on
+                    // this channel. A depth of one is enough, because an epoch
+                    // arriving while the writer is still busy is skipped rather
+                    // than queued.
+                    let (requests, receiver) = mpsc::channel(1);
+                    let handle = Self::start_state_snapshot(
+                        &config,
+                        remote_store_config,
+                        &prometheus_registry,
+                        checkpoint_store.clone(),
+                        perpetual_tables_for_snapshots,
+                        receiver,
+                    )?;
+                    (Some(handle), Some(EpochEndDbSnapshotHandle::new(requests)))
+                }
+                None => (None, None),
+            };
 
         let checkpoint_progress_tracker = Arc::new(CheckpointProgressTracker::new());
 
@@ -822,13 +829,12 @@ impl IotaNode {
             None
         };
 
-        // Only the JSON-RPC and gRPC APIs read the store, and validators expose neither.
-        let kv_store =
-            if config.is_validator() || !(config.enable_jsonrpc_api || config.enable_grpc_api) {
-                None
-            } else {
-                Some(SharedKeyValueStore::new(&config, &prometheus_registry)?)
-            };
+        // Only the JSON-RPC and gRPC APIs read the store.
+        let kv_store = if config.serves_jsonrpc_api() || config.serves_grpc_api() {
+            Some(SharedKeyValueStore::new(&config, &prometheus_registry)?)
+        } else {
+            None
+        };
 
         // Run the JSON-RPC server (and its per-request handlers) on the serving
         // runtime. `iota_http::Builder::serve` spawns the accept loop via
@@ -838,7 +844,7 @@ impl IotaNode {
         } else {
             let json_rpc_store = kv_store
                 .as_ref()
-                .filter(|_| config.enable_jsonrpc_api)
+                .filter(|_| config.serves_jsonrpc_api())
                 .map(|kv_store| kv_store.json_rpc_store(&state));
             Some(
                 serving_rt_handle
@@ -900,38 +906,45 @@ impl IotaNode {
             .configured_max_protocol_version
             .set(config.supported_protocol_versions.unwrap().max.as_u64() as i64);
 
-        // Convert transaction orchestrator to executor trait object for gRPC server
-        // Note that the transaction_orchestrator (so as executor) will be None if it is
-        // a validator node or run_with_range is set
-        let executor: Option<Arc<dyn iota_types::transaction_executor::TransactionExecutor>> =
-            transaction_orchestrator
-                .clone()
-                .map(|o| o as Arc<dyn iota_types::transaction_executor::TransactionExecutor>);
+        let grpc_server_handle = if config.serves_grpc_api() {
+            // Convert transaction orchestrator to executor trait object for gRPC server
+            // Note that the transaction_orchestrator (so as executor) will be None if
+            // run_with_range is set
+            let executor: Option<Arc<dyn iota_types::transaction_executor::TransactionExecutor>> =
+                transaction_orchestrator
+                    .clone()
+                    .map(|o| o as Arc<dyn iota_types::transaction_executor::TransactionExecutor>);
 
-        // Run the gRPC read API server (and its per-request handlers) on the
-        // serving runtime, for the same reason as the JSON-RPC server above.
-        let grpc_server_handle = serving_rt_handle
-            .spawn({
-                let config = config.clone();
-                let state = state.clone();
-                let state_sync_store = state_sync_store.clone();
-                let prometheus_registry = prometheus_registry.clone();
-                let transaction_fallback = kv_store.and_then(|kv_store| kv_store.grpc_store());
-                async move {
-                    build_grpc_server(
-                        &config,
-                        state,
-                        state_sync_store,
-                        executor,
-                        &prometheus_registry,
-                        server_version,
-                        transaction_fallback,
-                    )
+            // Run the gRPC read API server (and its per-request handlers) on the
+            // serving runtime, for the same reason as the JSON-RPC server above.
+            Some(
+                serving_rt_handle
+                    .spawn({
+                        let config = config.clone();
+                        let state = state.clone();
+                        let state_sync_store = state_sync_store.clone();
+                        let prometheus_registry = prometheus_registry.clone();
+                        let transaction_fallback =
+                            kv_store.and_then(|kv_store| kv_store.grpc_store());
+                        async move {
+                            build_grpc_server(
+                                &config,
+                                state,
+                                state_sync_store,
+                                executor,
+                                &prometheus_registry,
+                                server_version,
+                                transaction_fallback,
+                            )
+                            .await
+                        }
+                    })
                     .await
-                }
-            })
-            .await
-            .expect("Failed to join gRPC server startup task")?;
+                    .expect("Failed to join gRPC server startup task")?,
+            )
+        } else {
+            None
+        };
 
         let validator_components = if state.is_committee_validator(&epoch_store) {
             let (components, _) = futures::join!(
@@ -1063,34 +1076,30 @@ impl IotaNode {
         self.close_epoch(&epoch_store).await
     }
 
-    /// Creates a StateSnapshotUploader and starts it if
-    /// `state-snapshot-write-config.object-store-config` is set. Snapshot
-    /// publication is a fullnode-only role.
+    /// Creates a StateSnapshotUploader that publishes to `remote_store_config`
+    /// and starts it. Snapshot publication is a fullnode-only role.
     fn start_state_snapshot(
         config: &NodeConfig,
+        remote_store_config: &ObjectStoreConfig,
         prometheus_registry: &Registry,
         checkpoint_store: Arc<CheckpointStore>,
         perpetual_tables: Arc<AuthorityPerpetualTables>,
         requests: mpsc::Receiver<EpochEndDbSnapshotRequest>,
-    ) -> Result<Option<tokio::sync::broadcast::Sender<()>>> {
-        if let Some(remote_store_config) = &config.state_snapshot_write_config.object_store_config {
-            debug_assert!(
-                !config.is_validator(),
-                "`NodeConfig::validate` rejects snapshot upload on a validator"
-            );
-            let snapshot_uploader = StateSnapshotUploader::new(
-                &config.snapshot_path(),
-                remote_store_config.clone(),
-                config.state_snapshot_write_config.concurrency,
-                60,
-                prometheus_registry,
-                checkpoint_store,
-                perpetual_tables,
-            )?;
-            Ok(Some(snapshot_uploader.start(requests)))
-        } else {
-            Ok(None)
-        }
+    ) -> Result<tokio::sync::broadcast::Sender<()>> {
+        debug_assert!(
+            !config.is_validator(),
+            "`NodeConfig::validate` rejects snapshot upload on a validator"
+        );
+        let snapshot_uploader = StateSnapshotUploader::new(
+            &config.snapshot_path(),
+            remote_store_config.clone(),
+            config.state_snapshot_write_config.concurrency,
+            60,
+            prometheus_registry,
+            checkpoint_store,
+            perpetual_tables,
+        )?;
+        Ok(snapshot_uploader.start(requests))
     }
 
     /// Whether state sync should fetch summaries to the end of the epoch of
@@ -2749,14 +2758,12 @@ impl SharedKeyValueStore {
 }
 
 /// Builds and starts the gRPC server for the IOTA node based on the node's
-/// configuration.
-///
-/// Returns `None` on a validator and when the gRPC API is disabled.
+/// configuration. Call it only for a node that serves the gRPC API.
 ///
 /// # Panics
 ///
-/// Panics if the gRPC API is enabled without a `grpc-api-config`.
-/// [`NodeConfig::validate`] rejects such a config at startup.
+/// Panics if `config` has no `grpc-api-config`. [`NodeConfig::validate`]
+/// rejects an enabled gRPC API without one at startup.
 async fn build_grpc_server(
     config: &NodeConfig,
     state: Arc<AuthorityState>,
@@ -2765,14 +2772,7 @@ async fn build_grpc_server(
     prometheus_registry: &Registry,
     server_version: ServerVersion,
     transaction_fallback: Option<Arc<dyn TransactionKeyValueStoreTrait + Send + Sync>>,
-) -> Result<Option<GrpcServerHandle>> {
-    // Validators do not expose gRPC APIs. This return must agree with the
-    // gRPC rule in `NodeConfig::validate`, which is what makes the `expect`
-    // below unreachable.
-    if config.is_validator() || !config.enable_grpc_api {
-        return Ok(None);
-    }
-
+) -> Result<GrpcServerHandle> {
     let grpc_config = config
         .grpc_api_config
         .as_ref()
@@ -2812,7 +2812,7 @@ async fn build_grpc_server(
     )
     .await?;
 
-    Ok(Some(handle))
+    Ok(handle)
 }
 
 /// Builds and starts the HTTP server for the IOTA node, exposing the JSON-RPC
@@ -2820,7 +2820,7 @@ async fn build_grpc_server(
 /// `/health` endpoint is served whether or not the JSON-RPC API is enabled.
 ///
 /// Must not be called for a validator, which exposes no JSON-RPC API.
-pub async fn build_http_server(
+async fn build_http_server(
     state: Arc<AuthorityState>,
     transaction_orchestrator: &Option<Arc<TransactionOrchestrator<NetworkAuthorityClient>>>,
     config: &NodeConfig,
