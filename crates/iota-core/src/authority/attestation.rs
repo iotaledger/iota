@@ -474,19 +474,26 @@ pub(super) fn attestation_record(
                 // Certified, so a node executing from the checkpoint charges
                 // nobody, as the validators did.
                 Some(AuthenticationFailureBlame::Undecided) => AttestationVerdict::Undecided,
-                // Certified, so a node executing from the checkpoint charges
-                // the gas owner for the re-run, as the validators did.
                 Some(AuthenticationFailureBlame::Account {
                     rerun_computation_units,
-                }) if protocol_config.charge_gas_owner_for_judge_rerun() => {
-                    AttestationVerdict::RerunPassed {
-                        units: rerun_computation_units,
+                }) => {
+                    if protocol_config.charge_gas_owner_for_judge_rerun() {
+                        // Certified, so a node executing from the checkpoint
+                        // charges the gas owner for the re-run, as the
+                        // validators did.
+                        AttestationVerdict::RerunPassed {
+                            units: rerun_computation_units,
+                        }
+                    } else {
+                        // The gas owner paid for execution's run alone, as a
+                        // node executing from the checkpoint charges it
+                        // without a record.
+                        AttestationVerdict::new(None, claimed_units, executed_units, tolerance)
                     }
                 }
-                Some(
-                    AuthenticationFailureBlame::Account { .. } | AuthenticationFailureBlame::Nobody,
-                )
-                | None => AttestationVerdict::new(None, claimed_units, executed_units, tolerance),
+                Some(AuthenticationFailureBlame::Nobody) | None => {
+                    AttestationVerdict::new(None, claimed_units, executed_units, tolerance)
+                }
             };
 
             Some(AttestationRecord::new(attestation, verdict))

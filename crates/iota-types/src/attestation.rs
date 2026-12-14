@@ -198,8 +198,9 @@ pub enum AttestationVerdict {
     Undecided,
     /// Authentication failed, and the judge's re-run at the recorded versions
     /// passed, so the account is accountable and the attestor is not. `units`
-    /// is the computation the re-run consumed, not rounded: the gas owner pays
-    /// it on top of execution's own run, and the sum is rounded once;
+    /// is the computation the re-run consumed, rounded down to whole gas units
+    /// but not to the rounding step: the gas owner pays it on top of
+    /// execution's own run, and the sum is rounded to the step once;
     /// certified, so that a node executing from a checkpoint charges it as
     /// well. Recorded under
     /// `charge_gas_owner_for_judge_rerun`; without it such a verdict is

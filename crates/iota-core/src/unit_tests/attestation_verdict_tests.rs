@@ -28,7 +28,7 @@ use iota_types::{
     attestation::{Attestation, AttestationRecord, AttestationVerdict},
     crypto::{AccountPrivateKey, get_key_pair},
     effects::TransactionEffectsAPI,
-    error::{IotaError, UserInputError},
+    error::{ExecutionError as IotaExecutionError, IotaError, UserInputError},
     execution::is_cancellation,
     iota_system_state::epoch_start_iota_system_state::EpochStartSystemStateTrait,
     object::Object,
@@ -160,7 +160,8 @@ fn assert_refuted(env: &AbstractAccountTestEnv, effects: &TransactionEffects) ->
 }
 
 /// Asserts that the transaction's record is `RerunPassed` and returns its units:
-/// the judge's re-run, not rounded and within `max_auth_gas`.
+/// the judge's re-run, not rounded to the rounding step and within
+/// `max_auth_gas`.
 fn assert_rerun_passed(env: &AbstractAccountTestEnv, effects: &TransactionEffects) -> u64 {
     let record = env
         .attestation_record(effects.transaction_digest())
@@ -212,6 +213,17 @@ async fn submit_attested_before_key_rotation(
     env: &mut AbstractAccountTestEnv,
     tx: TransactionEnvelope,
 ) -> TransactionEffects {
+    submit_attested_before_key_rotation_with_execution_error(env, tx)
+        .await
+        .0
+}
+
+/// Like [`submit_attested_before_key_rotation()`], but also returns the
+/// execution error, whose source the effects do not carry.
+async fn submit_attested_before_key_rotation_with_execution_error(
+    env: &mut AbstractAccountTestEnv,
+    tx: TransactionEnvelope,
+) -> (TransactionEffects, Option<IotaExecutionError>) {
     // Attest while authentication still passes, so the attestation is genuine
     // and records the account at the version it authenticated against.
     let attestation = env.attest(&tx);
@@ -224,7 +236,7 @@ async fn submit_attested_before_key_rotation(
         "the rotation must supersede the attested version"
     );
 
-    env.submit(tx, Some(attestation)).await
+    env.submit_with_execution_error(tx, Some(attestation)).await
 }
 
 /// An attestor that vouched for a transaction which authenticated at the time
@@ -369,7 +381,8 @@ async fn costly_rerun_of_a_cheap_authentication_failure_is_charged_to_the_gas_ow
 
 /// A budget that covers execution's run but not the judge's re-run on top runs
 /// out of gas and is charged in full. The record still certifies the re-run's
-/// units, so a node executing from the checkpoint charges the same.
+/// units, so a node executing from the checkpoint charges the same. The source
+/// of the error names the failed authentication and the re-run's units.
 #[tokio::test]
 async fn budget_below_both_runs_runs_out_of_gas() {
     // Without rounding and without a minimum budget, a budget can lie between
@@ -391,7 +404,8 @@ async fn budget_below_both_runs_runs_out_of_gas() {
     // Half the re-run above execution's run.
     let budget = execution_run + rerun_units / 2 * env.rgp();
     let tx = env.account_transaction_with_budget(budget);
-    let effects = submit_attested_before_key_rotation(&mut env, tx).await;
+    let (effects, error) =
+        submit_attested_before_key_rotation_with_execution_error(&mut env, tx).await;
 
     assert!(
         matches!(
@@ -405,7 +419,20 @@ async fn budget_below_both_runs_runs_out_of_gas() {
         effects.status()
     );
     assert_eq!(effects.gas_cost_summary().computation_cost, budget);
-    assert_rerun_passed(&env, &effects);
+    let rerun_units = assert_rerun_passed(&env, &effects);
+
+    let source = error
+        .expect("the transaction failed")
+        .source()
+        .as_ref()
+        .expect("running out of gas for the re-run has a source")
+        .to_string();
+    assert!(
+        source.contains(&format!(
+            "pays {rerun_units} computation units for the judge's re-run"
+        )) && source.contains("MoveAuthentication"),
+        "the source must name the failed authentication and the re-run's units, got {source:?}"
+    );
 }
 
 /// As above, with an authenticator that reads the transaction nonce: the

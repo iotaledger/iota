@@ -334,9 +334,10 @@ pub(crate) enum AuthenticationFailureBlame {
 
     /// The account is at fault. Authentication passes at the recorded versions,
     /// so the account authorized the transaction at the attested state.
-    /// `rerun_computation_units` is what the judge's re-run consumed, not
-    /// rounded, so that execution's computation with the re-run on top is
-    /// rounded once; only a re-run finds the account at fault.
+    /// `rerun_computation_units` is what the judge's re-run consumed, rounded
+    /// down to whole gas units but not to the rounding step, so that
+    /// execution's computation with the re-run on top is rounded to the step
+    /// once; only a re-run finds the account at fault.
     Account { rerun_computation_units: u64 },
 
     /// Nobody is charged or penalized. The failure is an invariant violation,

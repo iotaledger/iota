@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -90,11 +91,31 @@ pub struct ExecutionSandboxState {
     /// Status from executing this locally in `execute_transaction_to_effects`
     #[serde(skip)]
     pub local_exec_status: Option<Result<(), ExecutionError>>,
+    /// Whether executing this locally asked who pays for a failed Move
+    /// authentication, which the judge's verdict answers on chain and replay
+    /// guesses; see `gas_owner_pays`.
+    #[serde(skip)]
+    pub local_exec_guessed_gas_owner_pays: bool,
 }
 
 impl ExecutionSandboxState {
+    /// Fails with `EffectsForked` when the local effects differ from those on
+    /// chain, or with `TransactionNotSupported` when they differ after replay
+    /// guessed who pays for a failed Move authentication.
     pub fn check_effects(&self) -> Result<(), ReplayEngineError> {
         if self.transaction_info.effects != self.local_exec_effects {
+            // TODO(https://github.com/iotaledger/iota/issues/14066): remove this
+            // branch and `local_exec_guessed_gas_owner_pays` once
+            // `gas_owner_pays` reads the certified record.
+            if self.local_exec_guessed_gas_owner_pays {
+                return Err(ReplayEngineError::TransactionNotSupported {
+                    digest: self.transaction_info.tx_digest,
+                    reason: "the Move authentication failed, and who pays for it depends on the \
+                             judge's verdict certified in the checkpoint summary, which replay \
+                             does not read"
+                        .to_string(),
+                });
+            }
             error!("Replay tool forked {}", self.transaction_info.tx_digest);
             let diff = self.diff_effects();
             println!("{diff}");
@@ -789,6 +810,7 @@ impl LocalExec {
 
         let move_authenticators = tx_info.sender_signed_data.move_authenticators();
 
+        let guessed_gas_owner_pays = Cell::new(false);
         let (inner_store, gas_status, effects, _timings, result) = if move_authenticators.is_empty()
         {
             // Standard path: no MoveAuthenticator
@@ -902,7 +924,7 @@ impl LocalExec {
                     gas_status,
                     MoveAuthenticatorsForExecution::Resolved(move_authenticators),
                     CheckedInputObjects::new_for_replay(input_objects.clone()),
-                    gas_owner_pays(protocol_config),
+                    gas_owner_pays(protocol_config, &guessed_gas_owner_pays).as_deref(),
                     transaction_kind.clone(),
                     tx_info.sender,
                     *tx_digest,
@@ -937,6 +959,7 @@ impl LocalExec {
             local_exec_temporary_store: Some(inner_store),
             local_exec_effects: effects,
             local_exec_status: Some(result),
+            local_exec_guessed_gas_owner_pays: guessed_gas_owner_pays.get(),
         })
     }
 
@@ -1061,6 +1084,7 @@ impl LocalExec {
 
         let move_authenticators = sender_signed_data.move_authenticators();
 
+        let guessed_gas_owner_pays = Cell::new(false);
         let (_, _, effects, _timings, exec_res) = if move_authenticators.is_empty() {
             // Standard path: no MoveAuthenticator
             let mut input_objects = store.read_input_objects_for_transaction(
@@ -1237,7 +1261,7 @@ impl LocalExec {
                     gas_status,
                     MoveAuthenticatorsForExecution::Resolved(move_authenticators),
                     union_checked_input_objects,
-                    gas_owner_pays(&protocol_config),
+                    gas_owner_pays(&protocol_config, &guessed_gas_owner_pays).as_deref(),
                     kind,
                     signer,
                     *executable.digest(),
@@ -1257,6 +1281,7 @@ impl LocalExec {
             local_exec_temporary_store: None, // We dont capture it for cert exec run
             local_exec_effects: effects,
             local_exec_status: Some(exec_res),
+            local_exec_guessed_gas_owner_pays: guessed_gas_owner_pays.get(),
         })
     }
 
@@ -2279,16 +2304,23 @@ fn load_authenticator_function_ref(
 /// owner paid unless the judge found the attestor at fault or could not
 /// decide, and under `charge_gas_owner_for_judge_rerun` also paid for the
 /// judge's re-run when it passed. Replay assumes it paid, for no re-run, so
-/// only those three cases replay wrongly.
-fn gas_owner_pays(protocol_config: &ProtocolConfig) -> Option<&'static GasOwnerPays<'static>> {
-    fn always_pays(_: &ExecutionErrorKind) -> Option<u64> {
-        Some(0)
-    }
-
-    // TODO: read the certified record from the checkpoint summary.
+/// only those three cases replay wrongly. Being asked sets `guessed`, so that
+/// [`ExecutionSandboxState::check_effects`] does not report such a case as a
+/// fork.
+fn gas_owner_pays<'a>(
+    protocol_config: &ProtocolConfig,
+    guessed: &'a Cell<bool>,
+) -> Option<Box<GasOwnerPays<'a>>> {
+    // TODO(https://github.com/iotaledger/iota/issues/14066): read the certified
+    // record from the checkpoint summary.
     protocol_config
         .enable_validator_attestation()
-        .then_some(&always_pays)
+        .then(|| -> Box<GasOwnerPays<'a>> {
+            Box::new(move |_: &ExecutionErrorKind| {
+                guessed.set(true);
+                Some(0)
+            })
+        })
 }
 
 // <---------------------  Implement necessary traits for LocalExec to work with
@@ -2588,7 +2620,38 @@ fn parse_denied_error_string(error: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_denied_error_string;
+    use std::cell::Cell;
+
+    use iota_protocol_config::ProtocolConfig;
+    use iota_types::error::ExecutionErrorKind;
+
+    use super::{gas_owner_pays, parse_denied_error_string};
+
+    /// With validator attestation, replay's answer to who pays for a failed
+    /// Move authentication is a guess, and asking marks it as one.
+    #[test]
+    fn asking_who_pays_under_attestation_marks_the_guess() {
+        let config = ProtocolConfig::get_for_max_version_UNSAFE();
+        assert!(config.enable_validator_attestation());
+        let guessed = Cell::new(false);
+        let pays = gas_owner_pays(&config, &guessed).expect("attestation is on");
+        assert!(!guessed.get(), "only asking marks the guess");
+
+        assert_eq!(pays(&ExecutionErrorKind::InsufficientGas), Some(0));
+        assert!(guessed.get());
+    }
+
+    /// Without validator attestation, the engine decides who pays and replay
+    /// guesses nothing.
+    #[test]
+    fn without_attestation_replay_does_not_answer_who_pays() {
+        let mut config = ProtocolConfig::get_for_max_version_UNSAFE();
+        config.set_enable_validator_attestation_for_testing(false);
+        let guessed = Cell::new(false);
+        assert!(gas_owner_pays(&config, &guessed).is_none());
+        assert!(!guessed.get());
+    }
+
     #[test]
     fn test_regex_regulated_coin_errors() {
         let test_bank = vec![

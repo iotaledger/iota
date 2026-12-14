@@ -569,10 +569,17 @@ mod checked {
                 // The gas owner pays, as for any failed transaction, and for the
                 // judge's re-run on top, outside `max_auth_gas`. A budget that
                 // does not cover the re-run runs out of gas.
-                Err(gas_charger
-                    .charge_computation_units(rerun_computation_units)
-                    .err()
-                    .unwrap_or(error))
+                let error = if rerun_computation_units > 0 {
+                    name_judge_rerun(error, rerun_computation_units)
+                } else {
+                    error
+                };
+                Err(
+                    match gas_charger.charge_computation_units(rerun_computation_units) {
+                        Ok(()) => error,
+                        Err(out_of_gas) => name_authentication_error(out_of_gas, &error),
+                    },
+                )
             }
             // The gas owner pays, as for any failed transaction.
             result => result,
@@ -819,6 +826,21 @@ mod checked {
             Some(command) => out_of_max_auth_gas.with_command_index(command),
             None => out_of_max_auth_gas,
         }
+    }
+
+    /// Says in the source of the failed authentication's `error` that the gas
+    /// owner pays `rerun_computation_units` for the judge's re-run on top. The
+    /// status is that of `error`.
+    fn name_judge_rerun(error: ExecutionError, rerun_computation_units: u64) -> ExecutionError {
+        let message = format!(
+            "the gas owner pays {rerun_computation_units} computation units for the judge's \
+             re-run of the failed authentication"
+        );
+        let message = match error.source() {
+            Some(source) => format!("{source}; {message}"),
+            None => message,
+        };
+        with_status_of(&error, message)
     }
 
     /// Whether the gas owner pays for a failed authentication: `None` when it
@@ -1382,7 +1404,14 @@ mod checked {
         // We must charge object read here during transaction execution, because if this
         // fails we must still ensure an effect is committed and all objects
         // versions incremented
-        let result = gas_charger.charge_input_objects(temporary_store);
+        let result = gas_charger
+            .charge_input_objects(temporary_store)
+            .map_err(|error| match &pre_execution_result_opt {
+                Some(Err(authentication_error)) => {
+                    name_authentication_error(error, authentication_error)
+                }
+                _ => error,
+            });
         let result: ResultWithTimings<Mode::ExecutionResults, ExecutionError> =
             result.map_err(|e| (e, vec![])).and_then(
                 |()| -> ResultWithTimings<Mode::ExecutionResults, ExecutionError> {
@@ -1470,6 +1499,37 @@ mod checked {
         }
 
         (cost_summary, result, timings)
+    }
+
+    /// Says in the source of `out_of_gas`, a gas charge that ran out after the
+    /// Move authentication failed with `authentication_error` and that
+    /// replaces it in the effects, how the authentication failed. When the
+    /// two have the same status, the gas had already run out and the source
+    /// of `authentication_error` says why. The status is that of
+    /// `out_of_gas`.
+    fn name_authentication_error(
+        out_of_gas: ExecutionError,
+        authentication_error: &ExecutionError,
+    ) -> ExecutionError {
+        if out_of_gas.to_execution_status() != authentication_error.to_execution_status() {
+            return with_status_of(
+                &out_of_gas,
+                format!("the Move authentication failed first: {authentication_error}"),
+            );
+        }
+        match authentication_error.source() {
+            Some(source) => with_status_of(&out_of_gas, source.to_string()),
+            None => out_of_gas,
+        }
+    }
+
+    /// An error with the status of `error` and `source` as its source.
+    fn with_status_of(error: &ExecutionError, source: String) -> ExecutionError {
+        let replaced = ExecutionError::new_with_source(error.kind().clone(), source);
+        match error.command() {
+            Some(command) => replaced.with_command_index(command),
+            None => replaced,
+        }
     }
 
     /// When enabled by the protocol config, report a failure of the Move
