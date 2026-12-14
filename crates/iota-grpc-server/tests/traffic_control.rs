@@ -1663,8 +1663,9 @@ async fn a_read_over_a_limit_is_served_under_dry_run() {
 /// A read that a listed forwarder sends for a user charges the user, and the
 /// breach blocks the user. The other users of the forwarder keep their own
 /// cells. A read of the forwarder with no header takes the forwarder as the
-/// client, and the node never charges a listed forwarder, so it is served and
-/// charged to nobody.
+/// client, and it is charged to the forwarder as to any client: its breach
+/// blocks the forwarder, and the block refuses the reads that take the
+/// forwarder as the client, not the reads that name a user.
 #[tokio::test]
 async fn the_charges_of_a_read_that_a_forwarder_names_a_user_for_land_on_the_user() {
     for limit in Limit::ALL {
@@ -1721,26 +1722,43 @@ async fn the_charges_of_a_read_that_a_forwarder_names_a_user_for_land_on_the_use
         assert_eq!(
             blocked_reasons(&traffic_controller).len(),
             1,
-            "{context}: the other users have their own cells"
+            "{context}: the other users, and the first read of the forwarder, fit their own cells"
         );
-        // Reads with no header take the forwarder as the client, which no read
-        // charges, whatever their number. The same reads of a user would breach.
-        for _ in 0..3 {
-            drain(
-                client
-                    .get_objects(read_for(None))
-                    .await
-                    .unwrap_or_else(|status| panic!("{context}: the forwarder is served: {status}"))
-                    .into_inner(),
-            )
-            .await
-            .expect(&context);
-        }
+        // The second read of the forwarder with no header is served, and its
+        // charge breaches the limit of the forwarder.
+        drain(
+            client
+                .get_objects(read_for(None))
+                .await
+                .unwrap_or_else(|status| panic!("{context}: the forwarder is served: {status}"))
+                .into_inner(),
+        )
+        .await
+        .expect(&context);
         assert_eq!(
-            blocked_reasons(&traffic_controller).len(),
-            1,
-            "{context}: a read of the forwarder with no header is not charged"
+            blocked_reasons(&traffic_controller),
+            [
+                ("127.0.0.1".to_string(), limit.block_reason()),
+                ("198.51.100.7".to_string(), limit.block_reason())
+            ],
+            "{context}: a read of the forwarder with no header is charged to the forwarder"
         );
+        assert_client_blocked(1, || {
+            let mut client = client.clone();
+            async move { client.get_objects(read_for(None)).await }
+        })
+        .await;
+        drain(
+            client
+                .get_objects(read_for(Some("198.51.100.8")))
+                .await
+                .unwrap_or_else(|status| {
+                    panic!("{context}: a user that the blocked forwarder names is served: {status}")
+                })
+                .into_inner(),
+        )
+        .await
+        .expect(&context);
     }
 }
 
