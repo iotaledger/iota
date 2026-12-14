@@ -1936,9 +1936,8 @@ mod tests {
         }
     }
 
-    /// The decision of the two lists of an earlier form: of the allow rules
-    /// and the deny rules that match the client, the rule with the longest
-    /// prefix decides.
+    /// The longest-prefix decision: of the allow rules and the deny rules
+    /// that match the client, the rule with the longest prefix decides.
     fn longest_prefix_decision(
         rules: &RuleSet,
         client: &Option<IpAddr>,
@@ -2008,9 +2007,8 @@ mod tests {
     }
 
     /// For every list that the check accepts, the first matching rule decides
-    /// as the rule with the longest prefix decided in the earlier form with
-    /// two lists. So the order never changes a decision, and the node can
-    /// place a new rule itself.
+    /// as the matching rule with the longest prefix does. So the order never
+    /// changes a decision, and the node can place a new rule itself.
     #[test]
     fn a_list_that_loads_decides_as_the_longest_prefix_did() {
         use AccessRuleAction::{Allow, Deny};

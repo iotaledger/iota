@@ -541,7 +541,7 @@ mod tests {
         }
     }
 
-    /// The two lists of an earlier form are a key that the node does not know.
+    /// The keys `allow` and `deny` of `access-rules` are keys that the node does not know.
     #[test]
     fn the_two_lists_of_an_earlier_form_fail_to_load() {
         for key in ["allow", "deny"] {
