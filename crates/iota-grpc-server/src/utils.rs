@@ -135,7 +135,7 @@ pub(crate) fn mask_names_field(mask: &iota_grpc_types::field::FieldMaskTree, fie
     mask.explicit_children().any(|name| name == field)
 }
 
-/// Traffic-control cost of one returned item under `mask`: a base of 1 plus the
+/// Traffic-control cost of one returned item under `mask`: the sum of the
 /// weight of each `(field, weight)` in `heavy_fields` that `mask` names
 /// explicitly.
 ///
@@ -177,8 +177,9 @@ pub(crate) fn object_rendered_field_weight(read_mask: Option<&prost_types::Field
 
 /// Per-item rendered-field weight of a transaction read under `read_mask`: a
 /// weight when the mask names the per-event `json_contents`, which the server
-/// renders by resolving each event's Move type layout. A read that does not
-/// name it renders nothing extra and weighs 0.
+/// renders by resolving each event's Move type layout, and the weight of the
+/// `json` and `display` that it names on the input and the output objects. A
+/// read that names none renders nothing extra and weighs 0.
 pub(crate) fn transaction_rendered_field_weight(
     read_mask: Option<&prost_types::FieldMask>,
 ) -> usize {
@@ -186,6 +187,7 @@ pub(crate) fn transaction_rendered_field_weight(
         field::{FieldMaskTree, SERVER_RENDERED_FIELD_NAMES},
         v1::{
             event::Event,
+            object::Object,
             transaction::{ExecutedTransaction, TransactionEvents},
         },
     };
@@ -197,7 +199,23 @@ pub(crate) fn transaction_rendered_field_weight(
             .subtree(ExecutedTransaction::EVENTS_FIELD.name)
             .and_then(|events| events.subtree(TransactionEvents::EVENTS_FIELD.name))
             .is_some_and(|event| mask_names_field(&event, Event::JSON_CONTENTS_FIELD.name));
-        usize::from(renders_json_contents)
+        let objects: usize = [
+            ExecutedTransaction::INPUT_OBJECTS_FIELD.name,
+            ExecutedTransaction::OUTPUT_OBJECTS_FIELD.name,
+        ]
+        .into_iter()
+        .filter_map(|field| tree.subtree(field))
+        .map(|objects| {
+            read_mask_rendered_field_weight(
+                &objects,
+                &[
+                    (Object::JSON_FIELD.name, 1),
+                    (Object::DISPLAY_FIELD.name, 2),
+                ],
+            )
+        })
+        .sum();
+        usize::from(renders_json_contents) + objects
     })
 }
 
@@ -364,6 +382,41 @@ mod tests {
                 "events.events.json_contents"
             ]))),
             1
+        );
+    }
+
+    #[test]
+    fn transaction_rendered_field_weight_counts_the_json_and_display_of_objects() {
+        let weight = |paths: &[&str]| {
+            transaction_rendered_field_weight(Some(&FieldMask::from_paths(paths.iter().copied())))
+        };
+        // `json` adds 1 and `display` adds 2, for the input and the output
+        // objects alike.
+        assert_eq!(weight(&["input_objects.json"]), 1);
+        assert_eq!(weight(&["output_objects.json"]), 1);
+        assert_eq!(weight(&["input_objects.display"]), 2);
+        assert_eq!(weight(&["output_objects.display"]), 2);
+        assert_eq!(
+            weight(&[
+                "input_objects.json",
+                "input_objects.display",
+                "output_objects.json",
+                "output_objects.display",
+            ]),
+            1 + 2 + 1 + 2
+        );
+        // A bare parent, a plain object field and a `*` wildcard pull in none.
+        assert_eq!(weight(&["input_objects", "output_objects"]), 0);
+        assert_eq!(
+            weight(&["input_objects.bcs", "output_objects.reference"]),
+            0
+        );
+        assert_eq!(weight(&["*"]), 0);
+        // They add together with the `json_contents` of the events, also
+        // alongside a wildcard.
+        assert_eq!(
+            weight(&["*", "events.events.json_contents", "output_objects.display"]),
+            1 + 2
         );
     }
 
