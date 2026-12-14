@@ -893,7 +893,8 @@ async fn require_success(response: reqwest::Response) -> Result<reqwest::Respons
         StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
     ) {
         bail!(
-            "the node answered {status}; a node of a version without this admin route answers so"
+            "the node answered {status}; a node of a version without this admin route answers \
+             so, or `--admin-url` is not the admin API of a node"
         );
     }
     bail!("the node answered {status}: {}", body.trim_end())
@@ -1585,7 +1586,9 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            missing.to_string().contains("without this admin route"),
+            missing
+                .to_string()
+                .ends_with("answers so, or `--admin-url` is not the admin API of a node"),
             "{missing}"
         );
         let text = AdminClient::new(&node.url)
