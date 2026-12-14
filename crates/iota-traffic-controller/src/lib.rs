@@ -1339,7 +1339,7 @@ mod tests {
         let checked_client = controller
             .check(&Some(CLIENT), &None)
             .expect("an allow rule serves the client");
-        assert!(checked_client.is_allowed());
+        assert!(checked_client.allowed);
         for _ in 0..3 {
             assert!(matches!(checked_client.reserve_simulation_gas(), Ok(None)));
         }
@@ -1353,7 +1353,7 @@ mod tests {
         let checked_client = controller
             .check(&Some(CLIENT), &None)
             .expect("the traffic controller serves the client");
-        assert!(!checked_client.is_allowed());
+        assert!(!checked_client.allowed);
         let _held = checked_client
             .reserve_simulation_gas()
             .unwrap()
