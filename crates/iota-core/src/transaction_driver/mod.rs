@@ -231,9 +231,12 @@ where
                         }
                         let overload = e.is_overload_dominated();
                         // A timeout returns this error, so an earlier error
-                        // that names a cause is not replaced by an overload
-                        // refusal, which names none.
+                        // that names a cause is not replaced by an attempt
+                        // with some overload refusals, which name none. An
+                        // overload-dominated attempt still replaces it, so the
+                        // client gets the validators' retry hint.
                         if !e.has_overloaded_validators()
+                            || overload
                             || latest_retriable_error
                                 .as_ref()
                                 .is_none_or(TransactionDriverError::has_overloaded_validators)
