@@ -784,9 +784,9 @@ mod traffic_tally_tests {
     }
 
     /// The handlers that `handle_with_decoration!` wraps see the client that
-    /// the traffic controller resolved for the request, the user that a
-    /// forwarder names, and not the address of the connection. Without traffic
-    /// control, the request has no resolved client.
+    /// the traffic controller resolved for the request, and not the address of
+    /// the connection: the user that a forwarder names, or the forwarder when
+    /// the request names no user.
     #[tokio::test]
     async fn a_decorated_handler_sees_the_client_that_the_traffic_controller_resolved() {
         let forwarder = test_request_client();
