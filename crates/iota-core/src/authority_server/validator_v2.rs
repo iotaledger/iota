@@ -645,8 +645,9 @@ impl ValidatorService {
         // the validation-only function runs. While the dependency is not
         // found, only its checks before the Move authenticators run: the
         // transaction is rejected whatever the authenticators answer. The
-        // attestation takes the soft locks itself before its dry run, once
-        // the transaction's signers have authorized it.
+        // attestation checks the versions of the owned inputs before it runs
+        // any Move authenticator. It takes the soft locks itself before its dry
+        // run, once the transaction's signers have authorized it.
         // A claim also soft-locks the address it claims, so this validator
         // does not forward two claims of one address at once.
         let claim_lock = crate::post_consensus_validation::claimed_address_lock(
@@ -750,7 +751,21 @@ impl ValidatorService {
                     (Some(data), objs, verified_tx, Some(permit))
                 }
                 Err(e) => {
+                    // The version check before the dry run also refuses a
+                    // transaction that executed while it waited for its dry
+                    // run, as one submitted through another validator can:
+                    // it used its own owned inputs. Such a submission gets
+                    // the effects, as at the start of this function.
+                    if let Some(effects) = state
+                        .get_transaction_cache_reader()
+                        .try_get_executed_effects(&tx_digest)
+                        .ok()
+                        .flatten()
+                    {
+                        return (build_executed(effects), Weight::one());
+                    }
                     let weight = weigh_validation_rejection(&e);
+
                     return (TxStatusUpdate::Rejected { error: e }, weight);
                 }
             }
@@ -795,6 +810,9 @@ impl ValidatorService {
         // attestation's dry run ran.
         let after_dry_run = attestation_data.is_some();
 
+        // With attestation, the versions of the owned inputs were checked
+        // before the Move authenticators and the dry run too, but a
+        // transaction that executed since may have used one.
         if let Err(e) = state
             .get_cache_writer()
             .validate_owned_object_versions(&owned_objects)
