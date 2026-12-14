@@ -622,7 +622,10 @@ fn write_saved_config(
             let old_metadata = mode_and_owner(path)?;
             let seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let backup = backup(path, &change.old_config, seconds)?;
-            replace_file_atomically(path, &change.new_config, path)?;
+            if let Err(error) = replace_file_atomically(path, &change.new_config, path) {
+                let _ = std::fs::remove_file(&backup);
+                return Err(error);
+            }
             writeln!(
                 out,
                 "Wrote {name}, and kept the old file at {}. The node reads it at its next start.",
@@ -2956,6 +2959,34 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             FULLNODE_CONFIG_TEMPLATE
         );
+        assert_eq!(find_backups(dir.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_failed_write_over_the_config_leaves_no_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        // The backup of a directory works, and moving a file over a directory
+        // that holds a file does not.
+        let path = dir.path().join("fullnode.yaml");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("file"), "x").unwrap();
+        let change = PolicyConfigChange {
+            old_config: "old".to_string(),
+            new_config: "new".to_string(),
+            old_policy_config: String::new(),
+            new_policy_config: String::new(),
+        };
+        let mut out = Vec::new();
+
+        let error = write_saved_config(&path, None, &change, &mut out).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("cannot write {}", path.display())),
+            "{error:#}"
+        );
+        assert!(out.is_empty());
         assert_eq!(find_backups(dir.path()), Vec::<PathBuf>::new());
     }
 
