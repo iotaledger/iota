@@ -8,10 +8,13 @@ mod common;
 use std::{collections::HashMap, sync::Arc};
 
 use common::{
-    CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES, MockGrpcStateReader, OPERATOR_MAX_MESSAGE_SIZE_BYTES,
-    connect_state_client, connect_state_client_without_decoding_limit, start_test_server,
+    CLIENT_MAX_MESSAGE_SIZE_BYTES_UP_TO_128_MIB, CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES,
+    MockGrpcStateReader, OPERATOR_MAX_MESSAGE_SIZE_BYTES,
+    OPERATOR_MAX_MESSAGE_SIZE_BYTES_BELOW_FLOOR, connect_state_client,
+    connect_state_client_without_decoding_limit, start_test_server,
 };
-use iota_grpc_server::GrpcServerHandle;
+use iota_config::node::GrpcApiConfig;
+use iota_grpc_server::{GrpcServerHandle, constants::MIN_MESSAGE_SIZE_BYTES};
 use iota_grpc_types::v1::state_service::{
     ListSmartAccountsByKeyRequest, ListSmartAccountsByKeyResponse,
     state_service_client::StateServiceClient,
@@ -223,7 +226,7 @@ fn fixed_ed25519_key_bytes() -> Vec<u8> {
 /// accounts with fixed ids, each followed by `padding` zero bytes.
 fn padded_accounts_mock(key_bytes: &[u8], count: u8, padding: usize) -> MockGrpcStateReader {
     let key = PublicKey::new(SignatureScheme::Ed25519, key_bytes.to_vec()).unwrap();
-    let accounts: Vec<ObjectId> = (1..=count).map(|i| ObjectId::new([i; 32])).collect();
+    let accounts = common::fixed_object_ids(count);
     MockGrpcStateReader {
         objects: accounts
             .iter()
@@ -275,7 +278,6 @@ async fn list_smart_accounts_by_key_page_cut_by_message_size_fits_the_operator_v
         common::list_page_when_full_page_exceeds_operator_value(
             padded_accounts_mock(&key_bytes, 60, 200_000),
             42,
-            |page: &ListSmartAccountsByKeyResponse| page.smart_accounts.len(),
             async |server: &GrpcServerHandle, page_size| {
                 list(
                     &mut connect_state_client_without_decoding_limit(server).await,
@@ -288,4 +290,59 @@ async fn list_smart_accounts_by_key_page_cut_by_message_size_fits_the_operator_v
 
     assert!(page.next_page_token.is_some());
     common::assert_messages_sized_by_operator_value(&[page], operator_max_message_size_bytes);
+}
+
+/// Lists every page of the accounts in `padded_accounts_mock(key, 60,
+/// 200_000)`, asking for `client_max_message_size_bytes`, from a server set up
+/// by `config_customizer`.
+async fn list_every_page_of_padded_accounts(
+    config_customizer: impl FnOnce(&mut GrpcApiConfig),
+    client_max_message_size_bytes: u32,
+) -> Vec<ListSmartAccountsByKeyResponse> {
+    let key_bytes = fixed_ed25519_key_bytes();
+    let mock = padded_accounts_mock(&key_bytes, 60, 200_000);
+    let (handle, _reader) = start_test_server(Arc::new(mock), config_customizer).await;
+    let mut client = connect_state_client_without_decoding_limit(&handle).await;
+    let request = request(&key_bytes)
+        .with_page_size(1000)
+        .with_max_message_size_bytes(client_max_message_size_bytes);
+    common::list_every_page(&mut client, 62, async |client, page_token| {
+        let mut request = request.clone();
+        request.page_token = page_token;
+        list(client, request).await
+    })
+    .await
+}
+
+/// A client value below the operator value sizes the pages, and the pages
+/// list every account once.
+#[tokio::test]
+async fn list_smart_accounts_by_key_pages_sized_by_the_client_value_list_every_account_once() {
+    let client_max_message_size_bytes = u32::try_from(MIN_MESSAGE_SIZE_BYTES).unwrap();
+
+    let pages = list_every_page_of_padded_accounts(|_| {}, client_max_message_size_bytes).await;
+
+    common::assert_pages_list_each_item_once_within(
+        &pages,
+        &common::fixed_object_ids(60),
+        client_max_message_size_bytes,
+    );
+}
+
+/// An operator value below the floor gives a client that asks for more pages
+/// sized by the floor, and the pages list every account once.
+#[tokio::test]
+async fn list_smart_accounts_by_key_pages_sized_by_the_operator_value_floor_list_every_account_once()
+ {
+    let pages = list_every_page_of_padded_accounts(
+        |config| config.max_message_size_bytes = OPERATOR_MAX_MESSAGE_SIZE_BYTES_BELOW_FLOOR,
+        CLIENT_MAX_MESSAGE_SIZE_BYTES_UP_TO_128_MIB,
+    )
+    .await;
+
+    common::assert_pages_list_each_item_once_within(
+        &pages,
+        &common::fixed_object_ids(60),
+        common::operator_value_floor(),
+    );
 }

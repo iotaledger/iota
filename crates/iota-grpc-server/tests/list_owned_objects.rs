@@ -12,11 +12,17 @@ mod common;
 use std::{collections::HashMap, sync::Arc};
 
 use common::{
-    CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES, MockGrpcStateReader, OPERATOR_MAX_MESSAGE_SIZE_BYTES,
-    connect_state_client, connect_state_client_without_decoding_limit, owner_proto,
+    CLIENT_MAX_MESSAGE_SIZE_BYTES_UP_TO_128_MIB, CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES,
+    MockGrpcStateReader, OPERATOR_MAX_MESSAGE_SIZE_BYTES,
+    OPERATOR_MAX_MESSAGE_SIZE_BYTES_BELOW_FLOOR, connect_state_client,
+    connect_state_client_without_decoding_limit, make_large_gas_coin, owner_proto,
     start_test_server,
 };
-use iota_grpc_server::{GrpcServerHandle, constants::MAX_ROWS_READ_PER_PAGE};
+use iota_config::node::GrpcApiConfig;
+use iota_grpc_server::{
+    GrpcServerHandle,
+    constants::{MAX_ROWS_READ_PER_PAGE, MIN_MESSAGE_SIZE_BYTES},
+};
 use iota_grpc_types::{
     field::FieldMaskUtil,
     v1::state_service::{
@@ -46,29 +52,6 @@ fn make_gas_coin(owner: Address, object_id: ObjectId, balance: u64) -> Object {
         OBJECT_START_VERSION,
         contents,
         256,
-    )
-    .unwrap();
-    Object::new_move(
-        move_struct,
-        Owner::Address(owner),
-        TransactionDigest::GENESIS_MARKER,
-    )
-}
-
-/// Create a large gas-coin `Object` with `padding` extra bytes in BCS.
-fn make_large_gas_coin(
-    owner: Address,
-    object_id: ObjectId,
-    balance: u64,
-    padding: usize,
-) -> Object {
-    let mut contents = GasCoin::new(object_id, balance).to_bcs_bytes();
-    contents.extend(vec![0u8; padding]);
-    let move_struct = MoveStruct::new_from_execution_with_limit(
-        StructTag::new_gas_coin(),
-        OBJECT_START_VERSION,
-        contents,
-        u64::try_from(padding).unwrap() + 1024,
     )
     .unwrap();
     Object::new_move(
@@ -110,8 +93,7 @@ fn large_gas_coins_mock(owner: Address, count: u8, padding: usize) -> MockGrpcSt
     let coin_type: MoveObjectType = StructTag::new_gas_coin().into();
     let mut objects = HashMap::new();
     let mut owned_objects = Vec::new();
-    for i in 1..=count {
-        let id = ObjectId::new([i; 32]);
+    for (i, id) in (1..=count).zip(common::fixed_object_ids(count)) {
         let balance = 1000 - u64::from(i);
         objects.insert(id, make_large_gas_coin(owner, id, balance, padding));
         owned_objects.push(make_owned_entry(
@@ -147,35 +129,15 @@ async fn paginate_all(
     base_request: ListOwnedObjectsRequest,
     expected_count: usize,
 ) -> Vec<ListOwnedObjectsResponse> {
-    let mut responses = Vec::new();
-    let mut page_token = None;
-
-    for _ in 0..expected_count + 2 {
+    common::list_every_page(client, expected_count + 2, async |client, page_token| {
         let mut request = base_request.clone();
-        if let Some(token) = page_token.take() {
-            request = request.with_page_token(token);
-        }
-        let resp = client
+        request.page_token = page_token;
+        client
             .list_owned_objects(request)
             .await
-            .unwrap()
-            .into_inner();
-
-        let has_next = resp.next_page_token.is_some();
-        if let Some(ref t) = resp.next_page_token {
-            page_token = Some(t.clone());
-        }
-        responses.push(resp);
-
-        if !has_next {
-            return responses;
-        }
-    }
-
-    panic!(
-        "cursor did not advance: exceeded {} pages for {expected_count} items",
-        expected_count + 2
-    );
+            .map(tonic::Response::into_inner)
+    })
+    .await
 }
 
 /// Set up a mock with `count` gas-coin objects for a single owner.
@@ -579,7 +541,6 @@ async fn page_cut_by_message_size_fits_the_operator_value() {
         common::list_page_when_full_page_exceeds_operator_value(
             large_gas_coins_mock(owner, 60, 200_000),
             42,
-            |page: &ListOwnedObjectsResponse| page.objects.len(),
             async |server: &GrpcServerHandle, page_size| {
                 connect_state_client_without_decoding_limit(server)
                     .await
@@ -592,6 +553,57 @@ async fn page_cut_by_message_size_fits_the_operator_value() {
 
     assert!(page.next_page_token.is_some());
     common::assert_messages_sized_by_operator_value(&[page], operator_max_message_size_bytes);
+}
+
+/// Lists every page of the objects in `large_gas_coins_mock(owner, 60,
+/// 200_000)`, asking for `client_max_message_size_bytes`, from a server set up
+/// by `config_customizer`.
+async fn list_every_page_of_large_coins(
+    config_customizer: impl FnOnce(&mut GrpcApiConfig),
+    client_max_message_size_bytes: u32,
+) -> Vec<ListOwnedObjectsResponse> {
+    let owner = Address::new([0xAA; 32]);
+    let mock = large_gas_coins_mock(owner, 60, 200_000);
+    let (handle, _reader) = start_test_server(Arc::new(mock), config_customizer).await;
+    let mut client = connect_state_client_without_decoding_limit(&handle).await;
+    let request = ListOwnedObjectsRequest::default()
+        .with_owner(owner_proto(owner))
+        .with_page_size(1000)
+        .with_max_message_size_bytes(client_max_message_size_bytes)
+        .with_read_mask(FieldMask::from_str("reference,bcs"));
+    paginate_all(&mut client, request, 60).await
+}
+
+/// A client value below the operator value sizes the pages, and the pages
+/// list every object once.
+#[tokio::test]
+async fn pages_sized_by_the_client_value_list_every_object_once() {
+    let client_max_message_size_bytes = u32::try_from(MIN_MESSAGE_SIZE_BYTES).unwrap();
+
+    let pages = list_every_page_of_large_coins(|_| {}, client_max_message_size_bytes).await;
+
+    common::assert_pages_list_each_item_once_within(
+        &pages,
+        &common::fixed_object_ids(60),
+        client_max_message_size_bytes,
+    );
+}
+
+/// An operator value below the floor gives a client that asks for more pages
+/// sized by the floor, and the pages list every object once.
+#[tokio::test]
+async fn pages_sized_by_the_operator_value_floor_list_every_object_once() {
+    let pages = list_every_page_of_large_coins(
+        |config| config.max_message_size_bytes = OPERATOR_MAX_MESSAGE_SIZE_BYTES_BELOW_FLOOR,
+        CLIENT_MAX_MESSAGE_SIZE_BYTES_UP_TO_128_MIB,
+    )
+    .await;
+
+    common::assert_pages_list_each_item_once_within(
+        &pages,
+        &common::fixed_object_ids(60),
+        common::operator_value_floor(),
+    );
 }
 
 /// Two types of objects with a type filter: only the matching type should

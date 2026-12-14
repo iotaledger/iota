@@ -8,16 +8,18 @@ mod common;
 use std::{collections::HashMap, sync::Arc};
 
 use common::{
-    CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES, MockGrpcStateReader, OPERATOR_MAX_MESSAGE_SIZE_BYTES,
-    connect_ledger_client_without_decoding_limit, create_large_object,
-    create_large_object_owned_by, create_test_transaction,
+    CLIENT_MAX_MESSAGE_SIZE_BYTES_UP_TO_128_MIB, CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES,
+    MockGrpcStateReader, OPERATOR_MAX_MESSAGE_SIZE_BYTES,
+    OPERATOR_MAX_MESSAGE_SIZE_BYTES_BELOW_FLOOR, connect_ledger_client_without_decoding_limit,
+    create_large_object, create_test_transaction, make_large_gas_coin,
 };
 use iota_grpc_types::{
     field::FieldMaskUtil,
     v1::{
         ledger_service::{
-            GetObjectsRequest, GetTransactionsRequest, ObjectRequest, ObjectRequests,
-            TransactionRequest, TransactionRequests, ledger_service_client::LedgerServiceClient,
+            GetObjectsRequest, GetObjectsResponse, GetTransactionsRequest, ObjectRequest,
+            ObjectRequests, TransactionRequest, TransactionRequests,
+            ledger_service_client::LedgerServiceClient,
         },
         types::ObjectReference,
     },
@@ -231,22 +233,22 @@ async fn test_get_objects_batching_within_limit() {
     server_handle.shutdown().await.expect("shutdown");
 }
 
-/// The operator config must bound the response size even when the client
-/// asks for far more.
-#[tokio::test]
-async fn get_objects_message_size_clamped_by_operator_config() {
-    // 60 objects of ~200 KB each (~12 MB total) clearly exceed the 8 MiB
-    // operator cap, so the split is not conditional on exact encoded sizes.
-    const NUM_OBJECTS: usize = 60;
+/// Gets 60 objects of about 200 KB each (about 12 MB in total), asking for
+/// `client_max_message_size_bytes`, from a server whose `max-message-size-bytes`
+/// is `operator_max_message_size_bytes`. Returns the messages of the stream,
+/// which hold all the objects.
+async fn get_large_objects(
+    operator_max_message_size_bytes: u32,
+    client_max_message_size_bytes: u32,
+) -> Vec<GetObjectsResponse> {
+    const NUM_OBJECTS: u8 = 60;
     const PADDING: usize = 200_000;
 
     let owner = Address::new([0xAA; 32]);
-    let object_ids: Vec<ObjectId> = (1..=NUM_OBJECTS)
-        .map(|i| ObjectId::new([u8::try_from(i).unwrap(); 32]))
-        .collect();
+    let object_ids = common::fixed_object_ids(NUM_OBJECTS);
     let objects = object_ids
         .iter()
-        .map(|id| (*id, create_large_object_owned_by(*id, owner, PADDING)))
+        .map(|id| (*id, make_large_gas_coin(owner, *id, 100, PADDING)))
         .collect();
 
     let state_reader = Arc::new(MockGrpcStateReader {
@@ -255,8 +257,8 @@ async fn get_objects_message_size_clamped_by_operator_config() {
     });
 
     let (server_handle, _) = common::start_test_server(state_reader, |config| {
-        config.max_get_objects_batch_size = NUM_OBJECTS as u32;
-        config.max_message_size_bytes = OPERATOR_MAX_MESSAGE_SIZE_BYTES;
+        config.max_get_objects_batch_size = NUM_OBJECTS.into();
+        config.max_message_size_bytes = operator_max_message_size_bytes;
     })
     .await;
     let mut client = connect_ledger_client_without_decoding_limit(&server_handle).await;
@@ -279,7 +281,7 @@ async fn get_objects_message_size_clamped_by_operator_config() {
     let req = GetObjectsRequest::default()
         .with_requests(requests)
         .with_read_mask(read_mask)
-        .with_max_message_size_bytes(CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES);
+        .with_max_message_size_bytes(client_max_message_size_bytes);
     let mut stream = client
         .get_objects(req)
         .await
@@ -293,20 +295,50 @@ async fn get_objects_message_size_clamped_by_operator_config() {
     while let Some(resp) = stream.message().await.expect("stream should not error") {
         responses.push(resp);
     }
+    let total_items: usize = responses.iter().map(|r| r.objects.len()).sum();
+    assert_eq!(
+        total_items,
+        usize::from(NUM_OBJECTS),
+        "all objects must still be returned"
+    );
+
+    server_handle.shutdown().await.expect("shutdown");
+    responses
+}
+
+/// The operator config must bound the response size even when the client
+/// asks for far more.
+#[tokio::test]
+async fn get_objects_message_size_clamped_by_operator_config() {
+    let responses = get_large_objects(
+        OPERATOR_MAX_MESSAGE_SIZE_BYTES,
+        CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES,
+    )
+    .await;
 
     assert!(
         responses.len() > 1,
         "the operator cap ({OPERATOR_MAX_MESSAGE_SIZE_BYTES} bytes) must force more than one \
          response even though the client asked for {CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES}"
     );
-    let total_items: usize = responses.iter().map(|r| r.objects.len()).sum();
-    assert_eq!(
-        total_items, NUM_OBJECTS,
-        "all objects must still be returned"
-    );
     common::assert_messages_sized_by_operator_value(&responses, OPERATOR_MAX_MESSAGE_SIZE_BYTES);
+}
 
-    server_handle.shutdown().await.expect("shutdown");
+/// An operator value below the floor gives a client that asks for more
+/// messages sized by the floor.
+#[tokio::test]
+async fn get_objects_message_size_clamped_by_operator_value_floor() {
+    let responses = get_large_objects(
+        OPERATOR_MAX_MESSAGE_SIZE_BYTES_BELOW_FLOOR,
+        CLIENT_MAX_MESSAGE_SIZE_BYTES_UP_TO_128_MIB,
+    )
+    .await;
+
+    common::assert_messages_sized_by(
+        &responses,
+        common::operator_value_floor(),
+        usize::try_from(OPERATOR_MAX_MESSAGE_SIZE_BYTES_BELOW_FLOOR).unwrap(),
+    );
 }
 
 #[tokio::test]
