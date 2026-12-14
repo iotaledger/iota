@@ -1939,7 +1939,7 @@ impl AuthorityState {
         epoch_store: &Arc<AuthorityPerEpochStore>,
     ) -> IotaResult<VerifiedSignedTransaction> {
         // Ensure that validator cannot reconfigure while we are signing the tx
-        let _execution_lock = self.execution_lock_for_signing()?;
+        let _execution_lock = self.execution_lock_for_signing(epoch_store)?;
 
         let owned_objects = self
             .handle_transaction_validation_checks(
@@ -1991,7 +1991,7 @@ impl AuthorityState {
         debug!("handle_transaction");
 
         // Ensure an idempotent answer.
-        if let Some((_, status)) = self.get_transaction_status(&tx_digest, epoch_store)? {
+        if let Some(status) = self.get_transaction_status_in_epoch(&tx_digest, epoch_store)? {
             return Ok(HandleTransactionResponse { status });
         }
 
@@ -2024,11 +2024,31 @@ impl AuthorityState {
             // In that case, we could still return Ok to avoid showing confusing errors.
             Err(err) => Ok(HandleTransactionResponse {
                 status: self
-                    .get_transaction_status(&tx_digest, epoch_store)?
-                    .ok_or(err)?
-                    .1,
+                    .get_transaction_status_in_epoch(&tx_digest, epoch_store)
+                    .ok()
+                    .flatten()
+                    .ok_or(err)?,
             }),
         }
+    }
+
+    /// Returns the status of the transaction as seen from `epoch_store`,
+    /// while holding the execution lock so that the node cannot change epoch
+    /// during the read.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::execution_lock_for_signing`], plus any error from
+    /// reading the transaction status.
+    fn get_transaction_status_in_epoch(
+        &self,
+        tx_digest: &TransactionDigest,
+        epoch_store: &Arc<AuthorityPerEpochStore>,
+    ) -> IotaResult<Option<TransactionStatus>> {
+        let _execution_lock = self.execution_lock_for_signing(epoch_store)?;
+        Ok(self
+            .get_transaction_status(tx_digest, epoch_store)?
+            .map(|(_, status)| status))
     }
 
     pub fn check_system_overload_at_signing(&self) -> bool {
@@ -4082,10 +4102,24 @@ impl AuthorityState {
     /// finished handling the signing request. Otherwise, in-memory lock
     /// state could be cleared (by `ObjectLocks::clear_cached_locks`)
     /// while we are attempting to acquire locks for the transaction.
-    pub fn execution_lock_for_signing(&self) -> IotaResult<ExecutionLockReadGuard<'_>> {
-        self.execution_lock
+    ///
+    /// # Errors
+    ///
+    /// Returns `ValidatorHaltedAtEpochEnd` if the node is changing epoch, or
+    /// if `epoch_store` is not the epoch the node is executing.
+    pub fn execution_lock_for_signing(
+        &self,
+        epoch_store: &AuthorityPerEpochStore,
+    ) -> IotaResult<ExecutionLockReadGuard<'_>> {
+        let lock = self
+            .execution_lock
             .try_read()
-            .map_err(|_| IotaError::ValidatorHaltedAtEpochEnd)
+            .map_err(|_| IotaError::ValidatorHaltedAtEpochEnd)?;
+        if *lock == epoch_store.epoch() {
+            Ok(lock)
+        } else {
+            Err(IotaError::ValidatorHaltedAtEpochEnd)
+        }
     }
 
     pub async fn execution_lock_for_reconfiguration(&self) -> ExecutionLockWriteGuard<'_> {
