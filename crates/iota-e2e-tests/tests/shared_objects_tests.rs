@@ -449,9 +449,10 @@ async fn shared_object_deletion_multi_certs() {
         .await;
 }
 
-/// The P-COOL counterpart of `shared_object_deletion_multi_certs`: a deletion
-/// and two increments are sent together with `submit_tx` to every validator,
-/// so they land in the same commit or in commits close enough to be kept.
+/// The P-COOL counterpart of `shared_object_deletion_multi_certs`: a deletion,
+/// then right away two increments, are sent with `submit_tx` to every
+/// validator, so they land in the same commit or in commits close enough to
+/// be kept.
 /// Every node delays each execution by a random amount, so validators execute
 /// in different orders. Both increments are kept and fail on the deleted
 /// object: the first reads the deletion's marker, the second the marker the
@@ -510,18 +511,18 @@ async fn shared_object_increments_after_deletion_pcool_flow() {
         .try_into()
         .unwrap_or_else(|_| unreachable!("two gas coins give two increments"));
 
-    // One request per validator, so every validator proposes all three in one
-    // block and they land in the same commit.
-    let transactions: Vec<_> = std::iter::once(delete_tx.clone())
-        .chain(increments.iter().cloned())
+    // A validator handles each transaction of a request in its own task, so
+    // one request does not keep their order. `submit_tx` returns once the
+    // validator has handed the deletion to consensus, so sending it first puts
+    // it in the same block as the increments or in an earlier one, on every
+    // validator.
+    let validators = test_cluster.get_validator_pubkeys();
+    submit_tx_to_validators(&test_cluster, std::slice::from_ref(&delete_tx), &validators).await;
+    submit_tx_to_validators(&test_cluster, &increments, &validators).await;
+    let digests: Vec<_> = std::iter::once(&delete_tx)
+        .chain(&increments)
+        .map(|tx| *tx.digest())
         .collect();
-    let digests: Vec<_> = transactions.iter().map(|tx| *tx.digest()).collect();
-    submit_tx_to_validators(
-        &test_cluster,
-        &transactions,
-        &test_cluster.get_validator_pubkeys(),
-    )
-    .await;
     let outcomes = outcomes_on_every_validator(&test_cluster, &digests).await;
 
     let deletion_outcomes =
