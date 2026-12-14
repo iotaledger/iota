@@ -42,6 +42,38 @@ fn now() -> Instant {
     Instant::from_std(std::time::Instant::now())
 }
 
+#[test]
+fn metrics_are_exposed_with_default_groups() {
+    let (filter, errors) = iota_metrics::MetricGroups::default().startup_filter(None);
+    assert!(errors.is_empty());
+    let registry =
+        prometheus_filtered::Registry::new_custom(None, None, Some(std::sync::Arc::new(filter)))
+            .unwrap();
+    let metrics = super::ValidatorClientMetrics::new(&registry);
+    let validator = gen_validator();
+    for operation in [
+        OperationType::Submit,
+        OperationType::Effects,
+        OperationType::HealthCheck,
+        OperationType::Consensus,
+    ] {
+        for result in [Ok(Duration::from_millis(10)), Err(())] {
+            let feedback =
+                OperationFeedback::builder(validator, "validator".to_string(), operation)
+                    .result_at(result, now());
+            metrics.record_interaction_result(&feedback, (0.1, 0.2));
+        }
+    }
+
+    let families = registry.gather();
+    assert_eq!(families.len(), 5);
+    assert!(
+        families
+            .iter()
+            .all(|family| family.name().starts_with("validator_client_"))
+    );
+}
+
 /// Feed all 4 operations interleaved at each timestep, so every operation's
 /// estimator advances together.
 ///

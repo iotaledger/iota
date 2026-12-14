@@ -1841,7 +1841,8 @@ impl TransactionOrchestratorMetrics {
             early_cached_response: register_int_counter_with_registry!(
                 "tx_orchestrator_early_cached_response",
                 "Total number of requests returning cached results for already-executed transactions",
-                registry,
+                registry;
+                MetricLevel::Warn,
             )
                 .unwrap(),
             skip_effect_cert_events_cache_miss: register_int_counter_with_registry!(
@@ -1849,7 +1850,8 @@ impl TransactionOrchestratorMetrics {
                 "Number of skip-effect-certification responses rejected because the \
                  single submitter claimed to have events but the local cache did not \
                  corroborate them",
-                registry,
+                registry;
+                MetricLevel::Warn,
             )
                 .unwrap(),
             skip_effect_cert_checkpoint_overrode_driver: register_int_counter_with_registry!(
@@ -1857,7 +1859,8 @@ impl TransactionOrchestratorMetrics {
                 "Number of skip-effect-certification requests where local checkpoint \
                  inclusion completed before the TransactionDriver call returned; the \
                  driver future was cancelled and the response was rebuilt from cache",
-                registry,
+                registry;
+                MetricLevel::Warn,
             )
                 .unwrap(),
             request_latency_single_writer: request_latency
@@ -2074,6 +2077,52 @@ impl Drop for TransactionSubmissionGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pcool_metrics_are_exposed_with_default_groups() {
+        let (filter, errors) = iota_metrics::MetricGroups::default().startup_filter(None);
+        assert!(errors.is_empty());
+        let registry = Registry::new_custom(None, None, Some(Arc::new(filter))).unwrap();
+        let driver = TransactionDriverMetrics::new(&registry);
+        let _orchestrator = TransactionOrchestratorMetrics::new(&registry);
+        driver
+            .drive_transaction_errors
+            .with_label_values(&["Unavailable"])
+            .inc();
+        driver
+            .validator_submit_transaction_errors
+            .with_label_values(&["validator", "Unavailable"])
+            .inc();
+        driver
+            .validator_submit_transaction_successes
+            .with_label_values(&["validator"])
+            .inc();
+        driver
+            .validator_selections
+            .with_label_values(&["validator"])
+            .inc();
+        driver
+            .transaction_retries
+            .with_label_values(&["success"])
+            .observe(0.0);
+
+        let families = registry.gather();
+        for (prefix, expected) in [("transaction_driver_", 20), ("tx_orchestrator_", 16)] {
+            assert_eq!(
+                families
+                    .iter()
+                    .filter(|family| family.name().starts_with(prefix))
+                    .count(),
+                expected,
+                "missing default metrics for {prefix}"
+            );
+        }
+        registry
+            .filter()
+            .set_runtime_filter(prometheus_filtered::FilterSource::new("off"))
+            .unwrap();
+        assert!(registry.gather().is_empty());
+    }
 
     fn acquire_driving(
         in_flight: &InFlightTransactions,
