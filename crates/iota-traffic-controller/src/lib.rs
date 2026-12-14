@@ -1368,7 +1368,7 @@ mod tests {
                 TrafficController::init_for_test(policy_config_with_a_forwarder(false));
             let own_request = check_request(&controller, FORWARDER, fields).unwrap();
             assert_eq!(own_request.ip(), Some(FORWARDER), "{fields:?}");
-            assert!(!own_request.is_allowed(), "{fields:?}");
+            assert!(!own_request.allowed, "{fields:?}");
             let log = capture_plain(|| own_request.tally(Weight::one(), None));
             assert_eq!(controller.metrics.tallies.get(), 1, "{fields:?}");
             assert_eq!(log.block_lines(), Vec::<String>::new(), "{fields:?}");
@@ -1663,7 +1663,7 @@ mod tests {
         assert_eq!(controller.blocklist(10).clients.len(), 0);
         for _ in 0..3 {
             let own_request = check_request(&controller, FORWARDER, &[]).unwrap();
-            assert!(own_request.is_allowed());
+            assert!(own_request.allowed);
             let log = capture_plain(|| own_request.tally(Weight::one(), None));
             assert_eq!(log.lines(), Vec::<String>::new());
         }
