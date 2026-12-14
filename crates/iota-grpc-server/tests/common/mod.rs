@@ -1136,6 +1136,37 @@ pub fn make_owned_entry(
     (info, cursor)
 }
 
+/// A shared `SmartAccount` object with id `account_id`.
+pub fn smart_account(account_id: ObjectId) -> Object {
+    Object::new_move(
+        MoveStruct::new_from_execution_with_limit(
+            "0x2::smart_account::SmartAccount"
+                .parse::<StructTag>()
+                .unwrap(),
+            OBJECT_START_VERSION,
+            account_id.into_bytes().to_vec(),
+            256,
+        )
+        .unwrap(),
+        Owner::Shared(OBJECT_START_VERSION),
+        TransactionDigest::GENESIS_MARKER,
+    )
+}
+
+/// Set up a mock whose index attaches `key` to `count` live smart accounts,
+/// with the fixed ids `[1; 32]`, `[2; 32]`, and so on.
+pub fn make_smart_account_mock(
+    key: &iota_sdk_move_types::iota_framework::public_key::PublicKey,
+    count: u8,
+) -> MockGrpcStateReader {
+    let ids: Vec<ObjectId> = (1..=count).map(|i| ObjectId::new([i; 32])).collect();
+    MockGrpcStateReader {
+        objects: ids.iter().map(|id| (*id, smart_account(*id))).collect(),
+        account_keys: ids.iter().map(|id| (key.clone(), *id)).collect(),
+        ..Default::default()
+    }
+}
+
 /// Set up a mock with `count` gas-coin objects for a single owner.
 pub fn make_coin_mock(owner: Address, count: usize) -> (MockGrpcStateReader, Vec<ObjectId>) {
     let coin_type: MoveObjectType = StructTag::new_gas_coin().into();

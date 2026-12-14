@@ -7,19 +7,14 @@ mod common;
 
 use std::{collections::HashMap, sync::Arc};
 
-use common::{MockGrpcStateReader, connect_state_client, start_test_server};
+use common::{MockGrpcStateReader, connect_state_client, smart_account, start_test_server};
 use iota_grpc_types::v1::state_service::{
     ListSmartAccountsByKeyRequest, ListSmartAccountsByKeyResponse,
     state_service_client::StateServiceClient,
 };
 use iota_sdk_move_types::iota_framework::public_key::PublicKey;
-use iota_sdk_types::{
-    MoveStruct, ObjectId, Owner, PublicKeyExt, SignatureScheme, StructTag, TransactionDigest,
-};
-use iota_types::{
-    crypto::get_account_private_key,
-    object::{MoveStructExt, OBJECT_START_VERSION, Object},
-};
+use iota_sdk_types::{ObjectId, PublicKeyExt, SignatureScheme};
+use iota_types::crypto::get_account_private_key;
 use tonic::{Code, transport::Channel};
 
 /// A random Ed25519 public key, as its raw bytes and as a Move `PublicKey`.
@@ -28,23 +23,6 @@ fn ed25519_key() -> (Vec<u8>, PublicKey) {
     let bytes = private_key.public_key().as_bytes().to_vec();
     let key = PublicKey::new(SignatureScheme::Ed25519, bytes.clone()).unwrap();
     (bytes, key)
-}
-
-/// A shared `SmartAccount` object with id `account_id`.
-fn smart_account(account_id: ObjectId) -> Object {
-    Object::new_move(
-        MoveStruct::new_from_execution_with_limit(
-            "0x2::smart_account::SmartAccount"
-                .parse::<StructTag>()
-                .unwrap(),
-            OBJECT_START_VERSION,
-            account_id.into_bytes().to_vec(),
-            256,
-        )
-        .unwrap(),
-        Owner::Shared(OBJECT_START_VERSION),
-        TransactionDigest::GENESIS_MARKER,
-    )
 }
 
 /// A mock whose index attaches `key` to `count` accounts, all of them live
