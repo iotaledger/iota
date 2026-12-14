@@ -404,20 +404,11 @@ async fn shared_object_deletion_multi_certs() {
 
 /// The P-COOL counterpart of `shared_object_deletion_multi_certs`: a deletion,
 /// then two increments sent at once, all with `submit_tx` to every validator,
-/// while every node delays each execution by a random amount. Each increment
-/// is kept and fails or is dropped at the commit, the same way on every
-/// validator.
+/// while every node delays each execution by a random amount. The increments
+/// are sent once the deletion is at or below the horizon, so each is dropped
+/// at the commit, the same way on every validator.
 #[sim_test]
 async fn shared_object_deletion_multi_certs_pcool_flow() {
-    register_fail_point_async("transaction_execution_delay", move || async move {
-        let delay = {
-            let dist = rand::distr::Uniform::new(0, 1000).unwrap();
-            let mut rng = rand::rng();
-            dist.sample(&mut rng)
-        };
-        sleep(Duration::from_millis(delay)).await;
-    });
-
     let mut test_cluster = TestClusterBuilder::new()
         .with_epoch_duration_ms(600_000)
         .build()
@@ -455,9 +446,23 @@ async fn shared_object_deletion_multi_certs_pcool_flow() {
         );
     }
 
+    // The delay starts after the setup. It also delays the consensus commit
+    // prologue of every commit, so each validator's newest executed checkpoint
+    // falls further behind the clock for as long as the delay is on, and
+    // `submit_tx` refuses a validator that is too far behind.
+    register_fail_point_async("transaction_execution_delay", move || async move {
+        let delay = {
+            let dist = rand::distr::Uniform::new(0, 1000).unwrap();
+            let mut rng = rand::rng();
+            dist.sample(&mut rng)
+        };
+        sleep(Duration::from_millis(delay)).await;
+    });
+
     let validators = test_cluster.get_validator_pubkeys();
     submit_tx_to_validators(&test_cluster, std::slice::from_ref(&delete_tx), &validators).await;
     let mut outcomes = outcomes_on_every_validator(&test_cluster, &[*delete_tx.digest()]).await;
+    wait_until_at_or_below_horizon(&test_cluster, counter_id, Some(*delete_tx.digest())).await;
     submit_tx_to_validators(&test_cluster, &increments, &validators).await;
     let increment_digests: Vec<_> = increments.iter().map(|tx| *tx.digest()).collect();
     outcomes.extend(outcomes_on_every_validator(&test_cluster, &increment_digests).await);
@@ -991,8 +996,10 @@ async fn replay_shared_object_transaction() {
 }
 
 /// Publishes the `basics` package and makes a counter, and returns once every
-/// validator has executed the counter's creation. A validator that has not
-/// executed it yet rejects a transaction that uses the counter.
+/// validator has executed the counter's creation and the creation is at or
+/// below the horizon of every later commit. A validator that has not executed
+/// the creation yet rejects a transaction that uses the counter, and a commit
+/// with the creation above its horizon drops one.
 async fn publish_basics_package_and_make_counter_on_every_validator(
     test_cluster: &TestCluster,
 ) -> (ObjectReference, ObjectReference) {
@@ -1013,7 +1020,41 @@ async fn publish_basics_package_and_make_counter_on_every_validator(
         .await
         .expect("every validator must execute the counter's creation");
     }
+    wait_until_at_or_below_horizon(test_cluster, counter.object_id, None).await;
     (package, counter)
+}
+
+/// Waits until the highest row of `object_id` is its creation, for `None`, or
+/// its deletion by the transaction `deleted_by`, and a validator has fully
+/// executed the commit `pcool_deterministic_validation_horizon_distance - 1`
+/// above that row's commit. A transaction submitted afterwards lands in a
+/// later commit, which has the row at or below its horizon.
+async fn wait_until_at_or_below_horizon(
+    test_cluster: &TestCluster,
+    object_id: ObjectId,
+    deleted_by: Option<TransactionDigest>,
+) {
+    let horizon_distance = test_cluster
+        .protocol_config()
+        .pcool_deterministic_validation_horizon_distance();
+    let epoch_store: std::sync::Arc<_> = test_cluster.swarm.validator_node_handles()[0]
+        .with(|node| node.state().epoch_store_for_testing().clone());
+    timeout(Duration::from_secs(120), async {
+        let produced_at = loop {
+            match epoch_store
+                .highest_handler_processed_row(&object_id)
+                .unwrap()
+            {
+                Some((_, row)) if row.deleted_by == deleted_by => break row.produced_at,
+                _ => sleep(Duration::from_millis(50)).await,
+            }
+        };
+        epoch_store
+            .wait_for_fully_executed_commit(produced_at + horizon_distance - 1)
+            .await;
+    })
+    .await
+    .expect("a validator must execute the commits up to the horizon distance above the row");
 }
 
 /// Signs one deletion of the counter `counter_id` for each gas coin of the
