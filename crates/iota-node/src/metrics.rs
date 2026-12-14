@@ -136,10 +136,61 @@ impl MetricsCallbackProvider for GrpcMetrics {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::{
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        time::Duration,
+    };
 
+    use iota_grpc_server::metrics::SPAM_LABEL;
     use iota_metrics::start_prometheus_server;
+    use iota_network::{api::VALIDATOR_METHOD_PATHS, tonic::Code};
+    use iota_network_stack::metrics::MetricsCallbackProvider;
     use prometheus_filtered::{IntCounter, Registry};
+
+    use crate::metrics::GrpcMetrics;
+
+    #[test]
+    fn test_grpc_metrics_validator_method_paths() {
+        for (path, method) in VALIDATOR_METHOD_PATHS
+            .into_iter()
+            .map(|path| (path, path))
+            .chain([
+                ("/unknown.Service/Method", SPAM_LABEL),
+                ("/iota.validator.v2.ValidatorV2/Unknown", SPAM_LABEL),
+            ])
+        {
+            let metrics = GrpcMetrics::new(&Registry::new());
+            assert_eq!(metrics.sanitize_path(path), method);
+
+            metrics.on_start(path);
+            assert_eq!(
+                metrics.inflight_requests.with_label_values(&[method]).get(),
+                1
+            );
+
+            metrics.on_response(path.to_owned(), Duration::from_millis(5), 200, Code::Ok);
+            assert_eq!(
+                metrics
+                    .num_requests
+                    .with_label_values(&[method, "Ok"])
+                    .get(),
+                1
+            );
+            assert_eq!(
+                metrics
+                    .request_latency
+                    .with_label_values(&[method])
+                    .get_sample_count(),
+                1
+            );
+
+            metrics.on_drop(path);
+            assert_eq!(
+                metrics.inflight_requests.with_label_values(&[method]).get(),
+                0
+            );
+        }
+    }
 
     #[tokio::test]
     pub async fn test_metrics_endpoint_with_multiple_registries_add_remove() {
