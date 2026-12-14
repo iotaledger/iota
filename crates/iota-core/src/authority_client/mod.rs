@@ -176,9 +176,159 @@ pub(crate) fn insert_metadata<T>(request: &mut tonic::Request<T>, client_addr: O
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::{
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
-    use super::insert_metadata;
+    use iota_protocol_config::Chain;
+    use iota_sdk_types::crypto::{Intent, IntentMessage, IntentScope};
+    use iota_types::{
+        committee::Committee,
+        crypto::{AuthoritySignature, IotaAuthoritySignature},
+        error::IotaError,
+        messages_checkpoint::CheckpointRequest,
+        messages_consensus::{AuthorityCapabilitiesV1, SignedAuthorityCapabilitiesV1},
+        messages_grpc::{
+            GetTxStatusRequest, HandleCapabilityNotificationRequestV1, ValidatorHealthRequest,
+        },
+        supported_protocol_versions::SupportedProtocolVersions,
+    };
+    use tracing::{
+        Event, Level, Metadata, Subscriber,
+        instrument::WithSubscriber,
+        span::{Attributes, Id, Record},
+    };
+
+    use super::{NetworkAuthorityClient, insert_metadata};
+    use crate::{
+        epoch::committee_store::CommitteeStore,
+        safe_client::{SafeClient, SafeClientMetrics},
+    };
+
+    #[derive(Clone, Default)]
+    struct SafeClientErrorCounter(Arc<AtomicUsize>);
+
+    impl Subscriber for SafeClientErrorCounter {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.target() == "iota_core::safe_client" && *metadata.level() == Level::ERROR
+        }
+
+        fn new_span(&self, _attributes: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            if self.enabled(event.metadata()) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        fn enter(&self, _span: &Id) {}
+
+        fn exit(&self, _span: &Id) {}
+    }
+
+    #[tokio::test]
+    async fn safe_client_v2_transport_errors_are_not_logged_as_errors() {
+        let rpc_error = IotaError::Rpc("transport error".to_string(), "Unknown error".to_string());
+        let (committee, keys) = Committee::new_simple_test_committee_of_size(1);
+        let authority = *committee.names().next().unwrap();
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let client = SafeClient::new(
+            NetworkAuthorityClient::new_lazy(Err(rpc_error.clone())),
+            Arc::new(CommitteeStore::new(
+                directory.path().to_path_buf(),
+                &committee,
+                None,
+            )),
+            authority,
+            SafeClientMetrics::new_for_tests(authority),
+        );
+        let capabilities = AuthorityCapabilitiesV1::new(
+            authority,
+            Chain::Unknown,
+            SupportedProtocolVersions::new_for_testing(1, 1),
+            Vec::new(),
+        );
+        let signature = AuthoritySignature::new_secure(
+            &IntentMessage::new(
+                Intent::iota_app(IntentScope::AuthorityCapabilities),
+                &capabilities,
+            ),
+            &committee.epoch,
+            &keys[0],
+        );
+        let capabilities_request = HandleCapabilityNotificationRequestV1 {
+            message: SignedAuthorityCapabilitiesV1::new_from_data_and_sig(capabilities, signature),
+        };
+        let errors = SafeClientErrorCounter::default();
+
+        tracing::subscriber::with_default(errors.clone(), || {
+            tracing::error!(target: "iota_core::safe_client", "subscriber control");
+        });
+        assert_eq!(errors.0.swap(0, Ordering::Relaxed), 1);
+
+        let results = async {
+            [
+                (
+                    "submit_tx",
+                    client.submit_tx(Vec::new(), None).await.map(|_| ()),
+                ),
+                (
+                    "get_tx_status",
+                    client
+                        .get_tx_status(
+                            GetTxStatusRequest {
+                                queries: Vec::new(),
+                            },
+                            None,
+                        )
+                        .await
+                        .map(|_| ()),
+                ),
+                (
+                    "notify_capabilities_v2",
+                    client
+                        .notify_capabilities_v2(capabilities_request)
+                        .await
+                        .map(|_| ()),
+                ),
+                (
+                    "health_check",
+                    client
+                        .health_check(ValidatorHealthRequest {})
+                        .await
+                        .map(|_| ()),
+                ),
+                (
+                    "get_checkpoint_v2",
+                    client
+                        .get_checkpoint_v2(CheckpointRequest {
+                            sequence_number: None,
+                            request_content: false,
+                            certified: false,
+                        })
+                        .await
+                        .map(|_| ()),
+                ),
+            ]
+        }
+        .with_subscriber(errors.clone())
+        .await;
+
+        for (method, result) in results {
+            assert_eq!(result.unwrap_err(), rpc_error, "{method}");
+        }
+        assert_eq!(errors.0.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn insert_metadata_sets_x_forwarded_for_header() {
