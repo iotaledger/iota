@@ -3222,7 +3222,7 @@ mod tests {
             assert!(
                 controller
                     .check(&Some(row.allowed), &None)
-                    .is_ok_and(|client| client.is_allowed()),
+                    .is_ok_and(|client| client.allowed),
                 "{context}"
             );
             assert!(
