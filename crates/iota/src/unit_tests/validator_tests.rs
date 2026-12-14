@@ -172,3 +172,21 @@ async fn test_become_validator() -> Result<(), anyhow::Error> {
     }
     Ok(())
 }
+
+#[test]
+fn responses_without_a_transaction_print_valid_json() {
+    let json = format!("{:?}", IotaValidatorCommandResponse::MakeValidatorInfo);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+        serde_json::Value::Null
+    );
+
+    let json = format!(
+        "{:?}",
+        IotaValidatorCommandResponse::SerializedPayload("AAEC".to_owned())
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+        serde_json::json!("AAEC")
+    );
+}
