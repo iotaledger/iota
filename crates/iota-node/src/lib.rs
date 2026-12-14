@@ -582,6 +582,62 @@ impl IotaNode {
         NodeConfigMetrics::new(&registry_service.default_registry()).record_metrics(&config);
 
         let is_full_node = !config.is_validator();
+
+        let (mut node, epoch_store) = Self::start_common_components(
+            config,
+            registry_service,
+            &server_version,
+            serving_rt_handle,
+            index_rebuild_cancelled,
+        )
+        .await?;
+
+        if is_full_node {
+            node.start_fullnode_services(server_version).await?;
+        }
+
+        if node.state.is_committee_validator(&epoch_store) {
+            node.start_validator_components(&epoch_store).await?;
+        }
+
+        info!("IotaNode started!");
+        let node = Arc::new(node);
+        node.start_reconfiguration_monitor(epoch_store);
+
+        node.checkpoint_progress_tracker.spawn_logging_task(
+            node.checkpoint_store.clone(),
+            node.state.get_historic_objects().clone(),
+        );
+
+        Ok(node)
+    }
+
+    /// Starts the parts that every node runs: the database, the p2p network
+    /// and its services, the authority state and the tasks over it. The
+    /// authority state also gets the RPC indexes of the APIs that `config`
+    /// serves; setting `index_rebuild_cancelled` stops a rebuild of them. The
+    /// snapshot uploader starts if `config` sets an object store for it.
+    /// Returns the node, with empty fields for the parts that
+    /// `start_fullnode_services` and `start_validator_components` start, and
+    /// the store of the epoch it starts in.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the database is marked as corrupted or its status cannot be
+    /// read or marked, if a key file of `config` is invalid, if
+    /// `registry_service` already has a metric that the node registers, if
+    /// `config` has no supported protocol versions (`prepare_config` fills them
+    /// in), if the checkpoint store cannot be read or the `epoch_info` row
+    /// cannot be written, if the system state is missing, if, on Mainnet and
+    /// Testnet, the `epoch_info` chain has a gap, and in the cases that the
+    /// functions it calls document.
+    async fn start_common_components(
+        config: NodeConfig,
+        registry_service: RegistryService,
+        server_version: &ServerVersion,
+        serving_rt_handle: tokio::runtime::Handle,
+        index_rebuild_cancelled: Arc<AtomicBool>,
+    ) -> Result<(Self, Arc<AuthorityPerEpochStore>)> {
         let prometheus_registry = registry_service.default_registry();
 
         info!(node =? config.authority_public_key(),
@@ -604,7 +660,7 @@ impl IotaNode {
         Self::init_metrics(
             &config,
             &prometheus_registry,
-            &server_version,
+            server_version,
             chain_identifier,
         );
 
@@ -755,7 +811,7 @@ impl IotaNode {
         // setup shutdown channel
         let (shutdown_channel, _) = broadcast::channel::<Option<RunWithRange>>(1);
 
-        let mut node = Self {
+        let node = Self {
             config,
             validator_components: Mutex::new(None),
             _http_server: None,
@@ -790,30 +846,20 @@ impl IotaNode {
             serving_rt_handle,
         };
 
-        if is_full_node {
-            node.start_fullnode_services(server_version).await?;
-        }
+        Ok((node, epoch_store))
+    }
 
-        if node.state.is_committee_validator(&epoch_store) {
-            node.start_validator_components(&epoch_store).await?;
-        }
-
-        info!("IotaNode started!");
-        let node = Arc::new(node);
-        let node_copy = node.clone();
+    /// Starts the loop that executes the checkpoints of each epoch and then
+    /// reconfigures the node, from the epoch of `epoch_store`. The loop needs
+    /// the whole node.
+    fn start_reconfiguration_monitor(self: &Arc<Self>, epoch_store: Arc<AuthorityPerEpochStore>) {
+        let node_copy = self.clone();
         spawn_monitored_task!(async move {
             let result = Self::monitor_reconfiguration(node_copy, epoch_store).await;
             if let Err(error) = result {
                 warn!("Reconfiguration finished with error {:?}", error);
             }
         });
-
-        node.checkpoint_progress_tracker.spawn_logging_task(
-            node.checkpoint_store.clone(),
-            node.state.get_historic_objects().clone(),
-        );
-
-        Ok(node)
     }
 
     /// Validates `config`, checks that it keeps its RPC indexes no longer than
