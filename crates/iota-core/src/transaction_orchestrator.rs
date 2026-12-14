@@ -371,32 +371,41 @@ where
                     // Detached so a client disconnect (this future dropped) does
                     // not cancel a submission that may already be in consensus;
                     // the task drives the transaction to finality on its own.
-                    join_submission_task(spawn_monitored_task!(Self::submit_with_checkpoint_race(
-                        td,
-                        in_flight_transactions,
-                        validator_state,
-                        metrics,
-                        request,
-                        client_addr,
-                        tx_digest,
-                    )))
+                    self.record_transaction_driver_request(
+                        transaction.contains_shared_object(),
+                        join_submission_task(spawn_monitored_task!(
+                            Self::submit_with_checkpoint_race(
+                                td,
+                                in_flight_transactions,
+                                validator_state,
+                                metrics,
+                                request,
+                                client_addr,
+                                tx_digest,
+                            )
+                        )),
+                    )
                     .await?
                 }
                 (Driver::Transaction(td), false) => {
                     let in_flight_transactions = self.in_flight_transactions.clone();
                     let validator_state = self.validator_state.clone();
                     // Detached for the same reason as above.
-                    let result = join_submission_task(spawn_monitored_task!(
-                        Self::submit_with_transaction_driver(
-                            td,
-                            in_flight_transactions,
-                            validator_state,
-                            request,
-                            client_addr,
-                            false,
+                    let result = self
+                        .record_transaction_driver_request(
+                            transaction.contains_shared_object(),
+                            join_submission_task(spawn_monitored_task!(
+                                Self::submit_with_transaction_driver(
+                                    td,
+                                    in_flight_transactions,
+                                    validator_state,
+                                    request,
+                                    client_addr,
+                                    false,
+                                )
+                            )),
                         )
-                    ))
-                    .await?;
+                        .await?;
                     (Some(result), None)
                 }
                 (Driver::Quorum(qd), _) => {
@@ -768,14 +777,19 @@ where
                 //
                 // Detached so a client disconnect does not cancel a submission
                 // that may already be in consensus.
-                join_submission_task(spawn_monitored_task!(Self::submit_with_transaction_driver(
-                    td,
-                    in_flight_transactions,
-                    validator_state,
-                    request,
-                    client_addr,
-                    skip_certification,
-                )))
+                self.record_transaction_driver_request(
+                    transaction.contains_shared_object(),
+                    join_submission_task(spawn_monitored_task!(
+                        Self::submit_with_transaction_driver(
+                            td,
+                            in_flight_transactions,
+                            validator_state,
+                            request,
+                            client_addr,
+                            skip_certification,
+                        )
+                    )),
+                )
                 .await
             }
             Driver::Quorum(qd) => {
@@ -821,6 +835,16 @@ where
         ),
         QuorumDriverError,
     > {
+        metrics.local_execution_in_flight.inc();
+        let _local_execution_gauge =
+            scopeguard::guard(metrics.local_execution_in_flight.clone(), |in_flight| {
+                in_flight.dec();
+            });
+        let local_execution_timer = if request.transaction.data().contains_shared_object() {
+            metrics.local_execution_latency_shared_obj.start_timer()
+        } else {
+            metrics.local_execution_latency_single_writer.start_timer()
+        };
         let digests = [tx_digest];
         let checkpoint_inclusion =
             validator_state.wait_for_checkpoint_inclusion(&digests, WAIT_FOR_FINALITY_TIMEOUT);
@@ -838,16 +862,25 @@ where
             inclusion_map.get(&tx_digest).map(|&(seq, _)| seq)
         };
 
-        let result = tokio::select! {
+        let (response, checkpoint_result) = tokio::select! {
             biased;
             // `SubmittedButFetchFailed` is retriable (`ErrorCategory::Unavailable`)
             // so the driver's outer loop reissues submission internally and
             // only returns here as `Ok`, `TimeoutWithLastRetriableError`, or
             // a non-retriable error like `RejectedByValidators`.
             driver_result = driver => {
-                let response = Some(driver_result?);
-                let seq = (&mut checkpoint_inclusion).await.ok().and_then(seq_for_tx);
-                (response, seq)
+                let response = match driver_result {
+                    Ok(response) => response,
+                    Err(error) => {
+                        if is_transaction_driver_timeout(&error) {
+                            metrics.local_execution_timeout.inc();
+                        } else {
+                            metrics.local_execution_failure.inc();
+                        }
+                        return Err(error);
+                    }
+                };
+                (Some(response), (&mut checkpoint_inclusion).await)
             }
             checkpoint_result = &mut checkpoint_inclusion => {
                 metrics.skip_effect_cert_checkpoint_overrode_driver.inc();
@@ -855,12 +888,33 @@ where
                 // channel; duplicate submissions fall back to waiting for
                 // checkpoint inclusion, which this race winning guarantees
                 // resolves immediately.
-                let seq = checkpoint_result.ok().and_then(seq_for_tx);
-                (None, seq)
+                (None, checkpoint_result)
             }
         };
+        let checkpoint_failed = checkpoint_result.is_err();
+        let seq = checkpoint_result.ok().and_then(seq_for_tx);
+        if matches!(
+            response
+                .as_ref()
+                .map(|response| &response.effects.finality_info),
+            None | Some(EffectsFinalityInfo::UncertifiedSingleValidator(_)),
+        ) {
+            if seq.is_some() {
+                metrics.local_execution_success.inc();
+            } else {
+                if checkpoint_failed {
+                    metrics.local_execution_failure.inc();
+                } else {
+                    metrics.local_execution_timeout.inc();
+                }
+                return Err(QuorumDriverError::TimeoutBeforeFinality);
+            }
+        } else {
+            // Certified duplicates use the local-execution wait in the caller.
+            local_execution_timer.stop_and_discard();
+        }
         add_server_timing("local_execution");
-        Ok(result)
+        Ok((response, seq))
     }
 
     /// Submit a transaction via the TransactionDriver (P-COOL flow).
@@ -1111,7 +1165,8 @@ where
         transaction: VerifiedTransaction,
         client_addr: Option<SocketAddr>,
     ) -> Result<QuorumDriverResponse, QuorumDriverError> {
-        let (_in_flight_metrics_guards, good_response_metrics) = self.update_metrics(&transaction);
+        let (_in_flight_metrics_guards, good_response_metrics) =
+            self.update_metrics(transaction.contains_shared_object());
         let tx_digest = *transaction.digest();
         debug!(?tx_digest, "TO Received transaction execution request.");
 
@@ -1375,11 +1430,53 @@ where
         self.select_driver(epoch_store).map(|_| ())
     }
 
+    async fn record_transaction_driver_request<T>(
+        &self,
+        contains_shared_object: bool,
+        request: impl Future<Output = Result<T, QuorumDriverError>>,
+    ) -> Result<T, QuorumDriverError> {
+        let (_request_gauge, good_response) = self.update_metrics(contains_shared_object);
+        let (_request_timer, _finality_timer) = if contains_shared_object {
+            (
+                self.metrics.request_latency_shared_obj.start_timer(),
+                self.metrics
+                    .wait_for_finality_latency_shared_obj
+                    .start_timer(),
+            )
+        } else {
+            (
+                self.metrics.request_latency_single_writer.start_timer(),
+                self.metrics
+                    .wait_for_finality_latency_single_writer
+                    .start_timer(),
+            )
+        };
+        self.metrics.wait_for_finality_in_flight.inc();
+        let _finality_gauge = scopeguard::guard(
+            self.metrics.wait_for_finality_in_flight.clone(),
+            |in_flight| {
+                in_flight.dec();
+            },
+        );
+
+        let result = request.await;
+        if result.as_ref().is_err_and(is_transaction_driver_timeout) {
+            self.metrics.wait_for_finality_timeout.inc();
+        } else {
+            self.metrics.wait_for_finality_finished.inc();
+        }
+        if result.is_ok() {
+            good_response.inc();
+        }
+        add_server_timing("wait_for_finality");
+        result
+    }
+
     fn update_metrics(
         &'_ self,
-        transaction: &VerifiedTransaction,
+        contains_shared_object: bool,
     ) -> (impl Drop, &'_ GenericCounter<AtomicU64>) {
-        let (in_flight, good_response) = if transaction.contains_shared_object() {
+        let (in_flight, good_response) = if contains_shared_object {
             self.metrics.total_req_received_shared_object.inc();
             (
                 self.metrics.req_in_flight_shared_object.clone(),
@@ -1665,6 +1762,17 @@ async fn join_submission_task<T>(
     })
 }
 
+fn is_transaction_driver_timeout(error: &QuorumDriverError) -> bool {
+    // Overload-dominated TransactionDriver timeouts retain the validators' retry hints.
+    matches!(
+        error,
+        QuorumDriverError::TimeoutBeforeFinality
+            | QuorumDriverError::TimeoutBeforeFinalityWithErrors { .. }
+            | QuorumDriverError::SystemOverload { .. }
+            | QuorumDriverError::SystemOverloadRetryAfter { .. }
+    )
+}
+
 /// Prometheus metrics which can be displayed in Grafana, queried and alerted on
 #[derive(Clone)]
 pub struct TransactionOrchestratorMetrics {
@@ -1798,7 +1906,7 @@ impl TransactionOrchestratorMetrics {
                 .unwrap(),
             wait_for_finality_finished: register_int_counter_with_registry!(
                 "tx_orchestrator_wait_for_finality_finished",
-                "Total number of txns Transaction Orchestrator gets responses from Quorum Driver before timeout, either success or failure",
+                "Total number of txns Transaction Orchestrator gets responses for before timeout, either success or failure",
                 registry;
                 MetricLevel::Warn,
             )
@@ -2264,6 +2372,90 @@ mod tests {
             None,
         );
         (state, orchestrator, tempdir, reconfig_tx)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn transaction_driver_request_metrics_track_outcomes() {
+        let (_state, orchestrator, _tempdir, _reconfig_tx) =
+            build_orchestrator_with_pcool(true).await;
+        for contains_shared_object in [false, true] {
+            orchestrator
+                .record_transaction_driver_request(contains_shared_object, async { Ok(()) })
+                .await
+                .unwrap();
+        }
+        for error in [
+            QuorumDriverError::TimeoutBeforeFinality,
+            QuorumDriverError::TimeoutBeforeFinalityWithErrors {
+                last_error: "unavailable".to_string(),
+            },
+            QuorumDriverError::SystemOverload {
+                overloaded_stake: 4000,
+                errors: vec![],
+            },
+            QuorumDriverError::SystemOverloadRetryAfter {
+                overload_stake: 4000,
+                errors: vec![],
+                retry_after_secs: 1,
+            },
+            QuorumDriverError::RejectedByValidators {
+                errors: vec!["rejected".to_string()],
+            },
+            QuorumDriverError::FailedWithTransientErrorAfterMaximumAttempts { total_attempts: 4 },
+        ] {
+            let result = orchestrator
+                .record_transaction_driver_request(false, async { Err::<(), _>(error.clone()) })
+                .await;
+            assert_eq!(result, Err(error));
+        }
+
+        let metrics = &orchestrator.metrics;
+        assert_eq!(metrics.total_req_received_single_writer.get(), 7);
+        assert_eq!(metrics.total_req_received_shared_object.get(), 1);
+        assert_eq!(metrics.good_response_single_writer.get(), 1);
+        assert_eq!(metrics.good_response_shared_object.get(), 1);
+        assert_eq!(metrics.wait_for_finality_finished.get(), 4);
+        assert_eq!(metrics.wait_for_finality_timeout.get(), 4);
+        assert_eq!(metrics.req_in_flight_single_writer.get(), 0);
+        assert_eq!(metrics.req_in_flight_shared_object.get(), 0);
+        assert_eq!(metrics.wait_for_finality_in_flight.get(), 0);
+        assert_eq!(metrics.request_latency_single_writer.get_sample_count(), 7);
+        assert_eq!(metrics.request_latency_shared_obj.get_sample_count(), 1);
+        assert_eq!(
+            metrics
+                .wait_for_finality_latency_single_writer
+                .get_sample_count(),
+            7
+        );
+        assert_eq!(
+            metrics
+                .wait_for_finality_latency_shared_obj
+                .get_sample_count(),
+            1
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn transaction_driver_request_metrics_release_gauges_on_cancellation() {
+        let (_state, orchestrator, _tempdir, _reconfig_tx) =
+            build_orchestrator_with_pcool(true).await;
+        let metrics = &orchestrator.metrics;
+        {
+            let request = orchestrator.record_transaction_driver_request(
+                true,
+                std::future::pending::<Result<(), QuorumDriverError>>(),
+            );
+            tokio::pin!(request);
+            assert!(futures::poll!(&mut request).is_pending());
+            assert_eq!(metrics.req_in_flight_shared_object.get(), 1);
+            assert_eq!(metrics.wait_for_finality_in_flight.get(), 1);
+        }
+        assert_eq!(metrics.req_in_flight_shared_object.get(), 0);
+        assert_eq!(metrics.wait_for_finality_in_flight.get(), 0);
+        assert_eq!(metrics.good_response_shared_object.get(), 0);
+        assert_eq!(metrics.wait_for_finality_finished.get(), 0);
+        assert_eq!(metrics.wait_for_finality_timeout.get(), 0);
+        assert_eq!(metrics.request_latency_shared_obj.get_sample_count(), 1);
     }
 
     /// A flag-off boot builds the quorum driver and runs WAL recovery at
