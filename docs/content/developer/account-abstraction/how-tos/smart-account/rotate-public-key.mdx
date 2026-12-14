@@ -14,7 +14,7 @@ import SmartAccountExamples from '../../../../_snippets/developer/move/smart-acc
 
 <SmartAccountAvailability />
 
-This how-to demonstrates how to replace the public key of a [`SmartAccount`](../../explanations/smart-account/overview.mdx) that uses the built-in authenticator, for example after a key is lost or exposed. The account keeps its address, its objects and its authenticator; only the key it checks signatures against changes.
+This how-to demonstrates how to replace the public key of a [`SmartAccount`](../../explanations/smart-account/overview.mdx) that uses the built-in authenticator, for example when the key may be exposed and you still hold it. The account keeps its address, its objects and its authenticator; only the key it checks signatures against changes.
 
 The rotation is a transaction sent by the account, so the **current** key authenticates it. It calls [`smart_account_builtin_authenticator::rotate_public_key`](../../../references/framework/devnet/iota/smart_account_builtin_authenticator.mdx#iota_smart_account_builtin_authenticator_rotate_public_key) with the **new** key and the new key holder's [key proof](../../explanations/smart-account/key-proof.mdx).
 

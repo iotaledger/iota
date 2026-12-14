@@ -115,6 +115,20 @@ fun add_public_key_rejects_another_sender() {
 }
 
 #[test]
+#[expected_failure(abort_code = ed25519_authenticator::EInvalidPublicKey)]
+fun add_public_key_rejects_an_invalid_key() {
+    let mut scenario = test_scenario::begin(@0x0);
+    let account_address = create_account_with_authenticator(&mut scenario, b"authenticate_v2");
+
+    scenario.next_tx(account_address);
+    let mut account = scenario.take_shared<SmartAccount>();
+    ed25519_authenticator::remove_public_key(&mut account, scenario.ctx());
+    ed25519_authenticator::add_public_key(&mut account, b"not a key", scenario.ctx());
+
+    abort
+}
+
+#[test]
 #[expected_failure(abort_code = 0, location = iota::dynamic_field)]
 fun add_public_key_rejects_a_second_key() {
     let mut scenario = test_scenario::begin(@0x0);

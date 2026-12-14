@@ -21,6 +21,8 @@ const EInvalidSignature: vector<u8> = b"The signature is not valid for the accou
 #[error(code = 1)]
 const EKeyInUse: vector<u8> =
     b"The account still uses this authenticator, which needs the key to authenticate.";
+#[error(code = 2)]
+const EInvalidPublicKey: vector<u8> = b"The public key is not a valid Ed25519 public key.";
 
 // === Structs ===
 
@@ -30,8 +32,11 @@ public struct Ed25519PublicKeyFieldName has copy, drop, store {}
 // === Public Functions ===
 
 /// Adds the raw 32-byte Ed25519 `public_key` that `authenticate` checks to the
-/// account. Aborts if the transaction sender is not the account.
+/// account. Aborts if `public_key` is not a valid Ed25519 public key: with
+/// such a key, `authenticate` would refuse every transaction of the account.
+/// Aborts if the transaction sender is not the account.
 public fun add_public_key(account: &mut SmartAccount, public_key: vector<u8>, ctx: &TxContext) {
+    assert!(ed25519::ed25519_validate_pubkey(&public_key), EInvalidPublicKey);
     account.add_field(Ed25519PublicKeyFieldName {}, public_key, ctx);
 }
 

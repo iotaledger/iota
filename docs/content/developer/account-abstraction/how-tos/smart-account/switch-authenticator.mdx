@@ -30,10 +30,10 @@ To move from one custom authenticator to another, use [`smart_account::rotate_au
 
 1. Write the custom authenticator. This one checks an Ed25519 signature over the transaction digest against a key that it keeps in an account field of its own: the field of the built-in authenticator's key can only be changed by `smart_account_builtin_authenticator`. Publish the package.
 
-```move file=<rootDir>/examples/move/abstract_iota_accounts/smart_account_custom_authenticator/sources/ed25519_authenticator.move#L27-L60
+```move file=<rootDir>/examples/move/abstract_iota_accounts/smart_account_custom_authenticator/sources/ed25519_authenticator.move#L29-L65
 ```
 
-```move file=<rootDir>/examples/move/abstract_iota_accounts/smart_account_custom_authenticator/sources/ed25519_authenticator.move#L69-L82
+```move file=<rootDir>/examples/move/abstract_iota_accounts/smart_account_custom_authenticator/sources/ed25519_authenticator.move#L74-L87
 ```
 
 2. Switch to the custom authenticator in one transaction sent by the account: store the custom authenticator's key, create the `AuthenticatorFunctionRefV1<SmartAccount>` from the package's metadata object, and call `rotate_to_custom_authenticator_v1`. The account's current key authenticates this transaction through the built-in authenticator.
