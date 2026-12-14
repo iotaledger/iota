@@ -143,8 +143,10 @@ fn build_proto_services(out_dir: &Path) -> Result<FileDescriptorSet> {
             &["proto/"],
         )?;
 
-    let descriptor_bytes = std::fs::read(descriptor_path)?;
-    Ok(FileDescriptorSet::decode(descriptor_bytes.as_slice())?)
+    let descriptor_bytes = std::fs::read(&descriptor_path)
+        .map_err(|e| format!("reading descriptor set {}: {e}", descriptor_path.display()))?;
+    FileDescriptorSet::decode(descriptor_bytes.as_slice())
+        .map_err(|e| format!("decoding descriptor set {}: {e}", descriptor_path.display()).into())
 }
 
 /// Writes `VALIDATOR_METHOD_PATHS` for the validator and health services.
@@ -194,7 +196,8 @@ fn generate_method_paths(
          pub const VALIDATOR_METHOD_PATHS: [&str; {count}] = [\n    {entries}\n];\n"
     );
 
-    std::fs::write(out_dir.join("validator_method_paths.rs"), code)?;
+    let path = out_dir.join("validator_method_paths.rs");
+    std::fs::write(&path, code).map_err(|e| format!("writing {}: {e}", path.display()))?;
     Ok(())
 }
 

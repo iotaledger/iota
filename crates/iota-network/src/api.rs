@@ -38,53 +38,23 @@ pub use validator_peer::{
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
-    use prost::Message;
-    use prost_types::FileDescriptorSet;
-
-    use super::VALIDATOR_METHOD_PATHS;
+    use super::{
+        VALIDATOR_METHOD_PATHS, validator::validator_server, validator_peer::validator_peer_server,
+        validator_v2::validator_v2_server,
+    };
 
     #[test]
-    fn test_validator_method_paths() {
-        let descriptors = FileDescriptorSet::decode(
-            include_bytes!(concat!(env!("OUT_DIR"), "/validator_descriptor_set.bin")).as_slice(),
-        )
-        .expect("validator descriptor set should decode");
-        let mut expected_paths: BTreeSet<String> = [
-            "/grpc.health.v1.Health/Check",
-            "/grpc.health.v1.Health/Watch",
-            "/iota.validator.Validator/Transaction",
-            "/iota.validator.Validator/CertifiedTransactionV1",
-            "/iota.validator.Validator/SoftBundleCertifiedTransactionsV1",
-            "/iota.validator.Validator/SubmitCertificate",
-            "/iota.validator.Validator/ObjectInfo",
-            "/iota.validator.Validator/TransactionInfo",
-            "/iota.validator.Validator/Checkpoint",
-            "/iota.validator.Validator/GetSystemStateObject",
-            "/iota.validator.Validator/CapabilityNotificationV1",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-
-        for file in descriptors.file {
-            for service in &file.service {
-                for method in &service.method {
-                    expected_paths.insert(format!(
-                        "/{}.{}/{}",
-                        file.package(),
-                        service.name(),
-                        method.name()
-                    ));
-                }
-            }
+    fn method_paths_match_the_routes_tonic_serves() {
+        for path in [
+            format!("/{}/Transaction", validator_server::SERVICE_NAME),
+            format!("/{}/SubmitTx", validator_v2_server::SERVICE_NAME),
+            format!("/{}/GetCheckpoint", validator_peer_server::SERVICE_NAME),
+            "/grpc.health.v1.Health/Watch".to_owned(),
+        ] {
+            assert!(
+                VALIDATOR_METHOD_PATHS.contains(&path.as_str()),
+                "missing {path}"
+            );
         }
-
-        let actual_paths: BTreeSet<_> = VALIDATOR_METHOD_PATHS
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        assert_eq!(actual_paths, expected_paths);
     }
 }

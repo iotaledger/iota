@@ -53,7 +53,6 @@ tonic-prost-build = "0.14"
 
 [dev-dependencies]
 # external dependencies
-prost-types.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
