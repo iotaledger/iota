@@ -37,10 +37,10 @@ pub trait CoinExt<T>: Sized + coin_ext::Sealed {
     /// maximum
     fn add(&mut self, balance: Balance<T>) -> Result<(), ExecutionError>;
 
-    // Split amount out of this coin to a new coin.
-    // Related coin objects need to be updated in temporary_store to persist the
-    // changes, including creating the coin object related to the newly created
-    // coin.
+    /// Split amount out of this coin to a new coin.
+    /// Related coin objects need to be updated in temporary_store to persist the
+    /// changes, including creating the coin object related to the newly created
+    /// coin.
     fn split(&mut self, amount: u64, new_coin_id: ObjectId) -> Result<Self, ExecutionError>;
 
     /// BCS encoding of this coin.
