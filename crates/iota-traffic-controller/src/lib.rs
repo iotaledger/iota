@@ -586,8 +586,10 @@ impl TrafficController {
 
     /// Adds the access rule `action` `network`, where `network` is an IP
     /// address or a CIDR network, and returns where the node put it, with
-    /// notes for the operator: on allow rules that a new deny rule holds, and
-    /// on an IPv6 allow rule longer than the prefix that the policies count.
+    /// notes for the operator: on allow rules that a new deny rule holds, on
+    /// listed forwarders that it stops, and on an IPv6 allow rule longer than
+    /// the prefix that the policies count, with no allow rule for the whole
+    /// prefix.
     /// The next check applies it. The node puts the rule before the first rule
     /// that holds `network`, or at the end. The rule lasts until
     /// the node restarts. Drops the direct block of each client that an allow
@@ -613,8 +615,9 @@ impl TrafficController {
     }
 
     /// Removes the access rule `action` `network`, and returns whether the
-    /// rules held it, with a note when no allow rule is left under the default
-    /// action `deny`. The network is compared in its canonical form, so
+    /// rules held it, with notes when no allow rule is left under the default
+    /// action `deny`, and when a deny rule then stops a listed forwarder. The
+    /// network is compared in its canonical form, so
     /// `::ffff:198.51.100.0/120` removes `198.51.100.0/24`. Drops the direct
     /// block of each client that an allow rule then decides for as a whole.
     /// Logs the unblock line only for a block in force whose block line was
