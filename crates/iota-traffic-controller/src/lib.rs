@@ -6735,9 +6735,9 @@ mod tests {
                 [format!(
                     "A policy blocked the forwarder 10.0.0.5 for 120 seconds because of {}. The \
                      node refuses every request that takes it as the client until the block \
-                     ends. It still serves the requests in which a forwarder names another \
-                     user. It logs no block line, so that a firewall does not ban the \
-                     forwarder.",
+                     ends. It still serves the users that a forwarder names outside the \
+                     blocked key. It logs no block line, so that a firewall does not ban \
+                     the forwarder.",
                     count_limit_reason(limit)
                 )],
                 "{context}"
