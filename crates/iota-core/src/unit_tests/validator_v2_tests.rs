@@ -769,7 +769,7 @@ async fn wait_until_queued(validator: &TestValidator, count: i64) {
 /// Submits `first` and `second`, which use the same coin, at the same time on
 /// `validator`. Asserts that one is submitted to consensus, that the other is
 /// refused for the soft lock conflict at no weight, and that only one dry run
-/// reached the transaction body.
+/// took its soft locks.
 async fn assert_conflicting_submissions_get_one_dry_run(
     validator: &TestValidator,
     first: TransactionEnvelope,

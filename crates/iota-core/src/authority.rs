@@ -872,7 +872,7 @@ impl AuthorityMetrics {
                 .unwrap(),
             attestation_dry_runs_total: register_int_counter_with_registry!(
                 "attestation_dry_runs_total",
-                "Number of attestation dry runs that reached the transaction body",
+                "Number of attestation dry runs that took their soft locks",
                 registry,
             )
                 .unwrap(),
