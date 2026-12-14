@@ -119,7 +119,7 @@ The node compares rules in their canonical form, so `10.0.0.1`, `10.0.0.1/32` an
 
 A rule that several earlier rules hold only together, such as a `/24` after its two `/25` halves, is not an error.
 
-An unknown key inside `access-rules` makes the node refuse to start, because a misspelled `rules` would drop every rule. A key that `policy-config` does not know elsewhere has no effect.
+An unknown key directly under `access-rules` makes the node refuse to start, because a misspelled `rules` would drop every rule. A key that `policy-config` does not know elsewhere has no effect.
 
 A deny rule refuses the request in the node only. The spam and error policies then no longer count the client, so the node logs no `client_blocked` line for it, and a host firewall that acts on these lines no longer bans it. To keep an attacking network out at the host, add the network to the host firewall.
 
@@ -288,6 +288,8 @@ After enabling the `TrafficController`, monitor your node's metrics to ensure le
 - `traffic_control_unresolved_client_requests`
 - `connection_blocklist_ttl_sec`
 - `proxy_blocklist_ttl_sec`
+
+Most traffic-control metrics have the level `debug`, so the node hides them by default. Set `metrics.groups.traffic-control: debug` in the node config to show them.
 
 Start with `dry-run: true` to observe what would be blocked without actually blocking traffic, then adjust thresholds as needed before setting `dry-run: false`.
 
