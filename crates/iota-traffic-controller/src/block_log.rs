@@ -37,8 +37,9 @@ pub(crate) fn log_block(client: IpAddr, ipv6_prefix_len: u8, reason: BlockReason
     );
 }
 
-/// Logs that the node no longer refuses `client`, which an operator unblocked
-/// through the admin API. `client` is a blocklist key, as for [`log_block`].
+/// Logs that the node no longer refuses `client`: an operator unblocked it
+/// through the admin API, or a change of the access rules lifted its block.
+/// `client` is a blocklist key, as for [`log_block`].
 /// A firewall that acts on the block line can lift its ban on this line.
 pub(crate) fn log_unblock(client: IpAddr, ipv6_prefix_len: u8) {
     info!(
