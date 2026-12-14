@@ -59,7 +59,9 @@
 //!    (`pcool_max_input_objects_validated_per_commit`) — a transaction whose declared inputs do not
 //!    fit in what is left of it is dropped with a retriable error, and the loop goes on. The count
 //!    depends only on the commit's transactions and the checks before it, so every validator drops
-//!    the same ones. `ReadAhead` counts the transactions it picks against the same limit, so a
+//!    the same ones. The count includes the inputs of the copy's Move authenticators, which another
+//!    copy of the digest need not carry, so the drop of a copy with one leaves the digest open for
+//!    a later copy. `ReadAhead` counts the transactions it picks against the same limit, so a
 //!    commit reads at most twice the limit. A replayed commit repeats these drops as saved and
 //!    counts nothing.
 //! 9. `handle_transaction_validation_checks_at_commit()` — drop with error. An attested transaction
@@ -826,9 +828,8 @@ pub async fn validate_and_resolve_conflicts(
         // The limit on the input objects validated per commit. Counted after
         // the lock and dependency checks, so a transaction they drop does not
         // use it up. A transaction that does not fit is dropped and the loop
-        // goes on, so a smaller one after it can still be kept. The drop holds
-        // for every copy of the digest at this commit, and a resubmission can
-        // be kept at a later one.
+        // goes on, so a smaller one after it can still be kept. A
+        // resubmission can be kept at a later commit.
         let declared = declared_input_objects(transaction.data(), protocol_config);
         declared_inputs = declared_inputs.saturating_add(declared);
         if !input_limit.try_count(declared) {
@@ -843,12 +844,12 @@ pub async fn validate_and_resolve_conflicts(
                 .metrics
                 .consensus_handler_validation_over_input_limit_transactions
                 .inc();
-            decisions.decide(
+            decisions.drop_over_input_limit(
                 digest,
-                PostConsensusDecision::DroppedOverInputLimit,
-                Some(IotaError::ValidatorOverloadedRetryAfter {
+                IotaError::ValidatorOverloadedRetryAfter {
                     retry_after_secs: OVER_INPUT_LIMIT_RETRY_AFTER_SECS,
-                }),
+                },
+                from_signatures(FailedCheck::InputLimit),
             );
             keep[i] = false;
             continue;
@@ -1517,6 +1518,23 @@ impl CommitDecisions {
             self.decide(digest, PostConsensusDecision::Dropped, Some(error));
         }
     }
+
+    /// Records the drop of one copy of `digest` at the commit's limit on input
+    /// objects with `error`. A count that includes inputs of the copy's own
+    /// signatures leaves the digest open for a later copy.
+    fn drop_over_input_limit(
+        &mut self,
+        digest: TransactionDigest,
+        error: IotaError,
+        from_signatures: bool,
+    ) {
+        let decision = PostConsensusDecision::DroppedOverInputLimit;
+        if from_signatures {
+            self.verdicts.insert(digest, (decision, Some(error)));
+        } else {
+            self.decide(digest, decision, Some(error));
+        }
+    }
 }
 
 /// The check a copy of a transaction failed, for
@@ -1538,6 +1556,9 @@ enum FailedCheck<'a> {
     /// An address signs with a plain signature although a claim made it
     /// explicit.
     PlainSignature,
+    /// The commit's limit on input objects, whose count includes the inputs
+    /// of this copy's Move authenticators.
+    InputLimit,
     /// Any other check of the inputs, deny rules and gas.
     Other,
 }
@@ -1556,8 +1577,10 @@ enum FailedCheck<'a> {
 /// dropped or unseen input is one the data names, or the package holding a
 /// signer account's authenticate function is denied. Any other drop of such
 /// a copy, including the other checks of the inputs, deny rules and gas, may
-/// come from the authenticator. A failed attestation is the copy's own
-/// whatever its signatures: a later copy may carry a valid one.
+/// come from the authenticator. So may a drop at the commit's limit on input
+/// objects, whose count includes the authenticator's inputs. A failed
+/// attestation is the copy's own whatever its signatures: a later copy may
+/// carry a valid one.
 ///
 /// A plain-signature drop is the copy's own: another copy of the same
 /// transaction can sign for that address with a Move authenticator and be
@@ -1610,6 +1633,7 @@ fn drop_may_come_from_signatures(
         FailedCheck::Data => false,
         // Returned before the match, like `Attestation`.
         FailedCheck::PlainSignature => true,
+        FailedCheck::InputLimit => true,
         FailedCheck::Other => true,
     }
 }

@@ -7402,6 +7402,40 @@ fn assert_kept(result: IotaResult<ValidationAtCommit>) {
 async fn setup_account_with_authenticator_in_object_basics(
     config_guard: Option<OverrideGuard>,
 ) -> (HandlerObjectStateSetup, VerifiedTransaction) {
+    let (s, account) = setup_sponsored_account_in_object_basics(config_guard).await;
+    let tx = account.transfer_authenticated_by(&s, account_authenticator(account.id));
+    (s, tx)
+}
+
+/// An account whose authenticate function is in `object_basics`, with the
+/// sponsor that pays for its transactions from one gas coin.
+struct SponsoredAccount {
+    id: ObjectId,
+    gas_id: ObjectId,
+    sponsor: Address,
+    sponsor_key: AccountPrivateKey,
+}
+
+impl SponsoredAccount {
+    /// The account's transfer with `authenticator` in place of its signature.
+    /// Every authenticator gives a copy of the same transaction.
+    fn transfer_authenticated_by(
+        &self,
+        s: &HandlerObjectStateSetup,
+        authenticator: MoveAuthenticatorV1,
+    ) -> VerifiedTransaction {
+        s.build_account_authenticated_transfer(
+            authenticator,
+            &self.gas_id,
+            self.sponsor,
+            &self.sponsor_key,
+        )
+    }
+}
+
+async fn setup_sponsored_account_in_object_basics(
+    config_guard: Option<OverrideGuard>,
+) -> (HandlerObjectStateSetup, SponsoredAccount) {
     let (sponsor, sponsor_key): (Address, AccountPrivateKey) = get_key_pair();
     let gas_id = ObjectId::random();
     let account_id = ObjectId::random();
@@ -7419,13 +7453,13 @@ async fn setup_account_with_authenticator_in_object_basics(
             s.package_id,
             Version::OBJECT_START,
         ));
-    let tx = s.build_account_authenticated_transfer(
-        account_authenticator(account_id),
-        &gas_id,
+    let account = SponsoredAccount {
+        id: account_id,
+        gas_id,
         sponsor,
-        &sponsor_key,
-    );
-    (s, tx)
+        sponsor_key,
+    };
+    (s, account)
 }
 
 /// Post-consensus validation does not resolve the account, but it still
@@ -9807,6 +9841,92 @@ async fn account_of_a_move_authenticator_counts_toward_the_limit() {
                 retry_after_secs: 1
             }
         )]
+    );
+    assert_eq!(
+        s.authority
+            .metrics
+            .consensus_handler_validation_declared_inputs
+            .get_sample_sum(),
+        2.0
+    );
+}
+
+/// The limit counts the inputs of a copy's Move authenticator, which another
+/// copy of the transaction need not carry. A copy that does not fit leaves
+/// the digest open, so a later copy in the same commit that fits is kept. A
+/// replay of the commit keeps it again.
+#[tokio::test]
+async fn copy_over_the_limit_with_a_move_authenticator_leaves_the_digest_open() {
+    let (s, account) =
+        setup_sponsored_account_in_object_basics(Some(limit_input_objects_per_commit(2))).await;
+    // A shared object as an argument: three input objects with the gas coin
+    // and the account.
+    let over = account.transfer_authenticated_by(
+        &s,
+        MoveAuthenticatorV1::new(
+            vec![CallArg::Shared(SharedObjectReference::new(
+                ObjectId::random(),
+                Version::OBJECT_START,
+                false,
+            ))],
+            vec![],
+            SharedObjectReference::new(account.id, Version::OBJECT_START, false),
+        ),
+    );
+    let fits = account.transfer_authenticated_by(&s, account_authenticator(account.id));
+    assert_eq!(over.digest(), fits.digest());
+    let copies = [over, fits.clone()];
+
+    let first = s.validate_at(1, &copies).await;
+
+    assert_eq!(first.kept, vec![*fits.digest()]);
+    assert!(first.dropped.is_empty(), "{:?}", first.dropped);
+    assert_eq!(
+        s.authority
+            .metrics
+            .consensus_handler_validation_over_input_limit_transactions
+            .get(),
+        1
+    );
+    assert_eq!(
+        s.saved_decision(1, fits.digest()),
+        Some(PostConsensusDecision::Kept)
+    );
+    assert_eq!(s.validate_at(1, &copies).await, first);
+}
+
+/// A drop at the limit on input objects is not the transaction's status. The
+/// waiters of the commit are told, a status request made after it waits, and
+/// the transaction is kept when sequenced again at the next commit.
+#[tokio::test]
+async fn drop_at_the_input_limit_is_not_recorded_as_the_transaction_status() {
+    let (s, transfers) = setup_transfers_under_input_limit(2, 2).await;
+    let over = &transfers[1];
+    let at_the_limit = IotaError::ValidatorOverloadedRetryAfter {
+        retry_after_secs: 1,
+    };
+    let waiters = s.drop_waiters(*over.digest()).await;
+
+    assert_eq!(
+        s.process_at_promptly(1, &transfers).await,
+        vec![*transfers[0].digest()]
+    );
+
+    assert_eq!(
+        s.saved_decision(1, over.digest()),
+        Some(PostConsensusDecision::DroppedOverInputLimit)
+    );
+    assert_eq!(
+        waiters.told().await,
+        (Some(at_the_limit.clone()), Some(at_the_limit))
+    );
+    assert_eq!(
+        s.drop_waiters(*over.digest()).await.told().await,
+        (None, None)
+    );
+    assert_eq!(
+        s.process_at_promptly(2, std::slice::from_ref(over)).await,
+        vec![*over.digest()]
     );
 }
 
