@@ -179,9 +179,11 @@ pub struct FreqThresholdConfig {
     /// Sustained response items per second allowed from a single direct
     /// client: the items, such as objects or transactions, that the node
     /// returns to it. The gRPC reads `GetObjects`, `GetTransactions`,
-    /// `ListOwnedObjects` and `ListDynamicFields` charge one for each item
-    /// that they return, and one request for the call to `client-threshold`. Absent, the limit is
-    /// off. Only `spam-policy-type` takes it: the node does not start with it under
+    /// `ListOwnedObjects`, `ListDynamicFields` and `ListSmartAccountsByKey`
+    /// charge one for each item that they return. `GetObjects` and
+    /// `GetTransactions` charge one request to `client-threshold` for each
+    /// item, and the list reads charge one request for the call. Absent, the
+    /// limit is off. Only `spam-policy-type` takes it: the node does not start with it under
     /// `error-policy-type`. The node charges only the items that `spam-sample-rate` samples,
     /// as for `client-threshold`. The burst is `burst-secs` of this rate. Zero blocks
     /// every client that gets an item; values above 10^9 are clamped.
@@ -193,7 +195,8 @@ pub struct FreqThresholdConfig {
     /// for each item the rendered fields that their read mask names: `json` of
     /// an object 1, `display` 2, `json_name` of a dynamic field 1 (and `json` 1,
     /// `display` 2 of its `field_object` and `child_object`), `json_contents` of
-    /// the events of a transaction 1. One item that charges more than the whole
+    /// the events of a transaction 1 (and `json` 1, `display` 2 of its
+    /// `input_objects` and `output_objects`). One item that charges more than the whole
     /// burst blocks the client at once. Otherwise as `response-items-threshold`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rendered_fields_threshold: Option<u64>,

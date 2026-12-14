@@ -13,8 +13,11 @@
 //! by a stream — while the layer only inspects the response status, so a batch
 //! would count as a single request regardless of how many items it carries.
 //! Handlers report each item through the [`TallyHandle`] request extension: an
-//! item counts as one request for the spam policy, and a per-item client error
-//! additionally feeds the error policy. A handler tallies its items in one of
+//! item of a batch counts as one request for the spam policy, and a per-item
+//! client error additionally feeds the error policy. A read of items reports
+//! its response items and rendered fields too. `GetObjects` and
+//! `GetTransactions` count one request for each item, and a list read counts
+//! one request for the call. A handler tallies its items in one of
 //! two ways. It tallies them before it returns, which also makes the layer
 //! skip its default per-request tally. Or it tallies them after it returns, as
 //! its response stream is consumed: it then calls
@@ -140,9 +143,11 @@ where
 /// A batch API's items are invisible to the transport-level layer: their
 /// per-item errors are embedded in an otherwise successful response, and a
 /// batch would otherwise count as a single request no matter how many items it
-/// carries. Reporting each item makes it count as one request for the spam
-/// policy and, on a client error, feeds the error policy — so batching cannot
-/// dilute a client's request rate or hide its errors.
+/// carries. Reporting each item of a batch makes it count as one request for
+/// the spam policy and, on a client error, feeds the error policy — so
+/// batching cannot dilute a client's request rate or hide its errors. A list
+/// read is not a batch: it counts one request for the call, and its items count
+/// as response items.
 ///
 /// If nothing tallied the request, it is charged as one request when the last
 /// copy of the handle is dropped. A copy kept past the request delays that
