@@ -37,7 +37,7 @@ use crate::name_commands;
 use crate::{
     PrintableResult,
     client_commands::{IotaClientCommands, implicit_deps_for_protocol_version, pkg_tree_shake},
-    global_options::GlobalOptions,
+    global_options::{GlobalOptions, global_options},
     keytool::{KeyToolCommand, lowercase_key_scheme},
     validator_commands::IotaValidatorCommand,
 };
@@ -133,30 +133,56 @@ pub enum IotaCommand {
 impl IotaCommand {
     pub async fn execute(self) -> Result<(), anyhow::Error> {
         move_package::package_hooks::register_package_hooks(Box::new(IotaPackageHooks));
+        self.global_options().scope(self.run()).await
+    }
+
+    fn global_options(&self) -> GlobalOptions {
+        match self {
+            IotaCommand::Client {
+                json,
+                accept_defaults,
+                ..
+            }
+            | IotaCommand::Validator {
+                json,
+                accept_defaults,
+                ..
+            } => GlobalOptions {
+                accept_defaults: *accept_defaults,
+                json: *json,
+            },
+            IotaCommand::KeyTool { json, .. } => GlobalOptions {
+                json: *json,
+                ..Default::default()
+            },
+            #[cfg(feature = "iota-names")]
+            IotaCommand::Name { json, .. } => GlobalOptions {
+                json: *json,
+                ..Default::default()
+            },
+            IotaCommand::Move { .. } | IotaCommand::Analyzer => GlobalOptions::default(),
+            #[cfg(feature = "gen-completions")]
+            IotaCommand::GenerateCompletions(_) => GlobalOptions::default(),
+        }
+    }
+
+    async fn run(self) -> Result<(), anyhow::Error> {
         match self {
             IotaCommand::KeyTool {
-                keystore_path,
-                json,
-                cmd,
+                keystore_path, cmd, ..
             } => {
                 let keystore_path =
                     keystore_path.unwrap_or(iota_config_dir()?.join(IOTA_KEYSTORE_FILENAME));
                 let mut keystore = Keystore::from(FileBasedKeystore::new(&keystore_path)?);
-                cmd.execute(&mut keystore).await?.print(!json);
+                cmd.execute(&mut keystore).await?.print();
                 Ok(())
             }
-            IotaCommand::Client {
-                config,
-                cmd,
-                json,
-                accept_defaults,
-            } => {
+            IotaCommand::Client { config, cmd, .. } => {
                 let config_path = config
                     .config
                     .unwrap_or(iota_config_dir()?.join(IOTA_CLIENT_CONFIG));
                 prompt_if_no_config(
                     &config_path,
-                    accept_defaults,
                     !matches!(cmd.as_deref(), Some(IotaClientCommands::NewEnv { .. })),
                     !matches!(cmd.as_deref(), Some(IotaClientCommands::NewAddress { .. })),
                 )?;
@@ -165,14 +191,7 @@ impl IotaCommand {
                     if let Some(env_override) = config.env {
                         context = context.with_env_override(env_override);
                     }
-                    let options = GlobalOptions {
-                        accept_defaults,
-                        json,
-                    };
-                    options
-                        .scope((*cmd).execute(&mut context))
-                        .await?
-                        .print(!json);
+                    (*cmd).execute(&mut context).await?.print();
                 } else {
                     // Print help
                     let mut app: Command = IotaCommand::command();
@@ -181,21 +200,12 @@ impl IotaCommand {
                 }
                 Ok(())
             }
-            IotaCommand::Validator {
-                config,
-                cmd,
-                json,
-                accept_defaults,
-            } => {
+            IotaCommand::Validator { config, cmd, .. } => {
                 let config_path = config.unwrap_or(iota_config_dir()?.join(IOTA_CLIENT_CONFIG));
-                prompt_if_no_config(&config_path, accept_defaults, true, true)?;
+                prompt_if_no_config(&config_path, true, true)?;
                 let mut context = WalletContext::new(&config_path)?;
                 if let Some(cmd) = cmd {
-                    let options = GlobalOptions {
-                        accept_defaults,
-                        json,
-                    };
-                    options.scope(cmd.execute(&mut context)).await?.print(!json);
+                    cmd.execute(&mut context).await?.print();
                 } else {
                     // Print help
                     let mut app: Command = IotaCommand::command();
@@ -222,7 +232,7 @@ impl IotaCommand {
                         let config = client_config
                             .config
                             .unwrap_or(iota_config_dir()?.join(IOTA_CLIENT_CONFIG));
-                        prompt_if_no_config(&config, false, true, true)?;
+                        prompt_if_no_config(&config, true, true)?;
                         let mut context = WalletContext::new(&config)?;
 
                         if let Some(env_override) = client_config.env {
@@ -350,7 +360,7 @@ impl IotaCommand {
                 execute_move_command(package_path.as_deref(), build_config, cmd)
             }
             #[cfg(feature = "iota-names")]
-            IotaCommand::Name { config, json, cmd } => {
+            IotaCommand::Name { config, cmd, .. } => {
                 eprintln!(
                     "{}",
                     "By using this service, you agree to the Terms & Conditions: iotanames.com/terms-of-service"
@@ -360,13 +370,9 @@ impl IotaCommand {
                 let config_path = config
                     .config
                     .unwrap_or(iota_config_dir()?.join(IOTA_CLIENT_CONFIG));
-                prompt_if_no_config(&config_path, false, true, true)?;
+                prompt_if_no_config(&config_path, true, true)?;
                 let mut context = WalletContext::new(&config_path)?;
-                let options = GlobalOptions {
-                    accept_defaults: false,
-                    json,
-                };
-                options.scope(cmd.execute(&mut context)).await?.print(!json);
+                cmd.execute(&mut context).await?.print();
                 Ok(())
             }
             IotaCommand::Analyzer => {
@@ -379,15 +385,12 @@ impl IotaCommand {
     }
 }
 
-fn prompt_for_environment(
-    wallet_conf_path: &Path,
-    accept_defaults: bool,
-) -> anyhow::Result<IotaEnv> {
+fn prompt_for_environment(wallet_conf_path: &Path) -> anyhow::Result<IotaEnv> {
     if let Some(v) = std::env::var_os("IOTA_CONFIG_WITH_RPC_URL") {
         return Ok(IotaEnv::new("custom", v.into_string().unwrap()));
     }
 
-    if accept_defaults {
+    if global_options().accept_defaults {
         print!(
             "Creating config file [{wallet_conf_path:?}] with default (Testnet) full node server and ed25519 key scheme."
         );
@@ -421,7 +424,6 @@ fn prompt_for_environment(
 
 fn prompt_if_no_config(
     wallet_conf_path: &Path,
-    accept_defaults: bool,
     prompt_for_env: bool,
     generate_address: bool,
 ) -> anyhow::Result<()> {
@@ -445,7 +447,7 @@ fn prompt_if_no_config(
         let keystore = Keystore::from(FileBasedKeystore::new(&keystore_path)?);
         let mut config = IotaClientConfig::new(keystore).with_default_envs();
         if prompt_for_env {
-            let env = prompt_for_environment(wallet_conf_path, accept_defaults)?;
+            let env = prompt_for_environment(wallet_conf_path)?;
             let alias = env.alias().clone();
             config.set_env(env);
             config.set_active_env(alias);
@@ -455,7 +457,7 @@ fn prompt_if_no_config(
             println!("Using existing address {existing_address} as active address.");
             config = config.with_active_address(*existing_address);
         } else if generate_address {
-            let key_scheme = if accept_defaults {
+            let key_scheme = if global_options().accept_defaults {
                 SignatureScheme::Ed25519
             } else {
                 print!(

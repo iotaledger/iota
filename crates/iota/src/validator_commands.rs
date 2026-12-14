@@ -627,12 +627,12 @@ async fn call_0x5(
 }
 
 impl PrintableResult for IotaValidatorCommandResponse {
-    fn print(&self, pretty: bool) {
+    fn print(&self) {
         match self {
             // Already formatted as text or JSON in `execute`, following `--json`.
             Self::DisplayMetadata(resp) | Self::List(resp) => println!("{resp}"),
-            _ if pretty => println!("{self}"),
-            _ => println!("{self:?}"),
+            _ if global_options().json => println!("{self:?}"),
+            _ => println!("{self}"),
         }
     }
 }
