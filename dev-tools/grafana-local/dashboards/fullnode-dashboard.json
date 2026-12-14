@@ -30,7 +30,7 @@
         "y": 0
       },
       "id": 100,
-      "title": "Transaction Orchestrator - Overview",
+      "title": "Transaction Driver - Overview",
       "type": "row"
     },
     {
@@ -61,7 +61,7 @@
               }
             ]
           },
-          "unit": "short"
+          "unit": "ops"
         },
         "overrides": []
       },
@@ -73,7 +73,7 @@
       },
       "id": 1,
       "options": {
-        "colorMode": "background",
+        "colorMode": "none",
         "graphMode": "area",
         "justifyMode": "auto",
         "orientation": "auto",
@@ -92,12 +92,12 @@
       "pluginVersion": "11.2.1",
       "targets": [
         {
-          "expr": "sum(tx_orchestrator_req_in_flight{host=~\"$host\"})",
+          "expr": "sum by (host) (rate(transaction_driver_total_transactions_submitted{host=~\"$host\"}[$__rate_interval]))",
           "legendFormat": "{{host}}",
           "refId": "A"
         }
       ],
-      "title": "TX Orchestrator In Flight",
+      "title": "Transactions Submitted/s",
       "type": "stat"
     },
     {
@@ -128,7 +128,7 @@
               }
             ]
           },
-          "unit": "short"
+          "unit": "ops"
         },
         "overrides": []
       },
@@ -140,7 +140,7 @@
       },
       "id": 2,
       "options": {
-        "colorMode": "background",
+        "colorMode": "none",
         "graphMode": "area",
         "justifyMode": "auto",
         "orientation": "auto",
@@ -159,12 +159,12 @@
       "pluginVersion": "11.2.1",
       "targets": [
         {
-          "expr": "sum(tx_orchestrator_wait_for_finality_in_flight{host=~\"$host\"})",
+          "expr": "sum by (host) (rate(transaction_driver_executed_transactions{host=~\"$host\"}[$__rate_interval]))",
           "legendFormat": "{{host}}",
           "refId": "A"
         }
       ],
-      "title": "Finality Wait In Flight",
+      "title": "Transactions Executed/s",
       "type": "stat"
     },
     {
@@ -195,7 +195,7 @@
               }
             ]
           },
-          "unit": "short"
+          "unit": "ops"
         },
         "overrides": []
       },
@@ -207,7 +207,7 @@
       },
       "id": 3,
       "options": {
-        "colorMode": "background",
+        "colorMode": "none",
         "graphMode": "area",
         "justifyMode": "auto",
         "orientation": "auto",
@@ -226,12 +226,12 @@
       "pluginVersion": "11.2.1",
       "targets": [
         {
-          "expr": "sum(tx_orchestrator_local_execution_in_flight{host=~\"$host\"})",
+          "expr": "sum by (host) (rate(transaction_driver_validator_submit_transaction_successes{host=~\"$host\"}[$__rate_interval]))",
           "legendFormat": "{{host}}",
           "refId": "A"
         }
       ],
-      "title": "Local Execution In Flight",
+      "title": "Validator Submission Successes/s",
       "type": "stat"
     },
     {
@@ -264,7 +264,7 @@
               }
             ]
           },
-          "unit": "percentunit"
+          "unit": "short"
         },
         "overrides": []
       },
@@ -276,7 +276,7 @@
       },
       "id": 4,
       "options": {
-        "colorMode": "background",
+        "colorMode": "none",
         "graphMode": "area",
         "justifyMode": "auto",
         "orientation": "auto",
@@ -295,12 +295,12 @@
       "pluginVersion": "11.2.1",
       "targets": [
         {
-          "expr": "rate(tx_orchestrator_wait_for_finality_timeout{host=~\"$host\"}[$__rate_interval]) / clamp_min(rate(tx_orchestrator_wait_for_finality_finished{host=~\"$host\"}[$__rate_interval]) + rate(tx_orchestrator_wait_for_finality_timeout{host=~\"$host\"}[$__rate_interval]), 0.001)",
+          "expr": "sum by (host) (rate(transaction_driver_submit_amplification_factor_sum{host=~\"$host\"}[$__rate_interval])) / sum by (host) (rate(transaction_driver_submit_amplification_factor_count{host=~\"$host\"}[$__rate_interval]))",
           "legendFormat": "{{host}}",
           "refId": "A"
         }
       ],
-      "title": "Finality Timeout Rate",
+      "title": "Mean Submission Amplification",
       "type": "stat"
     },
     {
@@ -312,7 +312,7 @@
         "y": 7
       },
       "id": 101,
-      "title": "Transaction Orchestrator - Request Flow",
+      "title": "Transaction Driver - Request Flow",
       "type": "row"
     },
     {
@@ -401,12 +401,12 @@
       },
       "targets": [
         {
-          "expr": "sum(rate(tx_orchestrator_total_req_received{host=~\"$host\"}[$__rate_interval])) by (tx_type)",
-          "legendFormat": "{{tx_type}} - {{host}}",
+          "expr": "rate(transaction_driver_total_transactions_submitted{host=~\"$host\"}[$__rate_interval])",
+          "legendFormat": "{{host}}",
           "refId": "A"
         }
       ],
-      "title": "Requests Received by TX Type",
+      "title": "Transaction Submissions",
       "type": "timeseries"
     },
     {
@@ -495,12 +495,12 @@
       },
       "targets": [
         {
-          "expr": "sum(rate(tx_orchestrator_good_response{host=~\"$host\"}[$__rate_interval])) by (tx_type)",
-          "legendFormat": "{{tx_type}} - {{host}}",
+          "expr": "rate(transaction_driver_executed_transactions{host=~\"$host\"}[$__rate_interval])",
+          "legendFormat": "{{host}}",
           "refId": "A"
         }
       ],
-      "title": "Good Responses by TX Type",
+      "title": "Executed Transactions",
       "type": "timeseries"
     },
     {
@@ -560,7 +560,7 @@
               }
             ]
           },
-          "unit": "short"
+          "unit": "ops"
         },
         "overrides": []
       },
@@ -589,22 +589,22 @@
       },
       "targets": [
         {
-          "expr": "sum(tx_orchestrator_req_in_flight{host=~\"$host\"}) by (tx_type)",
-          "legendFormat": "req {{tx_type}} - {{host}}",
+          "expr": "rate(transaction_driver_drive_transaction_errors{host=~\"$host\"}[$__rate_interval])",
+          "legendFormat": "driver {{error_type}} - {{host}}",
           "refId": "A"
         },
         {
-          "expr": "tx_orchestrator_wait_for_finality_in_flight{host=~\"$host\"}",
-          "legendFormat": "finality wait - {{host}}",
+          "expr": "rate(transaction_driver_validator_submit_transaction_errors{host=~\"$host\"}[$__rate_interval])",
+          "legendFormat": "submit {{validator}} {{error_type}} - {{host}}",
           "refId": "B"
         },
         {
-          "expr": "tx_orchestrator_local_execution_in_flight{host=~\"$host\"}",
-          "legendFormat": "local exec - {{host}}",
+          "expr": "rate(transaction_driver_effects_digest_mismatches{host=~\"$host\"}[$__rate_interval])",
+          "legendFormat": "effects mismatch - {{host}}",
           "refId": "C"
         }
       ],
-      "title": "In-Flight Breakdown",
+      "title": "Transaction Driver Errors/s",
       "type": "timeseries"
     },
     {
@@ -616,7 +616,7 @@
         "y": 24
       },
       "id": 102,
-      "title": "Transaction Orchestrator - Latency",
+      "title": "Transaction Driver - Latency",
       "type": "row"
     },
     {
@@ -705,17 +705,17 @@
       },
       "targets": [
         {
-          "expr": "histogram_quantile(0.5, sum(rate(tx_orchestrator_request_latency_bucket{host=~\"$host\"}[$__rate_interval])) by (le, tx_type))",
-          "legendFormat": "p50 {{tx_type}} - {{host}}",
+          "expr": "histogram_quantile(0.5, sum by (le, host) (rate(transaction_driver_settlement_finality_latency_bucket{host=~\"$host\"}[$__rate_interval])))",
+          "legendFormat": "p50 - {{host}}",
           "refId": "A"
         },
         {
-          "expr": "histogram_quantile(0.99, sum(rate(tx_orchestrator_request_latency_bucket{host=~\"$host\"}[$__rate_interval])) by (le, tx_type))",
-          "legendFormat": "p99 {{tx_type}} - {{host}}",
+          "expr": "histogram_quantile(0.99, sum by (le, host) (rate(transaction_driver_settlement_finality_latency_bucket{host=~\"$host\"}[$__rate_interval])))",
+          "legendFormat": "p99 - {{host}}",
           "refId": "B"
         }
       ],
-      "title": "Request Latency (P50/P99)",
+      "title": "Settlement Finality Latency (P50/P99)",
       "type": "timeseries"
     },
     {
@@ -804,17 +804,17 @@
       },
       "targets": [
         {
-          "expr": "histogram_quantile(0.5, sum(rate(tx_orchestrator_wait_for_finality_latency_bucket{host=~\"$host\"}[$__rate_interval])) by (le, tx_type))",
-          "legendFormat": "p50 {{tx_type}} - {{host}}",
+          "expr": "histogram_quantile(0.5, sum by (le, host) (rate(transaction_driver_submit_transaction_latency_bucket{host=~\"$host\"}[$__rate_interval])))",
+          "legendFormat": "p50 - {{host}}",
           "refId": "A"
         },
         {
-          "expr": "histogram_quantile(0.99, sum(rate(tx_orchestrator_wait_for_finality_latency_bucket{host=~\"$host\"}[$__rate_interval])) by (le, tx_type))",
-          "legendFormat": "p99 {{tx_type}} - {{host}}",
+          "expr": "histogram_quantile(0.99, sum by (le, host) (rate(transaction_driver_submit_transaction_latency_bucket{host=~\"$host\"}[$__rate_interval])))",
+          "legendFormat": "p99 - {{host}}",
           "refId": "B"
         }
       ],
-      "title": "Finality Wait Latency (P50/P99)",
+      "title": "Validator Submission Latency (P50/P99)",
       "type": "timeseries"
     },
     {
@@ -903,17 +903,17 @@
       },
       "targets": [
         {
-          "expr": "histogram_quantile(0.5, sum(rate(tx_orchestrator_local_execution_latency_bucket{host=~\"$host\"}[$__rate_interval])) by (le, tx_type))",
-          "legendFormat": "p50 {{tx_type}} - {{host}}",
+          "expr": "histogram_quantile(0.5, sum by (le, host) (rate(transaction_driver_certified_effects_ack_latency_bucket{host=~\"$host\"}[$__rate_interval])))",
+          "legendFormat": "p50 - {{host}}",
           "refId": "A"
         },
         {
-          "expr": "histogram_quantile(0.99, sum(rate(tx_orchestrator_local_execution_latency_bucket{host=~\"$host\"}[$__rate_interval])) by (le, tx_type))",
-          "legendFormat": "p99 {{tx_type}} - {{host}}",
+          "expr": "histogram_quantile(0.99, sum by (le, host) (rate(transaction_driver_certified_effects_ack_latency_bucket{host=~\"$host\"}[$__rate_interval])))",
+          "legendFormat": "p99 - {{host}}",
           "refId": "B"
         }
       ],
-      "title": "Local Execution Latency (P50/P99)",
+      "title": "Certified Effects Acknowledgment Latency (P50/P99)",
       "type": "timeseries"
     },
     {
@@ -925,7 +925,7 @@
         "y": 33
       },
       "id": 103,
-      "title": "Transaction Orchestrator - Execution Outcomes",
+      "title": "Transaction Driver - Acknowledgments",
       "type": "row"
     },
     {
@@ -1014,17 +1014,17 @@
       },
       "targets": [
         {
-          "expr": "rate(tx_orchestrator_wait_for_finality_finished{host=~\"$host\"}[$__rate_interval])",
-          "legendFormat": "finished - {{host}}",
+          "expr": "rate(transaction_driver_certified_effects_ack_attempts{host=~\"$host\"}[$__rate_interval])",
+          "legendFormat": "attempts - {{host}}",
           "refId": "A"
         },
         {
-          "expr": "rate(tx_orchestrator_wait_for_finality_timeout{host=~\"$host\"}[$__rate_interval])",
-          "legendFormat": "timeout - {{host}}",
+          "expr": "rate(transaction_driver_certified_effects_ack_successes{host=~\"$host\"}[$__rate_interval])",
+          "legendFormat": "successes - {{host}}",
           "refId": "B"
         }
       ],
-      "title": "Finality Outcomes",
+      "title": "Certified Effects Acknowledgments/s",
       "type": "timeseries"
     },
     {
@@ -1113,22 +1113,22 @@
       },
       "targets": [
         {
-          "expr": "rate(tx_orchestrator_local_execution_success{host=~\"$host\"}[$__rate_interval])",
-          "legendFormat": "success - {{host}}",
+          "expr": "rate(transaction_driver_rejected_acks{host=~\"$host\"}[$__rate_interval])",
+          "legendFormat": "rejected - {{host}}",
           "refId": "A"
         },
         {
-          "expr": "rate(tx_orchestrator_local_execution_timeout{host=~\"$host\"}[$__rate_interval])",
-          "legendFormat": "timeout - {{host}}",
+          "expr": "rate(transaction_driver_expiration_acks{host=~\"$host\"}[$__rate_interval])",
+          "legendFormat": "expired - {{host}}",
           "refId": "B"
         },
         {
-          "expr": "rate(tx_orchestrator_local_execution_failure{host=~\"$host\"}[$__rate_interval])",
-          "legendFormat": "failure - {{host}}",
+          "expr": "rate(transaction_driver_effects_digest_mismatches{host=~\"$host\"}[$__rate_interval])",
+          "legendFormat": "effects mismatch - {{host}}",
           "refId": "C"
         }
       ],
-      "title": "Local Execution Outcomes",
+      "title": "Rejections, Expirations and Effects Mismatches/s",
       "type": "timeseries"
     },
     {
@@ -1887,6 +1887,58 @@
       ],
       "title": "RPC Inflight & Connections",
       "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 85 },
+      "id": 107,
+      "panels": [],
+      "title": "Validator Client Monitor",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 86 },
+      "id": 23,
+      "targets": [
+        { "expr": "histogram_quantile(0.5, sum by (le, host, validator, operation_type) (rate(validator_client_observed_latency_bucket{host=~\"$host\"}[$__rate_interval])))", "legendFormat": "p50 {{validator}} {{operation_type}} - {{host}}", "refId": "A" },
+        { "expr": "histogram_quantile(0.99, sum by (le, host, validator, operation_type) (rate(validator_client_observed_latency_bucket{host=~\"$host\"}[$__rate_interval])))", "legendFormat": "p99 {{validator}} {{operation_type}} - {{host}}", "refId": "B" }
+      ],
+      "title": "Client-observed Validator Latency (P50/P99)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 86 },
+      "id": 24,
+      "targets": [
+        { "expr": "rate(validator_client_operation_success_total{host=~\"$host\"}[$__rate_interval])", "legendFormat": "success {{validator}} {{operation_type}} - {{host}}", "refId": "A" },
+        { "expr": "rate(validator_client_operation_failure_total{host=~\"$host\"}[$__rate_interval])", "legendFormat": "failure {{validator}} {{operation_type}} - {{host}}", "refId": "B" }
+      ],
+      "title": "Validator Client Operations/s",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 94 },
+      "id": 25,
+      "targets": [
+        { "expr": "validator_client_observed_performance{host=~\"$host\"}", "legendFormat": "{{validator}} - {{host}}", "refId": "A" }
+      ],
+      "title": "Validator Client Performance",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 94 },
+      "id": 26,
+      "targets": [
+        { "expr": "validator_client_observed_exploration{host=~\"$host\"}", "legendFormat": "{{validator}} - {{host}}", "refId": "A" }
+      ],
+      "title": "Validator Client Exploration",
+      "type": "timeseries"
     }
   ],
   "refresh": "10s",
@@ -1925,7 +1977,7 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(tx_orchestrator_total_req_received, host)",
+        "definition": "label_values(transaction_driver_total_transactions_submitted, host)",
         "hide": 0,
         "includeAll": true,
         "label": "Host",
@@ -1933,7 +1985,7 @@
         "name": "host",
         "options": [],
         "query": {
-          "query": "label_values(tx_orchestrator_total_req_received, host)",
+          "query": "label_values(transaction_driver_total_transactions_submitted, host)",
           "refId": "StandardVariableQuery"
         },
         "refresh": 2,

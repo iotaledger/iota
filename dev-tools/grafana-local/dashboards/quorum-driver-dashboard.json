@@ -60,7 +60,7 @@
               }
             ]
           },
-          "unit": "short"
+          "unit": "ops"
         },
         "overrides": []
       },
@@ -72,7 +72,7 @@
       },
       "id": 1,
       "options": {
-        "colorMode": "background",
+        "colorMode": "none",
         "graphMode": "area",
         "reduceOptions": {
           "calcs": [
@@ -93,11 +93,11 @@
           ]
         }
       },
-      "title": "Requests In Flight",
+      "title": "Transactions Submitted/s",
       "type": "stat",
       "targets": [
         {
-          "expr": "sum(current_requests_in_flight{host=~\"$host\"})",
+          "expr": "sum by (host) (rate(transaction_driver_total_transactions_submitted{host=~\"$host\"}[$__rate_interval]))",
           "legendFormat": "{{host}}"
         }
       ]
@@ -129,7 +129,7 @@
               }
             ]
           },
-          "unit": "short"
+          "unit": "ops"
         },
         "overrides": []
       },
@@ -141,7 +141,7 @@
       },
       "id": 2,
       "options": {
-        "colorMode": "background",
+        "colorMode": "none",
         "graphMode": "area",
         "reduceOptions": {
           "calcs": [
@@ -162,11 +162,11 @@
           ]
         }
       },
-      "title": "Transactions In Retry",
+      "title": "Transactions Executed/s",
       "type": "stat",
       "targets": [
         {
-          "expr": "sum(current_transactions_in_retry{host=~\"$host\"})",
+          "expr": "sum by (host) (rate(transaction_driver_executed_transactions{host=~\"$host\"}[$__rate_interval]))",
           "legendFormat": "{{host}}"
         }
       ]
@@ -235,7 +235,7 @@
       "type": "stat",
       "targets": [
         {
-          "expr": "histogram_quantile(0.5, sum(rate(quorum_driver_settlement_finality_latency_bucket{host=~\"$host\"}[$__rate_interval])) by (le))",
+          "expr": "histogram_quantile(0.5, sum by (le, host) (rate(transaction_driver_settlement_finality_latency_bucket{host=~\"$host\"}[$__rate_interval])))",
           "legendFormat": "{{host}}"
         }
       ]
@@ -304,7 +304,7 @@
       "type": "stat",
       "targets": [
         {
-          "expr": "histogram_quantile(0.99, sum(rate(quorum_driver_settlement_finality_latency_bucket{host=~\"$host\"}[$__rate_interval])) by (le))",
+          "expr": "histogram_quantile(0.99, sum by (le, host) (rate(transaction_driver_settlement_finality_latency_bucket{host=~\"$host\"}[$__rate_interval])))",
           "legendFormat": "{{host}}"
         }
       ]
@@ -377,16 +377,16 @@
       "type": "timeseries",
       "targets": [
         {
-          "expr": "rate(quorum_driver_total_requests{host=~\"$host\"}[$__rate_interval])",
-          "legendFormat": "Requests - {{host}}"
+          "expr": "rate(transaction_driver_total_transactions_submitted{host=~\"$host\"}[$__rate_interval])",
+          "legendFormat": "Submitted - {{host}}"
         },
         {
-          "expr": "rate(quorum_driver_total_enqueued{host=~\"$host\"}[$__rate_interval])",
-          "legendFormat": "Enqueued - {{host}}"
+          "expr": "rate(transaction_driver_validator_submit_transaction_successes{host=~\"$host\"}[$__rate_interval])",
+          "legendFormat": "Validator accepts {{validator}} - {{host}}"
         },
         {
-          "expr": "rate(quorum_driver_total_ok_responses{host=~\"$host\"}[$__rate_interval])",
-          "legendFormat": "OK Responses - {{host}}"
+          "expr": "rate(transaction_driver_executed_transactions{host=~\"$host\"}[$__rate_interval])",
+          "legendFormat": "Executed - {{host}}"
         }
       ]
     },
@@ -442,12 +442,12 @@
           "sort": 2
         }
       },
-      "title": "Error Responses by Type",
+      "title": "Transaction Driver Attempt Errors/s",
       "type": "timeseries",
       "targets": [
         {
-          "expr": "sum(rate(quorum_driver_total_err_responses{host=~\"$host\"}[$__rate_interval])) by (error)",
-          "legendFormat": "{{error}}"
+          "expr": "sum by (host, error_type) (rate(transaction_driver_drive_transaction_errors{host=~\"$host\"}[$__rate_interval]))",
+          "legendFormat": "{{host}} - {{error_type}}"
         }
       ]
     },
@@ -477,7 +477,7 @@
               "mode": "off"
             }
           },
-          "unit": "short"
+          "unit": "ops"
         },
         "overrides": []
       },
@@ -503,16 +503,16 @@
           "sort": 2
         }
       },
-      "title": "Inflight Requests & Retries",
+      "title": "Certified Effects Acknowledgments/s",
       "type": "timeseries",
       "targets": [
         {
-          "expr": "current_requests_in_flight{host=~\"$host\"}",
-          "legendFormat": "Inflight - {{host}}"
+          "expr": "rate(transaction_driver_certified_effects_ack_attempts{host=~\"$host\"}[$__rate_interval])",
+          "legendFormat": "Attempts - {{host}}"
         },
         {
-          "expr": "current_transactions_in_retry{host=~\"$host\"}",
-          "legendFormat": "In Retry - {{host}}"
+          "expr": "rate(transaction_driver_certified_effects_ack_successes{host=~\"$host\"}[$__rate_interval])",
+          "legendFormat": "Successes - {{host}}"
         }
       ]
     },
@@ -568,12 +568,12 @@
           "sort": 2
         }
       },
-      "title": "Retryable Overload Errors",
+      "title": "Validator Submission Errors/s",
       "type": "timeseries",
       "targets": [
         {
-          "expr": "rate(quorum_driver_total_retryable_overload_errors{host=~\"$host\"}[$__rate_interval])",
-          "legendFormat": "{{host}}"
+          "expr": "rate(transaction_driver_validator_submit_transaction_errors{host=~\"$host\"}[$__rate_interval])",
+          "legendFormat": "{{host}} - {{validator}} - {{error_type}}"
         }
       ]
     },
@@ -645,12 +645,12 @@
       "type": "timeseries",
       "targets": [
         {
-          "expr": "histogram_quantile(0.5, sum(rate(quorum_driver_settlement_finality_latency_bucket{host=~\"$host\"}[$__rate_interval])) by (le, tx_type))",
-          "legendFormat": "p50 {{tx_type}}"
+          "expr": "histogram_quantile(0.5, sum by (le, host) (rate(transaction_driver_settlement_finality_latency_bucket{host=~\"$host\"}[$__rate_interval])))",
+          "legendFormat": "p50 {{host}}"
         },
         {
-          "expr": "histogram_quantile(0.99, sum(rate(quorum_driver_settlement_finality_latency_bucket{host=~\"$host\"}[$__rate_interval])) by (le, tx_type))",
-          "legendFormat": "p99 {{tx_type}}"
+          "expr": "histogram_quantile(0.99, sum by (le, host) (rate(transaction_driver_settlement_finality_latency_bucket{host=~\"$host\"}[$__rate_interval])))",
+          "legendFormat": "p99 {{host}}"
         }
       ]
     },
@@ -706,12 +706,12 @@
           "sort": 2
         }
       },
-      "title": "Average Settlement Finality by Tx Type",
+      "title": "Average Settlement Finality by Host",
       "type": "timeseries",
       "targets": [
         {
-          "expr": "sum(rate(quorum_driver_settlement_finality_latency_sum{host=~\"$host\"}[$__rate_interval])) by (tx_type) / clamp_min(sum(rate(quorum_driver_settlement_finality_latency_count{host=~\"$host\"}[$__rate_interval])) by (tx_type), 1)",
-          "legendFormat": "{{tx_type}}"
+          "expr": "sum by (host) (rate(transaction_driver_settlement_finality_latency_sum{host=~\"$host\"}[$__rate_interval])) / sum by (host) (rate(transaction_driver_settlement_finality_latency_count{host=~\"$host\"}[$__rate_interval]))",
+          "legendFormat": "{{host}}"
         }
       ]
     },
@@ -783,12 +783,12 @@
       "type": "timeseries",
       "targets": [
         {
-          "expr": "histogram_quantile(0.5, sum(rate(quorum_driver_transaction_retry_count_bucket{host=~\"$host\"}[$__rate_interval])) by (le))",
-          "legendFormat": "p50 retries"
+          "expr": "histogram_quantile(0.5, sum by (le, host, result) (rate(transaction_driver_transaction_retries_bucket{host=~\"$host\"}[$__rate_interval])))",
+          "legendFormat": "p50 {{result}} - {{host}}"
         },
         {
-          "expr": "histogram_quantile(0.99, sum(rate(quorum_driver_transaction_retry_count_bucket{host=~\"$host\"}[$__rate_interval])) by (le))",
-          "legendFormat": "p99 retries"
+          "expr": "histogram_quantile(0.99, sum by (le, host, result) (rate(transaction_driver_transaction_retries_bucket{host=~\"$host\"}[$__rate_interval])))",
+          "legendFormat": "p99 {{result}} - {{host}}"
         }
       ]
     },
@@ -844,25 +844,81 @@
           "sort": 2
         }
       },
-      "title": "Attempt Times for OK Responses (P50 / P99)",
+      "title": "Submission Retries (P50 / P99)",
       "type": "timeseries",
       "targets": [
         {
-          "expr": "histogram_quantile(0.5, sum(rate(quorum_driver_attempt_times_ok_response_bucket{host=~\"$host\"}[$__rate_interval])) by (le))",
-          "legendFormat": "p50 attempts"
+          "expr": "histogram_quantile(0.5, sum by (le, host) (rate(transaction_driver_submit_transaction_retries_bucket{host=~\"$host\"}[$__rate_interval])))",
+          "legendFormat": "p50 {{host}}"
         },
         {
-          "expr": "histogram_quantile(0.99, sum(rate(quorum_driver_attempt_times_ok_response_bucket{host=~\"$host\"}[$__rate_interval])) by (le))",
-          "legendFormat": "p99 attempts"
+          "expr": "histogram_quantile(0.99, sum by (le, host) (rate(transaction_driver_submit_transaction_retries_bucket{host=~\"$host\"}[$__rate_interval])))",
+          "legendFormat": "p99 {{host}}"
         }
       ]
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 43 },
+      "id": 104,
+      "panels": [],
+      "title": "Transaction Driver Diagnostics",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 44 },
+      "id": 13,
+      "targets": [
+        { "expr": "rate(transaction_driver_validator_selections{host=~\"$host\"}[$__rate_interval])", "legendFormat": "{{validator}} - {{host}}", "refId": "A" }
+      ],
+      "title": "Validator Selections/s",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 44 },
+      "id": 14,
+      "targets": [
+        { "expr": "histogram_quantile(0.5, sum by (le, host) (rate(transaction_driver_submit_amplification_factor_bucket{host=~\"$host\"}[$__rate_interval])))", "legendFormat": "p50 {{host}}", "refId": "A" },
+        { "expr": "histogram_quantile(0.99, sum by (le, host) (rate(transaction_driver_submit_amplification_factor_bucket{host=~\"$host\"}[$__rate_interval])))", "legendFormat": "p99 {{host}}", "refId": "B" }
+      ],
+      "title": "Submission Amplification (P50/P99)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 52 },
+      "id": 15,
+      "targets": [
+        { "expr": "rate(transaction_driver_latency_check_runs{host=~\"$host\"}[$__rate_interval])", "legendFormat": "latency checks - {{host}}", "refId": "A" },
+        { "expr": "rate(transaction_driver_skip_cert_corroborated_rejections{host=~\"$host\"}[$__rate_interval])", "legendFormat": "corroborated rejections - {{host}}", "refId": "B" },
+        { "expr": "rate(transaction_driver_skip_cert_corroboration_unreachable{host=~\"$host\"}[$__rate_interval])", "legendFormat": "corroboration unreachable - {{host}}", "refId": "C" }
+      ],
+      "title": "Latency Checks and Skip-certification Corroboration/s",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 52 },
+      "id": 16,
+      "targets": [
+        { "expr": "rate(transaction_driver_rejected_acks{host=~\"$host\"}[$__rate_interval])", "legendFormat": "rejected - {{host}}", "refId": "A" },
+        { "expr": "rate(transaction_driver_expiration_acks{host=~\"$host\"}[$__rate_interval])", "legendFormat": "expired - {{host}}", "refId": "B" },
+        { "expr": "rate(transaction_driver_effects_digest_mismatches{host=~\"$host\"}[$__rate_interval])", "legendFormat": "effects mismatch - {{host}}", "refId": "C" }
+      ],
+      "title": "Rejections, Expirations and Effects Mismatches/s",
+      "type": "timeseries"
     }
   ],
   "refresh": "10s",
   "schemaVersion": 39,
   "tags": [
     "iota",
-    "quorum-driver"
+    "transaction-driver"
   ],
   "templating": {
     "list": [
@@ -892,13 +948,13 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(quorum_driver_total_requests, host)",
+        "definition": "label_values(transaction_driver_total_transactions_submitted, host)",
         "hide": 0,
         "includeAll": true,
         "multi": true,
         "name": "host",
         "query": {
-          "query": "label_values(quorum_driver_total_requests, host)",
+          "query": "label_values(transaction_driver_total_transactions_submitted, host)",
           "refId": "StandardVariableQuery"
         },
         "refresh": 2,
@@ -914,7 +970,7 @@
   },
   "timepicker": {},
   "timezone": "browser",
-  "title": "IOTA Quorum Driver",
+  "title": "IOTA Transaction Driver",
   "uid": "iota-quorum-driver",
   "version": 1
 }
