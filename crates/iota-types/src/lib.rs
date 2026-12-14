@@ -35,7 +35,6 @@ pub mod clock;
 pub mod coin;
 pub mod coin_manager;
 pub mod committee;
-pub mod config;
 pub mod crypto;
 pub mod deny_list_v1;
 pub mod deny_rule_governance;

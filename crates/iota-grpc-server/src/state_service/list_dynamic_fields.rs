@@ -12,13 +12,14 @@ use iota_grpc_types::{
         state_service::{ListDynamicFieldsRequest, ListDynamicFieldsResponse},
     },
 };
+use iota_node_storage::PageIter;
 use iota_sdk_types::{ObjectId, TypeTag};
-use iota_types::dynamic_field::visitor as DFV;
+use iota_types::{dynamic_field::visitor as DFV, object::Object, storage::PageSnapshotRef};
 use prost::Message;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    constants::validate_max_message_size,
+    constants::{MAX_ROWS_READ_PER_PAGE, validate_max_message_size},
     error::RpcError,
     metrics::{RequestMetrics, ResponseItemKind},
     types::GrpcReader,
@@ -35,6 +36,9 @@ const MAX_PAGE_SIZE: u32 = 1000;
 struct PageToken {
     parent: ObjectId,
     cursor: ObjectId,
+    /// The snapshot the next page reads from, so that the pages of one query
+    /// do not change while the node keeps indexing checkpoints.
+    snapshot: Option<PageSnapshotRef>,
 }
 
 /// Check whether the read mask requests any field that requires loading the
@@ -61,7 +65,8 @@ fn should_load_field(mask: &FieldMaskTree) -> bool {
 ///
 /// `parent` and `field_id` are set from the index key.  All other fields
 /// (kind, name, value, child_id, etc.) are populated by loading the actual
-/// field object when the read mask requests them.
+/// field object when the read mask requests them; `None` when that object is
+/// gone.
 fn get_dynamic_field(
     reader: &Arc<GrpcReader>,
     parent: &ObjectId,
@@ -85,11 +90,28 @@ fn get_dynamic_field(
     // deserialization error) the item is still returned with whatever fields
     // were populated before the failure — the index fields and, when requested,
     // `field_object` — so clients see every item and can detect partial data
-    // from the absence of the fields they asked for.
+    // from the absence of the fields they asked for. A field whose object is
+    // gone is skipped.
     if load_field {
+        let field_object = match reader.get_object(field_id) {
+            Ok(Some(field_object)) => field_object,
+            Ok(None) => {
+                // Removed since the index row was read, so it has nothing
+                // left to show.
+                tracing::debug!(
+                    "dynamic field object {field_id} referenced by index but not found in object store"
+                );
+                return Ok(None);
+            }
+            Err(e) => {
+                tracing::warn!("error loading dynamic field object {field_id}: {e}");
+                return Ok(Some(message));
+            }
+        };
         if let Err(e) = load_dynamic_field(
             reader,
             field_id,
+            &field_object,
             max_json_move_value_size,
             read_mask,
             &mut message,
@@ -103,24 +125,19 @@ fn get_dynamic_field(
     Ok(Some(message))
 }
 
-/// Load the field object and populate fields based on the read mask.
+/// Populate fields from `field_object`, the object of the field `field_id`,
+/// based on the read mask.
 ///
 /// Populates: `kind`, `name`, `json_name`, `value`, `value_type`, `child_id`,
 /// `field_object`, `child_object`.
 fn load_dynamic_field(
     reader: &Arc<GrpcReader>,
     field_id: &ObjectId,
+    field_object: &Object,
     max_json_move_value_size: usize,
     read_mask: &FieldMaskTree,
     message: &mut DynamicField,
 ) -> Result<(), RpcError> {
-    let Some(field_object) = reader.get_object(field_id).map_err(RpcError::from)? else {
-        tracing::debug!(
-            "dynamic field object {field_id} referenced by index but not found in object store"
-        );
-        return Ok(());
-    };
-
     let Some(move_object) = field_object.data.as_opt_struct() else {
         return Ok(());
     };
@@ -322,18 +339,34 @@ pub(crate) fn list_dynamic_fields(
         }
     }
 
-    let cursor = page_token.map(|t| t.cursor);
+    let cursor = page_token.as_ref().map(|t| t.cursor);
+    let requested_snapshot = page_token.and_then(|t| t.snapshot);
     let load_field = should_load_field(&read_mask);
 
-    let mut iter = reader.dynamic_field_iter(parent_id, cursor)?;
+    let PageIter { mut iter, snapshot } =
+        reader.dynamic_field_page_iter(parent_id, cursor, requested_snapshot)?;
+    let next_page_token = |cursor| {
+        if let Some(snapshot) = snapshot {
+            reader.extend_page_snapshot(snapshot);
+        }
+        encode_page_token(&PageToken {
+            parent: parent_id,
+            cursor,
+            snapshot,
+        })
+    };
 
     let mut items = Vec::with_capacity(page_size);
     let mut size_bytes = 0usize;
-    let mut last_field_id: Option<ObjectId> = None;
+    // The last row read, whether returned or skipped; the next page continues
+    // after it.
+    let mut last_read: Option<ObjectId> = None;
+    let mut read = 0usize;
 
     for result in iter.by_ref() {
         let key = result.map_err(RpcError::from)?;
         let field_id = key.field_id;
+        read += 1;
 
         let Some(df) = get_dynamic_field(
             &reader,
@@ -344,6 +377,10 @@ pub(crate) fn list_dynamic_fields(
             load_field,
         )?
         else {
+            last_read = Some(field_id);
+            if read >= MAX_ROWS_READ_PER_PAGE {
+                break;
+            }
             continue;
         };
 
@@ -353,23 +390,19 @@ pub(crate) fn list_dynamic_fields(
         // If adding this item would exceed the message size limit, stop.
         // Always include at least one item to guarantee forward progress.
         // The current item doesn't fit — it becomes the start of the next
-        // page.  Use last_field_id as cursor (the last successfully added
-        // item).
+        // page, which continues after the last row read before it.
         if !items.is_empty() && size_bytes + item_size > max_message_size {
             let response = ListDynamicFieldsResponse::default()
                 .with_dynamic_fields(items)
-                .with_next_page_token(encode_page_token(&PageToken {
-                    parent: parent_id,
-                    cursor: last_field_id.expect("items is non-empty"),
-                }));
+                .with_next_page_token(next_page_token(last_read.expect("items is non-empty")));
             return Ok(response);
         }
 
         items.push(df);
         size_bytes += item_size;
-        last_field_id = Some(field_id);
+        last_read = Some(field_id);
 
-        if items.len() >= page_size {
+        if items.len() >= page_size || read >= MAX_ROWS_READ_PER_PAGE {
             break;
         }
     }
@@ -379,11 +412,8 @@ pub(crate) fn list_dynamic_fields(
 
     let mut response = ListDynamicFieldsResponse::default().with_dynamic_fields(items);
     if has_more {
-        if let Some(cursor_id) = last_field_id {
-            response = response.with_next_page_token(encode_page_token(&PageToken {
-                parent: parent_id,
-                cursor: cursor_id,
-            }));
+        if let Some(cursor_id) = last_read {
+            response = response.with_next_page_token(next_page_token(cursor_id));
         }
     }
 

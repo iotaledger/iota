@@ -40,7 +40,6 @@ use derive_more::Display;
 use iota_protocol_config::ProtocolConfig;
 use iota_sdk_move_types::iota_framework::{
     object::{ID, UID},
-    package::UpgradeTicket,
     vec_map::{Entry, VecMap},
 };
 use iota_sdk_types::{
@@ -129,22 +128,6 @@ impl TryFrom<u8> for UpgradePolicy {
             _ => Err(()),
         }
     }
-}
-
-/// Rust representation of `iota::package::UpgradeCap`.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct UpgradeCap {
-    pub id: UID,
-    pub package: ID,
-    pub version: u64,
-    pub policy: u8,
-}
-
-/// Rust representation of `iota::package::UpgradeReceipt`.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct UpgradeReceipt {
-    pub cap: ID,
-    pub package: ID,
 }
 
 mod move_package_ext {
@@ -424,30 +407,6 @@ impl MovePackageExt for MovePackage {
         include_code: bool,
     ) -> IotaResult<BTreeMap<String, normalized::Module<S>>> {
         normalize_modules(pool, self.modules.values(), binary_config, include_code)
-    }
-}
-
-impl UpgradeCap {
-    /// Create an `UpgradeCap` for the newly published package at `package_id`,
-    /// and associate it with the fresh `uid`.
-    pub fn new(uid: ObjectId, package_id: ObjectId) -> Self {
-        UpgradeCap {
-            id: UID::new(uid),
-            package: ID::new(package_id),
-            version: 1,
-            policy: UpgradePolicy::COMPATIBLE,
-        }
-    }
-}
-
-impl UpgradeReceipt {
-    /// Create an `UpgradeReceipt` for the upgraded package at `package_id`
-    /// using the `UpgradeTicket` and newly published package id.
-    pub fn new(upgrade_ticket: UpgradeTicket, upgraded_package_id: ObjectId) -> Self {
-        UpgradeReceipt {
-            cap: upgrade_ticket.cap,
-            package: ID::new(upgraded_package_id),
-        }
     }
 }
 

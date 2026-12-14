@@ -150,6 +150,43 @@ async fn execute_add_validator_transactions(
 }
 
 #[sim_test]
+async fn get_stakes_of_genesis_validator() {
+    let test_cluster = TestClusterBuilder::new()
+        .with_num_validators(4)
+        .build()
+        .await;
+    let validator_address = test_cluster
+        .swarm
+        .active_validators()
+        .next()
+        .unwrap()
+        .config()
+        .iota_address();
+
+    let stakes = test_cluster
+        .rpc_client()
+        .get_stakes(validator_address)
+        .await
+        .unwrap();
+
+    let [delegated_stake] = stakes.as_slice() else {
+        panic!("expected one delegated stake, got {stakes:?}");
+    };
+    assert_eq!(delegated_stake.validator_address, validator_address);
+    let [stake] = delegated_stake.stakes.as_slice() else {
+        panic!("expected one stake, got {:?}", delegated_stake.stakes);
+    };
+    assert_eq!(stake.stake_request_epoch, 0);
+    assert_eq!(stake.stake_active_epoch, 0);
+    assert!(matches!(
+        stake.status,
+        StakeStatus::Active {
+            estimated_reward: 0
+        }
+    ));
+}
+
+#[sim_test]
 async fn get_stakes_with_new_validator() {
     // Create the keypair for the new validator candidate
     let new_validator = ValidatorGenesisConfigBuilder::new().build(&mut UnwrapErr(SysRng));

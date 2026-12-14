@@ -6,23 +6,23 @@ use std::any::Any;
 
 use async_trait::async_trait;
 use diesel::PgConnection;
-use strum::IntoEnumIterator;
 
 use crate::{
     errors::IndexerError,
     ingestion::{
-        common::{persist::CommitterWatermark, prepare::CheckpointObjectChanges},
+        common::prepare::CheckpointObjectChanges,
         primary::persist::{EpochToCommit, TransactionObjectChangesToCommit},
     },
     models::{
         display::StoredDisplay,
+        epoch::{EndOfEpochUpdate, StartOfEpochUpdate},
         obj_indices::StoredObjectVersion,
         objects::StoredBackwardHistoryObject,
         packages::StoredPackage,
         transactions::{OptimisticTransaction, TxGlobalOrder},
-        watermarks::StoredWatermark,
+        watermarks::{StoredWatermark, WatermarkUpperBounds},
     },
-    pruning::pruner::PrunableTable,
+    pruning::{CommitterTables, pruner::PrunableTable},
     types::{EventIndex, IndexedCheckpoint, IndexedEvent, IndexedTransaction, TxIndex},
 };
 
@@ -75,7 +75,12 @@ pub trait IndexerStore: Any + Clone + Sync + Send + 'static {
 
     async fn persist_epoch(&self, epoch: EpochToCommit) -> Result<(), IndexerError>;
 
-    async fn advance_epoch(&self, epoch: EpochToCommit) -> Result<(), IndexerError>;
+    async fn advance_epoch(
+        &self,
+        last_epoch: EndOfEpochUpdate,
+        new_epoch: StartOfEpochUpdate,
+        ingested_tables: Vec<CommitterTables>,
+    ) -> Result<(), IndexerError>;
 
     async fn get_network_total_transactions_by_end_of_epoch(
         &self,
@@ -99,12 +104,13 @@ pub trait IndexerStore: Any + Clone + Sync + Send + 'static {
     ) -> Result<(), IndexerError>;
 
     /// Update the upper bound of the watermarks for the given tables.
-    async fn update_watermarks_upper_bound<E: IntoEnumIterator>(
+    async fn update_watermarks_upper_bound<Tables>(
         &self,
-        watermark: CommitterWatermark,
+        tables: Tables,
+        watermark: WatermarkUpperBounds,
     ) -> Result<(), IndexerError>
     where
-        E::Iterator: Iterator<Item: AsRef<str>>;
+        Tables: IntoIterator<Item: AsRef<str>> + Send + 'static;
 
     /// Updates each watermark entry's lower bounds per the list of tables and
     /// their new epoch lower bounds.

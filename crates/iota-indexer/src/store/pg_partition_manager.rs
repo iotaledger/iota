@@ -8,15 +8,17 @@ use std::{
 };
 
 use diesel::{
-    QueryableByName, RunQueryDsl,
-    sql_types::{BigInt, VarChar},
+    PgConnection, QueryResult, QueryableByName, RunQueryDsl,
+    sql_types::{BigInt, Text, VarChar},
 };
 use downcast::Any;
 use tracing::{error, info};
 
 use crate::{
-    db::ConnectionPool, errors::IndexerError, ingestion::primary::persist::EpochToCommit,
-    models::epoch::StoredEpochInfo, store::diesel_macro::*,
+    db::ConnectionPool,
+    errors::IndexerError,
+    models::epoch::{EpochLowerBounds, StartOfEpochUpdate, StoredEpochInfo},
+    store::diesel_macro::*,
 };
 
 const GET_PARTITION_SQL: &str = {
@@ -50,17 +52,38 @@ impl Clone for PgPartitionManager {
 
 #[derive(Clone, Copy)]
 pub enum PgPartitionStrategy {
-    CheckpointSequenceNumber,
-    TxSequenceNumber,
+    Epoch(EpochPartitionKey),
     ObjectId,
 }
 
+/// Partition key of a table that has one partition for each epoch.
+#[derive(Clone, Copy)]
+pub enum EpochPartitionKey {
+    CheckpointSequenceNumber,
+    TxSequenceNumber,
+}
+
 impl PgPartitionStrategy {
+    /// Returns the partition key of an epoch-partitioned table, or `None` for other strategies.
+    pub fn epoch(&self) -> Option<EpochPartitionKey> {
+        match self {
+            PgPartitionStrategy::Epoch(key) => Some(*key),
+            PgPartitionStrategy::ObjectId => None,
+        }
+    }
+
     pub fn is_epoch_partitioned(&self) -> bool {
-        matches!(
-            self,
-            Self::CheckpointSequenceNumber | Self::TxSequenceNumber
-        )
+        self.epoch().is_some()
+    }
+}
+
+impl EpochPartitionKey {
+    /// Returns the first partition key associated to `epoch`.
+    pub fn start(&self, epoch: &EpochLowerBounds) -> i64 {
+        match self {
+            Self::CheckpointSequenceNumber => epoch.first_checkpoint_id,
+            Self::TxSequenceNumber => epoch.first_tx_sequence_number,
+        }
     }
 }
 
@@ -75,13 +98,13 @@ pub struct EpochPartitionData {
 }
 
 impl EpochPartitionData {
-    pub fn compose_data(epoch: EpochToCommit, last_db_epoch: StoredEpochInfo) -> Self {
+    pub fn compose_data(new_epoch: StartOfEpochUpdate, last_db_epoch: StoredEpochInfo) -> Self {
         let last_epoch = last_db_epoch.epoch as u64;
         let last_epoch_start_cp = last_db_epoch.first_checkpoint_id as u64;
-        let next_epoch = epoch.new_epoch.epoch as u64;
-        let next_epoch_start_cp = epoch.new_epoch.first_checkpoint_id as u64;
+        let next_epoch = new_epoch.epoch as u64;
+        let next_epoch_start_cp = new_epoch.first_checkpoint_id as u64;
 
-        let next_epoch_start_tx = epoch.new_epoch.first_tx_sequence_number as u64;
+        let next_epoch_start_tx = new_epoch.first_tx_sequence_number as u64;
         let last_epoch_start_tx = last_db_epoch.first_tx_sequence_number as u64;
 
         Self {
@@ -98,8 +121,14 @@ impl EpochPartitionData {
 impl PgPartitionManager {
     pub fn new(cp: ConnectionPool) -> Self {
         let mut partition_strategies = HashMap::new();
-        partition_strategies.insert("events", PgPartitionStrategy::TxSequenceNumber);
-        partition_strategies.insert("transactions", PgPartitionStrategy::TxSequenceNumber);
+        partition_strategies.insert(
+            "events",
+            PgPartitionStrategy::Epoch(EpochPartitionKey::TxSequenceNumber),
+        );
+        partition_strategies.insert(
+            "transactions",
+            PgPartitionStrategy::Epoch(EpochPartitionKey::TxSequenceNumber),
+        );
         partition_strategies.insert("objects_version", PgPartitionStrategy::ObjectId);
         Self {
             cp,
@@ -141,7 +170,9 @@ impl PgPartitionManager {
         self.partition_strategies
             .get(table_name)
             .copied()
-            .unwrap_or(PgPartitionStrategy::CheckpointSequenceNumber)
+            .unwrap_or(PgPartitionStrategy::Epoch(
+                EpochPartitionKey::CheckpointSequenceNumber,
+            ))
     }
 
     pub fn determine_epoch_partition_range(
@@ -149,14 +180,13 @@ impl PgPartitionManager {
         table_name: &str,
         data: &EpochPartitionData,
     ) -> Option<(u64, u64)> {
-        match self.get_strategy(table_name) {
-            PgPartitionStrategy::CheckpointSequenceNumber => {
+        match self.get_strategy(table_name).epoch()? {
+            EpochPartitionKey::CheckpointSequenceNumber => {
                 Some((data.last_epoch_start_cp, data.next_epoch_start_cp))
             }
-            PgPartitionStrategy::TxSequenceNumber => {
+            EpochPartitionKey::TxSequenceNumber => {
                 Some((data.last_epoch_start_tx, data.next_epoch_start_tx))
             }
-            PgPartitionStrategy::ObjectId => None,
         }
     }
 
@@ -168,19 +198,68 @@ impl PgPartitionManager {
         last_partition_start: u64,
         next_partition_start: u64,
     ) -> Result<(), IndexerError> {
+        let last_partition = last_partition.try_into()?;
+        let next_partition = next_partition.try_into()?;
+        let last_partition_start = last_partition_start.try_into()?;
+        let next_partition_start = next_partition_start.try_into()?;
         transactional_blocking_with_retry!(
             &self.cp,
             |conn| {
-                RunQueryDsl::execute(
-                    diesel::sql_query("CALL advance_partition($1, $2, $3, $4, $5)")
-                        .bind::<diesel::sql_types::Text, _>(table)
-                        .bind::<diesel::sql_types::BigInt, _>(last_partition as i64)
-                        .bind::<diesel::sql_types::BigInt, _>(next_partition as i64)
-                        .bind::<diesel::sql_types::BigInt, _>(last_partition_start as i64)
-                        .bind::<diesel::sql_types::BigInt, _>(next_partition_start as i64),
+                call_alter_partition_range(
                     conn,
-                )
+                    table,
+                    last_partition,
+                    last_partition_start,
+                    next_partition_start,
+                )?;
+                call_create_partition(conn, table, next_partition, next_partition_start)
             },
+            Duration::from_secs(10)
+        )?;
+        Ok(())
+    }
+
+    /// Changes the value range of `<table>_partition_<partition>` to
+    /// `[start, end)`.
+    ///
+    /// The partition must exist, and all of its rows must be in the new range.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database rejects the detach or the attach of the
+    /// partition.
+    pub(crate) fn alter_partition_range(
+        &self,
+        table: &str,
+        partition: i64,
+        start: i64,
+        end: i64,
+    ) -> Result<(), IndexerError> {
+        transactional_blocking_with_retry!(
+            &self.cp,
+            |conn| call_alter_partition_range(conn, table, partition, start, end),
+            Duration::from_secs(10)
+        )?;
+        Ok(())
+    }
+
+    /// Creates `<table>_partition_<partition>` with the value range
+    /// `[start, MAXVALUE)`.
+    ///
+    /// Does nothing if the partition exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database rejects the creation of the partition.
+    pub(crate) fn create_partition(
+        &self,
+        table: &str,
+        partition: i64,
+        start: i64,
+    ) -> Result<(), IndexerError> {
+        transactional_blocking_with_retry!(
+            &self.cp,
+            |conn| call_create_partition(conn, table, partition, start),
             Duration::from_secs(10)
         )?;
         Ok(())
@@ -252,4 +331,32 @@ impl PgPartitionManager {
         )?;
         Ok(())
     }
+}
+
+fn call_alter_partition_range(
+    conn: &mut PgConnection,
+    table: &str,
+    partition: i64,
+    start: i64,
+    end: i64,
+) -> QueryResult<usize> {
+    diesel::sql_query("CALL alter_partition_range($1, $2, $3, $4)")
+        .bind::<Text, _>(table)
+        .bind::<BigInt, _>(partition)
+        .bind::<BigInt, _>(start)
+        .bind::<BigInt, _>(end)
+        .execute(conn)
+}
+
+fn call_create_partition(
+    conn: &mut PgConnection,
+    table: &str,
+    partition: i64,
+    start: i64,
+) -> QueryResult<usize> {
+    diesel::sql_query("CALL create_partition($1, $2, $3)")
+        .bind::<Text, _>(table)
+        .bind::<BigInt, _>(partition)
+        .bind::<BigInt, _>(start)
+        .execute(conn)
 }

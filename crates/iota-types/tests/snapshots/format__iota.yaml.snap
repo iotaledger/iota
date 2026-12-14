@@ -1,4 +1,7 @@
 ---
+source: crates/iota-types/tests/format.rs
+expression: registry
+---
 AccountAddress:
   NEWTYPESTRUCT:
     TUPLEARRAY:
@@ -1170,4 +1173,3 @@ VersionAssignment:
         TYPENAME: SenderSignedTransaction
     - auth_signature:
         TYPENAME: EmptySignInfo
-
