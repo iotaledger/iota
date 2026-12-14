@@ -778,6 +778,58 @@ impl IotaNode {
 
         let connection_monitor_status =
             Self::start_connection_monitor(&p2p_network, &epoch_store, &prometheus_registry);
+        let node = Self::build_node(
+            config,
+            registry_service,
+            prometheus_registry,
+            state,
+            stores,
+            state_sync_store,
+            discovery_handle,
+            state_sync_handle,
+            randomness_handle,
+            sync_summaries_to_epoch_end,
+            trusted_peer_change_tx,
+            end_of_epoch_channel,
+            global_state_hasher,
+            connection_monitor_status,
+            &checkpoint_progress_tracker,
+            state_snapshot_handle,
+            auth_agg,
+            serving_rt_handle,
+        );
+
+        Ok((node, epoch_store))
+    }
+
+    /// Builds the node from its parts, with empty fields for the parts
+    /// that `start_fullnode_services` and `start_validator_components` start.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `prometheus_registry` already has a metric that it registers,
+    /// or if `config` has no supported protocol versions (`prepare_config`
+    /// fills them in).
+    fn build_node(
+        config: NodeConfig,
+        registry_service: RegistryService,
+        prometheus_registry: Registry,
+        state: Arc<AuthorityState>,
+        stores: NodeStores,
+        state_sync_store: RocksDbStore,
+        discovery_handle: discovery::Handle,
+        state_sync_handle: state_sync::Handle,
+        randomness_handle: randomness::Handle,
+        sync_summaries_to_epoch_end: Arc<AtomicBool>,
+        trusted_peer_change_tx: watch::Sender<TrustedPeerChangeEvent>,
+        end_of_epoch_channel: broadcast::Sender<IotaSystemState>,
+        global_state_hasher: Arc<GlobalStateHasher>,
+        connection_monitor_status: Arc<ConnectionMonitorStatus>,
+        checkpoint_progress_tracker: &Arc<CheckpointProgressTracker>,
+        state_snapshot_handle: Option<broadcast::Sender<()>>,
+        auth_agg: Arc<ArcSwap<AuthorityAggregator<NetworkAuthorityClient>>>,
+        serving_rt_handle: tokio::runtime::Handle,
+    ) -> Self {
         let iota_node_metrics = Self::create_iota_node_metrics(
             config.supported_protocol_versions.unwrap().max,
             &prometheus_registry,
@@ -786,7 +838,7 @@ impl IotaNode {
         // setup shutdown channel
         let (shutdown_channel, _) = broadcast::channel::<Option<RunWithRange>>(1);
 
-        let node = Self {
+        Self {
             config,
             validator_components: Mutex::new(None),
             _http_server: None,
@@ -819,9 +871,7 @@ impl IotaNode {
             auth_agg,
 
             serving_rt_handle,
-        };
-
-        Ok((node, epoch_store))
+        }
     }
 
     /// Starts the loop that executes the checkpoints of each epoch and then
