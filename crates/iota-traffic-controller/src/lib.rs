@@ -78,16 +78,12 @@ pub struct CheckedClient {
 }
 
 impl CheckedClient {
-    /// Whether the check charges nothing for the client: an allow rule serves
-    /// it, or dry run serves a request that the node would refuse.
-    pub fn is_allowed(&self) -> bool {
-        self.allowed
-    }
-
     /// Charges one request of the client against the spam policy with
     /// `spam_weight`, and against the error policy with the weight and the
-    /// type of its error, if it failed. Does nothing when [`Self::is_allowed`], so
-    /// that no policy counts or blocks the client.
+    /// type of its error, if it failed. Does nothing when the check charges
+    /// nothing for the client (an allow rule serves it, or dry run serves a
+    /// request that the node would refuse), so that no policy counts or blocks
+    /// the client.
     pub fn tally(&self, spam_weight: Weight, error_info: Option<(Weight, String)>) {
         if self.allowed {
             return;
@@ -1183,7 +1179,7 @@ mod tests {
         controller
             .add_access_rule(AccessRuleAction::Allow, &CLIENT.to_string())
             .unwrap();
-        assert!(controller.check(&Some(CLIENT), &None).unwrap().is_allowed());
+        assert!(controller.check(&Some(CLIENT), &None).unwrap().allowed);
     }
 
     #[tokio::test]
@@ -1213,12 +1209,7 @@ mod tests {
                 .add_access_rule(AccessRuleAction::Allow, "10.0.0.0/24")
                 .unwrap()
         );
-        assert!(
-            controller
-                .check(&Some(stranger), &None)
-                .unwrap()
-                .is_allowed()
-        );
+        assert!(controller.check(&Some(stranger), &None).unwrap().allowed);
         assert!(
             controller
                 .remove_access_rule(AccessRuleAction::Allow, "::ffff:10.0.0.0/120")
@@ -1262,12 +1253,7 @@ mod tests {
             "Invalid admin request: \"10.0.0.7/24\": 10.0.0.7/24 has host bits set: write \
              10.0.0.0/24 for the network, or 10.0.0.7 for the address"
         );
-        assert!(
-            controller
-                .check(&Some(stranger), &None)
-                .unwrap()
-                .is_allowed()
-        );
+        assert!(controller.check(&Some(stranger), &None).unwrap().allowed);
     }
 
     /// A rule with a leading zero in an IPv4 part is rejected, to add and to
@@ -1362,7 +1348,7 @@ mod tests {
                 "{action} {network}"
             );
         }
-        assert!(controller.check(&Some(CLIENT), &None).unwrap().is_allowed());
+        assert!(controller.check(&Some(CLIENT), &None).unwrap().allowed);
         assert_eq!(
             controller
                 .check(&Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))), &None)
@@ -1401,7 +1387,7 @@ mod tests {
                 ..policy_config(false, kind)
             });
             let checked_client = controller.check(&Some(CLIENT), &None).unwrap();
-            assert!(checked_client.is_allowed());
+            assert!(checked_client.allowed);
 
             // The decision of the check holds for its tallies, also after the
             // rule is gone.
@@ -1412,7 +1398,7 @@ mod tests {
                 tally_breaching(&checked_client, kind);
             }
             assert_eq!(controller.metrics.tallies.get(), 0);
-            assert!(!controller.check(&Some(CLIENT), &None).unwrap().is_allowed());
+            assert!(!controller.check(&Some(CLIENT), &None).unwrap().allowed);
         }
     }
 
@@ -1421,7 +1407,7 @@ mod tests {
         for kind in [PolicyKind::Spam, PolicyKind::Error] {
             let controller = TrafficController::init_for_test(policy_config(false, kind));
             let checked_client = controller.check(&Some(CLIENT), &None).unwrap();
-            assert!(!checked_client.is_allowed());
+            assert!(!checked_client.allowed);
 
             tally_breaching(&checked_client, kind);
             assert_eq!(controller.metrics.tallies.get(), 1);
@@ -1454,7 +1440,7 @@ mod tests {
             let checked_client = controller.check(&Some(CLIENT), &None);
             if dry_run {
                 let checked_client = checked_client.expect("dry run serves a denied client");
-                assert!(!checked_client.is_allowed());
+                assert!(!checked_client.allowed);
                 tally_breaching(&checked_client, PolicyKind::Spam);
                 assert_eq!(controller.metrics.tallies.get(), 1);
             } else {
@@ -1467,7 +1453,7 @@ mod tests {
     async fn a_checked_client_keeps_the_decision_of_its_check() {
         let controller = TrafficController::init_for_test(policy_config(false, PolicyKind::Spam));
         let checked_client = controller.check(&Some(CLIENT), &None).unwrap();
-        assert!(!checked_client.is_allowed());
+        assert!(!checked_client.allowed);
 
         // A rule added after the check does not spare the tally.
         controller
