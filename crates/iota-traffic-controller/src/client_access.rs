@@ -2383,9 +2383,9 @@ mod tests {
         );
     }
 
-    /// The allow rule that decided for `network` as a whole in the earlier
-    /// form with two lists: of the rules that hold all of the network, the one
-    /// with the longest prefix, when it is an allow rule.
+    /// The allow rule that decides for `network` by the longest prefix: of the
+    /// rules that hold all of the network, the one with the longest prefix,
+    /// when it is an allow rule.
     fn longest_prefix_allow_rule_deciding_for(rules: &RuleSet, network: &IpNet) -> Option<IpNet> {
         let longest_holding_rule = |action| {
             rules
@@ -2451,9 +2451,8 @@ mod tests {
     }
 
     /// For every list that the check accepts, the allow rule that decides for
-    /// a network as a whole is the one that the longest prefix gave in the
-    /// earlier form with two lists. The lift of blocks and the check of a
-    /// breach use it.
+    /// a network as a whole is the one that the longest prefix gives. The lift
+    /// of blocks and the check of a breach use it.
     #[test]
     fn the_allow_rule_that_decides_for_a_network_is_the_one_the_longest_prefix_gave() {
         use AccessRuleAction::{Allow, Deny};
