@@ -493,8 +493,9 @@ impl std::fmt::Display for Rule {
     }
 }
 
-/// The name of the forwarder network `network` in labels and log lines: the
-/// address of a network that holds one address, else the network.
+/// The name of `network`, a forwarder network or a network that an operator
+/// named, in labels, log lines and notes: the address of a network that holds
+/// one address, else the network.
 pub(crate) fn forwarder_network_label(network: &IpNet) -> String {
     if network.prefix_len() == network.max_prefix_len() {
         network.addr().to_string()
@@ -664,45 +665,6 @@ impl RuleSet {
             .map(|rule| rule.network)
     }
 
-    /// An allow rule that decides for at least one address of `network`, if
-    /// any: an allow rule that overlaps the network, unless a deny rule before
-    /// it holds all of the overlap. When several deny rules before it cover
-    /// the overlap only together, it still names the allow rule.
-    fn allow_rule_deciding_inside(&self, network: &IpNet) -> Option<IpNet> {
-        self.rules
-            .iter()
-            .enumerate()
-            .filter(|(_, rule)| rule.action == AccessRuleAction::Allow)
-            .find(|(index, rule)| {
-                let allow = rule.network;
-                let overlap = if allow.contains(network) {
-                    *network
-                } else if network.contains(&allow) {
-                    allow
-                } else {
-                    return false;
-                };
-                !self.rules[..*index].iter().any(|earlier| {
-                    earlier.action == AccessRuleAction::Deny && earlier.network.contains(&overlap)
-                })
-            })
-            .map(|(_, rule)| rule.network)
-    }
-
-    /// The deny rule that decides for every address of `network`, if one
-    /// does: the first deny rule that holds the network, when no allow rule
-    /// decides for an address of it.
-    fn deny_rule_deciding_for_all_of(&self, network: &IpNet) -> Option<IpNet> {
-        if self.allow_rule_deciding_inside(network).is_some() {
-            return None;
-        }
-        self.rules
-            .iter()
-            .filter(|rule| rule.action == AccessRuleAction::Deny)
-            .find(|rule| rule.network.contains(network))
-            .map(|rule| rule.network)
-    }
-
     /// The note for rules without an allow rule under the default action
     /// `deny`, if these rules are such.
     fn no_allow_rule_left_note(&self) -> Option<String> {
@@ -745,14 +707,21 @@ impl RuleSet {
 impl RuleSet {
     /// The note for the deny rule `deny`, if it decides for a listed forwarder
     /// as a whole: the node then refuses all the requests of the forwarder,
-    /// and the requests of other forwarders that name it.
-    fn forwarders_stopped_note(&self, deny: IpNet) -> Option<String> {
+    /// and the requests of other forwarders that name it. With `before`, the
+    /// note names only the forwarders that no deny rule of `before` decided
+    /// for.
+    fn forwarders_stopped_note(&self, deny: IpNet, before: Option<&RuleSet>) -> Option<String> {
         const MAX_LISTED_FORWARDERS: usize = 5;
         let stopped = self
             .forwarders
             .iter()
             .filter(|forwarder| {
-                self.deny_rule_deciding_for_all_of(&forwarder.network) == Some(deny)
+                self.deny_rule_holding_all_of(&forwarder.network) == Some(deny)
+                    && before.is_none_or(|before| {
+                        before
+                            .deny_rule_holding_all_of(&forwarder.network)
+                            .is_none()
+                    })
             })
             .map(ForwarderEntry::label)
             .collect::<Vec<_>>();
@@ -764,10 +733,38 @@ impl RuleSet {
             }
             _ => format!("{} forwarders", stopped.len()),
         };
+        let (its, it) = if stopped.len() == 1 {
+            ("its", "it")
+        } else {
+            ("their", "them")
+        };
         Some(format!(
-            "The deny rule {deny} stops {which}: the node refuses all its requests, and the \
-             requests of other forwarders that name it."
+            "Outside dry run, the deny rule {deny} stops {which}: the node refuses all {its} \
+             requests, and the requests of other forwarders that name {it}."
         ))
+    }
+
+    /// The notes for the forwarders that a deny rule of these rules decides
+    /// for as a whole and that no deny rule of `before` decided for.
+    fn newly_stopped_forwarders_notes(&self, before: &RuleSet) -> Vec<String> {
+        let mut deny_rules: Vec<IpNet> = Vec::new();
+        for forwarder in &self.forwarders {
+            if before
+                .deny_rule_holding_all_of(&forwarder.network)
+                .is_some()
+            {
+                continue;
+            }
+            if let Some(deny) = self.deny_rule_holding_all_of(&forwarder.network) {
+                if !deny_rules.contains(&deny) {
+                    deny_rules.push(deny);
+                }
+            }
+        }
+        deny_rules
+            .into_iter()
+            .filter_map(|deny| self.forwarders_stopped_note(deny, Some(before)))
+            .collect()
     }
 }
 
@@ -1213,13 +1210,15 @@ impl ClientAccessManager {
                 }
             };
             let notes: Vec<String> = match action {
-                AccessRuleAction::Allow => long_ipv6_allow_rule_note(network, ipv6_prefix_len)
-                    .into_iter()
-                    .collect(),
+                AccessRuleAction::Allow => {
+                    long_ipv6_allow_rule_note(rules, network, ipv6_prefix_len)
+                        .into_iter()
+                        .collect()
+                }
                 AccessRuleAction::Deny => rules
                     .allow_rules_inside_note(network)
                     .into_iter()
-                    .chain(rules.forwarders_stopped_note(network))
+                    .chain(rules.forwarders_stopped_note(network, None))
                     .collect(),
             };
             Ok(TrafficControlChange { outcome, notes })
@@ -1227,7 +1226,8 @@ impl ClientAccessManager {
     }
 
     /// Removes the rule `action` `network`, and returns whether it was there,
-    /// with a note when no allow rule is left under the default action `deny`.
+    /// with notes when no allow rule is left under the default action `deny`,
+    /// and when a deny rule then stops a listed forwarder.
     /// The next check applies the change. Drops the direct block of each
     /// client that an allow rule then decides for as a whole. Logs the unblock
     /// line only for a block in force whose block line was logged.
@@ -1237,17 +1237,23 @@ impl ClientAccessManager {
         network: IpNet,
     ) -> TrafficControlChange<bool> {
         self.update_rules(|rules| {
-            let len = rules.rules.len();
+            let before = rules.clone();
             rules
                 .rules
                 .retain(|rule| !(rule.action == action && rule.network == network));
-            let removed = rules.rules.len() != len;
-            let notes = (removed && action == AccessRuleAction::Allow)
-                .then(|| rules.no_allow_rule_left_note())
-                .flatten();
+            let removed = rules.rules.len() != before.rules.len();
+            let notes = if removed && action == AccessRuleAction::Allow {
+                rules
+                    .no_allow_rule_left_note()
+                    .into_iter()
+                    .chain(rules.newly_stopped_forwarders_notes(&before))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             TrafficControlChange {
                 outcome: removed,
-                notes: notes.into_iter().collect(),
+                notes,
             }
         })
     }
@@ -1283,12 +1289,12 @@ impl ClientAccessManager {
         let unblocked = self.blocklist.unblock(client);
         let rules = self.rules.load();
         let notes = rules
-            .deny_rule_deciding_for_all_of(&blocklist_key_network(client, ipv6_prefix_len))
+            .deny_rule_holding_all_of(&blocklist_key_network(client, ipv6_prefix_len))
             .map(|rule| (rule, client_name(client, ipv6_prefix_len)))
             .or_else(|| {
                 rules
-                    .deny_rule_deciding_for_all_of(&target)
-                    .map(|rule| (rule, target_name(&target)))
+                    .deny_rule_holding_all_of(&target)
+                    .map(|rule| (rule, forwarder_network_label(&target)))
             })
             .map(|(rule, name)| {
                 format!("The deny rule {rule} still refuses {name} outside dry run.")
@@ -1787,16 +1793,6 @@ pub(crate) fn parse_forwarders(forwarders: &[Forwarder]) -> Result<Vec<Forwarder
     Ok(entries)
 }
 
-/// The name of `target`, an address or a network that an operator named: an
-/// address without a prefix length.
-fn target_name(target: &IpNet) -> String {
-    if target.prefix_len() == target.max_prefix_len() {
-        target.addr().to_string()
-    } else {
-        target.to_string()
-    }
-}
-
 /// Parses an access rule: an IP address, or a network in CIDR notation. The
 /// rule is made canonical, as [`RuleSet`] holds it. Rejects a network with
 /// host bits set, such as `203.0.113.7/16`, which can mean the network or the
@@ -1952,24 +1948,31 @@ pub(crate) fn ipv6_prefix_len_of(address: Ipv6Addr, ipv6_prefix_len: u8) -> u8 {
 }
 
 /// The note for the allow rule `rule`, if it is an IPv6 rule longer than the
-/// prefix that the policies count as one client. A block of that prefix is not
-/// lifted by the rule, and a firewall that acts on its block line bans the
-/// whole prefix.
-fn long_ipv6_allow_rule_note(rule: IpNet, ipv6_prefix_len: u8) -> Option<String> {
+/// prefix that the policies count as one client, and no allow rule of `rules`
+/// decides for that whole prefix. A block of the prefix is not lifted by the
+/// rule, and a firewall that acts on its block line bans the whole prefix.
+fn long_ipv6_allow_rule_note(rules: &RuleSet, rule: IpNet, ipv6_prefix_len: u8) -> Option<String> {
     let IpNet::V6(rule) = rule else {
         return None;
     };
     let client_prefix_len = ipv6_prefix_len_of(rule.addr(), ipv6_prefix_len);
-    (rule.prefix_len() > client_prefix_len).then(|| {
-        let client_prefix = Ipv6Net::new(rule.addr(), client_prefix_len)
-            .expect("the prefix length is at most 128")
-            .trunc();
-        format!(
-            "The policies count each IPv6 /{client_prefix_len} prefix as one client. A block of \
-             {client_prefix} logs a block line for the whole prefix, so a firewall that acts on \
-             the line also cuts off the addresses of this rule. The node itself still serves them."
-        )
-    })
+    if rule.prefix_len() <= client_prefix_len {
+        return None;
+    }
+    let client_prefix = Ipv6Net::new(rule.addr(), client_prefix_len)
+        .expect("the prefix length is at most 128")
+        .trunc();
+    if rules
+        .allow_rule_deciding_for(&IpNet::V6(client_prefix))
+        .is_some()
+    {
+        return None;
+    }
+    Some(format!(
+        "The policies count each IPv6 /{client_prefix_len} prefix as one client. A block of \
+         {client_prefix} logs a block line for the whole prefix, so a firewall that acts on \
+         the line also cuts off the addresses of this rule. The node itself still serves them."
+    ))
 }
 
 /// The addresses that the blocklist key `client` stands for: one IPv4
@@ -4878,7 +4881,7 @@ pub(crate) mod tests {
     }
 
     /// The lists that the check accepts, which the comparisons with the
-    /// earlier form with two lists run on.
+    /// longest-prefix decision run on.
     fn valid_lists() -> Vec<Vec<(AccessRuleAction, &'static str)>> {
         use AccessRuleAction::{Allow, Deny};
         vec![
@@ -4991,9 +4994,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// The allow rule that decided for at least one address of `network` in the
-    /// earlier form with two lists: an allow rule that overlaps the network,
-    /// unless one longer deny rule holds all of the overlap.
+    /// The allow rule that decides for at least one address of `network` by
+    /// the longest prefix: an allow rule that overlaps the network, unless one
+    /// longer deny rule holds all of the overlap.
     fn longest_prefix_allow_rule_deciding_inside(
         rules: &RuleSet,
         network: &IpNet,
@@ -5018,9 +5021,9 @@ pub(crate) mod tests {
         })
     }
 
-    /// The deny rule that decided for every address of `network` in the
-    /// earlier form with two lists: the longest deny rule that holds the
-    /// network, when no allow rule decides for an address of it.
+    /// The deny rule that decides for every address of `network` by the
+    /// longest prefix: the longest deny rule that holds the network, when no
+    /// allow rule decides for an address of it.
     fn longest_prefix_deny_rule_deciding_for_all_of(
         rules: &RuleSet,
         network: &IpNet,
@@ -5037,8 +5040,8 @@ pub(crate) mod tests {
     }
 
     /// The lines that tell where the rule order and the longest prefix decide
-    /// differently for the helpers of the notes, over the networks around each
-    /// list.
+    /// differently for the deny rule of the notes, over the networks around
+    /// each list.
     fn note_helper_differences(
         lists: &[Vec<(AccessRuleAction, &str)>],
         extra: &[&str],
@@ -5047,24 +5050,13 @@ pub(crate) mod tests {
         for (index, list) in lists.iter().enumerate() {
             let rules = rule_set(list);
             for network in networks_around(&rules, extra) {
-                for (name, order, longest) in [
-                    (
-                        "allow rule inside",
-                        rules.allow_rule_deciding_inside(&network),
-                        longest_prefix_allow_rule_deciding_inside(&rules, &network),
-                    ),
-                    (
-                        "deny rule for all of",
-                        rules.deny_rule_deciding_for_all_of(&network),
-                        longest_prefix_deny_rule_deciding_for_all_of(&rules, &network),
-                    ),
-                ] {
-                    if order != longest {
-                        differences.push(format!(
-                            "list {index}, network {network}, {name}: rule order {order:?}, \
-                             longest prefix {longest:?}"
-                        ));
-                    }
+                let order = rules.deny_rule_holding_all_of(&network);
+                let longest = longest_prefix_deny_rule_deciding_for_all_of(&rules, &network);
+                if order != longest {
+                    differences.push(format!(
+                        "list {index}, network {network}, deny rule for all of: rule order \
+                         {order:?}, longest prefix {longest:?}"
+                    ));
                 }
             }
         }
@@ -5072,7 +5064,7 @@ pub(crate) mod tests {
     }
 
     /// For every list that the check accepts, the helpers of the notes name the
-    /// rules that the longest prefix gave in the earlier form with two lists.
+    /// rules that the longest prefix gives.
     #[test]
     fn the_helpers_of_the_notes_name_the_rules_that_the_longest_prefix_gave() {
         let lists = valid_lists();
@@ -5087,19 +5079,19 @@ pub(crate) mod tests {
     }
 
     /// The comparison can find a difference: for lists that the check
-    /// refuses, a helper of the notes differs from the longest prefix.
+    /// refuses, the deny rule of the notes differs from the longest prefix.
     #[test]
     fn the_comparison_of_the_note_helpers_finds_the_difference_in_a_list_that_the_check_refuses() {
         use AccessRuleAction::{Allow, Deny};
         let refused = [
             (
                 vec![(Allow, "198.51.100.0/24"), (Deny, "198.51.100.7")],
-                "list 0, network 198.51.100.7/32, allow rule inside: rule order \
-                 Some(198.51.100.0/24), longest prefix None",
+                "list 0, network 198.51.100.7/32, deny rule for all of: rule order None, \
+                 longest prefix Some(198.51.100.7/32)",
             ),
             (
-                vec![(Deny, "10.0.0.0/8"), (Allow, "10.1.0.0/16")],
-                "list 0, network 10.1.0.0/16, allow rule inside: rule order None, longest \
+                vec![(Allow, "10.0.0.0/8"), (Deny, "10.1.0.0/16")],
+                "list 0, network 10.1.0.0/16, deny rule for all of: rule order None, longest \
                  prefix Some(10.1.0.0/16)",
             ),
         ];
@@ -6218,18 +6210,27 @@ pub(crate) mod tests {
         );
     }
 
+    /// The note on a deny rule that stops `forwarders`, such as "the forwarder
+    /// 10.0.0.5", or "the forwarders 10.0.0.5 and 10.0.1.0/24".
+    fn stopped_forwarders_note(deny: &str, forwarders: &str) -> String {
+        let (its, it) = if forwarders.starts_with("the forwarder ") {
+            ("its", "it")
+        } else {
+            ("their", "them")
+        };
+        format!(
+            "Outside dry run, the deny rule {deny} stops {forwarders}: the node refuses all \
+             {its} requests, and the requests of other forwarders that name {it}."
+        )
+    }
+
     /// A deny rule that decides for a listed forwarder stops it and the
     /// chains that hold it. The answer says so, for each forwarder that the
     /// rule decides for as a whole.
     #[tokio::test]
     async fn a_deny_rule_that_holds_a_listed_forwarder_is_noted() {
         let rule = |rule: &str| parse_access_rule(rule).unwrap();
-        let stops = |forwarders: &str| {
-            vec![format!(
-                "The deny rule {{}} stops {forwarders}: the node refuses all its requests, and the \
-                 requests of other forwarders that name it."
-            )]
-        };
+        let stops = |deny: &str, forwarders: &str| stopped_forwarders_note(deny, forwarders);
         let manager = manager(add_forwarders(
             &["10.0.0.5", "10.0.1.0/24", "192.0.2.7"],
             with_rules(&["10.0.0.9"], &[], DefaultAction::Limit),
@@ -6246,14 +6247,14 @@ pub(crate) mod tests {
         assert_eq!(add("10.0.1.0/25"), Vec::<String>::new());
         assert_eq!(
             add("192.0.2.7"),
-            [stops("the forwarder 192.0.2.7")[0].replace("{}", "192.0.2.7/32")]
+            [stops("192.0.2.7/32", "the forwarder 192.0.2.7")]
         );
         assert_eq!(
             add("10.0.0.0/16"),
             [
                 "The allow rule 10.0.0.9/32 inside 10.0.0.0/16 still serves its addresses."
                     .to_string(),
-                stops("the forwarders 10.0.0.5 and 10.0.1.0/24")[0].replace("{}", "10.0.0.0/16")
+                stops("10.0.0.0/16", "the forwarders 10.0.0.5 and 10.0.1.0/24")
             ]
         );
         // A wider deny rule after it decides for none of them.
@@ -6274,8 +6275,134 @@ pub(crate) mod tests {
             [
                 "The allow rule 10.0.0.5/32 inside 10.0.0.0/8 still serves its addresses."
                     .to_string(),
-                stops("the forwarder 10.0.1.0/24")[0].replace("{}", "10.0.0.0/8")
+                stops("10.0.0.0/8", "the forwarder 10.0.1.0/24")
             ]
         );
+    }
+
+    /// Removing an allow rule that kept a deny rule off a listed forwarder
+    /// lets the deny rule stop it. The answer says so for each forwarder that
+    /// the removal newly stops, as the answer to a new deny rule does.
+    #[tokio::test]
+    async fn removing_an_allow_rule_that_kept_a_deny_rule_off_a_listed_forwarder_is_noted() {
+        let rule = |rule: &str| parse_access_rule(rule).unwrap();
+        let manager = |default| {
+            manager(add_forwarders(
+                &["10.0.0.5", "10.0.1.0/24", "10.0.2.9"],
+                with_rules(
+                    &["10.0.0.5", "10.0.1.7", "10.0.2.9", "10.0.3.3"],
+                    &["10.0.0.0/8"],
+                    default,
+                ),
+            ))
+        };
+        let remove = |manager: &ClientAccessManager, allow: &str| {
+            manager.remove_rule(AccessRuleAction::Allow, rule(allow))
+        };
+
+        let manager_limit = manager(DefaultAction::Limit);
+        // An allow rule that no forwarder needs: no note.
+        let change = remove(&manager_limit, "10.0.3.3");
+        assert_eq!((change.outcome, change.notes), (true, Vec::<String>::new()));
+        // The deny rule now stops the forwarder that the allow rule kept.
+        let change = remove(&manager_limit, "10.0.0.5");
+        assert_eq!(
+            (change.outcome, change.notes),
+            (
+                true,
+                vec![stopped_forwarders_note(
+                    "10.0.0.0/8",
+                    "the forwarder 10.0.0.5"
+                )]
+            )
+        );
+        // An allow rule inside the network of a forwarder kept it served too.
+        // The forwarders that an earlier removal stopped are not named again.
+        let change = remove(&manager_limit, "10.0.1.7");
+        assert_eq!(
+            (change.outcome, change.notes),
+            (
+                true,
+                vec![stopped_forwarders_note(
+                    "10.0.0.0/8",
+                    "the forwarder 10.0.1.0/24"
+                )]
+            )
+        );
+        // A removal of a rule that is not there, and of a deny rule, give no note.
+        let change = remove(&manager_limit, "10.0.9.9");
+        assert_eq!(
+            (change.outcome, change.notes),
+            (false, Vec::<String>::new())
+        );
+        let change = manager_limit.remove_rule(AccessRuleAction::Deny, rule("10.0.0.0/8"));
+        assert_eq!((change.outcome, change.notes), (true, Vec::<String>::new()));
+
+        // The note on the last allow rule comes first.
+        let manager_deny = manager(DefaultAction::Deny);
+        assert!(remove(&manager_deny, "10.0.3.3").notes.is_empty());
+        for (allow, forwarder) in [("10.0.1.7", "10.0.1.0/24"), ("10.0.0.5", "10.0.0.5")] {
+            assert_eq!(
+                remove(&manager_deny, allow).notes,
+                [stopped_forwarders_note(
+                    "10.0.0.0/8",
+                    &format!("the forwarder {forwarder}")
+                )],
+                "{allow}"
+            );
+        }
+        assert_eq!(
+            remove(&manager_deny, "10.0.2.9").notes,
+            [
+                NO_ALLOW_RULE_LEFT.to_string(),
+                stopped_forwarders_note("10.0.0.0/8", "the forwarder 10.0.2.9"),
+            ]
+        );
+
+        // Forwarders that one removal stops together are named together.
+        let manager = self::manager(add_forwarders(
+            &["10.0.1.0/24", "10.0.2.0/24"],
+            with_rules(&["10.0.0.0/22"], &["10.0.0.0/8"], DefaultAction::Limit),
+        ));
+        assert_eq!(
+            remove(&manager, "10.0.0.0/22").notes,
+            [stopped_forwarders_note(
+                "10.0.0.0/8",
+                "the forwarders 10.0.1.0/24 and 10.0.2.0/24"
+            )]
+        );
+    }
+
+    /// A long IPv6 allow rule gets no note when an allow rule already decides
+    /// for the whole client prefix: no breach can block the prefix then.
+    #[tokio::test]
+    async fn a_long_ipv6_allow_rule_is_not_noted_when_an_allow_rule_decides_for_the_prefix() {
+        let long_rule = parse_access_rule("2001:db8:1:2::7").unwrap();
+        for (allow, deny, noted) in [
+            (&[][..], &[][..], true),
+            // An allow rule for the whole prefix, and for a wider network.
+            (&["2001:db8:1:2::/64"][..], &[][..], false),
+            (&["2001:db8::/32"][..], &[][..], false),
+            // An allow rule for a part of the prefix does not decide for it.
+            (&["2001:db8:1:2::/80"][..], &[][..], true),
+            // A deny rule for the prefix comes first, so it decides.
+            (&[][..], &["2001:db8:1:2::/64"][..], true),
+            // A deny rule for a wider network, with the allow rule inside it.
+            (&["2001:db8:1:2::/64"][..], &["2001:db8::/32"][..], false),
+        ] {
+            let manager = manager(PolicyConfig {
+                ipv6_prefix_len: 64,
+                ..with_rules(allow, deny, DefaultAction::Limit)
+            });
+            let notes = manager
+                .add_rule(AccessRuleAction::Allow, long_rule)
+                .unwrap()
+                .notes;
+            assert_eq!(
+                notes.len(),
+                usize::from(noted),
+                "{allow:?} {deny:?}: {notes:?}"
+            );
+        }
     }
 }
