@@ -40,7 +40,6 @@ use derive_more::Display;
 use iota_protocol_config::ProtocolConfig;
 use iota_sdk_move_types::iota_framework::{
     object::{ID, UID},
-    package::{UpgradeCap, UpgradeReceipt, UpgradeTicket},
     vec_map::{Entry, VecMap},
 };
 use iota_sdk_types::{
@@ -408,41 +407,6 @@ impl MovePackageExt for MovePackage {
         include_code: bool,
     ) -> IotaResult<BTreeMap<String, normalized::Module<S>>> {
         normalize_modules(pool, self.modules.values(), binary_config, include_code)
-    }
-}
-
-mod upgrade_cap_ext {
-    pub trait Sealed {}
-    impl Sealed for super::UpgradeCap {}
-}
-
-pub trait UpgradeCapExt: Sized + upgrade_cap_ext::Sealed {
-    fn new_initial(uid: ObjectId, package_id: ObjectId) -> Self;
-}
-
-impl UpgradeCapExt for UpgradeCap {
-    fn new_initial(uid: ObjectId, package_id: ObjectId) -> Self {
-        UpgradeCap::new(
-            UID::new(uid),
-            ID::new(package_id),
-            1,
-            UpgradePolicy::COMPATIBLE,
-        )
-    }
-}
-
-mod upgrade_receipt_ext {
-    pub trait Sealed {}
-    impl Sealed for super::UpgradeReceipt {}
-}
-
-pub trait UpgradeReceiptExt: Sized + upgrade_receipt_ext::Sealed {
-    fn from_ticket(upgrade_ticket: UpgradeTicket, upgraded_package_id: ObjectId) -> Self;
-}
-
-impl UpgradeReceiptExt for UpgradeReceipt {
-    fn from_ticket(upgrade_ticket: UpgradeTicket, upgraded_package_id: ObjectId) -> Self {
-        UpgradeReceipt::new(upgrade_ticket.cap, ID::new(upgraded_package_id))
     }
 }
 

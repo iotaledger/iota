@@ -16,7 +16,10 @@ mod checked {
 
     use iota_move_natives::object_runtime::ObjectRuntime;
     use iota_protocol_config::ProtocolConfig;
-    use iota_sdk_move_types::iota_framework::package::{UpgradeCap, UpgradeReceipt, UpgradeTicket};
+    use iota_sdk_move_types::iota_framework::{
+        object::{ID, UID},
+        package::{UpgradeCap, UpgradeReceipt, UpgradeTicket},
+    };
     use iota_sdk_types::{
         Address, Command, CommandArgumentError, Identifier, MovePackage, ObjectId,
         PackageUpgradeError, ProgrammableTransaction, StructTag, TypeTag,
@@ -35,8 +38,8 @@ mod checked {
         metrics::LimitsMetrics,
         move_package::{
             IotaAttributeV2, MovePackageExt, ProtocolBuildConfig, RuntimeModuleMetadata,
-            UpgradeCapExt, UpgradePolicy, UpgradeReceiptExt,
-            normalize_deserialized_modules_with_metadata, normalize_modules_with_metadata,
+            UpgradePolicy, normalize_deserialized_modules_with_metadata,
+            normalize_modules_with_metadata,
         },
         object::OBJECT_START_VERSION,
         storage::{PackageObject, get_package_objects},
@@ -665,7 +668,12 @@ mod checked {
             }
 
             // Upgrade cap creation
-            let cap = &UpgradeCap::new_initial(context.fresh_id()?, storage_id);
+            let cap = &UpgradeCap::new(
+                UID::new(context.fresh_id()?),
+                ID::new(storage_id),
+                1,
+                UpgradePolicy::COMPATIBLE,
+            );
             vec![Value::Object(context.make_object_value(
                 StructTag::new_upgrade_cap(),
                 // used_in_non_entry_move_call
@@ -798,7 +806,11 @@ mod checked {
                 abilities: AbilitySet::EMPTY,
                 used_in_non_entry_move_call: false,
             },
-            bcs::to_bytes(&UpgradeReceipt::from_ticket(upgrade_ticket, storage_id)).unwrap(),
+            bcs::to_bytes(&UpgradeReceipt::new(
+                upgrade_ticket.cap,
+                ID::new(storage_id),
+            ))
+            .unwrap(),
         )])
     }
 
