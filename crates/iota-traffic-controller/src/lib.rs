@@ -6668,7 +6668,9 @@ mod tests {
     /// A user that a forwarder names is charged as the user: a breach blocks
     /// the user, with its block line as for any client, and leaves the
     /// forwarder and its other users served. A listed forwarder is the client
-    /// of its own requests, and a count limit does not charge it for them.
+    /// of its own requests, and a count limit charges it for them as any
+    /// client: a breach blocks the forwarder, with the warning and no block
+    /// line, and the block refuses its own requests, not the users it names.
     #[tokio::test]
     async fn a_count_limit_charges_a_user_that_a_forwarder_names_as_the_user() {
         for limit in CountLimit::ALL {
@@ -6717,21 +6719,42 @@ mod tests {
             }
 
             let controller = controller_with_a_forwarder();
+            let own_request =
+                check_request(&controller, FORWARDER, &[]).expect("the forwarder is served");
             let log = capture_plain(|| {
-                check_request(&controller, FORWARDER, &[])
-                    .expect("the forwarder is served")
-                    .tally_with_response_counts(
-                        Weight::one(),
-                        None,
-                        response_items,
-                        rendered_fields,
-                    );
+                own_request.tally_with_response_counts(
+                    Weight::one(),
+                    None,
+                    response_items,
+                    rendered_fields,
+                );
             });
             assert_eq!(log.block_lines(), Vec::<String>::new(), "{context}");
             assert_eq!(
-                controller.blocklist(10),
-                BlockedClients::default(),
+                block_warnings(&log),
+                [format!(
+                    "A policy blocked the forwarder 10.0.0.5 for 120 seconds because of {}. The \
+                     node refuses every request that takes it as the client until the block \
+                     ends. It still serves the requests in which a forwarder names another \
+                     user. It logs no block line, so that a firewall does not ban the \
+                     forwarder.",
+                    count_limit_reason(limit)
+                )],
                 "{context}"
+            );
+            let [blocked] = controller.blocklist(10).clients.try_into().unwrap();
+            assert_eq!(
+                (blocked.client, blocked.reason),
+                (FORWARDER.to_string(), count_limit_reason(limit)),
+                "{context}"
+            );
+            assert!(
+                check_request(&controller, FORWARDER, &[]).is_err(),
+                "{context}: the own request of the blocked forwarder is refused"
+            );
+            assert!(
+                check_request(&controller, FORWARDER, &[(XFF, b"198.51.100.8")]).is_ok(),
+                "{context}: a user that the blocked forwarder names is served"
             );
         }
     }
