@@ -6,6 +6,7 @@
 use std::{collections::HashSet, env, path::PathBuf, str::FromStr};
 
 use iota_move_build::{BuildConfig, IotaPackageHooks};
+use iota_sdk_move_types::iota_framework::package::UpgradeCap;
 use iota_sdk_types::{
     Argument, Command, CommandArgumentError, ExecutionError, ExecutionStatus, Identifier,
     ObjectOut, Owner, StructTag, TypeTag,
@@ -14,7 +15,6 @@ use iota_types::{
     base_types::{RESOLVED_ASCII_STR, RESOLVED_STD_OPTION, RESOLVED_UTF8_STR},
     crypto::{AccountPrivateKey, get_key_pair},
     error::{ExecutionErrorKind, IotaError},
-    move_package::UpgradeCap,
     programmable_transaction_builder::ProgrammableTransactionBuilder,
     utils::to_sender_signed_transaction,
 };
