@@ -63,7 +63,11 @@ use tabled::{
     },
 };
 
-use crate::{PrintableResult, signing::sign_transaction};
+use crate::{
+    PrintableResult,
+    global_options::{global_options, print_message},
+    signing::sign_transaction,
+};
 
 #[path = "unit_tests/validator_tests.rs"]
 #[cfg(test)]
@@ -174,21 +178,23 @@ fn make_key_files(
     key: Option<SimpleKeypair>,
 ) -> Result<()> {
     if file_name.exists() {
-        println!("Use existing {file_name:?} key file.");
+        print_message(format!("Use existing {file_name:?} key file."));
         return Ok(());
     } else if is_authority_key {
         let (_, keypair) = get_authority_key_pair();
         write_authority_keypair_to_file(&keypair, file_name.clone())?;
-        println!("Generated new key file: {file_name:?}.");
+        print_message(format!("Generated new key file: {file_name:?}."));
     } else {
         let kp = match key {
             Some(key) => {
-                println!("Generated new key file {file_name:?} based on iota.keystore file.");
+                print_message(format!(
+                    "Generated new key file {file_name:?} based on iota.keystore file."
+                ));
                 key
             }
             None => {
                 let (_, kp, _, _) = generate_new_key(SignatureScheme::Ed25519, None, None)?;
-                println!("Generated new key file: {file_name:?}.");
+                print_message(format!("Generated new key file: {file_name:?}."));
                 kp
             }
         };
@@ -201,7 +207,6 @@ impl IotaValidatorCommand {
     pub async fn execute(
         self,
         context: &mut WalletContext,
-        json: bool,
     ) -> Result<IotaValidatorCommandResponse, anyhow::Error> {
         let iota_address = context.active_address()?;
 
@@ -267,7 +272,9 @@ impl IotaValidatorCommand {
                 let validator_info_file_name = dir.join("validator.info");
                 let validator_info_bytes = serde_yaml::to_string(&validator_info)?;
                 fs::write(validator_info_file_name.clone(), validator_info_bytes)?;
-                println!("Generated validator info file: {validator_info_file_name:?}.");
+                print_message(format!(
+                    "Generated validator info file: {validator_info_file_name:?}."
+                ));
                 IotaValidatorCommandResponse::MakeValidatorInfo
             }
             IotaValidatorCommand::BecomeCandidate { file, gas_budget } => {
@@ -323,7 +330,7 @@ impl IotaValidatorCommand {
                 let validator_address = validator_address.unwrap_or(context.active_address()?);
                 // Default display with json serialization for better UX.
                 let iota_client = context.get_client().await?;
-                let resp = display_metadata(&iota_client, validator_address, json).await?;
+                let resp = display_metadata(&iota_client, validator_address).await?;
                 IotaValidatorCommandResponse::DisplayMetadata(resp)
             }
 
@@ -431,7 +438,7 @@ impl IotaValidatorCommand {
                     }));
                 }
 
-                let resp = if json {
+                let resp = if global_options().json {
                     serde_json::to_string_pretty(&entries)?
                 } else {
                     builder
@@ -847,13 +854,12 @@ async fn get_validator_summary_from_validator_wrapper(
 async fn display_metadata(
     client: &IotaClient,
     validator_address: Address,
-    json: bool,
 ) -> anyhow::Result<String> {
     Ok(
         match get_validator_summary(client, validator_address).await? {
             None => format!("{validator_address} is not a validator"),
             Some((status, metadata)) => {
-                if json {
+                if global_options().json {
                     let obj = serde_json::json!({
                         "status": format!("{status:?}"),
                         "metadata": metadata

@@ -4,13 +4,15 @@
 //! Command line options that apply to a whole command, readable anywhere
 //! while the command runs without passing them through each function.
 
-use std::future::Future;
+use std::{fmt::Display, future::Future};
 
 /// Options given on the command line for the running command.
 #[derive(Clone, Debug, Default)]
 pub struct GlobalOptions {
     /// `-y` / `--yes`: accept the default answer instead of prompting.
     pub accept_defaults: bool,
+    /// `--json`: print the result as JSON.
+    pub json: bool,
 }
 
 tokio::task_local! {
@@ -31,6 +33,17 @@ pub fn global_options() -> GlobalOptions {
     GLOBAL_OPTIONS.try_with(Clone::clone).unwrap_or_default()
 }
 
+/// Print a message about what the command is doing, as opposed to its result:
+/// to stdout, or to stderr with `--json` so that stdout holds only the JSON
+/// result.
+pub fn print_message(message: impl Display) {
+    if global_options().json {
+        eprintln!("{message}");
+    } else {
+        println!("{message}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -41,6 +54,7 @@ mod tests {
         let inside = with_global_options(
             GlobalOptions {
                 accept_defaults: true,
+                json: false,
             },
             async {
                 tokio::task::yield_now().await;

@@ -108,7 +108,7 @@ use crate::{
     clever_error_rendering::render_clever_error_opt,
     client_ptb::ptb::{PTB, PTBCommandResult},
     displays::{DevInspectOutput, DryRunOutput, Pretty},
-    global_options::global_options,
+    global_options::{global_options, print_message},
     key_identity::{KeyIdentity, get_identity_address, get_identity_address_from_keystore},
     keytool::{Key, lowercase_key_scheme},
     local_simulation::{
@@ -1242,11 +1242,11 @@ impl IotaClientCommands {
                     &bytecode_verifier_metrics,
                 );
 
-                println!(
+                print_message(format!(
                     "Running bytecode verifier for {} module{}",
                     modules.len(),
                     if modules.len() != 1 { "s" } else { "" },
-                );
+                ));
 
                 let mut meter = AccumulatingMeter::new();
                 verifier.meter_compiled_modules(&protocol_config, &modules, &mut meter)?;
@@ -3030,8 +3030,8 @@ pub async fn request_tokens_from_faucet(
             if let Some(err) = faucet_resp.error {
                 bail!("Faucet request was unsuccessful: {err}")
             } else {
-                println!(
-                    "Request successful. It can take up to 1 minute to get the coin. Run iota client gas to check your gas coins."
+                print_message(
+                    "Request successful. It can take up to 1 minute to get the coin. Run iota client gas to check your gas coins.",
                 );
             }
         }

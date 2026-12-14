@@ -165,7 +165,10 @@ impl IotaCommand {
                     if let Some(env_override) = config.env {
                         context = context.with_env_override(env_override);
                     }
-                    let options = GlobalOptions { accept_defaults };
+                    let options = GlobalOptions {
+                        accept_defaults,
+                        json,
+                    };
                     with_global_options(options, (*cmd).execute(&mut context))
                         .await?
                         .print(!json);
@@ -187,8 +190,11 @@ impl IotaCommand {
                 prompt_if_no_config(&config_path, accept_defaults, true, true)?;
                 let mut context = WalletContext::new(&config_path)?;
                 if let Some(cmd) = cmd {
-                    let options = GlobalOptions { accept_defaults };
-                    with_global_options(options, cmd.execute(&mut context, json))
+                    let options = GlobalOptions {
+                        accept_defaults,
+                        json,
+                    };
+                    with_global_options(options, cmd.execute(&mut context))
                         .await?
                         .print(!json);
                 } else {
@@ -357,7 +363,13 @@ impl IotaCommand {
                     .unwrap_or(iota_config_dir()?.join(IOTA_CLIENT_CONFIG));
                 prompt_if_no_config(&config_path, false, true, true)?;
                 let mut context = WalletContext::new(&config_path)?;
-                cmd.execute(&mut context).await?.print(!json);
+                let options = GlobalOptions {
+                    accept_defaults: false,
+                    json,
+                };
+                with_global_options(options, cmd.execute(&mut context))
+                    .await?
+                    .print(!json);
                 Ok(())
             }
             IotaCommand::Analyzer => {
