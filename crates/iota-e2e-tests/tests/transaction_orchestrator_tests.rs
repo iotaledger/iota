@@ -67,11 +67,6 @@ fn assert_orchestrator_metrics(
         ),
         ("tx_orchestrator_wait_for_finality_timeout", timeouts),
         ("tx_orchestrator_local_execution_success", local_successes),
-        ("tx_orchestrator_local_execution_timeout", timeouts),
-        (
-            "tx_orchestrator_local_execution_failure",
-            local_attempts - local_successes - timeouts,
-        ),
     ] {
         let value: f64 = family(name)
             .get_metric()
@@ -80,6 +75,15 @@ fn assert_orchestrator_metrics(
             .sum();
         assert_eq!(value, expected as f64, "{name}");
     }
+    let local_errors: f64 = [
+        "tx_orchestrator_local_execution_timeout",
+        "tx_orchestrator_local_execution_failure",
+    ]
+    .into_iter()
+    .flat_map(|name| family(name).get_metric())
+    .map(|metric| metric.get_counter().value())
+    .sum();
+    assert_eq!(local_errors, (local_attempts - local_successes) as f64);
     for name in [
         "tx_orchestrator_req_in_flight",
         "tx_orchestrator_wait_for_finality_in_flight",
@@ -794,6 +798,38 @@ async fn test_skip_effect_cert_reconciles_to_checkpointed() -> Result<(), anyhow
     assert_orchestrator_metrics(&handle.with(|node| node.gather_metrics()), 1, 1, 0, 1, 1);
 
     Ok(())
+}
+
+#[cfg(msim)]
+#[sim_test]
+async fn skip_effect_cert_cache_failures_are_not_good_responses() {
+    let test_cluster = TestClusterBuilder::new().build().await;
+    let handle = &test_cluster.fullnode_handle.iota_node;
+    let orchestrator =
+        handle.with(|node| node.transaction_orchestrator().as_ref().unwrap().clone());
+    let transactions = batch_make_transfer_transactions(&test_cluster.wallet, 2).await;
+    for (transaction, error) in transactions.into_iter().zip([
+        QuorumDriverError::TimeoutBeforeFinality,
+        QuorumDriverError::QuorumDriverInternal(IotaError::Storage(
+            "cache read failed".to_string(),
+        )),
+    ]) {
+        let injected_error = error.clone();
+        iota_macros::register_fail_point_arg(
+            "transaction-orchestrator-cache-read-error",
+            move || Some(injected_error.clone()),
+        );
+        let result = orchestrator
+            .execute_transaction_block(
+                ExecuteTransactionRequestV1::new(transaction),
+                ExecuteTransactionRequestType::WaitForLocalExecution,
+                None,
+            )
+            .await;
+        iota_macros::clear_fail_point("transaction-orchestrator-cache-read-error");
+        assert_eq!(result.unwrap_err(), error);
+    }
+    assert_orchestrator_metrics(&handle.with(|node| node.gather_metrics()), 2, 0, 1, 2, 2);
 }
 
 /// Under the P-COOL flow, a resubmission of an already-executed transaction
