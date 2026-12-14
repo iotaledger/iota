@@ -71,7 +71,8 @@ impl<L> JsonRpcService<L> {
 /// Reserves gas for one simulation of the request's client. Refused while the
 /// client is over its simulation gas limit. `None` when the request has no gas
 /// limit: traffic control is off, no simulation gas limit is set, an allow
-/// rule serves the client, or the extensions carry no checked client.
+/// rule serves the client, the node could not resolve the client address, or
+/// the extensions carry no checked client.
 pub(crate) fn reserve_simulation_gas(
     extensions: &Extensions,
 ) -> Result<Option<SimulationGasReservation>, Error> {
