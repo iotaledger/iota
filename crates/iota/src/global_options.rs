@@ -19,16 +19,18 @@ tokio::task_local! {
     static GLOBAL_OPTIONS: GlobalOptions;
 }
 
-/// Run `future` with `options` available through [`global_options`].
-///
-/// The options are only visible in the task that polls `future`, not in tasks
-/// it spawns.
-pub async fn with_global_options<F: Future>(options: GlobalOptions, future: F) -> F::Output {
-    GLOBAL_OPTIONS.scope(options, future).await
+impl GlobalOptions {
+    /// Run `future` with these options available through [`global_options`].
+    ///
+    /// The options are only visible in the task that polls `future`, not in
+    /// tasks it spawns.
+    pub async fn scope<F: Future>(self, future: F) -> F::Output {
+        GLOBAL_OPTIONS.scope(self, future).await
+    }
 }
 
 /// The options of the running command, or the defaults when called outside
-/// [`with_global_options`], such as from a test that runs a command directly.
+/// [`GlobalOptions::scope`], such as from a test that runs a command directly.
 pub fn global_options() -> GlobalOptions {
     GLOBAL_OPTIONS.try_with(Clone::clone).unwrap_or_default()
 }
@@ -51,17 +53,16 @@ mod tests {
     #[tokio::test]
     async fn options_are_visible_only_inside_the_scope() {
         assert!(!global_options().accept_defaults);
-        let inside = with_global_options(
-            GlobalOptions {
-                accept_defaults: true,
-                json: false,
-            },
-            async {
+        let options = GlobalOptions {
+            accept_defaults: true,
+            json: false,
+        };
+        let inside = options
+            .scope(async {
                 tokio::task::yield_now().await;
                 global_options().accept_defaults
-            },
-        )
-        .await;
+            })
+            .await;
         assert!(inside);
         assert!(!global_options().accept_defaults);
     }

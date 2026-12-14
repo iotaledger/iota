@@ -37,7 +37,7 @@ use crate::name_commands;
 use crate::{
     PrintableResult,
     client_commands::{IotaClientCommands, implicit_deps_for_protocol_version, pkg_tree_shake},
-    global_options::{GlobalOptions, with_global_options},
+    global_options::GlobalOptions,
     keytool::{KeyToolCommand, lowercase_key_scheme},
     validator_commands::IotaValidatorCommand,
 };
@@ -169,7 +169,8 @@ impl IotaCommand {
                         accept_defaults,
                         json,
                     };
-                    with_global_options(options, (*cmd).execute(&mut context))
+                    options
+                        .scope((*cmd).execute(&mut context))
                         .await?
                         .print(!json);
                 } else {
@@ -194,9 +195,7 @@ impl IotaCommand {
                         accept_defaults,
                         json,
                     };
-                    with_global_options(options, cmd.execute(&mut context))
-                        .await?
-                        .print(!json);
+                    options.scope(cmd.execute(&mut context)).await?.print(!json);
                 } else {
                     // Print help
                     let mut app: Command = IotaCommand::command();
@@ -367,9 +366,7 @@ impl IotaCommand {
                     accept_defaults: false,
                     json,
                 };
-                with_global_options(options, cmd.execute(&mut context))
-                    .await?
-                    .print(!json);
+                options.scope(cmd.execute(&mut context)).await?.print(!json);
                 Ok(())
             }
             IotaCommand::Analyzer => {
