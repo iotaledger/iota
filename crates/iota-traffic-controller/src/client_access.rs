@@ -994,12 +994,6 @@ impl ClientAccessManager {
         {
             return Decision::Refused(Refusal::Blocklist);
         }
-        Self::decide_without_blocklist(rules, client)
-    }
-
-    /// What the access rules and the default action decide for `client` under
-    /// `rules`, with no regard to the blocklist.
-    fn decide_without_blocklist(rules: &RuleSet, client: &Option<IpAddr>) -> Decision {
         match rules.deciding_action(client) {
             Some(AccessRuleAction::Allow) => Decision::Allowed,
             Some(AccessRuleAction::Deny) => Decision::Refused(Refusal::DenyRule),
@@ -1166,8 +1160,7 @@ impl ClientAccessManager {
     /// it has no entry left. The node counts such a request by its reason, and
     /// logs a warning, at a limited rate, for a header that is missing or not
     /// usable. A forwarder that sends no usable header puts all its requests
-    /// into the limits of one client, itself. The node never charges a
-    /// forwarder to a policy: see [`ClientAccess::LimitedNotCharged`].
+    /// into the limits of one client, itself.
     pub(crate) fn resolve_client(
         &self,
         peer: Option<IpAddr>,
@@ -1280,10 +1273,9 @@ impl ClientAccessManager {
     /// decides for any of the forwarders refuses the request, whether or not it
     /// names a client. An allow rule that decides for a forwarder does not
     /// refuse it, and neither does a block that a policy gave the key of a
-    /// forwarder. Otherwise `client` is checked as [`Self::check`] checks a
-    /// client: the rules, the blocklist and the default action decide. When
-    /// `client` is a listed forwarder, the blocklist does not decide, and a
-    /// served request is [`ClientAccess::LimitedNotCharged`]. `named_by_header`
+    /// forwarder, unless the forwarder is the client. Otherwise `client` is
+    /// checked as [`Self::check`] checks a client: the rules, the blocklist and
+    /// the default action decide. `named_by_header`
     /// is true when a header named `client`: the request is then counted as
     /// forwarded. Under dry run, a request that the forwarder check would
     /// refuse is counted once, as refused for a forwarder.
@@ -1316,21 +1308,12 @@ impl ClientAccessManager {
                 .with_label_values(&[&forwarder])
                 .inc();
         }
-        let client_is_a_forwarder = rules.lists_as_forwarder(client);
         let client = Some(client);
-        let client_decision = if client_is_a_forwarder {
-            Self::decide_without_blocklist(rules, &client)
-        } else {
-            self.decide(rules, &client, &None)
-        };
-        let client_decision = match client_decision {
+        let client_decision = match self.decide(rules, &client, &None) {
             Decision::Refused(_) if refusal_counted_for_forwarder => Decision::Limited,
             decision => decision,
         };
-        match self.apply_decision(rules, &client, client_decision) {
-            ClientAccess::Limited if client_is_a_forwarder => ClientAccess::LimitedNotCharged,
-            access => access,
-        }
+        self.apply_decision(rules, &client, client_decision)
     }
 
     /// Follows the forwarders of a request that `peer`, a listed forwarder,
@@ -2490,10 +2473,7 @@ pub(crate) mod tests {
         let (request, warnings) = client_and_warnings(&manager, "10.0.0.5", &[]);
         assert_eq!(
             request,
-            (
-                forwarder_as_client("10.0.0.5"),
-                ClientAccess::LimitedNotCharged
-            )
+            (forwarder_as_client("10.0.0.5"), ClientAccess::Limited)
         );
         let [line] = warnings.try_into().unwrap();
         assert!(
@@ -2535,10 +2515,7 @@ pub(crate) mod tests {
             let (request, warnings) = client_and_warnings(&manager, "10.0.0.5", values);
             assert_eq!(
                 request,
-                (
-                    forwarder_as_client("10.0.0.5"),
-                    ClientAccess::LimitedNotCharged
-                )
+                (forwarder_as_client("10.0.0.5"), ClientAccess::Limited)
             );
             let [line] = warnings.try_into().unwrap();
             assert!(line.ends_with(warning), "{line}");
@@ -2556,10 +2533,7 @@ pub(crate) mod tests {
             let (request, warnings) = client_and_warnings(&manager, "10.0.0.5", &[user.as_bytes()]);
             assert_eq!(
                 request,
-                (
-                    forwarder_as_client("10.0.0.5"),
-                    ClientAccess::LimitedNotCharged
-                ),
+                (forwarder_as_client("10.0.0.5"), ClientAccess::Limited),
                 "{user}"
             );
             let [warning] = warnings.try_into().unwrap();
@@ -2597,10 +2571,7 @@ pub(crate) mod tests {
         for user in ["10.0.0.5", "::ffff:10.0.0.5", "10.0.0.5:8080"] {
             assert_eq!(
                 manager.resolve_and_check(ip("10.0.0.5"), &[user.as_bytes()]),
-                (
-                    named_by("10.0.0.5", "10.0.0.5"),
-                    ClientAccess::LimitedNotCharged
-                ),
+                (named_by("10.0.0.5", "10.0.0.5"), ClientAccess::Limited),
                 "{user}"
             );
         }
@@ -2611,7 +2582,7 @@ pub(crate) mod tests {
             request,
             (
                 taken_as_client(&["10.0.0.5", "10.0.1.7"], "10.0.1.7"),
-                ClientAccess::LimitedNotCharged
+                ClientAccess::Limited
             )
         );
         assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -2645,7 +2616,7 @@ pub(crate) mod tests {
             manager.resolve_and_check(ip("::1"), &[b"127.0.0.1"]),
             (
                 taken_as_client(&["::1", "127.0.0.1"], "127.0.0.1"),
-                ClientAccess::LimitedNotCharged
+                ClientAccess::Limited
             )
         );
         // A forwarder that does not connect over loopback names no loopback
@@ -2654,10 +2625,7 @@ pub(crate) mod tests {
         let (request, warnings) = client_and_warnings(&manager, "10.0.0.5", &[b"127.0.0.2"]);
         assert_eq!(
             request,
-            (
-                forwarder_as_client("10.0.0.5"),
-                ClientAccess::LimitedNotCharged
-            )
+            (forwarder_as_client("10.0.0.5"), ClientAccess::Limited)
         );
         let [warning] = warnings.try_into().unwrap();
         assert!(
@@ -2744,7 +2712,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_deny_rule_of_the_forwarder_refuses_the_users_it_names_and_a_policy_block_refuses_none_of_its_requests()
+    async fn a_deny_rule_of_the_forwarder_refuses_the_users_it_names_and_a_policy_block_refuses_only_its_own_requests()
      {
         let forwarder: IpAddr = "10.0.0.5".parse().unwrap();
         let user_request = |manager: &ClientAccessManager| {
@@ -2765,20 +2733,20 @@ pub(crate) mod tests {
             user_request(&manager),
             (named_by_forwarder("198.51.100.7"), ClientAccess::Limited)
         );
-        // A block that a policy gives the key of the forwarder refuses no
-        // request of the forwarder: neither one that takes it as the client,
-        // nor one that names a user.
+        // A block that a policy gives the key of the forwarder refuses the
+        // requests that take it as the client, and no request that names a
+        // user.
         manager.block_client(forwarder, BlockReason::Spam);
         assert_eq!(
             no_header_request(&manager, "10.0.0.5"),
-            ClientAccess::LimitedNotCharged
+            ClientAccess::Refused
         );
         assert_eq!(
             user_request(&manager),
             (named_by_forwarder("198.51.100.7"), ClientAccess::Limited)
         );
-        assert_eq!(manager.metrics.blocklist_requests.get(), 0);
-        assert_eq!(manager.metrics.requests_blocked_at_protocol.get(), 0);
+        assert_eq!(manager.metrics.blocklist_requests.get(), 1);
+        assert_eq!(manager.metrics.requests_blocked_at_protocol.get(), 1);
     }
 
     #[tokio::test]
@@ -2976,11 +2944,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_forwarder_request_with_no_header_is_decided_as_a_request_of_the_forwarder() {
         for (allow, default, access) in [
-            (
-                &[][..],
-                DefaultAction::Limit,
-                ClientAccess::LimitedNotCharged,
-            ),
+            (&[][..], DefaultAction::Limit, ClientAccess::Limited),
             (&[][..], DefaultAction::Deny, ClientAccess::Refused),
             (
                 &["10.0.0.5"][..],
@@ -3002,14 +2966,11 @@ pub(crate) mod tests {
                 access,
                 "{allow:?} {default:?}"
             );
-            // The same address as a direct client is decided alike, and is
-            // charged to the policies, as the forwarder is not.
+            // The same address as a direct client is decided alike.
             assert_eq!(
                 manager.check(&ip("10.0.0.5"), &None),
-                match access {
-                    ClientAccess::LimitedNotCharged => ClientAccess::Limited,
-                    access => access,
-                }
+                access,
+                "{allow:?} {default:?}"
             );
         }
     }
@@ -3040,7 +3001,7 @@ pub(crate) mod tests {
                 let forwarder_allowed = allow.contains(&"127.0.0.1");
                 let access = match (forwarder_allowed, default) {
                     (true, _) => ClientAccess::Allowed,
-                    (false, DefaultAction::Limit) => ClientAccess::LimitedNotCharged,
+                    (false, DefaultAction::Limit) => ClientAccess::Limited,
                     (false, DefaultAction::Deny) => ClientAccess::Refused,
                 };
                 for values in HEADERS_NAMING_NO_USER {
@@ -3094,10 +3055,7 @@ pub(crate) mod tests {
         for values in HEADERS_NAMING_NO_USER {
             assert_eq!(
                 manager.resolve_and_check(ip("127.0.0.1"), values),
-                (
-                    forwarder_as_client("127.0.0.1"),
-                    ClientAccess::LimitedNotCharged
-                ),
+                (forwarder_as_client("127.0.0.1"), ClientAccess::Limited),
                 "{values:?}"
             );
         }
@@ -3138,7 +3096,7 @@ pub(crate) mod tests {
             assert_eq!(
                 other,
                 match default {
-                    DefaultAction::Limit => ClientAccess::LimitedNotCharged,
+                    DefaultAction::Limit => ClientAccess::Limited,
                     DefaultAction::Deny => ClientAccess::Refused,
                 }
             );
@@ -3220,7 +3178,7 @@ pub(crate) mod tests {
         )));
         assert_eq!(
             no_header_request(&manager, "10.0.0.5"),
-            ClientAccess::LimitedNotCharged
+            ClientAccess::Limited
         );
         assert_eq!(manager.metrics.num_dry_run_default_deny_requests.get(), 1);
 
@@ -3230,7 +3188,7 @@ pub(crate) mod tests {
         )));
         assert_eq!(
             no_header_request(&manager, "10.0.0.5"),
-            ClientAccess::LimitedNotCharged
+            ClientAccess::Limited
         );
         assert_eq!(
             forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
@@ -4829,7 +4787,7 @@ pub(crate) mod tests {
         OneCursorForAllHeaders,
         StopsAtAnotherHeader,
         ClientIsThePreviousForwarderOnTheCap,
-        ForwarderIsCharged,
+        ForwarderIsNotCharged,
     }
 
     /// The reference resolution: a plain walk over strings, written from the
@@ -5124,9 +5082,9 @@ pub(crate) mod tests {
                                 Some(_) if refused => ClientAccess::Refused,
                                 Some(client)
                                     if listed.contains(&client.as_str())
-                                        && fault != Fault::ForwarderIsCharged =>
+                                        && fault == Fault::ForwarderIsNotCharged =>
                                 {
-                                    ClientAccess::LimitedNotCharged
+                                    ClientAccess::Allowed
                                 }
                                 Some(_) => ClientAccess::Limited,
                             };
@@ -5146,8 +5104,8 @@ pub(crate) mod tests {
 
     /// The production resolution agrees with the reference on every input. A
     /// deny rule for 10.0.0.6 refuses a request exactly when 10.0.0.6 is a
-    /// forwarder of its chain. A request is not charged exactly when its client
-    /// is a listed forwarder.
+    /// forwarder of its chain. Every request that the node serves is limited, and
+    /// the client may be a listed forwarder.
     #[tokio::test]
     async fn the_resolution_agrees_with_the_reference_on_every_input() {
         let differences = oracle_differences(Fault::None, usize::MAX);
@@ -5175,7 +5133,7 @@ pub(crate) mod tests {
             Fault::OneCursorForAllHeaders,
             Fault::StopsAtAnotherHeader,
             Fault::ClientIsThePreviousForwarderOnTheCap,
-            Fault::ForwarderIsCharged,
+            Fault::ForwarderIsNotCharged,
         ] {
             let differences = oracle_differences(fault, 100);
             assert!(
@@ -5216,7 +5174,7 @@ pub(crate) mod tests {
     /// The access that the goal gives for a request through three forwarders
     /// with `max_hops` and a deny rule for `denied`: with 3 or more steps the
     /// user is the client and is charged; with 2 the client is P1, and with 1
-    /// it is P2, and a forwarder is never charged. A deny rule refuses the
+    /// it is P2, and a forwarder is charged as any client. A deny rule refuses the
     /// request when the walk passes the forwarder, and the walk passes P3, P2
     /// and P1 in this order up to `max_hops` steps.
     fn proxy_chain_goal(max_hops: usize, denied: &str) -> (RequestClient, ClientAccess) {
@@ -5224,12 +5182,12 @@ pub(crate) mod tests {
         let (client, access, chain) = match max_hops {
             1 => (
                 taken_as_client(&[p3, p2], p2),
-                ClientAccess::LimitedNotCharged,
+                ClientAccess::Limited,
                 vec![p3, p2],
             ),
             2 => (
                 taken_as_client(&[p3, p2, p1], p1),
-                ClientAccess::LimitedNotCharged,
+                ClientAccess::Limited,
                 vec![p3, p2, p1],
             ),
             _ => (
