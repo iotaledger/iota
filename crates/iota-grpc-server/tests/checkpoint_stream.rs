@@ -7,7 +7,9 @@ use std::{
     time::Duration,
 };
 
-use common::MockGrpcStateReader;
+use common::{
+    CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES, MockGrpcStateReader, OPERATOR_MAX_MESSAGE_SIZE_BYTES,
+};
 use iota_config::node::GrpcApiConfig;
 use iota_grpc_client::{
     CheckpointStreamItem, CheckpointsStreamQuery, GrpcClient,
@@ -1119,14 +1121,6 @@ fn stream_in_range(
 /// operator config below the client's request.
 #[tokio::test]
 async fn get_checkpoint_message_size_clamped_by_operator_config() {
-    // Below what the client asks for, but strictly above both the
-    // client-omitted default (4 MiB) and the floor
-    // `GrpcApiConfig::max_message_size_bytes` applies to any configured value
-    // (also 4 MiB). A value at or below that floor would be indistinguishable
-    // from "the operator config was never consulted".
-    const OPERATOR_MAX_MESSAGE_SIZE_BYTES: u32 = 8 * 1024 * 1024;
-    const CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES: u32 = 128 * 1024 * 1024;
-
     // 20 000 transactions clearly exceed the 8 MiB operator cap (10 000
     // already exceeds 4 MB per the test above).
     let transactions = common::build_checkpoint_transactions_with_events(20_000, 0);
@@ -1143,18 +1137,7 @@ async fn get_checkpoint_message_size_clamped_by_operator_config() {
         config.max_message_size_bytes = OPERATOR_MAX_MESSAGE_SIZE_BYTES;
     })
     .await;
-    let addr = server_handle.address();
-
-    let channel = tonic::transport::Channel::from_shared(format!("http://{addr}"))
-        .unwrap()
-        .connect()
-        .await
-        .expect("connect");
-    let mut client =
-        iota_grpc_types::v1::ledger_service::ledger_service_client::LedgerServiceClient::new(
-            channel,
-        )
-        .max_decoding_message_size(128 * 1024 * 1024);
+    let mut client = common::connect_ledger_client_without_decoding_limit(&server_handle).await;
 
     let stream = get_checkpoint_raw(
         &mut client,
@@ -1170,7 +1153,7 @@ async fn get_checkpoint_message_size_clamped_by_operator_config() {
          transaction batch even though the client asked for \
          {CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES}"
     );
-    common::assert_messages_within_limit(&all_messages, OPERATOR_MAX_MESSAGE_SIZE_BYTES);
+    common::assert_messages_sized_by_operator_value(&all_messages, OPERATOR_MAX_MESSAGE_SIZE_BYTES);
 
     server_handle.shutdown().await.expect("shutdown");
 }

@@ -7,7 +7,11 @@ mod common;
 
 use std::{collections::HashMap, sync::Arc};
 
-use common::{MockGrpcStateReader, create_large_object, create_test_transaction};
+use common::{
+    CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES, MockGrpcStateReader, OPERATOR_MAX_MESSAGE_SIZE_BYTES,
+    connect_ledger_client_without_decoding_limit, create_large_object,
+    create_large_object_owned_by, create_test_transaction,
+};
 use iota_grpc_types::{
     field::FieldMaskUtil,
     v1::{
@@ -18,11 +22,12 @@ use iota_grpc_types::{
         types::ObjectReference,
     },
 };
-use iota_sdk_types::{ObjectId, TransactionDigest, TransactionEffects};
+use iota_sdk_types::{
+    Address, ObjectDigest, ObjectId, TransactionDigest, TransactionEffects, Version,
+};
 use iota_test_transaction_builder::TestTransactionBuilder;
 use iota_types::{
-    base_types::random_object_ref,
-    crypto::{AccountPrivateKey, get_key_pair},
+    crypto::{AccountPrivateKey, RandomKeyPair},
     effects::TestEffectsBuilder,
     transaction::{CallArg, VerifiedTransaction},
 };
@@ -34,15 +39,22 @@ use prost::Message;
 
 /// A transaction and its effects, as `create_test_transaction`, but a Move
 /// call with an input of `padding` bytes, so that it is larger by that much.
+/// The transaction pays with gas object `[gas_id_byte; 32]`, so that each
+/// `gas_id_byte` gives another digest.
 fn create_padded_transaction(
+    gas_id_byte: u8,
     padding: usize,
 ) -> (
     TransactionDigest,
     Arc<VerifiedTransaction>,
     TransactionEffects,
 ) {
-    let (sender, key): (_, AccountPrivateKey) = get_key_pair();
-    let gas = random_object_ref();
+    let (sender, key) = AccountPrivateKey::generate_with_address([1; 32]);
+    let gas = iota_sdk_types::ObjectReference::new(
+        ObjectId::new([gas_id_byte; 32]),
+        Version::default(),
+        ObjectDigest::new([0; 32]),
+    );
     let tx = TestTransactionBuilder::new(sender, gas, 1000)
         .move_call(
             ObjectId::ZERO,
@@ -63,15 +75,6 @@ fn create_padded_transaction(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
-
-/// Operator cap used by the clamp tests below: below what the client asks
-/// for, but strictly above both the client-omitted default (4 MiB, see
-/// `constants::DEFAULT_MAX_MESSAGE_SIZE_BYTES`) and the floor
-/// `GrpcApiConfig::max_message_size_bytes` applies to any configured value
-/// (also 4 MiB). A value at or below that floor would be indistinguishable
-/// from "the operator config was never consulted".
-const OPERATOR_MAX_MESSAGE_SIZE_BYTES: u32 = 8 * 1024 * 1024;
-const CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES: u32 = 128 * 1024 * 1024;
 
 #[tokio::test]
 async fn test_get_objects_batching_within_limit() {
@@ -237,13 +240,14 @@ async fn get_objects_message_size_clamped_by_operator_config() {
     const NUM_OBJECTS: usize = 60;
     const PADDING: usize = 200_000;
 
-    let mut objects = HashMap::new();
-    let mut object_ids = Vec::with_capacity(NUM_OBJECTS);
-    for _ in 0..NUM_OBJECTS {
-        let (id, obj) = create_large_object(PADDING);
-        object_ids.push(id);
-        objects.insert(id, obj);
-    }
+    let owner = Address::new([0xAA; 32]);
+    let object_ids: Vec<ObjectId> = (1..=NUM_OBJECTS)
+        .map(|i| ObjectId::new([u8::try_from(i).unwrap(); 32]))
+        .collect();
+    let objects = object_ids
+        .iter()
+        .map(|id| (*id, create_large_object_owned_by(*id, owner, PADDING)))
+        .collect();
 
     let state_reader = Arc::new(MockGrpcStateReader {
         objects,
@@ -255,14 +259,7 @@ async fn get_objects_message_size_clamped_by_operator_config() {
         config.max_message_size_bytes = OPERATOR_MAX_MESSAGE_SIZE_BYTES;
     })
     .await;
-    let addr = server_handle.address();
-
-    let channel = tonic::transport::Channel::from_shared(format!("http://{addr}"))
-        .unwrap()
-        .connect()
-        .await
-        .expect("connect");
-    let mut client = LedgerServiceClient::new(channel).max_decoding_message_size(128 * 1024 * 1024);
+    let mut client = connect_ledger_client_without_decoding_limit(&server_handle).await;
 
     let requests = ObjectRequests::default().with_requests(
         object_ids
@@ -307,7 +304,7 @@ async fn get_objects_message_size_clamped_by_operator_config() {
         total_items, NUM_OBJECTS,
         "all objects must still be returned"
     );
-    common::assert_messages_within_limit(&responses, OPERATOR_MAX_MESSAGE_SIZE_BYTES);
+    common::assert_messages_sized_by_operator_value(&responses, OPERATOR_MAX_MESSAGE_SIZE_BYTES);
 
     server_handle.shutdown().await.expect("shutdown");
 }
@@ -485,8 +482,8 @@ async fn get_transactions_message_size_clamped_by_operator_config() {
     let mut transactions = HashMap::new();
     let mut effects_map = HashMap::new();
     let mut digests = Vec::with_capacity(NUM_TXS);
-    for _ in 0..NUM_TXS {
-        let (digest, tx, effects) = create_padded_transaction(64 * 1024);
+    for i in 1..=NUM_TXS {
+        let (digest, tx, effects) = create_padded_transaction(u8::try_from(i).unwrap(), 64 * 1024);
         digests.push(digest);
         transactions.insert(digest, tx);
         effects_map.insert(digest, effects);
@@ -503,14 +500,7 @@ async fn get_transactions_message_size_clamped_by_operator_config() {
         config.max_message_size_bytes = OPERATOR_MAX_MESSAGE_SIZE_BYTES;
     })
     .await;
-    let addr = server_handle.address();
-
-    let channel = tonic::transport::Channel::from_shared(format!("http://{addr}"))
-        .unwrap()
-        .connect()
-        .await
-        .expect("connect");
-    let mut client = LedgerServiceClient::new(channel).max_decoding_message_size(128 * 1024 * 1024);
+    let mut client = connect_ledger_client_without_decoding_limit(&server_handle).await;
 
     let requests = TransactionRequests::default().with_requests(
         digests
@@ -553,7 +543,7 @@ async fn get_transactions_message_size_clamped_by_operator_config() {
         total_items, NUM_TXS,
         "all transactions must still be returned"
     );
-    common::assert_messages_within_limit(&responses, OPERATOR_MAX_MESSAGE_SIZE_BYTES);
+    common::assert_messages_sized_by_operator_value(&responses, OPERATOR_MAX_MESSAGE_SIZE_BYTES);
 
     server_handle.shutdown().await.expect("shutdown");
 }

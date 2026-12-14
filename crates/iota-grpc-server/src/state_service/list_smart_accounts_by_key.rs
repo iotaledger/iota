@@ -23,6 +23,7 @@ use crate::{
     error::RpcError,
     metrics::{RequestMetrics, ResponseItemKind},
     types::GrpcReader,
+    utils::ListPageMessageSizeBudget,
     validation::{
         decode_page_token, encode_page_token, page_token_mismatch, validate_page_size,
         validate_read_mask,
@@ -116,6 +117,9 @@ pub(crate) fn list_smart_accounts_by_key(
             cursor,
         })
     };
+    // Every cursor gives a page token of the same length.
+    let mut message_size_budget =
+        ListPageMessageSizeBudget::new(max_message_size, next_page_token(ObjectId::ZERO).len());
 
     let mut iter = reader.account_key_iter_by_id(key_id, page_token.map(|t| t.cursor))?;
 
@@ -126,7 +130,6 @@ pub(crate) fn list_smart_accounts_by_key(
     // self-corrects on the next request, and a wallet re-reads each returned
     // account anyway, so the rows are listed as the index holds them.
     let mut accounts = Vec::with_capacity(page_size);
-    let mut size_bytes = 0usize;
     let mut last_cursor: Option<ObjectId> = None;
 
     for result in iter.by_ref() {
@@ -145,7 +148,7 @@ pub(crate) fn list_smart_accounts_by_key(
 
         let item_size = merged.encoded_len();
 
-        if !accounts.is_empty() && size_bytes + item_size > max_message_size {
+        if !message_size_budget.try_add_item(item_size) {
             return Ok(ListSmartAccountsByKeyResponse::default()
                 .with_smart_accounts(accounts)
                 .with_next_page_token(next_page_token(
@@ -158,7 +161,6 @@ pub(crate) fn list_smart_accounts_by_key(
         metrics.record_response_item(ResponseItemKind::SmartAccount, item_size);
         last_cursor = Some(account_id);
         accounts.push(merged);
-        size_bytes += item_size;
 
         if accounts.len() >= page_size {
             break;

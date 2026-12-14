@@ -10,14 +10,15 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{MockGrpcStateReader, connect_state_client, object_id_proto, start_test_server};
-use iota_grpc_server::constants::MAX_ROWS_READ_PER_PAGE;
+use common::{
+    CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES, MockGrpcStateReader, OPERATOR_MAX_MESSAGE_SIZE_BYTES,
+    connect_state_client, connect_state_client_without_decoding_limit, object_id_proto,
+    start_test_server,
+};
+use iota_grpc_server::{GrpcServerHandle, constants::MAX_ROWS_READ_PER_PAGE};
 use iota_grpc_types::{
     field::FieldMaskUtil,
-    v1::state_service::{
-        ListDynamicFieldsRequest, ListDynamicFieldsResponse,
-        state_service_client::StateServiceClient,
-    },
+    v1::state_service::{ListDynamicFieldsRequest, ListDynamicFieldsResponse},
 };
 use iota_sdk_move_types::iota_framework::{dynamic_field::Field, object::UID};
 use iota_sdk_types::{MoveStruct, ObjectId, Owner, StructTag, TransactionDigest, TypeTag};
@@ -53,14 +54,76 @@ fn make_field_mock(parent: ObjectId, count: usize) -> (MockGrpcStateReader, Vec<
     // Sort IDs so they match the dynamic-field index key ordering.
     ids.sort();
 
-    let mock = MockGrpcStateReader {
+    (make_field_mock_with_ids(parent, &ids), ids)
+}
+
+/// Set up a mock with dynamic fields `ids`, in index key order, under a
+/// single parent.
+fn make_field_mock_with_ids(parent: ObjectId, ids: &[ObjectId]) -> MockGrpcStateReader {
+    MockGrpcStateReader {
         dynamic_fields: ids
             .iter()
             .map(|&id| DynamicFieldKey::new(parent, id))
             .collect(),
         ..Default::default()
-    };
-    (mock, ids)
+    }
+}
+
+/// Set up a mock with `count` dynamic fields with fixed ids under `parent`,
+/// each a `Field<u64, vector<u8>>` with a value of `value_len` bytes.
+fn large_fields_mock(parent: ObjectId, count: u8, value_len: usize) -> MockGrpcStateReader {
+    let field_ids: Vec<ObjectId> = (1..=count).map(|i| ObjectId::new([i; 32])).collect();
+    let mut mock = make_field_mock_with_ids(parent, &field_ids);
+    let field_type =
+        StructTag::new_dynamic_field(TypeTag::U64, TypeTag::Vector(Box::new(TypeTag::U8)));
+    for (name, field_id) in field_ids.iter().enumerate() {
+        let contents = bcs::to_bytes(&Field {
+            id: (*field_id).into(),
+            name: name as u64,
+            value: vec![0u8; value_len],
+        })
+        .unwrap();
+        let move_struct = MoveStruct::new_from_execution_with_limit(
+            field_type.clone(),
+            OBJECT_START_VERSION,
+            contents,
+            u64::try_from(value_len).unwrap() + 1024,
+        )
+        .unwrap();
+        let object = Object::new_move(
+            move_struct,
+            Owner::Object(parent),
+            TransactionDigest::GENESIS_MARKER,
+        );
+        mock.objects.insert(*field_id, object);
+    }
+    mock.struct_layouts.insert(
+        field_type.clone(),
+        MoveTypeLayout::Struct(Box::new(MoveStructLayout {
+            type_: struct_tag_sdk_to_core(&field_type),
+            fields: vec![
+                MoveFieldLayout::new(
+                    ident_str!("id").to_owned(),
+                    MoveTypeLayout::Struct(Box::new(UID::layout())),
+                ),
+                MoveFieldLayout::new(ident_str!("name").to_owned(), MoveTypeLayout::U64),
+                MoveFieldLayout::new(
+                    ident_str!("value").to_owned(),
+                    MoveTypeLayout::Vector(Box::new(MoveTypeLayout::U8)),
+                ),
+            ],
+        })),
+    );
+    mock
+}
+
+/// A request for the fields of `parent` with their values, asking for more
+/// than any operator value.
+fn large_fields_request(parent: ObjectId) -> ListDynamicFieldsRequest {
+    ListDynamicFieldsRequest::default()
+        .with_parent(object_id_proto(parent))
+        .with_max_message_size_bytes(CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES)
+        .with_read_mask(FieldMask::from_str("field_id,value"))
 }
 
 // ---------------------------------------------------------------------------
@@ -216,76 +279,18 @@ async fn removed_fields_are_skipped_within_a_bounded_read() {
 /// asks for far more.
 #[tokio::test]
 async fn message_size_clamped_by_operator_config() {
-    // Above the 4 MiB floor of `GrpcApiConfig::max_message_size_bytes`, so
-    // that the test can tell the operator value from the floor.
-    const OPERATOR_MAX_MESSAGE_SIZE_BYTES: u32 = 8 * 1024 * 1024;
-    const CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES: u32 = 128 * 1024 * 1024;
-    // 60 fields of 200 KB each, about 12 MB in total.
-    const NUM_FIELDS: usize = 60;
-    const VALUE_LEN: usize = 200_000;
-
-    let parent = ObjectId::random();
-    let (mut mock, field_ids) = make_field_mock(parent, NUM_FIELDS);
-    let field_type =
-        StructTag::new_dynamic_field(TypeTag::U64, TypeTag::Vector(Box::new(TypeTag::U8)));
-    for (name, field_id) in field_ids.iter().enumerate() {
-        let contents = bcs::to_bytes(&Field {
-            id: (*field_id).into(),
-            name: name as u64,
-            value: vec![0u8; VALUE_LEN],
-        })
-        .unwrap();
-        let move_struct = MoveStruct::new_from_execution_with_limit(
-            field_type.clone(),
-            OBJECT_START_VERSION,
-            contents,
-            u64::try_from(VALUE_LEN).unwrap() + 1024,
-        )
-        .unwrap();
-        let object = Object::new_move(
-            move_struct,
-            Owner::Object(parent),
-            TransactionDigest::GENESIS_MARKER,
-        );
-        mock.objects.insert(*field_id, object);
-    }
-    mock.struct_layouts.insert(
-        field_type.clone(),
-        MoveTypeLayout::Struct(Box::new(MoveStructLayout {
-            type_: struct_tag_sdk_to_core(&field_type),
-            fields: vec![
-                MoveFieldLayout::new(
-                    ident_str!("id").to_owned(),
-                    MoveTypeLayout::Struct(Box::new(UID::layout())),
-                ),
-                MoveFieldLayout::new(ident_str!("name").to_owned(), MoveTypeLayout::U64),
-                MoveFieldLayout::new(
-                    ident_str!("value").to_owned(),
-                    MoveTypeLayout::Vector(Box::new(MoveTypeLayout::U8)),
-                ),
-            ],
-        })),
-    );
+    let parent = ObjectId::new([0xAA; 32]);
+    // About 12 MB in total, above the operator value.
+    let mock = large_fields_mock(parent, 60, 200_000);
 
     let (handle, _reader) = start_test_server(Arc::new(mock), |config| {
         config.max_message_size_bytes = OPERATOR_MAX_MESSAGE_SIZE_BYTES;
     })
     .await;
-    // The default client decode limit (4 MiB) is below the operator value.
-    let channel = tonic::transport::Channel::from_shared(format!("http://{}", handle.address()))
-        .unwrap()
-        .connect()
-        .await
-        .expect("connect");
-    let mut client = StateServiceClient::new(channel).max_decoding_message_size(128 * 1024 * 1024);
+    let mut client = connect_state_client_without_decoding_limit(&handle).await;
 
-    let request = ListDynamicFieldsRequest::default()
-        .with_parent(object_id_proto(parent))
-        .with_page_size(1000)
-        .with_max_message_size_bytes(CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES)
-        .with_read_mask(FieldMask::from_str("field_id,value"));
     let resp = client
-        .list_dynamic_fields(request)
+        .list_dynamic_fields(large_fields_request(parent).with_page_size(1000))
         .await
         .expect("the server must clamp the response instead of failing")
         .into_inner();
@@ -301,5 +306,31 @@ async fn message_size_clamped_by_operator_config() {
         "the operator limit ({OPERATOR_MAX_MESSAGE_SIZE_BYTES} bytes) must split the response \
          even though the client asked for {CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES}"
     );
-    common::assert_messages_within_limit(&[resp], OPERATOR_MAX_MESSAGE_SIZE_BYTES);
+    common::assert_messages_sized_by_operator_value(&[resp], OPERATOR_MAX_MESSAGE_SIZE_BYTES);
+}
+
+/// A page cut by the operator value stays within it with the bytes that
+/// frame its fields and with its page token.
+#[tokio::test]
+async fn page_cut_by_message_size_fits_the_operator_value() {
+    let parent = ObjectId::new([0xAA; 32]);
+    let request = large_fields_request(parent);
+
+    let (page, operator_max_message_size_bytes) =
+        common::list_page_when_full_page_exceeds_operator_value(
+            large_fields_mock(parent, 60, 200_000),
+            42,
+            |page: &ListDynamicFieldsResponse| page.dynamic_fields.len(),
+            async |server: &GrpcServerHandle, page_size| {
+                connect_state_client_without_decoding_limit(server)
+                    .await
+                    .list_dynamic_fields(request.clone().with_page_size(page_size))
+                    .await
+                    .map(tonic::Response::into_inner)
+            },
+        )
+        .await;
+
+    assert!(page.next_page_token.is_some());
+    common::assert_messages_sized_by_operator_value(&[page], operator_max_message_size_bytes);
 }

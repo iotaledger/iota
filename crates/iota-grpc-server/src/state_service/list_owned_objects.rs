@@ -13,7 +13,7 @@ use iota_grpc_types::{
     },
 };
 use iota_node_storage::PageIter;
-use iota_sdk_types::{Address, StructTag};
+use iota_sdk_types::{Address, ObjectId, StructTag};
 use iota_types::storage::PageSnapshotRef;
 use prost::Message;
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,7 @@ use crate::{
     error::RpcError,
     metrics::{RequestMetrics, ResponseItemKind},
     types::{GrpcReader, OwnedObjectCursor},
-    utils::shorten_parse_error,
+    utils::{ListPageMessageSizeBudget, shorten_parse_error},
     validation::{
         decode_page_token, encode_page_token, page_token_mismatch, require_address,
         validate_page_size, validate_read_mask,
@@ -98,20 +98,29 @@ pub(crate) fn list_owned_objects(
         type_filter.clone(),
         requested_snapshot,
     )?;
+    let page_token = |cursor| PageToken {
+        owner: owner_address,
+        object_type: type_filter.clone(),
+        cursor,
+        snapshot,
+    };
     let next_page_token = |cursor| {
         if let Some(snapshot) = snapshot {
             reader.extend_page_snapshot(snapshot);
         }
-        encode_page_token(&PageToken {
-            owner: owner_address,
-            object_type: type_filter.clone(),
-            cursor,
-            snapshot,
-        })
+        encode_page_token(&page_token(cursor))
     };
+    // A cursor with a balance gives the longest page token.
+    let longest_page_token = encode_page_token(&page_token(OwnedObjectCursor {
+        object_type_identifier: 0,
+        object_type_params: 0,
+        inverted_balance: Some(0),
+        object_id: ObjectId::ZERO,
+    }));
+    let mut message_size_budget =
+        ListPageMessageSizeBudget::new(max_message_size, longest_page_token.len());
 
     let mut objects = Vec::with_capacity(page_size);
-    let mut size_bytes = 0usize;
     // The last row read, whether returned or skipped; the next page continues
     // after it.
     let mut last_cursor: Option<OwnedObjectCursor> = None;
@@ -148,7 +157,7 @@ pub(crate) fn list_owned_objects(
         let item_size = merged.encoded_len();
         metrics.record_response_item(ResponseItemKind::OwnedObject, item_size);
 
-        if !objects.is_empty() && size_bytes + item_size > max_message_size {
+        if !message_size_budget.try_add_item(item_size) {
             let response = ListOwnedObjectsResponse::default()
                 .with_objects(objects)
                 .with_next_page_token(next_page_token(last_cursor.expect("objects is non-empty")));
@@ -157,7 +166,6 @@ pub(crate) fn list_owned_objects(
 
         last_cursor = Some(item_cursor);
         objects.push(merged);
-        size_bytes += item_size;
 
         if objects.len() >= page_size || read >= MAX_ROWS_READ_PER_PAGE {
             break;

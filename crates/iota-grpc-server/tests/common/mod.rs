@@ -18,9 +18,12 @@ use iota_config::{
     local_ip_utils,
     node::{GrpcApiConfig, TlsConfig},
 };
-use iota_grpc_server::{GrpcReader, GrpcServerHandle, start_grpc_server};
+use iota_grpc_server::{
+    GrpcReader, GrpcServerHandle, constants::DEFAULT_MAX_MESSAGE_SIZE_BYTES, start_grpc_server,
+};
 use iota_grpc_types::v1::{
     bcs::BcsData,
+    ledger_service::ledger_service_client::LedgerServiceClient,
     move_package_service::move_package_service_client::MovePackageServiceClient,
     signatures::UserSignatures,
     state_service::state_service_client::StateServiceClient,
@@ -76,6 +79,43 @@ pub fn assert_messages_within_limit<M: prost::Message>(messages: &[M], limit: u3
     }
 }
 
+/// An operator `max-message-size-bytes` for the message size tests, above the
+/// size a client gets when it sets none and above the floor of the operator
+/// value, so that [`assert_messages_sized_by_operator_value`] can tell them
+/// apart.
+pub const OPERATOR_MAX_MESSAGE_SIZE_BYTES: u32 = 8 * 1024 * 1024;
+
+/// A client `max_message_size_bytes` above every operator value.
+pub const CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES: u32 = u32::MAX;
+
+/// Asserts that the operator value `operator_max_message_size_bytes` sized
+/// `messages`: no message is larger, and one message is larger than both the
+/// size a client gets when it sets none and the floor of the operator value.
+pub fn assert_messages_sized_by_operator_value<M: prost::Message>(
+    messages: &[M],
+    operator_max_message_size_bytes: u32,
+) {
+    let operator_value_floor = GrpcApiConfig {
+        max_message_size_bytes: 0,
+        ..GrpcApiConfig::default()
+    }
+    .max_message_size_bytes();
+    let other_limit =
+        DEFAULT_MAX_MESSAGE_SIZE_BYTES.max(usize::try_from(operator_value_floor).unwrap());
+    assert!(
+        usize::try_from(operator_max_message_size_bytes).unwrap() > other_limit,
+        "the operator value {operator_max_message_size_bytes} must be above {other_limit} bytes \
+         to tell it from the other limits"
+    );
+    assert_messages_within_limit(messages, operator_max_message_size_bytes);
+    let largest = messages.iter().map(|m| m.encoded_len()).max().unwrap_or(0);
+    assert!(
+        largest > other_limit,
+        "the largest message has {largest} bytes, not more than {other_limit}: the operator \
+         value {operator_max_message_size_bytes} did not size the messages"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Mock helpers
 // ---------------------------------------------------------------------------
@@ -84,7 +124,18 @@ pub fn assert_messages_within_limit<M: prost::Message>(messages: &[M], limit: u3
 /// objects exceeds the 1 MB minimum message size.
 pub fn create_large_object(padding_bytes_len: usize) -> (ObjectId, Object) {
     let id = ObjectId::random();
-    let owner = Address::random();
+    (
+        id,
+        create_large_object_owned_by(id, Address::random(), padding_bytes_len),
+    )
+}
+
+/// Like [`create_large_object`], with the given id and owner.
+pub fn create_large_object_owned_by(
+    id: ObjectId,
+    owner: Address,
+    padding_bytes_len: usize,
+) -> Object {
     let mut contents = GasCoin::new(id, 100).to_bcs_bytes();
     contents.extend(vec![0u8; padding_bytes_len]);
     let move_struct = MoveStruct::new_from_execution_with_limit(
@@ -94,12 +145,11 @@ pub fn create_large_object(padding_bytes_len: usize) -> (ObjectId, Object) {
         u64::try_from(padding_bytes_len).unwrap() + 1024,
     )
     .unwrap();
-    let obj = Object::new_move(
+    Object::new_move(
         move_struct,
         Owner::Address(owner),
         TransactionDigest::GENESIS_MARKER,
-    );
-    (id, obj)
+    )
 }
 
 /// Create a mock `CertifiedCheckpointSummary` for the given sequence number.
@@ -938,6 +988,45 @@ pub async fn start_test_server(
     .await
 }
 
+/// Lists the first page from a server whose operator `max-message-size-bytes`
+/// is one byte less than the encoded size of a first page of
+/// `full_page_item_count` items with its `next_page_token`. Returns the page
+/// and that operator value.
+///
+/// `list_page(server, page_size)` lists the first page from `server`, asking
+/// for more than any operator value. `page_item_count` returns the number of
+/// items in a page. The store must hold more than `full_page_item_count`
+/// items.
+pub async fn list_page_when_full_page_exceeds_operator_value<R: prost::Message>(
+    state_reader: MockGrpcStateReader,
+    full_page_item_count: u32,
+    page_item_count: impl Fn(&R) -> usize,
+    list_page: impl AsyncFn(&GrpcServerHandle, u32) -> Result<R, tonic::Status>,
+) -> (R, u32) {
+    let state_reader = Arc::new(state_reader);
+
+    let (measuring_server, _) = start_test_server(state_reader.clone(), |_| {}).await;
+    let full_page = list_page(&measuring_server, full_page_item_count)
+        .await
+        .unwrap();
+    assert_eq!(
+        page_item_count(&full_page),
+        usize::try_from(full_page_item_count).unwrap()
+    );
+    measuring_server.shutdown().await.unwrap();
+
+    let operator_max_message_size_bytes = u32::try_from(full_page.encoded_len() - 1).unwrap();
+    let (server, _) = start_test_server(state_reader, |config| {
+        config.max_message_size_bytes = operator_max_message_size_bytes;
+    })
+    .await;
+    let page = list_page(&server, full_page_item_count + 1)
+        .await
+        .unwrap_or_else(|status| panic!("the page must fit the operator value: {status:?}"));
+    server.shutdown().await.unwrap();
+    (page, operator_max_message_size_bytes)
+}
+
 /// The metrics a test server has, as the node gives them to the server.
 fn test_metrics() -> iota_grpc_server::GrpcServerMetrics {
     iota_grpc_server::GrpcServerMetrics::new(&prometheus_filtered::Registry::new())
@@ -1005,6 +1094,29 @@ pub async fn connect_state_client(handle: &GrpcServerHandle) -> StateServiceClie
         .await
         .unwrap();
     StateServiceClient::new(channel)
+}
+
+/// Connect a state-service client that decodes messages of any size, so that
+/// only the server limits the size of a response.
+pub async fn connect_state_client_without_decoding_limit(
+    handle: &GrpcServerHandle,
+) -> StateServiceClient<Channel> {
+    connect_state_client(handle)
+        .await
+        .max_decoding_message_size(usize::MAX)
+}
+
+/// Connect a ledger-service client that decodes messages of any size, so that
+/// only the server limits the size of a response.
+pub async fn connect_ledger_client_without_decoding_limit(
+    handle: &GrpcServerHandle,
+) -> LedgerServiceClient<Channel> {
+    let channel = Channel::from_shared(format!("http://{}", handle.address()))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    LedgerServiceClient::new(channel).max_decoding_message_size(usize::MAX)
 }
 
 /// Connect a move-package-service client to the test server.

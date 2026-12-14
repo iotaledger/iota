@@ -7,7 +7,11 @@ mod common;
 
 use std::{collections::HashMap, sync::Arc};
 
-use common::{MockGrpcStateReader, connect_state_client, start_test_server};
+use common::{
+    CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES, MockGrpcStateReader, OPERATOR_MAX_MESSAGE_SIZE_BYTES,
+    connect_state_client, connect_state_client_without_decoding_limit, start_test_server,
+};
+use iota_grpc_server::GrpcServerHandle;
 use iota_grpc_types::v1::state_service::{
     ListSmartAccountsByKeyRequest, ListSmartAccountsByKeyResponse,
     state_service_client::StateServiceClient,
@@ -208,46 +212,40 @@ async fn list_smart_accounts_by_key_rejects_a_zero_page_size() {
     assert!(status.message().contains("page_size"), "{status:?}");
 }
 
+/// The Ed25519 base point: a fixed, valid public key, as its raw bytes.
+fn fixed_ed25519_key_bytes() -> Vec<u8> {
+    let mut key_bytes = vec![0x66; 32];
+    key_bytes[0] = 0x58;
+    key_bytes
+}
+
+/// A mock whose index attaches the Ed25519 public key `key_bytes` to `count`
+/// accounts with fixed ids, each followed by `padding` zero bytes.
+fn padded_accounts_mock(key_bytes: &[u8], count: u8, padding: usize) -> MockGrpcStateReader {
+    let key = PublicKey::new(SignatureScheme::Ed25519, key_bytes.to_vec()).unwrap();
+    let accounts: Vec<ObjectId> = (1..=count).map(|i| ObjectId::new([i; 32])).collect();
+    MockGrpcStateReader {
+        objects: accounts
+            .iter()
+            .map(|id| (*id, padded_smart_account(*id, padding)))
+            .collect(),
+        account_keys: accounts.iter().map(|id| (key.clone(), *id)).collect(),
+        ..Default::default()
+    }
+}
+
 /// The operator's `max-message-size-bytes` bounds the response when the
 /// client asks for more.
 #[tokio::test]
 async fn list_smart_accounts_by_key_clamps_the_message_size_to_the_operator_config() {
-    // Above the 4 MiB floor of `GrpcApiConfig::max_message_size_bytes` and
-    // above the 4 MiB that a client gets when it sets no size.
-    const OPERATOR_MAX_MESSAGE_SIZE_BYTES: u32 = 8 * 1024 * 1024;
-    const CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES: u32 = 128 * 1024 * 1024;
-    // 60 accounts of about 200 KB each, about 12 MB in total.
-    const ACCOUNT_COUNT: u8 = 60;
-    const PADDING: usize = 200_000;
-
-    // The Ed25519 base point: a fixed, valid public key.
-    let mut key_bytes = vec![0x66; 32];
-    key_bytes[0] = 0x58;
-    let key = PublicKey::new(SignatureScheme::Ed25519, key_bytes.clone()).unwrap();
-    let accounts: Vec<ObjectId> = (1..=ACCOUNT_COUNT)
-        .map(|i| ObjectId::new([i; 32]))
-        .collect();
-    let mock = MockGrpcStateReader {
-        objects: accounts
-            .iter()
-            .map(|id| (*id, padded_smart_account(*id, PADDING)))
-            .collect(),
-        account_keys: accounts.iter().map(|id| (key.clone(), *id)).collect(),
-        ..Default::default()
-    };
+    let key_bytes = fixed_ed25519_key_bytes();
+    // About 12 MB in total, above the operator value.
+    let mock = padded_accounts_mock(&key_bytes, 60, 200_000);
     let (handle, _reader) = start_test_server(Arc::new(mock), |config| {
         config.max_message_size_bytes = OPERATOR_MAX_MESSAGE_SIZE_BYTES;
     })
     .await;
-    // The client's own decode limit must not be what splits the response.
-    let channel = Channel::from_shared(format!("http://{}", handle.address()))
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut client = StateServiceClient::new(channel).max_decoding_message_size(
-        usize::try_from(CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES).unwrap(),
-    );
+    let mut client = connect_state_client_without_decoding_limit(&handle).await;
 
     let response = list(
         &mut client,
@@ -260,7 +258,34 @@ async fn list_smart_accounts_by_key_clamps_the_message_size_to_the_operator_conf
 
     assert!(
         response.next_page_token.is_some(),
-        "the operator value must split the {ACCOUNT_COUNT} accounts into pages"
+        "the operator value must split the accounts into pages"
     );
-    common::assert_messages_within_limit(&[response], OPERATOR_MAX_MESSAGE_SIZE_BYTES);
+    common::assert_messages_sized_by_operator_value(&[response], OPERATOR_MAX_MESSAGE_SIZE_BYTES);
+}
+
+/// A page cut by the operator value stays within it with the bytes that
+/// frame its accounts and with its page token.
+#[tokio::test]
+async fn list_smart_accounts_by_key_page_cut_by_message_size_fits_the_operator_value() {
+    let key_bytes = fixed_ed25519_key_bytes();
+    let request =
+        request(&key_bytes).with_max_message_size_bytes(CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES);
+
+    let (page, operator_max_message_size_bytes) =
+        common::list_page_when_full_page_exceeds_operator_value(
+            padded_accounts_mock(&key_bytes, 60, 200_000),
+            42,
+            |page: &ListSmartAccountsByKeyResponse| page.smart_accounts.len(),
+            async |server: &GrpcServerHandle, page_size| {
+                list(
+                    &mut connect_state_client_without_decoding_limit(server).await,
+                    request.clone().with_page_size(page_size),
+                )
+                .await
+            },
+        )
+        .await;
+
+    assert!(page.next_page_token.is_some());
+    common::assert_messages_sized_by_operator_value(&[page], operator_max_message_size_bytes);
 }

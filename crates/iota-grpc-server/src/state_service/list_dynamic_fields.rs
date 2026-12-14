@@ -23,6 +23,7 @@ use crate::{
     error::RpcError,
     metrics::{RequestMetrics, ResponseItemKind},
     types::GrpcReader,
+    utils::ListPageMessageSizeBudget,
     validation::{
         decode_page_token, encode_page_token, page_token_mismatch, require_object_id,
         validate_page_size, validate_read_mask,
@@ -349,19 +350,24 @@ pub(crate) fn list_dynamic_fields(
 
     let PageIter { mut iter, snapshot } =
         reader.dynamic_field_page_iter(parent_id, cursor, requested_snapshot)?;
+    let page_token = |cursor| PageToken {
+        parent: parent_id,
+        cursor,
+        snapshot,
+    };
     let next_page_token = |cursor| {
         if let Some(snapshot) = snapshot {
             reader.extend_page_snapshot(snapshot);
         }
-        encode_page_token(&PageToken {
-            parent: parent_id,
-            cursor,
-            snapshot,
-        })
+        encode_page_token(&page_token(cursor))
     };
+    // Every cursor gives a page token of the same length.
+    let mut message_size_budget = ListPageMessageSizeBudget::new(
+        max_message_size,
+        encode_page_token(&page_token(ObjectId::ZERO)).len(),
+    );
 
     let mut items = Vec::with_capacity(page_size);
-    let mut size_bytes = 0usize;
     // The last row read, whether returned or skipped; the next page continues
     // after it.
     let mut last_read: Option<ObjectId> = None;
@@ -395,7 +401,7 @@ pub(crate) fn list_dynamic_fields(
         // Always include at least one item to guarantee forward progress.
         // The current item doesn't fit — it becomes the start of the next
         // page, which continues after the last row read before it.
-        if !items.is_empty() && size_bytes + item_size > max_message_size {
+        if !message_size_budget.try_add_item(item_size) {
             let response = ListDynamicFieldsResponse::default()
                 .with_dynamic_fields(items)
                 .with_next_page_token(next_page_token(last_read.expect("items is non-empty")));
@@ -403,7 +409,6 @@ pub(crate) fn list_dynamic_fields(
         }
 
         items.push(df);
-        size_bytes += item_size;
         last_read = Some(field_id);
 
         if items.len() >= page_size || read >= MAX_ROWS_READ_PER_PAGE {

@@ -100,4 +100,48 @@ mod tests {
     fn iota_sdk_grpc_client_version_min_is_valid_semver() {
         Version::parse(IOTA_SDK_GRPC_CLIENT_VERSION_MIN).unwrap();
     }
+
+    #[test]
+    fn effective_max_message_size_clamps_the_client_value_to_the_operator_value() {
+        const OPERATOR: u32 = 8 * 1024 * 1024;
+        let operator = usize::try_from(OPERATOR).unwrap();
+        let min = u32::try_from(MIN_MESSAGE_SIZE_BYTES).unwrap();
+        for (client, expected) in [
+            (None, DEFAULT_MAX_MESSAGE_SIZE_BYTES),
+            (Some(min), MIN_MESSAGE_SIZE_BYTES),
+            (Some(min + 1), MIN_MESSAGE_SIZE_BYTES + 1),
+            (Some(OPERATOR - 1), operator - 1),
+            (Some(OPERATOR), operator),
+            (Some(OPERATOR + 1), operator),
+            (Some(128 * 1024 * 1024 + 1), operator),
+            (Some(u32::MAX), operator),
+        ] {
+            assert_eq!(
+                effective_max_message_size(client, OPERATOR).unwrap(),
+                expected,
+                "client value {client:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn effective_max_message_size_gives_a_client_without_a_value_at_most_the_operator_value() {
+        assert_eq!(
+            effective_max_message_size(None, u32::try_from(MIN_MESSAGE_SIZE_BYTES).unwrap())
+                .unwrap(),
+            MIN_MESSAGE_SIZE_BYTES
+        );
+    }
+
+    #[test]
+    fn effective_max_message_size_rejects_a_client_value_below_the_minimum() {
+        let min = u32::try_from(MIN_MESSAGE_SIZE_BYTES).unwrap();
+        for client in [0, min - 1] {
+            let status = tonic::Status::from(
+                effective_max_message_size(Some(client), 8 * 1024 * 1024).unwrap_err(),
+            );
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+            assert!(status.message().contains(&min.to_string()), "{status:?}");
+        }
+    }
 }
