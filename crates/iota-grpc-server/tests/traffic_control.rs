@@ -1105,3 +1105,74 @@ async fn a_denied_forwarder_is_refused_for_the_users_it_names() {
     })
     .await;
 }
+
+/// Under dry run, the shipped default, the deny rule of a forwarder only counts
+/// its refusals: the node serves the requests that name a user.
+#[tokio::test]
+async fn a_denied_forwarder_is_served_under_dry_run() {
+    let handle = server_with_policy(
+        PolicyConfig {
+            dry_run: true,
+            ..with_the_test_client_as_forwarder(&FORWARDERS)
+        },
+        None,
+    )
+    .await;
+    let mut client = LedgerServiceClient::new(connect(&handle).await);
+    client
+        .get_objects(with_header(
+            "x-forwarded-for",
+            "198.51.100.8",
+            get_objects_batch(1),
+        ))
+        .await
+        .expect("dry run serves the request that the deny rule refuses");
+}
+
+/// The error policy charges the own requests of a forwarder as it charges any
+/// client, and a request that names a user is charged to that user only. The
+/// errors of a user block the user and not the forwarder. The own errors of the
+/// forwarder block the forwarder, which then refuses its own requests and still
+/// serves the requests that name another user.
+#[tokio::test]
+async fn the_error_policy_charges_the_own_requests_of_a_forwarder_and_a_named_request_its_user() {
+    let handle = server_with_policy(
+        PolicyConfig {
+            connection_blocklist_ttl_sec: 120,
+            error_policy_type: PolicyType::TestNConnIP(ERROR_BLOCK_ATTEMPTS - 1),
+            ..with_the_test_client_as_forwarder(&[])
+        },
+        None,
+    )
+    .await;
+    let client = StateServiceClient::new(connect(&handle).await);
+    let failing_request_of = |user: Option<&'static str>| {
+        let mut client = client.clone();
+        async move {
+            let mut request = tonic::Request::new(ListOwnedObjectsRequest::default());
+            if let Some(user) = user {
+                request
+                    .metadata_mut()
+                    .insert("x-forwarded-for", user.parse().unwrap());
+            }
+            client.list_owned_objects(request).await
+        }
+    };
+
+    assert_client_blocked(ERROR_BLOCK_ATTEMPTS as usize, || {
+        failing_request_of(Some("198.51.100.7"))
+    })
+    .await;
+    for request in [None, Some("198.51.100.8")] {
+        let status = failing_request_of(request)
+            .await
+            .expect_err("the request fails in its handler");
+        assert_eq!(status.code(), Code::InvalidArgument, "{request:?}");
+    }
+
+    assert_client_blocked(ERROR_BLOCK_ATTEMPTS as usize, || failing_request_of(None)).await;
+    let status = failing_request_of(Some("198.51.100.9"))
+        .await
+        .expect_err("the request of a user fails in its handler, and is not refused");
+    assert_eq!(status.code(), Code::InvalidArgument);
+}

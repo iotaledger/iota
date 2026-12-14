@@ -11,9 +11,10 @@
 use std::net::IpAddr;
 
 use iota_types::traffic_control::BlockReason;
+use ipnet::IpNet;
 use tracing::{info, warn};
 
-use crate::client_access::ipv6_prefix_len_of;
+use crate::client_access::{blocklist_key_network, forwarder_network_label, ipv6_prefix_len_of};
 
 /// Tracing target of the block log line.
 pub(crate) const BLOCK_LOG_TARGET: &str = "iota_node::client_blocked";
@@ -51,14 +52,14 @@ pub(crate) fn log_unblock(client: IpAddr, ipv6_prefix_len: u8) {
 }
 
 /// Logs a warning that a policy blocked `client`, a blocklist key that holds
-/// the listed forwarders `forwarders`, for the next `ttl_secs` seconds. The
-/// node logs no block line for such a key, so that a firewall does not ban the
-/// forwarder. This line must not match a filter for the block line: it carries
+/// the listed forwarders `forwarders` or lies inside the one of them, for the
+/// next `ttl_secs` seconds. The node logs no block line for such a key, so that a firewall does not
+/// ban the forwarder. This line must not match a filter for the block line: it carries
 /// neither the target nor the words of [`log_block`].
 pub(crate) fn log_forwarder_block(
     client: IpAddr,
     ipv6_prefix_len: u8,
-    forwarders: &[String],
+    forwarders: &[IpNet],
     reason: BlockReason,
     ttl_secs: u64,
 ) {
@@ -97,20 +98,28 @@ fn block_log_line(
 fn forwarder_block_warning(
     client: IpAddr,
     ipv6_prefix_len: u8,
-    forwarders: &[String],
+    forwarders: &[IpNet],
     reason: BlockReason,
     ttl_secs: u64,
 ) -> String {
     let key = client_name(client, ipv6_prefix_len);
+    let key_network = blocklist_key_network(client, ipv6_prefix_len);
+    let labels = forwarders
+        .iter()
+        .map(forwarder_network_label)
+        .collect::<Vec<_>>();
     let blocked = match forwarders {
-        [forwarder] if *forwarder == key => format!("the forwarder {forwarder}"),
-        [forwarder] => format!("{key} (it holds the forwarder {forwarder})"),
-        forwarders => format!("{key} (it holds the forwarders {})", forwarders.join(", ")),
+        [forwarder] if *forwarder == key_network => format!("the forwarder {}", labels[0]),
+        [forwarder] if forwarder.contains(&key_network) => {
+            format!("{key} (it lies inside the forwarder {})", labels[0])
+        }
+        [_] => format!("{key} (it holds the forwarder {})", labels[0]),
+        _ => format!("{key} (it holds the forwarders {})", labels.join(", ")),
     };
     format!(
         "A policy blocked {blocked} for {ttl_secs} seconds because of {reason}. The node refuses \
          every request that takes it as the client until the block ends. It still serves the \
-         requests in which a forwarder names another user. It logs no block line, so that a \
+         users that a forwarder names outside the blocked key. It logs no block line, so that a \
          firewall does not ban the forwarder."
     )
 }
@@ -122,73 +131,10 @@ fn unblock_log_line(client: IpAddr, ipv6_prefix_len: u8) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::{
-        io,
-        net::{Ipv4Addr, Ipv6Addr},
-        sync::{Arc, Mutex},
-    };
-
-    use tracing_subscriber::fmt::MakeWriter;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::*;
-
-    /// Collects what a subscriber writes, for tests to read back.
-    #[derive(Clone, Default)]
-    pub(crate) struct CapturedLog(Arc<Mutex<Vec<u8>>>);
-
-    impl CapturedLog {
-        pub(crate) fn lines(&self) -> Vec<String> {
-            String::from_utf8(self.0.lock().unwrap().clone())
-                .unwrap()
-                .lines()
-                .map(str::to_owned)
-                .collect()
-        }
-
-        /// The block log lines written so far.
-        pub(crate) fn block_lines(&self) -> Vec<String> {
-            self.lines()
-                .into_iter()
-                .filter(|line| line.contains("client_blocked "))
-                .collect()
-        }
-    }
-
-    impl io::Write for CapturedLog {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> MakeWriter<'a> for CapturedLog {
-        type Writer = Self;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    /// Runs `f` with a subscriber that writes plain text as the node does
-    /// without `RUST_LOG_JSON`, and returns what it wrote.
-    pub(crate) fn capture_plain(f: impl FnOnce()) -> CapturedLog {
-        let log = CapturedLog::default();
-        capture_plain_into(&log, f);
-        log
-    }
-
-    /// Runs `f` as [`capture_plain`] does, and adds what it writes to `log`.
-    pub(crate) fn capture_plain_into(log: &CapturedLog, f: impl FnOnce()) {
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(log.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, f);
-    }
+    use crate::log_capture::{CapturedLog, capture_plain};
 
     /// Runs `f` with a subscriber that writes JSON as the node does with
     /// `RUST_LOG_JSON`, and returns what it wrote.
@@ -282,28 +228,36 @@ pub(crate) mod tests {
 
     #[test]
     fn the_warning_for_a_forwarder_names_the_key_the_reason_and_the_ttl() {
-        let v4 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
-        let forwarders = |names: &[&str]| {
+        let networks = |names: &[&str]| {
             names
                 .iter()
-                .map(|name| name.to_string())
+                .map(|name| name.parse::<IpNet>().unwrap())
                 .collect::<Vec<_>>()
         };
         let tail = "The node refuses every request that takes it as the client until the block \
-            ends. It still serves the requests in which a forwarder names another user. It logs \
-            no block line, so that a firewall does not ban the forwarder.";
+            ends. It still serves the users that a forwarder names outside the blocked key. It \
+            logs no block line, so that a firewall does not ban the forwarder.";
+        let v4 = |last: u8| IpAddr::V4(Ipv4Addr::new(10, 0, 0, last));
+        let prefix = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0, 0, 0, 0));
+        // The key is the forwarder.
         assert_eq!(
-            forwarder_block_warning(v4, 64, &forwarders(&["10.0.0.5"]), BlockReason::Spam, 120),
+            forwarder_block_warning(
+                v4(5),
+                64,
+                &networks(&["10.0.0.5/32"]),
+                BlockReason::Spam,
+                120
+            ),
             format!(
                 "A policy blocked the forwarder 10.0.0.5 for 120 seconds because of spam. {tail}"
             )
         );
-        let prefix = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0, 0, 0, 0));
+        // The key holds the forwarder.
         assert_eq!(
             forwarder_block_warning(
                 prefix,
                 64,
-                &forwarders(&["2001:db8:1:2::5"]),
+                &networks(&["2001:db8:1:2::5/128"]),
                 BlockReason::Error,
                 60
             ),
@@ -312,17 +266,60 @@ pub(crate) mod tests {
                  60 seconds because of error. {tail}"
             )
         );
+        // The key holds several forwarders.
         assert_eq!(
             forwarder_block_warning(
                 prefix,
                 64,
-                &forwarders(&["2001:db8:1:2::5", "2001:db8:1:2::/80"]),
+                &networks(&["2001:db8:1:2::5/128", "2001:db8:1:2::/80"]),
                 BlockReason::Spam,
                 60
             ),
             format!(
                 "A policy blocked 2001:db8:1:2::/64 (it holds the forwarders 2001:db8:1:2::5, \
                  2001:db8:1:2::/80) for 60 seconds because of spam. {tail}"
+            )
+        );
+        // The forwarder holds the key: an IPv4 member of a listed network.
+        assert_eq!(
+            forwarder_block_warning(
+                v4(6),
+                64,
+                &networks(&["10.0.0.0/24"]),
+                BlockReason::Spam,
+                120
+            ),
+            format!(
+                "A policy blocked 10.0.0.6 (it lies inside the forwarder 10.0.0.0/24) for 120 \
+                 seconds because of spam. {tail}"
+            )
+        );
+        // The forwarder holds the key: an IPv6 prefix inside a wider network.
+        assert_eq!(
+            forwarder_block_warning(
+                prefix,
+                64,
+                &networks(&["2001:db8:1::/48"]),
+                BlockReason::Error,
+                60
+            ),
+            format!(
+                "A policy blocked 2001:db8:1:2::/64 (it lies inside the forwarder \
+                 2001:db8:1::/48) for 60 seconds because of error. {tail}"
+            )
+        );
+        // The key is a listed network.
+        assert_eq!(
+            forwarder_block_warning(
+                prefix,
+                64,
+                &networks(&["2001:db8:1:2::/64"]),
+                BlockReason::Error,
+                60
+            ),
+            format!(
+                "A policy blocked the forwarder 2001:db8:1:2::/64 for 60 seconds because of \
+                 error. {tail}"
             )
         );
     }
@@ -337,7 +334,7 @@ pub(crate) mod tests {
             log_forwarder_block(
                 client,
                 64,
-                &["10.0.0.5".to_string()],
+                &["10.0.0.5/32".parse().unwrap()],
                 BlockReason::Spam,
                 120,
             )

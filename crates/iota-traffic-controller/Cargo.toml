@@ -21,12 +21,17 @@ rand.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
 
 # internal dependencies
 iota-common.workspace = true
 iota-metrics.workspace = true
 iota-types.workspace = true
 prometheus-filtered.workspace = true
+
+[features]
+# Test-support APIs for the tests of other crates.
+test-utils = ["dep:tracing-subscriber"]
 
 [dev-dependencies]
 # external dependencies

@@ -70,4 +70,5 @@ tempfile.workspace = true
 # internal dependencies
 iota-core = { workspace = true, features = ["test-utils"] }
 iota-swarm-config.workspace = true
+iota-traffic-controller = { workspace = true, features = ["test-utils"] }
 telemetry-subscribers.workspace = true

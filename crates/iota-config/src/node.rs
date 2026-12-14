@@ -2200,8 +2200,13 @@ mod tests {
     fn a_node_config_file_with_the_proxy_mode_fails_to_load_and_shows_the_forwarder() {
         let ending = "List every proxy that appends to `x-forwarded-for`. In the proxy mode, a \
                       request that reached the node with no header had no limit. Now each such \
-                      caller is limited by its own address. List your own services as \
-                      forwarders, or give them an allow rule.";
+                      caller is limited by its own address, and a breach blocks it. List your \
+                      own services as forwarders, and give each listed service an allow rule \
+                      for its own requests, which carry no header. Test the change with \
+                      `dry-run: true` first. The clients of a validator pin its network key, so \
+                      only a proxy that terminates TLS with that key can write the header: a \
+                      validator lists no layer 4 load balancer. A node where no proxy writes \
+                      the header removes `client-id-source` and lists no forwarder.";
         let head = "`client-id-source: x-forwarded-for` is no longer supported. To read the \
                     client from the header of a proxy, list the proxy as a forwarder:\n\n  \
                     access-rules:\n";

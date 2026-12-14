@@ -37,7 +37,9 @@ use crate::{
         ExecutionEnv, authority_per_epoch_store::AuthorityPerEpochStore,
         shared_object_version_manager::Schedulable,
     },
-    authority_server::{ValidatorService, WrappedServiceResponse, make_tonic_request_for_testing},
+    authority_server::{
+        ResolvedClientIp, ValidatorService, WrappedServiceResponse, make_tonic_request_for_testing,
+    },
     execution_scheduler::ExecutionSchedulerAPI,
     handle_with_decoration,
 };
@@ -639,7 +641,11 @@ impl ValidatorService {
             .into()
         );
 
-        let client_addr = request.remote_addr().map(|addr| addr.ip());
+        let client_addr = request
+            .extensions()
+            .get::<ResolvedClientIp>()
+            .map(|client| client.0)
+            .or_else(|| request.remote_addr().map(|addr| addr.ip()));
 
         let request = request.into_inner();
 

@@ -135,7 +135,8 @@ impl TrafficControllerMetrics {
                     client. A listed forwarder whose count stops growing while traffic goes on may \
                     connect from another address now, or its header may be gone",
                 &["forwarder"],
-                registry
+                registry;
+                MetricLevel::Warn
             )
             .unwrap(),
             forwarder_requests_naming_no_user: register_int_counter_vec_with_registry!(
@@ -149,7 +150,8 @@ impl TrafficControllerMetrics {
                     check. They do not show traffic on another path: a request from an address \
                     that is not listed is a direct client",
                 &["forwarder", "reason"],
-                registry
+                registry;
+                MetricLevel::Warn
             )
             .unwrap(),
             simulation_gas_charged: register_int_counter_with_registry!(
@@ -331,5 +333,36 @@ mod tests {
         };
         assert!(gathered_metrics(MetricLevel::Trace) > 0);
         assert_eq!(gathered_metrics(MetricLevel::Off), 0);
+    }
+
+    /// A node with the default metric groups exports the two forwarder
+    /// counters, which show a proxy that lost its header, and hides a counter
+    /// with no level.
+    #[test]
+    fn a_default_node_exports_the_forwarder_counters() {
+        let (filter, _) = MetricGroups::default().startup_filter(None);
+        let registry = Registry::new_custom(None, None, Some(Arc::new(filter))).unwrap();
+        let metrics = TrafficControllerMetrics::new(&registry);
+        metrics.tallies.inc();
+        metrics
+            .forwarded_requests
+            .with_label_values(&["10.0.0.5"])
+            .inc();
+        metrics
+            .forwarder_requests_naming_no_user
+            .with_label_values(&["10.0.0.5", "no_header"])
+            .inc();
+        let exported = registry
+            .gather()
+            .iter()
+            .map(|family| family.name().to_owned())
+            .collect::<Vec<_>>();
+        for name in [
+            "traffic_control_forwarded_requests",
+            "traffic_control_forwarder_requests_naming_no_user",
+        ] {
+            assert!(exported.iter().any(|exported| exported == name), "{name}");
+        }
+        assert!(!exported.iter().any(|name| name == "tallies"));
     }
 }

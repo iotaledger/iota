@@ -592,8 +592,12 @@ fn client_id_source_removed(hops: usize) -> String {
          header of a proxy, list the proxy as a forwarder:\n\n  access-rules:\n{max_hops}    \
          forwarders:\n{entries}\nList every proxy that appends to `x-forwarded-for`. In the proxy \
          mode, a request that reached the node with no header had no limit. Now each such caller \
-         is limited by its own address. List your own services as forwarders, or give them an \
-         allow rule."
+         is limited by its own address, and a breach blocks it. List your own services as \
+         forwarders, and give each listed service an allow rule for its own requests, which carry \
+         no header. Test the change with `dry-run: true` first. The clients of a validator pin \
+         its network key, so only a proxy that terminates TLS with that key can write the \
+         header: a validator lists no layer 4 load balancer. A node where no proxy writes the \
+         header removes `client-id-source` and lists no forwarder."
     )
 }
 
@@ -1149,8 +1153,12 @@ mod tests {
 
     const PROXY_MODE_ENDING: &str = "List every proxy that appends to `x-forwarded-for`. In the \
         proxy mode, a request that reached the node with no header had no limit. Now each such \
-        caller is limited by its own address. List your own services as forwarders, or give \
-        them an allow rule.";
+        caller is limited by its own address, and a breach blocks it. List your own services as \
+        forwarders, and give each listed service an allow rule for its own requests, which carry \
+        no header. Test the change with `dry-run: true` first. The clients of a validator pin \
+        its network key, so only a proxy that terminates TLS with that key can write the \
+        header: a validator lists no layer 4 load balancer. A node where no proxy writes the \
+        header removes `client-id-source` and lists no forwarder.";
 
     /// A config with `client-id-source: x-forwarded-for` would make every
     /// request the proxy's, so all clients would share one limit. It stops the

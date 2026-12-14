@@ -107,7 +107,9 @@ impl ValidatorService {
             self.metrics.connection_ip_not_found.inc();
         }
         if status.should_refuse_request() {
-            error!("{status}");
+            if !status.is_logged_at_a_limited_rate() {
+                error!("{status}");
+            }
             return Err(tonic::Status::invalid_argument(status.to_string()));
         }
         let checked_client = traffic_controller
@@ -291,6 +293,11 @@ fn record_tally(
     );
 }
 
+/// The client that the traffic controller resolved for a request, which
+/// `handle_with_decoration!` adds to the request extensions of a handler.
+#[derive(Clone, Copy)]
+pub(crate) struct ResolvedClientIp(pub(crate) std::net::IpAddr);
+
 /// Implements generic pre- and post-processing. Since this is on the critical
 /// path, any heavy lifting should be done in a separate non-blocking task
 /// unless it is necessary to override the return value.
@@ -303,6 +310,12 @@ macro_rules! handle_with_decoration {
 
         // Return early if the client is refused.
         let checked_client = $self.check_traffic(&$request)?;
+        let mut $request = $request;
+        if let Some(client) = checked_client.as_ref().and_then(|client| client.ip()) {
+            $request
+                .extensions_mut()
+                .insert($crate::authority_server::ResolvedClientIp(client));
+        }
 
         // handle traffic tallying
         let wrapped_response = $self.$func_name($request).await;
@@ -387,7 +400,8 @@ mod traffic_tally_tests {
         tonic,
     };
     use iota_traffic_controller::{
-        ClientRefused, TrafficController, metrics::TrafficControllerMetrics,
+        ClientRefused, TrafficController, log_capture::capture_plain_async,
+        metrics::TrafficControllerMetrics,
     };
     use iota_types::{
         error::IotaError,
@@ -398,12 +412,12 @@ mod traffic_tally_tests {
     };
 
     use super::{
-        ValidatorService, ValidatorServiceMetrics, make_tonic_request_for_testing, record_tally,
-        soft_lock::PreConsensusSoftLocks,
+        ResolvedClientIp, ValidatorService, ValidatorServiceMetrics,
+        make_tonic_request_for_testing, record_tally, soft_lock::PreConsensusSoftLocks,
     };
     use crate::{
         authority::test_authority_builder::TestAuthorityBuilder,
-        consensus_adapter::ConsensusAdapter,
+        consensus_adapter::ConsensusAdapter, handle_with_decoration,
     };
 
     const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
@@ -599,8 +613,17 @@ mod traffic_tally_tests {
     /// metric. The gauge of the proxy depth reads the entries that are text.
     #[tokio::test]
     async fn a_validator_refuses_an_unreadable_entry_and_a_missing_peer() {
+        for dry_run in [false, true] {
+            refuses_an_unreadable_entry_and_a_missing_peer(dry_run).await;
+        }
+    }
+
+    /// The refusals of [`a_validator_refuses_an_unreadable_entry_and_a_missing_peer`],
+    /// with dry run on or off.
+    async fn refuses_an_unreadable_entry_and_a_missing_peer(dry_run: bool) {
         let forwarder = test_request_client();
         let mut policy_config = blocking_on_the_first_request(None);
+        policy_config.dry_run = dry_run;
         policy_config.access_rules.forwarders = vec![Forwarder::new(forwarder.to_string())];
         let (service, ..) = validator_service(policy_config).await;
 
@@ -626,6 +649,186 @@ mod traffic_tally_tests {
             "The request carries no peer address. Check the transport."
         );
         assert_eq!(service.metrics.connection_ip_not_found.get(), 1);
+    }
+
+    /// A validator logs one line for three requests that it refuses for an
+    /// unreadable entry, the rate-limited warning of the traffic controller,
+    /// and no error line of its own. A missing peer address has no such
+    /// warning, so each request logs its error line.
+    #[tokio::test]
+    async fn three_refused_requests_log_one_line_for_an_unreadable_entry_and_three_for_a_missing_peer()
+     {
+        let forwarder = test_request_client();
+        let mut policy_config = blocking_on_the_first_request(None);
+        policy_config.access_rules.forwarders = vec![Forwarder::new(forwarder.to_string())];
+        let (service, ..) = validator_service(policy_config).await;
+
+        let (statuses, log) = capture_plain_async(async {
+            let mut statuses = Vec::new();
+            for _ in 0..3 {
+                statuses.push(
+                    service
+                        .get_system_state_object(system_state_request_forwarded_for(
+                            b"10.0.0.1, \x80",
+                        ))
+                        .await,
+                );
+            }
+            statuses
+        })
+        .await;
+        assert!(statuses.iter().all(|status| {
+            status
+                .as_ref()
+                .err()
+                .is_some_and(|status| status.code() == tonic::Code::InvalidArgument)
+        }));
+        let [line] = log.lines().try_into().unwrap();
+        assert!(
+            line.ends_with(
+                " WARN iota_traffic_controller::client_access: The forwarder 127.0.0.1 sent an \
+                 entry in x-forwarded-for that is not valid UTF-8. The node refuses the request"
+            ),
+            "{line}"
+        );
+
+        let ((), log) = capture_plain_async(async {
+            for _ in 0..3 {
+                service
+                    .get_system_state_object(tonic::Request::new(SystemStateRequest {
+                        _unused: false,
+                    }))
+                    .await
+                    .expect_err("the node refuses a request with no peer address");
+            }
+        })
+        .await;
+        let lines = log.lines();
+        assert_eq!(lines.len(), 3, "{lines:#?}");
+        for line in lines {
+            assert!(
+                line.ends_with(
+                    " ERROR iota_core::authority_server: The request carries no peer address. \
+                     Check the transport."
+                ),
+                "{line}"
+            );
+        }
+    }
+
+    /// A deny rule for the forwarder refuses the requests that it forwards,
+    /// and under dry run, the shipped default, the node serves them.
+    #[tokio::test]
+    async fn the_deny_rule_of_a_forwarder_refuses_its_users_only_outside_dry_run() {
+        for dry_run in [false, true] {
+            let forwarder = test_request_client();
+            let mut policy_config = blocking_on_the_first_request(None);
+            policy_config.dry_run = dry_run;
+            policy_config.access_rules.forwarders = vec![Forwarder::new(forwarder.to_string())];
+            policy_config.access_rules.rules = vec![AccessRule {
+                action: AccessRuleAction::Deny,
+                network: forwarder.to_string(),
+            }];
+            let (service, ..) = validator_service(policy_config).await;
+            let served = service
+                .get_system_state_object(system_state_request_forwarded_for(b"198.51.100.7"))
+                .await;
+            assert_eq!(served.is_ok(), dry_run, "dry run {dry_run}: {served:?}");
+            if !dry_run {
+                assert_eq!(served.unwrap_err().message(), "Too many requests");
+            }
+        }
+    }
+
+    /// A validator whose policy config comes from the YAML of a node config
+    /// that lists a forwarder, and that is built as the node builds it (an
+    /// authority state, then [`ValidatorService::new`]), takes the users that
+    /// the forwarder names as the clients.
+    #[tokio::test]
+    async fn a_validator_built_from_a_config_that_lists_a_forwarder_charges_the_users() {
+        let forwarder = test_request_client();
+        let policy_config: PolicyConfig = serde_yaml::from_str(&format!(
+            "access-rules:\n  forwarders:\n    - network: \"{forwarder}\"\ndry-run: false\n"
+        ))
+        .unwrap();
+        let policy_config = PolicyConfig {
+            spam_policy_type: PolicyType::TestNConnIP(1),
+            spam_sample_rate: Weight::one(),
+            ..policy_config
+        };
+        let state = TestAuthorityBuilder::new()
+            .with_policy_config(policy_config)
+            .build()
+            .await;
+        let service = ValidatorService::new(
+            state.clone(),
+            Arc::new(ConsensusAdapter::new_for_testing_with_authority_name(
+                state.name,
+            )),
+            Arc::new(ValidatorServiceMetrics::new_for_tests()),
+            Arc::new(PreConsensusSoftLocks::new()),
+        );
+        let get_system_state = |header: &[u8]| {
+            service.get_system_state_object(system_state_request_forwarded_for(header))
+        };
+        get_system_state(b"198.51.100.7")
+            .await
+            .expect("the first request of the user is served");
+        let refused = get_system_state(b"198.51.100.7")
+            .await
+            .expect_err("the user is blocked");
+        assert_eq!(refused.message(), "Too many requests", "{refused}");
+        get_system_state(b"198.51.100.8")
+            .await
+            .expect("another user behind the same load balancer is served");
+    }
+
+    /// The handlers that `handle_with_decoration!` wraps see the client that
+    /// the traffic controller resolved for the request, the user that a
+    /// forwarder names, and not the address of the connection. Without traffic
+    /// control, the request has no resolved client.
+    #[tokio::test]
+    async fn a_decorated_handler_sees_the_client_that_the_traffic_controller_resolved() {
+        let forwarder = test_request_client();
+        let mut policy_config = blocking_on_the_first_request(None);
+        policy_config.access_rules.forwarders = vec![Forwarder::new(forwarder.to_string())];
+        let (service, ..) = validator_service(policy_config).await;
+        let client = service
+            .resolved_client_for_testing(system_state_request_forwarded_for(b"198.51.100.7"))
+            .await
+            .unwrap();
+        assert_eq!(client, Some("198.51.100.7".parse().unwrap()));
+        let client = service
+            .resolved_client_for_testing(make_tonic_request_for_testing(SystemStateRequest {
+                _unused: false,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(client, Some(forwarder));
+    }
+
+    impl ValidatorService {
+        /// The client that a handler behind `handle_with_decoration!` finds in
+        /// the extensions of `request`.
+        async fn resolved_client_for_testing(
+            &self,
+            request: tonic::Request<SystemStateRequest>,
+        ) -> Result<Option<IpAddr>, tonic::Status> {
+            handle_with_decoration!(self, resolved_client_for_testing_impl, request)
+        }
+
+        async fn resolved_client_for_testing_impl(
+            &self,
+            request: tonic::Request<SystemStateRequest>,
+        ) -> Result<(Option<IpAddr>, Weight), tonic::Status> {
+            Ok((
+                request
+                    .extensions()
+                    .get::<ResolvedClientIp>()
+                    .map(|client| client.0),
+                Weight::one(),
+            ))
+        }
     }
 
     /// A handler that `handle_with_decoration!` wraps does not tally a client
