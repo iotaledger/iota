@@ -9,7 +9,7 @@ use std::{
     str::FromStr,
 };
 
-use anyhow::bail;
+use anyhow::{bail, ensure};
 use iota_sdk_types::{Address, ObjectId};
 use move_package::{
     lock_file::{self, LockFile, schema::ManagedPackage},
@@ -52,6 +52,10 @@ pub enum PublishedAtError {
 /// The `Move.lock` file principally records the published address (i.e.,
 /// package ID) of a package under that environment. See the `ManagedPackage`
 /// type in the lock file for a complete spec.
+///
+/// Fails without writing when a publish would replace a different recorded
+/// chain id, or when an upgrade's `version` is not the recorded version plus
+/// one.
 pub fn update_lock_file_with_package_id(
     chain_identifier: String,
     env_alias: &str,
@@ -69,6 +73,34 @@ pub fn update_lock_file_with_package_id(
         )
     };
     let install_dir = install_dir.unwrap_or(PathBuf::from("."));
+
+    let recorded = File::open(&lock_file)
+        .ok()
+        .and_then(|mut file| ManagedPackage::read(&mut file).ok())
+        .and_then(|mut packages| packages.remove(env_alias));
+    match (&command, &recorded) {
+        (LockCommand::Publish, Some(recorded)) => ensure!(
+            recorded.chain_id == chain_identifier,
+            "Move.lock records chain id {} for environment '{env_alias}', but the RPC node \
+             reports chain id {chain_identifier}. If the network was reset, delete the \
+             [env.{env_alias}] entry from Move.lock",
+            recorded.chain_id
+        ),
+        (LockCommand::Publish, None) => {}
+        (LockCommand::Upgrade, _) => {
+            let previous_version = recorded
+                .as_ref()
+                .and_then(|recorded| recorded.version.parse::<u64>().ok());
+            ensure!(
+                previous_version.and_then(|previous| previous.checked_add(1)) == Some(version),
+                "Move.lock records published version {} for environment '{env_alias}', but the \
+                 upgraded package has version {version}",
+                recorded
+                    .as_ref()
+                    .map_or("none", |recorded| recorded.version.as_str())
+            );
+        }
+    }
 
     let mut lock = LockFile::from(install_dir, &lock_file)?;
     match command {
@@ -214,5 +246,60 @@ fn lock_published_at(
         Err(PublishedAtError::NotPresent)
     } else {
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    const RECORDED: &str = r#"[env.localnet]
+chain-id = "aaaaaaaa"
+original-published-id = "0x1"
+latest-published-id = "0x1"
+published-version = "2"
+"#;
+
+    fn update(command: LockCommand, chain_id: &str, version: u64) -> (anyhow::Result<()>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("Move.lock");
+        fs::write(&lock_path, RECORDED).unwrap();
+        let result = update_lock_file_with_package_id(
+            chain_id.to_string(),
+            "localnet",
+            command,
+            Some(dir.path().to_path_buf()),
+            Some(lock_path.clone()),
+            ObjectId::from_str("0x2").unwrap(),
+            version,
+        );
+        (result, fs::read_to_string(lock_path).unwrap())
+    }
+
+    #[test]
+    fn publish_keeps_a_different_recorded_chain_id() {
+        let (result, lock) = update(LockCommand::Publish, "bbbbbbbb", 1);
+        assert!(result.is_err());
+        assert_eq!(lock, RECORDED);
+    }
+
+    #[test]
+    fn publish_on_the_recorded_chain_updates_the_entry() {
+        let (result, lock) = update(LockCommand::Publish, "aaaaaaaa", 1);
+        result.unwrap();
+        assert!(lock.contains(r#"published-version = "1""#));
+    }
+
+    #[test]
+    fn upgrade_requires_the_next_version() {
+        let (result, lock) = update(LockCommand::Upgrade, "aaaaaaaa", 4);
+        assert!(result.is_err());
+        assert_eq!(lock, RECORDED);
+
+        let (result, lock) = update(LockCommand::Upgrade, "aaaaaaaa", 3);
+        result.unwrap();
+        assert!(lock.contains(r#"published-version = "3""#));
     }
 }

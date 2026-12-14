@@ -7484,6 +7484,7 @@ dependencies = [
  "iota-sdk-types",
  "move-package",
  "move-symbol-pool",
+ "tempfile",
  "thiserror 1.0.64",
 ]
 

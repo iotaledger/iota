@@ -20,6 +20,9 @@ iota-sdk-types.workspace = true
 move-package.workspace = true
 move-symbol-pool.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [build-dependencies]
 # external dependencies
 anyhow.workspace = true
