@@ -97,7 +97,9 @@ where
         let resolution =
             traffic_controller.resolve_client(remote_addr.map(|addr| addr.ip()), req.headers());
         if resolution.status().should_refuse_request() {
-            warn!("Request from {remote_addr:?}: {}", resolution.status());
+            if !resolution.status().is_logged_at_a_limited_rate() {
+                warn!("Request from {remote_addr:?}: {}", resolution.status());
+            }
             let response = Status::invalid_argument(resolution.status().to_string()).into_http();
             return Box::pin(async move { Ok(response) });
         }
@@ -286,6 +288,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     use futures::FutureExt;
+    use iota_traffic_controller::log_capture::capture_plain_async;
     use iota_types::traffic_control::{
         AccessRule, AccessRuleAction, AccessRules, Forwarder, PolicyConfig, PolicyType,
     };
@@ -386,16 +389,35 @@ mod tests {
         headers: http::HeaderMap,
         remote_addr: Option<SocketAddr>,
     ) -> Option<Status> {
+        refusal_status_under(false, access_rules, headers, remote_addr).await
+    }
+
+    /// As [`refusal_status_from`], with dry run on or off.
+    async fn refusal_status_under(
+        dry_run: bool,
+        access_rules: AccessRules,
+        headers: http::HeaderMap,
+        remote_addr: Option<SocketAddr>,
+    ) -> Option<Status> {
         let traffic_controller = Arc::new(TrafficController::init_for_test(PolicyConfig {
             access_rules,
-            dry_run: false,
+            dry_run,
             ..Default::default()
         }));
-        let service = TrafficControlLayer::new(traffic_controller).layer(tower::service_fn(
-            |_: http::Request<()>| async {
+        refusal_status_of(&traffic_controller, headers, remote_addr).await
+    }
+
+    /// As [`refusal_status_from`], through `traffic_controller`.
+    async fn refusal_status_of(
+        traffic_controller: &Arc<TrafficController>,
+        headers: http::HeaderMap,
+        remote_addr: Option<SocketAddr>,
+    ) -> Option<Status> {
+        let service = TrafficControlLayer::new(traffic_controller.clone()).layer(
+            tower::service_fn(|_: http::Request<()>| async {
                 Ok::<_, std::convert::Infallible>(http::Response::new(()))
-            },
-        ));
+            }),
+        );
         let mut request = http::Request::new(());
         *request.headers_mut() = headers;
         request.extensions_mut().insert(TcpConnectInfo {
@@ -404,6 +426,25 @@ mod tests {
         });
         let response = service.oneshot(request).await.unwrap();
         Status::from_header_map(response.headers())
+    }
+
+    /// The headers of a request that names `user` in `x-forwarded-for`.
+    fn naming(user: &'static str) -> http::HeaderMap {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-forwarded-for", http::HeaderValue::from_static(user));
+        headers
+    }
+
+    /// An access rules value with the deny rule `network` and `forwarders`.
+    fn denying(network: &str, forwarders: Vec<Forwarder>) -> AccessRules {
+        AccessRules {
+            rules: vec![AccessRule {
+                action: AccessRuleAction::Deny,
+                network: network.to_string(),
+            }],
+            forwarders,
+            ..Default::default()
+        }
     }
 
     /// A forwarder request whose client IP header names no usable user is a
@@ -441,6 +482,27 @@ mod tests {
         assert_eq!(
             (status.code(), status.message()),
             (Code::ResourceExhausted, "Too many requests")
+        );
+
+        // The layer reads the header of a listed forwarder only: a deny rule
+        // for the user that the header names refuses the request of the
+        // forwarder, and does not refuse a client that is no forwarder.
+        let deny_the_user = |forwarders| denying("198.51.100.7", forwarders);
+        let status = refusal_status(
+            deny_the_user(vec![Forwarder::new(CLIENT.ip().to_string())]),
+            naming("198.51.100.7"),
+        )
+        .await
+        .expect("the layer refuses the user that the forwarder names");
+        assert_eq!(
+            (status.code(), status.message()),
+            (Code::ResourceExhausted, "Too many requests")
+        );
+        assert!(
+            refusal_status(deny_the_user(vec![]), naming("198.51.100.7"))
+                .await
+                .is_none(),
+            "a client that is no forwarder is served, whatever it names"
         );
     }
 
@@ -486,5 +548,113 @@ mod tests {
                 "The request carries no peer address. Check the transport."
             )
         );
+    }
+
+    /// Under dry run the node still refuses a selected entry that is not valid
+    /// UTF-8 and a request with no peer address, and serves a request that a
+    /// deny rule for the forwarder refuses, as the shipped default (dry run on)
+    /// has it.
+    #[tokio::test]
+    async fn the_refusals_hold_with_dry_run_on_and_the_deny_rule_of_a_forwarder_only_counts() {
+        let forwarder = Forwarder::new(CLIENT.ip().to_string());
+        for dry_run in [false, true] {
+            let mut unreadable = http::HeaderMap::new();
+            unreadable.insert(
+                "x-forwarded-for",
+                http::HeaderValue::from_bytes(b"198.51.100.7, \x80").unwrap(),
+            );
+            let access_rules = AccessRules {
+                forwarders: vec![forwarder.clone()],
+                ..Default::default()
+            };
+            let status = refusal_status_under(dry_run, access_rules, unreadable, Some(CLIENT))
+                .await
+                .unwrap_or_else(|| panic!("dry run {dry_run}: the node serves the entry"));
+            assert_eq!(status.code(), Code::InvalidArgument, "dry run {dry_run}");
+            let status = refusal_status_under(
+                dry_run,
+                AccessRules::default(),
+                http::HeaderMap::new(),
+                None,
+            )
+            .await
+            .unwrap_or_else(|| panic!("dry run {dry_run}: the node serves the missing peer"));
+            assert_eq!(status.code(), Code::InvalidArgument, "dry run {dry_run}");
+
+            let denied = refusal_status_under(
+                dry_run,
+                denying(&CLIENT.ip().to_string(), vec![forwarder.clone()]),
+                naming("198.51.100.7"),
+                Some(CLIENT),
+            )
+            .await;
+            match (dry_run, denied) {
+                (false, Some(status)) => assert_eq!(status.code(), Code::ResourceExhausted),
+                (true, None) => {}
+                (dry_run, denied) => panic!("dry run {dry_run}: {denied:?}"),
+            }
+        }
+    }
+
+    /// A refused unreadable entry logs the rate-limited warning of the traffic
+    /// controller once for three requests, and no second line from the layer.
+    /// A request with no peer address has no such warning, so each one logs its
+    /// line.
+    #[tokio::test]
+    async fn three_refused_requests_log_one_line_for_an_unreadable_entry_and_three_for_a_missing_peer()
+     {
+        let traffic_controller = Arc::new(TrafficController::init_for_test(PolicyConfig {
+            access_rules: AccessRules {
+                forwarders: vec![Forwarder::new(CLIENT.ip().to_string())],
+                ..Default::default()
+            },
+            dry_run: false,
+            ..Default::default()
+        }));
+        let (statuses, log) = capture_plain_async(async {
+            let mut statuses = Vec::new();
+            for _ in 0..3 {
+                let mut unreadable = http::HeaderMap::new();
+                unreadable.insert(
+                    "x-forwarded-for",
+                    http::HeaderValue::from_bytes(b"198.51.100.7, \x80").unwrap(),
+                );
+                statuses
+                    .push(refusal_status_of(&traffic_controller, unreadable, Some(CLIENT)).await);
+            }
+            statuses
+        })
+        .await;
+        assert!(statuses.iter().all(|status| {
+            status
+                .as_ref()
+                .is_some_and(|status| status.code() == Code::InvalidArgument)
+        }));
+        let [line] = log.lines().try_into().unwrap();
+        assert!(
+            line.ends_with(
+                " WARN iota_traffic_controller::client_access: The forwarder 127.0.0.1 sent an \
+                 entry in x-forwarded-for that is not valid UTF-8. The node refuses the request"
+            ),
+            "{line}"
+        );
+
+        let (_, log) = capture_plain_async(async {
+            for _ in 0..3 {
+                refusal_status_of(&traffic_controller, http::HeaderMap::new(), None).await;
+            }
+        })
+        .await;
+        let lines = log.lines();
+        assert_eq!(lines.len(), 3, "{lines:#?}");
+        for line in lines {
+            assert!(
+                line.ends_with(
+                    " WARN iota_grpc_server::traffic_control: Request from None: The request \
+                     carries no peer address. Check the transport."
+                ),
+                "{line}"
+            );
+        }
     }
 }

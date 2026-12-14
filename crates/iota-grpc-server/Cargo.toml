@@ -71,4 +71,5 @@ iota-grpc-client.workspace = true
 iota-metrics = { workspace = true, features = ["test-utils"] }
 iota-move-build.workspace = true
 iota-test-transaction-builder.workspace = true
+iota-traffic-controller = { workspace = true, features = ["test-utils"] }
 typed-store-error.workspace = true

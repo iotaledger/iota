@@ -224,7 +224,9 @@ fn handle_traffic_req(
 ) -> Result<CheckedClient, MethodResponse> {
     let resolution = traffic_controller.resolve_client(Some(client_addr.ip()), headers);
     if resolution.status().should_refuse_request() {
-        error!("{}", resolution.status());
+        if !resolution.status().is_logged_at_a_limited_rate() {
+            error!("{}", resolution.status());
+        }
         let err_obj = ErrorObject::owned(
             ErrorCode::InvalidRequest.code(),
             resolution.status().to_string(),
@@ -288,7 +290,9 @@ mod tests {
     use iota_json_rpc_api::{
         TRANSACTION_EXECUTION_CLIENT_ERROR_CODE, TRANSACTION_NOT_FOUND_ERROR_CODE,
     };
-    use iota_traffic_controller::TrafficController;
+    use iota_traffic_controller::{
+        TrafficController, log_capture::capture_plain_async, metrics::TrafficControllerMetrics,
+    };
     use iota_types::traffic_control::{
         AccessRule, AccessRuleAction, AccessRules, Forwarder, PolicyConfig, PolicyType,
         SimulationGasLimitConfig, Weight,
@@ -336,13 +340,30 @@ mod tests {
         policy_config: PolicyConfig,
         methods: Methods,
     ) -> (axum::Router, Arc<TrafficController>) {
+        let (router, traffic_controller, _) = router_with_metrics(false, policy_config, methods);
+        (router, traffic_controller)
+    }
+
+    /// A JSON-RPC router serving `methods`, whose traffic controller runs
+    /// `policy_config` with dry run on or off, and the metrics of that traffic
+    /// controller.
+    fn router_with_metrics(
+        dry_run: bool,
+        policy_config: PolicyConfig,
+        methods: Methods,
+    ) -> (
+        axum::Router,
+        Arc<TrafficController>,
+        Arc<TrafficControllerMetrics>,
+    ) {
         let policy_config = PolicyConfig {
             connection_blocklist_ttl_sec: 120,
             spam_sample_rate: Weight::one(),
-            dry_run: false,
+            dry_run,
             ..policy_config
         };
-        let traffic_controller = Arc::new(TrafficController::init_for_test(policy_config));
+        let metrics = Arc::new(TrafficControllerMetrics::new_for_tests());
+        let traffic_controller = Arc::new(TrafficController::init(policy_config, metrics.clone()));
         traffic_controller.set_max_simulation_computation(100);
         let service = JsonRpcService::new(
             methods,
@@ -354,7 +375,7 @@ mod tests {
         let router = axum::Router::new()
             .route("/", post(json_rpc_handler::<()>))
             .with_state(service);
-        (router, traffic_controller)
+        (router, traffic_controller, metrics)
     }
 
     async fn send(
@@ -458,6 +479,27 @@ mod tests {
             .map(|user| ("x-forwarded-for", *user))
             .collect::<Vec<_>>();
         call_test_client_with_headers(router, &headers).await
+    }
+
+    /// Sends `router` a `test_client` request whose `x-forwarded-for` value is
+    /// the raw bytes `header`, and returns the JSON-RPC response.
+    async fn call_test_client_bytes(router: &axum::Router, header: &[u8]) -> serde_json::Value {
+        let request = Request::post("/")
+            .extension(ConnectInfo(CLIENT))
+            .header("content-type", "application/json")
+            .header(
+                "x-forwarded-for",
+                hyper::header::HeaderValue::from_bytes(header).unwrap(),
+            )
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"test_client"}"#,
+            ))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
     }
 
     /// Sends `router` a `test_client` request with `headers`, and returns the
@@ -610,6 +652,123 @@ mod tests {
             client_methods(),
         );
         assert_refused_by_traffic_control(&call_test_client(&router, &["not-an-address"]).await);
+    }
+
+    /// The router reads the header of a listed forwarder only: a deny rule for
+    /// the address that the header names refuses the request of the
+    /// forwarder, and does not refuse a client that is no forwarder. The
+    /// forwarder that names no usable user is counted by its reason, and a
+    /// client that is no forwarder is not.
+    #[tokio::test]
+    async fn the_header_decides_for_a_listed_forwarder_and_not_for_another_client() {
+        let (router, _, metrics) = router_with_metrics(
+            false,
+            with_the_test_client_as_forwarder(&["198.51.100.7"]),
+            client_methods(),
+        );
+        assert_refused_by_traffic_control(&call_test_client(&router, &["198.51.100.7"]).await);
+        assert_eq!(
+            request_client(&router, &["not-an-address"]).await,
+            "127.0.0.1"
+        );
+        assert_eq!(
+            metrics
+                .forwarder_requests_naming_no_user
+                .with_label_values(&["127.0.0.1", "not_an_address"])
+                .get(),
+            1
+        );
+
+        let (router, _, metrics) = router_with_metrics(
+            false,
+            PolicyConfig {
+                access_rules: AccessRules {
+                    forwarders: vec![Forwarder::new("10.0.0.5")],
+                    ..with_the_test_client_as_forwarder(&["198.51.100.7"]).access_rules
+                },
+                ..Default::default()
+            },
+            client_methods(),
+        );
+        assert_eq!(
+            request_client(&router, &["198.51.100.7"]).await,
+            "127.0.0.1",
+            "the header of a client that is no forwarder is ignored"
+        );
+        assert_eq!(
+            metrics
+                .forwarded_requests
+                .with_label_values(&["10.0.0.5"])
+                .get(),
+            0
+        );
+    }
+
+    /// Under dry run, as the shipped default has it, the node still refuses a
+    /// selected entry that is not valid UTF-8, with its text, and serves the
+    /// request that a deny rule for the forwarder refuses, after it counts the
+    /// refusal as a dry-run refusal.
+    #[tokio::test]
+    async fn the_refusals_hold_with_dry_run_on_and_the_deny_rule_of_a_forwarder_only_counts() {
+        for dry_run in [false, true] {
+            let (router, _, metrics) = router_with_metrics(
+                dry_run,
+                with_the_test_client_as_forwarder(&["127.0.0.1"]),
+                client_methods(),
+            );
+            let refused = call_test_client_bytes(&router, b"198.51.100.7, \x80").await;
+            assert_eq!(
+                refused["error"]["code"],
+                ErrorCode::InvalidRequest.code(),
+                "dry run {dry_run}: {refused}"
+            );
+            assert_eq!(
+                refused["error"]["message"],
+                "The x-forwarded-for entry this node selects is not valid UTF-8.",
+                "dry run {dry_run}: {refused}"
+            );
+            let denied = call_test_client(&router, &["198.51.100.8"]).await;
+            if dry_run {
+                assert_eq!(denied["result"], "198.51.100.8", "{denied}");
+                assert_eq!(metrics.num_dry_run_deny_rule_requests.get(), 1);
+            } else {
+                assert_refused_by_traffic_control(&denied);
+            }
+        }
+    }
+
+    /// Three requests that the node refuses for an unreadable entry log one
+    /// line, the rate-limited warning of the traffic controller, and no error
+    /// line of the router.
+    #[tokio::test]
+    async fn three_refused_requests_log_one_line() {
+        let (router, _) = router_with_policy_config_and_methods(
+            with_the_test_client_as_forwarder(&[]),
+            client_methods(),
+        );
+        let (responses, log) = capture_plain_async(async {
+            let mut responses = Vec::new();
+            for _ in 0..3 {
+                responses.push(call_test_client_bytes(&router, b"198.51.100.7, \x80").await);
+            }
+            responses
+        })
+        .await;
+        for response in responses {
+            assert_eq!(
+                response["error"]["code"],
+                ErrorCode::InvalidRequest.code(),
+                "{response}"
+            );
+        }
+        let [line] = log.lines().try_into().unwrap();
+        assert!(
+            line.ends_with(
+                " WARN iota_traffic_controller::client_access: The forwarder 127.0.0.1 sent an \
+                 entry in x-forwarded-for that is not valid UTF-8. The node refuses the request"
+            ),
+            "{line}"
+        );
     }
 
     /// The node refuses a request of a forwarder whose selected entry is not

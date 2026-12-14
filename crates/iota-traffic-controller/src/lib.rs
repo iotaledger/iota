@@ -8,6 +8,8 @@
 
 mod block_log;
 mod client_access;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod log_capture;
 pub mod metrics;
 pub mod policies;
 pub mod sim;
@@ -878,6 +880,13 @@ impl ClientIpStatus {
             Self::SocketAddrMissing | Self::ForwarderEntryNotUtf8 { .. }
         )
     }
+
+    /// Whether the node logs this outcome itself, at most once a minute for
+    /// each listed forwarder and reason, while it resolves the client. A
+    /// server must not log the same outcome again for each request.
+    pub fn is_logged_at_a_limited_rate(&self) -> bool {
+        matches!(self, Self::ForwarderEntryNotUtf8 { .. })
+    }
 }
 
 /// Reports what the node resolved, in the words an operator needs to act on
@@ -938,8 +947,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        block_log::tests::{CapturedLog, capture_plain, capture_plain_into},
         client_access::{MAX_BLOCKLIST_TTL_SEC, tests::rules_in_a_valid_order},
+        log_capture::{CapturedLog, capture_plain, capture_plain_into},
     };
 
     const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
@@ -1481,6 +1490,223 @@ mod tests {
         );
     }
 
+    /// A controller whose spam policy blocks on every tally, with
+    /// `forwarders` as the forwarders in force and `ipv6_prefix_len` as the
+    /// length of the key of an IPv6 client.
+    fn controller_with_forwarders(forwarders: &[&str], ipv6_prefix_len: u8) -> TrafficController {
+        let mut policy_config = policy_config(false, PolicyKind::Spam);
+        policy_config.ipv6_prefix_len = ipv6_prefix_len;
+        policy_config.access_rules.forwarders = forwarders
+            .iter()
+            .map(|forwarder| Forwarder::new(*forwarder))
+            .collect();
+        TrafficController::init_for_test(policy_config)
+    }
+
+    /// An own request of `forwarder` (no header), checked and tallied once: the
+    /// breach that blocks its key. Returns the log of the tally.
+    fn breach_by_own_request(controller: &TrafficController, forwarder: IpAddr) -> CapturedLog {
+        let own_request = check_request(controller, forwarder, &[]).unwrap();
+        assert_eq!(own_request.ip(), Some(forwarder));
+        capture_plain(|| own_request.tally(Weight::one(), None))
+    }
+
+    /// A member of a listed network that breaches with its own requests blocks
+    /// its key: the node logs the warning that says the key lies inside the
+    /// listed network, and no block line. The other members are served, and
+    /// the member itself is served in the requests that name a user. Also for
+    /// an IPv6 key inside a wider listed network.
+    #[tokio::test]
+    async fn a_member_of_a_listed_network_is_blocked_with_the_warning_and_the_other_members_are_served()
+     {
+        for (network, member, other_member, text) in [
+            ("10.0.0.0/24", "10.0.0.6", "10.0.0.7", BLOCKED_NETWORK_ENTRY),
+            (
+                "2001:db8:1::/48",
+                "2001:db8:1:2::9",
+                "2001:db8:1:3::9",
+                BLOCKED_MEMBER_OF_THE_V6_NETWORK,
+            ),
+        ] {
+            let controller = controller_with_forwarders(&[network], 64);
+            let member: IpAddr = member.parse().unwrap();
+            let other_member: IpAddr = other_member.parse().unwrap();
+            let log = breach_by_own_request(&controller, member);
+            assert_eq!(log.block_lines(), Vec::<String>::new(), "{network}");
+            assert_eq!(block_warnings(&log), [text], "{network}");
+            assert!(
+                check_request(&controller, member, &[]).is_err(),
+                "{network}: the blocked member"
+            );
+            let other = check_request(&controller, other_member, &[]).unwrap();
+            assert_eq!(other.ip(), Some(other_member), "{network}");
+            let named = check_request(&controller, member, &[(XFF, b"198.51.100.7")]).unwrap();
+            assert_eq!(named.ip(), Some(USER), "{network}");
+        }
+    }
+
+    /// With `ipv6-prefix-len` 56, a breach next to a forwarder that lies in the
+    /// same `/56` and outside its first `/64` blocks the `/56`, which holds the
+    /// forwarder: the node logs the warning and no block line. A `/56` with no
+    /// forwarder in it gets its block line.
+    #[tokio::test]
+    async fn with_a_56_bit_key_a_breach_next_to_a_forwarder_outside_the_first_64_bits_logs_the_warning()
+     {
+        let controller = controller_with_forwarders(&["2001:db8:1:7f::5"], 56);
+        let neighbour: IpAddr = "2001:db8:1:5::1".parse().unwrap();
+        let checked = check_request(&controller, neighbour, &[]).unwrap();
+        let log = capture_plain(|| checked.tally(Weight::one(), None));
+        assert_eq!(log.block_lines(), Vec::<String>::new());
+        assert_eq!(block_warnings(&log), [BLOCKED_PREFIX_56]);
+        let forwarder: IpAddr = "2001:db8:1:7f::5".parse().unwrap();
+        assert!(check_request(&controller, forwarder, &[]).is_err());
+        assert!(check_request(&controller, forwarder, &[(XFF, b"198.51.100.7")]).is_ok());
+
+        let other: IpAddr = "2001:db8:2:5::1".parse().unwrap();
+        let checked = check_request(&controller, other, &[]).unwrap();
+        let log = capture_plain(|| checked.tally(Weight::one(), None));
+        let [line] = log.block_lines().try_into().unwrap();
+        assert!(
+            line.ends_with("client_blocked client=2001:db8:2::/56 reason=spam ttl_secs=120"),
+            "{line}"
+        );
+    }
+
+    /// An inner forwarder that a policy blocked alone loses its own requests
+    /// only: a request through the proxy and the service to a user is served,
+    /// and so are the own requests of the proxy and its requests that name a
+    /// user. A request that names the blocked forwarder as its last value is
+    /// the request of that forwarder.
+    #[tokio::test]
+    async fn an_inner_forwarder_blocked_alone_loses_its_own_requests_only() {
+        let controller = controller_with_forwarders(&["10.0.0.5", "10.0.0.6"], 64);
+        let service: IpAddr = S.parse().unwrap();
+        let log = breach_by_own_request(&controller, service);
+        assert_eq!(log.block_lines(), Vec::<String>::new());
+        assert_eq!(block_warnings(&log), [BLOCKED_S]);
+        assert_eq!(controller.blocklist(10).clients.len(), 1);
+
+        let through = check_request(&controller, FORWARDER, &[(XFF, b"198.51.100.7, 10.0.0.6")]);
+        assert_eq!(through.unwrap().ip(), Some(USER));
+        assert!(check_request(&controller, service, &[]).is_err());
+        assert!(check_request(&controller, service, &[(XFF, b"10.0.0.6")]).is_err());
+        assert!(check_request(&controller, FORWARDER, &[(XFF, b"10.0.0.6")]).is_err());
+        assert_eq!(
+            check_request(&controller, FORWARDER, &[]).unwrap().ip(),
+            Some(FORWARDER)
+        );
+        let named = check_request(&controller, FORWARDER, &[(XFF, b"198.51.100.7")]);
+        assert_eq!(named.unwrap().ip(), Some(USER));
+        let service_names = check_request(&controller, service, &[(XFF, b"198.51.100.7")]);
+        assert_eq!(service_names.unwrap().ip(), Some(USER));
+    }
+
+    /// Two forwarders in one key: one block refuses the own requests of both,
+    /// and the one warning names both.
+    #[tokio::test]
+    async fn one_block_of_a_key_that_holds_two_forwarders_refuses_both_and_the_warning_names_both()
+    {
+        let controller = controller_with_forwarders(&["2001:db8:1:2::5", "2001:db8:1:2::6"], 64);
+        let first: IpAddr = "2001:db8:1:2::5".parse().unwrap();
+        let second: IpAddr = "2001:db8:1:2::6".parse().unwrap();
+        let log = breach_by_own_request(&controller, first);
+        assert_eq!(log.block_lines(), Vec::<String>::new());
+        assert_eq!(block_warnings(&log), [BLOCKED_BOTH_OF_ONE_PREFIX]);
+        assert_eq!(controller.blocklist(10).clients.len(), 1);
+        for forwarder in [first, second] {
+            assert!(
+                check_request(&controller, forwarder, &[]).is_err(),
+                "{forwarder}"
+            );
+            let named = check_request(&controller, forwarder, &[(XFF, b"198.51.100.7")]);
+            assert_eq!(named.unwrap().ip(), Some(USER), "{forwarder}");
+        }
+    }
+
+    /// The block key of an IPv6 forwarder is its prefix. A user that the
+    /// forwarder names inside the same prefix is the same client for the
+    /// blocklist, so the block refuses it too. A user in another prefix is
+    /// served.
+    #[tokio::test]
+    async fn a_user_that_a_forwarder_names_in_its_own_prefix_is_refused_while_its_key_is_blocked() {
+        let controller = controller_with_forwarders(&["2001:db8:1::5"], 64);
+        let forwarder: IpAddr = "2001:db8:1::5".parse().unwrap();
+        let log = breach_by_own_request(&controller, forwarder);
+        assert_eq!(block_warnings(&log), [BLOCKED_PREFIX_1]);
+        assert!(check_request(&controller, forwarder, &[(XFF, b"2001:db8:1::77")]).is_err());
+        let other_prefix = check_request(&controller, forwarder, &[(XFF, b"2001:db8:2::77")]);
+        assert_eq!(
+            other_prefix.unwrap().ip(),
+            Some("2001:db8:2::77".parse().unwrap())
+        );
+    }
+
+    /// An allow rule added at runtime for a blocked forwarder lifts the block
+    /// and logs no unblock line, since the node logged no block line for the
+    /// key. The forwarder is then served and never charged. Removing the rule
+    /// restores the charge: the next breach blocks the forwarder again.
+    #[tokio::test]
+    async fn an_allow_rule_for_a_blocked_forwarder_lifts_the_block_and_removing_it_restores_the_charge()
+     {
+        let controller = TrafficController::init_for_test(policy_config_with_a_forwarder(false));
+        let log = breach_by_own_request(&controller, FORWARDER);
+        assert_eq!(block_warnings(&log), [BLOCKED_F]);
+        assert!(check_request(&controller, FORWARDER, &[]).is_err());
+        assert_eq!(controller.metrics.tallies.get(), 1);
+
+        let log = capture_plain(|| {
+            controller
+                .add_access_rule(AccessRuleAction::Allow, &FORWARDER.to_string())
+                .unwrap();
+        });
+        assert_eq!(log.lines(), Vec::<String>::new());
+        assert_eq!(controller.blocklist(10).clients.len(), 0);
+        for _ in 0..3 {
+            let own_request = check_request(&controller, FORWARDER, &[]).unwrap();
+            assert!(own_request.is_allowed());
+            let log = capture_plain(|| own_request.tally(Weight::one(), None));
+            assert_eq!(log.lines(), Vec::<String>::new());
+        }
+        assert_eq!(controller.metrics.tallies.get(), 1);
+        assert_eq!(controller.blocklist(10).clients.len(), 0);
+
+        controller
+            .remove_access_rule(AccessRuleAction::Allow, &FORWARDER.to_string())
+            .unwrap();
+        let log = breach_by_own_request(&controller, FORWARDER);
+        assert_eq!(block_warnings(&log), [BLOCKED_F]);
+        assert_eq!(controller.metrics.tallies.get(), 2);
+        assert!(check_request(&controller, FORWARDER, &[]).is_err());
+    }
+
+    /// The error policy charges the own requests of a forwarder as it charges
+    /// any client: an own request that fails blocks the forwarder, for the
+    /// reason error, with the warning and no block line. A user that the
+    /// forwarder names is charged by its own key.
+    #[tokio::test]
+    async fn the_error_policy_charges_the_own_requests_of_a_forwarder() {
+        let mut policy_config = policy_config(false, PolicyKind::Error);
+        policy_config.access_rules.forwarders = vec![Forwarder::new(FORWARDER.to_string())];
+        let controller = TrafficController::init_for_test(policy_config);
+        let fails = |checked: CheckedClient| {
+            capture_plain(|| {
+                checked.tally(Weight::zero(), Some((Weight::one(), "error".to_string())))
+            })
+        };
+        let log = fails(check_request(&controller, FORWARDER, &[]).unwrap());
+        assert_eq!(log.block_lines(), Vec::<String>::new());
+        assert_eq!(block_warnings(&log), [BLOCKED_F.replace("spam", "error")]);
+        assert!(check_request(&controller, FORWARDER, &[]).is_err());
+
+        let log = fails(check_request(&controller, FORWARDER, &[(XFF, b"198.51.100.7")]).unwrap());
+        let [line] = log.block_lines().try_into().unwrap();
+        assert!(
+            line.ends_with("client_blocked client=198.51.100.7 reason=error ttl_secs=120"),
+            "{line}"
+        );
+        assert_eq!(block_warnings(&log), Vec::<String>::new());
+    }
+
     /// One effect of a request, as the client and the operator see it.
     #[derive(Clone, Copy, Debug)]
     enum Decision {
@@ -1572,6 +1798,8 @@ mod tests {
         counted_for: &'static str,
         /// `access-rules.max-hops`.
         max_hops: usize,
+        /// `ipv6-prefix-len`: the length of the key of an IPv6 client.
+        ipv6_prefix_len: u8,
         peer: Option<&'static str>,
         fields: &'static [(&'static str, &'static [u8])],
         decision: Decision,
@@ -1610,9 +1838,9 @@ mod tests {
                 "A policy blocked ",
                 $key,
                 " for 120 seconds because of spam. The node refuses every request that takes it as \
-                 the client until the block ends. It still serves the requests in which a \
-                 forwarder names another user. It logs no block line, so that a firewall does not \
-                 ban the forwarder."
+                 the client until the block ends. It still serves the users that a forwarder \
+                 names outside the blocked key. It logs no block line, so that a firewall does \
+                 not ban the forwarder."
             )
         };
     }
@@ -1622,13 +1850,22 @@ mod tests {
     const BLOCKED_FIFTH: &str = blocked_text!("the forwarder 10.0.0.9");
     const BLOCKED_SIXTH: &str = blocked_text!("the forwarder 10.0.0.10");
     const BLOCKED_NETWORK_ENTRY: &str =
-        blocked_text!("10.0.0.6 (it holds the forwarder 10.0.0.0/24)");
+        blocked_text!("10.0.0.6 (it lies inside the forwarder 10.0.0.0/24)");
     const BLOCKED_PREFIX_1: &str =
         blocked_text!("2001:db8:1::/64 (it holds the forwarder 2001:db8:1::5)");
     const BLOCKED_PREFIX_2: &str =
         blocked_text!("2001:db8:2::/64 (it holds the forwarder 2001:db8:2::5)");
     const BLOCKED_PREFIX_OF_THE_FORWARDER_INSIDE: &str =
         blocked_text!("2001:db8:1:2::/64 (it holds the forwarder 2001:db8:1:2::5)");
+    const BLOCKED_PREFIX_56: &str =
+        blocked_text!("2001:db8:1::/56 (it holds the forwarder 2001:db8:1:7f::5)");
+    const BLOCKED_MEMBER_7: &str =
+        blocked_text!("10.0.0.7 (it lies inside the forwarder 10.0.0.0/24)");
+    const BLOCKED_MEMBER_OF_THE_V6_NETWORK: &str =
+        blocked_text!("2001:db8:1:2::/64 (it lies inside the forwarder 2001:db8:1::/48)");
+    const BLOCKED_BOTH_OF_ONE_PREFIX: &str = blocked_text!(
+        "2001:db8:1:2::/64 (it holds the forwarders 2001:db8:1:2::5, 2001:db8:1:2::6)"
+    );
 
     const ROW: Row = Row {
         name: "",
@@ -1639,6 +1876,7 @@ mod tests {
         forwarders: &[(F, None)],
         counted_for: F,
         max_hops: 5,
+        ipv6_prefix_len: 64,
         peer: Some(F),
         fields: &[],
         decision: Decision::Refused,
@@ -3002,6 +3240,276 @@ mod tests {
                 block_warning: Some(BLOCKED_PREFIX_1),
                 ..ROW
             },
+            // The rules and the default action decide for the forwarder where the
+            // walk stopped, not for the first one of the chain.
+            Row {
+                name: "A1 default deny, an allow rule for the proxy only, the service behind it sends no header",
+                default: deny,
+                allow: &[F],
+                forwarders: CHAIN,
+                fields: &[(XFF, b"10.0.0.6")],
+                decision: Decision::Refused,
+                counters: Counters {
+                    too_few_entries: 1,
+                    ..refused
+                },
+                warnings: &[NO_ENTRY_LEFT_FOR_THE_SERVICE],
+                counted_for: S,
+                max_hops: 2,
+                ..ROW
+            },
+            Row {
+                name: "A1 default deny, an allow rule for the service, the service sends no header",
+                default: deny,
+                allow: &[S],
+                forwarders: CHAIN,
+                fields: &[(XFF, b"10.0.0.6")],
+                decision: Decision::AllowedAs(S),
+                counters: Counters {
+                    too_few_entries: 1,
+                    allow_rule: 1,
+                    ..Counters::default()
+                },
+                warnings: &[NO_ENTRY_LEFT_FOR_THE_SERVICE],
+                counted_for: S,
+                max_hops: 2,
+                ..ROW
+            },
+            Row {
+                name: "A1 default deny, a deny rule for the proxy, an allow rule for the service",
+                default: deny,
+                allow: &[S],
+                deny: &[F],
+                forwarders: CHAIN,
+                fields: &[(XFF, b"10.0.0.6")],
+                decision: Decision::Refused,
+                counters: Counters {
+                    too_few_entries: 1,
+                    ..forwarder_denied
+                },
+                warnings: &[NO_ENTRY_LEFT_FOR_THE_SERVICE],
+                counted_for: S,
+                max_hops: 2,
+                ..ROW
+            },
+            Row {
+                name: "A1 default deny, an allow rule for the proxy only, the fifth forwarder is the last value reached",
+                default: deny,
+                allow: &[F],
+                forwarders: CHAIN5,
+                fields: &[(XFF, b"198.51.100.7, 10.0.0.9, 10.0.0.8, 10.0.0.7, 10.0.0.6")],
+                decision: Decision::Refused,
+                counters: Counters {
+                    too_many_forwarders: 1,
+                    ..refused
+                },
+                warnings: &[FIVE_FORWARDERS],
+                counted_for: FIFTH,
+                max_hops: 4,
+                ..ROW
+            },
+            // A local proxy on loopback and a remote service: the loopback
+            // address that the service names is no user, whatever connects.
+            Row {
+                name: "A2 a local proxy and a remote service, the service names 127.0.0.1",
+                forwarders: &[("127.0.0.1", None), (S, None)],
+                peer: Some("127.0.0.1"),
+                fields: &[(XFF, b"127.0.0.1, 10.0.0.6")],
+                decision: Decision::LimitedAs(S),
+                counters: charged(stopped(not_a_user)),
+                warnings: &[NAMES_LOOPBACK_AT_STEP_2],
+                counted_for: S,
+                max_hops: 2,
+                block_warning: Some(BLOCKED_S),
+                ..ROW
+            },
+            Row {
+                name: "A2 a local proxy and a remote service, the service names ::1",
+                forwarders: &[("127.0.0.1", None), (S, None)],
+                peer: Some("127.0.0.1"),
+                fields: &[(XFF, b"::1, 10.0.0.6")],
+                decision: Decision::LimitedAs(S),
+                counters: charged(stopped(not_a_user)),
+                warnings: &[
+                    "The forwarder 10.0.0.6 named ::1, a loopback address, as its \
+                    client, but it does not connect over loopback itself. The node takes the \
+                    forwarder 10.0.0.6 as the client",
+                ],
+                counted_for: S,
+                max_hops: 2,
+                block_warning: Some(BLOCKED_S),
+                ..ROW
+            },
+            Row {
+                name: "A2 a local proxy and a remote service, the service names ::ffff:127.0.0.1",
+                forwarders: &[("127.0.0.1", None), (S, None)],
+                peer: Some("127.0.0.1"),
+                fields: &[(XFF, b"::ffff:127.0.0.1, 10.0.0.6")],
+                decision: Decision::LimitedAs(S),
+                counters: charged(stopped(not_a_user)),
+                warnings: &[NAMES_LOOPBACK_AT_STEP_2],
+                counted_for: S,
+                max_hops: 2,
+                block_warning: Some(BLOCKED_S),
+                ..ROW
+            },
+            // The header name of the forwarder is in the refusal and the
+            // warning.
+            Row {
+                name: "A3 selected entry not UTF-8 in another header",
+                forwarders: &[(F, Some(CLIENT_IP_HEADER))],
+                fields: &[(CLIENT_IP_HEADER, b"198.51.100.7, \x80")],
+                decision: Decision::RefusedWithText(
+                    "The cf-connecting-ip entry this node selects is not valid UTF-8.",
+                ),
+                warnings: &[
+                    "The forwarder 10.0.0.5 sent an entry in cf-connecting-ip that is \
+                    not valid UTF-8. The node refuses the request",
+                ],
+                ..ROW
+            },
+            Row {
+                name: "A3 unusable entry in another header",
+                forwarders: &[(F, Some(CLIENT_IP_HEADER))],
+                fields: &[(CLIENT_IP_HEADER, b"not-an-address")],
+                decision: Decision::LimitedAs(F),
+                counters: charged(stopped(not_an_address)),
+                warnings: &["The forwarder 10.0.0.5 named \"not-an-address\" in \
+                    cf-connecting-ip, which is not an IP address. The node takes the forwarder \
+                    10.0.0.5 as the client"],
+                block_warning: Some(BLOCKED_F),
+                ..ROW
+            },
+            // A member of a listed network that names another member as its
+            // last entry is not "itself": the other member is the next step.
+            Row {
+                name: "A4 a network entry names another member of the same entry",
+                forwarders: &[("10.0.0.0/24", None)],
+                peer: Some(S),
+                fields: &[(XFF, b"10.0.0.7")],
+                decision: Decision::LimitedAs(T),
+                counters: charged(stopped(|counters| counters.too_few_entries = 1)),
+                warnings: &[
+                    "The forwarder 10.0.0.7 found no entry left in x-forwarded-for: the \
+                    forwarders before it used all of them. The node takes the forwarder \
+                    10.0.0.7 as the client",
+                ],
+                counted_for: "10.0.0.0/24",
+                max_hops: 5,
+                block_warning: Some(BLOCKED_MEMBER_7),
+                ..ROW
+            },
+            // Cloudflare ranges read `cf-connecting-ip`, and Traefik behind
+            // them reads `x-forwarded-for`.
+            Row {
+                name: "A5 Cloudflare, then Traefik: the visitor",
+                forwarders: &[("103.21.244.0/22", Some(CLIENT_IP_HEADER)), (F, None)],
+                fields: &[
+                    (XFF, b"198.51.100.7, 103.21.244.7"),
+                    (CLIENT_IP_HEADER, b"198.51.100.7"),
+                ],
+                decision: Decision::LimitedAs(U),
+                counters: named,
+                block_line: Some(BLOCK_LINE_OF_U),
+                counted_for: "103.21.244.0/22",
+                max_hops: 2,
+                ..ROW
+            },
+            Row {
+                name: "A5 a client that reaches Traefik directly and writes cf-connecting-ip is the client by its own address",
+                forwarders: &[("103.21.244.0/22", Some(CLIENT_IP_HEADER)), (F, None)],
+                fields: &[(XFF, b"198.51.100.9"), (CLIENT_IP_HEADER, b"198.51.100.7")],
+                decision: Decision::LimitedAs("198.51.100.9"),
+                counters: named,
+                block_line: Some("client_blocked client=198.51.100.9 reason=spam ttl_secs=120"),
+                counted_for: F,
+                max_hops: 2,
+                ..ROW
+            },
+            // A proxy that passes the header of its client on, instead of
+            // appending to it: the client names any user, also one that an
+            // allow rule serves.
+            Row {
+                name: "A6 a proxy that passes the header of its client on: the client names another address",
+                default: deny,
+                allow: &[D],
+                fields: &[(XFF, b"203.0.113.9")],
+                decision: Decision::AllowedAs(D),
+                counters: Counters {
+                    forwarded: 1,
+                    allow_rule: 1,
+                    ..Counters::default()
+                },
+                ..ROW
+            },
+            // A key of 56 bits that holds a forwarder outside its first 64 bits.
+            Row {
+                name: "A8 a neighbour in the 56-bit key of a forwarder",
+                forwarders: &[("2001:db8:1:7f::5", None)],
+                ipv6_prefix_len: 56,
+                peer: Some("2001:db8:1:5::1"),
+                decision: Decision::LimitedAs("2001:db8:1:5::1"),
+                counters: Counters {
+                    tallies: 1,
+                    ..Counters::default()
+                },
+                block_warning: Some(BLOCKED_PREFIX_56),
+                ..ROW
+            },
+            Row {
+                name: "A8 the forwarder in its 56-bit key sends its own request",
+                forwarders: &[("2001:db8:1:7f::5", None)],
+                ipv6_prefix_len: 56,
+                peer: Some("2001:db8:1:7f::5"),
+                decision: Decision::LimitedAs("2001:db8:1:7f::5"),
+                counters: charged(stopped(no_header)),
+                warnings: &[
+                    "The forwarder 2001:db8:1:7f::5 sent no x-forwarded-for header. The \
+                    node takes the forwarder 2001:db8:1:7f::5 as the client",
+                ],
+                counted_for: "2001:db8:1:7f::5",
+                block_warning: Some(BLOCKED_PREFIX_56),
+                ..ROW
+            },
+            Row {
+                name: "A8 a 56-bit key with no forwarder in it",
+                forwarders: &[("2001:db8:1:7f::5", None)],
+                ipv6_prefix_len: 56,
+                peer: Some("2001:db8:2:5::1"),
+                decision: Decision::LimitedAs("2001:db8:2:5::1"),
+                counters: Counters {
+                    tallies: 1,
+                    ..Counters::default()
+                },
+                block_line: Some("client_blocked client=2001:db8:2::/56 reason=spam ttl_secs=120"),
+                ..ROW
+            },
+            // The key of an IPv6 forwarder is its prefix: a user that it names
+            // inside the same prefix is the same client for the blocklist.
+            Row {
+                name: "E2 a forwarder names a user inside its own IPv6 prefix",
+                forwarders: &[("2001:db8:1::5", None)],
+                peer: Some("2001:db8:1::5"),
+                fields: &[(XFF, b"2001:db8:1::77")],
+                decision: Decision::LimitedAs("2001:db8:1::77"),
+                counters: named,
+                counted_for: "2001:db8:1::5",
+                block_warning: Some(BLOCKED_PREFIX_1),
+                ..ROW
+            },
+            // A host inside a listed IPv6 network that is no proxy is trusted
+            // as a forwarder.
+            Row {
+                name: "A7 a host inside a listed IPv6 network names any user",
+                forwarders: &[("2001:db8:1::/64", None)],
+                peer: Some("2001:db8:1::99"),
+                fields: &[(XFF, b"198.51.100.7")],
+                decision: Decision::LimitedAs(U),
+                counters: named,
+                block_line: Some(BLOCK_LINE_OF_U),
+                counted_for: "2001:db8:1::/64",
+                ..ROW
+            },
         ]
     }
 
@@ -3010,8 +3518,9 @@ mod tests {
     /// request reserves, each counter, the warnings, and the block line of one
     /// breach of the charged key. The expected values are those that the
     /// client and the operator must see, not those of the implementation.
-    fn assert_the_goal_of_a_row(row: &Row) {
-        let mut policy_config = policy_config(row.dry_run, PolicyKind::Spam);
+    fn controller_of_row(row: &Row, dry_run: bool) -> TrafficController {
+        let mut policy_config = policy_config(dry_run, PolicyKind::Spam);
+        policy_config.ipv6_prefix_len = row.ipv6_prefix_len;
         policy_config.access_rules = AccessRules {
             rules: rules_in_a_valid_order(row.allow, row.deny),
             default: row.default,
@@ -3033,6 +3542,11 @@ mod tests {
         });
         let controller = TrafficController::init_for_test(policy_config);
         controller.set_max_simulation_computation(100);
+        controller
+    }
+
+    fn assert_the_goal_of_a_row(row: &Row) {
+        let controller = controller_of_row(row, row.dry_run);
         let peer = row.peer.map(|peer| peer.parse::<IpAddr>().unwrap());
         let context = row.name;
 
@@ -3144,6 +3658,105 @@ mod tests {
             expected_forwarded,
             "{context}"
         );
+
+        if checked.is_ok() {
+            assert_the_requests_after_a_breach(row, &controller, peer);
+        }
+    }
+
+    /// The user that a forwarder names in the second request after a breach.
+    const ANOTHER_USER: &str = "198.51.100.99";
+
+    /// A block refuses what the log says it refuses: after the request of a row
+    /// and its breach, the same request is refused when the row logs a block
+    /// line or a block warning, and is served otherwise. A request in which the
+    /// forwarder of the row names another user is decided as on a controller
+    /// that saw no breach: a block of the client refuses no other user.
+    fn assert_the_requests_after_a_breach(
+        row: &Row,
+        controller: &TrafficController,
+        peer: Option<IpAddr>,
+    ) {
+        let context = row.name;
+        let blocked = row.block_line.is_some() || row.block_warning.is_some();
+        let again = controller
+            .check_resolved_client(&controller.resolve_client(peer, &headers_of(row.fields)));
+        assert_eq!(
+            again.is_err(),
+            blocked,
+            "{context}: the same request after the breach"
+        );
+        let Some(peer) = peer.map(|peer| peer.to_canonical()) else {
+            return;
+        };
+        let Some((_, header)) = row.forwarders.iter().find(|(network, _)| {
+            network
+                .parse::<ipnet::IpNet>()
+                .is_ok_and(|network| network.contains(&peer))
+        }) else {
+            return;
+        };
+        let fields = [(header.unwrap_or(XFF), ANOTHER_USER.as_bytes())];
+        let named_after_the_breach = check_request(controller, peer, &fields).is_ok();
+        let named_without_a_breach =
+            check_request(&controller_of_row(row, row.dry_run), peer, &fields).is_ok();
+        assert_eq!(
+            named_after_the_breach, named_without_a_breach,
+            "{context}: a request that names another user after the breach"
+        );
+    }
+
+    /// A row that blocks its client under dry run serves the same request
+    /// again, logs nothing about the block, and logs the block when dry run
+    /// goes off, whole: its block line or its block warning. The next request
+    /// is then refused.
+    #[tokio::test]
+    async fn the_block_of_each_row_takes_effect_when_dry_run_goes_off() {
+        let mut checked_rows = 0;
+        for row in goal_rows() {
+            let blocks = !row.dry_run
+                && matches!(row.decision, Decision::LimitedAs(_))
+                && (row.block_line.is_some() || row.block_warning.is_some());
+            if !blocks {
+                continue;
+            }
+            checked_rows += 1;
+            let context = row.name;
+            let controller = controller_of_row(&row, true);
+            let peer = row.peer.map(|peer| peer.parse::<IpAddr>().unwrap());
+            let request = || {
+                controller.check_resolved_client(
+                    &controller.resolve_client(peer, &headers_of(row.fields)),
+                )
+            };
+            let log = capture_plain(|| request().unwrap().tally(Weight::one(), None));
+            assert!(log.block_lines().is_empty(), "{context}");
+            assert!(
+                !log.lines()
+                    .iter()
+                    .any(|line| line.contains("A policy blocked")),
+                "{context}"
+            );
+            assert!(request().is_ok(), "{context}: served under dry run");
+            let log = capture_plain(|| turn_dry_run_off(&controller));
+            let logged = |line: &String| line.split_once(": ").map(|(_, text)| text.to_string());
+            let lines = log.lines();
+            assert_eq!(lines.len(), 1, "{context}: {lines:#?}");
+            let text = if row.block_line.is_some() {
+                logged(&lines[0])
+            } else {
+                lines[0]
+                    .split_once(" WARN iota_traffic_controller::block_log: ")
+                    .map(|(_, text)| text.to_string())
+            };
+            assert_eq!(
+                text.as_deref(),
+                row.block_line.or(row.block_warning),
+                "{context}"
+            );
+            assert!(request().is_err(), "{context}: refused once dry run is off");
+        }
+        assert!(checked_rows > 30, "{checked_rows} rows");
     }
 
     /// Every case of a request has its decision, its counters, its warnings
@@ -4177,7 +4790,7 @@ mod tests {
                 })
                 .unwrap()
         };
-        let warned = |log: &block_log::tests::CapturedLog| {
+        let warned = |log: &CapturedLog| {
             log.lines().iter().any(|line| {
                 line.contains("WARN")
                     && line.contains("The admin API set the default action deny.")

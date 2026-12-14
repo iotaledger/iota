@@ -377,7 +377,7 @@ impl Blocklist {
         } else {
             let forwarders = rules
                 .forwarders_in(&blocklist_key_network(client, self.ipv6_prefix_len))
-                .map(ForwarderEntry::label)
+                .map(|forwarder| forwarder.network)
                 .collect::<Vec<_>>();
             log_forwarder_block(client, self.ipv6_prefix_len, &forwarders, reason, ttl_secs);
         }
@@ -489,6 +489,16 @@ impl std::fmt::Display for Rule {
     }
 }
 
+/// The name of the forwarder network `network` in labels and log lines: the
+/// address of a network that holds one address, else the network.
+pub(crate) fn forwarder_network_label(network: &IpNet) -> String {
+    if network.prefix_len() == network.max_prefix_len() {
+        network.addr().to_string()
+    } else {
+        network.to_string()
+    }
+}
+
 /// One forwarder in force. Its network is canonical, as the network of a
 /// [`Rule`] is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -502,11 +512,7 @@ impl ForwarderEntry {
     /// The value of the `forwarder` label of the metrics: the address of an
     /// entry that holds one address, else its network.
     pub(crate) fn label(&self) -> String {
-        if self.network.prefix_len() == self.network.max_prefix_len() {
-            self.network.addr().to_string()
-        } else {
-            self.network.to_string()
-        }
+        forwarder_network_label(&self.network)
     }
 
     /// The forwarder in the shape of the config. The header is left out when
@@ -849,17 +855,32 @@ impl WarningLimiter {
 
     /// Logs `text` as a warning for `forwarder`, if [`Self::admit`] admits it.
     fn warn(&self, rules: &RuleSet, forwarder: IpAddr, kind: &'static str, text: &str) {
+        if let Some(line) = self.line_to_log(rules, forwarder, kind, text, Instant::now()) {
+            warn!("{line}");
+        }
+    }
+
+    /// The line that [`Self::warn`] logs at `now` for `text`, or `None` when
+    /// [`Self::admit`] leaves the warning out. The state is for the listed
+    /// entry that holds `forwarder`, so the members of a listed network share
+    /// one warning.
+    fn line_to_log(
+        &self,
+        rules: &RuleSet,
+        forwarder: IpAddr,
+        kind: &'static str,
+        text: &str,
+        now: Instant,
+    ) -> Option<String> {
         let Some(entry) = rules.forwarder_of(forwarder) else {
-            warn!("{text}");
-            return;
+            return Some(text.to_string());
         };
-        match self.admit(entry.network, kind, Instant::now()) {
-            Some(0) => warn!("{text}"),
-            Some(left_out) => warn!(
+        match self.admit(entry.network, kind, now)? {
+            0 => Some(text.to_string()),
+            left_out => Some(format!(
                 "{text}. The node left out {left_out} such warnings in the last {} seconds",
                 WARNING_INTERVAL.as_secs()
-            ),
-            None => {}
+            )),
         }
     }
 }
@@ -1744,7 +1765,7 @@ pub(crate) fn ipv6_prefix_len_of(address: Ipv6Addr, ipv6_prefix_len: u8) -> u8 {
 
 /// The addresses that the blocklist key `client` stands for: one IPv4
 /// address, or the IPv6 prefix that [`ipv6_prefix_len_of`] gives.
-fn blocklist_key_network(client: IpAddr, ipv6_prefix_len: u8) -> IpNet {
+pub(crate) fn blocklist_key_network(client: IpAddr, ipv6_prefix_len: u8) -> IpNet {
     let prefix_len = match client {
         IpAddr::V4(_) => 32,
         IpAddr::V6(address) => ipv6_prefix_len_of(address, ipv6_prefix_len),
@@ -1871,10 +1892,10 @@ async fn run_clear_blocklists_loop(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::net::Ipv4Addr;
+    use std::{collections::BTreeMap, net::Ipv4Addr};
 
     use super::*;
-    use crate::block_log::tests::{CapturedLog, capture_plain, capture_plain_into};
+    use crate::log_capture::{CapturedLog, capture_plain, capture_plain_into};
 
     const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
 
@@ -4778,7 +4799,7 @@ pub(crate) mod tests {
     /// A planted fault of [`reference_outcome`] and of the access that the
     /// oracle expects, to show that the inputs of the oracle tell it from a
     /// correct reference.
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Fault {
         None,
         StopsAfterOneStep,
@@ -4788,6 +4809,9 @@ pub(crate) mod tests {
         StopsAtAnotherHeader,
         ClientIsThePreviousForwarderOnTheCap,
         ForwarderIsNotCharged,
+        LoopbackIsDecidedByThePeer,
+        OnlyIpv4LoopbackIsLoopback,
+        RulesDecideForTheFirstForwarder,
     }
 
     /// The reference resolution: a plain walk over strings, written from the
@@ -4803,8 +4827,11 @@ pub(crate) mod tests {
         headers: [&[&[u8]]; 2],
         peer: &str,
         fault: Fault,
+        reached: &mut BTreeMap<&'static str, u64>,
     ) -> Outcome {
+        let mut reach = |branch: &'static str| *reached.entry(branch).or_default() += 1;
         if !listed.contains(&peer) {
+            reach("direct_client");
             return Outcome::Client {
                 client: peer.to_string(),
                 chain: vec![],
@@ -4818,6 +4845,7 @@ pub(crate) mod tests {
         let mut named_itself = false;
         loop {
             if !listed.contains(&current.as_str()) {
+                reach("client_is_no_forwarder");
                 return Outcome::Client {
                     client: current,
                     chain,
@@ -4841,8 +4869,10 @@ pub(crate) mod tests {
             };
             if steps >= max_hops {
                 if named_itself {
+                    reach("cap_named_itself");
                     return itself();
                 }
+                reach("cap_too_many_forwarders");
                 let client = if fault == Fault::ClientIsThePreviousForwarderOnTheCap {
                     &previous
                 } else {
@@ -4862,6 +4892,7 @@ pub(crate) mod tests {
             let entries = headers[header];
             let Some(index) = entries.len().checked_sub(used[cursor] + 1) else {
                 if named_itself {
+                    reach("no_entry_named_itself");
                     return itself();
                 }
                 let reason = if entries.is_empty() {
@@ -4869,20 +4900,43 @@ pub(crate) mod tests {
                 } else {
                     "too_few_entries"
                 };
+                reach(reason);
                 return stop(chain.clone(), &current, reason);
             };
+            if header == 1 {
+                reach("other_header_read");
+            }
             if fault != Fault::ReadsTheLastEntryAtEveryStep {
                 used[cursor] += 1;
             }
             let Ok(text) = std::str::from_utf8(entries[index]) else {
+                reach("not_utf8");
                 return Outcome::NotUtf8 { chain };
             };
             let Ok(address) = text.parse::<IpAddr>() else {
+                reach("not_an_address");
                 return stop(chain.clone(), &current, "not_an_address");
             };
-            let writer_on_loopback = current.parse::<IpAddr>().unwrap().is_loopback();
-            if address.is_unspecified() || (address.is_loopback() && !writer_on_loopback) {
+            let writer_on_loopback = if fault == Fault::LoopbackIsDecidedByThePeer {
+                peer.parse::<IpAddr>().unwrap().is_loopback()
+            } else {
+                current.parse::<IpAddr>().unwrap().is_loopback()
+            };
+            let address_is_loopback = if fault == Fault::OnlyIpv4LoopbackIsLoopback {
+                address == IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                address.is_loopback()
+            };
+            if address.is_unspecified() {
+                reach("unspecified_address");
                 return stop(chain.clone(), &current, "not_a_user");
+            }
+            if address_is_loopback && !writer_on_loopback {
+                reach("loopback_of_a_remote_writer");
+                return stop(chain.clone(), &current, "not_a_user");
+            }
+            if address_is_loopback {
+                reach("loopback_of_a_loopback_writer");
             }
             named_itself = address.to_string() == current;
             previous = current;
@@ -4970,6 +5024,8 @@ pub(crate) mod tests {
             .map(|count| (all[..count].to_vec(), vec![]))
             .collect();
         lists.push((vec!["10.0.0.5", "127.0.0.1"], vec![]));
+        lists.push((vec!["127.0.0.1", "10.0.0.5", "10.0.0.6"], vec![]));
+        lists.push((vec!["127.0.0.1", "10.0.0.5", "10.0.0.6"], vec!["10.0.0.5"]));
         lists.push((all[..3].to_vec(), vec!["10.0.0.6"]));
         lists.push((all[..3].to_vec(), vec!["10.0.0.5"]));
         lists.push((all[..3].to_vec(), vec!["10.0.0.6", "10.0.0.7"]));
@@ -4997,6 +5053,34 @@ pub(crate) mod tests {
             headers.extend(longer.clone());
             last_length = longer;
         }
+        // The loopback addresses of both families, in headers of up to three
+        // entries.
+        let loopback_symbols: [&[u8]; 5] = [
+            b"10.0.0.5",
+            b"10.0.0.6",
+            b"198.51.100.7",
+            b"127.0.0.1",
+            b"::1",
+        ];
+        let mut with_loopback: Vec<Vec<&[u8]>> = vec![vec![]];
+        let mut last_length = vec![vec![]];
+        for _ in 0..3 {
+            let mut longer = Vec::new();
+            for header in &last_length {
+                for symbol in loopback_symbols {
+                    let mut header = header.clone();
+                    header.push(symbol);
+                    longer.push(header);
+                }
+            }
+            with_loopback.extend(longer.clone());
+            last_length = longer;
+        }
+        headers.extend(with_loopback.into_iter().filter(|header| {
+            header
+                .iter()
+                .any(|entry| *entry == b"127.0.0.1" || *entry == b"::1")
+        }));
         (lists, headers)
     }
 
@@ -5004,9 +5088,16 @@ pub(crate) mod tests {
         listed: &[&str],
         other_header: &[&str],
         max_hops: usize,
-        deny: &[&str],
+        access: OracleAccess,
     ) -> ClientAccessManager {
-        let mut policy_config = with_rules(&[], deny, DefaultAction::Limit);
+        let mut policy_config = match access {
+            OracleAccess::DenyRuleForTheSecondForwarder => {
+                with_rules(&[], &["10.0.0.6"], DefaultAction::Limit)
+            }
+            OracleAccess::DefaultDenyWithAllowRules => {
+                with_rules(&ALLOWED_BY_THE_ORACLE, &[], DefaultAction::Deny)
+            }
+        };
         policy_config.access_rules.max_hops = max_hops;
         policy_config.access_rules.forwarders = listed
             .iter()
@@ -5020,6 +5111,22 @@ pub(crate) mod tests {
         manager(policy_config)
     }
 
+    /// The access rules that the oracle checks a resolution against.
+    #[derive(Clone, Copy)]
+    enum OracleAccess {
+        /// A deny rule for `10.0.0.6` and the default action `limit`: a request
+        /// is refused when `10.0.0.6` is its client or a forwarder of its chain.
+        DenyRuleForTheSecondForwarder,
+        /// The default action `deny` and allow rules for [`ALLOWED_BY_THE_ORACLE`]:
+        /// a request is served with no limit when its client is one of them, and
+        /// refused otherwise.
+        DefaultDenyWithAllowRules,
+    }
+
+    /// The addresses that an allow rule of the oracle serves: the first
+    /// forwarder, and a user.
+    const ALLOWED_BY_THE_ORACLE: [&str; 2] = ["10.0.0.5", "198.51.100.7"];
+
     /// The entries of `x-other-header` that the oracle pairs with each
     /// `x-forwarded-for` header, for a list of forwarders that read it.
     const OTHER_HEADERS: [&[&[u8]]; 4] = [
@@ -5029,14 +5136,25 @@ pub(crate) mod tests {
         &[b"10.0.0.6", b"198.51.100.7", b"10.0.0.6"],
     ];
 
+    /// What an oracle run found: the differences, and how often the reference
+    /// reached each of its branches.
+    struct OracleRun {
+        differences: Vec<String>,
+        reached: BTreeMap<&'static str, u64>,
+    }
+
     /// Every difference between the reference and the production resolution,
     /// and between the access that the oracle expects and the access that the
     /// manager decides, for the connecting forwarder `listed[0]` and for a peer
-    /// that is no forwarder. Each difference names its input. It stops once it
-    /// holds more than `stop_after` differences.
-    fn oracle_differences(fault: Fault, stop_after: usize) -> Vec<String> {
+    /// that is no forwarder, under each of [`OracleAccess`]. Each difference
+    /// names its input. It stops once it holds more than `stop_after`
+    /// differences.
+    fn oracle_differences(fault: Fault, stop_after: usize) -> OracleRun {
         let (lists, headers) = oracle_inputs();
-        let mut differences = Vec::new();
+        let mut run = OracleRun {
+            differences: Vec::new(),
+            reached: BTreeMap::new(),
+        };
         for (listed, other_header) in &lists {
             let other_headers: &[&[&[u8]]] = if other_header.is_empty() {
                 &OTHER_HEADERS[..1]
@@ -5044,71 +5162,133 @@ pub(crate) mod tests {
                 &OTHER_HEADERS
             };
             for max_hops in 1..=5 {
-                let manager = oracle_manager(listed, other_header, max_hops, &["10.0.0.6"]);
-                for entries in &headers {
-                    if differences.len() > stop_after {
-                        return differences;
-                    }
-                    for other_entries in other_headers {
-                        for peer in [listed[0], "203.0.113.9"] {
-                            let input = [entries.as_slice(), other_entries];
-                            let expected = reference_outcome(
-                                listed,
-                                other_header,
-                                max_hops,
-                                input,
-                                peer,
-                                fault,
-                            );
-                            let (actual, client) = production_outcome(&manager, peer, input);
-                            let label = format!(
-                                "{listed:?} {other_header:?} max-hops {max_hops} peer {peer} \
-                                 {entries:?} {other_entries:?}"
-                            );
-                            if expected != actual {
-                                differences.push(format!("{label}: {expected:?} / {actual:?}"));
-                            }
-                            let (chain, client_name) = match &expected {
-                                Outcome::Client { chain, client }
-                                | Outcome::ForwarderAsClient { chain, client, .. } => {
-                                    (chain, Some(client))
+                for access_rules in [
+                    OracleAccess::DenyRuleForTheSecondForwarder,
+                    OracleAccess::DefaultDenyWithAllowRules,
+                ] {
+                    let manager = oracle_manager(listed, other_header, max_hops, access_rules);
+                    let rules_only =
+                        matches!(access_rules, OracleAccess::DefaultDenyWithAllowRules);
+                    for entries in &headers {
+                        if run.differences.len() > stop_after {
+                            return run;
+                        }
+                        if rules_only && (entries.len() > 3 || max_hops == 3 || max_hops == 4) {
+                            continue;
+                        }
+                        for other_entries in other_headers {
+                            for peer in [listed[0], "203.0.113.9"] {
+                                let input = [entries.as_slice(), other_entries];
+                                let expected = reference_outcome(
+                                    listed,
+                                    other_header,
+                                    max_hops,
+                                    input,
+                                    peer,
+                                    fault,
+                                    &mut run.reached,
+                                );
+                                let (actual, client) = production_outcome(&manager, peer, input);
+                                let label = format!(
+                                    "{listed:?} {other_header:?} max-hops {max_hops} peer {peer} \
+                                     {entries:?} {other_entries:?}"
+                                );
+                                if !rules_only && expected != actual {
+                                    run.differences
+                                        .push(format!("{label}: {expected:?} / {actual:?}"));
                                 }
-                                Outcome::NotUtf8 { chain } => (chain, None),
-                            };
-                            let refused = client_name.is_some_and(|client| client == "10.0.0.6")
-                                || chain.iter().any(|forwarder| forwarder == "10.0.0.6");
-                            let expected_access = match client_name {
-                                None => continue,
-                                Some(_) if refused => ClientAccess::Refused,
-                                Some(client)
-                                    if listed.contains(&client.as_str())
-                                        && fault == Fault::ForwarderIsNotCharged =>
-                                {
-                                    ClientAccess::Allowed
+                                let Some(expected_access) =
+                                    expected_access(access_rules, listed, &expected, fault)
+                                else {
+                                    continue;
+                                };
+                                let access = manager.check_resolved(&client);
+                                if access != expected_access {
+                                    run.differences.push(format!(
+                                        "access {access:?}, expected {expected_access:?}: {label}"
+                                    ));
                                 }
-                                Some(_) => ClientAccess::Limited,
-                            };
-                            let access = manager.check_resolved(&client);
-                            if access != expected_access {
-                                differences.push(format!(
-                                    "access {access:?}, expected {expected_access:?}: {label}"
-                                ));
                             }
                         }
                     }
                 }
             }
         }
-        differences
+        run
     }
+
+    /// The access that the goal gives a request that the reference resolved
+    /// to `expected`, under `access_rules`, or `None` for a request that the
+    /// node refuses before the check.
+    fn expected_access(
+        access_rules: OracleAccess,
+        listed: &[&str],
+        expected: &Outcome,
+        fault: Fault,
+    ) -> Option<ClientAccess> {
+        let (chain, client) = match expected {
+            Outcome::Client { chain, client }
+            | Outcome::ForwarderAsClient { chain, client, .. } => (chain, client),
+            Outcome::NotUtf8 { .. } => return None,
+        };
+        Some(match access_rules {
+            OracleAccess::DenyRuleForTheSecondForwarder => {
+                let refused =
+                    client == "10.0.0.6" || chain.iter().any(|forwarder| forwarder == "10.0.0.6");
+                if refused {
+                    ClientAccess::Refused
+                } else if listed.contains(&client.as_str()) && fault == Fault::ForwarderIsNotCharged
+                {
+                    ClientAccess::Allowed
+                } else {
+                    ClientAccess::Limited
+                }
+            }
+            OracleAccess::DefaultDenyWithAllowRules => {
+                let decided_for = match (fault, chain.first()) {
+                    (Fault::RulesDecideForTheFirstForwarder, Some(first)) => first,
+                    _ => client,
+                };
+                if ALLOWED_BY_THE_ORACLE.contains(&decided_for.as_str()) {
+                    ClientAccess::Allowed
+                } else {
+                    ClientAccess::Refused
+                }
+            }
+        })
+    }
+
+    /// The branches of [`reference_outcome`] that the inputs of the oracle must
+    /// reach, so that a branch that no input reaches cannot hide a difference.
+    const BRANCHES_OF_THE_REFERENCE: [&str; 13] = [
+        "direct_client",
+        "client_is_no_forwarder",
+        "cap_named_itself",
+        "cap_too_many_forwarders",
+        "no_entry_named_itself",
+        "no_header",
+        "too_few_entries",
+        "other_header_read",
+        "not_utf8",
+        "not_an_address",
+        "unspecified_address",
+        "loopback_of_a_remote_writer",
+        "loopback_of_a_loopback_writer",
+    ];
 
     /// The production resolution agrees with the reference on every input. A
     /// deny rule for 10.0.0.6 refuses a request exactly when 10.0.0.6 is a
-    /// forwarder of its chain. Every request that the node serves is limited, and
-    /// the client may be a listed forwarder.
+    /// forwarder of its chain. Under the default action `deny`, the allow rules
+    /// decide for the client where the walk stopped, whatever forwarder came
+    /// first. Every request that the node serves is limited or allowed, and the
+    /// client may be a listed forwarder. Every branch of the reference is
+    /// reached.
     #[tokio::test]
     async fn the_resolution_agrees_with_the_reference_on_every_input() {
-        let differences = oracle_differences(Fault::None, usize::MAX);
+        let OracleRun {
+            differences,
+            reached,
+        } = oracle_differences(Fault::None, usize::MAX);
         assert!(
             differences.is_empty(),
             "{} differences, the first ones:\n{}",
@@ -5120,25 +5300,34 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
+        for branch in BRANCHES_OF_THE_REFERENCE {
+            assert!(
+                reached.get(branch).copied().unwrap_or(0) > 0,
+                "no input reaches the branch {branch}: {reached:?}"
+            );
+        }
     }
 
     /// Positive control of the oracle: each planted fault of the reference
     /// shows up as differences.
     #[tokio::test]
     async fn the_oracle_finds_each_planted_fault_of_the_reference() {
-        for fault in [
-            Fault::StopsAfterOneStep,
-            Fault::ReadsTheLastEntryAtEveryStep,
-            Fault::ChainKeepsOnlyTheFirstForwarder,
-            Fault::OneCursorForAllHeaders,
-            Fault::StopsAtAnotherHeader,
-            Fault::ClientIsThePreviousForwarderOnTheCap,
-            Fault::ForwarderIsNotCharged,
+        for (fault, least) in [
+            (Fault::StopsAfterOneStep, 100),
+            (Fault::ReadsTheLastEntryAtEveryStep, 100),
+            (Fault::ChainKeepsOnlyTheFirstForwarder, 100),
+            (Fault::OneCursorForAllHeaders, 100),
+            (Fault::StopsAtAnotherHeader, 100),
+            (Fault::ClientIsThePreviousForwarderOnTheCap, 100),
+            (Fault::ForwarderIsNotCharged, 100),
+            (Fault::LoopbackIsDecidedByThePeer, 10),
+            (Fault::OnlyIpv4LoopbackIsLoopback, 10),
+            (Fault::RulesDecideForTheFirstForwarder, 100),
         ] {
-            let differences = oracle_differences(fault, 100);
+            let differences = oracle_differences(fault, least).differences;
             assert!(
-                differences.len() > 100,
-                "the planted fault is found in only {} inputs",
+                differences.len() > least,
+                "the planted fault {fault:?} is found in only {} inputs",
                 differences.len()
             );
         }
@@ -5336,6 +5525,63 @@ pub(crate) mod tests {
             limiter.admit(net("10.0.0.5/32"), "no_header", start + 120 * second),
             Some(1)
         );
+    }
+
+    /// The members of a listed network share one warning for each reason: the
+    /// node logs one line for the entry, not one for each member. Another
+    /// reason logs its own line.
+    #[tokio::test]
+    async fn the_members_of_a_listed_network_share_one_warning_for_each_reason() {
+        let manager = manager(with_forwarders(&["10.0.0.0/24"]));
+        let mut logged = Vec::new();
+        for peer in ["10.0.0.5", "10.0.0.6", "10.0.0.7", "10.0.0.6"] {
+            logged.push(client_and_warnings(&manager, peer, &[]).1);
+        }
+        let [first, second, third, fourth] = logged.try_into().unwrap();
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(
+            first[0].ends_with(
+                "The forwarder 10.0.0.5 sent no x-forwarded-for header. The node takes the \
+                 forwarder 10.0.0.5 as the client"
+            ),
+            "{first:?}"
+        );
+        assert_eq!(
+            [second, third, fourth],
+            [Vec::<String>::new(), Vec::new(), Vec::new()]
+        );
+        let (_, other_reason) = client_and_warnings(&manager, "10.0.0.7", &[b"not-an-address"]);
+        assert_eq!(other_reason.len(), 1, "{other_reason:?}");
+        assert_eq!(naming_no_user(&manager), [4, 0, 1, 0]);
+    }
+
+    /// The first line after a quiet interval says, whole, how many warnings the
+    /// node left out. The members of a listed network share the count.
+    #[tokio::test]
+    async fn the_line_after_an_interval_says_how_many_warnings_the_node_left_out() {
+        let manager = manager(with_forwarders(&["10.0.0.0/24"]));
+        let rules = manager.rules.load();
+        let start = Instant::now();
+        let line = |member: &str, seconds: u64| {
+            manager.warnings.line_to_log(
+                &rules,
+                ip(member).unwrap(),
+                "no_header",
+                &format!("text of {member}"),
+                start + Duration::from_secs(seconds),
+            )
+        };
+        assert_eq!(line("10.0.0.5", 0), Some("text of 10.0.0.5".to_string()));
+        assert_eq!(line("10.0.0.6", 1), None);
+        assert_eq!(line("10.0.0.7", 59), None);
+        assert_eq!(
+            line("10.0.0.8", 60),
+            Some(
+                "text of 10.0.0.8. The node left out 2 such warnings in the last 60 seconds"
+                    .to_string()
+            )
+        );
+        assert_eq!(line("10.0.0.5", 61), None);
     }
 
     /// The node warns at startup when the default action is deny and
