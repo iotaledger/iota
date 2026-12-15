@@ -12,13 +12,14 @@ use std::{
     cell::Cell, collections::HashSet, path::PathBuf, str::FromStr, sync::Arc, time::Duration,
 };
 
+use iota_execution::executor::AuthenticatedTransaction;
 use iota_move_build::BuildConfig;
 use iota_protocol_config::{OverrideGuard, ProtocolConfig};
 use iota_sdk_types::{
-    Address, ExecutionStatus, GasCostSummary, Identifier, MoveAuthenticator, MoveAuthenticatorV1,
-    ObjectId, OwnedObjectReference, Owner, ProgrammableTransaction, SharedObjectReference,
-    Transaction, TransactionDigest, TransactionEffects, TypeTag, UnchangedSharedKind,
-    UserSignature, Version, VersionAssignment, crypto::Intent,
+    Address, ExecutionStatus, GasCostSummary, GasPayment, Identifier, MoveAuthenticator,
+    MoveAuthenticatorV1, ObjectId, OwnedObjectReference, Owner, ProgrammableTransaction,
+    SharedObjectReference, Transaction, TransactionDigest, TransactionEffects, TransactionKind,
+    TypeTag, UnchangedSharedKind, UserSignature, Version, VersionAssignment, crypto::Intent,
 };
 use iota_types::{
     IOTA_FRAMEWORK_PACKAGE_ID,
@@ -30,13 +31,14 @@ use iota_types::{
     effects::{TransactionEffectsAPI, TransactionEffectsExt},
     error::{ExecutionError, ExecutionErrorKind, IotaError, IotaResult},
     executable_transaction::VerifiedExecutableTransaction,
-    gas::IotaGasStatusAPI,
+    execution::AuthenticateThenExecuteOutput,
+    gas::{IotaGasStatus, IotaGasStatusAPI},
     move_package,
     object::{OBJECT_START_VERSION, Object},
     programmable_transaction_builder::ProgrammableTransactionBuilder,
     transaction::{
-        CallArg, TEST_ONLY_GAS_UNIT_FOR_PUBLISH, TEST_ONLY_GAS_UNIT_FOR_TRANSFER, TransactionAPI,
-        TransactionEnvelope,
+        CallArg, CheckedInputObjects, TEST_ONLY_GAS_UNIT_FOR_PUBLISH,
+        TEST_ONLY_GAS_UNIT_FOR_TRANSFER, TransactionAPI, TransactionEnvelope,
     },
     utils::{to_sender_signed_transaction, to_sender_signed_transaction_with_optional_sponsor},
 };
@@ -829,83 +831,190 @@ async fn unresolved_sponsoring_account_is_not_charged_with_the_pcool_flow() {
     );
 }
 
-/// Given a resolution failure, a plain transfer transaction skips its
-/// commands and is still charged gas. Nothing else is wrong with the transfer
-/// transaction, so the failure effects can only come from that failure, which
-/// the executor reports like any authenticator failure.
-#[tokio::test]
-async fn pre_execution_failure_skips_execution_and_charges_gas() {
-    let (sender, sender_key): (Address, AccountPrivateKey) = get_key_pair();
-    let (recipient, _): (Address, AccountPrivateKey) = get_key_pair();
-    let transfer_id = ObjectId::random();
-    let gas_id = ObjectId::random();
-    let objects = vec![
-        Object::with_id_owner_for_testing(transfer_id, sender),
-        Object::with_id_owner_for_testing(gas_id, sender),
-    ];
-    let authority = TestAuthorityBuilder::new()
-        .with_starting_objects(&objects)
-        .build()
-        .await;
-    let epoch_store = authority.epoch_store_for_testing();
-    let protocol_config = epoch_store.protocol_config();
-    let rgp = authority.reference_gas_price_for_testing().unwrap();
+/// A plain transfer, signed with a key, and the authority that executes it.
+/// The tests give it to the executor directly, with Move authenticators that
+/// failed to resolve, so that the effects can only come from that failure.
+struct UnresolvedAuthenticatorTransfer {
+    authority: Arc<AuthorityState>,
+    sender: Address,
+    transfer_id: ObjectId,
+    gas_id: ObjectId,
+    executable: VerifiedExecutableTransaction,
+}
 
-    let transfer_ref = authority.get_object(&transfer_id).unwrap().object_ref();
-    let gas_ref = authority.get_object(&gas_id).unwrap().object_ref();
-    let tx = Transaction::new_transfer(
-        recipient,
-        transfer_ref,
-        sender,
-        gas_ref,
-        rgp * TEST_ONLY_GAS_UNIT_FOR_TRANSFER * 10,
-        rgp,
-    );
-    let tx = to_sender_signed_transaction(tx, &sender_key);
-    let verified = epoch_store.verify_transaction(tx).unwrap();
-    let executable =
-        VerifiedExecutableTransaction::new_from_checkpoint(verified, epoch_store.epoch(), 1);
+/// The inputs that one executor call consumes.
+struct ExecutorInputs {
+    gas_data: GasPayment,
+    gas_status: IotaGasStatus,
+    checked_input_objects: CheckedInputObjects,
+    kind: TransactionKind,
+    signer: Address,
+    auth_context_data: AuthContextData,
+}
 
-    let tx_guard = epoch_store.acquire_tx_guard(&executable).unwrap();
-    let (input_objects, _) = authority
-        .read_objects_for_execution(
-            tx_guard.as_lock_guard(),
-            &executable,
-            ExecutionEnv::new().assigned_versions,
-            &epoch_store,
+impl UnresolvedAuthenticatorTransfer {
+    async fn new() -> Self {
+        let (sender, sender_key): (Address, AccountPrivateKey) = get_key_pair();
+        let (recipient, _): (Address, AccountPrivateKey) = get_key_pair();
+        let transfer_id = ObjectId::random();
+        let gas_id = ObjectId::random();
+        let objects = vec![
+            Object::with_id_owner_for_testing(transfer_id, sender),
+            Object::with_id_owner_for_testing(gas_id, sender),
+        ];
+        let authority = TestAuthorityBuilder::new()
+            .with_starting_objects(&objects)
+            .build()
+            .await;
+        let epoch_store = authority.epoch_store_for_testing();
+        let rgp = authority.reference_gas_price_for_testing().unwrap();
+
+        let transfer_ref = authority.get_object(&transfer_id).unwrap().object_ref();
+        let gas_ref = authority.get_object(&gas_id).unwrap().object_ref();
+        let tx = Transaction::new_transfer(
+            recipient,
+            transfer_ref,
+            sender,
+            gas_ref,
+            rgp * TEST_ONLY_GAS_UNIT_FOR_TRANSFER * 10,
+            rgp,
+        );
+        let tx = to_sender_signed_transaction(tx, &sender_key);
+        let verified = epoch_store.verify_transaction(tx).unwrap();
+        let executable =
+            VerifiedExecutableTransaction::new_from_checkpoint(verified, epoch_store.epoch(), 1);
+
+        Self {
+            authority,
+            sender,
+            transfer_id,
+            gas_id,
+            executable,
+        }
+    }
+
+    /// The error the authenticators failed to resolve with.
+    fn resolution_failure() -> ExecutionErrorKind {
+        ExecutionErrorKind::FunctionNotFound
+    }
+
+    /// The failure the executor reports for [`Self::resolution_failure`].
+    fn reported_failure() -> ExecutionErrorKind {
+        ExecutionErrorKind::MoveAuthentication {
+            error: Box::new(Self::resolution_failure()),
+        }
+    }
+
+    fn authenticators() -> MoveAuthenticatorsForExecution {
+        MoveAuthenticatorsForExecution::ResolutionFailed {
+            error: ExecutionError::new(Self::resolution_failure(), None),
+            accounts: vec![],
+            gas_owner: None,
+        }
+    }
+
+    /// Reads and checks the transaction's inputs as execution does.
+    fn inputs(&self, epoch_store: &Arc<AuthorityPerEpochStore>) -> ExecutorInputs {
+        let tx_guard = epoch_store.acquire_tx_guard(&self.executable).unwrap();
+        let (input_objects, _) = self
+            .authority
+            .read_objects_for_execution(
+                tx_guard.as_lock_guard(),
+                &self.executable,
+                ExecutionEnv::new().assigned_versions,
+                epoch_store,
+            )
+            .unwrap();
+        tx_guard.release();
+        let (gas_status, checked_input_objects) = iota_transaction_checks::check_certificate_input(
+            &self.executable,
+            input_objects,
+            epoch_store.protocol_config(),
+            self.authority.reference_gas_price_for_testing().unwrap(),
         )
         .unwrap();
-    let (gas_status, checked_input_objects) = iota_transaction_checks::check_certificate_input(
-        &executable,
-        input_objects,
-        protocol_config,
-        rgp,
-    )
-    .unwrap();
-    let (kind, signer, gas_data) = executable.data().transaction().execution_parts();
+        let (kind, signer, gas_data) = self.executable.data().transaction().execution_parts();
 
-    let (sender_auth_digest, sponsor_auth_digest) =
-        executable.data().compute_auth_digests().unwrap();
-    let auth_context_data = AuthContextData {
-        transaction_data_bytes: bcs::to_bytes(executable.data().transaction()).unwrap(),
-        sender_auth_digest,
-        sponsor_auth_digest,
-        sender_authenticator_function_ref: None,
-        sponsor_authenticator_function_ref: None,
-    };
+        let (sender_auth_digest, sponsor_auth_digest) =
+            self.executable.data().compute_auth_digests().unwrap();
+        let auth_context_data = AuthContextData {
+            transaction_data_bytes: bcs::to_bytes(self.executable.data().transaction()).unwrap(),
+            sender_auth_digest,
+            sponsor_auth_digest,
+            sender_authenticator_function_ref: None,
+            sponsor_authenticator_function_ref: None,
+        };
 
-    let failure = ExecutionErrorKind::FunctionNotFound;
-    let expected = ExecutionErrorKind::MoveAuthentication {
-        error: Box::new(failure.clone()),
-    };
-    let (inner_store, _, effects, _, result, _) = epoch_store
-        .executor()
-        .authenticate_then_execute_transaction_to_effects(
-            authority.get_backing_store().as_ref(),
-            protocol_config,
-            authority.metrics.limits_metrics.clone(),
+        ExecutorInputs {
+            gas_data,
+            gas_status,
+            checked_input_objects,
+            kind,
+            signer,
+            auth_context_data,
+        }
+    }
+
+    /// Runs the authenticators and the body in one executor call.
+    fn execute(
+        &self,
+        epoch_store: &Arc<AuthorityPerEpochStore>,
+    ) -> AuthenticateThenExecuteOutput<()> {
+        let ExecutorInputs {
+            gas_data,
+            gas_status,
+            checked_input_objects,
+            kind,
+            signer,
+            auth_context_data,
+        } = self.inputs(epoch_store);
+
+        epoch_store
+            .executor()
+            .authenticate_then_execute_transaction_to_effects(
+                self.authority.get_backing_store().as_ref(),
+                epoch_store.protocol_config(),
+                self.authority.metrics.limits_metrics.clone(),
+                false,
+                &HashSet::new(),
+                epoch_store.get_chain_identifier(),
+                &epoch_store.epoch(),
+                epoch_store
+                    .epoch_start_config()
+                    .epoch_data()
+                    .epoch_start_timestamp(),
+                gas_data,
+                gas_status,
+                Self::authenticators(),
+                checked_input_objects,
+                None,
+                kind,
+                signer,
+                *self.executable.digest(),
+                auth_context_data,
+                &mut None,
+            )
+    }
+
+    /// Runs the authenticators only, the first of the executor's two steps.
+    fn authenticate<'a>(
+        &'a self,
+        epoch_store: &'a Arc<AuthorityPerEpochStore>,
+    ) -> Box<dyn AuthenticatedTransaction + 'a> {
+        let ExecutorInputs {
+            gas_data,
+            gas_status,
+            checked_input_objects,
+            kind,
+            signer,
+            auth_context_data,
+        } = self.inputs(epoch_store);
+
+        epoch_store.executor().authenticate_transaction_v2(
+            self.authority.get_backing_store().as_ref(),
+            epoch_store.protocol_config(),
+            self.authority.metrics.limits_metrics.clone(),
             false,
-            &HashSet::new(),
             epoch_store.get_chain_identifier(),
             &epoch_store.epoch(),
             epoch_store
@@ -914,20 +1023,29 @@ async fn pre_execution_failure_skips_execution_and_charges_gas() {
                 .epoch_start_timestamp(),
             gas_data,
             gas_status,
-            MoveAuthenticatorsForExecution::ResolutionFailed {
-                error: ExecutionError::new(failure, None),
-                accounts: vec![],
-                gas_owner: None,
-            },
+            Self::authenticators(),
             checked_input_objects,
-            None,
             kind,
             signer,
-            *executable.digest(),
+            *self.executable.digest(),
             auth_context_data,
             &mut None,
-        );
-    tx_guard.release();
+        )
+    }
+}
+
+/// Given a resolution failure, a plain transfer transaction skips its
+/// commands and is still charged gas. Nothing else is wrong with the transfer
+/// transaction, so the failure effects can only come from that failure, which
+/// the executor reports like any authenticator failure.
+#[tokio::test]
+async fn pre_execution_failure_skips_execution_and_charges_gas() {
+    let transfer = UnresolvedAuthenticatorTransfer::new().await;
+    let epoch_store = transfer.authority.epoch_store_for_testing();
+    let sender = transfer.sender;
+
+    let expected = UnresolvedAuthenticatorTransfer::reported_failure();
+    let (inner_store, _, effects, _, result, _) = transfer.execute(&epoch_store);
 
     assert_eq!(
         effects.status(),
@@ -960,7 +1078,7 @@ async fn pre_execution_failure_skips_execution_and_charges_gas() {
     }
     let mut written: Vec<ObjectId> = inner_store.written.keys().copied().collect();
     written.sort();
-    let mut inputs = vec![gas_id, transfer_id];
+    let mut inputs = vec![transfer.gas_id, transfer.transfer_id];
     inputs.sort();
     assert_eq!(
         written, inputs,
@@ -980,6 +1098,37 @@ async fn pre_execution_failure_skips_execution_and_charges_gas() {
         effects,
         "failure effects must decode to what was encoded"
     );
+}
+
+/// The executor's two steps, the authenticators and then the body, produce
+/// what the call that runs both produces. The first step already reports a
+/// failed authentication, before the body runs.
+#[tokio::test]
+async fn authentication_and_body_in_two_steps_give_the_effects_of_one_call() {
+    let transfer = UnresolvedAuthenticatorTransfer::new().await;
+    let epoch_store = transfer.authority.epoch_store_for_testing();
+    let expected = UnresolvedAuthenticatorTransfer::reported_failure();
+
+    let (_, _, effects, _, result, authentication_error) = transfer.execute(&epoch_store);
+
+    let authenticated = transfer.authenticate(&epoch_store);
+    assert_eq!(
+        authenticated
+            .authentication_result()
+            .expect_err("the first step must report the failure")
+            .kind(),
+        &expected
+    );
+    let (_, _, two_step_effects, _, two_step_result, two_step_authentication_error) =
+        authenticated.execute_to_effects(&HashSet::new(), None, &mut None);
+    assert_eq!(two_step_effects, effects);
+    assert_eq!(
+        two_step_result
+            .expect_err("the second step must report the failure")
+            .kind(),
+        result.expect_err("the call must report the failure").kind()
+    );
+    assert_eq!(two_step_authentication_error, authentication_error);
 }
 
 /// The authenticator a test Move account from the `move_authenticator` test

@@ -18,8 +18,8 @@ mod checked {
     use iota_protocol_config::ProtocolConfig;
     use iota_sdk_types::{
         Address, ExecutionStatus, GasCostSummary, GasPayment, Identifier, MoveAuthenticator,
-        ProgrammableTransaction, TransactionDigest, TransactionEffects, TransactionKind, TypeTag,
-        Version,
+        ObjectId, ProgrammableTransaction, TransactionDigest, TransactionEffects, TransactionKind,
+        TypeTag, Version,
     };
     use iota_types::{
         account_abstraction::{
@@ -93,6 +93,9 @@ mod checked {
     /// When they run out of it, the status is `InsufficientGas`, as when the
     /// budget runs out, and the source of the error returned names
     /// `max_auth_gas`.
+    ///
+    /// It is [`authenticate_transaction_v2`] followed by
+    /// [`AuthenticatedTransaction::execute_to_effects`].
     #[instrument(
         name = "tx_authenticate_then_execute_to_effects",
         level = "debug",
@@ -127,6 +130,91 @@ mod checked {
         // VM
         move_vm: &Arc<MoveVM>,
     ) -> AuthenticateThenExecuteOutput<Mode::ExecutionResults> {
+        authenticate_transaction_v2(
+            store,
+            protocol_config,
+            metrics,
+            enable_expensive_checks,
+            chain_identifier,
+            epoch_id,
+            epoch_timestamp_ms,
+            gas_data,
+            gas_status,
+            authenticators,
+            authenticator_and_transaction_input_objects,
+            transaction_kind,
+            transaction_signer,
+            transaction_digest,
+            auth_context_data,
+            trace_builder_opt,
+            move_vm,
+        )
+        .execute_to_effects::<Mode>(
+            certificate_deny_set,
+            gas_owner_pays,
+            trace_builder_opt,
+        )
+    }
+
+    /// A transaction whose Move authenticators have run, through
+    /// [`authenticate_transaction_v2`], and whose body has not. The body runs
+    /// with [`Self::execute_to_effects`]; dropping the value ends the
+    /// transaction without it.
+    pub struct AuthenticatedTransaction<'a> {
+        protocol_config: &'a ProtocolConfig,
+        metrics: Arc<LimitsMetrics>,
+        enable_expensive_checks: bool,
+        epoch_id: EpochId,
+        move_vm: &'a Arc<MoveVM>,
+        temporary_store: TemporaryStore<'a>,
+        gas_charger: GasCharger,
+        tx_ctx: Rc<RefCell<TxContext>>,
+        mutable_inputs: HashSet<ObjectId>,
+        shared_object_refs: Vec<SharedInput>,
+        transaction_dependencies: BTreeSet<TransactionDigest>,
+        contains_deleted_input: bool,
+        failed_dependency: Option<TransactionDigest>,
+        transaction_kind: TransactionKind,
+        transaction_signer: Address,
+        transaction_digest: TransactionDigest,
+        authentication_result: Result<(), ExecutionError>,
+        gas_owner_authorized: bool,
+    }
+
+    /// Runs the Move authenticators of a transaction, as
+    /// [`authenticate_then_execute_transaction_to_effects`] does before the
+    /// transaction body, and returns the transaction ready for its body. The
+    /// authenticators are metered on `gas_status` as there. A transaction that
+    /// consensus cancelled runs no authenticator, and its result is the
+    /// cancellation.
+    #[instrument(name = "tx_authenticate", level = "debug", skip_all)]
+    pub fn authenticate_transaction_v2<'a>(
+        store: &'a dyn BackingStore,
+        // Configuration
+        protocol_config: &'a ProtocolConfig,
+        metrics: Arc<LimitsMetrics>,
+        enable_expensive_checks: bool,
+        // Chain
+        chain_identifier: ChainIdentifier,
+        // Epoch
+        epoch_id: &EpochId,
+        epoch_timestamp_ms: u64,
+        // Gas related
+        gas_data: GasPayment,
+        gas_status: IotaGasStatus,
+        // Authentication
+        authenticators: MoveAuthenticatorsForExecution,
+        authenticator_and_transaction_input_objects: CheckedInputObjects,
+        // Transaction
+        transaction_kind: TransactionKind,
+        transaction_signer: Address,
+        transaction_digest: TransactionDigest,
+        auth_context_data: AuthContextData,
+        // Tracing
+        trace_builder_opt: &mut Option<MoveTraceBuilder>,
+        // VM
+        move_vm: &'a Arc<MoveVM>,
+    ) -> AuthenticatedTransaction<'a> {
         // Preparation
         // It involves setting up the TemporaryStore, GasCharger, and TxContext, that
         // will be common for both the authentication and transaction execution.
@@ -290,106 +378,176 @@ mod checked {
             }
         };
 
-        // The body's own checks may replace this error in the effects, so its
-        // kind is reported alongside.
-        let authentication_error = authentication_execution_result
-            .as_ref()
-            .err()
-            .map(|error| error.kind().clone());
+        AuthenticatedTransaction {
+            protocol_config,
+            metrics,
+            enable_expensive_checks,
+            epoch_id: *epoch_id,
+            move_vm,
+            temporary_store,
+            gas_charger,
+            tx_ctx,
+            mutable_inputs,
+            shared_object_refs,
+            transaction_dependencies,
+            contains_deleted_input,
+            failed_dependency,
+            transaction_kind,
+            transaction_signer,
+            transaction_digest,
+            authentication_result: authentication_execution_result,
+            gas_owner_authorized,
+        }
+    }
 
-        // Under the P-COOL flow, the gas owner's authenticator runs for the
-        // first time here, so a transaction it did not authorize can reach
-        // execution. Nobody pays when the gas owner does not.
-        let authentication_execution_result = match authentication_execution_result {
-            Err(error) if protocol_config.enable_pcool_flow() => {
-                let Some(rerun_computation_units) = charge_gas_owner(
-                    protocol_config,
-                    &error,
-                    gas_owner_authorized,
-                    gas_owner_pays,
-                ) else {
-                    let (inner_temp_store, gas_status, effects, timings, execution_result) =
-                        execute_without_gas_charge_to_effects::<Mode>(
-                            temporary_store,
-                            gas_charger,
-                            shared_object_refs,
-                            transaction_dependencies,
-                            contains_deleted_input,
-                            cancelled_objects,
-                            failed_dependency,
-                            transaction_digest,
-                            epoch_id,
-                            protocol_config,
-                            certificate_deny_set,
-                            error,
-                        );
+    impl AuthenticatedTransaction<'_> {
+        /// The result of the authenticators: the error of the first that
+        /// failed, of the failure to resolve them, or of the transaction's
+        /// cancellation.
+        pub fn authentication_result(&self) -> Result<(), &ExecutionError> {
+            self.authentication_result.as_ref().copied()
+        }
 
-                    return (
-                        inner_temp_store,
-                        gas_status,
-                        effects,
-                        timings,
-                        execution_result,
-                        authentication_error,
-                    );
-                };
-
-                // The gas owner pays, as for any failed transaction, and for the
-                // judge's re-run on top, outside `max_auth_gas`. A budget that
-                // does not cover the re-run runs out of gas.
-                let error = if rerun_computation_units > 0 {
-                    name_judge_rerun(error, rerun_computation_units)
-                } else {
-                    error
-                };
-                Err(
-                    match charge_judge_rerun(&mut gas_charger, rerun_computation_units) {
-                        Ok(()) => error,
-                        Err(out_of_gas) => name_authentication_error(out_of_gas, &error),
-                    },
-                )
-            }
-            // The gas owner pays, as for any failed transaction.
-            result => result,
-        };
-        // Transaction execution.
-        // At this stage we arrive with gas charged for the execution of the
-        // authenticate function and a result which is either empty or an error.
-        // We can now start the creation of the transaction effects, either for an
-        // authentication failure or for a normal execution of the transaction.
-
-        // Run the transaction execution and return the effects.
-        let (inner_temp_store, gas_status, effects, timings, execution_result) =
-            execute_transaction_to_effects_inner::<Mode>(
+        /// Runs the transaction body, as
+        /// [`authenticate_then_execute_transaction_to_effects`] does after the
+        /// authenticators, and produces the effects. When the authentication
+        /// failed, the body does not run and the effects carry the failure.
+        #[instrument(
+            name = "tx_execute_authenticated_to_effects",
+            level = "debug",
+            skip_all
+        )]
+        pub fn execute_to_effects<Mode: ExecutionMode>(
+            self,
+            certificate_deny_set: &HashSet<TransactionDigest>,
+            gas_owner_pays: Option<&GasOwnerPays<'_>>,
+            trace_builder_opt: &mut Option<MoveTraceBuilder>,
+        ) -> AuthenticateThenExecuteOutput<Mode::ExecutionResults> {
+            let Self {
+                protocol_config,
+                metrics,
+                enable_expensive_checks,
+                epoch_id,
+                move_vm,
                 temporary_store,
-                gas_charger,
+                mut gas_charger,
                 tx_ctx,
-                &mutable_inputs,
+                mutable_inputs,
                 shared_object_refs,
                 transaction_dependencies,
                 contains_deleted_input,
-                cancelled_objects,
                 failed_dependency,
                 transaction_kind,
                 transaction_signer,
                 transaction_digest,
-                move_vm,
-                epoch_id,
-                protocol_config,
-                metrics,
-                enable_expensive_checks,
-                certificate_deny_set,
-                trace_builder_opt,
-                Some(authentication_execution_result),
-            );
-        (
-            inner_temp_store,
-            gas_status,
-            effects,
-            timings,
-            execution_result,
-            authentication_error,
-        )
+                authentication_result: authentication_execution_result,
+                gas_owner_authorized,
+            } = self;
+            // The cancellation check of `authenticate_transaction_v2` took the
+            // cancelled objects, so the transaction execution gets none.
+            let cancelled_objects = None;
+
+            // The body's own checks may replace this error in the effects, so its
+            // kind is reported alongside.
+            let authentication_error = authentication_execution_result
+                .as_ref()
+                .err()
+                .map(|error| error.kind().clone());
+
+            // Under the P-COOL flow, the gas owner's authenticator runs for the
+            // first time here, so a transaction it did not authorize can reach
+            // execution. Nobody pays when the gas owner does not.
+            let authentication_execution_result = match authentication_execution_result {
+                Err(error) if protocol_config.enable_pcool_flow() => {
+                    let Some(rerun_computation_units) = charge_gas_owner(
+                        protocol_config,
+                        &error,
+                        gas_owner_authorized,
+                        gas_owner_pays,
+                    ) else {
+                        let (inner_temp_store, gas_status, effects, timings, execution_result) =
+                            execute_without_gas_charge_to_effects::<Mode>(
+                                temporary_store,
+                                gas_charger,
+                                shared_object_refs,
+                                transaction_dependencies,
+                                contains_deleted_input,
+                                cancelled_objects,
+                                failed_dependency,
+                                transaction_digest,
+                                &epoch_id,
+                                protocol_config,
+                                certificate_deny_set,
+                                error,
+                            );
+
+                        return (
+                            inner_temp_store,
+                            gas_status,
+                            effects,
+                            timings,
+                            execution_result,
+                            authentication_error,
+                        );
+                    };
+
+                    // The gas owner pays, as for any failed transaction, and for the
+                    // judge's re-run on top, outside `max_auth_gas`. A budget that
+                    // does not cover the re-run runs out of gas.
+                    let error = if rerun_computation_units > 0 {
+                        name_judge_rerun(error, rerun_computation_units)
+                    } else {
+                        error
+                    };
+                    Err(
+                        match charge_judge_rerun(&mut gas_charger, rerun_computation_units) {
+                            Ok(()) => error,
+                            Err(out_of_gas) => name_authentication_error(out_of_gas, &error),
+                        },
+                    )
+                }
+                // The gas owner pays, as for any failed transaction.
+                result => result,
+            };
+            // Transaction execution.
+            // At this stage we arrive with gas charged for the execution of the
+            // authenticate function and a result which is either empty or an error.
+            // We can now start the creation of the transaction effects, either for an
+            // authentication failure or for a normal execution of the transaction.
+
+            // Run the transaction execution and return the effects.
+            let (inner_temp_store, gas_status, effects, timings, execution_result) =
+                execute_transaction_to_effects_inner::<Mode>(
+                    temporary_store,
+                    gas_charger,
+                    tx_ctx,
+                    &mutable_inputs,
+                    shared_object_refs,
+                    transaction_dependencies,
+                    contains_deleted_input,
+                    cancelled_objects,
+                    failed_dependency,
+                    transaction_kind,
+                    transaction_signer,
+                    transaction_digest,
+                    move_vm,
+                    &epoch_id,
+                    protocol_config,
+                    metrics,
+                    enable_expensive_checks,
+                    certificate_deny_set,
+                    trace_builder_opt,
+                    Some(authentication_execution_result),
+                );
+            (
+                inner_temp_store,
+                gas_status,
+                effects,
+                timings,
+                execution_result,
+                authentication_error,
+            )
+        }
     }
 
     /// Runs the Move authenticators of a transaction bound for execution, each
