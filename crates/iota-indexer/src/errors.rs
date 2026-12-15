@@ -15,7 +15,10 @@ use iota_types::{
 };
 use jsonrpsee::{
     core::ClientError as RpcError,
-    types::{ErrorObjectOwned, error::INTERNAL_ERROR_CODE},
+    types::{
+        ErrorObjectOwned,
+        error::{INTERNAL_ERROR_CODE, OVERSIZED_RESPONSE_CODE, OVERSIZED_RESPONSE_MSG},
+    },
 };
 use thiserror::Error;
 
@@ -132,6 +135,9 @@ pub enum IndexerError {
     #[error("Invalid argument with error: `{0}`")]
     InvalidArgument(String),
 
+    #[error("response exceeds the maximum size of {0} bytes")]
+    ResponseTooBig(usize),
+
     #[error(transparent)]
     UserInput(#[from] UserInputError),
 
@@ -221,6 +227,14 @@ impl From<IndexerError> for RpcError {
 
 impl From<IndexerError> for ErrorObjectOwned {
     fn from(value: IndexerError) -> Self {
+        if let IndexerError::ResponseTooBig(max_size) = &value {
+            return ErrorObjectOwned::owned(
+                OVERSIZED_RESPONSE_CODE,
+                OVERSIZED_RESPONSE_MSG,
+                Some(format!("Exceeded max limit of {max_size}")),
+            );
+        }
+
         if let IndexerError::DataPruned {
             oldest_available_checkpoint,
             ..
@@ -293,5 +307,16 @@ mod tests {
         let object: ErrorObjectOwned = IndexerError::PostgresRead.into();
         assert_eq!(object.code(), INTERNAL_ERROR_CODE);
         assert_eq!(object.message(), "Indexer failed to read PostgresDB");
+    }
+
+    #[test]
+    fn response_too_big_reaches_rpc_clients_as_the_oversized_response_error() {
+        let object: ErrorObjectOwned = IndexerError::ResponseTooBig(10).into();
+        assert_eq!(object.code(), OVERSIZED_RESPONSE_CODE);
+        assert_eq!(object.message(), OVERSIZED_RESPONSE_MSG);
+        assert_eq!(
+            object.data().map(|data| data.get()),
+            Some(r#""Exceeded max limit of 10""#)
+        );
     }
 }

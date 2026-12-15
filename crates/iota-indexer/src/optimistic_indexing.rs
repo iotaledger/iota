@@ -38,7 +38,7 @@ use crate::{
         transactions::{OptimisticTransaction, StoredTransaction},
         watermarks::WatermarkUpperBounds,
     },
-    read::{IndexerReader, InputObjectsStatus},
+    read::{IndexerReader, InputObjectsStatus, ResponseBudget},
     store::{IndexerStore, PgIndexerStore, diesel_macro::spawn_blocking_task},
     transactional_blocking_with_retry_with_conditional_abort,
     types::{
@@ -317,7 +317,7 @@ impl OptimisticTransactionExecutor {
         self.wait_for_local_indexing(tx_digest).await?;
         let stored_transaction = self
             .read
-            .multi_get_transactions(&[tx_digest])
+            .multi_get_transactions(&[tx_digest], &mut ResponseBudget::unlimited())
             .await?
             .pop()
             .map(StoredTransaction::from)
