@@ -682,11 +682,10 @@ mod tests {
     /// answered; an unreachable validator is not an overloaded one.
     #[test]
     fn overloaded_validators_are_found_among_other_errors() {
-        use fastcrypto::traits::VerifyingKey;
         use iota_sdk_types::ObjectId;
         use iota_types::error::UserInputError;
 
-        let name = |i: u8| AuthorityPublicKeyBytes([i; AuthorityPublicKey::LENGTH]);
+        let name = |i: u8| AuthorityPublicKeyBytes([i; Bls12381PublicKey::LENGTH]);
         let unreachable = TransactionRequestError::Aborted(IotaError::Rpc(
             "transport error".to_string(),
             String::new(),
