@@ -547,19 +547,26 @@ impl AuthorityPerpetualTables {
         spawn_monitored_task!(async move {
             let last_processed = Arc::new(Mutex::new(HashMap::new()));
             loop {
-                let Some(tables) = perpetual_tables.upgrade() else {
+                if perpetual_tables.strong_count() == 0 {
                     break;
-                };
+                }
+                let tables = perpetual_tables.clone();
                 let state = last_processed.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    tables.compact_next_sst_file(delay_days, &state)
+                    // Upgraded only once the closure runs: a closure that
+                    // waits in the queue, or never runs, must not keep the
+                    // database open.
+                    tables
+                        .upgrade()
+                        .map(|tables| tables.compact_next_sst_file(delay_days, &state))
                 })
                 .await;
                 let mut sleep_interval_secs = 1;
                 match result {
+                    Ok(None) => break,
                     Err(err) => error!("Failed to compact sst file: {:?}", err),
-                    Ok(Err(err)) => error!("Failed to compact sst file: {:?}", err),
-                    Ok(Ok(None)) => {
+                    Ok(Some(Err(err))) => error!("Failed to compact sst file: {:?}", err),
+                    Ok(Some(Ok(None))) => {
                         sleep_interval_secs = 3600;
                     }
                     _ => {}
