@@ -1366,6 +1366,11 @@ where
     /// Waits for each checkpoint at most once: with a store whose
     /// `wait_for_executed_checkpoint` resolves right away, the task would
     /// otherwise wake the event loop over and over.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the store cannot be read, or if the peer heights lock is
+    /// poisoned by a thread that panicked while holding it.
     fn maybe_wait_for_execution(&mut self) {
         if self
             .wait_for_execution_task
@@ -1386,7 +1391,7 @@ where
         let highest_known_checkpoint = self
             .peer_heights
             .read()
-            .unwrap()
+            .expect("peer heights lock should not be poisoned")
             .highest_known_checkpoint_sequence_number()
             .unwrap_or(0);
         let highest_available = highest_known_checkpoint.max(highest_verified_checkpoint);

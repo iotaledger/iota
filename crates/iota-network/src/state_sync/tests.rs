@@ -4,6 +4,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     num::{NonZeroU64, NonZeroUsize},
     sync::{
         Arc,
@@ -26,7 +27,10 @@ use iota_data_ingestion_core::{
         manifest::{Manifest, create_file_metadata_from_bytes, finalize_manifest},
     },
 };
-use iota_sdk_types::{CheckpointContentsDigest, CheckpointDigest, EndOfEpochData};
+use iota_sdk_types::{
+    CheckpointContents, CheckpointContentsDigest, CheckpointDigest, EndOfEpochData, ObjectId,
+    TransactionDigest, TransactionEffects, TransactionEvents,
+};
 use iota_storage::{
     FileCompression, StorageFormat,
     blob::{Blob, BlobEncoding},
@@ -36,13 +40,18 @@ use iota_swarm_config::test_utils::{
     CommitteeFixture, MakeCheckpointResults, empty_contents, random_contents,
 };
 use iota_types::{
+    base_types::VersionNumber,
     committee::{Committee, EpochId},
     full_checkpoint_content::CheckpointData,
     messages_checkpoint::{
         CertifiedCheckpointSummary, CheckpointSequenceNumber, FullCheckpointContents,
         VerifiedCheckpoint, VerifiedCheckpointContents,
     },
-    storage::{ReadStore, SharedInMemoryStore, WriteStore},
+    object::Object,
+    storage::{
+        ObjectStore, ReadStore, SharedInMemoryStore, WriteStore, error::Result as StorageResult,
+    },
+    transaction::VerifiedTransaction,
 };
 use tokio::{
     sync::watch,
@@ -94,6 +103,204 @@ fn store_with_genesis_state(
         .inner_mut()
         .insert_genesis_state(genesis_checkpoint, genesis_contents, committee);
     store
+}
+
+/// A state sync tick interval no test outlives, for tests in which only
+/// execution may resume sync.
+const NO_TICK_INTERVAL_MS: u64 = 3_600_000;
+
+/// A [`SharedInMemoryStore`] whose `wait_for_executed_checkpoint` resolves
+/// once [`Self::set_highest_executed_checkpoint`] reaches the checkpoint, the
+/// way a store that executes checkpoints does. The plain store resolves it
+/// right away.
+#[derive(Clone)]
+struct ExecutingStore {
+    store: SharedInMemoryStore,
+    highest_executed: Arc<watch::Sender<Option<CheckpointSequenceNumber>>>,
+}
+
+impl ExecutingStore {
+    fn new(store: SharedInMemoryStore) -> Self {
+        let highest_executed = store.inner().get_highest_executed_checkpoint_seq_number();
+        Self {
+            store,
+            highest_executed: Arc::new(watch::Sender::new(highest_executed)),
+        }
+    }
+
+    fn set_highest_executed_checkpoint(&self, sequence_number: CheckpointSequenceNumber) {
+        self.store
+            .inner_mut()
+            .set_highest_executed_checkpoint(sequence_number);
+        self.highest_executed.send_replace(Some(sequence_number));
+    }
+}
+
+impl ObjectStore for ExecutingStore {
+    fn try_get_object(&self, object_id: &ObjectId) -> StorageResult<Option<Object>> {
+        self.store.try_get_object(object_id)
+    }
+
+    fn try_get_object_by_key(
+        &self,
+        object_id: &ObjectId,
+        version: VersionNumber,
+    ) -> StorageResult<Option<Object>> {
+        self.store.try_get_object_by_key(object_id, version)
+    }
+}
+
+impl ReadStore for ExecutingStore {
+    fn try_get_committee(&self, epoch: EpochId) -> StorageResult<Option<Arc<Committee>>> {
+        self.store.try_get_committee(epoch)
+    }
+
+    fn try_get_latest_checkpoint(&self) -> StorageResult<VerifiedCheckpoint> {
+        self.store.try_get_latest_checkpoint()
+    }
+
+    fn try_get_highest_verified_checkpoint(&self) -> StorageResult<VerifiedCheckpoint> {
+        self.store.try_get_highest_verified_checkpoint()
+    }
+
+    fn try_get_highest_verified_checkpoint_seq_number(
+        &self,
+    ) -> StorageResult<CheckpointSequenceNumber> {
+        self.store.try_get_highest_verified_checkpoint_seq_number()
+    }
+
+    fn try_get_highest_synced_checkpoint(&self) -> StorageResult<VerifiedCheckpoint> {
+        self.store.try_get_highest_synced_checkpoint()
+    }
+
+    fn try_get_highest_synced_checkpoint_seq_number(
+        &self,
+    ) -> StorageResult<CheckpointSequenceNumber> {
+        self.store.try_get_highest_synced_checkpoint_seq_number()
+    }
+
+    fn try_get_lowest_available_checkpoint(&self) -> StorageResult<CheckpointSequenceNumber> {
+        self.store.try_get_lowest_available_checkpoint()
+    }
+
+    fn try_get_checkpoint_by_digest(
+        &self,
+        digest: &CheckpointDigest,
+    ) -> StorageResult<Option<VerifiedCheckpoint>> {
+        self.store.try_get_checkpoint_by_digest(digest)
+    }
+
+    fn try_get_checkpoint_by_sequence_number(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+    ) -> StorageResult<Option<VerifiedCheckpoint>> {
+        self.store
+            .try_get_checkpoint_by_sequence_number(sequence_number)
+    }
+
+    fn try_get_checkpoint_contents_by_digest(
+        &self,
+        digest: &CheckpointContentsDigest,
+    ) -> StorageResult<Option<CheckpointContents>> {
+        self.store.try_get_checkpoint_contents_by_digest(digest)
+    }
+
+    fn try_get_checkpoint_contents_by_sequence_number(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+    ) -> StorageResult<Option<CheckpointContents>> {
+        self.store
+            .try_get_checkpoint_contents_by_sequence_number(sequence_number)
+    }
+
+    fn try_get_transaction(
+        &self,
+        digest: &TransactionDigest,
+    ) -> StorageResult<Option<Arc<VerifiedTransaction>>> {
+        self.store.try_get_transaction(digest)
+    }
+
+    fn try_get_transaction_effects(
+        &self,
+        digest: &TransactionDigest,
+    ) -> StorageResult<Option<TransactionEffects>> {
+        self.store.try_get_transaction_effects(digest)
+    }
+
+    fn try_get_events(
+        &self,
+        digest: &TransactionDigest,
+    ) -> StorageResult<Option<TransactionEvents>> {
+        self.store.try_get_events(digest)
+    }
+
+    fn try_get_full_checkpoint_contents_by_sequence_number(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+    ) -> StorageResult<Option<FullCheckpointContents>> {
+        self.store
+            .try_get_full_checkpoint_contents_by_sequence_number(sequence_number)
+    }
+
+    fn try_get_full_checkpoint_contents(
+        &self,
+        digest: &CheckpointContentsDigest,
+    ) -> StorageResult<Option<FullCheckpointContents>> {
+        self.store.try_get_full_checkpoint_contents(digest)
+    }
+}
+
+impl WriteStore for ExecutingStore {
+    fn try_insert_checkpoint(&self, checkpoint: &VerifiedCheckpoint) -> StorageResult<()> {
+        self.store.try_insert_checkpoint(checkpoint)
+    }
+
+    fn try_update_highest_verified_checkpoint(
+        &self,
+        checkpoint: &VerifiedCheckpoint,
+    ) -> StorageResult<()> {
+        self.store
+            .try_update_highest_verified_checkpoint(checkpoint)
+    }
+
+    fn try_update_highest_synced_checkpoint(
+        &self,
+        checkpoint: &VerifiedCheckpoint,
+    ) -> StorageResult<bool> {
+        self.store.try_update_highest_synced_checkpoint(checkpoint)
+    }
+
+    fn try_insert_checkpoint_contents(
+        &self,
+        checkpoint: &VerifiedCheckpoint,
+        contents: VerifiedCheckpointContents,
+    ) -> StorageResult<()> {
+        self.store
+            .try_insert_checkpoint_contents(checkpoint, contents)
+    }
+
+    fn try_insert_committee(&self, new_committee: Committee) -> StorageResult<()> {
+        self.store.try_insert_committee(new_committee)
+    }
+
+    fn try_get_highest_executed_checkpoint_seq_number(
+        &self,
+    ) -> StorageResult<Option<CheckpointSequenceNumber>> {
+        self.store.try_get_highest_executed_checkpoint_seq_number()
+    }
+
+    fn wait_for_executed_checkpoint(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+    ) -> impl Future<Output = ()> + Send {
+        let mut highest_executed = self.highest_executed.subscribe();
+        async move {
+            highest_executed
+                .wait_for(|executed| executed.is_some_and(|executed| executed >= sequence_number))
+                .await
+                .expect("the store should own the sender of the executed watermark");
+        }
+    }
 }
 
 #[tokio::test]
@@ -1495,18 +1702,19 @@ async fn peer_sync_pauses_while_too_far_ahead_of_execution() {
 
     // Node 2 may sync at most 2 checkpoints past its executed watermark, which
     // stays at genesis until this test moves it.
-    let store_2 = store_with_genesis_state(
+    let store_2 = ExecutingStore::new(store_with_genesis_state(
         genesis_checkpoint,
         genesis_contents,
         committee.committee().to_owned(),
-    );
-    store_2.inner_mut().set_highest_executed_checkpoint(0);
+    ));
+    store_2.set_highest_executed_checkpoint(0);
     let (builder, server) = Builder::new()
         .store(store_2)
         .config(StateSyncConfig {
             max_checkpoints_ahead_of_execution: NonZeroU64::new(2),
-            // Sync resumes on the next tick once execution advances.
-            interval_period_ms: Some(50),
+            // No tick comes after the first, so only execution can resume
+            // sync.
+            interval_period_ms: Some(NO_TICK_INTERVAL_MS),
             ..Default::default()
         })
         .build();
@@ -1535,7 +1743,7 @@ async fn peer_sync_pauses_while_too_far_ahead_of_execution() {
     // Node 2 stops at the bound: it neither verifies summaries nor syncs
     // contents beyond it, though node 1 offers everything up to the last
     // checkpoint.
-    wait_for_watermarks(&store_2, 2, 2).await;
+    wait_for_watermarks(&store_2.store, 2, 2).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(store_2.get_highest_verified_checkpoint_seq_number(), 2);
     assert_eq!(store_2.get_highest_synced_checkpoint_seq_number(), 2);
@@ -1545,8 +1753,8 @@ async fn peer_sync_pauses_while_too_far_ahead_of_execution() {
     );
 
     // Both watermarks follow execution as it advances.
-    store_2.inner_mut().set_highest_executed_checkpoint(3);
-    wait_for_watermarks(&store_2, last_checkpoint_seq, last_checkpoint_seq).await;
+    store_2.set_highest_executed_checkpoint(3);
+    wait_for_watermarks(&store_2.store, last_checkpoint_seq, last_checkpoint_seq).await;
 }
 
 #[tokio::test]
@@ -1582,21 +1790,21 @@ async fn peer_content_sync_pauses_when_summaries_run_ahead() {
 
     // Node 2 already holds every summary, the way consensus or archive sync
     // leaves them, so its verified watermark is at the last checkpoint before
-    // contents sync starts. Only the contents are missing.
-    let store_2 = store_with_genesis_state(
+    // contents sync starts. Only the contents are missing, and it has
+    // executed nothing yet, not even genesis.
+    let store_2 = ExecutingStore::new(store_with_genesis_state(
         genesis_checkpoint,
         genesis_contents,
         committee.committee().to_owned(),
-    );
+    ));
     for checkpoint in ordered_checkpoints.iter().skip(1) {
-        store_2.inner_mut().insert_checkpoint(checkpoint);
+        store_2.store.inner_mut().insert_checkpoint(checkpoint);
     }
-    store_2.inner_mut().set_highest_executed_checkpoint(0);
     let (builder, server) = Builder::new()
         .store(store_2)
         .config(StateSyncConfig {
             max_checkpoints_ahead_of_execution: NonZeroU64::new(2),
-            interval_period_ms: Some(50),
+            interval_period_ms: Some(NO_TICK_INTERVAL_MS),
             ..Default::default()
         })
         .build();
@@ -1612,13 +1820,13 @@ async fn peer_content_sync_pauses_when_summaries_run_ahead() {
     }
 
     // Contents stop at the bound even though every summary is already there.
-    wait_for_watermarks(&store_2, last_checkpoint_seq, 2).await;
+    wait_for_watermarks(&store_2.store, last_checkpoint_seq, 2).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(store_2.get_highest_synced_checkpoint_seq_number(), 2);
 
     // And follow execution as it advances.
-    store_2.inner_mut().set_highest_executed_checkpoint(2);
-    wait_for_watermarks(&store_2, last_checkpoint_seq, 4).await;
+    store_2.set_highest_executed_checkpoint(2);
+    wait_for_watermarks(&store_2.store, last_checkpoint_seq, 4).await;
 }
 
 #[tokio::test]
