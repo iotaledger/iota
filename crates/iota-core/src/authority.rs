@@ -2024,9 +2024,7 @@ impl AuthorityState {
             // In that case, we could still return Ok to avoid showing confusing errors.
             Err(err) => Ok(HandleTransactionResponse {
                 status: self
-                    .get_transaction_status_in_epoch(&tx_digest, epoch_store)
-                    .ok()
-                    .flatten()
+                    .get_transaction_status_in_epoch(&tx_digest, epoch_store)?
                     .ok_or(err)?,
             }),
         }
