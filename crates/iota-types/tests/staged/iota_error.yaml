@@ -103,3 +103,4 @@
 101: AttestationIndexRepeated
 102: AttestationObjectVersionsDiffer
 103: AttestationAuthenticatorInputMissing
+104: TxAlreadySignedWithDifferentUserSigs

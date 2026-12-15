@@ -845,6 +845,9 @@ pub enum IotaError {
          names a shared object"
     )]
     AttestationAuthenticatorInputMissing { index: SharedInputIndex },
+
+    #[error("Transaction is already signed by this validator but with different user signatures")]
+    TxAlreadySignedWithDifferentUserSigs,
 }
 
 #[repr(u64)]
@@ -1035,6 +1038,7 @@ impl IotaError {
             IotaError::ByzantineAuthoritySuspicion { .. } => false,
             IotaError::QuorumFailedToGetEffectsQuorumWhenProcessingTransaction { .. } => false,
             IotaError::TxAlreadyFinalizedWithDifferentUserSigs => false,
+            IotaError::TxAlreadySignedWithDifferentUserSigs => false,
             IotaError::FailedToVerifyTxCertWithExecutedEffects { .. } => false,
             IotaError::ObjectLockConflict { .. } => false,
 
