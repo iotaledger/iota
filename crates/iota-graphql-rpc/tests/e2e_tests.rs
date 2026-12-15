@@ -1158,8 +1158,10 @@ mod tests {
         )
         .await;
 
+        // Not checkpoint 0: the server reports it, with no timestamp, before it
+        // has read any checkpoint, and the health check would then fail.
         cluster
-            .wait_for_checkpoint_catchup(0, Duration::from_secs(10))
+            .wait_for_checkpoint_catchup(1, Duration::from_secs(30))
             .await;
         test_health_check_impl(&cluster).await;
     }
