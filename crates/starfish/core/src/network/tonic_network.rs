@@ -3287,7 +3287,8 @@ mod tests {
             );
         }
         wait_until("the ended streams keep their slots", || in_use.get() == 0).await;
-        // The dropped fetch gave its slot back before its own deadline.
+        // Past the dropped fetch's deadline, which must not reclaim it.
+        tokio::time::sleep(SEND_TIMEOUT).await;
         assert_eq!(reclaimed.get(), 2);
     }
 
