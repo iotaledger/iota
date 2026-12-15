@@ -2721,40 +2721,75 @@ mod tests {
     }
 
     #[test]
-    fn a_save_whose_write_fails_changes_no_file_and_leaves_no_temporary_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fullnode.yaml");
-        std::fs::write(&path, FULLNODE_CONFIG_TEMPLATE).unwrap();
-        // A file cannot replace a directory, so the write fails after the new
-        // config is written to its temporary file.
-        let output_path = dir.path().join("new.yaml");
-        std::fs::create_dir(&output_path).unwrap();
-        std::fs::write(output_path.join("kept"), "kept").unwrap();
+    fn a_write_that_fails_leaves_the_directory_as_it_was_in_each_mode() {
+        // A file cannot replace a directory that holds a file. The move to
+        // `target` fails after the new config is written to a temporary file,
+        // and, in place, after the old config is kept as a backup.
+        for in_place in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("fullnode.yaml");
+            let target = if in_place {
+                path.clone()
+            } else {
+                dir.path().join("new.yaml")
+            };
+            if !in_place {
+                std::fs::write(&path, FULLNODE_CONFIG_TEMPLATE).unwrap();
+            }
+            std::fs::create_dir(&target).unwrap();
+            std::fs::write(target.join("kept"), "kept").unwrap();
+            let before = list_files_with_contents(dir.path());
+            let change = PolicyConfigChange {
+                old_config: "old".to_string(),
+                new_config: "new".to_string(),
+                old_policy_config: String::new(),
+                new_policy_config: String::new(),
+            };
+            let mut out = Vec::new();
 
-        let error = save(
-            &path,
-            Some(&output_path),
-            &policy(),
-            SKIP_THE_QUESTION,
-            &mut Vec::new(),
-            &|_: &str| Ok(true),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("cannot write"), "{error}");
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            FULLNODE_CONFIG_TEMPLATE
-        );
-        assert_eq!(
-            std::fs::read_to_string(output_path.join("kept")).unwrap(),
-            "kept"
-        );
-        let mut entries = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect::<Vec<_>>();
-        entries.sort();
-        assert_eq!(entries, ["fullnode.yaml", "new.yaml"]);
+            let error = write_saved_config(
+                &path,
+                (!in_place).then_some(target.as_path()),
+                &change,
+                &mut out,
+            )
+            .unwrap_err();
+
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("cannot write {}", target.display())),
+                "in place {in_place}: {error:#}"
+            );
+            assert!(out.is_empty(), "in place {in_place}");
+            assert_eq!(
+                list_files_with_contents(dir.path()),
+                before,
+                "in place {in_place}"
+            );
+        }
+    }
+
+    /// Every file under `dir`, with its path relative to `dir` and its
+    /// contents, in path order.
+    fn list_files_with_contents(dir: &Path) -> Vec<(PathBuf, String)> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else {
+                    out.push((
+                        path.strip_prefix(root).unwrap().to_path_buf(),
+                        std::fs::read_to_string(&path).unwrap(),
+                    ));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(dir, dir, &mut files);
+        files.sort();
+        files
     }
 
     #[test]
@@ -2962,34 +2997,6 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             FULLNODE_CONFIG_TEMPLATE
         );
-        assert_eq!(find_backups(dir.path()), Vec::<PathBuf>::new());
-    }
-
-    #[test]
-    fn a_failed_write_over_the_config_leaves_no_backup() {
-        let dir = tempfile::tempdir().unwrap();
-        // The backup of a directory works, and moving a file over a directory
-        // that holds a file does not.
-        let path = dir.path().join("fullnode.yaml");
-        std::fs::create_dir(&path).unwrap();
-        std::fs::write(path.join("file"), "x").unwrap();
-        let change = PolicyConfigChange {
-            old_config: "old".to_string(),
-            new_config: "new".to_string(),
-            old_policy_config: String::new(),
-            new_policy_config: String::new(),
-        };
-        let mut out = Vec::new();
-
-        let error = write_saved_config(&path, None, &change, &mut out).unwrap_err();
-
-        assert!(
-            error
-                .to_string()
-                .contains(&format!("cannot write {}", path.display())),
-            "{error:#}"
-        );
-        assert!(out.is_empty());
         assert_eq!(find_backups(dir.path()), Vec::<PathBuf>::new());
     }
 
