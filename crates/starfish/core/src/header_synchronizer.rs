@@ -945,7 +945,6 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
             requested_headers,
             DataSource::HeaderSynchronizerRequested,
             peer_hostname,
-            |header| header.round(),
         );
         let additional_headers = drop_far_future(
             &context,
@@ -953,7 +952,6 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
             additional_headers,
             DataSource::HeaderSynchronizerAdditional,
             peer_hostname,
-            |header| header.round(),
         );
 
         // Now send them to core for processing — additional headers first, as

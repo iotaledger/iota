@@ -72,27 +72,26 @@ pub(crate) struct BlockManager {
     last_gc_floor_applied: Round,
 }
 
-/// Drops headers/blocks whose round is too far above the accepted frontier to
-/// ever connect, bounding the round horizon retained in the suspender. Sources
-/// not subject to the bound (`DataSource::is_subject_to_far_future_bound`) pass
+/// Drops headers whose round is too far above the accepted frontier to ever
+/// connect, bounding the round horizon retained in the suspender. Sources not
+/// subject to the bound (`DataSource::is_subject_to_far_future_bound`) pass
 /// through unchanged. Each drop is counted in
 /// `dropped_far_future_headers_total` under the source and the sending peer.
-pub(crate) fn drop_far_future<T>(
+pub(crate) fn drop_far_future(
     context: &Context,
     dag_state: &RwLock<DagState>,
-    items: Vec<T>,
+    headers: Vec<VerifiedBlockHeader>,
     source: DataSource,
     peer_hostname: &str,
-    round_of: impl Fn(&T) -> Round,
-) -> Vec<T> {
+) -> Vec<VerifiedBlockHeader> {
     if !source.is_subject_to_far_future_bound() {
-        return items;
+        return headers;
     }
     let ceiling = dag_state.read().far_future_round_ceiling();
-    let total = items.len();
-    let kept: Vec<T> = items
+    let total = headers.len();
+    let kept: Vec<VerifiedBlockHeader> = headers
         .into_iter()
-        .filter(|item| round_of(item) <= ceiling)
+        .filter(|header| header.round() <= ceiling)
         .collect();
     let dropped = (total - kept.len()) as u64;
     if dropped > 0 {
@@ -1130,7 +1129,6 @@ mod tests {
             far_headers,
             DataSource::BlockBundleStream,
             &peer_hostname,
-            |h| h.round(),
         );
 
         assert!(kept.is_empty(), "far-future headers must all be dropped");
@@ -1169,7 +1167,6 @@ mod tests {
             vec![far_header],
             DataSource::CommitSyncer,
             &peer_hostname,
-            |h| h.round(),
         );
 
         assert_eq!(
@@ -1209,7 +1206,6 @@ mod tests {
             vec![at_ceiling],
             DataSource::BlockBundleStream,
             &peer_hostname,
-            |h| h.round(),
         );
         assert_eq!(
             kept.iter().map(|h| h.reference()).collect::<Vec<_>>(),
@@ -1224,14 +1220,7 @@ mod tests {
             DataSource::HeaderSynchronizerAdditional,
         ] {
             let far = header(ceiling + 1, 1, vec![block_ref(ceiling, 0)]);
-            let kept = drop_far_future(
-                &context,
-                &dag_state,
-                vec![far],
-                source,
-                &peer_hostname,
-                |h| h.round(),
-            );
+            let kept = drop_far_future(&context, &dag_state, vec![far], source, &peer_hostname);
             assert!(
                 kept.is_empty(),
                 "{} far-future header must be dropped",
