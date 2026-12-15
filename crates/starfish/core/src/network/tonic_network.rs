@@ -2617,8 +2617,8 @@ mod tests {
     /// A fetch response budget is the maximum number of entries the response
     /// may carry times the maximum entry size, whatever the local per-fetch
     /// caps are.
-    #[test]
-    fn fetch_response_budgets_ignore_local_caps() {
+    #[tokio::test]
+    async fn fetch_response_budgets_ignore_local_caps() {
         let (mut context, _keys) = Context::new_for_test(4);
         context.parameters.max_headers_per_commit_sync_fetch = 7;
         context.parameters.max_headers_per_header_sync_fetch = 11;
