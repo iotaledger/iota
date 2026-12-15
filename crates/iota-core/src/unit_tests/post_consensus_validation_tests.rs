@@ -4196,6 +4196,7 @@ impl HandlerObjectStateSetup {
     /// processing. Every other epoch store of the test must have released its
     /// DB handles first.
     async fn restart_epoch_store(&mut self) {
+        wait_for_other_epoch_dbs_to_close().await;
         let reopened = reopen(&self.authority, &self.epoch_store);
         reopened.set_effects_store(self.authority.get_transaction_cache_reader().clone());
         self.epoch_store = reopened;
@@ -16539,6 +16540,37 @@ struct DropWaiters {
     any_copy: tokio::task::JoinHandle<IotaError>,
 }
 
+/// Waits until at most one epoch DB, that of the current setup, is open in
+/// this process. [`reopen`] blocks the test's thread until every epoch DB is
+/// closed, and a task that still holds the epoch store of an earlier setup
+/// runs on that thread, so it has to finish first.
+async fn wait_for_other_epoch_dbs_to_close() {
+    let open_epoch_dbs = typed_store::DBMetrics::get()
+        .op_metrics
+        .rocksdb_num_active_db_handles
+        .with_label_values(&["epoch"]);
+    let closed = async {
+        while open_epoch_dbs.get() > 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    // After the timeout, `reopen` reports the DB that stays open.
+    let _ = tokio::time::timeout(Duration::from_secs(10), closed).await;
+}
+
+/// Polls `waiter` once, which registers it, and leaves it to a task. A waiter
+/// that registers after the commit is processed misses a drop that is not
+/// recorded.
+async fn registered(
+    waiter: impl std::future::Future<Output = IotaError> + Send + 'static,
+) -> tokio::task::JoinHandle<IotaError> {
+    let mut waiter = Box::pin(waiter);
+    match futures::poll!(&mut waiter) {
+        std::task::Poll::Ready(told) => tokio::spawn(async move { told }),
+        std::task::Poll::Pending => tokio::spawn(waiter),
+    }
+}
+
 impl DropWaiters {
     /// What each waiter was told, if anything, once the commit is processed.
     async fn told(self) -> (Option<IotaError>, Option<IotaError>) {
@@ -16629,14 +16661,12 @@ impl HandlerObjectStateSetup {
     async fn drop_waiters(&self, digest: TransactionDigest) -> DropWaiters {
         let status = {
             let epoch_store = self.epoch_store.clone();
-            tokio::spawn(async move { epoch_store.notify_read_dropped_digests(digest).await })
+            registered(async move { epoch_store.notify_read_dropped_digests(digest).await }).await
         };
         let any_copy = {
             let epoch_store = self.epoch_store.clone();
-            tokio::spawn(async move { epoch_store.notify_read_any_drop(digest).await })
+            registered(async move { epoch_store.notify_read_any_drop(digest).await }).await
         };
-        // Let both register before the commit is processed.
-        tokio::time::sleep(Duration::from_millis(20)).await;
         DropWaiters { status, any_copy }
     }
 
