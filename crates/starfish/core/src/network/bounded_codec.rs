@@ -214,6 +214,19 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_field_is_skipped() {
+        // An entry followed by field 2, which `Entries` does not have.
+        let mut encoded = encoded(vec![Bytes::from_static(b"header")]).to_vec();
+        prost::encoding::encode_key(2, WireType::LengthDelimited, &mut encoded);
+        prost::encoding::encode_varint(3, &mut encoded);
+        encoded.extend_from_slice(b"new");
+
+        let decoded: Entries = decode_bounded(Bytes::from(encoded)).unwrap();
+
+        assert_eq!(decoded.entries, vec![Bytes::from_static(b"header")]);
+    }
+
+    #[test]
     fn a_message_past_the_ceiling_is_refused() {
         let status = decode_bounded::<Entries>(encoded(vec![Bytes::new(); 5])).unwrap_err();
 
