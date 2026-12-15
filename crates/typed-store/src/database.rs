@@ -19,7 +19,7 @@ use rocksdb::{
     SnapshotWithThreadMode, WriteBatch,
 };
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::{sync::oneshot, time::Instant};
+use tokio::sync::oneshot;
 use tracing::{debug, error, info, instrument, warn};
 use typed_store_error::TypedStoreError;
 
@@ -40,6 +40,16 @@ use crate::{
         prefix_iterator_bounds_with_range,
     },
 };
+
+// Under the simulator, tokio's clock panics on a thread that runs outside the
+// simulation, and a database can be dropped on such a thread when the
+// simulation ends. The standard clock works on every thread and returns
+// simulated time inside the simulation. Other builds use tokio's clock, which
+// tests can pause.
+#[cfg(msim)]
+type Instant = std::time::Instant;
+#[cfg(not(msim))]
+type Instant = tokio::time::Instant;
 
 #[derive(Clone)]
 pub(crate) enum ColumnFamily {
