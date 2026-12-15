@@ -376,7 +376,7 @@ async fn test_addresses_command() -> Result<(), anyhow::Error> {
     .execute(&mut context)
     .await
     .unwrap()
-    .print(true);
+    .print();
 
     Ok(())
 }
@@ -400,14 +400,14 @@ async fn test_objects_command() -> Result<(), anyhow::Error> {
     }
     .execute(context)
     .await?
-    .print(true);
+    .print();
     // Print objects owned by `address`, passing its alias
     IotaClientCommands::Objects {
         address: Some(KeyIdentity::Alias(alias)),
     }
     .execute(context)
     .await?
-    .print(true);
+    .print();
     let client = context.get_client().await?;
     let _object_refs = client
         .read_api()
@@ -481,7 +481,7 @@ async fn test_ptb_publish_and_complex_arg_resolution() -> Result<(), anyhow::Err
     .await?;
 
     // Print it out to CLI/logs
-    resp.print(true);
+    resp.print();
 
     let IotaClientCommandResult::TransactionBlock(response) = resp else {
         unreachable!("Invalid response");
@@ -1022,7 +1022,7 @@ async fn test_custom_genesis() -> Result<(), anyhow::Error> {
     }
     .execute(context)
     .await?
-    .print(true);
+    .print();
 
     Ok(())
 }
@@ -1060,7 +1060,7 @@ async fn test_object_info_get_command() -> Result<(), anyhow::Error> {
     }
     .execute(context)
     .await?
-    .print(true);
+    .print();
 
     IotaClientCommands::Object {
         id: object_id,
@@ -1068,7 +1068,7 @@ async fn test_object_info_get_command() -> Result<(), anyhow::Error> {
     }
     .execute(context)
     .await?
-    .print(true);
+    .print();
 
     Ok(())
 }
@@ -1115,7 +1115,7 @@ async fn test_gas_command() -> Result<(), anyhow::Error> {
     }
     .execute(context)
     .await?
-    .print(true);
+    .print();
 
     tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -1141,7 +1141,7 @@ async fn test_gas_command() -> Result<(), anyhow::Error> {
     }
     .execute(context)
     .await?
-    .print(true);
+    .print();
 
     Ok(())
 }
@@ -1227,7 +1227,7 @@ async fn test_move_call_args_linter_command() -> Result<(), anyhow::Error> {
     }
     .execute(context)
     .await?
-    .print(true);
+    .print();
     tokio::time::sleep(Duration::from_millis(2000)).await;
     let client = context.get_client().await?;
     let object_refs = client
@@ -1279,7 +1279,7 @@ async fn test_move_call_args_linter_command() -> Result<(), anyhow::Error> {
     }
     .execute(context)
     .await?;
-    resp.print(true);
+    resp.print();
 
     // Get the created object
     let created_obj: ObjectId = if let IotaClientCommandResult::TransactionBlock(resp) = resp {
@@ -1497,7 +1497,7 @@ async fn test_package_publish_command() -> Result<(), anyhow::Error> {
     .await?;
 
     // Print it out to CLI/logs
-    resp.print(true);
+    resp.print();
 
     let obj_ids = if let IotaClientCommandResult::TransactionBlock(response) = resp {
         assert_eq!(
@@ -2192,7 +2192,7 @@ async fn test_package_publish_command_with_unpublished_dependency_succeeds()
     .await?;
 
     // Print it out to CLI/logs
-    resp.print(true);
+    resp.print();
 
     let obj_ids = if let IotaClientCommandResult::TransactionBlock(response) = resp {
         assert_eq!(
@@ -2617,7 +2617,7 @@ async fn test_package_upgrade_command() -> Result<(), anyhow::Error> {
     .await?;
 
     // Print it out to CLI/logs
-    resp.print(true);
+    resp.print();
 
     let IotaClientCommandResult::TransactionBlock(response) = resp else {
         unreachable!("Invalid response");
@@ -2699,7 +2699,7 @@ async fn test_package_upgrade_command() -> Result<(), anyhow::Error> {
     .execute(context)
     .await?;
 
-    resp.print(true);
+    resp.print();
 
     let IotaClientCommandResult::TransactionBlock(response) = resp else {
         unreachable!("Invalid response");
@@ -3073,7 +3073,7 @@ async fn test_native_transfer() -> Result<(), anyhow::Error> {
     .await?;
 
     // Print it out to CLI/logs
-    resp.print(true);
+    resp.print();
 
     // Get the mutated objects
     let (mut_obj1, mut_obj2) = if let IotaClientCommandResult::TransactionBlock(response) = resp {
@@ -3183,7 +3183,7 @@ async fn test_native_transfer() -> Result<(), anyhow::Error> {
     .await?;
 
     // Print it out to CLI/logs
-    resp.print(true);
+    resp.print();
 
     // Get the mutated objects
     let (_mut_obj1, _mut_obj2) = if let IotaClientCommandResult::TransactionBlock(response) = resp {
@@ -6111,7 +6111,7 @@ async fn test_clever_errors() -> Result<(), anyhow::Error> {
     .await?;
 
     // Print it out to CLI/logs
-    resp.print(true);
+    resp.print();
 
     let IotaClientCommandResult::TransactionBlock(response) = resp else {
         unreachable!("Invalid response");
@@ -6795,7 +6795,7 @@ async fn test_call_command_display_args() -> Result<(), anyhow::Error> {
     .execute(context)
     .await?;
 
-    start_call_result.print(true);
+    start_call_result.print();
 
     // Assert Balance Changes, effects and object changes are present in the
     // response

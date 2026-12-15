@@ -10,6 +10,7 @@ mod clever_error_rendering;
 #[cfg(feature = "gen-completions")]
 mod completions;
 pub mod displays;
+pub mod global_options;
 pub mod iota_commands;
 pub mod key_identity;
 pub mod keytool;
@@ -24,11 +25,12 @@ mod verifier_meter;
 use colored::Colorize;
 
 pub trait PrintableResult: std::fmt::Display + std::fmt::Debug {
-    fn print(&self, pretty: bool) {
-        let line = if pretty {
-            format!("{self}")
-        } else {
+    /// Print the result: as text, or as JSON with `--json`.
+    fn print(&self) {
+        let line = if global_options::global_options().json {
             format!("{self:?}")
+        } else {
+            format!("{self}")
         };
         // Log line by line
         for line in line.lines() {

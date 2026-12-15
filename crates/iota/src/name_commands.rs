@@ -48,6 +48,7 @@ use crate::{
         GasDataArgs, IotaClientCommandResult, IotaClientCommands, PaymentArgs, TxProcessingArgs,
     },
     client_ptb::ptb::PTB,
+    global_options::print_message,
     key_identity::{KeyIdentity, get_identity_address},
 };
 
@@ -1828,7 +1829,7 @@ where
     F: futures::Future<Output = anyhow::Result<NameCommandResult>>,
 {
     if verbose {
-        println!("{res}\n");
+        print_message(format!("{res}\n"));
     }
     Ok(
         if let IotaClientCommandResult::TransactionBlock(res) = res {
