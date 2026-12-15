@@ -475,6 +475,11 @@ impl ConnectionConfig {
         }
     }
 
+    /// Config for a test that uses its own database `db_name` on the local
+    /// test Postgres server.
+    ///
+    /// Its connection pool is small: many such tests run at once against one
+    /// Postgres server, and a test needs only a few connections.
     pub fn ci_integration_test_cfg_with_db_name(
         db_name: String,
         port: u16,
@@ -484,6 +489,7 @@ impl ConnectionConfig {
             db_url: format!("postgres://postgres:postgrespw@localhost:5432/{db_name}").into(),
             port,
             prom_port,
+            db_pool_size: 4,
             ..Default::default()
         }
     }
