@@ -13,10 +13,10 @@ use chrono::{Utc, prelude::DateTime};
 use clap::Parser;
 use iota_grpc_client::{
     GrpcClient,
-    read_mask_fields::{DynamicFieldField, ObjectField, OwnedObjectField, ServiceInfoField},
+    read_mask_fields::{DynamicFieldField, ObjectField, OwnedObjectField},
 };
+use iota_grpc_types::v1::transaction::ExecutedTransaction;
 use iota_json::IotaJsonValue;
-use iota_json_rpc_types::IotaTransactionBlockResponse;
 use iota_names::{
     IotaNamesNft, NameRegistration, SubnameRegistration,
     config::IotaNamesConfig,
@@ -48,7 +48,8 @@ use tabled::{
 use crate::{
     PrintableResult,
     client_commands::{
-        GasDataArgs, IotaClientCommandResult, IotaClientCommands, PaymentArgs, TxProcessingArgs,
+        DisplayOption, ExecutedTransactionOutput, GasDataArgs, IotaClientCommandResult,
+        IotaClientCommands, PaymentArgs, TxProcessingArgs,
     },
     client_ptb::ptb::PTB,
     key_identity::{KeyIdentity, get_identity_address},
@@ -335,7 +336,7 @@ impl NameCommand {
                 handle_transaction_result(res, verbose, async |res| {
                     Ok(NameCommandResult::Burn {
                         burned: nft,
-                        digest: res.digest,
+                        digest: res.transaction()?.digest()?,
                     })
                 })
                 .await?
@@ -476,7 +477,7 @@ impl NameCommand {
                         record: get_registry_entry(&name, &grpc_client).await?.name_record,
                         nft: get_owned_nft_by_name::<NameRegistration>(&name, sender, context)
                             .await?,
-                        digest: res.digest,
+                        digest: res.transaction()?.digest()?,
                     })
                 })
                 .await?
@@ -562,7 +563,7 @@ impl NameCommand {
                         record: get_registry_entry(&name, &grpc_client).await?.name_record,
                         nft: get_owned_nft_by_name::<NameRegistration>(&name, sender, context)
                             .await?,
-                        digest: res.digest,
+                        digest: res.transaction()?.digest()?,
                     })
                 })
                 .await?
@@ -606,16 +607,19 @@ impl NameCommand {
                 .await?;
 
                 handle_transaction_result(res, verbose, async |res| {
+                    let digest = res.transaction()?.digest()?;
                     let Some(entry) = get_reverse_registry_entry(sender, &grpc_client).await?
                     else {
                         return Ok(NameCommandResult::CommandResult(Box::new(
-                            IotaClientCommandResult::TransactionBlock(res),
+                            IotaClientCommandResult::ExecutedTransaction(
+                                ExecutedTransactionOutput {
+                                    executed: Box::new(res),
+                                    sections: DisplayOption::all(),
+                                },
+                            ),
                         )));
                     };
-                    Ok(NameCommandResult::SetReverseLookup {
-                        entry,
-                        digest: res.digest,
-                    })
+                    Ok(NameCommandResult::SetReverseLookup { entry, digest })
                 })
                 .await?
             }
@@ -669,7 +673,7 @@ impl NameCommand {
                     let entry = get_registry_entry(&name, &grpc_client).await?;
                     Ok(NameCommandResult::SetTargetAddress {
                         entry,
-                        digest: res.digest,
+                        digest: res.transaction()?.digest()?,
                     })
                 })
                 .await?
@@ -711,7 +715,7 @@ impl NameCommand {
                         key,
                         value,
                         record: get_registry_entry(&name, &grpc_client).await?.name_record,
-                        digest: res.digest,
+                        digest: res.transaction()?.digest()?,
                     })
                 })
                 .await?
@@ -750,7 +754,7 @@ impl NameCommand {
                     Ok(NameCommandResult::Transfer {
                         name,
                         to: address,
-                        digest: res.digest,
+                        digest: res.transaction()?.digest()?,
                     })
                 })
                 .await?
@@ -781,7 +785,7 @@ impl NameCommand {
                 handle_transaction_result(res, verbose, async |res| {
                     Ok(NameCommandResult::UnsetReverseLookup {
                         address,
-                        digest: res.digest,
+                        digest: res.transaction()?.digest()?,
                     })
                 })
                 .await?
@@ -828,7 +832,7 @@ impl NameCommand {
                     let entry = get_registry_entry(&name, &grpc_client).await?;
                     Ok(NameCommandResult::UnsetTargetAddress {
                         entry,
-                        digest: res.digest,
+                        digest: res.transaction()?.digest()?,
                     })
                 })
                 .await?
@@ -867,7 +871,7 @@ impl NameCommand {
                     Ok(NameCommandResult::UnsetUserData {
                         key,
                         record: get_registry_entry(&name, &grpc_client).await?.name_record,
-                        digest: res.digest,
+                        digest: res.transaction()?.digest()?,
                     })
                 })
                 .await?
@@ -1020,7 +1024,7 @@ impl SubnameCommand {
                 handle_transaction_result(res, verbose, async |res| {
                     Ok(NameCommandResult::RegisterLeafSubname {
                         record: get_registry_entry(&name, &grpc_client).await?.name_record,
-                        digest: res.digest,
+                        digest: res.transaction()?.digest()?,
                     })
                 })
                 .await?
@@ -1086,7 +1090,7 @@ impl SubnameCommand {
                         record: get_registry_entry(&name, &grpc_client).await?.name_record,
                         nft: get_owned_nft_by_name::<SubnameRegistration>(&name, sender, context)
                             .await?,
-                        digest: res.digest,
+                        digest: res.transaction()?.digest()?,
                     })
                 })
                 .await?
@@ -1133,7 +1137,7 @@ impl SubnameCommand {
                 handle_transaction_result(res, verbose, async |res| {
                     Ok(NameCommandResult::UpdateMetadata {
                         record: get_registry_entry(&name, &grpc_client).await?.name_record,
-                        digest: res.digest,
+                        digest: res.transaction()?.digest()?,
                     })
                 })
                 .await?
@@ -1184,7 +1188,7 @@ impl SubnameCommand {
                         record: get_registry_entry(&name, &grpc_client).await?.name_record,
                         nft: get_owned_nft_by_name::<SubnameRegistration>(&name, sender, context)
                             .await?,
-                        digest: res.digest,
+                        digest: res.transaction()?.digest()?,
                     })
                 })
                 .await?
@@ -1737,20 +1741,7 @@ async fn get_iota_names_config(client: &GrpcClient) -> anyhow::Result<IotaNamesC
     Ok(if let Ok(config) = IotaNamesConfig::from_env() {
         config
     } else {
-        let chain_id = client
-            .service_info()
-            .read_mask(ServiceInfoField::CHAIN_ID)
-            .await?
-            .into_inner()
-            .chain_id
-            .ok_or_else(|| anyhow::anyhow!("node did not return a chain identifier"))?
-            .digest()?;
-        // The chain identifier is the first four bytes of the genesis
-        // checkpoint digest, hex-encoded.
-        let chain_short_id = chain_id.bytes()[..4]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
+        let chain_short_id = crate::client_commands::fetch_chain_id(client).await?;
         let chain = ChainIdentifier::from_chain_short_id(&chain_short_id)
             .map(|c| c.chain())
             .unwrap_or(Chain::Unknown);
@@ -1818,18 +1809,15 @@ async fn handle_transaction_result<Fun, F>(
     fun: Fun,
 ) -> anyhow::Result<NameCommandResult>
 where
-    Fun: FnOnce(IotaTransactionBlockResponse) -> F,
+    Fun: FnOnce(ExecutedTransaction) -> F,
     F: futures::Future<Output = anyhow::Result<NameCommandResult>>,
 {
     if verbose {
         println!("{res}\n");
     }
     Ok(
-        if let IotaClientCommandResult::TransactionBlock(res) = res {
-            if !res.errors.is_empty() {
-                bail!("transaction failed: {}", res.errors.join("; "));
-            }
-            fun(res).await?
+        if let IotaClientCommandResult::ExecutedTransaction(out) = res {
+            fun(*out.executed).await?
         } else {
             NameCommandResult::CommandResult(Box::new(res))
         },

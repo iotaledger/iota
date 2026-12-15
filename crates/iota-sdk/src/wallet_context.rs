@@ -421,11 +421,14 @@ impl WalletContext {
         executed
     }
 
-    /// Execute a transaction via the fullnode's gRPC API and wait for it to be
-    /// included in a checkpoint executed by the fullnode. The transaction
-    /// execution is not guaranteed to succeed and may fail. This is usually
-    /// only needed in non-test environment or the caller is explicitly testing
-    /// some failure behavior.
+    /// Execute a transaction via the fullnode's gRPC API, waiting up to the
+    /// checkpoint-inclusion timeout for it to be included in a checkpoint. The
+    /// transaction has executed when this returns (the effects are present); if
+    /// checkpoint inclusion was not observed within the timeout it logs a
+    /// warning and still returns the execution result, so `checkpoint` may be
+    /// `None`. The transaction execution is not guaranteed to succeed and may
+    /// fail. This is usually only needed in non-test environment or the caller
+    /// is explicitly testing some failure behavior.
     pub async fn execute_transaction_may_fail(
         &self,
         tx: TransactionEnvelope,
@@ -437,8 +440,15 @@ impl WalletContext {
             .checkpoint_inclusion_timeout_ms(CHECKPOINT_INCLUSION_TIMEOUT_MS)
             .read_mask([
                 TransactionField::TRANSACTION_DIGEST,
+                TransactionField::TRANSACTION_BCS,
                 TransactionField::EFFECTS_BCS,
                 TransactionField::EVENTS_EVENTS_BCS,
+                TransactionField::EVENTS_EVENTS_PACKAGE_ID,
+                TransactionField::EVENTS_EVENTS_MODULE,
+                TransactionField::EVENTS_EVENTS_SENDER,
+                TransactionField::EVENTS_EVENTS_EVENT_TYPE,
+                TransactionField::EVENTS_EVENTS_BCS_CONTENTS,
+                TransactionField::EVENTS_EVENTS_JSON_CONTENTS,
                 TransactionField::OBJECT_CHANGES,
                 TransactionField::BALANCE_CHANGES,
                 TransactionField::CHECKPOINT,
@@ -447,11 +457,13 @@ impl WalletContext {
             .await?
             .into_inner();
         // The server only sets `checkpoint` once the transaction has been
-        // included in a checkpoint within the timeout; treat its absence as a
-        // failure to finalize in time.
+        // included in a checkpoint within the timeout. If it is absent the
+        // transaction still executed (the effects are returned here), so return
+        // the result rather than discarding it and risking a non-idempotent
+        // re-run; just warn that checkpoint inclusion was not observed in time.
         if executed.checkpoint.is_none() {
-            bail!(
-                "transaction {tx_digest} was executed but not included in a checkpoint within {CHECKPOINT_INCLUSION_TIMEOUT_MS}ms"
+            tracing::warn!(
+                "transaction {tx_digest} was executed but its checkpoint inclusion was not observed within {CHECKPOINT_INCLUSION_TIMEOUT_MS}ms; returning the execution result anyway"
             );
         }
         Ok(executed)

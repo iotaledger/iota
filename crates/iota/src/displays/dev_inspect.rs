@@ -20,7 +20,18 @@ impl Display for Pretty<'_, SimulatedTransaction> {
         if let Some(error) = simulated.execution_error() {
             match &error.source {
                 Some(source) => writeln!(f, "Dev inspect failed: {source}")?,
-                None => writeln!(f, "Dev inspect failed")?,
+                // No text source (for example a CommandArgumentError or an arity
+                // mismatch); fall back to the structured status, which names the
+                // error kind and the command index it occurred at.
+                None => match simulated
+                    .executed_transaction()
+                    .ok()
+                    .and_then(|e| e.effects().ok())
+                    .and_then(|e| e.effects().ok())
+                {
+                    Some(effects) => writeln!(f, "Dev inspect failed: {:?}", effects.status())?,
+                    None => writeln!(f, "Dev inspect failed")?,
+                },
             }
             return Ok(());
         }

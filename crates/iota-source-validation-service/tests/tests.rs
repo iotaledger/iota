@@ -203,9 +203,12 @@ async fn run_publish(
     .execute(context)
     .await?;
 
-    let IotaClientCommandResult::TransactionBlock(response) = resp else {
+    let IotaClientCommandResult::ExecutedTransaction(out) = resp else {
         unreachable!("Invalid response");
     };
+    let response =
+        iota::executed_transaction_response::executed_transaction_to_response(&out.executed)
+            .expect("converting executed transaction to response");
     let IotaTransactionBlockEffects::V1(effects) = response.effects.unwrap();
     assert!(effects.status.is_ok());
     Ok(effects)
@@ -239,9 +242,12 @@ async fn run_upgrade(
     .execute(context)
     .await?;
 
-    let IotaClientCommandResult::TransactionBlock(response) = resp else {
+    let IotaClientCommandResult::ExecutedTransaction(out) = resp else {
         unreachable!("Invalid upgrade response");
     };
+    let response =
+        iota::executed_transaction_response::executed_transaction_to_response(&out.executed)
+            .expect("converting executed transaction to response");
     let IotaTransactionBlockEffects::V1(effects) = response.effects.unwrap();
     assert!(effects.status.is_ok());
     Ok(())
