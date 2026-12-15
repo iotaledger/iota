@@ -37,7 +37,7 @@ use iota_json_rpc_types::{
 };
 use iota_keys::keystore::{AccountKeystore, FileBasedKeystore, Keystore};
 use iota_node::IotaNodeHandle;
-use iota_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
+use iota_protocol_config::{BaseOverrideGuard, Chain, ProtocolConfig, ProtocolVersion};
 use iota_sdk::{
     IotaClient, IotaClientBuilder,
     apis::QuorumDriverApi,
@@ -128,6 +128,7 @@ pub struct TestCluster {
     pub wallet: WalletContext,
     pub fullnode_handle: FullNodeHandle,
     faucet: Option<Faucet>,
+    _randomness_override: Option<BaseOverrideGuard>,
 }
 
 /// Sets environment variables while alive, and gives each the value it had
@@ -1557,6 +1558,28 @@ impl TestClusterBuilder {
     }
 
     pub async fn build(mut self) -> TestCluster {
+        // Installed before any node starts so that every node sees the same
+        // config. Real-time tests keep production timing. Fewer threshold BLS
+        // shares and a longer round interval cut the CPU cost of randomness,
+        // which dominates idle simulated networks.
+        let randomness_override = cfg!(msim).then(|| {
+            ProtocolConfig::apply_base_overrides_for_testing(|_, mut cfg| {
+                if cfg
+                    .random_beacon_reduction_lower_bound_as_option()
+                    .is_some()
+                {
+                    cfg.set_random_beacon_reduction_lower_bound_for_testing(100);
+                }
+                if cfg
+                    .random_beacon_min_round_interval_ms_as_option()
+                    .is_some()
+                {
+                    cfg.set_random_beacon_min_round_interval_ms_for_testing(2000);
+                }
+                cfg
+            })
+        });
+
         // We can add a faucet account to the `GenesisConfig` if there was no
         // `NetworkConfig` provided. Only either a `GenesisConfig` or a
         // `NetworkConfig` can be used to configure and build the cluster.
@@ -1610,6 +1633,7 @@ impl TestClusterBuilder {
             wallet,
             fullnode_handle,
             faucet,
+            _randomness_override: randomness_override,
         };
         test_cluster.wait_for_checkpoint(0, None).await;
         test_cluster
