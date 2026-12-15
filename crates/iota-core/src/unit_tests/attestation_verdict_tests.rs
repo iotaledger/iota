@@ -261,12 +261,11 @@ async fn honest_attestation_of_a_rotated_account_is_recorded_rerun_passed_and_ch
 /// `validator` and `node`, two environments with the same state: judged on the
 /// first, and on the second as a node executing from a checkpoint without a
 /// record. The rotation also sets the account's authenticator back to the
-/// plain Ed25519 one. Returns the computation units the first and the second
-/// charged, and the re-run's units the judge recorded.
-async fn judged_and_unrecorded_computation_units(
+/// plain Ed25519 one. Returns the effects of the first and the second.
+async fn judged_and_unrecorded_effects(
     validator: &mut AbstractAccountTestEnv,
     node: &AbstractAccountTestEnv,
-) -> (u64, u64, u64) {
+) -> (TransactionEffects, TransactionEffects) {
     let tx = validator.account_transaction();
     let attestation = validator.attest(&tx);
     let (_, new_key): (_, AccountPrivateKey) = get_key_pair();
@@ -284,7 +283,6 @@ async fn judged_and_unrecorded_computation_units(
         .submit(tx.clone(), Some(attestation.clone()))
         .await;
     assert_move_authentication_error(&judged);
-    let rerun_units = assert_rerun_passed(validator, &judged);
     let unrecorded = node
         .submit_with_source(
             tx,
@@ -293,6 +291,19 @@ async fn judged_and_unrecorded_computation_units(
         )
         .await;
     assert_move_authentication_error(&unrecorded);
+
+    (judged, unrecorded)
+}
+
+/// Like [`judged_and_unrecorded_effects()`], and asserts that the record is
+/// `RerunPassed`. Returns the computation units the first and the second
+/// charged, and the re-run's units the judge recorded.
+async fn judged_and_unrecorded_computation_units(
+    validator: &mut AbstractAccountTestEnv,
+    node: &AbstractAccountTestEnv,
+) -> (u64, u64, u64) {
+    let (judged, unrecorded) = judged_and_unrecorded_effects(validator, node).await;
+    let rerun_units = assert_rerun_passed(validator, &judged);
 
     let units = |effects: &TransactionEffects| {
         effects.gas_cost_summary().computation_cost / validator.rgp()
@@ -337,6 +348,33 @@ async fn rerun_passed_record_charges_the_gas_owner_for_the_rerun() {
     assert_eq!(
         judged, step,
         "both runs must be rounded up once, to one step"
+    );
+}
+
+/// Without `charge_gas_owner_for_judge_rerun`, as on mainnet and before
+/// protocol version 44, a re-run that passes is recorded `Valid`, and the gas
+/// owner pays for execution's run alone. No checkpoint certifies a `Valid`
+/// record, so the judged transaction writes the same effects as a node
+/// executing it without a record.
+#[tokio::test]
+async fn passing_rerun_is_recorded_valid_and_charges_execution_run_alone_without_the_flag() {
+    // Without rounding, so a charge for the re-run would show.
+    let _guard = attestation_config_with(None, |config| {
+        config.set_gas_rounding_step_for_testing(1);
+        config.set_charge_gas_owner_for_judge_rerun_for_testing(false);
+    });
+
+    let (mut validator, node) = AbstractAccountTestEnv::new_pair().await;
+    let (judged, unrecorded) = judged_and_unrecorded_effects(&mut validator, &node).await;
+
+    assert_record(&validator, &judged, AttestationVerdict::Valid);
+    assert_charged(&judged);
+    assert_eq!(
+        judged.digest(),
+        unrecorded.digest(),
+        "the gas owner must pay for execution's run alone, as without a record, got {:?} and {:?}",
+        judged.gas_cost_summary(),
+        unrecorded.gas_cost_summary()
     );
 }
 
