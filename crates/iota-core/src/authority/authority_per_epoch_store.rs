@@ -1224,6 +1224,8 @@ pub struct AuthorityEpochTables {
     pub(crate) randomness_last_round_timestamp: DBMap<u64, CommitTimestampMs>,
 
     /// Holds the round of the most recent commit that generated randomness.
+    /// Written only in an epoch with
+    /// `max_deferral_rounds_for_congestion_control_for_randomness`.
     pub(crate) randomness_last_commit_round: DBMap<u64, CommitRound>,
 
     // Tables for recording per-object debts for congestion control.
@@ -4732,8 +4734,18 @@ impl AuthorityPerEpochStore {
     }
 
     /// The round of the most recent commit that generated randomness in this
-    /// epoch, among the commits processed before the current one.
+    /// epoch, among the commits processed before the current one. `None` in
+    /// an epoch without
+    /// `max_deferral_rounds_for_congestion_control_for_randomness`, where the
+    /// round is not kept.
     pub(crate) fn get_randomness_last_commit_round(&self) -> IotaResult<Option<CommitRound>> {
+        if self
+            .protocol_config()
+            .max_deferral_rounds_for_congestion_control_for_randomness_as_option()
+            .is_none()
+        {
+            return Ok(None);
+        }
         if let Some(round) = self
             .consensus_quarantine
             .read()

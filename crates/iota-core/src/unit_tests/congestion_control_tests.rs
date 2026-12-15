@@ -31,6 +31,7 @@ use iota_types::{
     },
     utils::to_sender_signed_transaction,
 };
+use typed_store::Map;
 
 use crate::{
     authority::{
@@ -58,10 +59,14 @@ use crate::{
         test_authority_builder::TestAuthorityBuilder,
         transaction_deferral::DeferralKey,
     },
-    checkpoints::CheckpointServiceNoop,
+    checkpoints::{
+        CheckpointServiceNoop, PendingCheckpoint, PendingCheckpointContentsV1,
+        PendingCheckpointInfo,
+    },
     consensus_handler::{
         ConsensusCommitInfo, SequencedConsensusTransaction, VerifiedSequencedConsensusTransaction,
     },
+    epoch::randomness::SINGLETON_KEY,
     execution_scheduler::{
         ExecutionSchedulerAPI, transaction_manager::SchedulableAttestedTransaction,
     },
@@ -3473,28 +3478,111 @@ async fn wait_for_the_first_randomness_commit_does_not_count_towards_the_deferra
     .expect("a deferral for execution-worker congestion records a suggested gas price");
 }
 
+/// Pushes the output of the commit of `round` into the consensus quarantine,
+/// with an empty pending checkpoint at height `round`. With
+/// `randomness_round`, the commit generates randomness.
+fn push_commit_output(
+    epoch_store: &AuthorityPerEpochStore,
+    round: u64,
+    randomness_round: Option<RandomnessRound>,
+) {
+    let mut output = ConsensusCommitOutput::new(round, round);
+    if let Some(randomness_round) = randomness_round {
+        output.reserve_next_randomness_round(randomness_round, 0);
+    }
+    let checkpoint = PendingCheckpoint::V1(PendingCheckpointContentsV1 {
+        roots: vec![],
+        details: PendingCheckpointInfo {
+            timestamp_ms: 0,
+            last_of_epoch: false,
+            checkpoint_height: round,
+        },
+    });
+    epoch_store
+        .write_pending_checkpoint(&mut output, &checkpoint)
+        .unwrap();
+    output.set_default_commit_stats_for_testing();
+    epoch_store.push_consensus_output_for_tests(output);
+}
+
 /// The epoch store returns the round of the most recent commit that generated
-/// randomness, also while the output of that commit is not persisted yet.
+/// randomness, the same while the output of that commit is not persisted yet
+/// and once it is.
 #[tokio::test]
 async fn randomness_last_commit_round_is_that_of_the_last_commit_generating_randomness() {
-    let sequencing = SharedObjectSequencing::new(1, 1, None).await;
+    let sequencing =
+        SharedObjectSequencing::new_with_config(1, 1, None, with_randomness_deferral_limit).await;
     let epoch_store = sequencing.authority.epoch_store_for_testing();
+    let tables = epoch_store.tables().unwrap();
     let last_commit_round = || epoch_store.get_randomness_last_commit_round().unwrap();
+    let persisted_round = || {
+        tables
+            .randomness_last_commit_round
+            .get(&SINGLETON_KEY)
+            .unwrap()
+    };
     assert_eq!(last_commit_round(), None);
 
-    let mut output = ConsensusCommitOutput::new(7, 7);
-    output.reserve_next_randomness_round(RandomnessRound::new(1), 0);
-    epoch_store.push_consensus_output_for_tests(output);
+    push_commit_output(&epoch_store, 7, Some(RandomnessRound::new(1)));
     assert_eq!(last_commit_round(), Some(7));
 
     // A commit that generates no randomness leaves it.
-    epoch_store.push_consensus_output_for_tests(ConsensusCommitOutput::new(8, 8));
+    push_commit_output(&epoch_store, 8, None);
+    assert_eq!(last_commit_round(), Some(7));
+    assert_eq!(persisted_round(), None);
+
+    // Persisting both commits leaves it too.
+    epoch_store
+        .flush_pushed_commits_for_testing(8, 1, vec![])
+        .unwrap();
+    assert_eq!(persisted_round(), Some(7));
     assert_eq!(last_commit_round(), Some(7));
 
-    let mut output = ConsensusCommitOutput::new(12, 12);
-    output.reserve_next_randomness_round(RandomnessRound::new(2), 0);
-    epoch_store.push_consensus_output_for_tests(output);
+    // A commit that is not persisted yet comes before the persisted round.
+    push_commit_output(&epoch_store, 12, Some(RandomnessRound::new(2)));
+    assert_eq!(persisted_round(), Some(7));
     assert_eq!(last_commit_round(), Some(12));
+
+    epoch_store
+        .flush_pushed_commits_for_testing(12, 2, vec![])
+        .unwrap();
+    assert_eq!(persisted_round(), Some(12));
+    assert_eq!(last_commit_round(), Some(12));
+}
+
+/// Without `max_deferral_rounds_for_congestion_control_for_randomness`, the
+/// round of a commit that generates randomness is neither returned nor
+/// persisted.
+#[tokio::test]
+async fn randomness_last_commit_round_is_not_kept_without_the_randomness_deferral_limit() {
+    let sequencing = SharedObjectSequencing::new_with_config(1, 1, None, |config| {
+        config.disable_max_deferral_rounds_for_congestion_control_for_randomness_for_testing();
+    })
+    .await;
+    let epoch_store = sequencing.authority.epoch_store_for_testing();
+    let tables = epoch_store.tables().unwrap();
+    let last_commit_round = || epoch_store.get_randomness_last_commit_round().unwrap();
+
+    let randomness_round = RandomnessRound::new(1);
+    push_commit_output(&epoch_store, 7, Some(randomness_round));
+    assert_eq!(last_commit_round(), None);
+
+    epoch_store
+        .flush_pushed_commits_for_testing(7, 1, vec![])
+        .unwrap();
+    // The commit is persisted: its randomness round is.
+    assert_eq!(
+        tables.randomness_next_round.get(&SINGLETON_KEY).unwrap(),
+        Some(randomness_round)
+    );
+    assert_eq!(
+        tables
+            .randomness_last_commit_round
+            .get(&SINGLETON_KEY)
+            .unwrap(),
+        None
+    );
+    assert_eq!(last_commit_round(), None);
 }
 
 /// Without a deferral limit of their own, as on every chain without the

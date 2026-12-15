@@ -415,10 +415,16 @@ impl ConsensusCommitOutput {
                 &tables.randomness_last_round_timestamp,
                 [(SINGLETON_KEY, commit_timestamp)],
             )?;
-            batch.insert_batch(
-                &tables.randomness_last_commit_round,
-                [(SINGLETON_KEY, self.consensus_round)],
-            )?;
+            if epoch_store
+                .protocol_config
+                .max_deferral_rounds_for_congestion_control_for_randomness_as_option()
+                .is_some()
+            {
+                batch.insert_batch(
+                    &tables.randomness_last_commit_round,
+                    [(SINGLETON_KEY, self.consensus_round)],
+                )?;
+            }
         }
 
         batch.insert_batch(&tables.dkg_confirmations, self.dkg_confirmations)?;
