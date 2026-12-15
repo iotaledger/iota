@@ -749,6 +749,9 @@ impl AuthorityStore {
         Ok(())
     }
 
+    /// Writes `live_objects` if the sha3 digest of their object digests is
+    /// `expected_sha3_digest`. They are written in one batch, so either all of
+    /// them or none are in `perpetual_db` afterwards.
     pub fn bulk_insert_live_objects(
         perpetual_db: &AuthorityPerpetualTables,
         live_objects: impl Iterator<Item = LiveObject>,

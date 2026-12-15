@@ -12,7 +12,7 @@
       "name": "Apache-2.0",
       "url": "https://raw.githubusercontent.com/iotaledger/iota/main/LICENSE"
     },
-    "version": "1.38.1-rc"
+    "version": "1.38.2-rc"
   },
   "methods": [
     {
@@ -1288,15 +1288,15 @@
           "params": [
             {
               "name": "version",
-              "value": 42
+              "value": 43
             }
           ],
           "result": {
             "name": "Result",
             "value": {
               "minSupportedProtocolVersion": "1",
-              "maxSupportedProtocolVersion": "42",
-              "protocolVersion": "42",
+              "maxSupportedProtocolVersion": "43",
+              "protocolVersion": "43",
               "featureFlags": {
                 "accept_passkey_in_multisig": true,
                 "additional_borrow_checks": true,

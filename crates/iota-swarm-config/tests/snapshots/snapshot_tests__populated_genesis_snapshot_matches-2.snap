@@ -3,12 +3,12 @@ source: crates/iota-swarm-config/tests/snapshot_tests.rs
 expression: genesis.iota_system_object().into_genesis_version_for_tooling()
 ---
 epoch: 0
-protocol_version: 42
+protocol_version: 43
 system_state_version: 1
 iota_treasury_cap:
   inner:
     id:
-      id: "0x53d4d37f94f6836bec410771f6670e3b00bb40df0eff799111b105fb763b1e2a"
+      id: "0x82185fe15634db953381ae930843a88be11ff6811a5f59d94be9709a6961ffc7"
     total_supply:
       value: "755500000000000000"
 validators:
@@ -244,13 +244,13 @@ validators:
         next_epoch_primary_address: ~
         extra_fields:
           id:
-            id: "0xa49884d9d68d1a816f187d55ce1c79a89ca17372e2efdb9eaf460b1cd3bd38d5"
+            id: "0xf899996193bd5d0ffca00afd5423a4db6388b9939ec5a5bf49a1bd9304820361"
           size: "0"
       voting_power: 10000
-      operation_cap_id: "0x7f2f80513fa8580fae3bb198b9e6c108412a2bb70e085f5f3e9093e8df4549c6"
+      operation_cap_id: "0x9bbe81a71063f2b0b75946eed842c8b188638ce182085ef44ad0d833efe977a2"
       gas_price: 1000
       staking_pool:
-        id: "0xcd16e76b1425f4a0ea0fb9391a2a9b652c3e7c99e01bfc995cf9d149048bef04"
+        id: "0xa8440fb55a6a47d076610382d1b87a8067eb4f48fa84c1abe39b81475c39b71b"
         activation_epoch: 0
         deactivation_epoch: ~
         iota_balance: 5500000000000000
@@ -259,14 +259,14 @@ validators:
         pool_token_balance: 5500000000000000
         exchange_rates:
           id:
-            id: "0x6cb2a6edcf1a66b987bedd12886f67b07a43c5b5ae446c3225462d604696325c"
+            id: "0xc3bbf419248edf6a17a8010a7ad37b5255516511a52d1b02e0df457a1ba68f2b"
           size: "1"
         pending_stake: 0
         pending_total_iota_withdraw: 0
         pending_pool_token_withdraw: 0
         extra_fields:
           id:
-            id: "0xccab8bc5ed76453951762e0a1980f04f40a7455c9da780d3fca63c19b9962800"
+            id: "0xc07303ec5a6d2d786713347d5d46dc46373ef98b8f9ca6e57c1720074af01922"
           size: "0"
       commission_rate: 200
       next_epoch_stake: 5500000000000000
@@ -274,31 +274,31 @@ validators:
       next_epoch_commission_rate: 200
       extra_fields:
         id:
-          id: "0xc1502fd4b20dc4dd2f3b92a843f891ef43837de7b3a517d6e018e6f36187751b"
+          id: "0x786b3df46d8215b5c8ddc4ac51141713029353f0f67aea79a547447041de3c44"
         size: "0"
   pending_active_validators:
     contents:
       id:
-        id: "0xf27da8dab5237e705b521a045ab5f01f44c152d78131bc443580d9369fa8232a"
+        id: "0x30865c64cb9a952a85cfdbd219b4665740a164bd201c463e1fbaff9ed76fb2ef"
       size: "0"
   pending_removals: []
   staking_pool_mappings:
     id:
-      id: "0x9edc61401acdc8a66c8f462d54fb8182ad35d824fe253e5a3d0de13cc643a096"
+      id: "0xea83b2e5ec6274c9f42c724ffff4d74e7c14efd2c0a935781412033bcaec77a6"
     size: "1"
   inactive_validators:
     id:
-      id: "0x33f37e1ed5ad02ef5bc0ad7b8abb55098ac8a4f02f0c5e7bfb8f0439692bd76c"
+      id: "0xf7c10d97ab01d55a858eaf75b860c1ff9b5c07fc4d13eca9395dbb33668031dc"
     size: "0"
   validator_candidates:
     id:
-      id: "0x28b4a75fef032603b19d05f45b826f7f693aa9028b6386d1157e7284576ee586"
+      id: "0x3ab7adfaa6cdcf428ce0a81f81dc1b002ca625610c1eb6672a8844a2284ef44f"
     size: "0"
   at_risk_validators:
     contents: []
   extra_fields:
     id:
-      id: "0x7cec4f6d43890246cdad2dc6a7c3a8db45517ba6d18d1582186525ddba168deb"
+      id: "0x41ac115c83f20d62b0d7c6ffbec08b9d7c5154a16cde6c4461dc131d08766c93"
     size: "0"
 storage_fund:
   total_object_storage_rebates:
@@ -315,7 +315,7 @@ parameters:
   validator_low_stake_grace_period: "0"
   extra_fields:
     id:
-      id: "0x4a2c66591f045d19379113c5fb854e1374ce4cd767511d564182a29da4546a47"
+      id: "0x2d1fa4aca9868cfadc0e470c3843399911adf153f785eb224124f9118850db93"
     size: "0"
 iota_system_admin_cap:
   dummy_field: false
@@ -332,5 +332,5 @@ safe_mode_non_refundable_storage_fee: 0
 epoch_start_timestamp_ms: 10
 extra_fields:
   id:
-    id: "0x6d5a8dcd521f80782421907dc64b72755297d42d5d53efdc22b4b7a998bd1211"
+    id: "0x3c37819838ddf8bd3d33316da8a05fd36bfe81fa25e7e9bdf45038a97f772da4"
   size: "0"
