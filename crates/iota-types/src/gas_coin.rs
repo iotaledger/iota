@@ -60,16 +60,6 @@ mod checked {
 
     use super::*;
 
-    pub struct GAS {}
-    impl GAS {
-        pub fn is_gas_type(other: &TypeTag) -> bool {
-            match other {
-                TypeTag::Struct(s) => s.is_gas(),
-                _ => false,
-            }
-        }
-    }
-
     /// Rust version of the Move iota::coin::Coin<Iota::iota::IOTA> type
     #[derive(Clone, Debug, Serialize, Deserialize)]
     pub struct GasCoin(pub Coin);
@@ -81,12 +71,6 @@ mod checked {
 
         pub fn value(&self) -> u64 {
             self.0.value()
-        }
-
-        /// Return `true` if `s` is the type of a gas balance (i.e.,
-        /// 0x2::balance::Balance<0x2::iota::IOTA>)
-        pub fn is_gas_balance(s: &StructTag) -> bool {
-            s.is_balance() && GAS::is_gas_type(&s.type_params()[0])
         }
 
         pub fn id(&self) -> &ObjectId {
