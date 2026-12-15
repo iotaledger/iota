@@ -86,7 +86,7 @@ retries = 4
 priority = -100
 filter = '''
 (package(iota) and (test(test_faucet_batch) or test(test_faucet_batch_concurrent_requests)))
-or (package(iota-e2e-tests) and (test(test_reconfig_with_committee_change_stress_determinism) or test(test_full_node_sync_flood_determinism) or test(test_passive_reconfig_determinism) or test(test_hash_collections) or test(test_net_determinism) or test(test_apy)))
+or (package(iota-e2e-tests) and (test(test_passive_reconfig_determinism) or test(test_hash_collections) or test(test_net_determinism) or test(test_apy)))
 '''
 
 [[profile.default.overrides]]
@@ -116,7 +116,7 @@ threads-required = 1
 filter = '''
 (package(iota-network) and test(test_byzantine_peer_handling))
 or (package(iota) and (test(test_faucet_batch) or test(test_faucet_batch_concurrent_requests)))
-or (package(iota-e2e-tests) and (test(test_reconfig_with_committee_change_stress_determinism) or test(test_full_node_sync_flood_determinism) or test(test_passive_reconfig_determinism) or test(test_hash_collections) or test(test_net_determinism) or test(test_apy)))
+or (package(iota-e2e-tests) and (test(test_passive_reconfig_determinism) or test(test_hash_collections) or test(test_net_determinism) or test(test_apy)))
 '''
 
 # The merge-queue simulator run: same settings as `ci`, but the tests above
