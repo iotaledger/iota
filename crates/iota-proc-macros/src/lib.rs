@@ -48,7 +48,10 @@ pub fn iota_test(args: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// On this premise, this macro can be used in order to pass any
 /// simulator-specific arguments (e.g. a custom `config`), which are not
-/// understood by tokio.
+/// understood by tokio. A `config` expression must be a single `SimConfig`.
+///
+/// Under the simulator, the test panics if another simulation already ran in
+/// the same process, so run each test in its own process (as nextest does).
 ///
 /// If the simulator config var is disabled, tests will run via
 /// `#[tokio::test]`, unless disabled by setting the environment variable
@@ -66,6 +69,7 @@ pub fn sim_test(args: TokenStream, item: TokenStream) -> TokenStream {
         .map_or(quote! {}, |_| quote! { #[ignore] });
 
     let result = if cfg!(msim) {
+        let args = args.map(require_single_sim_config);
         let sig = &input.sig;
         let return_type = &sig.output;
         let body = &input.block;
@@ -73,6 +77,7 @@ pub fn sim_test(args: TokenStream, item: TokenStream) -> TokenStream {
             #[::iota_simulator::sim_test(crate = "iota_simulator", #(#args),*)]
             #ignore
             #sig {
+                ::iota_simulator::start_only_simulation_in_process();
                 ::iota_simulator::telemetry_subscribers::init_for_testing();
 
                 async fn body_fn() #return_type { #body }
@@ -128,6 +133,31 @@ pub fn sim_test(args: TokenStream, item: TokenStream) -> TokenStream {
     };
 
     result.into()
+}
+
+/// Makes a `config = "..."` argument of `sim_test` compile only when its
+/// expression is a single `SimConfig`. With several configs the simulator
+/// would run the test once per config in the same process.
+fn require_single_sim_config(arg: syn::Meta) -> syn::Meta {
+    match arg {
+        syn::Meta::NameValue(mut name_value) if name_value.path.is_ident("config") => {
+            if let Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(config),
+                ..
+            }) = &mut name_value.value
+            {
+                *config = syn::LitStr::new(
+                    &format!(
+                        "{{ let config: ::iota_simulator::SimConfig = {}; config }}",
+                        config.value()
+                    ),
+                    config.span(),
+                );
+            }
+            syn::Meta::NameValue(name_value)
+        }
+        other => other,
+    }
 }
 
 #[proc_macro]

@@ -148,7 +148,7 @@ Also, the world will not end if you break this rule. You just might see confusin
 
 `#[sim_test]` currently accepts one argument:
 
-- `config = "config_expr"` - This argument accepts a string which will be evaluated as an expression that returns the configuration for the test. Generally, you should make this a function call, and then define the function to return the config. The function must return a type that can implements `Into<TestConfig>` - the most common choice is `SimConfig`, but `Vec<SimConfig>` and `Vec<(usize /* repeat count */, SimConfig)>` are also supported by default. See https://github.com/iotaledger/iota-sim/blob/main/msim/src/sim/config.rs for the `TestConfig` implementation.
+- `config = "config_expr"` - This argument accepts a string which will be evaluated as an expression that returns the configuration for the test. Generally, you should make this a function call, and then define the function to return the config. The expression must return a single `SimConfig`. Several configs would run the test more than once in the same process, so `#[sim_test]` does not compile with them. To run a test under several network configurations, write one test per configuration.
 
 The former `check_determinism` argument has no effect anymore. Determinism is checked by running a test twice in separate processes and comparing the output (see `scripts/simtest/check-determinism.sh`).
 
@@ -163,22 +163,6 @@ To configure a test, you write:
       }
 
       #[sim_test(config = "my_config()")]
-      async fn test_case() {
-         ...
-      }
-
-A vector a SimConfigs can also be returned, in order to run the same test under multiple configurations.
-For instance, you might do:
-
-     fn test_scenarios -> Vec<SimConfig> {
-        vec![
-          fast_network_config(), // low latency
-          slow_network_config(), // high latency
-          lossy_network_config(), // packet loss
-        ]
-     }
-
-      #[sim_test(config = "test_scenarios()")]
       async fn test_case() {
          ...
       }

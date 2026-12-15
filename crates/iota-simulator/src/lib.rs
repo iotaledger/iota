@@ -131,6 +131,25 @@ impl Drop for NodeLeakDetector {
     }
 }
 
+/// Marks the start of a simulation in this process.
+///
+/// # Panics
+///
+/// Panics if a simulation already started in this process. Simulator test
+/// state, such as fail points and the node count, is process-wide, so each
+/// process must run at most one simulation.
+#[cfg(msim)]
+pub fn start_only_simulation_in_process() {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    assert!(
+        !STARTED.swap(true, Ordering::SeqCst),
+        "each process must run at most one simulation, because simulator test state is \
+         process-wide: run one test per process (nextest does this; when running a test \
+         binary directly, pass `--exact` and a single test name) and give `sim_test` a \
+         single `SimConfig`"
+    );
+}
+
 #[cfg(not(msim))]
 #[macro_export]
 macro_rules! return_if_killed {
