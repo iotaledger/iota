@@ -115,11 +115,16 @@ pub struct CheckpointTimeoutConfig {
 static SCHEDULING_TIMEOUT: std::sync::OnceLock<CheckpointTimeoutConfig> =
     std::sync::OnceLock::new();
 
+/// Sets the checkpoint timeout config for this process.
+///
+/// # Panics
+///
+/// Panics if the config was already set or read in this process.
 #[cfg(msim)]
 pub fn init_checkpoint_timeout_config(config: CheckpointTimeoutConfig) {
     SCHEDULING_TIMEOUT
         .set(config)
-        .expect("SchedulingTimeoutConfig already set");
+        .expect("the checkpoint timeout config is set at most once, before it is first read");
 }
 
 fn get_scheduling_timeout() -> CheckpointTimeoutConfig {
