@@ -258,7 +258,15 @@ pub(crate) fn dynamic_field_rendered_field_weight(
 
 #[cfg(test)]
 mod tests {
-    use iota_grpc_types::field::{FieldMaskTree, FieldMaskUtil};
+    use iota_grpc_types::{
+        field::{
+            FieldMaskTree, FieldMaskUtil, MessageField, MessageFields, SERVER_RENDERED_FIELD_NAMES,
+        },
+        v1::{
+            dynamic_field::DynamicField, object::Object,
+            state_service::ListSmartAccountsByKeyResponse, transaction::ExecutedTransaction,
+        },
+    };
     use prost_types::FieldMask;
 
     use super::{
@@ -488,5 +496,71 @@ mod tests {
             FieldMaskTree::from_field_mask_with_exceptions(&mask, SERVER_RENDERED_FIELD_NAMES);
         assert!(mask_names_field(&tree, "json"));
         assert!(tree.contains("reference"));
+    }
+
+    /// Every path under `fields` that ends in a field that the server renders
+    /// only when the mask names it.
+    fn server_rendered_paths(fields: &[&MessageField]) -> Vec<String> {
+        fn walk(fields: &[&MessageField], prefix: &str, out: &mut Vec<String>) {
+            for field in fields {
+                let path = if prefix.is_empty() {
+                    field.name.to_string()
+                } else {
+                    format!("{prefix}.{}", field.name)
+                };
+                if SERVER_RENDERED_FIELD_NAMES.contains(&field.name) {
+                    out.push(path);
+                } else if let Some(children) = field.message_fields {
+                    walk(children, &path, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(fields, "", &mut out);
+        out
+    }
+
+    #[test]
+    fn every_server_rendered_field_of_a_charged_read_has_a_weight() {
+        type Weight = fn(Option<&FieldMask>) -> usize;
+        // The message that each read fills, with the weight function that its
+        // read mask goes to.
+        let reads: [(&str, &[&MessageField], Weight); 4] = [
+            ("GetObjects", Object::FIELDS, object_rendered_field_weight),
+            (
+                "GetTransactions",
+                ExecutedTransaction::FIELDS,
+                transaction_rendered_field_weight,
+            ),
+            (
+                "ListDynamicFields",
+                DynamicField::FIELDS,
+                dynamic_field_rendered_field_weight,
+            ),
+            (
+                "ListSmartAccountsByKey",
+                Object::FIELDS,
+                object_rendered_field_weight,
+            ),
+        ];
+        for (read, fields, weight) in reads {
+            let paths = server_rendered_paths(fields);
+            assert!(!paths.is_empty(), "{read}: the walk found no path");
+            for path in paths {
+                assert!(
+                    weight(Some(&FieldMask::from_paths([path.as_str()]))) > 0,
+                    "{read}: the server renders {path}, and the weight does not count it"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn list_smart_accounts_by_key_renders_the_fields_of_an_object_and_no_others() {
+        let from_response = server_rendered_paths(ListSmartAccountsByKeyResponse::FIELDS)
+            .into_iter()
+            .map(|path| path.strip_prefix("smart_accounts.").unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(from_response, server_rendered_paths(Object::FIELDS));
     }
 }
