@@ -561,7 +561,7 @@ pub struct AdvanceEpochParams {
 
 #[cfg(msim)]
 pub mod advance_epoch_result_injection {
-    use std::cell::RefCell;
+    use parking_lot::Mutex;
 
     use crate::{
         committee::EpochId,
@@ -569,15 +569,13 @@ pub mod advance_epoch_result_injection {
         execution::ResultWithTimings,
     };
 
-    thread_local! {
-        /// Override the result of advance_epoch in the range [start, end).
-        static OVERRIDE: RefCell<Option<(EpochId, EpochId)>>  = const { RefCell::new(None) };
-    }
+    /// Override the result of advance_epoch in the range [start, end).
+    static OVERRIDE: Mutex<Option<(EpochId, EpochId)>> = Mutex::new(None);
 
     /// Override the result of advance_epoch transaction if new epoch is in the
     /// provided range [start, end).
     pub fn set_override(value: Option<(EpochId, EpochId)>) {
-        OVERRIDE.with(|o| *o.borrow_mut() = value);
+        *OVERRIDE.lock() = value;
     }
 
     /// This function is used to modify the result of advance_epoch transaction
@@ -587,7 +585,7 @@ pub mod advance_epoch_result_injection {
         result: ResultWithTimings<(), ExecutionError>,
         current_epoch: EpochId,
     ) -> ResultWithTimings<(), ExecutionError> {
-        if let Some((start, end)) = OVERRIDE.with(|o| *o.borrow()) {
+        if let Some((start, end)) = *OVERRIDE.lock() {
             if current_epoch >= start && current_epoch < end {
                 return Err((
                     ExecutionError::new(ExecutionErrorKind::FunctionNotFound, None),

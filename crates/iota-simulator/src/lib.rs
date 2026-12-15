@@ -104,20 +104,18 @@ pub mod configs {
     }
 }
 
-thread_local! {
-    static NODE_COUNT: AtomicUsize = const { AtomicUsize::new(0) };
-}
+static NODE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 pub struct NodeLeakDetector(());
 
 impl NodeLeakDetector {
     pub fn new() -> Self {
-        NODE_COUNT.with(|c| c.fetch_add(1, Ordering::SeqCst));
+        NODE_COUNT.fetch_add(1, Ordering::SeqCst);
         Self(())
     }
 
     pub fn get_current_node_count() -> usize {
-        NODE_COUNT.with(|c| c.load(Ordering::SeqCst))
+        NODE_COUNT.load(Ordering::SeqCst)
     }
 }
 
@@ -129,7 +127,41 @@ impl Default for NodeLeakDetector {
 
 impl Drop for NodeLeakDetector {
     fn drop(&mut self) {
-        NODE_COUNT.with(|c| c.fetch_sub(1, Ordering::SeqCst));
+        NODE_COUNT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Marks the start of a simulation in this process.
+///
+/// # Panics
+///
+/// Panics if a simulation already started in this process. Simulator test
+/// state, such as fail points and the node count, is process-wide, so each
+/// process must run at most one simulation.
+#[cfg(msim)]
+pub fn start_only_simulation_in_process() {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        let message = "each process must run at most one simulation, because simulator test \
+                       state is process-wide: run one test per process (nextest does this; \
+                       when running a test binary directly, pass `--exact` and a single test \
+                       name) and give `sim_test` a single `SimConfig`";
+        // A simulation that failed earlier in this process can leave it without a
+        // panic hook, and then the panic message is not printed.
+        eprintln!("{message}");
+        panic!("{message}");
+    }
+}
+
+#[cfg(all(test, msim))]
+mod tests {
+    // The only test in this crate that calls `start_only_simulation_in_process`,
+    // whose state is process-wide.
+    #[test]
+    #[should_panic(expected = "each process must run at most one simulation")]
+    fn second_simulation_in_process_panics() {
+        super::start_only_simulation_in_process();
+        super::start_only_simulation_in_process();
     }
 }
 
@@ -146,7 +178,11 @@ pub fn current_simnode_id() -> msim::task::NodeId {
 
 #[cfg(msim)]
 pub mod random {
-    use std::{cell::RefCell, collections::HashSet, hash::Hash};
+    use std::{
+        collections::HashSet,
+        hash::Hash,
+        sync::{Mutex, OnceLock, PoisonError},
+    };
 
     use ::rand::{RngExt, SeedableRng, rng, rngs::SmallRng};
     use serde::Serialize;
@@ -154,46 +190,41 @@ pub mod random {
     use super::*;
 
     /// Given a value, produce a random probability using the value as a seed,
-    /// with an additional seed that is constant only for the current test
-    /// thread.
+    /// with an additional seed that is constant for the whole test process.
     pub fn deterministic_probability<T: Hash>(value: T, chance: f32) -> bool {
-        thread_local! {
-            // a random seed that is shared by the whole test process, so that equal `value`
-            // inputs produce different outputs when the test seed changes
-            static SEED: u64 = rng().random();
-        }
+        // a random seed that is shared by the whole test process, so that equal `value`
+        // inputs produce different outputs when the test seed changes
+        static SEED: OnceLock<u64> = OnceLock::new();
+        let seed = *SEED.get_or_init(|| rng().random());
 
-        chance
-            > SEED.with(|seed| {
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                seed.hash(&mut hasher);
-                value.hash(&mut hasher);
-                let mut rng = SmallRng::seed_from_u64(hasher.finish());
-                rng.random_range(0.0..1.0)
-            })
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        seed.hash(&mut hasher);
+        value.hash(&mut hasher);
+        let mut rng = SmallRng::seed_from_u64(hasher.finish());
+        chance > rng.random_range(0.0..1.0)
     }
 
     /// Like deterministic_probability, but only returns true once for each
     /// unique value. May eventually consume all memory if there are a large
     /// number of unique, failing values.
     pub fn deterministic_probability_once<T: Hash + Serialize>(value: T, chance: f32) -> bool {
-        thread_local! {
-            static FAILING_VALUES: RefCell<HashSet<(msim::task::NodeId, Vec<u8>)>> = RefCell::new(HashSet::new());
-        }
+        type FailingValues = HashSet<(msim::task::NodeId, Vec<u8>)>;
+        static FAILING_VALUES: Mutex<Option<FailingValues>> = Mutex::new(None);
 
         let bytes = bcs::to_bytes(&value).unwrap();
         let key = (current_simnode_id(), bytes);
 
-        FAILING_VALUES.with(|failing_values| {
-            let mut failing_values = failing_values.borrow_mut();
-            if failing_values.contains(&key) {
-                false
-            } else if deterministic_probability(value, chance) {
-                failing_values.insert(key);
-                true
-            } else {
-                false
-            }
-        })
+        let mut guard = FAILING_VALUES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let failing_values = guard.get_or_insert_with(HashSet::new);
+        if failing_values.contains(&key) {
+            false
+        } else if deterministic_probability(value, chance) {
+            failing_values.insert(key);
+            true
+        } else {
+            false
+        }
     }
 }

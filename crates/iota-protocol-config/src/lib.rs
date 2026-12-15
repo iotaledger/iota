@@ -2,10 +2,16 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(not(msim))]
+use std::cell::RefCell;
+#[cfg(msim)]
+use std::sync::{Mutex, PoisonError};
 use std::{
-    cell::RefCell,
     cmp::min,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use clap::*;
@@ -2760,14 +2766,7 @@ impl ProtocolConfig {
     }
 }
 
-#[cfg(not(msim))]
 static POISON_VERSION_METHODS: AtomicBool = const { AtomicBool::new(false) };
-
-// Use a thread local in sim tests for test isolation.
-#[cfg(msim)]
-thread_local! {
-    static POISON_VERSION_METHODS: AtomicBool = const { AtomicBool::new(false) };
-}
 
 // Instantiations for each protocol version.
 impl ProtocolConfig {
@@ -2791,16 +2790,12 @@ impl ProtocolConfig {
         let mut ret = Self::get_for_version_impl(version, chain);
         ret.version = version;
 
-        ret = CONFIG_OVERRIDE.with(|ovr| {
-            if let Some(override_fn) = &*ovr.borrow() {
-                warn!(
-                    "overriding ProtocolConfig settings with custom settings (you should not see this log outside of tests)"
-                );
-                override_fn(version, ret)
-            } else {
-                ret
-            }
-        });
+        if let Some(override_fn) = with_config_override(|ovr| ovr.clone()) {
+            warn!(
+                "overriding ProtocolConfig settings with custom settings (you should not see this log outside of tests)"
+            );
+            ret = override_fn(version, ret);
+        }
 
         if std::env::var("IOTA_PROTOCOL_CONFIG_OVERRIDE_ENABLE").is_ok() {
             warn!(
@@ -2976,24 +2971,12 @@ impl ProtocolConfig {
         }
     }
 
-    #[cfg(not(msim))]
     pub fn poison_get_for_min_version() {
         POISON_VERSION_METHODS.store(true, Ordering::Relaxed);
     }
 
-    #[cfg(not(msim))]
     fn load_poison_get_for_min_version() -> bool {
         POISON_VERSION_METHODS.load(Ordering::Relaxed)
-    }
-
-    #[cfg(msim)]
-    pub fn poison_get_for_min_version() {
-        POISON_VERSION_METHODS.with(|p| p.store(true, Ordering::Relaxed));
-    }
-
-    #[cfg(msim)]
-    fn load_poison_get_for_min_version() -> bool {
-        POISON_VERSION_METHODS.with(|p| p.load(Ordering::Relaxed))
     }
 
     pub fn convert_type_argument_error(&self) -> bool {
@@ -4705,12 +4688,11 @@ impl ProtocolConfig {
     pub fn apply_overrides_for_testing(
         override_fn: impl Fn(ProtocolVersion, Self) -> Self + Send + Sync + 'static,
     ) -> OverrideGuard {
-        CONFIG_OVERRIDE.with(|ovr| {
-            let mut cur = ovr.borrow_mut();
-            assert!(cur.is_none(), "config override already present");
-            *cur = Some(Box::new(override_fn));
-            OverrideGuard
-        })
+        with_config_override(|ovr| {
+            assert!(ovr.is_none(), "config override already present");
+            *ovr = Some(Arc::new(override_fn));
+        });
+        OverrideGuard
     }
 }
 
@@ -5064,8 +5046,30 @@ impl ProtocolConfig {
 
 type OverrideFn = dyn Fn(ProtocolVersion, ProtocolConfig) -> ProtocolConfig + Send + Sync;
 
+// Simulator tests run code on more than one thread, so the override is
+// process-wide there. Elsewhere it is per thread, so that tests running in
+// parallel threads of one process do not see each other's override.
+#[cfg(msim)]
+static CONFIG_OVERRIDE: Mutex<Option<Arc<OverrideFn>>> = Mutex::new(None);
+
+#[cfg(not(msim))]
 thread_local! {
-    static CONFIG_OVERRIDE: RefCell<Option<Box<OverrideFn>>> = const { RefCell::new(None) };
+    static CONFIG_OVERRIDE: RefCell<Option<Arc<OverrideFn>>> = const { RefCell::new(None) };
+}
+
+fn with_config_override<R>(func: impl FnOnce(&mut Option<Arc<OverrideFn>>) -> R) -> R {
+    #[cfg(msim)]
+    {
+        func(
+            &mut CONFIG_OVERRIDE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+    #[cfg(not(msim))]
+    {
+        CONFIG_OVERRIDE.with_borrow_mut(func)
+    }
 }
 
 #[must_use]
@@ -5074,9 +5078,7 @@ pub struct OverrideGuard;
 impl Drop for OverrideGuard {
     fn drop(&mut self) {
         info!("restoring override fn");
-        CONFIG_OVERRIDE.with(|ovr| {
-            *ovr.borrow_mut() = None;
-        });
+        with_config_override(|ovr| *ovr = None);
     }
 }
 

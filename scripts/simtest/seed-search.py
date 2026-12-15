@@ -9,6 +9,8 @@ import sys
 import os
 import random
 import argparse
+import glob
+import shlex
 import threading
 
 print_lock = threading.Lock()
@@ -23,7 +25,7 @@ def safe_print(*args, **kwargs):
 parser = argparse.ArgumentParser(description='Run the simulator with different seeds')
 parser.add_argument('testname', type=str, help='Name of test to run')
 parser.add_argument('--test', type=str, help='Name of the test binary run', required=True)
-parser.add_argument('--exact', action='store_true', help='Use exact matching for test name', default=False)
+parser.add_argument('--exact', action='store_true', help='Require the test name to match a full test name', default=False)
 parser.add_argument('--num-seeds', type=int, help='Number of seeds to run', default=200)
 parser.add_argument(
     '--seed-start',
@@ -86,27 +88,48 @@ if __name__ == "__main__":
         os.chdir(repo_root)
         subprocess.run(["cargo", "simtest", "build", "--test", args.test], check=True)
 
-    # if binary contains no slashes, search for it in <repo_root>/target/simulator/deps/
+    # if binary contains no slashes, search for it under <repo_root>/target/simulator/: in deps/,
+    # or with the newer cargo build directory layout in build/<package>/<hash>/out/
     # otherwise, use the pathname as is
+    binary = args.test
     if "/" not in args.test:
-        binary = os.path.join(repo_root, "target/simulator/deps", args.test)
         # binary is a prefix of some test file, find the most recent one that matches the prefix
-        if not os.path.isfile(binary):
-            path = os.path.join(repo_root, "target/simulator/deps", args.test + "*")
-            binary = subprocess.getstatusoutput(f"ls -ltr {path} | tail -n 1")[1].split()[-1]
+        candidates = [
+            path
+            for pattern in ("target/simulator/deps", "target/simulator/build/*/*/out")
+            for path in glob.glob(os.path.join(repo_root, pattern, args.test + "*"))
+            if not path.endswith(".d") and os.access(path, os.X_OK)
+        ]
+        if candidates:
+            binary = max(candidates, key=os.path.getmtime)
             safe_print(f"Found binary: {binary}")
 
     # check that binary is an executable file
     if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
         safe_print(f"Error: {args.test} is not an executable file")
-        safe_print(f"run: `$ ls -ltr target/simulator/deps/ | tail` to find recent test binaries");
+        safe_print(f"run: `$ ls -ltr target/simulator/deps/ | tail` (or look under target/simulator/build/) to find recent test binaries");
         sys.exit(1)
+
+    # each process must run a single simulation, so resolve the name to exactly one test
+    listed = subprocess.run([binary, "--list", "--format", "terse"], check=True, capture_output=True, text=True).stdout
+    tests = [line[: -len(": test")] for line in listed.splitlines() if line.endswith(": test")]
+    if args.testname in tests:
+        testname = args.testname
+    else:
+        matches = [] if args.exact else [test for test in tests if args.testname in test]
+        if len(matches) != 1:
+            safe_print(f"Error: '{args.testname}' must match exactly one test in {binary}, found {len(matches)}")
+            for test in matches:
+                safe_print(f"  {test}")
+            sys.exit(1)
+        testname = matches[0]
+    safe_print(f"Running test: {testname}")
 
     commands = []
 
     for i in range(1, args.num_seeds + 1):
         next_seed = args.seed_start + i
-        commands.append(("%s %s %s" % (binary, '--exact' if args.exact else '', args.testname), {
+        commands.append(("%s --exact %s" % (binary, shlex.quote(testname)), {
           "MSIM_TEST_SEED": "%d" % next_seed,
           "RUST_LOG": "off",
         }))

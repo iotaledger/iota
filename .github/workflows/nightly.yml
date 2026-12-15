@@ -11,7 +11,7 @@ on:
         required: true
         default: develop
       test_num:
-        description: "MSIM_TEST_NUM (test iterations)"
+        description: "Number of seeds to run each simtest with"
         type: string
         required: false
         default: "2"
@@ -125,10 +125,10 @@ jobs:
         with:
           ref: ${{ env.IOTA_REF }}
 
-      - name: Get latest simtest script from commit that triggered this workflow
+      - name: Get latest simtest scripts from commit that triggered this workflow
         run: |
           git fetch origin ${{ github.sha }}
-          git checkout ${{ github.sha }} -- scripts/simtest/simtest-run.sh
+          git checkout ${{ github.sha }} -- scripts/simtest/simtest-run.sh scripts/simtest/check-determinism.sh
 
       - name: Run simtest
         run: scripts/simtest/simtest-run.sh
