@@ -374,7 +374,8 @@ pub struct AuthorityMetrics {
     /// How long submissions waited for a free attestation dry run, near zero
     /// when one was free. Rejected submissions are not recorded.
     pub(crate) attestation_permit_wait: Histogram,
-    /// Number of attestation dry runs started since the node started.
+    /// Number of attestation dry runs that took the soft locks of their
+    /// transaction, since the node started.
     pub(crate) attestation_dry_runs_total: IntCounter,
 
     /// Checkpoint-inclusion waits that timed out before the RPC indexes
@@ -874,7 +875,7 @@ impl AuthorityMetrics {
                 .unwrap(),
             attestation_dry_runs_total: register_int_counter_with_registry!(
                 "attestation_dry_runs_total",
-                "Number of attestation dry runs started",
+                "Number of attestation dry runs that took the soft locks of their transaction",
                 registry,
             )
                 .unwrap(),
@@ -1687,7 +1688,11 @@ impl AuthorityState {
             &mut None,
         );
         result.map_err(|error| {
-            self.authentication_failure(tx, epoch_store.epoch(), move_authentication_failure(error))
+            self.authentication_failure(
+                tx,
+                epoch_store.epoch(),
+                move_authentication_failure(&error),
+            )
         })
     }
 
@@ -8336,7 +8341,7 @@ impl From<MoveAccountCheckError> for IotaError {
 /// Move authentication failed with `error`, unless
 /// [`AuthorityState::authentication_failure`] gives its transaction
 /// dependency's error instead.
-fn move_authentication_failure(error: ExecutionError) -> IotaError {
+fn move_authentication_failure(error: &ExecutionError) -> IotaError {
     IotaError::MoveAuthenticatorExecutionFailure {
         error: error.to_string(),
     }
