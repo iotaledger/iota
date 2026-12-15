@@ -14066,6 +14066,35 @@ fn failed_claim_frees_its_address(config: &ProtocolConfig) -> bool {
     config.allow_claim_account_after_failed_claim()
 }
 
+/// Sets an execution worker limit that the claim tests do not reach, so that
+/// a failed claim frees its address.
+fn set_execution_worker_limit_out_of_reach(config: &mut ProtocolConfig) {
+    config.set_max_concurrent_execution_workers_for_testing(24);
+    config.set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
+}
+
+/// [`set_execution_worker_limit_out_of_reach`] as a protocol config override.
+fn execution_worker_limit_out_of_reach() -> OverrideGuard {
+    ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        set_execution_worker_limit_out_of_reach(&mut config);
+        config
+    })
+}
+
+/// The setup of a claim test that runs with and without the execution worker
+/// limit: its expected errors and decisions depend on whether a failed claim
+/// frees its address.
+async fn setup_claim_test(
+    genesis_objects: Vec<Object>,
+    execution_worker_limit: bool,
+) -> HandlerObjectStateSetup {
+    setup_handler_object_state_with_config_guard(
+        genesis_objects,
+        execution_worker_limit.then(execution_worker_limit_out_of_reach),
+    )
+    .await
+}
+
 /// The decision saved for a transaction dropped for the claim of an address
 /// it needs, while that claim is pending.
 fn dropped_for_a_pending_claim(config: &ProtocolConfig) -> PostConsensusDecision {
@@ -14104,6 +14133,24 @@ fn second_claim_behind(
     }
 }
 
+/// The error a plain signature of `address` is dropped with while `holder`,
+/// the claim that holds the address, is pending.
+fn plain_signature_behind(
+    config: &ProtocolConfig,
+    address: Address,
+    holder: &TransactionDigest,
+) -> IotaError {
+    if failed_claim_frees_its_address(config) {
+        UserInputError::AccountClaimPending {
+            address,
+            pending_transaction: *holder,
+        }
+        .into()
+    } else {
+        plain_signature_for(address)
+    }
+}
+
 impl HandlerObjectStateSetup {
     /// [`failed_claim_frees_its_address`] under this setup's protocol config.
     fn failed_claim_frees_its_address(&self) -> bool {
@@ -14123,6 +14170,11 @@ impl HandlerObjectStateSetup {
     /// [`second_claim_behind`] under this setup's protocol config.
     fn second_claim_behind(&self, address: Address, holder: &VerifiedTransaction) -> IotaError {
         second_claim_behind(self.epoch_store.protocol_config(), address, holder.digest())
+    }
+
+    /// [`plain_signature_behind`] under this setup's protocol config.
+    fn plain_signature_behind(&self, address: Address, holder: &TransactionDigest) -> IotaError {
+        plain_signature_behind(self.epoch_store.protocol_config(), address, holder)
     }
 
     /// What the waiters of a transaction dropped as a copy with `error` for a
@@ -14438,7 +14490,9 @@ fn plain_signature_for(address: Address) -> IotaError {
 
 /// A setup where `sender` owns an object and two gas coins: one for its
 /// claim, one for a plain-signed transfer of the object.
-async fn setup_claim_and_transfer() -> (
+async fn setup_claim_and_transfer(
+    execution_worker_limit: bool,
+) -> (
     HandlerObjectStateSetup,
     Address,
     AccountPrivateKey,
@@ -14446,11 +14500,11 @@ async fn setup_claim_and_transfer() -> (
 ) {
     let (sender, key): (Address, AccountPrivateKey) = get_key_pair();
     let ids = [ObjectId::random(), ObjectId::random(), ObjectId::random()];
-    let s = setup_handler_object_state(
+    let s = setup_claim_test(
         ids.iter()
             .map(|id| Object::with_id_owner_for_testing(*id, sender))
             .collect(),
-        true,
+        execution_worker_limit,
     )
     .await;
     (s, sender, key, ids)
@@ -14496,17 +14550,20 @@ async fn plain_signature_rule_outlives_the_claim_flag() {
 /// claim cannot carry a Move authenticator, so no other copy of it can be
 /// kept, and the claimant is told. Where a failed claim frees its address,
 /// the drop is not final while the sponsor's claim is pending.
+#[rstest::rstest]
 #[tokio::test]
-async fn claim_with_an_explicit_sponsor_is_dropped_for_good() {
+async fn claim_with_an_explicit_sponsor_is_dropped_for_good(
+    #[values(false, true)] execution_worker_limit: bool,
+) {
     let (sponsor, sponsor_key): (Address, AccountPrivateKey) = get_key_pair();
     let (sender, sender_key): (Address, AccountPrivateKey) = get_key_pair();
     let [sponsor_claim_gas, gas] = [ObjectId::random(), ObjectId::random()];
-    let s = setup_handler_object_state(
+    let s = setup_claim_test(
         vec![
             Object::with_id_owner_for_testing(sponsor_claim_gas, sponsor),
             Object::with_id_owner_for_testing(gas, sponsor),
         ],
-        true,
+        execution_worker_limit,
     )
     .await;
     let sponsor_claim = s.build_claim(sponsor, &sponsor_key, &sponsor_claim_gas);
@@ -14542,7 +14599,10 @@ async fn claim_with_an_explicit_sponsor_is_dropped_for_good() {
     assert_eq!(result.kept, vec![*sponsor_claim.digest()]);
     assert_eq!(
         result.dropped,
-        vec![(*sponsored.digest(), plain_signature_for(sponsor))]
+        vec![(
+            *sponsored.digest(),
+            s.plain_signature_behind(sponsor, sponsor_claim.digest())
+        )]
     );
     let saved = s
         .epoch_store
@@ -14602,6 +14662,14 @@ fn without_execution_worker_limit() -> OverrideGuard {
 /// Sets an execution worker limit and no deferral allowance, under which
 /// congestion control cancels one of two claims kept at one commit.
 fn one_execution_worker_without_deferral() -> OverrideGuard {
+    one_execution_worker_without_deferral_and_max_failed_claims(None)
+}
+
+/// As [`one_execution_worker_without_deferral`], where an address can have at
+/// most `max_failed_claims` failed claims in the epoch when it is given.
+fn one_execution_worker_without_deferral_and_max_failed_claims(
+    max_failed_claims: Option<u64>,
+) -> OverrideGuard {
     ProtocolConfig::apply_overrides_for_testing(move |_, mut config| {
         config.set_per_object_congestion_control_mode_for_testing(
             iota_protocol_config::PerObjectCongestionControlMode::TotalTxCount,
@@ -14611,6 +14679,9 @@ fn one_execution_worker_without_deferral() -> OverrideGuard {
         config.set_max_concurrent_execution_workers_for_testing(1);
         config.set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
         config.set_max_deferral_rounds_for_congestion_control_for_testing(0);
+        if let Some(max_failed_claims) = max_failed_claims {
+            config.set_claim_account_max_failed_claims_per_address_for_testing(max_failed_claims);
+        }
         config
     })
 }
@@ -14661,7 +14732,15 @@ struct CancelledClaim {
 /// Builds a [`CancelledClaim`] where each address has `spare_gas_coins`
 /// unused gas coins.
 async fn cancel_one_of_two_claims(spare_gas_coins: usize) -> CancelledClaim {
-    let guard = one_execution_worker_without_deferral();
+    cancel_one_of_two_claims_under(one_execution_worker_without_deferral(), spare_gas_coins).await
+}
+
+/// [`cancel_one_of_two_claims`] under the protocol config overrides of
+/// `guard`, which must set one execution worker and no deferral allowance.
+async fn cancel_one_of_two_claims_under(
+    guard: OverrideGuard,
+    spare_gas_coins: usize,
+) -> CancelledClaim {
     let mut accounts: Vec<(Address, AccountPrivateKey, Vec<ObjectId>)> = (0..2)
         .map(|_| {
             let (address, key): (Address, AccountPrivateKey) = get_key_pair();
@@ -14773,7 +14852,7 @@ async fn address_of_a_cancelled_claim_can_be_claimed_again() {
         result.dropped,
         vec![
             (*second.digest(), claim_pending(c.address, &c.cancelled)),
-            (*transfer.digest(), plain_signature_for(c.address)),
+            (*transfer.digest(), claim_pending(c.address, &c.cancelled)),
             (
                 *claim_of_claimed.digest(),
                 UserInputError::AccountClaimPending {
@@ -14825,7 +14904,7 @@ async fn address_of_a_cancelled_claim_can_be_claimed_again() {
         result.dropped,
         vec![
             (*third.digest(), claim_pending(c.address, &second)),
-            (*transfer.digest(), plain_signature_for(c.address)),
+            (*transfer.digest(), claim_pending(c.address, &second)),
         ]
     );
     // The horizon of commit `2 * k + 1` is the second claim's commit.
@@ -14858,10 +14937,31 @@ async fn address_is_claimed_again_after_two_cancelled_claims() {
     let c = cancel_one_of_two_claims(4).await;
     let s = &c.s;
     let k = s.horizon_distance();
+    let second = cancel_second_claim(&c).await;
 
-    // The horizon of commit `k + 1` is commit 1, where the first claim was
-    // cancelled. The transfer comes first and takes the one execution worker,
-    // so congestion control cancels the second claim.
+    // The horizon of commit `2 * k + 1` is commit `k + 1`, where the second
+    // claim was cancelled.
+    let third = s.build_claim(c.address, &c.key, &c.gas[3]);
+    let scheduled = s
+        .process_at_promptly(2 * k + 1, std::slice::from_ref(&third))
+        .await;
+    assert_eq!(scheduled, vec![*third.digest()]);
+    assert_eq!(
+        s.epoch_store.get_quarantined_owned_object_lock(
+            &post_consensus_validation::claim_lock_reference_after(c.address, second.digest())
+        ),
+        Some(*third.digest())
+    );
+}
+
+/// Cancels a second claim of `c.address` at commit `k + 1`, whose horizon is
+/// commit 1, where the first claim was cancelled: a transfer by the address
+/// comes first and takes the one execution worker. Both execute and the
+/// commit is fully executed. Uses the first three unused gas coins of the
+/// address.
+async fn cancel_second_claim(c: &CancelledClaim) -> VerifiedTransaction {
+    let s = &c.s;
+    let k = s.horizon_distance();
     let transfer = s.build_transfer(&c.gas[1], &c.gas[2], c.address, &c.key, Address::random());
     let second = s.build_claim(c.address, &c.key, &c.gas[0]);
     let at_commit = [transfer.clone(), second.clone()];
@@ -14887,19 +14987,111 @@ async fn address_is_claimed_again_after_two_cancelled_claims() {
         second_effects.status()
     );
     s.complete_commit(k + 1, &[&transfer_effects, &second_effects]);
+    second
+}
+
+/// Where an address can have at most two failed claims in an epoch, the
+/// second cancelled claim of an address keeps the lock on it until the epoch
+/// ends. While that claim has no outcome at the horizon, a third claim and a
+/// plain signature of the address are dropped, not for good. Once it is at
+/// the horizon, they are dropped for good and no claim takes the lock after
+/// it.
+#[tokio::test]
+async fn address_cannot_be_claimed_again_after_the_most_failed_claims() {
+    let c = cancel_one_of_two_claims_under(
+        one_execution_worker_without_deferral_and_max_failed_claims(Some(2)),
+        6,
+    )
+    .await;
+    let s = &c.s;
+    let k = s.horizon_distance();
+    let second = cancel_second_claim(&c).await;
+    let third = s.build_claim(c.address, &c.key, &c.gas[3]);
+    let transfer = s.build_transfer(&c.gas[4], &c.gas[5], c.address, &c.key, Address::random());
+    let candidates = [third.clone(), transfer.clone()];
+
+    // The horizon of commit `2 * k` is below the second claim's commit.
+    let result = s.validate_at(2 * k, &candidates).await;
+    assert!(result.kept.is_empty(), "{:?}", result.kept);
+    assert_eq!(
+        result.dropped,
+        vec![
+            (*third.digest(), claim_pending(c.address, &second)),
+            (*transfer.digest(), claim_pending(c.address, &second)),
+        ]
+    );
+    assert_eq!(
+        s.saved_decision(2 * k, third.digest()),
+        Some(PostConsensusDecision::DroppedInputNotVisibleYet)
+    );
+    assert_eq!(
+        s.saved_decision(2 * k, transfer.digest()),
+        Some(PostConsensusDecision::DroppedCopyInputNotVisibleYet)
+    );
 
     // The horizon of commit `2 * k + 1` is commit `k + 1`, where the second
     // claim was cancelled.
-    let third = s.build_claim(c.address, &c.key, &c.gas[3]);
-    let scheduled = s
-        .process_at_promptly(2 * k + 1, std::slice::from_ref(&third))
-        .await;
-    assert_eq!(scheduled, vec![*third.digest()]);
+    let result = s.validate_at(2 * k + 1, &candidates).await;
+    assert!(result.kept.is_empty(), "{:?}", result.kept);
+    assert_eq!(
+        result.dropped,
+        vec![
+            (*third.digest(), already_explicit(c.address)),
+            (*transfer.digest(), plain_signature_for(c.address)),
+        ]
+    );
+    assert_eq!(
+        s.saved_decision(2 * k + 1, third.digest()),
+        Some(PostConsensusDecision::Dropped)
+    );
+    assert_eq!(
+        s.saved_decision(2 * k + 1, transfer.digest()),
+        Some(PostConsensusDecision::DroppedCopy)
+    );
     assert_eq!(
         s.epoch_store.get_quarantined_owned_object_lock(
             &post_consensus_validation::claim_lock_reference_after(c.address, second.digest())
         ),
-        Some(*third.digest())
+        None
+    );
+}
+
+/// Where an address can have at most one failed claim in an epoch, a
+/// cancelled claim keeps the lock on its address until the epoch ends: once
+/// it is at the horizon, a second claim and a plain signature of the address
+/// are dropped for good.
+#[tokio::test]
+async fn cancelled_claim_keeps_its_address_where_one_claim_can_fail() {
+    let c = cancel_one_of_two_claims_under(
+        one_execution_worker_without_deferral_and_max_failed_claims(Some(1)),
+        3,
+    )
+    .await;
+    let s = &c.s;
+    let k = s.horizon_distance();
+    let second = s.build_claim(c.address, &c.key, &c.gas[0]);
+    let transfer = s.build_transfer(&c.gas[1], &c.gas[2], c.address, &c.key, Address::random());
+
+    // The horizon of commit `k + 1` is commit 1, where the first claim was
+    // cancelled.
+    let result = s
+        .validate_at(k + 1, &[second.clone(), transfer.clone()])
+        .await;
+    assert!(result.kept.is_empty(), "{:?}", result.kept);
+    assert_eq!(
+        result.dropped,
+        vec![
+            (*second.digest(), already_explicit(c.address)),
+            (*transfer.digest(), plain_signature_for(c.address)),
+        ]
+    );
+    assert_eq!(
+        s.saved_decision(k + 1, second.digest()),
+        Some(PostConsensusDecision::Dropped)
+    );
+    assert_eq!(
+        s.saved_decision(k + 1, transfer.digest()),
+        Some(PostConsensusDecision::DroppedCopy)
     );
 }
 
@@ -14908,7 +15100,28 @@ async fn address_is_claimed_again_after_two_cancelled_claims() {
 /// claim, already executed, takes the lock it took before.
 #[tokio::test]
 async fn second_claim_of_an_address_is_replayed_after_a_restart_before_the_flush() {
-    let mut c = cancel_one_of_two_claims(2).await;
+    second_claim_is_replayed_after_a_restart_before_the_flush(cancel_one_of_two_claims(2).await)
+        .await;
+}
+
+/// As `second_claim_of_an_address_is_replayed_after_a_restart_before_the_flush`,
+/// where the second claim is the last of the address that can fail in the
+/// epoch: its replay still finds the lock after the first claim.
+#[tokio::test]
+async fn last_claim_that_can_fail_is_replayed_after_a_restart_before_the_flush() {
+    second_claim_is_replayed_after_a_restart_before_the_flush(
+        cancel_one_of_two_claims_under(
+            one_execution_worker_without_deferral_and_max_failed_claims(Some(2)),
+            2,
+        )
+        .await,
+    )
+    .await;
+}
+
+/// Runs `second_claim_of_an_address_is_replayed_after_a_restart_before_the_flush`
+/// on `c`.
+async fn second_claim_is_replayed_after_a_restart_before_the_flush(mut c: CancelledClaim) {
     let k = c.s.horizon_distance();
     let second = c.s.build_claim(c.address, &c.key, &c.gas[0]);
     let third = c.s.build_claim(c.address, &c.key, &c.gas[1]);
@@ -15101,9 +15314,13 @@ async fn transaction_naming_a_claim_lock_as_an_owned_input_never_takes_it() {
 /// version without an execution worker limit only a transaction with a shared
 /// input can be deferred; the test hands the transfer to validation as
 /// previously deferred, which is all the skip looks at.
+#[rstest::rstest]
 #[tokio::test]
-async fn deferred_plain_signed_transaction_is_kept_after_a_claim() {
-    let (s, sender, key, [claim_gas, object, gas]) = setup_claim_and_transfer().await;
+async fn deferred_plain_signed_transaction_is_kept_after_a_claim(
+    #[values(false, true)] execution_worker_limit: bool,
+) {
+    let (s, sender, key, [claim_gas, object, gas]) =
+        setup_claim_and_transfer(execution_worker_limit).await;
     let claim = s.build_claim(sender, &key, &claim_gas);
     let transfer = s.build_transfer(&object, &gas, sender, &key, Address::random());
     let scheduled = s.process_at(1, std::slice::from_ref(&claim)).await;
@@ -15134,7 +15351,10 @@ async fn deferred_plain_signed_transaction_is_kept_after_a_claim() {
     assert!(result.kept.is_empty(), "{:?}", result.kept);
     assert_eq!(
         result.dropped,
-        vec![(*transfer.digest(), plain_signature_for(sender))]
+        vec![(
+            *transfer.digest(),
+            s.plain_signature_behind(sender, claim.digest())
+        )]
     );
 }
 
@@ -16508,13 +16728,16 @@ impl HandlerObjectStateSetup {
 /// address nor its gas coin. Where a failed claim frees its address, the
 /// second claim is dropped as not final with `AccountClaimPending` while the
 /// first is pending.
+#[rstest::rstest]
 #[tokio::test]
-async fn second_claim_gets_the_same_answer_wherever_the_first_is_recorded() {
+async fn second_claim_gets_the_same_answer_wherever_the_first_is_recorded(
+    #[values(false, true)] execution_worker_limit: bool,
+) {
     for record in ClaimRecord::ALL {
         let key = KeyHolder::every_scheme(50).swap_remove(1);
         let address = key.address();
         let (gas, coins) = gas_coins_for([address, address]);
-        let mut s = setup_handler_object_state(coins, true).await;
+        let mut s = setup_claim_test(coins, execution_worker_limit).await;
         let first = s.build_claim_of(&key, &gas[0]);
         let second = s.build_claim_of(&key, &gas[1]);
         let second_gas = s.latest_ref(&gas[1]);
@@ -16629,8 +16852,11 @@ async fn dropped_claim_leaves_the_address_claimable(
 /// another address or short of the budget, and when its sponsor is explicit.
 /// A claim dropped because its coin is not visible yet is kept once the coin
 /// is.
+#[rstest::rstest]
 #[tokio::test]
-async fn dropped_claim_leaves_its_address_claimable() {
+async fn dropped_claim_leaves_its_address_claimable(
+    #[values(false, true)] execution_worker_limit: bool,
+) {
     let keys = KeyHolder::every_scheme(52);
     let key = &keys[0];
     let address = key.address();
@@ -16638,7 +16864,7 @@ async fn dropped_claim_leaves_its_address_claimable() {
 
     // Its gas coin is locked by an earlier transaction of the address.
     let (gas, coins) = gas_coins_for([address, address]);
-    let s = setup_handler_object_state(coins, true).await;
+    let s = setup_claim_test(coins, execution_worker_limit).await;
     let earlier = s.sign_with(s.object_basics_create(address, &gas[0], 1), &[key]);
     assert_eq!(
         s.process_at_promptly(1, std::slice::from_ref(&earlier))
@@ -16662,7 +16888,7 @@ async fn dropped_claim_leaves_its_address_claimable() {
 
     // Its gas coin was consumed at a commit at the horizon.
     let (gas, coins) = gas_coins_for([address, address]);
-    let s = setup_handler_object_state(coins, true).await;
+    let s = setup_claim_test(coins, execution_worker_limit).await;
     assert_eq!(s.horizon_distance(), k);
     let bad = s.build_claim_of(key, &gas[0]);
     let good = s.build_claim_of(key, &gas[1]);
@@ -16688,7 +16914,7 @@ async fn dropped_claim_leaves_its_address_claimable() {
     // Its gas coin is at a version produced above the horizon; once the
     // horizon has it, the same claim is kept.
     let (gas, coins) = gas_coins_for([address, address]);
-    let s = setup_handler_object_state(coins, true).await;
+    let s = setup_claim_test(coins, execution_worker_limit).await;
     let spend = s.sign_with(s.object_basics_create(address, &gas[0], 1), &[key]);
     let spent = s.execute_with_assigned_commit(vec![spend], 1);
     s.complete_commit(1, &[&spent[0]]);
@@ -16713,7 +16939,7 @@ async fn dropped_claim_leaves_its_address_claimable() {
     // Its gas coin belongs to another address.
     let other = &keys[1];
     let (gas, coins) = gas_coins_for([other.address(), address]);
-    let s = setup_handler_object_state(coins, true).await;
+    let s = setup_claim_test(coins, execution_worker_limit).await;
     let bad = s.build_claim_of(key, &gas[0]);
     let good = s.build_claim_of(key, &gas[1]);
     let (error, decision) = dropped_claim_leaves_the_address_claimable(&s, &bad, &good, 1).await;
@@ -16735,14 +16961,14 @@ async fn dropped_claim_leaves_its_address_claimable() {
     // Its gas coin holds less than the budget.
     let short_id = ObjectId::random();
     let (gas, coins) = gas_coins_for([address]);
-    let s = setup_handler_object_state(
+    let s = setup_claim_test(
         coins
             .into_iter()
             .chain([Object::with_id_owner_gas_for_testing(
                 short_id, address, 1_000,
             )])
             .collect(),
-        true,
+        execution_worker_limit,
     )
     .await;
     let bad = s.build_claim_of(key, &short_id);
@@ -16764,7 +16990,7 @@ async fn dropped_claim_leaves_its_address_claimable() {
     // Its sponsor is explicit.
     let sponsor = &keys[1];
     let (gas, coins) = gas_coins_for([sponsor.address(), sponsor.address(), address]);
-    let s = setup_handler_object_state(coins, true).await;
+    let s = setup_claim_test(coins, execution_worker_limit).await;
     let sponsor_claim = s.build_claim_of(sponsor, &gas[0]);
     assert_eq!(
         s.process_at_promptly(1, std::slice::from_ref(&sponsor_claim))
@@ -16776,7 +17002,10 @@ async fn dropped_claim_leaves_its_address_claimable() {
     let bad = s.sign_with(tx, &[key, sponsor]);
     let good = s.build_claim_of(key, &gas[2]);
     let (error, decision) = dropped_claim_leaves_the_address_claimable(&s, &bad, &good, 2).await;
-    assert_eq!(error, plain_signature_for(sponsor.address()));
+    assert_eq!(
+        error,
+        s.plain_signature_behind(sponsor.address(), sponsor_claim.digest())
+    );
     assert_eq!(decision, s.dropped_for_a_pending_claim());
 }
 
@@ -17004,16 +17233,19 @@ async fn cancelled_claim_is_no_fault_when_it_executes() {
 /// can still be kept. Only the consensus adapter of the validator whose block
 /// holds the copy is told, not the client waiting for the transaction's
 /// status. The transaction locks none of its inputs. Where a failed claim
-/// frees its address, the drop is not final while the claim is pending, and
-/// the client is told too.
+/// frees its address, the drop is not final while the claim is pending: its
+/// error is `AccountClaimPending`, and the client is told too.
+#[rstest::rstest]
 #[tokio::test]
-async fn plain_signature_gets_the_same_answer_wherever_the_claim_is_recorded() {
+async fn plain_signature_gets_the_same_answer_wherever_the_claim_is_recorded(
+    #[values(false, true)] execution_worker_limit: bool,
+) {
     for record in ClaimRecord::ALL {
         let keys = KeyHolder::every_scheme(60);
         let (key, other) = (&keys[0], &keys[1]);
         let address = key.address();
         let (gas, coins) = gas_coins_for([address, address, address, other.address()]);
-        let mut s = setup_handler_object_state(coins, true).await;
+        let mut s = setup_claim_test(coins, execution_worker_limit).await;
         let claim = s.build_claim_of(key, &gas[0]);
         let (commit, before) = s.record_claim(&claim, record).await;
         let sent = s.sign_with(s.object_basics_create(address, &gas[1], 1), &[key]);
@@ -17037,10 +17269,16 @@ async fn plain_signature_gets_the_same_answer_wherever_the_claim_is_recorded() {
         for (tx, waiters) in [&sent, &sponsored].into_iter().zip(waiters) {
             // While the claim holds the lock, it has no outcome at the
             // horizon.
-            let decision = if record.holds_the_lock() {
-                s.dropped_copy_for_a_pending_claim()
+            let (decision, error) = if record.holds_the_lock() {
+                (
+                    s.dropped_copy_for_a_pending_claim(),
+                    s.plain_signature_behind(address, claim.digest()),
+                )
             } else {
-                PostConsensusDecision::DroppedCopy
+                (
+                    PostConsensusDecision::DroppedCopy,
+                    plain_signature_for(address),
+                )
             };
             assert_eq!(
                 s.saved_decision(commit, tx.digest()),
@@ -17049,10 +17287,7 @@ async fn plain_signature_gets_the_same_answer_wherever_the_claim_is_recorded() {
             );
             assert_eq!(
                 waiters.told().await,
-                s.told_of_a_copy_dropped_for_a_claim(
-                    plain_signature_for(address),
-                    record.holds_the_lock()
-                ),
+                s.told_of_a_copy_dropped_for_a_claim(error, record.holds_the_lock()),
                 "{record:?}"
             );
         }
@@ -17205,13 +17440,16 @@ async fn move_authenticated_copy_is_kept_after_its_plain_signed_copy_is_dropped(
 /// commit: told that an input is not visible yet, and can send again, when the
 /// authenticated copy is last; told nothing when the plain copy is last,
 /// unless a failed claim frees its address: the claim is pending then, the
-/// drop not final, and the client told of the plain signature.
+/// drop not final, and the client told of the pending claim.
+#[rstest::rstest]
 #[tokio::test]
-async fn copies_of_a_just_claimed_accounts_transaction_take_the_decision_of_the_last_copy() {
+async fn copies_of_a_just_claimed_accounts_transaction_take_the_decision_of_the_last_copy(
+    #[values(false, true)] execution_worker_limit: bool,
+) {
     let key = KeyHolder::every_scheme(62).swap_remove(0);
     let address = key.address();
     let (gas, coins) = gas_coins_for([address; 3]);
-    let s = setup_handler_object_state(coins, true).await;
+    let s = setup_claim_test(coins, execution_worker_limit).await;
     let [version] = s.claim_at_commit_one(&[&key], &gas[..1]).await[..] else {
         unreachable!()
     };
@@ -17257,9 +17495,12 @@ async fn copies_of_a_just_claimed_accounts_transaction_take_the_decision_of_the_
         s.saved_decision(3, plain.digest()),
         Some(s.dropped_copy_for_a_pending_claim())
     );
+    let claim = s
+        .claim_lock_holder(address)
+        .expect("the claim holds the lock on its address");
     assert_eq!(
         waiters.told().await,
-        s.told_of_a_copy_dropped_for_a_claim(plain_signature_for(address), true)
+        s.told_of_a_copy_dropped_for_a_claim(s.plain_signature_behind(address, &claim), true)
     );
 }
 
@@ -17327,10 +17568,16 @@ async fn signers_of_one_transaction_are_judged_one_by_one() {
 /// Where a sponsor can sign with one,
 /// `plain_signature_gets_the_same_answer_wherever_the_claim_is_recorded`
 /// covers the sponsor.
+#[rstest::rstest]
 #[tokio::test]
-async fn plain_signed_sponsor_drop_is_saved_as_a_copy_when_the_sponsor_cannot_authenticate() {
-    let guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+async fn plain_signed_sponsor_drop_is_saved_as_a_copy_when_the_sponsor_cannot_authenticate(
+    #[values(false, true)] execution_worker_limit: bool,
+) {
+    let guard = ProtocolConfig::apply_overrides_for_testing(move |_, mut config| {
         config.set_enable_move_authentication_for_sponsor_for_testing(false);
+        if execution_worker_limit {
+            set_execution_worker_limit_out_of_reach(&mut config);
+        }
         config
     });
     let keys = KeyHolder::every_scheme(64);
@@ -17359,7 +17606,10 @@ async fn plain_signed_sponsor_drop_is_saved_as_a_copy_when_the_sponsor_cannot_au
     );
     assert_eq!(
         waiters.told().await,
-        s.told_of_a_copy_dropped_for_a_claim(plain_signature_for(sponsor.address()), true)
+        s.told_of_a_copy_dropped_for_a_claim(
+            s.plain_signature_behind(sponsor.address(), claim.digest()),
+            true
+        )
     );
 }
 
@@ -17460,10 +17710,16 @@ async fn outcomes_at(
 /// A claim whose sender is claimed only at the horizon and whose sponsor's
 /// claim holds a lock is dropped for the sponsor's plain signature; once both
 /// are at the horizon, for the sender's claim.
+#[rstest::rstest]
 #[tokio::test]
-async fn transaction_failing_two_checks_is_dropped_for_the_first_one_in_the_loop() {
-    let guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+async fn transaction_failing_two_checks_is_dropped_for_the_first_one_in_the_loop(
+    #[values(false, true)] execution_worker_limit: bool,
+) {
+    let guard = ProtocolConfig::apply_overrides_for_testing(move |_, mut config| {
         config.set_enable_transaction_dependencies_for_testing(true);
+        if execution_worker_limit {
+            set_execution_worker_limit_out_of_reach(&mut config);
+        }
         config
     });
     let keys = KeyHolder::every_scheme(70);
@@ -17513,7 +17769,7 @@ async fn transaction_failing_two_checks_is_dropped_for_the_first_one_in_the_loop
     ));
     // The claim was kept at commit 1 and has no outcome at the horizon.
     let plain_signature_behind_the_claim = Some((
-        plain_signature_for(address),
+        s.plain_signature_behind(address, claim.digest()),
         s.dropped_copy_for_a_pending_claim(),
     ));
     assert_eq!(
@@ -17577,7 +17833,7 @@ async fn transaction_failing_two_checks_is_dropped_for_the_first_one_in_the_loop
                 PostConsensusDecision::DroppedInputNotVisibleYet
             )),
             Some((
-                plain_signature_for(sponsor.address()),
+                s.plain_signature_behind(sponsor.address(), sponsor_claim.digest()),
                 s.dropped_for_a_pending_claim()
             )),
         ]
@@ -17600,12 +17856,18 @@ async fn transaction_failing_two_checks_is_dropped_for_the_first_one_in_the_loop
 /// transaction of the address is dropped as a copy. A claim attested by a
 /// validator cut off from attesting is dropped as a copy, so another
 /// validator's copy of it is kept.
+#[rstest::rstest]
 #[tokio::test]
-async fn attested_claims_and_plain_copies_get_the_decisions_of_unattested_ones() {
-    let guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+async fn attested_claims_and_plain_copies_get_the_decisions_of_unattested_ones(
+    #[values(false, true)] execution_worker_limit: bool,
+) {
+    let guard = ProtocolConfig::apply_overrides_for_testing(move |_, mut config| {
         config.set_enable_validator_attestation_for_testing(true);
         config.set_checkpoint_summary_version_specific_data_for_testing(2);
         config.set_attestation_max_refuted_units_squared_for_testing(100);
+        if execution_worker_limit {
+            set_execution_worker_limit_out_of_reach(&mut config);
+        }
         config
     });
     let keys = KeyHolder::every_scheme(71);
@@ -17649,7 +17911,7 @@ async fn attested_claims_and_plain_copies_get_the_decisions_of_unattested_ones()
                 ),
                 (
                     *plain.digest(),
-                    plain_signature_for(key.address()),
+                    s.plain_signature_behind(key.address(), claim.digest()),
                     s.dropped_copy_for_a_pending_claim()
                 ),
             ],
@@ -17697,8 +17959,11 @@ async fn attested_claims_and_plain_copies_get_the_decisions_of_unattested_ones()
 /// on this validator, and while the address's field is deleted above the
 /// horizon, which no transaction can do today. The outcome of each state is
 /// pinned.
+#[rstest::rstest]
 #[tokio::test]
-async fn admission_never_rejects_what_the_commit_keeps() {
+async fn admission_never_rejects_what_the_commit_keeps(
+    #[values(false, true)] execution_worker_limit: bool,
+) {
     use crate::transaction_outputs::TransactionOutputs;
 
     #[derive(Debug, PartialEq)]
@@ -17748,7 +18013,7 @@ async fn admission_never_rejects_what_the_commit_keeps() {
                 Version::from(1),
             ));
         }
-        let mut s = setup_handler_object_state(coins, true).await;
+        let mut s = setup_claim_test(coins, execution_worker_limit).await;
         let claim = s.build_claim_of(&key, &gas[0]);
         let k = s.horizon_distance();
         let first_commit = match state {
@@ -17846,13 +18111,14 @@ async fn admission_never_rejects_what_the_commit_keeps() {
             outcomes.push((state, kind, outcome));
         }
         // While the claim has no outcome at the horizon, the commit drops a
-        // second claim behind it.
+        // second claim and a plain signature behind it.
         let behind_the_claim = s.second_claim_behind(address, &claim);
+        let plain_behind_the_claim = s.plain_signature_behind(address, claim.digest());
         let [second, plain] = match state {
             State::Unclaimed => [Outcome::AdmittedAndKept, Outcome::AdmittedAndKept],
             State::KeptNotExecuted => [
                 Outcome::AdmittedAndDropped(behind_the_claim),
-                Outcome::AdmittedAndDropped(plain_signature_for(address)),
+                Outcome::AdmittedAndDropped(plain_behind_the_claim),
             ],
             State::FieldDeletedAboveTheHorizon => [
                 Outcome::AdmittedAndDropped(already_explicit(address)),
@@ -17864,7 +18130,10 @@ async fn admission_never_rejects_what_the_commit_keeps() {
                     rejected: already_explicit(address),
                     dropped: behind_the_claim,
                 },
-                rejected_and_dropped(plain_signature_for(address)),
+                Outcome::RejectedAndDropped {
+                    rejected: plain_signature_for(address),
+                    dropped: plain_behind_the_claim,
+                },
             ],
             State::AtTheHorizon | State::NextEpoch | State::OrphanedField => [
                 rejected_and_dropped(already_explicit(address)),
@@ -17886,8 +18155,12 @@ async fn admission_never_rejects_what_the_commit_keeps() {
 /// address and a Move account's transaction gives the same decisions, locks
 /// and kept transactions validated with four readers, which read inputs
 /// ahead of the loop, and with one.
+#[rstest::rstest]
 #[tokio::test]
-async fn claim_decisions_do_not_depend_on_the_number_of_readers() {
+async fn claim_decisions_do_not_depend_on_the_number_of_readers(
+    #[values(false, true)] execution_worker_limit: bool,
+) {
+    let _guard = execution_worker_limit.then(execution_worker_limit_out_of_reach);
     let keys = KeyHolder::every_scheme(73);
     let (claimed_here, claimed_before, unclaimed) = (&keys[0], &keys[1], &keys[2]);
     let account_id = ObjectId::random();
@@ -18009,13 +18282,16 @@ async fn claim_decisions_do_not_depend_on_the_number_of_readers() {
 /// is in the latest state: the account is above the horizon, as its rows show,
 /// so it is kept again. The rows are written before the restart, as a node
 /// writes them before the outputs.
+#[rstest::rstest]
 #[tokio::test]
-async fn replayed_commit_repeats_its_claim_and_plain_signature_decisions() {
+async fn replayed_commit_repeats_its_claim_and_plain_signature_decisions(
+    #[values(false, true)] execution_worker_limit: bool,
+) {
     for executed in 0..3 {
         let key = KeyHolder::every_scheme(81).swap_remove(1);
         let address = key.address();
         let (gas, coins) = gas_coins_for([address; 5]);
-        let mut s = setup_handler_object_state(coins, true).await;
+        let mut s = setup_claim_test(coins, execution_worker_limit).await;
         let before = s.sign_with(s.object_basics_create(address, &gas[0], 1), &[&key]);
         let claim = s.build_claim_of(&key, &gas[1]);
         let second = s.build_claim_of(&key, &gas[2]);

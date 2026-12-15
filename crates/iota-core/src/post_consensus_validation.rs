@@ -50,7 +50,8 @@
 //!    lock held by another claim drops it with `AccountAlreadyExplicit`, or with
 //!    `AccountClaimPending` while that claim's outcome is not known at the horizon. Every address
 //!    that signs with a plain signature is looked up the same way; a held lock drops the copy with
-//!    `PlainSignatureForExplicitAccount`.
+//!    `PlainSignatureForExplicitAccount`, or with `AccountClaimPending` while the claim's outcome
+//!    is not known at the horizon.
 //! 7. Transaction dependency (transactions with a dependency input only): decided from consensus
 //!    state, see `dependency_verdict` — drop with error when the dependency failed or is not
 //!    sequenced yet. A dependency whose outcome is not known yet keeps the transaction: it is
@@ -140,8 +141,9 @@ pub enum PostConsensusDecision {
     Dropped,
     /// The transaction was dropped because an input is not visible at the
     /// commit's [horizon](crate::post_consensus_input_reader::reader::horizon)
-    /// yet. The digest can be kept when sequenced again, so the drop is not
-    /// its final status.
+    /// yet, or because the outcome of a claim that holds the lock on one of
+    /// its addresses is not known there yet. The digest can be kept when
+    /// sequenced again, so the drop is not its final status.
     DroppedInputNotVisibleYet,
     /// The copy of the transaction validated last was dropped for a reason
     /// that may come from its own signatures, which other copies of the
@@ -149,7 +151,8 @@ pub enum PostConsensusDecision {
     /// drop is not the final status of the digest.
     DroppedCopy,
     /// Like [`Self::DroppedCopy`], for an input not visible at the horizon
-    /// yet: this copy can also be kept when sequenced again.
+    /// yet or a claim whose outcome is not known there yet: this copy can
+    /// also be kept when sequenced again.
     DroppedCopyInputNotVisibleYet,
 }
 
@@ -697,10 +700,9 @@ pub async fn validate_and_resolve_conflicts(
             .protocol_config()
             .reject_plain_signatures_for_explicit_accounts()
         {
-            // With the address and whether the claim's outcome is not known
-            // at the horizon yet: the claim may still fail, so that drop is
-            // not final.
-            let mut explicit = None;
+            // The error of a drop, and whether the drop is not final: a claim
+            // whose outcome is not known at the horizon yet may still fail.
+            let mut dropped = None;
             for address in plain_signed_addresses(transaction.data()) {
                 match claim_lock_lookup(
                     address,
@@ -712,24 +714,33 @@ pub async fn validate_and_resolve_conflicts(
                 )? {
                     ClaimLockLookup::Free { .. } => {}
                     ClaimLockLookup::Held { .. } => {
-                        explicit = Some((address, false));
+                        dropped = Some((
+                            UserInputError::PlainSignatureForExplicitAccount { address },
+                            false,
+                        ));
                         break;
                     }
-                    ClaimLockLookup::Pending { .. } => {
-                        explicit = Some((address, true));
+                    ClaimLockLookup::Pending { holder } => {
+                        dropped = Some((
+                            UserInputError::AccountClaimPending {
+                                address,
+                                pending_transaction: holder,
+                            },
+                            true,
+                        ));
                         break;
                     }
                 }
             }
-            if let Some((address, not_final)) = explicit {
+            if let Some((error, not_final)) = dropped {
                 debug!(
                     ?digest,
-                    %address,
-                    "Plain signature for an address a claim made explicit, dropping"
+                    ?error,
+                    "Plain signature for an address a kept claim holds the lock on, dropping"
                 );
                 decisions.drop_copy(
                     digest,
-                    UserInputError::PlainSignatureForExplicitAccount { address }.into(),
+                    error.into(),
                     not_final,
                     from_signatures(FailedCheck::PlainSignature),
                 );
@@ -1444,17 +1455,19 @@ impl CommitDecisions {
         self.decided.insert(digest);
     }
 
-    /// Records the drop of one copy of `digest` with `error`. `missing` is
-    /// whether an input was not visible at the horizon. A drop that may come
-    /// from the copy's own signatures leaves the digest open for a later copy.
+    /// Records the drop of one copy of `digest` with `error`. `not_final` is
+    /// whether the digest can be kept when sequenced again: an input was not
+    /// visible at the horizon, or the outcome of a claim that holds the lock
+    /// on one of its addresses was not known there. A drop that may come from
+    /// the copy's own signatures leaves the digest open for a later copy.
     fn drop_copy(
         &mut self,
         digest: TransactionDigest,
         error: IotaError,
-        missing: bool,
+        not_final: bool,
         from_signatures: bool,
     ) {
-        if from_signatures && missing {
+        if from_signatures && not_final {
             self.verdicts.insert(
                 digest,
                 (
@@ -1465,7 +1478,7 @@ impl CommitDecisions {
         } else if from_signatures {
             self.verdicts
                 .insert(digest, (PostConsensusDecision::DroppedCopy, Some(error)));
-        } else if missing {
+        } else if not_final {
             self.decide(
                 digest,
                 PostConsensusDecision::DroppedInputNotVisibleYet,
@@ -1664,7 +1677,7 @@ enum ClaimLockLookup {
     /// is a root of a commit later than the horizon.
     Pending { holder: TransactionDigest },
     /// The claim `holder` holds the lock until the epoch ends: it succeeded,
-    /// or the address of a failed claim cannot be claimed again.
+    /// or it failed and its address cannot be claimed again in the epoch.
     Held { holder: TransactionDigest },
 }
 
@@ -1677,8 +1690,11 @@ enum ClaimLockLookup {
 /// reference whose holder failed as a root of the horizon or of an earlier
 /// commit, a cancellation at sequencing included, to
 /// [`claim_lock_reference_after`] that holder, once for each failed claim of
-/// the address in the epoch. Elsewhere the first holder keeps the lock until
-/// the epoch ends, whatever its outcome.
+/// the address in the epoch. Once the address has
+/// `claim_account_max_failed_claims_per_address` failed claims, the last of
+/// them keeps the lock until the epoch ends, so the lookup takes at most that
+/// many steps. Elsewhere the first holder keeps the lock until the epoch
+/// ends, whatever its outcome.
 ///
 /// A lock held by `validated`, the transaction being validated, counts as
 /// free: it is the lock that transaction took at the commit that kept it.
@@ -1695,10 +1711,11 @@ fn claim_lock_lookup(
     epoch_store: &Arc<AuthorityPerEpochStore>,
     authority_state: &AuthorityState,
 ) -> IotaResult<ClaimLockLookup> {
-    let claimable_after_failed_claims = epoch_store
-        .protocol_config()
-        .allow_claim_account_after_failed_claim();
+    let protocol_config = epoch_store.protocol_config();
+    let claimable_after_failed_claims = protocol_config.allow_claim_account_after_failed_claim();
+    let max_failed_claims = protocol_config.claim_account_max_failed_claims_per_address_as_option();
     let mut reference = claim_lock_reference(address);
+    let mut failed_claims = 0;
     loop {
         let holder = match find_existing_lock(&reference, current_commit_locks, epoch_store)? {
             Some(holder) if holder != *validated => holder,
@@ -1712,7 +1729,13 @@ fn claim_lock_lookup(
                 return Ok(ClaimLockLookup::Pending { holder });
             }
             RootOutcome::Succeeded => return Ok(ClaimLockLookup::Held { holder }),
-            RootOutcome::Failed => reference = claim_lock_reference_after(address, &holder),
+            RootOutcome::Failed => {
+                failed_claims += 1;
+                if max_failed_claims.is_some_and(|max| failed_claims >= max) {
+                    return Ok(ClaimLockLookup::Held { holder });
+                }
+                reference = claim_lock_reference_after(address, &holder);
+            }
         }
     }
 }

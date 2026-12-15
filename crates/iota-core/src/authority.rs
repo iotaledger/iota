@@ -8328,7 +8328,7 @@ pub(crate) fn claim_execution_fault(
         }
         return Some(
             "executed although its address was already claimed: post-consensus validation keeps \
-             one claim per address",
+             no claim of an address after one that succeeded",
         );
     }
     match status {

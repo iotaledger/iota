@@ -1543,6 +1543,7 @@
                 "claim_account_max_computation_units": {
                   "u64": "5000"
                 },
+                "claim_account_max_failed_claims_per_address": null,
                 "claim_account_storage_bytes_bound": {
                   "u64": "2000"
                 },

@@ -41,7 +41,9 @@
 //!      horizon leaves the outcome open: a claim is dropped as pending, a plain signer drops its
 //!      candidate for a pending claim. A holder that executed there and succeeded keeps the address
 //!      claimed as above. A holder that executed there and failed, a cancelled claim included,
-//!      moves the lookup on to the account's id at version 0 with that holder's digest;
+//!      moves the lookup on to the account's id at version 0 with that holder's digest. With
+//!      `max_failed_claims`, the failed holder that brings the address to that many failed claims
+//!      keeps the address claimed as above instead;
 //! 6. a claim of an address whose authenticator function field is live in `S_{C-K}` is dropped as
 //!    already explicit, and a candidate with a plain signer whose field is live there is dropped
 //!    for the plain signature;
@@ -336,6 +338,10 @@ pub struct Oracle {
     /// The protocol config's `allow_claim_account_after_failed_claim`: an
     /// address whose claim failed can be claimed again.
     pub claim_after_failed_claim: bool,
+    /// The protocol config's `claim_account_max_failed_claims_per_address`:
+    /// the most failed claims of an address in the epoch, not limited when
+    /// `None`.
+    pub max_failed_claims: Option<u64>,
     /// `states[c]` is `S_c`; `states[0]` is the epoch start.
     states: Vec<State>,
     locks: BTreeMap<ObjectReference, TransactionDigest>,
@@ -347,11 +353,17 @@ pub struct Oracle {
 }
 
 impl Oracle {
-    pub fn new(epoch_start: State, k: CommitIndex, claim_after_failed_claim: bool) -> Self {
+    pub fn new(
+        epoch_start: State,
+        k: CommitIndex,
+        claim_after_failed_claim: bool,
+        max_failed_claims: Option<u64>,
+    ) -> Self {
         assert!(k >= 1, "a verdict must never read the commit it validates");
         Self {
             k,
             claim_after_failed_claim,
+            max_failed_claims,
             states: vec![epoch_start],
             locks: BTreeMap::new(),
             processed: BTreeSet::new(),
@@ -395,6 +407,7 @@ impl Oracle {
     ) -> ClaimLookup {
         let horizon = commit.saturating_sub(self.k);
         let mut reference = claim_lock(address);
+        let mut failed_claims = 0;
         loop {
             let holder = commit_locks
                 .get(&reference)
@@ -409,6 +422,13 @@ impl Oracle {
             match self.executed.get(holder) {
                 Some((executed_at, failed)) if *executed_at <= horizon => {
                     if !failed {
+                        return ClaimLookup::Held;
+                    }
+                    failed_claims += 1;
+                    if self
+                        .max_failed_claims
+                        .is_some_and(|max| failed_claims >= max)
+                    {
                         return ClaimLookup::Held;
                     }
                     reference = claim_lock_after(address, holder);

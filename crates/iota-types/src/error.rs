@@ -427,7 +427,7 @@ pub enum UserInputError {
         "Account {address} is explicit, so it must sign with a MoveAuthenticator, not a plain signature"
     )]
     PlainSignatureForExplicitAccount { address: Address },
-    #[error("Account {address} has another claim pending on this validator: {pending_transaction}")]
+    #[error("Account {address} has a claim pending: {pending_transaction}")]
     AccountClaimPending {
         address: Address,
         pending_transaction: TransactionDigest,
