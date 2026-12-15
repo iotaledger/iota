@@ -398,3 +398,28 @@ pub fn certified_summary(
 pub fn executed_checkpoint(epoch: EpochId, sequence_number: u64) -> VerifiedCheckpoint {
     VerifiedCheckpoint::new_unchecked(certified_summary(epoch, sequence_number, None))
 }
+
+/// Runs `test` on a current-thread runtime whose only blocking thread stays
+/// busy until `test` returns, so every closure given to
+/// [`tokio::task::spawn_blocking`] in the meantime waits in the queue.
+#[cfg(all(test, not(msim)))]
+pub(crate) fn run_with_the_blocking_thread_busy<F: std::future::Future>(test: F) -> F::Output {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("a current-thread runtime can be built");
+    runtime.block_on(async {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || blocked.recv());
+        let output = test.await;
+        release
+            .send(())
+            .expect("the blocking task waits for the release");
+        blocker
+            .await
+            .expect("the blocking task does not panic")
+            .expect("the release is sent");
+        output
+    })
+}

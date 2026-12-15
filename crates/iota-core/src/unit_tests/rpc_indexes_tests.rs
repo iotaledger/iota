@@ -803,6 +803,35 @@ async fn shutdown_stops_the_backfill() {
     );
 }
 
+/// A history backfill waiting for a blocking thread keeps neither the index
+/// store nor the stores it replays from open.
+#[cfg(not(msim))]
+#[test]
+fn a_queued_history_backfill_does_not_keep_the_stores_open() {
+    crate::test_utils::run_with_the_blocking_thread_busy(async {
+        let dir = iota_common::tempdir();
+        let authority_store = open_authority_store(&dir.path().join("authority"));
+        let checkpoint_store = CheckpointStore::new(&dir.path().join("checkpoints"));
+        let index_store = std::sync::Arc::new(open_index_store(dir.path().join("index")));
+        let closes = [
+            index_store.tables.meta.db.close_handle(),
+            authority_store.perpetual_tables.objects.db.close_handle(),
+            checkpoint_store
+                .tables
+                .certified_checkpoints
+                .db
+                .close_handle(),
+        ];
+
+        index_store.spawn_history_backfill(&authority_store, &checkpoint_store);
+        drop((index_store, authority_store, checkpoint_store));
+
+        for close in closes {
+            assert!(super::wait_for_database_close(close).await);
+        }
+    });
+}
+
 /// A store maintaining only the gRPC group fills the digest table from
 /// checkpoint contents alone, and leaves the JSON-RPC-only tables empty.
 #[tokio::test]
