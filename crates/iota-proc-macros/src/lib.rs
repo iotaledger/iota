@@ -14,147 +14,6 @@ use syn::{
     spanned::Spanned,
 };
 
-#[proc_macro_attribute]
-pub fn init_static_initializers(_args: TokenStream, item: TokenStream) -> TokenStream {
-    let mut input = parse_macro_input!(item as syn::ItemFn);
-
-    let body = &input.block;
-    input.block = syn::parse2(quote! {
-        {
-            // We have some lazily-initialized static state in the program. The initializers
-            // alter the thread-local hash container state any time they create a new hash
-            // container. Therefore, we need to ensure that these initializers are run in a
-            // separate thread before the first test thread is launched. Otherwise, they would
-            // run inside of the first test thread, but not subsequent ones.
-            //
-            // Note that none of this has any effect on process-level determinism. Without this
-            // code, we can still get the same test results from two processes started with the
-            // same seed.
-            //
-            // However, when using sim_test(check_determinism) or MSIM_TEST_CHECK_DETERMINISM=1,
-            // we want the same test invocation to be deterministic when run twice
-            // _in the same process_, so we need to take care of this. This will also
-            // be very important for being able to reproduce a failure that occurs in the Nth
-            // iteration of a multi-iteration test run.
-            std::thread::spawn(|| {
-                use iota_protocol_config::ProtocolConfig;
-                ::iota_simulator::telemetry_subscribers::init_for_testing();
-                ::iota_simulator::iota_types::execution::get_denied_certificates();
-                ::iota_simulator::iota_framework::BuiltInFramework::all_package_ids();
-                ::iota_simulator::iota_types::gas::IotaGasStatus::new_unmetered();
-
-                // For reasons I can't understand, LruCache causes divergent behavior the second
-                // time one is constructed and inserted into, so construct one before the first
-                // test run for determinism.
-                let mut cache = ::iota_simulator::lru::LruCache::new(1.try_into().unwrap());
-                cache.put(1, 1);
-
-                {
-                    // Initialize the static initializers here:
-                    // https://github.com/move-language/move/blob/652badf6fd67e1d4cc2aa6dc69d63ad14083b673/language/tools/move-package/src/package_lock.rs#L12
-                    use std::path::PathBuf;
-                    use iota_simulator::iota_move_build::{BuildConfig, IotaPackageHooks};
-                    use iota_simulator::tempfile::TempDir;
-                    use iota_simulator::move_package::package_hooks::register_package_hooks;
-
-                    register_package_hooks(Box::new(IotaPackageHooks {}));
-                    let mut path = PathBuf::from(env!("SIMTEST_STATIC_INIT_MOVE"));
-                    let mut build_config = BuildConfig::new_for_testing();
-
-                    // Resolve the system packages (Iota framework, MoveStdlib, …) from the local
-                    // iota checkout rather than fetching them over the network. This lets the
-                    // static-init package omit an explicit `Iota` dependency; for packages that do
-                    // declare one, this injection is skipped and has no effect.
-                    build_config.config.implicit_dependencies =
-                        iota_simulator::iota_move_build::local_implicit_deps_latest();
-                    build_config.config.install_dir = Some(TempDir::new().unwrap().keep());
-                    let _all_module_bytes = build_config
-                        .build(&path)
-                        .unwrap()
-                        .get_package_bytes(/* with_unpublished_deps */ false);
-                }
-
-
-                use ::iota_simulator::anemo_tower::callback::CallbackLayer;
-                use ::iota_simulator::anemo_tower::trace::DefaultMakeSpan;
-                use ::iota_simulator::anemo_tower::trace::DefaultOnFailure;
-                use ::iota_simulator::anemo_tower::trace::TraceLayer;
-                use ::iota_metrics::metrics_network::{NetworkMetrics, MetricsMakeCallbackHandler};
-
-                use std::sync::Arc;
-                use ::iota_simulator::fastcrypto::traits::KeyPair;
-                use ::iota_simulator::rand::rand::rngs::{StdRng, OsRng};
-                use ::iota_simulator::rand::SeedableRng;
-                use ::iota_simulator::tower::ServiceBuilder;
-
-                // anemo uses x509-parser, which has many lazy static variables. start a network to
-                // initialize all that static state before the first test.
-                let rt = ::iota_simulator::runtime::Runtime::new();
-                rt.block_on(async move {
-                    use ::iota_simulator::anemo::{Network, Request};
-
-                    let make_network = |port: u16| {
-                        let registry = prometheus_filtered::Registry::new();
-                        let inbound_network_metrics =
-                            NetworkMetrics::new("iota", "inbound", &registry);
-                        let outbound_network_metrics =
-                            NetworkMetrics::new("iota", "outbound", &registry);
-
-                        let service = ServiceBuilder::new()
-                            .layer(
-                                TraceLayer::new_for_server_errors()
-                                    .make_span_with(DefaultMakeSpan::new().level(tracing::Level::INFO))
-                                    .on_failure(DefaultOnFailure::new().level(tracing::Level::WARN)),
-                            )
-                            .layer(CallbackLayer::new(MetricsMakeCallbackHandler::new(
-                                Arc::new(inbound_network_metrics),
-                                usize::MAX,
-                            )))
-                            .service(::iota_simulator::anemo::Router::new());
-
-                        let outbound_layer = ServiceBuilder::new()
-                            .layer(
-                                TraceLayer::new_for_client_and_server_errors()
-                                    .make_span_with(DefaultMakeSpan::new().level(tracing::Level::INFO))
-                                    .on_failure(DefaultOnFailure::new().level(tracing::Level::WARN)),
-                            )
-                            .layer(CallbackLayer::new(MetricsMakeCallbackHandler::new(
-                                Arc::new(outbound_network_metrics),
-                                usize::MAX,
-                            )))
-                            .into_inner();
-
-
-                        Network::bind(format!("127.0.0.1:{}", port))
-                            .server_name("static-init-network")
-                            .private_key(
-                                ::iota_simulator::fastcrypto::ed25519::Ed25519KeyPair::generate(&mut StdRng::from_rng(OsRng).unwrap())
-                                    .private()
-                                    .0
-                                    .to_bytes(),
-                            )
-                            .start(service)
-                            .unwrap()
-                    };
-                    let n1 = make_network(80);
-                    let n2 = make_network(81);
-
-                    let _peer = n1.connect(n2.local_addr()).await.unwrap();
-                });
-            }).join().unwrap();
-
-            #body
-        }
-    })
-    .expect("Parsing failure");
-
-    let result = quote! {
-        #input
-    };
-
-    result.into()
-}
-
 /// The iota_test macro will invoke either `#[msim::test]` or `#[tokio::test]`,
 /// depending on whether the simulator config var is enabled.
 ///
@@ -178,7 +37,6 @@ pub fn iota_test(args: TokenStream, item: TokenStream) -> TokenStream {
 
     let result = quote! {
         #header
-        #[::iota_macros::init_static_initializers]
         #input
     };
 
@@ -189,8 +47,8 @@ pub fn iota_test(args: TokenStream, item: TokenStream) -> TokenStream {
 /// (`msim`) is enabled.
 ///
 /// On this premise, this macro can be used in order to pass any
-/// simulator-specific arguments, such as `check_determinism`,
-/// which is not understood by tokio.
+/// simulator-specific arguments (e.g. a custom `config`), which are not
+/// understood by tokio.
 ///
 /// If the simulator config var is disabled, tests will run via
 /// `#[tokio::test]`, unless disabled by setting the environment variable
@@ -213,9 +71,10 @@ pub fn sim_test(args: TokenStream, item: TokenStream) -> TokenStream {
         let body = &input.block;
         quote! {
             #[::iota_simulator::sim_test(crate = "iota_simulator", #(#args),*)]
-            #[::iota_macros::init_static_initializers]
             #ignore
             #sig {
+                ::iota_simulator::telemetry_subscribers::init_for_testing();
+
                 async fn body_fn() #return_type { #body }
 
                 let ret = body_fn().await;

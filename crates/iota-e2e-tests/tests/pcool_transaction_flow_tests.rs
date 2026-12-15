@@ -244,10 +244,6 @@ async fn run_immutable_object_read_twice(test_cluster: &TestCluster) {
     let sender = test_cluster.get_address_0();
     let rgp = test_cluster.get_reference_gas_price().await;
 
-    // Resolved from the genesis objects rather than through `coin_read_api`:
-    // the RPC's package-object lookup sits behind a process-global cache
-    // (keyed only by package id and struct tag), which under MSIM_TEST_NUM > 1
-    // serves the object id from a previous iteration's genesis.
     let metadata_id = test_cluster
         .get_genesis()
         .objects()

@@ -319,7 +319,7 @@ async fn test_passive_reconfig_testnet_smoke_test() {
     do_test_passive_reconfig(Some(Chain::Testnet)).await;
 }
 
-#[sim_test(check_determinism)]
+#[sim_test]
 async fn test_passive_reconfig_determinism() {
     do_test_passive_reconfig(None).await;
 }
@@ -1039,11 +1039,6 @@ async fn test_reconfig_with_same_validator() {
 
 #[sim_test]
 async fn test_reconfig_with_committee_change_stress() {
-    do_test_reconfig_with_committee_change_stress().await;
-}
-
-#[sim_test(check_determinism)]
-async fn test_reconfig_with_committee_change_stress_determinism() {
     do_test_reconfig_with_committee_change_stress().await;
 }
 
