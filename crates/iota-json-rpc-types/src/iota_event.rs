@@ -15,7 +15,7 @@ use json_to_table::json_to_table;
 use move_core_types::annotated_value::MoveDatatypeLayout;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use serde_with::{DisplayFromStr, serde_as};
 use tabled::settings::Style as TableStyle;
 
@@ -63,6 +63,51 @@ impl From<IotaEventID> for EventID {
     }
 }
 
+/// The fields of a Move event as JSON text.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ParsedJson(Box<RawValue>);
+
+impl ParsedJson {
+    /// Returns the JSON text.
+    pub fn get(&self) -> &str {
+        self.0.get()
+    }
+}
+
+impl TryFrom<&ParsedJson> for Value {
+    type Error = serde_json::Error;
+
+    /// Parses the JSON text.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the text is nested deeper than the recursion limit of
+    /// serde_json.
+    fn try_from(parsed_json: &ParsedJson) -> Result<Self, Self::Error> {
+        serde_json::from_str(parsed_json.get())
+    }
+}
+
+impl From<Value> for ParsedJson {
+    /// Writes `value` as JSON text.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `value` cannot be written as JSON text.
+    fn from(value: Value) -> Self {
+        Self(serde_json::value::to_raw_value(&value).expect("a JSON value serializes to text"))
+    }
+}
+
+impl PartialEq for ParsedJson {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.get() == other.0.get()
+    }
+}
+
+impl Eq for ParsedJson {}
+
 #[serde_as]
 #[derive(Eq, PartialEq, Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename = "Event", rename_all = "camelCase")]
@@ -92,7 +137,8 @@ pub struct IotaEvent {
     #[serde_as(as = "StructTagSchema")]
     pub struct_tag: StructTag,
     /// Parsed json value of the event
-    pub parsed_json: Value,
+    #[schemars(with = "Value")]
+    pub parsed_json: ParsedJson,
     /// Base64 encoded bcs bytes of the move event
     #[serde(flatten)]
     pub bcs: BcsEvent,
@@ -191,7 +237,7 @@ impl From<EventEnvelope> for IotaEvent {
             transaction_module: ev.event.module,
             sender: ev.event.sender,
             struct_tag: ev.event.struct_tag,
-            parsed_json: ev.parsed_json,
+            parsed_json: ev.parsed_json.into(),
             bcs: BcsEvent::Base64 {
                 bcs: ev.event.contents,
             },
@@ -247,7 +293,7 @@ impl IotaEvent {
             transaction_module: module,
             sender,
             struct_tag: tag,
-            parsed_json: fields,
+            parsed_json: fields.into(),
             bcs,
             timestamp_ms,
         })
@@ -256,7 +302,9 @@ impl IotaEvent {
 
 impl Display for IotaEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let parsed_json = &mut self.parsed_json.clone();
+        // Text nested too deep to parse is printed as is.
+        let parsed_json = &mut Value::try_from(&self.parsed_json)
+            .unwrap_or_else(|_| Value::String(self.parsed_json.get().to_owned()));
         bytes_array_to_base64(parsed_json);
         let mut table = json_to_table(parsed_json);
         let style = TableStyle::modern();
@@ -297,7 +345,7 @@ impl IotaEvent {
             sender: Address::random(),
             struct_tag: StructTag::from_str("0x6666::random_for_testing::RandomForTesting")
                 .unwrap(),
-            parsed_json: json!({}),
+            parsed_json: json!({}).into(),
             bcs: BcsEvent::new(vec![]),
             timestamp_ms: None,
         }
@@ -424,6 +472,91 @@ impl EventFilter {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    fn event() -> IotaEvent {
+        IotaEvent {
+            parsed_json: json!({"a": [1, 2, 255], "b": {"c": "x"}, "n": "18446744073709551615"})
+                .into(),
+            bcs: BcsEvent::new(vec![1, 2, 3]),
+            timestamp_ms: Some(7),
+            ..IotaEvent::random_for_testing()
+        }
+    }
+
+    #[test]
+    fn parsed_json_text_is_written_as_is() {
+        let text = serde_json::to_string(&event()).unwrap();
+        assert!(
+            text.contains(
+                r#","parsedJson":{"a":[1,2,255],"b":{"c":"x"},"n":"18446744073709551615"},"bcsEncoding":"base64","bcs":"AQID","timestampMs":"7"}"#
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn event_reads_back_from_text_bytes_reader_and_value() {
+        let event = event();
+        let text = serde_json::to_string(&event).unwrap();
+        assert_eq!(event, serde_json::from_str::<IotaEvent>(&text).unwrap());
+        assert_eq!(
+            event,
+            serde_json::from_slice::<IotaEvent>(text.as_bytes()).unwrap()
+        );
+        assert_eq!(
+            event,
+            serde_json::from_reader::<_, IotaEvent>(text.as_bytes()).unwrap()
+        );
+        let value = serde_json::from_str::<Value>(&text).unwrap();
+        assert_eq!(
+            event,
+            serde_json::from_value::<IotaEvent>(value.clone()).unwrap()
+        );
+        assert_eq!(value, serde_json::to_value(&event).unwrap());
+    }
+
+    #[test]
+    fn page_and_response_read_back_from_text_and_value() {
+        let page = EventPage {
+            data: vec![event(), event()],
+            next_cursor: None,
+            has_next_page: false,
+            oldest_available_checkpoint: None,
+        };
+        let text = serde_json::to_string(&page).unwrap();
+        let from_text = serde_json::from_str::<EventPage>(&text).unwrap();
+        assert_eq!(text, serde_json::to_string(&from_text).unwrap());
+        let from_value =
+            serde_json::from_value::<EventPage>(serde_json::from_str(&text).unwrap()).unwrap();
+        assert_eq!(text, serde_json::to_string(&from_value).unwrap());
+
+        let response = crate::IotaTransactionBlockResponse {
+            events: Some(crate::IotaTransactionBlockEvents {
+                data: vec![event()],
+            }),
+            ..crate::IotaTransactionBlockResponse::new(TransactionDigest::random())
+        };
+        let text = serde_json::to_string(&vec![response]).unwrap();
+        let from_text =
+            serde_json::from_str::<Vec<crate::IotaTransactionBlockResponse>>(&text).unwrap();
+        assert_eq!(text, serde_json::to_string(&from_text).unwrap());
+        let from_value = serde_json::from_value::<Vec<crate::IotaTransactionBlockResponse>>(
+            serde_json::from_str(&text).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(text, serde_json::to_string(&from_value).unwrap());
+    }
+
+    #[test]
+    fn text_nested_past_the_recursion_limit_does_not_parse_and_still_prints() {
+        let text = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let event = IotaEvent {
+            parsed_json: serde_json::from_str(&text).unwrap(),
+            ..IotaEvent::random_for_testing()
+        };
+        assert!(Value::try_from(&event.parsed_json).is_err());
+        assert!(event.to_string().contains(&text));
+    }
 
     #[test]
     fn bcs_event_test() {

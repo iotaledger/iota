@@ -5264,7 +5264,10 @@ async fn test_local_dev_inspect_matches_node_dev_inspect() -> Result<(), anyhow:
     let [event] = local.events.data.as_slice() else {
         panic!("expected the event `init` emits");
     };
-    assert_eq!(event.parsed_json, json!({ "value": "42" }));
+    assert_eq!(
+        serde_json::Value::try_from(&event.parsed_json).unwrap(),
+        json!({ "value": "42" })
+    );
 
     Ok(())
 }

@@ -128,7 +128,7 @@ impl StoredEvent {
             sender,
             struct_tag: tag,
             bcs: BcsEvent::new(self.bcs),
-            parsed_json,
+            parsed_json: parsed_json.into(),
             timestamp_ms: Some(self.timestamp_ms as u64),
         })
     }

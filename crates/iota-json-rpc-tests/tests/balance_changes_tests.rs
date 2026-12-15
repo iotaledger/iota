@@ -91,7 +91,10 @@ async fn test_dry_run_resolves_events_of_newly_published_package() -> Result<(),
     let event = &response.events.data[0];
     assert_eq!(event.struct_tag.name().to_string(), "PublishEvent");
     // An unresolved type would leave the payload undecoded.
-    assert_eq!(event.parsed_json, serde_json::json!({ "foo": "bar" }));
+    assert_eq!(
+        serde_json::Value::try_from(&event.parsed_json).unwrap(),
+        serde_json::json!({ "foo": "bar" })
+    );
 
     Ok(())
 }

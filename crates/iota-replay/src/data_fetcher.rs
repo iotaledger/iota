@@ -576,7 +576,9 @@ impl DataFetcher for RemoteFetcher {
             }) {
                 let (epoch_start_timestamp_ms, reference_gas_price) = match kind {
                     EndOfEpochTransactionKind::ChangeEpoch(change) => {
-                        let rgp = if let serde_json::Value::Object(ref w) = event.parsed_json {
+                        let rgp = if let Ok(serde_json::Value::Object(ref w)) =
+                            serde_json::Value::try_from(&event.parsed_json)
+                        {
                             w.get("reference_gas_price")
                                 .and_then(|v| {
                                     // Handle both JSON number and string representations
@@ -742,7 +744,7 @@ fn obj_from_iota_obj_data(o: &IotaObjectData) -> Result<Object, ReplayEngineErro
 }
 
 pub fn extract_epoch_and_version(ev: IotaEvent) -> Result<(u64, u64), ReplayEngineError> {
-    if let serde_json::Value::Object(w) = ev.parsed_json {
+    if let Ok(serde_json::Value::Object(w)) = serde_json::Value::try_from(&ev.parsed_json) {
         let epoch = u64::from_str(&w["epoch"].to_string().replace('\"', "")).unwrap();
         let version = u64::from_str(&w["protocol_version"].to_string().replace('\"', "")).unwrap();
         return Ok((epoch, version));
