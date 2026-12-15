@@ -4,9 +4,10 @@
 use std::fmt;
 
 use anyhow::{Result, bail, ensure};
-use iota_json_rpc_types::{IotaGetPastObjectRequest, IotaObjectDataOptions};
+use iota_grpc_client::{GrpcClient, read_mask_fields::ObjectField};
+use iota_json_rpc_types::IotaObjectDataOptions;
 use iota_keys::keystore::{AccountKeystore, StoredKey};
-use iota_sdk::{IotaClient, wallet_context::WalletContext};
+use iota_sdk::wallet_context::WalletContext;
 use iota_sdk_ledger::{Ledger, LedgerSigner};
 use iota_sdk_transaction_builder::TransactionSigner;
 use iota_sdk_types::{
@@ -71,7 +72,6 @@ pub(crate) async fn sign_transaction(
     signer_address: &Address,
     auth_args: Option<(Vec<CallArg>, Vec<TypeTag>)>,
 ) -> Result<UserSignature> {
-    let iota_client = context.get_client().await?;
     let key = context.config().keystore().get_key(signer_address)?;
 
     match key {
@@ -82,6 +82,7 @@ pub(crate) async fn sign_transaction(
         // contexts), so we forward empty `CallArg` / `TypeTag` vectors and let the validator
         // reject the transaction at runtime if the on-chain function actually requires more.
         StoredKey::Account(_) => {
+            let iota_client = context.get_client().await?;
             let (auth_call_args, auth_type_args) = auth_args.unwrap_or_default();
             let initial_shared_version =
                 get_shared_object_version(&iota_client, signer_address).await?;
@@ -130,7 +131,8 @@ pub(crate) async fn sign_transaction(
                     };
 
                     let signer = ledger_signer(derivation_path, signer_address).await?;
-                    let objects = load_clear_signing_objects(&iota_client, tx).await?;
+                    let grpc_client = context.get_grpc_client().await?;
+                    let objects = load_clear_signing_objects(&grpc_client, tx).await?;
                     Ok(signer.sign_with_objects(tx, &objects).await?)
                 }
                 ExternalKeySource::Unknown(name) => {
@@ -224,33 +226,30 @@ async fn ledger_signer(
 /// versions it references, which the Ledger device needs to show what the
 /// transaction does.
 async fn load_clear_signing_objects(
-    client: &IotaClient,
+    client: &GrpcClient,
     transaction: &Transaction,
 ) -> Result<Vec<Object>> {
-    let requests = transaction
+    let refs = transaction
         .input_objects()?
         .into_iter()
         .filter_map(|input| match input {
-            InputObjectKind::ImmOrOwnedMoveObject(reference) => Some(IotaGetPastObjectRequest {
-                object_id: reference.object_id,
-                version: reference.version,
-            }),
+            InputObjectKind::ImmOrOwnedMoveObject(reference) => {
+                Some((reference.object_id, Some(reference.version)))
+            }
             _ => None,
         })
         .collect::<Vec<_>>();
-    if requests.is_empty() {
+    if refs.is_empty() {
         return Ok(Vec::new());
     }
 
     client
-        .read_api()
-        .try_multi_get_parsed_past_object(requests, IotaObjectDataOptions::bcs_lossless())
+        .objects_with_versions(refs)
+        .read_mask(ObjectField::BCS)
         .await?
+        .into_inner()
         .into_iter()
-        .map(|response| {
-            let obj: iota_types::object::Object = response.into_object()?.try_into()?;
-            Ok(obj.into_inner())
-        })
+        .map(|object| Ok(object?.object()?))
         .collect()
 }
 
