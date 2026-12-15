@@ -138,6 +138,37 @@ async fn test_drop_records_close_duration() {
     assert!(close_duration.get() >= 0);
 }
 
+/// A column family metrics report waiting for a blocking thread does not keep
+/// the database open.
+#[cfg(not(msim))]
+#[test]
+fn a_queued_metrics_report_does_not_keep_the_database_open() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("a current-thread runtime can be built");
+    runtime.block_on(async {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || blocked.recv());
+        let tmp_dir = iota_common::tempdir();
+        let map: DBMap<u32, String> = open_map(tmp_dir.path(), None);
+        let close = map.db.close_handle();
+        // Long enough for the metrics task's first tick, due at once, to fire
+        // and queue its report behind `blocker`.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(map);
+        assert!(crate::database::wait_for_database_close(close).await);
+        release
+            .send(())
+            .expect("the blocking task waits for the release");
+        blocker
+            .await
+            .expect("the blocking task does not panic")
+            .expect("the release is sent");
+    });
+}
+
 #[tokio::test]
 async fn test_multi_contain() {
     let tmp_dir = iota_common::tempdir();

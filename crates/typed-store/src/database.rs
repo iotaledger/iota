@@ -766,16 +766,21 @@ impl<K, V> DBMap<K, V> {
                 loop {
                     tokio::select! {
                         _ = interval.tick() => {
-                            if let Some(db) = db_cloned.upgrade() {
-                                let cf = cf.clone();
-                                let db_metrics = db_metrics.clone();
-                                if let Err(e) = tokio::task::spawn_blocking(move || {
-                                    Self::report_rocksdb_metrics(&db, &cf, &db_metrics);
-                                }).await {
-                                    error!("Failed to log metrics with error: {}", e);
-                                }
-                            } else {
+                            if db_cloned.strong_count() == 0 {
                                 break;
+                            }
+                            let db = db_cloned.clone();
+                            let cf = cf.clone();
+                            let db_metrics = db_metrics.clone();
+                            if let Err(e) = tokio::task::spawn_blocking(move || {
+                                // Upgraded only once the closure runs: a closure
+                                // that waits in the queue, or never runs, must not
+                                // keep the database open.
+                                if let Some(db) = db.upgrade() {
+                                    Self::report_rocksdb_metrics(&db, &cf, &db_metrics);
+                                }
+                            }).await {
+                                error!("Failed to log metrics with error: {}", e);
                             }
                         }
                         _ = &mut recv => break,
