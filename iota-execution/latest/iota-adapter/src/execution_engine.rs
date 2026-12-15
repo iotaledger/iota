@@ -50,6 +50,7 @@ mod checked {
         },
         execution_config_utils::to_binary_config,
         gas::{IotaGasStatus, IotaGasStatusAPI},
+        gas_model::units_types::Gas,
         inner_temporary_store::InnerTemporaryStore,
         iota_system_state::{ADVANCE_EPOCH_FUNCTION_NAME, AdvanceEpochParams},
         messages_checkpoint::CheckpointTimestamp,
@@ -575,7 +576,7 @@ mod checked {
                     error
                 };
                 Err(
-                    match gas_charger.charge_computation_units(rerun_computation_units) {
+                    match charge_judge_rerun(&mut gas_charger, rerun_computation_units) {
                         Ok(()) => error,
                         Err(out_of_gas) => name_authentication_error(out_of_gas, &error),
                     },
@@ -841,6 +842,20 @@ mod checked {
             None => message,
         };
         with_status_of(&error, message)
+    }
+
+    /// Charges the gas owner `rerun_computation_units` gas units of computation
+    /// for the judge's re-run of the failed authentication, on top of the gas
+    /// used. When the gas left does not cover them, all of it is used and the
+    /// charge fails with `InsufficientGas`.
+    fn charge_judge_rerun(
+        gas_charger: &mut GasCharger,
+        rerun_computation_units: u64,
+    ) -> Result<(), ExecutionError> {
+        gas_charger
+            .move_gas_status_mut()
+            .deduct_gas(Gas::new(rerun_computation_units).to_unit())
+            .map_err(|_| ExecutionErrorKind::InsufficientGas.into())
     }
 
     /// Whether the gas owner pays for a failed authentication: `None` when it
