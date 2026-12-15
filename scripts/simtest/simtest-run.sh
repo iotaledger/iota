@@ -53,6 +53,7 @@ LOG_FILE="$LOG_DIR/log"
 mkdir -p "$LOG_DIR"
 
 # Number of seeds to run every test with: seeds MSIM_TEST_SEED, MSIM_TEST_SEED + 1, ...
+# (wrapping around at the u64 maximum)
 # A process runs at most one simulation, so every seed is a separate test run.
 : ${TEST_NUM:=1}
 
@@ -63,10 +64,22 @@ echo "================================================"
 date
 echo "Using MSIM_TEST_SEED=${MSIM_TEST_SEED}, TEST_NUM=${TEST_NUM}, TEST_FILTER=${FINAL_TEST_FILTER}, logging to $LOG_DIR"
 
-for ITERATION in $(seq 0 $((TEST_NUM - 1))); do
-  SEED=$((MSIM_TEST_SEED + ITERATION))
+# Seeds are u64 values, which bash arithmetic cannot hold, so compute them in Python.
+SEEDS=$(python3 -c '
+import sys
+seed, num = sys.argv[1], sys.argv[2]
+if not (seed.isdigit() and int(seed) < 2**64):
+    sys.exit(f"MSIM_TEST_SEED must be a decimal u64, got {seed!r}")
+if not (num.isdigit() and int(num) > 0):
+    sys.exit(f"TEST_NUM must be a positive integer, got {num!r}")
+print(*((int(seed) + i) % 2**64 for i in range(int(num))))
+' "$MSIM_TEST_SEED" "$TEST_NUM") || exit 1
+
+ITERATION=0
+for SEED in $SEEDS; do
+  ITERATION=$((ITERATION + 1))
   echo ""
-  echo "Running seed $((ITERATION + 1)) of $TEST_NUM: MSIM_TEST_SEED=$SEED, logging to $LOG_FILE-$SEED"
+  echo "Running seed $ITERATION of $TEST_NUM: MSIM_TEST_SEED=$SEED, logging to $LOG_FILE-$SEED"
 
   # Each run already spreads the tests over all CPUs.
   MSIM_TEST_SEED=${SEED} \
