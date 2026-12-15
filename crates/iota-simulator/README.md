@@ -67,6 +67,8 @@ The simtest command calls `cargo nextest`, so you can add any valid `nextest` op
 
       $ scripts/simtest/seed-search.py --test simulator_tests --num-seeds 10 my_test
 
+  The test name must match exactly one test in the binary.
+
 - To check determinism, run a test twice in two separate processes with the same seed and compare the output. `scripts/simtest/check-determinism.sh` does this for a few tests and runs in CI.
 
 ## How to write simulation tests:
@@ -244,7 +246,7 @@ Once you have found the bug or the source of the flakiness, you can validate you
 
     $ scripts/simtest/seed-search.py --test my_test_binary --num-seeds 20 my_flaky_test
 
-This will run your test 20 times, each time with a different seed in its own process.
+This will run your test 20 times, each time with a different seed in its own process. The test name must match exactly one test in the binary.
 Feel free to increase `--num-seeds` - theoretically working code should work no matter how many times you repeat the test, but you probably don't have time for more than a few dozen iterations.
 
 (The nightly workflow, `scripts/simtest/simtest-run.sh`, runs all tests with more than one seed in order to pro-actively find bugs and flaky tests.)
