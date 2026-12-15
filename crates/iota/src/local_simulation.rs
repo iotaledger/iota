@@ -78,7 +78,7 @@ pub(crate) async fn execute_local_dry_run(
     let resolver = Resolver::new(FetchedPackages(store.store()));
     let IotaTransactionBlockEffects::V1(effects) = &mut response.effects;
     effects.status = IotaExecutionStatus::from_native_with_clever_error(status, &resolver).await?;
-    Ok(IotaClientCommandResult::DryRun(DryRunOutput {
+    Ok(IotaClientCommandResult::DryRunLocal(DryRunOutput {
         response,
         local: true,
     }))
@@ -130,7 +130,7 @@ pub(crate) async fn execute_local_dev_inspect(
         vec![],
         layout_resolver.as_mut(),
     )?;
-    Ok(IotaClientCommandResult::DevInspect(DevInspectOutput {
+    Ok(IotaClientCommandResult::DevInspectLocal(DevInspectOutput {
         response,
         local: true,
     }))
