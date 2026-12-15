@@ -617,7 +617,13 @@ impl EffectsCertifier {
                             .record_interaction_result(feedback_builder.ok_now(started.elapsed()));
                         update
                     }
-                    Ok(Err(e)) => Err(TransactionRequestError::Aborted(e)),
+                    Ok(Err(e)) => {
+                        tracing::debug!(
+                            authority = ?name.concise(),
+                            "Corroboration get_tx_status failed: {e}"
+                        );
+                        Err(TransactionRequestError::Aborted(e))
+                    }
                     Err(_) => {
                         monitor.record_interaction_result(feedback_builder.err_now());
                         Err(TransactionRequestError::TimedOutGettingFullEffectsAtValidator)
