@@ -976,7 +976,11 @@ impl ChannelPool {
             .user_agent("starfish")
             .unwrap()
             .tls_config(client_tls_config)
-            .unwrap();
+            .map_err(|e| {
+                ConsensusError::NetworkConfig(format!(
+                    "cannot derive TLS server name from '{address}': {e:?}"
+                ))
+            })?;
 
         // `Endpoint::connect` bounds only the TCP connect by `connect_timeout`.
         // Passing the connector in bounds every connection attempt of the
