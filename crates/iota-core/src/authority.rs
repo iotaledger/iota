@@ -3271,7 +3271,11 @@ impl AuthorityState {
                                 attestation_verdict::AuthenticationFailureBlame::Account {
                                     rerun_computation_units,
                                 } => Some(rerun_computation_units),
-                                _ => None,
+                                attestation_verdict::AuthenticationFailureBlame::Attestor {
+                                    ..
+                                }
+                                | attestation_verdict::AuthenticationFailureBlame::Undecided
+                                | attestation_verdict::AuthenticationFailureBlame::Nobody => None,
                             }
                         };
                         Some(&judge_decides)
