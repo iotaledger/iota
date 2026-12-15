@@ -1149,13 +1149,14 @@ mod tests {
         }
 
         /// A complete regular-sync response set for commit range
-        /// 1..=`num_commits`: chained commits, each committing only its leader
-        /// header and one transaction, vote headers from a quorum certifying the
-        /// last commit, and every committed header and transaction in commit
-        /// order.
+        /// 1..=`num_commits`: chained commits, each committing its leader
+        /// header, `headers_per_commit - 1` more headers of its round and one
+        /// transaction, vote headers from a quorum certifying the last commit,
+        /// and every committed header and transaction in commit order.
         fn commit_response(
             context: &Arc<Context>,
             num_commits: u32,
+            headers_per_commit: u32,
         ) -> ((Vec<Bytes>, Vec<Bytes>), Vec<Bytes>, Vec<Bytes>) {
             let mut encoder = create_encoder(context);
             let mut commits: Vec<TrustedCommit> = Vec::new();
@@ -1175,9 +1176,13 @@ mod tests {
                     author: AuthorityIndex::new_for_test(0),
                     transactions_commitment: commitment,
                 };
-                let leader_header = VerifiedBlockHeader::new_for_test(
-                    TestBlockHeader::new(round, (round - 1) as u8).build(),
-                );
+                let headers: Vec<_> = (0..headers_per_commit)
+                    .map(|i| {
+                        VerifiedBlockHeader::new_for_test(
+                            TestBlockHeader::new(round, (round - 1 + i) as u8).build(),
+                        )
+                    })
+                    .collect();
                 let previous_digest = commits
                     .last()
                     .map_or(CommitDigest::MIN, |commit| commit.digest());
@@ -1185,11 +1190,11 @@ mod tests {
                     round,
                     previous_digest,
                     0,
-                    leader_header.reference(),
-                    vec![leader_header.reference()],
+                    headers[0].reference(),
+                    headers.iter().map(|header| header.reference()).collect(),
                     vec![transaction_ref],
                 ));
-                block_headers.push(leader_header.serialized().clone());
+                block_headers.extend(headers.iter().map(|header| header.serialized().clone()));
                 transactions.push(
                     bcs::to_bytes(&SerializedTransactionsV2 {
                         transaction_ref,
@@ -1273,7 +1278,7 @@ mod tests {
         #[tokio::test]
         async fn tolerates_missing_transactions_without_misbehavior() {
             let context = Arc::new(Context::new_for_test(4).0);
-            let (commits, block_headers, mut transactions) = commit_response(&context, 2);
+            let (commits, block_headers, mut transactions) = commit_response(&context, 2, 1);
             transactions.truncate(1);
             let expected_block_headers = block_headers.clone();
             let returned_transaction_ref =
@@ -1310,7 +1315,7 @@ mod tests {
         #[tokio::test]
         async fn records_misbehavior_for_unrequested_transaction() {
             let context = Arc::new(Context::new_for_test(4).0);
-            let (commits, block_headers, _) = commit_response(&context, 2);
+            let (commits, block_headers, _) = commit_response(&context, 2, 1);
             // Serve a transaction for a round no commit in the range commits to.
             let serialized = Transaction::serialize(&[Transaction::new(vec![9u8; 16])]).unwrap();
             let mut encoder = create_encoder(&context);
@@ -1348,7 +1353,7 @@ mod tests {
         #[tokio::test]
         async fn records_misbehavior_for_unrequested_header() {
             let context = Arc::new(Context::new_for_test(4).0);
-            let (commits, mut block_headers, transactions) = commit_response(&context, 2);
+            let (commits, mut block_headers, transactions) = commit_response(&context, 2, 1);
             block_headers[1] =
                 VerifiedBlockHeader::new_for_test(TestBlockHeader::new(3, 2).build())
                     .serialized()
@@ -1365,16 +1370,16 @@ mod tests {
             assert_unprovable_faults(&inner, vec![0, 1, 0, 0]);
         }
 
-        /// A response missing the header of the second commit keeps the first
-        /// commit with its header and only its transaction, and records no
-        /// misbehavior, since an honest peer leaves out the headers it does not
-        /// store.
+        /// A response missing one of the two headers of the second commit keeps
+        /// the first commit with both its headers and only its transaction, and
+        /// records no misbehavior, since an honest peer leaves out the headers
+        /// it does not store.
         #[tokio::test]
         async fn keeps_the_commits_before_a_missing_header() {
             let context = Arc::new(Context::new_for_test(4).0);
-            let (commits, mut block_headers, transactions) = commit_response(&context, 2);
-            block_headers.truncate(1);
-            let expected_block_headers = block_headers.clone();
+            let (commits, mut block_headers, transactions) = commit_response(&context, 2, 2);
+            block_headers.truncate(3);
+            let expected_block_headers = block_headers[..2].to_vec();
             let kept_transaction_ref =
                 bcs::from_bytes::<SerializedTransactionsV2>(&transactions[0])
                     .unwrap()
@@ -1416,7 +1421,7 @@ mod tests {
         #[tokio::test]
         async fn fails_when_the_first_commit_misses_a_header() {
             let context = Arc::new(Context::new_for_test(4).0);
-            let (commits, block_headers, transactions) = commit_response(&context, 2);
+            let (commits, block_headers, transactions) = commit_response(&context, 2, 1);
 
             let (result, inner) =
                 run_fetch_once(commits, block_headers[1..].to_vec(), transactions, context).await;
@@ -1445,7 +1450,7 @@ mod tests {
             context.parameters.max_headers_per_commit_sync_fetch = 1;
             context.parameters.max_transactions_per_commit_sync_fetch = 1;
             let context = Arc::new(context);
-            let (commits, block_headers, transactions) = commit_response(&context, 3);
+            let (commits, block_headers, transactions) = commit_response(&context, 3, 1);
             let header_refs: Vec<_> = block_headers
                 .iter()
                 .map(|bytes| {
