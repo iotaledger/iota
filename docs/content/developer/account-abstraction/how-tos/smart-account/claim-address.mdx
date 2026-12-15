@@ -1,0 +1,110 @@
+---
+description: 'How to claim the address of a key with a ClaimAccount transaction, sponsor a claim, claim a MultiSig address, and handle the errors a claim can return, with the Rust SDK.'
+tags:
+  - how-to
+  - account-abstraction
+  - rust-sdk
+  - transaction
+  - sponsored-transactions
+---
+
+# Claim an Address with ClaimAccount
+
+import SmartAccountAvailability from '../../../../_snippets/developer/move/smart-account.mdx';
+import SmartAccountExamples from '../../../../_snippets/developer/move/smart-account-examples.mdx';
+
+<SmartAccountAvailability />
+
+This how-to demonstrates how to turn the address of a key into a [`SmartAccount`](../../explanations/smart-account/overview.mdx) at the same address with a `ClaimAccount` transaction, and how the address sends afterwards. Read [Claiming an Address with ClaimAccount](../../explanations/smart-account/claim-account.mdx) first: **a claim cannot be undone**, and the address refuses plain signatures from then on.
+
+:::note
+
+The Rust SDK has the claim types but no transaction builder support and no function for a claim's minimum gas budget, so the example builds the transaction and computes the budget itself.
+
+:::
+
+<SmartAccountExamples />
+
+## Example Code
+
+1. Build the claim. It carries the key as its scheme flag and raw bytes; `SmartAccountClaim::new` takes them from a `PublicKey`. The sender is the address the key derives. The gas budget must be at least the claim's minimum budget.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/claim.rs#L42-L54
+```
+
+2. A claim is a transaction kind of its own, with no commands: build it from its parts.
+
+```rust file=<rootDir>/docs/examples/rust/src/smart_account.rs#L252-L273
+```
+
+3. Compute the minimum gas budget from the transaction's gas price, four protocol parameters of the current epoch and the length of the raw key. The node refuses a claim below it with `GasBudgetTooLow`.
+
+```rust file=<rootDir>/docs/examples/rust/src/smart_account.rs#L275-L309
+```
+
+4. The key signs the claim with a plain signature, as it signed for the address before. The claim creates the account.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/claim.rs#L56-L62
+```
+
+5. From now on, the address sends as a `SmartAccount`: the key's signature over a transaction becomes the argument of the account's `MoveAuthenticator`, with the address as the account's object ID. The SDK builder reads the account from the node, so build the `MoveAuthenticator` once the claim is in a checkpoint, as `execute` waits for. A transaction sent right after the claim is executed a few commits later than usual, with no need to send it again.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/claim.rs#L64-L76
+```
+
+```rust file=<rootDir>/docs/examples/rust/src/smart_account.rs#L107-L122
+```
+
+## Sponsor a Claim
+
+A sponsor can pay for the claim of an address that holds no coins. The sponsor is the gas owner and provides the gas coin, and both the claimed key and the sponsor sign. A claim carries plain signatures only, so the sponsor must be an address that was never claimed.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/claim.rs#L105-L120
+```
+
+## Claim a MultiSig Address
+
+A MultiSig committee claims its address in the same way: `SmartAccountClaim::new_multisig` takes the committee, and members whose weights reach the threshold sign the claim. Afterwards, their MultiSig signature is the argument of the account's `MoveAuthenticator`.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/claim.rs#L131-L163
+```
+
+## Handle the Errors
+
+| Error | What it means | What to do |
+| --- | --- | --- |
+| `AccountAlreadyExplicit` | The address was claimed already, possibly earlier in this epoch by a claim still being processed. | Nothing to claim: send from the address with its `MoveAuthenticator`. |
+| `AccountClaimPending` | This validator has another claim of the address in flight; the error names it. | Wait for the named transaction's result. If it succeeded, the address is claimed. |
+| `PlainSignatureForExplicitAccount` | A plain signature for an address that is claimed, as sender or as sponsor. | Sign with the account's `MoveAuthenticator`. To sponsor a claim, use an address that was never claimed. |
+| `GasBudgetTooLow` | The budget is below the claim's minimum. | Recompute the budget for the current epoch. |
+| `IncorrectUserSignature`, "claimed public key derives …" | The key does not derive the sender. | Claim with the key of the sending address, or send from the key's address. |
+| `Unsupported`, "claim account transactions are not enabled on this network" | The network does not enable claims. | Claims are on Devnet, Testnet and local networks only. |
+
+The example checks the first and the third:
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/claim.rs#L78-L94
+```
+
+## Expected Behavior
+
+- The claim creates a shared `SmartAccount` whose object ID is the claimed address, with the built-in authenticator and the claimed key, and emits `PublicKeyAttached` and `MutableAccountCreated`. Coins and objects of the address are untouched.
+- A transaction from the address with the account's `MoveAuthenticator` succeeds; a plain signature for the address is refused with `PlainSignatureForExplicitAccount`; a second claim is refused with `AccountAlreadyExplicit`.
+
+## Full Example Code
+
+The example's name is `smart-account-claim`.
+
+<Tabs groupId="file" queryString>
+<TabItem value="example" label="claim.rs">
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/claim.rs
+```
+
+</TabItem>
+<TabItem value="shared" label="smart_account.rs (shared steps)">
+
+```rust file=<rootDir>/docs/examples/rust/src/smart_account.rs
+```
+
+</TabItem>
+</Tabs>

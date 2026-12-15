@@ -66,6 +66,11 @@ impl AuthorityState {
     /// authentication and transaction execution run together and produce full
     /// `TransactionEffects` including the accurate `computation_cost`.
     ///
+    /// A transaction that names an owned input at a version other than its
+    /// current one, such as a version an executed transaction already used,
+    /// is refused before any Move authenticator runs and without a dry run:
+    /// it can never execute.
+    ///
     /// `lock_owned_objects` is called with the owned objects among the
     /// transaction's inputs before the dry run, once they pass validation and
     /// the signers have authorized the transaction; its error is returned
@@ -117,6 +122,14 @@ impl AuthorityState {
         self.check_transaction_dependency_known_outcome(tx, epoch_store.epoch())?;
 
         let owned_objects = tx_checked_input_objects.inner().filter_owned_objects();
+        // The input checks read each owned input at the version the
+        // transaction names, and a version that an executed transaction used
+        // stays readable for a while. Such a transaction cannot execute, so it
+        // is refused before its Move authenticators and its dry run. The check
+        // only reads, so unlike `lock_owned_objects` it does not wait for the
+        // signers to authorize the transaction.
+        self.get_cache_writer()
+            .validate_owned_object_versions(&owned_objects)?;
 
         let epoch_id = epoch_store.epoch_start_config().epoch_data().epoch_id();
         let epoch_start_timestamp = epoch_store

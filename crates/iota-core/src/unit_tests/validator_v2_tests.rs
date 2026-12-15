@@ -9,7 +9,7 @@ use std::{
 
 use iota_config::node::AuthorityOverloadConfig;
 use iota_protocol_config::ProtocolConfig;
-use iota_sdk_types::{Address, ObjectId, Transaction, TransactionDigest};
+use iota_sdk_types::{Address, ObjectId, ObjectReference, Transaction, TransactionDigest};
 use iota_test_transaction_builder::TestTransactionBuilder;
 use iota_types::{
     attestation::{Attestation, AttestedTransaction},
@@ -705,6 +705,35 @@ fn execute_without_root_commit(validator: &TestValidator, transaction: Transacti
     assert!(effects.status().is_success(), "{effects:?}");
 }
 
+/// Commits the outputs of the executed `transactions` to the database, oldest
+/// first, as the checkpoint executor does.
+fn commit_outputs(validator: &TestValidator, transactions: &[TransactionDigest]) {
+    let epoch = validator.epoch_store.epoch();
+    let cache_commit = validator.state.get_cache_commit();
+    let batch = cache_commit.build_db_batch(epoch, 1, transactions);
+    cache_commit.commit_transaction_outputs(epoch, batch, transactions);
+}
+
+/// Whether the database of `validator` holds the object version that
+/// `reference` names.
+fn database_holds(validator: &TestValidator, reference: ObjectReference) -> bool {
+    validator
+        .state
+        .database_for_testing()
+        .object_exists_by_key(&reference.object_id, reference.version)
+        .unwrap()
+}
+
+/// Whether `validator` can read the object version that `reference` names,
+/// from its cache or from its database.
+fn can_read(validator: &TestValidator, reference: ObjectReference) -> bool {
+    validator
+        .state
+        .get_object_cache_reader()
+        .get_object_by_key(&reference.object_id, reference.version)
+        .is_some()
+}
+
 /// Asserts that a submission was rejected with the retriable
 /// `TransactionDependencyNotFound` for `dependency`, and returns its weight.
 fn assert_dependency_not_found(
@@ -783,6 +812,64 @@ async fn assert_conflicting_submissions_get_one_dry_run(
         "a refusal before the dry run weighs nothing"
     );
     assert_eq!(validator.state.metrics.attestation_dry_runs_total.get(), 1);
+}
+
+/// Submits `transaction` twice on `validator`. It names `used`, a version of
+/// its gas coin that an executed transaction used. Asserts that both
+/// submissions are rejected for that version, and that neither reaches
+/// consensus, keeps a soft lock or changes the coin. Returns the number of
+/// dry runs the two submissions got and the weight of each rejection.
+async fn submit_twice_on_used_gas_coin_version(
+    validator: &TestValidator,
+    submitted: &mut mpsc::Receiver<ConsensusTransaction>,
+    transaction: TransactionEnvelope,
+    used: ObjectReference,
+) -> (u64, [f32; 2]) {
+    let live = validator
+        .state
+        .get_object(&used.object_id)
+        .unwrap()
+        .object_ref();
+    assert!(
+        live.version > used.version,
+        "the coin should be past {used:?}, got {live:?}"
+    );
+    let dry_runs_before = validator.state.metrics.attestation_dry_runs_total.get();
+
+    let mut weights = [0.0; 2];
+    for weight in &mut weights {
+        let (update, rejection_weight) = validator.submit(transaction.clone()).await;
+        assert!(
+            matches!(
+                &update,
+                TxStatusUpdate::Rejected {
+                    error: IotaError::UserInput {
+                        error: UserInputError::ObjectVersionUnavailableForConsumption {
+                            provided_obj_ref,
+                            current_version,
+                        },
+                    },
+                } if *provided_obj_ref == used && *current_version == live.version
+            ),
+            "expected {used:?} to be unavailable, got {update:?}"
+        );
+        *weight = rejection_weight.value();
+    }
+
+    assert!(submitted.try_recv().is_err());
+    assert_eq!(validator.soft_locks.lock_count(), 0);
+    assert_eq!(
+        validator
+            .state
+            .get_object(&used.object_id)
+            .unwrap()
+            .object_ref(),
+        live,
+        "a rejected submission must not change the coin"
+    );
+    let dry_runs = validator.state.metrics.attestation_dry_runs_total.get() - dry_runs_before;
+
+    (dry_runs, weights)
 }
 
 fn assert_overload_rejection((update, weight): &(TxStatusUpdate, Weight)) {
@@ -1338,6 +1425,186 @@ fn used_owned_input_weighs_one_after_dry_run() {
 
     assert_eq!(weigh_owned_input_rejection(&error, true).value(), 1.0);
     assert_eq!(weigh_owned_input_rejection(&error, false).value(), 0.0);
+}
+
+/// A transaction that names a version of its gas coin that an executed
+/// transaction used is refused before its dry run, also while the database
+/// still holds that version, which is until the outputs of the executed
+/// transaction are committed to it. The refusal weighs nothing, and a second
+/// submission of the same transaction is refused the same way.
+#[tokio::test]
+async fn used_gas_coin_version_still_in_database_gets_no_dry_run() {
+    telemetry_subscribers::init_for_testing();
+    let _guard = enable_attestation();
+
+    let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
+    let (ids, objects) = objects_owned_by(sender, 3);
+    let (validator, mut submitted) =
+        TestValidator::new(&objects, AuthorityOverloadConfig::default()).await;
+    let gas = ids[2];
+    let used = validator.state.get_object(&gas).unwrap().object_ref();
+    let first = transfer(&validator.state, sender, &sender_key, ids[0], gas);
+    let second = transfer(&validator.state, sender, &sender_key, ids[1], gas);
+    execute_without_root_commit(&validator, first);
+    assert!(database_holds(&validator, used));
+
+    let (dry_runs, weights) =
+        submit_twice_on_used_gas_coin_version(&validator, &mut submitted, second, used).await;
+
+    assert_eq!(dry_runs, 0);
+    assert_eq!(weights, [0.0, 0.0]);
+}
+
+/// Like [`used_gas_coin_version_still_in_database_gets_no_dry_run()`], after
+/// the outputs are committed and the database no longer holds the used
+/// version. The cache still holds it, because a transaction executed on this
+/// validator wrote it.
+#[tokio::test]
+async fn used_gas_coin_version_still_in_cache_gets_no_dry_run() {
+    telemetry_subscribers::init_for_testing();
+    let _guard = enable_attestation();
+
+    let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
+    let (ids, objects) = objects_owned_by(sender, 4);
+    let (validator, mut submitted) =
+        TestValidator::new(&objects, AuthorityOverloadConfig::default()).await;
+    let gas = ids[3];
+    // The cache gets a version only from the transaction that writes it, so
+    // one transaction first moves the coin off its starting version.
+    let writer = transfer(&validator.state, sender, &sender_key, ids[0], gas);
+    let writer_digest = *writer.digest();
+    execute_without_root_commit(&validator, writer);
+    commit_outputs(&validator, &[writer_digest]);
+    let used = validator.state.get_object(&gas).unwrap().object_ref();
+    let first = transfer(&validator.state, sender, &sender_key, ids[1], gas);
+    let first_digest = *first.digest();
+    let second = transfer(&validator.state, sender, &sender_key, ids[2], gas);
+    execute_without_root_commit(&validator, first);
+    commit_outputs(&validator, &[first_digest]);
+    assert!(!database_holds(&validator, used));
+    assert!(can_read(&validator, used), "the cache should hold {used:?}");
+
+    let (dry_runs, weights) =
+        submit_twice_on_used_gas_coin_version(&validator, &mut submitted, second, used).await;
+
+    assert_eq!(dry_runs, 0);
+    assert_eq!(weights, [0.0, 0.0]);
+}
+
+/// A used version of the gas coin that neither the database nor the cache
+/// holds is refused before any dry run, and the refusal weighs nothing. The
+/// coin starts in the database, so the cache has only the version that the
+/// executed transaction wrote.
+#[tokio::test]
+async fn used_gas_coin_version_gone_from_database_and_cache_gets_no_dry_run() {
+    telemetry_subscribers::init_for_testing();
+    let _guard = enable_attestation();
+
+    let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
+    let (ids, objects) = objects_owned_by(sender, 3);
+    let (validator, mut submitted) =
+        TestValidator::new(&objects, AuthorityOverloadConfig::default()).await;
+    let gas = ids[2];
+    let used = validator.state.get_object(&gas).unwrap().object_ref();
+    let first = transfer(&validator.state, sender, &sender_key, ids[0], gas);
+    let first_digest = *first.digest();
+    let second = transfer(&validator.state, sender, &sender_key, ids[1], gas);
+    execute_without_root_commit(&validator, first);
+    commit_outputs(&validator, &[first_digest]);
+    assert!(!can_read(&validator, used));
+
+    let (dry_runs, weights) =
+        submit_twice_on_used_gas_coin_version(&validator, &mut submitted, second, used).await;
+
+    assert_eq!(dry_runs, 0);
+    assert_eq!(weights, [0.0, 0.0]);
+}
+
+/// Like [`used_gas_coin_version_still_in_cache_gets_no_dry_run()`], for a
+/// Move account, whose authenticators run before its dry run. The account's
+/// key changes after the transaction is signed, and a transaction signed with
+/// the replaced key on a live coin fails its Move authentication at weight
+/// one. The transaction on the used version gets the version error at no
+/// weight instead, so it is refused before its authenticators run.
+#[tokio::test]
+async fn move_account_transaction_on_used_gas_coin_version_is_refused_before_authenticators() {
+    telemetry_subscribers::init_for_testing();
+    let _guard = enable_attestation();
+
+    let mut env = AbstractAccountTestEnv::new().await;
+    let (first, second) = env.account_transactions_on_one_coin();
+    let used = first.gas()[0];
+    let effects = env.submit(first, None).await;
+    assert!(effects.status().is_success(), "{effects:?}");
+    let replaced_key = env.rotate_owner_key().await;
+    let (validator, mut submitted) = TestValidator::from_state(env.authority.clone());
+    assert!(can_read(&validator, used), "the cache should hold {used:?}");
+
+    let (update, weight) = validator
+        .submit(env.account_transaction_signed_with(&replaced_key))
+        .await;
+    assert!(
+        matches!(
+            update,
+            TxStatusUpdate::Rejected {
+                error: IotaError::MoveAuthenticatorExecutionFailure { .. }
+            }
+        ),
+        "expected a failed Move authentication, got {update:?}"
+    );
+    assert_eq!(weight.value(), 1.0);
+
+    let (dry_runs, weights) =
+        submit_twice_on_used_gas_coin_version(&validator, &mut submitted, second, used).await;
+
+    assert_eq!(dry_runs, 0);
+    assert_eq!(weights, [0.0, 0.0]);
+}
+
+/// A transaction that executes on this validator while its own submission
+/// waits for a dry run, as one submitted through another validator can, has
+/// used its owned inputs once the dry run frees. The submission gets the
+/// effects of the transaction, without a dry run.
+#[tokio::test]
+async fn transaction_executed_while_waiting_for_dry_run_gets_its_effects() {
+    telemetry_subscribers::init_for_testing();
+    let _guard = enable_attestation();
+
+    let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
+    let (ids, objects) = objects_owned_by(sender, 2);
+    let (validator, mut submitted) = TestValidator::new(&objects, dry_run_limits(1, 1)).await;
+    let tx = transfer(&validator.state, sender, &sender_key, ids[0], ids[1]);
+    let tx_digest = *tx.digest();
+
+    let held = validator.state.acquire_attestation_permit().await.unwrap();
+    let waiting = tokio::spawn({
+        let validator = validator.clone();
+        let tx = tx.clone();
+
+        async move { validator.submit(tx).await }
+    });
+    wait_until_queued(&validator, 1).await;
+
+    execute_without_root_commit(&validator, tx);
+    let effects = validator
+        .state
+        .get_transaction_cache_reader()
+        .try_get_executed_effects(&tx_digest)
+        .unwrap()
+        .expect("the transaction should have executed");
+    drop(held);
+
+    let (update, _) = waiting.await.unwrap();
+    assert!(
+        matches!(
+            &update,
+            TxStatusUpdate::Executed { effects_digest, .. } if *effects_digest == effects.digest()
+        ),
+        "expected the effects of the executed transaction, got {update:?}"
+    );
+    assert_eq!(validator.state.metrics.attestation_dry_runs_total.get(), 0);
+    assert_eq!(validator.soft_locks.lock_count(), 0);
+    assert!(submitted.try_recv().is_err());
 }
 
 /// Submits to `submit_single_tx`, with `enable_validator_attestation` on,
