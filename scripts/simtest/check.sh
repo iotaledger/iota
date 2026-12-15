@@ -21,8 +21,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-export SIMTEST_STATIC_INIT_MOVE=$root_dir"/examples/move/basics"
-
 RUST_FLAGS=('"--cfg"' '"msim"')
 
 if [ -n "$LOCAL_MSIM_PATH" ]; then

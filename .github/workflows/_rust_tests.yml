@@ -207,6 +207,15 @@ jobs:
 
           eval "./scripts/ci_tests/rust_tests.sh $ARGS"
 
+      - name: check determinism
+        # Runs a few simtests twice in separate processes and compares their output.
+        run: |
+          if [ -d target/simulator ]; then
+            scripts/simtest/check-determinism.sh
+          else
+            echo "No simtest binaries were built, so there is nothing to check."
+          fi
+
   rust-simtests-cancel:
     needs: [rust-simtests]
     if: failure() && !inputs.isNightly

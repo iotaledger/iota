@@ -12,9 +12,6 @@ fi
 # apply git patch
 git apply ./scripts/simtest/config-patch
 
-root_dir=$(git rev-parse --show-toplevel)
-export SIMTEST_STATIC_INIT_MOVE=$root_dir"/examples/move/basics"
-
 cargo ci-clippy
 
 # remove the patch

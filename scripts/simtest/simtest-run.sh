@@ -52,29 +52,44 @@ LOG_FILE="$LOG_DIR/log"
 # create the log directory if it doesn't exist
 mkdir -p "$LOG_DIR"
 
-# By default run 1 iteration for each test, if not specified.
+# Number of seeds to run every test with: seeds MSIM_TEST_SEED, MSIM_TEST_SEED + 1, ...
+# A process runs at most one simulation, so every seed is a separate test run.
 : ${TEST_NUM:=1}
 
 echo ""
 echo "================================================"
-echo "Running e2e simtests with $TEST_NUM iterations"
+echo "Running e2e simtests with $TEST_NUM seeds"
 echo "================================================"
 date
-echo "Using MSIM_TEST_SEED=${MSIM_TEST_SEED}, MSIM_TEST_NUM=${TEST_NUM}, TEST_FILTER=${FINAL_TEST_FILTER}, logging to $LOG_FILE"
+echo "Using MSIM_TEST_SEED=${MSIM_TEST_SEED}, TEST_NUM=${TEST_NUM}, TEST_FILTER=${FINAL_TEST_FILTER}, logging to $LOG_DIR"
 
-# This command runs many different tests, so it already uses all CPUs fairly efficiently, and
-# don't need to be done inside of the for loop below.
-# TODO: this logs directly to stdout since it is not being run in parallel. is that ok?
+for ITERATION in $(seq 0 $((TEST_NUM - 1))); do
+  SEED=$((MSIM_TEST_SEED + ITERATION))
+  echo ""
+  echo "Running seed $((ITERATION + 1)) of $TEST_NUM: MSIM_TEST_SEED=$SEED, logging to $LOG_FILE-$SEED"
+
+  # Each run already spreads the tests over all CPUs.
+  MSIM_TEST_SEED=${SEED} \
+  MSIM_WATCHDOG_TIMEOUT_MS=${MSIM_WATCHDOG_TIMEOUT_MS} \
+  scripts/simtest/cargo-simtest simtest \
+    --color always \
+    --test-threads "$NUM_CPUS" \
+    --package iota-core \
+    --package iota-e2e-tests \
+    --profile simtestnightly \
+    -E "$FINAL_TEST_FILTER" 2>&1 | tee "$LOG_FILE-$SEED"
+done
+
+echo ""
+echo "==========================="
+echo "Running determinism check"
+echo "==========================="
+date
+
+# Runs a few tests twice in separate processes and compares their output.
+echo "Using MSIM_TEST_SEED=${MSIM_TEST_SEED}, logging to $LOG_DIR/determinism-log"
 MSIM_TEST_SEED=${MSIM_TEST_SEED} \
-MSIM_TEST_NUM=${TEST_NUM} \
-MSIM_WATCHDOG_TIMEOUT_MS=${MSIM_WATCHDOG_TIMEOUT_MS} \
-scripts/simtest/cargo-simtest simtest \
-  --color always \
-  --test-threads "$NUM_CPUS" \
-  --package iota-core \
-  --package iota-e2e-tests \
-  --profile simtestnightly \
-  -E "$FINAL_TEST_FILTER" 2>&1 | tee "$LOG_FILE"
+scripts/simtest/check-determinism.sh 2>&1 | tee "$LOG_DIR/determinism-log"
 
 echo ""
 echo "============================================="
