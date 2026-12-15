@@ -12,42 +12,27 @@
 #
 # The test binaries are not built here: build them first, e.g. with
 #   scripts/simtest/cargo-simtest simtest --no-run
-# The newest matching binary under target/simulator is used.
+# Each test below is looked up by name, without its module path, in the newest
+# binary of every test target of iota-e2e-tests, and must be found exactly once.
 #
 # MSIM_TEST_SEED (default 1) selects the seed used for both runs of every test.
 
 set -euo pipefail
 
-# Test binary of iota-e2e-tests and test name, one pair per line.
 TESTS=(
-  "simulator_tests test_futures_ordered"
-  "simulator_tests test_futures_unordered"
-  "simulator_tests test_select_unbiased"
-  "simulator_tests test_hash_collections"
-  "simulator_tests test_net_determinism"
-  "full_node_tests test_full_node_sync_flood"
-  "reconfiguration_tests test_passive_reconfig_determinism"
-  "reconfiguration_tests test_reconfig_with_committee_change_stress"
+  test_futures_ordered
+  test_futures_unordered
+  test_select_unbiased
+  test_hash_collections
+  test_net_determinism
+  test_full_node_sync_flood
+  test_passive_reconfig_determinism
+  test_reconfig_with_committee_change_stress
 )
 SEED="${MSIM_TEST_SEED:-1}"
 
 ROOT_DIR=$(git rev-parse --show-toplevel)
 PACKAGE_DIR="$ROOT_DIR/crates/iota-e2e-tests"
-
-# Cargo puts test binaries in target/simulator/deps, or with the newer build
-# directory layout in target/simulator/build/<package>/<hash>/out.
-find_binary() {
-  local name="$1" f
-  while IFS= read -r f; do
-    case "$f" in *.d) continue ;; esac
-    if [ -x "$f" ]; then
-      echo "$f"
-      return 0
-    fi
-  done < <(ls -t "$ROOT_DIR"/target/simulator/deps/"$name"-* \
-    "$ROOT_DIR"/target/simulator/build/iota-e2e-tests/*/out/"$name"-* 2>/dev/null)
-  return 1
-}
 
 WORK_DIR=$(mktemp -d)
 remove_work_dir=1
@@ -59,6 +44,102 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+
+# Prints the newest executable binary of the test target NAME. Cargo puts test
+# binaries in <build dir>/simulator/deps (the target dir unless a build dir is
+# set), or with the newer build directory layout in
+# <build dir>/simulator/build/<package>/<hash>/out.
+find_binary() {
+  local name="${1//-/_}" f
+  while IFS= read -r f; do
+    case "$f" in *.d) continue ;; esac
+    if [ -x "$f" ]; then
+      echo "$f"
+      return 0
+    fi
+  done < <(ls -t "$TARGET_DIR"/simulator/deps/"$name"-* \
+    "$BUILD_DIR"/simulator/deps/"$name"-* \
+    "$BUILD_DIR"/simulator/build/iota-e2e-tests/*/out/"$name"-* 2>/dev/null)
+  return 1
+}
+
+# Prints the test target, the binary and the full name of the only test named
+# NAME, separated by tabs, or fails if there is no such test or more than one.
+find_test() {
+  local name="$1" matches count
+  matches=$(awk -F '\t' -v name="$name" \
+    '$3 == name || substr($3, length($3) - length(name) - 1) == "::" name' \
+    "$TESTS_LIST")
+  count=$(grep -c . <<<"$matches" || true)
+  if [ "$count" -eq 1 ]; then
+    echo "$matches"
+    return 0
+  fi
+  if [ "$count" -eq 0 ]; then
+    echo "FAIL: no test named '$name' in the test binaries of iota-e2e-tests."
+    if [ "${#missing_targets[@]}" -gt 0 ]; then
+      echo "These test targets have no binary: ${missing_targets[*]}"
+      echo "Build them first, e.g.: scripts/simtest/cargo-simtest simtest --no-run"
+    fi
+    if [ "${#unlisted_targets[@]}" -gt 0 ]; then
+      echo "These test binaries could not list their tests: ${unlisted_targets[*]}"
+    fi
+    if [ "${#missing_targets[@]}" -eq 0 ] && [ "${#unlisted_targets[@]}" -eq 0 ]; then
+      echo "Check the test name in TESTS in $0."
+    fi
+  else
+    echo "FAIL: more than one test named '$name':"
+    echo "$matches"
+  fi >&2
+  return 1
+}
+
+# The test targets of iota-e2e-tests, after the target and build directories.
+if ! cargo metadata --no-deps --format-version 1 --manifest-path "$ROOT_DIR/Cargo.toml" \
+  >"$WORK_DIR/metadata.json"; then
+  echo "FAIL: cargo metadata failed"
+  exit 1
+fi
+if ! metadata=$(python3 -c '
+import json, sys
+metadata = json.load(open(sys.argv[1]))
+print(metadata["target_directory"])
+print(metadata.get("build_directory", metadata["target_directory"]))
+for package in metadata["packages"]:
+    if package["name"] == "iota-e2e-tests":
+        for target in package["targets"]:
+            if "test" in target["kind"]:
+                print(target["name"])
+' "$WORK_DIR/metadata.json"); then
+  echo "FAIL: could not read the test targets from the cargo metadata"
+  exit 1
+fi
+metadata_lines=()
+while IFS= read -r line; do
+  metadata_lines+=("$line")
+done <<<"$metadata"
+TARGET_DIR="${metadata_lines[0]}"
+BUILD_DIR="${metadata_lines[1]}"
+
+# Every test of every built test target, as
+# "<test target>\t<binary>\t<full test name>" lines.
+TESTS_LIST="$WORK_DIR/tests.list"
+: >"$TESTS_LIST"
+missing_targets=()
+unlisted_targets=()
+for target in "${metadata_lines[@]:2}"; do
+  if ! binary=$(find_binary "$target"); then
+    missing_targets+=("$target")
+    continue
+  fi
+  if ! listed=$("$binary" --list --format terse 2>/dev/null); then
+    unlisted_targets+=("$target")
+    continue
+  fi
+  while IFS= read -r line; do
+    case "$line" in *": test") printf '%s\t%s\t%s\n' "$target" "$binary" "${line%: test}" ;; esac
+  done <<<"$listed" >>"$TESTS_LIST"
+done
 
 # Reduces a run's output to the content that must match between two processes:
 # drops ANSI colors, log timestamps, test durations, temp dir paths (each run has
@@ -79,10 +160,11 @@ normalize() {
     -e 's/(expected socket receive buffer size to be at least [0-9]+, got )[0-9]+/\1N/g'
 }
 
-# run INDEX RUN BINARY TEST: runs TEST once and writes its normalized output
-# and exit code to the work dir.
+# run INDEX RUN BINARY TEST MODULE: runs TEST once and writes its normalized
+# output and exit code to the work dir. MODULE is the Rust path of the test's
+# module, whose debug logs are kept.
 run() {
-  local index="$1" run="$2" binary="$3" test="$4"
+  local index="$1" run="$2" binary="$3" test="$4" module="$5"
   local prefix="$WORK_DIR/run$run-$index"
   mkdir -p "$prefix-tmp"
   # RUST_LOG is set here rather than inherited: CI sets RUST_LOG=error, which
@@ -94,7 +176,7 @@ run() {
       TMPDIR="$prefix-tmp" \
       MSIM_TEST_SEED="$SEED" \
       MSIM_WATCHDOG_TIMEOUT_MS="${MSIM_WATCHDOG_TIMEOUT_MS:-360000}" \
-      RUST_LOG="iota=debug,simulator_tests=debug,info" \
+      RUST_LOG="iota=debug,$module=debug,info" \
       "$binary" --exact "$test" --test-threads 1 --nocapture
   ) 2>&1 | normalize >"$prefix.log"
   echo "${PIPESTATUS[0]}" >"$prefix.rc"
@@ -104,19 +186,23 @@ run() {
 
 echo "Determinism check: running ${#TESTS[@]} tests twice in separate processes, MSIM_TEST_SEED=$SEED"
 
-pids=()
 binaries=()
+names=()
+modules=()
 for index in "${!TESTS[@]}"; do
-  read -r name test <<<"${TESTS[$index]}"
-  if ! binary=$(find_binary "$name"); then
-    echo "FAIL: no executable '$name' test binary under target/simulator."
-    echo "Build it first, e.g.: scripts/simtest/cargo-simtest simtest --no-run"
-    exit 1
-  fi
+  match=$(find_test "${TESTS[$index]}") || exit 1
+  IFS=$'\t' read -r target binary test <<<"$match"
   binaries[index]="$binary"
-  run "$index" 1 "$binary" "$test" &
+  names[index]="$test"
+  modules[index]="${target//-/_}"
+  case "$test" in *::*) modules[index]+="::${test%::*}" ;; esac
+done
+
+pids=()
+for index in "${!TESTS[@]}"; do
+  run "$index" 1 "${binaries[index]}" "${names[index]}" "${modules[index]}" &
   pids+=($!)
-  run "$index" 2 "$binary" "$test" &
+  run "$index" 2 "${binaries[index]}" "${names[index]}" "${modules[index]}" &
   pids+=($!)
 done
 for pid in "${pids[@]}"; do
@@ -125,7 +211,7 @@ done
 
 failed=0
 for index in "${!TESTS[@]}"; do
-  read -r name test <<<"${TESTS[$index]}"
+  test="${names[index]}"
   log1="$WORK_DIR/run1-$index.log"
   log2="$WORK_DIR/run2-$index.log"
   rc1=$(cat "$WORK_DIR/run1-$index.rc")
@@ -134,14 +220,20 @@ for index in "${!TESTS[@]}"; do
 
   # A test that fails the same way twice is a failure, not a determinism pass.
   if [ "$rc1" -ne 0 ] || [ "$rc2" -ne 0 ]; then
-    echo "FAIL: $label did not pass (exit codes $rc1 and $rc2). Output of the first run:"
-    tail -n 80 "$log1" || true
+    echo "FAIL: $label did not pass (exit codes $rc1 and $rc2)."
+    for run in 1 2; do
+      rc=$rc1 log=$log1
+      [ "$run" = 1 ] || { rc=$rc2 log=$log2; }
+      [ "$rc" -eq 0 ] && continue
+      echo "Output of run $run:"
+      tail -n 80 "$log" || true
+    done
     failed=1
     continue
   fi
-  # Guards against a run that executed nothing, e.g. after a test was renamed.
+  # Guards against a run that executed nothing, e.g. for an ignored test.
   if ! grep -q 'test result: ok\. 1 passed' "$log1"; then
-    echo "FAIL: $label did not run exactly one test; check the test name."
+    echo "FAIL: $label did not run exactly one test; check that it is not ignored."
     failed=1
     continue
   fi
