@@ -19,7 +19,7 @@ use iota_macros::sim_test;
 use iota_node::IotaNodeHandle;
 use iota_protocol_config::{Chain, ProtocolConfig};
 use iota_sdk_types::{
-    Address, GasCostSummary, TransactionExpiration,
+    Address, GasCostSummary, Identifier, ObjectId, TransactionExpiration,
     crypto::{Intent, IntentMessage, IntentScope},
 };
 use iota_swarm_config::genesis_config::{ValidatorGenesisConfig, ValidatorGenesisConfigBuilder};
@@ -44,12 +44,12 @@ use iota_types::{
     },
     messages_grpc::{HandleCapabilityNotificationRequestV1, HandleCertificateRequestV1},
     supported_protocol_versions::SupportedProtocolVersions,
-    transaction::{TransactionAPI, VerifiedTransaction},
+    transaction::{CallArg, TransactionAPI, VerifiedTransaction},
 };
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use rand08::{SeedableRng, rngs::StdRng};
 use test_cluster::{TestCluster, TestClusterBuilder, override_pcool_flow};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 #[sim_test]
 async fn advance_epoch_tx_test() {
@@ -2051,6 +2051,89 @@ async fn test_validator_scores_reach_their_validator_after_join() {
         new_authority_name.concise(),
         rows.join("\n"),
     );
+}
+
+/// The other validators keep closing epochs after a validator sets an IPv6
+/// address as its next-epoch primary address.
+#[sim_test]
+async fn epochs_close_with_an_ipv6_primary_address() {
+    let test_cluster = TestClusterBuilder::new()
+        .with_num_validators(4)
+        .build()
+        .await;
+    let ipv6_validator = test_cluster
+        .swarm
+        .validator_node_handles()
+        .into_iter()
+        .next()
+        .unwrap();
+    let address = ipv6_validator.with(|node| node.get_config().iota_address());
+    let gas = test_cluster
+        .wallet
+        .get_one_gas_object_owned_by_address(address)
+        .await
+        .unwrap()
+        .unwrap();
+    let rgp = test_cluster.get_reference_gas_price().await;
+    let ipv6_address = "/ip6/::1/udp/8081";
+    let tx = ipv6_validator.with(|node| {
+        TestTransactionBuilder::new(address, gas, rgp)
+            .move_call(
+                ObjectId::SYSTEM,
+                Identifier::IOTA_SYSTEM_MODULE.as_str(),
+                "update_validator_next_epoch_primary_address",
+                vec![
+                    CallArg::IOTA_SYSTEM_MUTABLE,
+                    CallArg::Pure(bcs::to_bytes(ipv6_address.as_bytes()).unwrap()),
+                ],
+            )
+            .build_and_sign(node.get_config().account_key_pair.keypair())
+    });
+    test_cluster.execute_transaction(tx).await;
+
+    // The simulator has no IPv6 sockets, so this validator cannot bind its
+    // consensus server at the new address. The other three hold a quorum.
+    let name = ipv6_validator.with(|node| node.state().name);
+    test_cluster.stop_node(&name);
+    let running: Vec<_> = test_cluster
+        .swarm
+        .validator_nodes()
+        .filter(|node| node.name() != name)
+        .map(|node| node.get_node_handle().unwrap())
+        .collect();
+
+    for epoch in 1..=2 {
+        for handle in &running {
+            handle
+                .with_async(|node| async move { node.close_epoch_for_testing().await.unwrap() })
+                .await;
+        }
+        // `close_epoch_for_testing` closes the epoch of the current epoch store,
+        // so wait for every validator to swap in the new one.
+        for handle in &running {
+            timeout(Duration::from_secs(60), async {
+                while handle.with(|node| node.state().epoch_store_for_testing().epoch()) < epoch {
+                    sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        if epoch == 1 {
+            let primary_address = running[0].with(|node| {
+                node.state()
+                    .get_iota_system_state_object_for_testing()
+                    .unwrap()
+                    .into_iota_system_state_summary()
+                    .iter_committee_members()
+                    .find(|validator| validator.iota_address == address)
+                    .unwrap()
+                    .primary_address
+                    .clone()
+            });
+            assert_eq!(primary_address, ipv6_address);
+        }
+    }
 }
 
 /// Generates an authority key pair whose public key sorts below almost every

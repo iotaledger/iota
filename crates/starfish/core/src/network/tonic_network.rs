@@ -2105,15 +2105,15 @@ pub(crate) fn chunk_data(data: Vec<Bytes>, chunk_limit: usize) -> Vec<Vec<Bytes>
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     use bytes::Bytes;
     use futures::{StreamExt as _, stream};
     use parking_lot::Mutex;
-    use starfish_config::{AuthorityIndex, HEADERS_PER_FETCH_CEILING};
+    use starfish_config::{AuthorityIndex, Committee, HEADERS_PER_FETCH_CEILING};
 
     use super::{
-        CONSENSUS_SERVICE_METHODS, CONSENSUS_SERVICE_PATH_PREFIX, ChunkStream,
+        CONSENSUS_SERVICE_METHODS, CONSENSUS_SERVICE_PATH_PREFIX, ChannelPool, ChunkStream,
         FetchBlockHeadersResponse, FetchCommitsAndTransactionsResponse, FetchTransactionsResponse,
         TonicClient, TonicManager, UNKNOWN_ROUTE, collect_block_headers,
         collect_commits_and_transactions, collect_transactions, commit_and_header_messages,
@@ -4082,5 +4082,27 @@ mod tests {
             Err(ConsensusError::TooManyCommitBytes { size, limit, .. })
                 if size == max_commits_bytes + 1 && limit == max_commits_bytes
         ));
+    }
+
+    /// The TLS server name derived from an IPv6 address keeps its brackets and
+    /// is invalid, so connecting to such a peer returns an error.
+    #[tokio::test]
+    async fn get_channel_to_an_ipv6_address_returns_an_error() {
+        let (mut context, keys) = Context::new_for_test(4);
+        let peer = AuthorityIndex::new_for_test(1);
+        let mut authorities: Vec<_> = context
+            .committee
+            .authorities()
+            .map(|(_, authority)| authority.clone())
+            .collect();
+        authorities[peer.value()].address = "/ip6/::1/udp/9000".parse().unwrap();
+        context.committee = Committee::new(context.committee.epoch(), authorities);
+        let channel_pool = ChannelPool::new(Arc::new(context));
+
+        let result = channel_pool
+            .get_channel(keys[0].0.clone(), peer, Duration::from_secs(1))
+            .await;
+
+        assert!(matches!(result, Err(ConsensusError::NetworkConfig(_))));
     }
 }
