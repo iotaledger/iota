@@ -6,11 +6,11 @@ use std::{cell::RefCell, collections::HashSet, path::PathBuf, rc::Rc, sync::Arc}
 
 use iota_adapter_latest::{
     adapter::{new_move_vm, run_metered_move_bytecode_verifier},
-    execution_engine::{
-        authenticate_then_execute_transaction_to_effects, authenticate_transaction,
-        execute_genesis_state_update, execute_transaction_to_effects,
-    },
+    execution_engine::{execute_genesis_state_update, execute_transaction_to_effects},
     execution_mode,
+    move_authentication::{
+        authenticate_then_execute_transaction_to_effects, authenticate_transaction,
+    },
     type_layout_resolver::TypeLayoutResolver,
 };
 use iota_move_natives_latest::all_natives;
