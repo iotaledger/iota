@@ -547,19 +547,26 @@ impl AuthorityPerpetualTables {
         spawn_monitored_task!(async move {
             let last_processed = Arc::new(Mutex::new(HashMap::new()));
             loop {
-                let Some(tables) = perpetual_tables.upgrade() else {
+                if perpetual_tables.strong_count() == 0 {
                     break;
-                };
+                }
+                let tables = perpetual_tables.clone();
                 let state = last_processed.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    tables.compact_next_sst_file(delay_days, &state)
+                    // Upgraded only once the closure runs: a closure that
+                    // waits in the queue, or never runs, must not keep the
+                    // database open.
+                    tables
+                        .upgrade()
+                        .map(|tables| tables.compact_next_sst_file(delay_days, &state))
                 })
                 .await;
                 let mut sleep_interval_secs = 1;
                 match result {
+                    Ok(None) => break,
                     Err(err) => error!("Failed to compact sst file: {:?}", err),
-                    Ok(Err(err)) => error!("Failed to compact sst file: {:?}", err),
-                    Ok(Ok(None)) => {
+                    Ok(Some(Err(err))) => error!("Failed to compact sst file: {:?}", err),
+                    Ok(Some(Ok(None))) => {
                         sleep_interval_secs = 3600;
                     }
                     _ => {}
@@ -1200,5 +1207,22 @@ mod tests {
         perpetual_db
             .compact_next_sst_file(0, &Mutex::new(HashMap::new()))
             .unwrap();
+    }
+
+    /// A compaction pass waiting for a blocking thread does not keep the
+    /// database open.
+    #[cfg(not(msim))]
+    #[test]
+    fn a_queued_periodic_compaction_does_not_keep_the_database_open() {
+        crate::test_utils::run_with_the_blocking_thread_busy(async {
+            let tmp_dir = iota_common::tempdir();
+            let perpetual_db = Arc::new(AuthorityPerpetualTables::open(tmp_dir.path(), None));
+            let close = perpetual_db.objects.db.close_handle();
+            perpetual_db.spawn_periodic_compaction(0);
+            // Long enough for the compaction task to queue its first pass.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(perpetual_db);
+            assert!(typed_store::database::wait_for_database_close(close).await);
+        });
     }
 }

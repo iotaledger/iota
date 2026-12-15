@@ -517,21 +517,31 @@ impl<B: BucketReopen + Send + Sync + 'static> EpochBuckets<B> {
             let mut interval = tokio::time::interval(SIZE_REPORT_PERIOD);
             loop {
                 interval.tick().await;
-                let (Some(db), Some(buckets)) = (db.upgrade(), buckets.upgrade()) else {
+                let Some(buckets) = buckets.upgrade() else {
                     break;
                 };
+                if db.strong_count() == 0 {
+                    break;
+                }
                 let epochs: Vec<EpochId> = buckets.read().keys().copied().collect();
                 drop(buckets);
+                let db = db.clone();
                 let size = tokio::task::spawn_blocking(move || {
-                    epochs
-                        .into_iter()
-                        .filter_map(|epoch| {
-                            db.sst_files_size(&bucket_cf_name(cf_prefix, epoch)).ok()
-                        })
-                        .sum::<u64>()
+                    // Upgraded only once the closure runs: a closure that
+                    // waits in the queue, or never runs, must not keep the
+                    // database open.
+                    let db = db.upgrade()?;
+                    Some(
+                        epochs
+                            .into_iter()
+                            .filter_map(|epoch| {
+                                db.sst_files_size(&bucket_cf_name(cf_prefix, epoch)).ok()
+                            })
+                            .sum::<u64>(),
+                    )
                 })
                 .await;
-                if let Ok(size) = size {
+                if let Ok(Some(size)) = size {
                     DBMetrics::get()
                         .cf_metrics
                         .rocksdb_total_sst_files_size
@@ -1484,5 +1494,21 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         assert_eq!(gauge.get(), expected as i64);
+    }
+
+    /// A size report waiting for a blocking thread does not keep the database
+    /// open.
+    #[cfg(not(msim))]
+    #[test]
+    fn a_queued_size_report_does_not_keep_the_database_open() {
+        crate::test_utils::run_with_the_blocking_thread_busy(async {
+            let (buckets, _dir) = test_buckets(&[0]);
+            let close = buckets.db.close_handle();
+            // Long enough for the first tick of the size report, due at once,
+            // to fire and queue its closure.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(buckets);
+            assert!(wait_for_database_close(close).await);
+        });
     }
 }

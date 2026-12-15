@@ -19,7 +19,7 @@ use rocksdb::{
     SnapshotWithThreadMode, WriteBatch,
 };
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::{sync::oneshot, time::Instant};
+use tokio::sync::oneshot;
 use tracing::{debug, error, info, instrument, warn};
 use typed_store_error::TypedStoreError;
 
@@ -40,6 +40,16 @@ use crate::{
         prefix_iterator_bounds_with_range,
     },
 };
+
+// Under the simulator, tokio's clock panics on a thread that runs outside the
+// simulation, and a database can be dropped on such a thread when the
+// simulation ends. The standard clock works on every thread and returns
+// simulated time inside the simulation. Other builds use tokio's clock, which
+// tests can pause.
+#[cfg(msim)]
+type Instant = std::time::Instant;
+#[cfg(not(msim))]
+type Instant = tokio::time::Instant;
 
 #[derive(Clone)]
 pub(crate) enum ColumnFamily {
@@ -766,16 +776,21 @@ impl<K, V> DBMap<K, V> {
                 loop {
                     tokio::select! {
                         _ = interval.tick() => {
-                            if let Some(db) = db_cloned.upgrade() {
-                                let cf = cf.clone();
-                                let db_metrics = db_metrics.clone();
-                                if let Err(e) = tokio::task::spawn_blocking(move || {
-                                    Self::report_rocksdb_metrics(&db, &cf, &db_metrics);
-                                }).await {
-                                    error!("Failed to log metrics with error: {}", e);
-                                }
-                            } else {
+                            if db_cloned.strong_count() == 0 {
                                 break;
+                            }
+                            let db = db_cloned.clone();
+                            let cf = cf.clone();
+                            let db_metrics = db_metrics.clone();
+                            if let Err(e) = tokio::task::spawn_blocking(move || {
+                                // Upgraded only once the closure runs: a closure
+                                // that waits in the queue, or never runs, must not
+                                // keep the database open.
+                                if let Some(db) = db.upgrade() {
+                                    Self::report_rocksdb_metrics(&db, &cf, &db_metrics);
+                                }
+                            }).await {
+                                error!("Failed to log metrics with error: {}", e);
                             }
                         }
                         _ = &mut recv => break,
