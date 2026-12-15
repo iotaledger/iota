@@ -270,6 +270,8 @@ where
                 tasks: JoinSet::new(),
                 sync_checkpoint_summaries_task: None,
                 sync_checkpoint_contents_task: None,
+                wait_for_execution_task: None,
+                executed_checkpoint_waited_for: None,
                 download_limit_layer,
                 store,
                 peer_heights,

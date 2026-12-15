@@ -631,6 +631,10 @@ struct StateSyncEventLoop<S> {
     tasks: JoinSet<()>,
     sync_checkpoint_summaries_task: Option<AbortHandle>,
     sync_checkpoint_contents_task: Option<AbortHandle>,
+    /// Ends once `executed_checkpoint_waited_for` is executed. See
+    /// [`Self::maybe_wait_for_execution`].
+    wait_for_execution_task: Option<AbortHandle>,
+    executed_checkpoint_waited_for: Option<CheckpointSequenceNumber>,
     download_limit_layer: Option<CheckpointContentsDownloadLimitLayer>,
 
     store: S,
@@ -783,6 +787,7 @@ where
             self.maybe_trigger_checkpoint_contents_sync_task(
                 &target_checkpoint_contents_sequence_sender,
             );
+            self.maybe_wait_for_execution();
         }
 
         info!("State-Synchronizer ended");
@@ -1351,6 +1356,62 @@ where
                 true
             });
         }
+    }
+
+    /// While execution holds the summary or content sync target back, starts
+    /// a task that ends once the next checkpoint is executed, so that the
+    /// event loop raises the targets right then rather than on its next tick
+    /// or peer message.
+    ///
+    /// Waits for each checkpoint at most once: with a store whose
+    /// `wait_for_executed_checkpoint` resolves right away, the task would
+    /// otherwise wake the event loop over and over.
+    fn maybe_wait_for_execution(&mut self) {
+        if self
+            .wait_for_execution_task
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            return;
+        }
+
+        let highest_executed_checkpoint = self
+            .store
+            .try_get_highest_executed_checkpoint_seq_number()
+            .expect("store operation should not fail");
+        let highest_verified_checkpoint = self
+            .store
+            .try_get_highest_verified_checkpoint_seq_number()
+            .expect("store operation should not fail");
+        let highest_known_checkpoint = self
+            .peer_heights
+            .read()
+            .unwrap()
+            .highest_known_checkpoint_sequence_number()
+            .unwrap_or(0);
+        let highest_available = highest_known_checkpoint.max(highest_verified_checkpoint);
+        if checkpoint_sync_target(
+            highest_available,
+            highest_executed_checkpoint,
+            self.config.max_checkpoints_ahead_of_execution(),
+        ) == highest_available
+        {
+            return;
+        }
+
+        let next_executed_checkpoint =
+            highest_executed_checkpoint.map_or(0, |sequence_number| sequence_number + 1);
+        if self.executed_checkpoint_waited_for == Some(next_executed_checkpoint) {
+            return;
+        }
+        self.executed_checkpoint_waited_for = Some(next_executed_checkpoint);
+        let store = self.store.clone();
+        let task_handle = self.tasks.spawn(async move {
+            store
+                .wait_for_executed_checkpoint(next_executed_checkpoint)
+                .await;
+        });
+        self.wait_for_execution_task = Some(task_handle);
     }
 
     fn spawn_notify_peers_of_checkpoint(&mut self, checkpoint: VerifiedCheckpoint) {
