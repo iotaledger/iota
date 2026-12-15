@@ -18,28 +18,28 @@ async fn test_iota_cluster() {
         cluster::{Cluster, LocalNewCluster},
         config::Env,
     };
+    use iota_config::local_ip_utils::get_available_port;
     use iota_graphql_rpc::client::simple_client::SimpleClient;
     use reqwest::StatusCode;
     use tokio::time::sleep;
-    let fullnode_rpc_port: u16 = 9020;
-    let indexer_rpc_port: u16 = 9124;
-    let pg_address = "postgres://postgres:postgrespw@localhost:5432/iota_indexer".to_string();
-    let graphql_address = "127.0.0.1:8000";
+    let pg_address = "postgres://postgres:postgrespw@localhost:5432/iota_cluster_test".to_string();
+    let graphql_address = format!("127.0.0.1:{}", get_available_port("127.0.0.1"));
 
     let opts = ClusterTestOpt {
         env: Env::NewLocal,
         faucet_address: None,
-        fullnode_address: Some(format!("127.0.0.1:{fullnode_rpc_port}")),
+        fullnode_address: Some(format!("127.0.0.1:{}", get_available_port("127.0.0.1"))),
         epoch_duration_ms: Some(60000),
-        indexer_address: Some(format!("127.0.0.1:{indexer_rpc_port}")),
+        indexer_address: Some(format!("127.0.0.1:{}", get_available_port("127.0.0.1"))),
         pg_address: Some(pg_address),
         config_dir: None,
-        graphql_address: Some(graphql_address.into()),
+        graphql_address: Some(graphql_address.clone()),
+        graphql_prom_port: Some(get_available_port("127.0.0.1")),
     };
 
     let _cluster = LocalNewCluster::start(&opts).await.unwrap();
 
-    let grphql_url = "http://127.0.0.1:8000";
+    let grphql_url = format!("http://{graphql_address}");
 
     sleep(std::time::Duration::from_secs(20)).await;
 

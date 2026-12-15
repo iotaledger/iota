@@ -6506,6 +6506,7 @@ dependencies = [
  "hyper",
  "insta",
  "iota-common",
+ "iota-config",
  "iota-framework",
  "iota-graphql-config",
  "iota-graphql-rpc-client",

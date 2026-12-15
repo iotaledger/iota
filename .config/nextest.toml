@@ -10,24 +10,6 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 # Retry failing tests once in order to not block builds on flaky tests
 retries = 1
 
-# Tests in one group never run at the same time, but they run next to tests
-# outside the group.
-[test-groups]
-# Tests that use the `iota_indexer` Postgres database or always bind the same
-# ports: GraphQL and the source validation service on 8000 with metrics on
-# 9184-9185, and `iota-localnet start` on 9000, 9184-9186 and 9200+. Two at
-# once fail with "address in use" or reset each other's database.
-shared-ports-and-db = { max-threads = 1 }
-
-[[profile.default.overrides]]
-test-group = "shared-ports-and-db"
-filter = '''
-(package(iota-graphql-rpc) and (binary(e2e_tests) or (test(test_query_cost)) or binary(examples_validation_tests)))
-or (package(iota-cluster-test) and (test(test_iota_cluster)))
-or (package(iota-localnet) and (test(test_start) or test(start_works_with_a_committee_of_two)))
-or (package(iota-source-validation-service) and (test(test_api_route) or test(test_metrics_route)))
-'''
-
 [[profile.default.overrides]]
 # A slow test that fails on a busy runner, so it runs alone and starts last
 # (see the traffic-control tests below), with only 1 retry (like the default)

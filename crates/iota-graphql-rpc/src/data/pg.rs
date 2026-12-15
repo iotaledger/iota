@@ -215,15 +215,17 @@ mod tests {
         db::{ConnectionPoolConfig, get_pool_connection, new_connection_pool, reset_database},
         models::objects::StoredObject,
         schema::objects,
+        test_utils::TestDatabase,
         types::IndexedObject,
     };
 
     use super::*;
-    use crate::config::ConnectionConfig;
+    use crate::test_infra::cluster::test_connection_config;
 
     #[test]
     fn test_query_cost() {
-        let connection_config = ConnectionConfig::default();
+        let connection_config = test_connection_config();
+        TestDatabase::new(connection_config.db_url()).recreate();
         let connection_pool_config = ConnectionPoolConfig {
             pool_size: connection_config.db_pool_size,
             ..Default::default()

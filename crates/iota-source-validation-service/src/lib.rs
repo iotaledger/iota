@@ -448,7 +448,7 @@ pub struct AppState {
     pub sources_list: NetworkLookup,
 }
 
-pub async fn serve(app_state: Arc<RwLock<AppState>>) -> anyhow::Result<()> {
+pub async fn serve(listener: TcpListener, app_state: Arc<RwLock<AppState>>) -> anyhow::Result<()> {
     let app = Router::new()
         .route("/api", get(api_route))
         .route("/api/list", get(list_route))
@@ -462,7 +462,6 @@ pub async fn serve(app_state: Arc<RwLock<AppState>>) -> anyhow::Result<()> {
                 .layer(middleware::from_fn(check_version_header)),
         )
         .with_state(app_state);
-    let listener = TcpListener::bind(host_port())?;
     listener.set_nonblocking(true).unwrap();
     let listener = tokio::net::TcpListener::from_std(listener)?;
     axum::serve(listener, app).await?;

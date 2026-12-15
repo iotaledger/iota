@@ -27,10 +27,9 @@ use iota_sdk::{
 use iota_sdk_types::{ObjectId, Owner};
 use iota_source_validation_service::{
     AddressLookup, AppState, Branch, CloneCommand, Config, DirectorySource, ErrorResponse,
-    IOTA_SOURCE_VALIDATION_VERSION_HEADER, METRICS_HOST_PORT, Network, NetworkLookup, Package,
-    PackageSource, RepositorySource, SourceInfo, SourceLookup, SourceResponse,
-    SourceServiceMetrics, host_port, initialize, serve, start_prometheus_server, verify_packages,
-    watch_for_upgrades,
+    IOTA_SOURCE_VALIDATION_VERSION_HEADER, Network, NetworkLookup, Package, PackageSource,
+    RepositorySource, SourceInfo, SourceLookup, SourceResponse, SourceServiceMetrics, initialize,
+    serve, start_prometheus_server, verify_packages, watch_for_upgrades,
 };
 use move_core_types::account_address::AccountAddress;
 use move_symbol_pool::Symbol;
@@ -331,8 +330,13 @@ async fn test_api_route() -> anyhow::Result<()> {
         sources_list,
     }));
 
-    tokio::spawn(async move { serve(app_state).await.expect("Cannot start service.") });
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let host_port = listener.local_addr()?;
+    tokio::spawn(async move {
+        serve(listener, app_state)
+            .await
+            .expect("Cannot start service.")
+    });
 
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = Client::new();
@@ -340,8 +344,7 @@ async fn test_api_route() -> anyhow::Result<()> {
     // check that serve returns expected sample code
     let json = client
         .get(format!(
-            "http://{}/api?address={address}&module={module}&network=localnet",
-            host_port()
+            "http://{host_port}/api?address={address}&module={module}&network=localnet"
         ))
         .send()
         .await
@@ -354,7 +357,7 @@ async fn test_api_route() -> anyhow::Result<()> {
 
     // check /list route
     let response = client
-        .get(format!("http://{}/api/list", host_port()))
+        .get(format!("http://{host_port}/api/list"))
         .send()
         .await?
         .text()
@@ -366,8 +369,7 @@ async fn test_api_route() -> anyhow::Result<()> {
     // check server rejects bad version header
     let json = client
         .get(format!(
-            "http://{}/api?address={address}&module={module}&network=localnet",
-            host_port()
+            "http://{host_port}/api?address={address}&module={module}&network=localnet"
         ))
         .header(IOTA_SOURCE_VALIDATION_VERSION_HEADER, "bogus")
         .send()
@@ -386,7 +388,8 @@ async fn test_api_route() -> anyhow::Result<()> {
 #[tokio::test]
 async fn test_metrics_route() -> anyhow::Result<()> {
     // Start metrics server
-    let metrics_listener = std::net::TcpListener::bind(METRICS_HOST_PORT)?;
+    let metrics_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let metrics_host_port = metrics_listener.local_addr()?;
     let registry_service = start_prometheus_server(metrics_listener);
     let prometheus_registry = registry_service.default_registry();
     SourceServiceMetrics::new(&prometheus_registry);
@@ -394,7 +397,7 @@ async fn test_metrics_route() -> anyhow::Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = Client::new();
     let response = client
-        .get(format!("http://{METRICS_HOST_PORT}/metrics"))
+        .get(format!("http://{metrics_host_port}/metrics"))
         .send()
         .await
         .expect("Request failed.")

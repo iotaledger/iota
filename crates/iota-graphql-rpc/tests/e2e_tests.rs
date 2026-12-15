@@ -12,7 +12,9 @@ mod tests {
         client::{ClientError, simple_client::GraphqlQueryVariable},
         config::{ConnectionConfig, Limits, ServiceConfig},
         server::builder::tests::*,
-        test_infra::cluster::{DEFAULT_INTERNAL_DATA_SOURCE_PORT, ExecutorCluster},
+        test_infra::cluster::{
+            DEFAULT_INTERNAL_DATA_SOURCE_PORT, ExecutorCluster, test_connection_config,
+        },
     };
     use iota_graphql_rpc_client::{response::GraphqlResponse, simple_client::SimpleClient};
     use iota_indexer::{
@@ -94,7 +96,7 @@ mod tests {
         sim.create_checkpoint();
         sim.create_checkpoint();
 
-        let connection_config = ConnectionConfig::ci_integration_test_cfg();
+        let connection_config = test_connection_config();
 
         let cluster = iota_graphql_rpc::test_infra::cluster::serve_executor(
             connection_config.clone(),
@@ -120,7 +122,7 @@ mod tests {
             .init();
 
         let cluster = iota_graphql_rpc::test_infra::cluster::start_cluster(
-            ConnectionConfig::default(),
+            test_connection_config(),
             None,
             ServiceConfig::test_defaults(),
         )
@@ -172,7 +174,7 @@ mod tests {
         let chain_id_actual = format!("{}", ChainIdentifier::from(genesis_checkpoint_digest1));
         let exp = format!("{{\"data\":{{\"chainIdentifier\":\"{chain_id_actual}\"}}}}");
         let cluster = iota_graphql_rpc::test_infra::cluster::serve_executor(
-            ConnectionConfig::default(),
+            test_connection_config(),
             DEFAULT_INTERNAL_DATA_SOURCE_PORT,
             Arc::new(sim),
             None,
@@ -370,7 +372,7 @@ mod tests {
     #[serial]
     async fn test_transaction_is_indexed_on_node() {
         let cluster = iota_graphql_rpc::test_infra::cluster::start_cluster(
-            ConnectionConfig::default(),
+            test_connection_config(),
             None,
             ServiceConfig::test_defaults(),
         )
@@ -407,7 +409,7 @@ mod tests {
     #[serial]
     async fn test_transaction_not_indexed_on_node() {
         let cluster = iota_graphql_rpc::test_infra::cluster::start_cluster(
-            ConnectionConfig::default(),
+            test_connection_config(),
             None,
             ServiceConfig::test_defaults(),
         )
@@ -423,7 +425,7 @@ mod tests {
     #[serial]
     async fn test_transaction_execution() {
         let cluster = iota_graphql_rpc::test_infra::cluster::start_cluster(
-            ConnectionConfig::default(),
+            test_connection_config(),
             None,
             ServiceConfig::test_defaults(),
         )
@@ -571,7 +573,7 @@ mod tests {
     #[serial]
     async fn test_transactions_by_digests() {
         let cluster = iota_graphql_rpc::test_infra::cluster::start_cluster(
-            ConnectionConfig::default(),
+            test_connection_config(),
             None,
             ServiceConfig::test_defaults(),
         )
@@ -660,7 +662,7 @@ mod tests {
             .init();
 
         let cluster = iota_graphql_rpc::test_infra::cluster::start_cluster(
-            ConnectionConfig::default(),
+            test_connection_config(),
             None,
             ServiceConfig::test_defaults(),
         )
@@ -751,7 +753,7 @@ mod tests {
             .init();
 
         let cluster = iota_graphql_rpc::test_infra::cluster::start_cluster(
-            ConnectionConfig::default(),
+            test_connection_config(),
             None,
             ServiceConfig::test_defaults(),
         )
@@ -824,7 +826,7 @@ mod tests {
             .init();
 
         let cluster = iota_graphql_rpc::test_infra::cluster::start_cluster(
-            ConnectionConfig::default(),
+            test_connection_config(),
             None,
             ServiceConfig::test_defaults(),
         )
@@ -914,7 +916,7 @@ mod tests {
             .init();
 
         let cluster = iota_graphql_rpc::test_infra::cluster::start_cluster(
-            ConnectionConfig::default(),
+            test_connection_config(),
             None,
             ServiceConfig::test_defaults(),
         )
@@ -1036,7 +1038,7 @@ mod tests {
             .init();
 
         let cluster = iota_graphql_rpc::test_infra::cluster::start_cluster(
-            ConnectionConfig::default(),
+            test_connection_config(),
             None,
             ServiceConfig::test_defaults(),
         )
@@ -1079,7 +1081,7 @@ mod tests {
     #[serial]
     async fn test_timeout() {
         let cluster = iota_graphql_rpc::test_infra::cluster::start_cluster(
-            ConnectionConfig::default(),
+            test_connection_config(),
             None,
             ServiceConfig::test_defaults(),
         )
@@ -1093,13 +1095,15 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_query_depth_limit() {
-        test_query_depth_limit_impl().await;
+        let (connection_config, _) = prep_executor_cluster().await;
+        test_query_depth_limit_impl(connection_config).await;
     }
 
     #[tokio::test]
     #[serial]
     async fn test_query_node_limit() {
-        test_query_node_limit_impl().await;
+        let (connection_config, _) = prep_executor_cluster().await;
+        test_query_node_limit_impl(connection_config).await;
     }
 
     #[tokio::test]
@@ -1136,7 +1140,8 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_query_complexity_metrics() {
-        test_query_complexity_metrics_impl().await;
+        let (connection_config, _) = prep_executor_cluster().await;
+        test_query_complexity_metrics_impl(connection_config).await;
     }
 
     #[tokio::test]
@@ -1145,7 +1150,7 @@ mod tests {
         let _guard = telemetry_subscribers::TelemetryConfig::new()
             .with_env()
             .init();
-        let connection_config = ConnectionConfig::ci_integration_test_cfg();
+        let connection_config = test_connection_config();
         let cluster = iota_graphql_rpc::test_infra::cluster::start_cluster(
             connection_config,
             None,
@@ -1156,7 +1161,7 @@ mod tests {
         cluster
             .wait_for_checkpoint_catchup(0, Duration::from_secs(10))
             .await;
-        test_health_check_impl().await;
+        test_health_check_impl(&cluster).await;
     }
 
     #[tokio::test]
@@ -1280,7 +1285,7 @@ mod tests {
             .with_env()
             .init();
         let cluster = iota_graphql_rpc::test_infra::cluster::start_cluster(
-            ConnectionConfig::ci_integration_test_cfg(),
+            test_connection_config(),
             None,
             ServiceConfig {
                 limits: Limits {
@@ -1349,7 +1354,7 @@ mod tests {
     #[serial]
     async fn test_optimistic_transaction_effects_pagination() {
         let cluster = iota_graphql_rpc::test_infra::cluster::start_cluster(
-            ConnectionConfig::default(),
+            test_connection_config(),
             None,
             ServiceConfig::test_defaults(),
         )
@@ -1488,7 +1493,7 @@ mod tests {
     #[serial]
     async fn test_smart_accounts_by_key() {
         let cluster = iota_graphql_rpc::test_infra::cluster::start_cluster(
-            ConnectionConfig::default(),
+            test_connection_config(),
             None,
             ServiceConfig::test_defaults(),
         )

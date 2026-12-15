@@ -8,8 +8,10 @@ mod tests {
 
     use anyhow::{Context, Result, anyhow};
     use iota_graphql_rpc::{
-        config::{ConnectionConfig, Limits},
-        test_infra::cluster::{DEFAULT_INTERNAL_DATA_SOURCE_PORT, ExecutorCluster},
+        config::Limits,
+        test_infra::cluster::{
+            DEFAULT_INTERNAL_DATA_SOURCE_PORT, ExecutorCluster, test_connection_config,
+        },
     };
     use rand::{SeedableRng, rngs::StdRng};
     use serial_test::serial;
@@ -150,7 +152,7 @@ mod tests {
         sim.create_checkpoint();
 
         let cluster = iota_graphql_rpc::test_infra::cluster::serve_executor(
-            ConnectionConfig::default(),
+            test_connection_config(),
             DEFAULT_INTERNAL_DATA_SOURCE_PORT,
             Arc::new(sim),
             None,
@@ -217,7 +219,7 @@ mod tests {
         sim.create_checkpoint();
 
         let cluster = iota_graphql_rpc::test_infra::cluster::serve_executor(
-            ConnectionConfig::default(),
+            test_connection_config(),
             DEFAULT_INTERNAL_DATA_SOURCE_PORT,
             Arc::new(sim),
             None,

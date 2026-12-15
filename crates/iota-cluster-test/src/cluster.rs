@@ -250,7 +250,7 @@ impl Cluster for LocalNewCluster {
                 options.pg_address.clone(),
                 None,
                 None,
-                None,
+                options.graphql_prom_port,
                 None,
                 None,
             );
