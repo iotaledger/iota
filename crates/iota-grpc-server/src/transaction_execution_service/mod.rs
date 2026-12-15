@@ -84,7 +84,7 @@ impl grpc_tx_service::transaction_execution_service_server::TransactionExecution
         self.tally_items_check_size_and_append_info_headers(
             response,
             tally_handle.as_ref(),
-            "; the transactions were executed",
+            "; the transactions may have been executed",
         )
     }
 

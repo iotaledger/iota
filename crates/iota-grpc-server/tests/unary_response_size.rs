@@ -234,6 +234,14 @@ enum Method {
 }
 
 impl Method {
+    /// The end of the handler's size error message for this method.
+    fn size_error_suffix(self) -> &'static str {
+        match self {
+            Self::ExecuteTransactions => "; the transactions may have been executed",
+            Self::SimulateTransactions => "",
+        }
+    }
+
     fn path(self) -> &'static str {
         match self {
             Self::ExecuteTransactions => EXECUTE_TRANSACTIONS_PATH,
@@ -345,15 +353,16 @@ impl TestServer {
 
 /// Asserts that the handler rejected the response for its size, with its own
 /// message and the limit of the server.
-fn assert_rejected_by_the_handler(status: &tonic::Status) {
+fn assert_rejected_by_the_handler(method: Method, status: &tonic::Status) {
     assert_eq!(
         status.code(),
         Code::OutOfRange,
         "unexpected error: {status:?}"
     );
     assert!(
-        status.message().contains(&format!(
-            "exceeds max message size ({MAX_MESSAGE_SIZE_BYTES} bytes)"
+        status.message().ends_with(&format!(
+            "exceeds max message size ({MAX_MESSAGE_SIZE_BYTES} bytes){}",
+            method.size_error_suffix()
         )),
         "expected the size-limit message of the handler, got: {status:?}"
     );
@@ -390,7 +399,7 @@ async fn assert_response_of_the_limit_reaches_the_client_and_one_byte_more_is_re
         .call(&mut server.client, 1, 0)
         .await
         .expect_err("a response one byte over the limit must be rejected");
-    assert_rejected_by_the_handler(&status);
+    assert_rejected_by_the_handler(method, &status);
     assert!(
         status
             .message()
@@ -481,7 +490,7 @@ async fn assert_each_item_of_an_oversized_response_is_tallied(method: Method) {
         .call(&mut server.client, 2, 1)
         .await
         .expect_err("the response is over the limit");
-    assert_rejected_by_the_handler(&status);
+    assert_rejected_by_the_handler(method, &status);
     assert_eq!(
         (
             traffic_controller_metrics.tallies.get(),
@@ -518,7 +527,7 @@ async fn assert_the_size_error_comes_in_the_response_headers(method: Method) {
         .call_and_read_status_in_headers(server.handle.address(), &connection)
         .await
         .expect("the response headers must carry the gRPC status");
-    assert_rejected_by_the_handler(&status);
+    assert_rejected_by_the_handler(method, &status);
 }
 
 #[tokio::test]
