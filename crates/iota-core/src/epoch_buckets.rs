@@ -1495,4 +1495,20 @@ mod tests {
         }
         assert_eq!(gauge.get(), expected as i64);
     }
+
+    /// A size report waiting for a blocking thread does not keep the database
+    /// open.
+    #[cfg(not(msim))]
+    #[test]
+    fn a_queued_size_report_does_not_keep_the_database_open() {
+        crate::test_utils::run_with_the_blocking_thread_busy(async {
+            let (buckets, _dir) = test_buckets(&[0]);
+            let close = buckets.db.close_handle();
+            // Long enough for the first tick of the size report, due at once,
+            // to fire and queue its closure.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(buckets);
+            assert!(wait_for_database_close(close).await);
+        });
+    }
 }
