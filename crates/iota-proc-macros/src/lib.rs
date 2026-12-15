@@ -69,7 +69,7 @@ pub fn sim_test(args: TokenStream, item: TokenStream) -> TokenStream {
         .map_or(quote! {}, |_| quote! { #[ignore] });
 
     let result = if cfg!(msim) {
-        let args = args.map(require_single_sim_config);
+        let args = sim_test_args(args);
         let sig = &input.sig;
         let return_type = &sig.output;
         let body = &input.block;
@@ -77,7 +77,6 @@ pub fn sim_test(args: TokenStream, item: TokenStream) -> TokenStream {
             #[::iota_simulator::sim_test(crate = "iota_simulator", #(#args),*)]
             #ignore
             #sig {
-                ::iota_simulator::start_only_simulation_in_process();
                 ::iota_simulator::telemetry_subscribers::init_for_testing();
 
                 async fn body_fn() #return_type { #body }
@@ -135,29 +134,45 @@ pub fn sim_test(args: TokenStream, item: TokenStream) -> TokenStream {
     result.into()
 }
 
-/// Makes a `config = "..."` argument of `sim_test` compile only when its
-/// expression is a single `SimConfig`. With several configs the simulator
-/// would run the test once per config in the same process.
-fn require_single_sim_config(arg: syn::Meta) -> syn::Meta {
-    match arg {
-        syn::Meta::NameValue(mut name_value) if name_value.path.is_ident("config") => {
-            if let Expr::Lit(syn::ExprLit {
-                lit: syn::Lit::Str(config),
-                ..
-            }) = &mut name_value.value
-            {
-                *config = syn::LitStr::new(
-                    &format!(
-                        "{{ let config: ::iota_simulator::SimConfig = {}; config }}",
-                        config.value()
-                    ),
-                    config.span(),
-                );
+/// Returns the `sim_test` arguments to pass to the simulator, with a `config`
+/// argument that refuses a second simulation in the process and that compiles
+/// only for a single `SimConfig`. Without a user `config`, it uses the
+/// simulator's default config.
+///
+/// The check is in the config expression because the simulator evaluates it
+/// before it starts the watchdog of the test. A panic in the test body stops
+/// simulated time, and the watchdog then aborts the whole process.
+fn sim_test_args(args: impl IntoIterator<Item = syn::Meta>) -> Vec<syn::Meta> {
+    const CHECK: &str = "::iota_simulator::start_only_simulation_in_process();";
+    let mut has_config = false;
+    let mut args: Vec<syn::Meta> = args
+        .into_iter()
+        .map(|arg| match arg {
+            syn::Meta::NameValue(mut name_value) if name_value.path.is_ident("config") => {
+                has_config = true;
+                if let Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(config),
+                    ..
+                }) = &mut name_value.value
+                {
+                    *config = syn::LitStr::new(
+                        &format!(
+                            "{{ {CHECK} let config: ::iota_simulator::SimConfig = {}; config }}",
+                            config.value()
+                        ),
+                        config.span(),
+                    );
+                }
+                syn::Meta::NameValue(name_value)
             }
-            syn::Meta::NameValue(name_value)
-        }
-        other => other,
+            other => other,
+        })
+        .collect();
+    if !has_config {
+        let config = format!("{{ {CHECK} ::iota_simulator::SimConfig::default() }}");
+        args.push(syn::parse_quote!(config = #config));
     }
+    args
 }
 
 #[proc_macro]
@@ -540,4 +555,44 @@ pub fn allow_deprecated_for_derives(_attr: TokenStream, item: TokenStream) -> To
         #vis use #mod_name::#ident;
     }
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config_of(args: &[syn::Meta]) -> String {
+        let [syn::Meta::NameValue(name_value)] = args else {
+            panic!("expected a single name-value argument, got {args:?}");
+        };
+        assert!(name_value.path.is_ident("config"));
+        let Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(config),
+            ..
+        }) = &name_value.value
+        else {
+            panic!("expected a string literal, got {:?}", name_value.value);
+        };
+        config.value()
+    }
+
+    #[test]
+    fn sim_test_args_wraps_a_given_config() {
+        let args = sim_test_args([syn::parse_quote!(config = "my_config()")]);
+        assert_eq!(
+            config_of(&args),
+            "{ ::iota_simulator::start_only_simulation_in_process(); \
+             let config: ::iota_simulator::SimConfig = my_config(); config }"
+        );
+    }
+
+    #[test]
+    fn sim_test_args_adds_a_default_config() {
+        let args = sim_test_args([]);
+        assert_eq!(
+            config_of(&args),
+            "{ ::iota_simulator::start_only_simulation_in_process(); \
+             ::iota_simulator::SimConfig::default() }"
+        );
+    }
 }
