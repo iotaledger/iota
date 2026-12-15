@@ -732,26 +732,54 @@ fn sim_node_ids_of_all_nodes_but(
 
 /// Holds the checkpoint executors of `names` at the next checkpoint each built
 /// itself, once they have executed their first checkpoints, until each has at
-/// least `at_risk` checkpoints it built certified and synced without their
-/// transactions on disk. The traffic must already run. Returns the flag that
-/// keeps holding the executors while set.
+/// least `at_risk` checkpoints it built after the hold started, certified and
+/// synced without their transactions on disk. The traffic must already run.
+/// Returns the flag that keeps holding the executors while set.
 async fn hold_executors_until_locally_built_checkpoints_are_unexecuted(
     test_cluster: &TestCluster,
     names: &[AuthorityName],
     at_risk: usize,
 ) -> Arc<AtomicBool> {
-    let sim_ids: Vec<_> = names
+    let validators: Vec<(iota_simulator::task::NodeId, Weak<AuthorityState>)> = names
         .iter()
-        .map(|name| sim_node_id(test_cluster, name))
+        .map(|name| {
+            test_cluster
+                .swarm
+                .node(name)
+                .unwrap()
+                .get_node_handle()
+                .unwrap()
+                .with(|node| {
+                    (
+                        iota_simulator::current_simnode_id(),
+                        Arc::downgrade(&node.state()),
+                    )
+                })
+        })
         .collect();
     let holding = Arc::new(AtomicBool::new(false));
     {
         let holding = holding.clone();
         register_fail_point_async("execute-locally-built-checkpoint", move || {
-            let hold = sim_ids.contains(&iota_simulator::current_simnode_id());
+            let id = iota_simulator::current_simnode_id();
+            let state = validators
+                .iter()
+                .find(|(validator, _)| *validator == id)
+                .map(|(_, state)| state.clone());
             let holding = holding.clone();
             async move {
-                while hold && holding.load(Ordering::SeqCst) {
+                let Some(state) = state else {
+                    return;
+                };
+                while holding.load(Ordering::SeqCst) {
+                    // A validator that missed randomness rounds its peers
+                    // completed gets them only from synced checkpoints, which
+                    // the executor forwards while it waits for the builder,
+                    // and the builder waits for those rounds. The hold keeps
+                    // forwarding in its place, whichever rounds were missed.
+                    if let Some(state) = state.upgrade() {
+                        forward_randomness_of_unbuilt_synced_checkpoints(&state);
+                    }
                     sleep(Duration::from_millis(100)).await;
                 }
             }
@@ -768,27 +796,150 @@ async fn hold_executors_until_locally_built_checkpoints_are_unexecuted(
     .await
     .expect("the validators must execute their first checkpoints");
 
+    // Checkpoints built before the hold may already be past it, with their
+    // transactions not yet on disk, so only later ones count. All holds start
+    // together: a held executor completes no randomness rounds, so a held
+    // validator soon stops signing new ones, and the others need its
+    // signatures until they have their checkpoints.
+    let built_before_the_hold: Vec<_> = names
+        .iter()
+        .map(|name| last_locally_built_checkpoint(test_cluster, name))
+        .collect();
     holding.store(true, Ordering::SeqCst);
     timeout(Duration::from_secs(60), async {
-        while names.iter().any(|name| {
-            unexecuted_locally_built_checkpoints_without_stored_transactions(test_cluster, name)
-                .len()
-                < at_risk
-        }) {
+        while names
+            .iter()
+            .zip(&built_before_the_hold)
+            .any(|(name, built_before)| {
+                unexecuted_locally_built_checkpoints_without_stored_transactions(test_cluster, name)
+                    .into_iter()
+                    .filter(|sequence_number| sequence_number > built_before)
+                    .count()
+                    < at_risk
+            })
+        {
             sleep(Duration::from_millis(200)).await;
         }
     })
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "the held validators must certify checkpoints they built: {:?}",
+            "the held validators must have {at_risk} checkpoints built after the hold started, \
+             certified and synced without their transactions on disk: {:?}",
             names
                 .iter()
-                .map(|name| progress(test_cluster, name))
+                .zip(&built_before_the_hold)
+                .map(|(name, built_before)| {
+                    (
+                        built_before,
+                        unexecuted_locally_built_checkpoints_without_stored_transactions(
+                            test_cluster,
+                            name,
+                        )
+                        .into_iter()
+                        .filter(|sequence_number| sequence_number > built_before)
+                        .collect::<Vec<_>>(),
+                        progress(test_cluster, name),
+                    )
+                })
                 .collect::<Vec<_>>()
         )
     });
     holding
+}
+
+/// The highest checkpoint `name` has built, as its checkpoint executor sees it.
+fn last_locally_built_checkpoint(
+    test_cluster: &TestCluster,
+    name: &AuthorityName,
+) -> CheckpointSequenceNumber {
+    test_cluster
+        .swarm
+        .node(name)
+        .unwrap()
+        .get_node_handle()
+        .unwrap()
+        .with(|node| {
+            node.state()
+                .get_checkpoint_store()
+                .get_latest_locally_computed_checkpoint()
+                .unwrap()
+                .map(|summary| summary.sequence_number)
+                .unwrap_or_default()
+        })
+}
+
+/// Passes the randomness in the synced checkpoints of the current epoch that
+/// `state` has not built yet to its randomness network, as its checkpoint
+/// executor does while it waits for its checkpoint builder. Like the executor,
+/// does nothing once `state` executes synced checkpoints.
+fn forward_randomness_of_unbuilt_synced_checkpoints(state: &AuthorityState) {
+    let epoch_store = state.epoch_store_for_testing();
+    if epoch_store.is_executing_synced_checkpoints() {
+        return;
+    }
+    let Some(reporter) = epoch_store.randomness_reporter() else {
+        return;
+    };
+    let store = state.get_checkpoint_store();
+    let last_built = store
+        .get_latest_locally_computed_checkpoint()
+        .unwrap()
+        .map(|summary| summary.sequence_number)
+        .unwrap_or_default();
+    let synced = store
+        .get_highest_synced_checkpoint_seq_number()
+        .unwrap()
+        .unwrap_or_default();
+    for sequence_number in last_built + 1..=synced {
+        let checkpoint = store
+            .get_checkpoint_by_sequence_number(sequence_number)
+            .unwrap()
+            .expect("a synced checkpoint is stored");
+        if checkpoint.epoch() < epoch_store.epoch() {
+            continue;
+        }
+        if checkpoint.epoch() > epoch_store.epoch() {
+            break;
+        }
+        let transactions: Vec<_> =
+            match store.get_full_checkpoint_contents_by_sequence_number(sequence_number) {
+                Some(full_contents) => full_contents
+                    .iter()
+                    .map(|execution_data| execution_data.transaction.data().clone())
+                    .collect(),
+                None => {
+                    let digests: Vec<_> = store
+                        .get_checkpoint_contents(&checkpoint.contents_digest)
+                        .unwrap()
+                        .expect("the contents of a synced checkpoint are stored")
+                        .transactions()
+                        .iter()
+                        .map(|digests| digests.transaction)
+                        .collect();
+                    state
+                        .get_transaction_cache_reader()
+                        .multi_get_transaction_blocks(&digests)
+                        .into_iter()
+                        .map(|transaction| {
+                            transaction
+                                .expect("every transaction of a synced checkpoint is stored")
+                                .data()
+                                .clone()
+                        })
+                        .collect()
+                }
+            };
+        for transaction in transactions {
+            if let TransactionKind::RandomnessStateUpdate(update) = transaction.transaction().kind()
+            {
+                reporter.forward_randomness_from_checkpoint(
+                    update.randomness_round,
+                    &update.random_bytes,
+                );
+            }
+        }
+    }
 }
 
 /// Holds every transaction execution on the nodes `selects` picks while
