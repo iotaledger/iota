@@ -930,7 +930,7 @@ impl RpcIndexesStore {
         store
             .backfill_from_live_set(authority_store, &cancelled)
             .await?;
-        store.spawn_history_backfill(authority_store.clone(), checkpoint_store.clone());
+        store.spawn_history_backfill(authority_store, checkpoint_store);
         Ok(store)
     }
 
@@ -1784,11 +1784,23 @@ impl RpcIndexesStore {
     /// watermark, if any is pending.
     fn spawn_history_backfill(
         self: &Arc<Self>,
-        authority_store: Arc<AuthorityStore>,
-        checkpoint_store: Arc<CheckpointStore>,
+        authority_store: &Arc<AuthorityStore>,
+        checkpoint_store: &Arc<CheckpointStore>,
     ) {
-        let store = self.clone();
+        let store = Arc::downgrade(self);
+        let authority_store = Arc::downgrade(authority_store);
+        let checkpoint_store = Arc::downgrade(checkpoint_store);
         let task = tokio::task::spawn_blocking(move || {
+            // Upgraded only once the closure runs: a closure that waits in the
+            // queue, or never runs, must not keep the databases open. The
+            // store also holds this task's handle.
+            let (Some(store), Some(authority_store), Some(checkpoint_store)) = (
+                store.upgrade(),
+                authority_store.upgrade(),
+                checkpoint_store.upgrade(),
+            ) else {
+                return;
+            };
             store.metrics.history_backfill_running.set(1);
             if let Err(e) = store.backfill_history(&authority_store, &checkpoint_store) {
                 error!("RPC index history backfill stopped: {e}");
