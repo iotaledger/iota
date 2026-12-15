@@ -77,13 +77,19 @@ const OUTPUT_OBJECT_OWNER: Address = Address::new([2; 32]);
 /// object with `output_object_contents_len` bytes of contents.
 struct SizedOutputObjectExecutor {
     output_object_contents_len: AtomicUsize,
+    simulation_count: AtomicUsize,
 }
 
 impl SizedOutputObjectExecutor {
     fn new(output_object_contents_len: usize) -> Self {
         Self {
             output_object_contents_len: AtomicUsize::new(output_object_contents_len),
+            simulation_count: AtomicUsize::new(0),
         }
+    }
+
+    fn simulation_count(&self) -> usize {
+        self.simulation_count.load(Ordering::SeqCst)
     }
 
     fn set_output_object_contents_len(&self, output_object_contents_len: usize) {
@@ -137,6 +143,7 @@ impl TransactionExecutor for SizedOutputObjectExecutor {
         transaction: Transaction,
         _checks: VmChecks,
     ) -> Result<SimulateTransactionResult, IotaError> {
+        self.simulation_count.fetch_add(1, Ordering::SeqCst);
         let digest = transaction.digest();
         Ok(SimulateTransactionResult {
             effects: TransactionEffects::new_empty_v1_for_testing(digest),
@@ -184,9 +191,9 @@ fn transaction_bcs() -> Vec<u8> {
     bcs::to_bytes(&transaction).expect("serialize transaction")
 }
 
-/// An `ExecuteTransactions` request with `transaction_count` copies of the
-/// transaction of [`transaction_bcs`], followed by `invalid_item_count` empty
-/// items that fail validation. It asks only for the output objects.
+/// An `ExecuteTransactions` request with `invalid_item_count` empty items that
+/// fail validation, followed by `transaction_count` copies of the transaction
+/// of [`transaction_bcs`]. It asks only for the output objects.
 fn execute_transactions_request(
     transaction_count: usize,
     invalid_item_count: usize,
@@ -197,8 +204,8 @@ fn execute_transactions_request(
     ExecuteTransactionsRequest::default()
         .with_transactions(
             [
-                vec![item; transaction_count],
                 vec![ExecuteTransactionItem::default(); invalid_item_count],
+                vec![item; transaction_count],
             ]
             .concat(),
         )
@@ -215,8 +222,8 @@ fn simulate_transactions_request(
     SimulateTransactionsRequest::default()
         .with_transactions(
             [
-                vec![item; transaction_count],
                 vec![SimulateTransactionItem::default(); invalid_item_count],
+                vec![item; transaction_count],
             ]
             .concat(),
         )
@@ -512,6 +519,21 @@ async fn each_item_of_an_oversized_execute_response_is_tallied() {
 #[tokio::test]
 async fn each_item_of_an_oversized_simulate_response_is_tallied() {
     assert_each_item_of_an_oversized_response_is_tallied(Method::SimulateTransactions).await;
+}
+
+/// A `SimulateTransactions` batch stops once its results are over the limit.
+#[tokio::test]
+async fn a_simulate_batch_stops_once_its_results_are_over_the_limit() {
+    // Two output objects of 3 MiB are together over the limit.
+    let executor = Arc::new(SizedOutputObjectExecutor::new(3 * 1024 * 1024));
+    let mut server = TestServer::start(executor.clone(), MAX_MESSAGE_SIZE_BYTES, None).await;
+
+    let status = Method::SimulateTransactions
+        .call(&mut server.client, 4, 0)
+        .await
+        .expect_err("the response is over the limit");
+    assert_rejected_by_the_handler(Method::SimulateTransactions, &status);
+    assert_eq!(executor.simulation_count(), 2);
 }
 
 /// The size error comes in the response headers, which need no flow-control

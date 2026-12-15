@@ -148,6 +148,30 @@ impl TransactionExecutionGrpcService {
     }
 }
 
+/// The encoded size of the results of a batch so far, to stop a batch whose
+/// response is already larger than the max message size.
+struct BatchResultsSize {
+    max_message_size_bytes: usize,
+    size_bytes: usize,
+}
+
+impl BatchResultsSize {
+    fn new(config: &iota_config::node::GrpcApiConfig) -> Self {
+        Self {
+            max_message_size_bytes: config.max_message_size_bytes() as usize,
+            size_bytes: 0,
+        }
+    }
+
+    /// Adds `result` and returns whether the results are now larger than the
+    /// max message size.
+    fn add_result_and_check_over_limit(&mut self, result: &impl prost::Message) -> bool {
+        let result_len = result.encoded_len();
+        self.size_bytes += result_len + crate::utils::repeated_field_item_overhead(result_len);
+        self.size_bytes > self.max_message_size_bytes
+    }
+}
+
 /// A batch response whose items carry their own status.
 trait BatchResponse: prost::Message {
     /// The status code of each item.

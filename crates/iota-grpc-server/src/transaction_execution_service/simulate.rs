@@ -142,7 +142,10 @@ pub async fn simulate_transactions(
         SIMULATE_TRANSACTIONS_READ_MASK,
     )?;
 
-    // Simulate each transaction sequentially, collecting per-item results
+    // Simulate each transaction sequentially, collecting per-item results.
+    // Stop once the results are over the max message size: the response is
+    // rejected for its size anyway.
+    let mut results_size = super::BatchResultsSize::new(config);
     let mut transaction_results = Vec::with_capacity(request.transactions.len());
     for item in &request.transactions {
         let result =
@@ -152,7 +155,11 @@ pub async fn simulate_transactions(
                     SimulateTransactionResult::default().with_error(error.into_status_proto())
                 }
             };
+        let over_limit = results_size.add_result_and_check_over_limit(&result);
         transaction_results.push(result);
+        if over_limit {
+            break;
+        }
     }
 
     Ok(SimulateTransactionsResponse::default().with_transaction_results(transaction_results))

@@ -701,4 +701,16 @@ async fn oversized_view_response_is_rejected_by_the_handler() {
         )),
         "expected the handler's own size-limit message, got: {status:?}"
     );
+    // The batch stops once its results are over the limit, so the response
+    // holds fewer than `CALLS` results: one call adds about 600 KB.
+    let response_size: u32 = status
+        .message()
+        .strip_prefix("response size (")
+        .and_then(|rest| rest.split_once(" bytes)"))
+        .and_then(|(size, _)| size.parse().ok())
+        .unwrap_or_else(|| panic!("expected the response size in the message, got: {status:?}"));
+    assert!(
+        response_size < MAX_MESSAGE_SIZE_BYTES + MAX_MESSAGE_SIZE_BYTES / 4,
+        "the batch must stop once its results are over the limit, got: {status:?}"
+    );
 }
