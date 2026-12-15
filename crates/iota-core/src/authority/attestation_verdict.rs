@@ -34,8 +34,8 @@ use iota_sdk_types::{
 };
 use iota_types::{
     account_abstraction::authenticator_function::{
-        AuthenticatorFunctionRefForExecution,
-        authenticator_function_ref_v1_from_dynamic_field_object,
+        AuthenticatorFunctionRefForExecution, MoveAuthenticatorForExecution,
+        MoveAuthenticatorsForExecution, authenticator_function_ref_v1_from_dynamic_field_object,
         derive_authenticator_function_ref_v1_dynamic_field_id, extract_auth_fun_refs,
         validate_account_object,
     },
@@ -577,16 +577,18 @@ impl AttestationVerdictContext<'_> {
                 };
             };
 
-            resolved.push((
-                authenticator.clone(),
-                function_ref.authenticator_function_ref,
-                CheckedInputObjects::new_with_checked_transaction_inputs(reloaded_input_objects),
-            ));
+            resolved.push(MoveAuthenticatorForExecution {
+                authenticator: authenticator.clone(),
+                function_ref,
+                input_objects: CheckedInputObjects::new_with_checked_transaction_inputs(
+                    reloaded_input_objects,
+                ),
+            });
         }
 
         let per_authenticator_input_objects: Vec<_> = resolved
             .iter()
-            .map(|(_, _, input_objects)| input_objects)
+            .map(|authenticator| &authenticator.input_objects)
             .collect();
         // Combining the authenticators' inputs fails only when two of them
         // declare the same object with conflicting kinds. The reload keeps the
@@ -606,8 +608,8 @@ impl AttestationVerdictContext<'_> {
             extract_auth_fun_refs(self.transaction_signer, self.gas_data.owner, |address| {
                 resolved
                     .iter()
-                    .find(|(authenticator, _, _)| authenticator.address() == address)
-                    .map(|(_, function_ref, _)| function_ref.clone())
+                    .find(|resolved| resolved.authenticator.address() == address)
+                    .map(|resolved| resolved.function_ref.authenticator_function_ref.clone())
             });
         let auth_context_data = AuthContextData {
             transaction_data_bytes: bcs::to_bytes(self.transaction.transaction())
@@ -621,25 +623,31 @@ impl AttestationVerdictContext<'_> {
 
         // The gas data execution has, gas coins included, so the re-run differs
         // from execution only in the object versions. It charges no gas coin
-        // itself: `authenticate_transaction` charges none, and the re-run is
-        // metered on `gas_status` alone, with its writes dropped.
-        let (gas_status, result) = self.executor.authenticate_transaction(
-            self.store,
-            self.protocol_config,
-            self.metrics.clone(),
-            self.chain_identifier,
-            &self.epoch_id,
-            self.epoch_timestamp_ms,
-            self.gas_data.clone(),
-            gas_status,
-            resolved,
-            aggregated_input_objects,
-            transaction_kind,
-            self.transaction_signer,
-            self.transaction_digest,
-            auth_context_data,
-            &mut None,
-        );
+        // itself: the transaction ends without its body, so the re-run is
+        // metered on `gas_status` alone, with its writes dropped. The
+        // authenticators run without the transaction's inputs, which only the
+        // body reads.
+        let (gas_status, result) = self
+            .executor
+            .authenticate_transaction(
+                self.store,
+                self.protocol_config,
+                self.metrics.clone(),
+                false, // expensive_checks
+                self.chain_identifier,
+                &self.epoch_id,
+                self.epoch_timestamp_ms,
+                self.gas_data.clone(),
+                gas_status,
+                MoveAuthenticatorsForExecution::Resolved(resolved),
+                aggregated_input_objects,
+                transaction_kind,
+                self.transaction_signer,
+                self.transaction_digest,
+                auth_context_data,
+                &mut None,
+            )
+            .into_authentication_result();
 
         // Tests register the `judge-rerun-internal-error` fail point with a
         // transaction digest to make the re-run of that transaction end in an

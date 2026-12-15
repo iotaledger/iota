@@ -10,20 +10,18 @@ use iota_adapter_latest::{
     execution_mode,
     move_authentication::{
         AuthenticatedTransaction, authenticate_then_execute_transaction_to_effects,
-        authenticate_transaction, authenticate_transaction_v2,
+        authenticate_transaction,
     },
     type_layout_resolver::TypeLayoutResolver,
 };
 use iota_move_natives_latest::all_natives;
 use iota_protocol_config::ProtocolConfig;
 use iota_sdk_types::{
-    Address, GasPayment, MoveAuthenticator, ProgrammableTransaction, TransactionDigest,
-    TransactionEffects, TransactionKind,
+    Address, GasPayment, ProgrammableTransaction, TransactionDigest, TransactionEffects,
+    TransactionKind,
 };
 use iota_types::{
-    account_abstraction::authenticator_function::{
-        AuthenticatorFunctionRef, MoveAuthenticatorsForExecution,
-    },
+    account_abstraction::authenticator_function::MoveAuthenticatorsForExecution,
     attestation::GasOwnerPays,
     auth_context::AuthContextData,
     base_types::TxContext,
@@ -237,7 +235,7 @@ impl executor::Executor for Executor {
         )
     }
 
-    fn authenticate_transaction_v2<'a>(
+    fn authenticate_transaction<'a>(
         &'a self,
         store: &'a dyn BackingStore,
         // Configuration
@@ -263,7 +261,7 @@ impl executor::Executor for Executor {
         // Tracing
         trace_builder_opt: &mut Option<MoveTraceBuilder>,
     ) -> Box<dyn executor::AuthenticatedTransaction + 'a> {
-        Box::new(authenticate_transaction_v2(
+        Box::new(authenticate_transaction(
             store,
             protocol_config,
             metrics,
@@ -282,55 +280,6 @@ impl executor::Executor for Executor {
             trace_builder_opt,
             &self.0,
         ))
-    }
-
-    fn authenticate_transaction(
-        &self,
-        store: &dyn BackingStore,
-        // Configuration
-        protocol_config: &ProtocolConfig,
-        metrics: Arc<LimitsMetrics>,
-        // Chain
-        chain_identifier: ChainIdentifier,
-        // Epoch
-        epoch_id: &EpochId,
-        epoch_timestamp_ms: u64,
-        // Gas related
-        gas_data: GasPayment,
-        gas_status: IotaGasStatus,
-        // Authentication
-        move_authenticators: Vec<(
-            MoveAuthenticator,
-            AuthenticatorFunctionRef,
-            CheckedInputObjects,
-        )>,
-        aggregated_authenticator_input_objects: CheckedInputObjects,
-        // Transaction
-        authenticated_transaction_kind: TransactionKind,
-        authenticated_transaction_signer: Address,
-        authenticated_transaction_digest: TransactionDigest,
-        auth_context_data: AuthContextData,
-        // Tracing
-        trace_builder_opt: &mut Option<MoveTraceBuilder>,
-    ) -> (IotaGasStatus, Result<(), ExecutionError>) {
-        authenticate_transaction(
-            store,
-            protocol_config,
-            metrics,
-            chain_identifier,
-            epoch_id,
-            epoch_timestamp_ms,
-            gas_data,
-            gas_status,
-            move_authenticators,
-            aggregated_authenticator_input_objects,
-            authenticated_transaction_kind,
-            authenticated_transaction_signer,
-            authenticated_transaction_digest,
-            auth_context_data,
-            trace_builder_opt,
-            &self.0,
-        )
     }
 
     fn update_genesis_state(
@@ -364,6 +313,10 @@ impl executor::Executor for Executor {
 impl executor::AuthenticatedTransaction for AuthenticatedTransaction<'_> {
     fn authentication_result(&self) -> Result<(), &ExecutionError> {
         AuthenticatedTransaction::authentication_result(self)
+    }
+
+    fn into_authentication_result(self: Box<Self>) -> (IotaGasStatus, Result<(), ExecutionError>) {
+        AuthenticatedTransaction::into_authentication_result(*self)
     }
 
     fn execute_to_effects(

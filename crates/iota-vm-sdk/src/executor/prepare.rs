@@ -15,7 +15,7 @@ use iota_config::transaction_deny_config::TransactionDenyConfig;
 use iota_protocol_config::ProtocolConfig;
 use iota_sdk_types::{
     Address, Digest, Event, GasPayment, MoveAuthenticator, ObjectId, ObjectReference, Transaction,
-    TransactionEffects, UserSignature,
+    TransactionEffects, UserSignature, Version,
 };
 use iota_types::{
     account_abstraction::authenticator_function::{
@@ -478,9 +478,12 @@ pub(super) fn build_auth_context_data(
     })
 }
 
-/// Run `authenticate_transaction` over `auths_to_run` under `gas_status`,
-/// returning the aggregate outcome (`Err` if any authenticator rejected).
-/// Models the node's pre-consensus signing check.
+/// Run the authenticators in `auths_to_run` under `gas_status`, without the
+/// transaction body, returning the aggregate outcome (`Err` if any
+/// authenticator rejected). Models the node's pre-consensus signing check.
+///
+/// A receiving reference the engine cannot hold is refused before the
+/// authenticators run, as [`check_receiving_references`] describes.
 pub(super) fn authenticate_only(
     env: &ExecutionEnv,
     store: &dyn BackingStore,
@@ -489,44 +492,76 @@ pub(super) fn authenticate_only(
     gas_status: IotaGasStatus,
     auth_context_data: AuthContextData,
 ) -> Result<Result<(), iota_types::error::ExecutionError>, VmSdkError> {
-    // `authenticate_transaction` takes the inner `AuthenticatorFunctionRef`;
     // `CheckedInputObjects` is not `Clone`, so rebuild it for the call.
     let authenticators = auths_to_run
         .iter()
-        .map(|(a, fn_ref, inputs)| {
-            (
-                a.clone(),
-                fn_ref.authenticator_function_ref.clone(),
-                CheckedInputObjects::new_with_checked_transaction_inputs(inputs.clone()),
-            )
+        .map(|(a, fn_ref, inputs)| MoveAuthenticatorForExecution {
+            authenticator: a.clone(),
+            function_ref: fn_ref.clone(),
+            input_objects: CheckedInputObjects::new_with_checked_transaction_inputs(inputs.clone()),
         })
         .collect::<Vec<_>>();
     let checked_refs: Vec<&CheckedInputObjects> = authenticators
         .iter()
-        .map(|(_, _, checked)| checked)
+        .map(|authenticator| &authenticator.input_objects)
         .collect();
     let aggregated_auth_inputs =
         iota_transaction_checks::aggregate_authenticator_input_objects(&checked_refs)
             .map_err(|e| ValidationError::new("aggregate authenticator inputs", e))?;
+    check_receiving_references(transaction, aggregated_auth_inputs.inner())?;
     let (kind, signer, gas_data) = transaction.execution_parts();
-    let (_gas_status, result) = env.executor.authenticate_transaction(
-        store,
-        &env.protocol_config,
-        env.limits_metrics.clone(),
-        env.chain_identifier,
-        &env.epoch_id,
-        env.epoch_timestamp_ms,
-        gas_data,
-        gas_status,
-        authenticators,
-        aggregated_auth_inputs,
-        kind,
-        signer,
-        transaction.digest(),
-        auth_context_data,
-        &mut None,
-    );
+    let (_gas_status, result) = env
+        .executor
+        .authenticate_transaction(
+            store,
+            &env.protocol_config,
+            env.limits_metrics.clone(),
+            false,
+            env.chain_identifier,
+            &env.epoch_id,
+            env.epoch_timestamp_ms,
+            gas_data,
+            gas_status,
+            MoveAuthenticatorsForExecution::Resolved(authenticators),
+            aggregated_auth_inputs,
+            kind,
+            signer,
+            transaction.digest(),
+            auth_context_data,
+            &mut None,
+        )
+        .into_authentication_result();
     Ok(result)
+}
+
+/// Refuses a receiving reference of `transaction` at a version at or above
+/// [`Version::MAX_VALID_EXCL`], or naming an object in
+/// `authenticator_input_objects`, with the error the node's input checks give.
+fn check_receiving_references(
+    transaction: &Transaction,
+    authenticator_input_objects: &InputObjects,
+) -> Result<(), VmSdkError> {
+    let authenticator_input_ids: HashSet<ObjectId> = authenticator_input_objects
+        .object_kinds()
+        .map(InputObjectKind::object_id)
+        .collect();
+    for object_ref in transaction.receiving_objects() {
+        if object_ref.version >= Version::MAX_VALID_EXCL {
+            return Err(ValidationError::new(
+                "receiving object check",
+                UserInputError::InvalidSequenceNumber,
+            )
+            .into());
+        }
+        if authenticator_input_ids.contains(&object_ref.object_id) {
+            return Err(ValidationError::new(
+                "receiving object check",
+                UserInputError::DuplicateObjectRefInput,
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Run the regulated-coin deny-list check over the given inputs, mapping a

@@ -24,7 +24,7 @@ use iota_sdk_types::{
 use iota_types::{
     IOTA_FRAMEWORK_PACKAGE_ID,
     account_abstraction::authenticator_function::{
-        MoveAuthenticatorsForExecution, extract_auth_fun_refs,
+        MoveAuthenticatorForExecution, MoveAuthenticatorsForExecution, extract_auth_fun_refs,
     },
     auth_context::AuthContextData,
     crypto::{AccountPrivateKey, get_key_pair},
@@ -1010,7 +1010,7 @@ impl UnresolvedAuthenticatorTransfer {
             auth_context_data,
         } = self.inputs(epoch_store);
 
-        epoch_store.executor().authenticate_transaction_v2(
+        epoch_store.executor().authenticate_transaction(
             self.authority.get_backing_store().as_ref(),
             epoch_store.protocol_config(),
             self.authority.metrics.limits_metrics.clone(),
@@ -1548,17 +1548,21 @@ impl MoveAccountSponsorSetup {
         let mut authenticators = move_authenticators
             .into_iter()
             .zip(per_authenticator_checked_inputs)
-            .map(|(authenticator, (input_objects, function_ref))| {
-                (authenticator.to_owned(), function_ref, input_objects)
-            })
+            .map(
+                |(authenticator, (input_objects, function_ref))| MoveAuthenticatorForExecution {
+                    authenticator: authenticator.to_owned(),
+                    function_ref,
+                    input_objects,
+                },
+            )
             .collect::<Vec<_>>();
-        authenticators.sort_by_key(|(authenticator, ..)| authenticator.address() != gas_owner);
+        authenticators.sort_by_key(|resolved| resolved.authenticator.address() != gas_owner);
         let (sender_authenticator_function_ref, sponsor_authenticator_function_ref) =
             extract_auth_fun_refs(signer, gas_owner, |address| {
                 authenticators
                     .iter()
-                    .find(|(authenticator, ..)| authenticator.address() == address)
-                    .map(|(_, function_ref, _)| function_ref.clone())
+                    .find(|resolved| resolved.authenticator.address() == address)
+                    .map(|resolved| resolved.function_ref.authenticator_function_ref.clone())
             });
         authenticators.truncate(count);
         let (sender_auth_digest, sponsor_auth_digest) =
@@ -1572,7 +1576,7 @@ impl MoveAccountSponsorSetup {
         };
         let input_objects = authenticators
             .iter()
-            .map(|(.., input_objects)| input_objects)
+            .map(|resolved| &resolved.input_objects)
             .collect::<Vec<_>>();
         let aggregated_input_objects =
             iota_transaction_checks::aggregate_authenticator_input_objects(&input_objects).unwrap();
@@ -1580,26 +1584,31 @@ impl MoveAccountSponsorSetup {
         // down, so the units it loses are the gas used rounded up.
         let gas_left = gas_status.move_gas_status().remaining_gas();
 
-        let (gas_status, result) = epoch_store.executor().authenticate_transaction(
-            authority.get_backing_store().as_ref(),
-            epoch_store.protocol_config(),
-            authority.metrics.limits_metrics.clone(),
-            epoch_store.get_chain_identifier(),
-            &epoch_store.epoch(),
-            epoch_store
-                .epoch_start_config()
-                .epoch_data()
-                .epoch_start_timestamp(),
-            gas_data,
-            gas_status,
-            authenticators,
-            aggregated_input_objects,
-            kind,
-            signer,
-            *transaction.digest(),
-            auth_context_data,
-            &mut None,
-        );
+        let backing_store = authority.get_backing_store();
+        let (gas_status, result) = epoch_store
+            .executor()
+            .authenticate_transaction(
+                backing_store.as_ref(),
+                epoch_store.protocol_config(),
+                authority.metrics.limits_metrics.clone(),
+                false,
+                epoch_store.get_chain_identifier(),
+                &epoch_store.epoch(),
+                epoch_store
+                    .epoch_start_config()
+                    .epoch_data()
+                    .epoch_start_timestamp(),
+                gas_data,
+                gas_status,
+                MoveAuthenticatorsForExecution::Resolved(authenticators),
+                aggregated_input_objects,
+                kind,
+                signer,
+                *transaction.digest(),
+                auth_context_data,
+                &mut None,
+            )
+            .into_authentication_result();
 
         result.expect("the authenticators must pass within max_auth_gas");
         u64::from(gas_left) - u64::from(gas_status.move_gas_status().remaining_gas())

@@ -29,7 +29,6 @@ use iota_types::{
     deny_rule_governance::DenyRuleConfig,
     effects::TransactionEffectsAPI,
     error::{IotaResult, UserInputError},
-    move_authenticator::MoveAuthenticatorExt,
     transaction::{
         CheckedInputObjects, InputObjects, ObjectReadResult, ReceivingObjects, TransactionAPI,
         VerifiedTransaction,
@@ -89,7 +88,6 @@ impl AuthorityState {
         let tx = transaction.data().transaction();
 
         let ValidationOutputs {
-            per_authenticator_inputs,
             move_authenticators,
             gas_status,
             tx_checked_input_objects,
@@ -189,27 +187,6 @@ impl AuthorityState {
 
             attestation::computation_units(effects.gas_cost_summary(), tx.gas_price())
         } else {
-            // Recover the `AuthenticatorFunctionRefForExecution` for each
-            // authenticator, for the authenticators to run as in execution.
-
-            let funcs_for_exec = move_authenticators
-                .iter()
-                .zip(per_authenticator_inputs)
-                .map(|(ma, (_, account_object))| {
-                    let (id, seq, digest) = ma.object_to_authenticate_components()?;
-                    let signer_addr = ma.address();
-
-                    self.check_move_account_for_validation(
-                        id,
-                        seq,
-                        digest,
-                        account_object,
-                        &signer_addr,
-                        protocol_config,
-                    )
-                })
-                .collect::<IotaResult<Vec<_>>>()?;
-
             // Union the checked transaction + authenticator input objects for
             // execution. Borrow the checked inputs here before they are consumed
             // by `authenticators_for_exec` below.
@@ -222,10 +199,9 @@ impl AuthorityState {
 
             let authenticators_for_exec = move_authenticators
                 .into_iter()
-                .zip(funcs_for_exec)
                 .zip(per_authenticator_checked_inputs)
                 .map(
-                    |((ma, function_ref), (input_objects, _))| MoveAuthenticatorForExecution {
+                    |(ma, (input_objects, function_ref))| MoveAuthenticatorForExecution {
                         authenticator: ma.to_owned(),
                         function_ref,
                         input_objects,
@@ -258,7 +234,7 @@ impl AuthorityState {
 
             // The authenticators are metered against the whole budget, as in
             // execution, and share at most `max_auth_gas` of it.
-            let authenticated = epoch_store.executor().authenticate_transaction_v2(
+            let authenticated = epoch_store.executor().authenticate_transaction(
                 backing_store.as_ref(),
                 protocol_config,
                 self.metrics.limits_metrics.clone(),

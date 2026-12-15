@@ -284,7 +284,8 @@ impl LocalVm {
     /// the protocol enables `pre_consensus_sponsor_only_move_authentication` —
     /// via
     /// [`authenticate_transaction`](iota_execution::Executor::authenticate_transaction),
-    /// metered at the signing gas cap (`max_auth_gas`); commits nothing.
+    /// without the transaction body, metered at the signing gas cap
+    /// (`max_auth_gas`); commits nothing.
     ///
     /// Complements [`execute_signed`](Self::execute_signed), which models the
     /// post-consensus path, where the authenticators get the full budget, or at
@@ -300,7 +301,9 @@ impl LocalVm {
     ///
     /// Returns [`VmSdkError::SignatureVerification`] for an invalid
     /// standard-scheme signature, [`VmSdkError::UnsupportedProtocolVersion`]
-    /// when the protocol version predates Move authentication, or another
+    /// when the protocol version predates Move authentication,
+    /// [`VmSdkError::Validation`] for a receiving reference at an invalid
+    /// version or naming an authenticator input, or another
     /// [`VmSdkError`] on a VM fault. An authenticator that rejects or exceeds
     /// `max_auth_gas` is reported via the returned
     /// [`SignatureStatus::Failed`], not as an error.
