@@ -392,6 +392,10 @@ impl<'a> BytecodeSourceVerifier<'a> {
                 continue;
             };
 
+            // The build adds the IOTA runtime metadata only to the modules it
+            // publishes, in the format of the target network's protocol, so the
+            // same source can give a module whose metadata differs from the
+            // on-chain one.
             if without_iota_metadata(local_module) != without_iota_metadata(on_chain_module) {
                 errs.push(Error::ModuleBytecodeMismatch {
                     address,
@@ -471,9 +475,7 @@ fn substitute_root_address(
     Ok(module)
 }
 
-/// `module` without its IOTA runtime metadata. The build adds that metadata to
-/// the modules it publishes only, in the format of the target network's
-/// protocol, so a module's metadata differs between builds of the same source.
+/// `module` without its IOTA runtime metadata.
 fn without_iota_metadata(mut module: CompiledModule) -> CompiledModule {
     module
         .metadata

@@ -17,7 +17,10 @@ use iota_move_build::{BuildConfig, CompiledPackage, IotaPackageHooks};
 use iota_sdk::wallet_context::WalletContext;
 use iota_sdk_transaction_builder::assigned;
 use iota_sdk_types::{Address, MovePackageData, ObjectId, ObjectReference, TransactionDigest};
-use iota_test_transaction_builder::{make_publish_transaction, make_publish_transaction_with_deps};
+use iota_test_transaction_builder::{
+    PublishData, TestTransactionBuilder, make_publish_transaction,
+    make_publish_transaction_with_deps,
+};
 use iota_types::{
     IOTA_FRAMEWORK_PACKAGE_ID, move_package::UpgradePolicy,
     transaction::TEST_ONLY_GAS_UNIT_FOR_PUBLISH,
@@ -699,18 +702,6 @@ async fn successful_verification_with_function_attributes() -> anyhow::Result<()
         publish_package(context, b_src).await.0
     };
 
-    // Built as a root package, `b` carries the runtime metadata of its
-    // `#[view]` and `#[authenticator]` functions in the format chosen by the
-    // build's protocol config, here the one without view functions.
-    let b_pkg_fixtures = iota_common::tempdir();
-    let b_pkg = {
-        let b_src =
-            copy_published_package(&b_pkg_fixtures, "attributes-b", b_ref.object_id.into()).await?;
-        let mut config = BuildConfig::new_for_testing();
-        config.protocol_build_config.allow_view_function = false;
-        config.build(&b_src).unwrap()
-    };
-
     // Built as a dependency of `a`, `b` carries no runtime metadata.
     let a_fixtures = iota_common::tempdir();
     let a_pkg = {
@@ -718,6 +709,30 @@ async fn successful_verification_with_function_attributes() -> anyhow::Result<()
         let a_src =
             copy_published_package(&a_fixtures, "attributes-a-depends-on-b", Address::ZERO).await?;
         compile_package(a_src)
+    };
+
+    // Published with V1 runtime metadata, which cannot record view functions,
+    // so the module has `#[authenticator]` functions only.
+    let auth_b_ref_fixtures = iota_common::tempdir();
+    let auth_b_ref = {
+        let auth_b_src =
+            copy_published_package(&auth_b_ref_fixtures, "authenticator-b", Address::ZERO).await?;
+        let mut config = BuildConfig::new_for_testing();
+        config.protocol_build_config.allow_view_function = false;
+        publish_compiled_package(context, config.build(&auth_b_src).unwrap()).await
+    };
+
+    // Built for a network with view functions, the same source carries V2
+    // runtime metadata.
+    let auth_b_pkg_fixtures = iota_common::tempdir();
+    let auth_b_pkg = {
+        let auth_b_src = copy_published_package(
+            &auth_b_pkg_fixtures,
+            "authenticator-b",
+            auth_b_ref.object_id.into(),
+        )
+        .await?;
+        compile_package(auth_b_src)
     };
 
     let client = context.get_client().await?;
@@ -729,9 +744,59 @@ async fn successful_verification_with_function_attributes() -> anyhow::Result<()
         .unwrap();
 
     verifier
-        .verify(&b_pkg, ValidationMode::root())
+        .verify(&auth_b_pkg, ValidationMode::root())
         .await
         .unwrap();
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn module_bytecode_mismatch_with_function_attributes() -> anyhow::Result<()> {
+    let mut cluster = TestClusterBuilder::new().build().await;
+    let context = &mut cluster.wallet;
+    let mut stable_addrs = HashMap::new();
+
+    let b_ref_fixtures = iota_common::tempdir();
+    let b_ref = {
+        let b_src = copy_published_package(&b_ref_fixtures, "attributes-b", Address::ZERO).await?;
+        publish_package(context, b_src).await.0
+    };
+    let b_id = b_ref.object_id.into();
+    stable_addrs.insert(b_id, "<b_id>");
+
+    let fixtures = iota_common::tempdir();
+    let (b_pkg, a_pkg) = {
+        let b_src = copy_published_package(&fixtures, "attributes-b", b_id).await?;
+
+        // Modify a module after publishing
+        let b_path = b_src.join("sources").join("b.move");
+        let b_file = tokio::fs::read_to_string(&b_path)
+            .await?
+            .replace("42", "43");
+        tokio::fs::write(&b_path, b_file).await?;
+
+        let a_src =
+            copy_published_package(&fixtures, "attributes-a-depends-on-b", Address::ZERO).await?;
+        (compile_package(b_src), compile_package(a_src))
+    };
+
+    let client = context.get_client().await?;
+    let verifier = BytecodeSourceVerifier::new(client.read_api());
+
+    let Err(err) = verifier.verify(&a_pkg, ValidationMode::deps()).await else {
+        panic!("Expected verification to fail");
+    };
+
+    let expected = expect!["Local dependency did not match its on-chain version at <b_id>::b::b"];
+    expected.assert_eq(&sanitize_id(err.to_string(), &stable_addrs));
+
+    let Err(err) = verifier.verify(&b_pkg, ValidationMode::root()).await else {
+        panic!("Expected verification to fail");
+    };
+
+    let expected = expect!["Local dependency did not match its on-chain version at <b_id>::b::b"];
+    expected.assert_eq(&sanitize_id(err.to_string(), &stable_addrs));
 
     Ok(())
 }
@@ -813,6 +878,22 @@ async fn publish_package(
     let package = get_new_package_obj_from_response(&response).unwrap();
     let cap = get_new_package_upgrade_cap_from_response(&response).unwrap();
     (package, cap)
+}
+
+/// Publish `package`, already compiled, to chain.
+async fn publish_compiled_package(
+    context: &WalletContext,
+    package: CompiledPackage,
+) -> ObjectReference {
+    let (sender, gas_object) = context.get_one_gas_object().await.unwrap().unwrap();
+    let gas_price = context.get_reference_gas_price().await.unwrap();
+    let txn = context.sign_transaction(
+        &TestTransactionBuilder::new(sender, gas_object, gas_price)
+            .publish_with_data(PublishData::CompiledPackage(package))
+            .build(),
+    );
+    let response = context.execute_transaction_must_succeed(txn).await;
+    get_new_package_obj_from_response(&response).unwrap()
 }
 
 async fn upgrade_package(
