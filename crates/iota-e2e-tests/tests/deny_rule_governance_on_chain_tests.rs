@@ -17,7 +17,7 @@ use std::time::Duration;
 use iota_config::transaction_deny_config::TransactionDenyConfigBuilder;
 use iota_macros::sim_test;
 use iota_protocol_config::ProtocolConfig;
-use iota_sdk_types::{Address, DenyRuleSetV2, deny_switches};
+use iota_sdk_types::{Address, DenyRuleSetKind, LatestDenyRuleSet, deny_switches};
 use iota_types::{
     IOTA_TRANSACTION_DENY_RULES_OBJECT_ID, transaction_deny_rules::get_transaction_deny_rules,
 };
@@ -44,7 +44,7 @@ fn live_validator_handles(test_cluster: &TestCluster) -> Vec<iota_node::IotaNode
 
 /// The deny-rule state read back by walking the on-chain object on this
 /// node, or `None` while the object does not exist.
-fn walked_rules(handle: &iota_node::IotaNodeHandle) -> Option<DenyRuleSetV2> {
+fn walked_rules(handle: &iota_node::IotaNodeHandle) -> Option<DenyRuleSetKind> {
     handle.with(|node| {
         get_transaction_deny_rules(node.state().get_object_store().as_ref())
             .expect("walking the deny-rules object must succeed")
@@ -125,7 +125,7 @@ async fn restart_with_deny_config(
 /// has started, before any announcement is awaited.
 async fn cross_the_boundary_with_a_silent_validator(
     deny_config: iota_config::transaction_deny_config::TransactionDenyConfig,
-    injected: impl Fn(&DenyRuleSetV2) -> bool,
+    injected: impl Fn(&DenyRuleSetKind) -> bool,
     withdrawals: usize,
     configure: impl FnOnce(TestClusterBuilder) -> TestClusterBuilder,
 ) -> (TestCluster, iota_types::base_types::AuthorityName) {
@@ -362,7 +362,7 @@ async fn wiped_validator_reconverges(
 
     test_cluster.force_new_epoch().await;
     poll_all_validators(&test_cluster, "the injected delta", |handle| {
-        walked_rules(handle).is_some_and(|walked| walked.denied_addresses.contains(&denied))
+        walked_rules(handle).is_some_and(|walked| walked.denied_addresses().contains(&denied))
     })
     .await;
 
@@ -389,7 +389,7 @@ async fn wiped_validator_reconverges(
         .expect("the node restarted");
     for _ in 0..240 {
         if walked_rules(&victim_handle)
-            .is_some_and(|walked| walked.denied_addresses.contains(&denied))
+            .is_some_and(|walked| walked.denied_addresses().contains(&denied))
         {
             break;
         }
@@ -397,7 +397,7 @@ async fn wiped_validator_reconverges(
     }
     assert!(
         walked_rules(&victim_handle)
-            .is_some_and(|walked| walked.denied_addresses.contains(&denied)),
+            .is_some_and(|walked| walked.denied_addresses().contains(&denied)),
         "the wiped validator did not reconverge on the object"
     );
 
@@ -476,7 +476,7 @@ async fn deny_rule_epoch_db_wipe_replays_and_reconverges() {
         restart_with_deny_config(&test_cluster, name, both.clone()).await;
     }
     poll_all_validators(&test_cluster, "the post-wipe delta", |handle| {
-        walked_rules(handle).is_some_and(|walked| walked.denied_addresses.contains(&second))
+        walked_rules(handle).is_some_and(|walked| walked.denied_addresses().contains(&second))
     })
     .await;
 }
@@ -507,12 +507,12 @@ async fn deny_rule_object_is_created_at_the_first_epoch_boundary() {
     for handle in test_cluster.swarm.validator_node_handles() {
         let walked = walked_rules(&handle)
             .expect("the object must exist on every validator after the boundary");
-        assert_eq!(walked, DenyRuleSetV2::default());
+        assert_eq!(walked, DenyRuleSetKind::default());
         handle.with(|node| {
             let store = node.state().epoch_store_for_testing();
             assert_eq!(
                 *store.get_mirrored_transaction_deny_rules(),
-                DenyRuleSetV2::default()
+                DenyRuleSetKind::default()
             );
         });
     }
@@ -548,7 +548,7 @@ async fn deny_rule_activations_are_injected_into_the_object() {
     // the first commits of epoch 1 inject the delta.
     test_cluster.force_new_epoch().await;
     poll_all_validators(&test_cluster, "the injected delta", |handle| {
-        walked_rules(handle).is_some_and(|walked| walked.denied_addresses.contains(&denied))
+        walked_rules(handle).is_some_and(|walked| walked.denied_addresses().contains(&denied))
     })
     .await;
 
@@ -564,7 +564,7 @@ async fn deny_rule_activations_are_injected_into_the_object() {
             assert!(
                 store
                     .get_active_transaction_deny_rules()
-                    .denied_addresses
+                    .denied_addresses()
                     .contains(&denied)
             );
         });
@@ -596,7 +596,7 @@ async fn deny_rule_chunked_delta_converges_across_multiple_transactions() {
         walked_rules(handle).is_some_and(|walked| {
             denied
                 .iter()
-                .all(|address| walked.denied_addresses.contains(address))
+                .all(|address| walked.denied_addresses().contains(address))
         })
     })
     .await;
@@ -608,7 +608,7 @@ async fn deny_rule_chunked_delta_converges_across_multiple_transactions() {
                 .state()
                 .epoch_store_for_testing()
                 .get_mirrored_transaction_deny_rules();
-            assert_eq!(mirror.denied_addresses.len(), denied.len());
+            assert_eq!(mirror.denied_addresses().len(), denied.len());
         });
     }
 }
@@ -631,7 +631,7 @@ async fn deny_rule_removal_waits_for_a_silent_validator() {
     // non-support stays below 2f+1.
     let (test_cluster, silent) = cross_the_boundary_with_a_silent_validator(
         deny_config,
-        |walked| walked.denied_addresses.contains(&denied),
+        |walked| walked.denied_addresses().contains(&denied),
         2,
         |builder| builder,
     )
@@ -644,7 +644,7 @@ async fn deny_rule_removal_waits_for_a_silent_validator() {
         assert!(
             walked_rules(&handle)
                 .unwrap()
-                .denied_addresses
+                .denied_addresses()
                 .contains(&denied),
             "a removal must not reach the object while a validator is silent"
         );
@@ -653,13 +653,13 @@ async fn deny_rule_removal_waits_for_a_silent_validator() {
             assert!(
                 store
                     .get_mirrored_transaction_deny_rules()
-                    .denied_addresses
+                    .denied_addresses()
                     .contains(&denied)
             );
             assert!(
                 store
                     .get_active_transaction_deny_rules()
-                    .denied_addresses
+                    .denied_addresses()
                     .contains(&denied),
                 "enforcement must not lapse while the removal is held"
             );
@@ -673,7 +673,7 @@ async fn deny_rule_removal_waits_for_a_silent_validator() {
         assert!(
             walked_rules(&handle)
                 .unwrap()
-                .denied_addresses
+                .denied_addresses()
                 .contains(&denied)
         );
         handle.with(|node| {
@@ -681,7 +681,7 @@ async fn deny_rule_removal_waits_for_a_silent_validator() {
                 node.state()
                     .epoch_store_for_testing()
                     .get_mirrored_transaction_deny_rules()
-                    .denied_addresses
+                    .denied_addresses()
                     .contains(&denied)
             );
         });
@@ -696,7 +696,7 @@ async fn deny_rule_removal_waits_for_a_silent_validator() {
     )
     .await;
     poll_all_validators(&test_cluster, "the injected removal", |handle| {
-        walked_rules(handle).is_some_and(|walked| !walked.denied_addresses.contains(&denied))
+        walked_rules(handle).is_some_and(|walked| !walked.denied_addresses().contains(&denied))
     })
     .await;
 }
@@ -720,7 +720,7 @@ async fn deny_rule_withdrawal_and_re_add_converges() {
 
     test_cluster.force_new_epoch().await;
     poll_all_validators(&test_cluster, "the injected delta", |handle| {
-        walked_rules(handle).is_some_and(|walked| walked.denied_addresses.contains(&denied))
+        walked_rules(handle).is_some_and(|walked| walked.denied_addresses().contains(&denied))
     })
     .await;
 
@@ -736,7 +736,7 @@ async fn deny_rule_withdrawal_and_re_add_converges() {
         .await;
     }
     poll_all_validators(&test_cluster, "the injected removal", |handle| {
-        walked_rules(handle).is_some_and(|walked| !walked.denied_addresses.contains(&denied))
+        walked_rules(handle).is_some_and(|walked| !walked.denied_addresses().contains(&denied))
     })
     .await;
 
@@ -745,7 +745,7 @@ async fn deny_rule_withdrawal_and_re_add_converges() {
         restart_with_deny_config(&test_cluster, name, deny_config.clone()).await;
     }
     poll_all_validators(&test_cluster, "the re-injected delta", |handle| {
-        walked_rules(handle).is_some_and(|walked| walked.denied_addresses.contains(&denied))
+        walked_rules(handle).is_some_and(|walked| walked.denied_addresses().contains(&denied))
     })
     .await;
 }
@@ -771,7 +771,7 @@ async fn deny_rule_enforcement_survives_the_epoch_boundary() {
         .build();
     let (test_cluster, _silent) = cross_the_boundary_with_a_silent_validator(
         deny_config,
-        |walked| walked.denied_addresses.contains(&denied),
+        |walked| walked.denied_addresses().contains(&denied),
         2,
         |builder| {
             builder.with_accounts(vec![
@@ -796,7 +796,7 @@ async fn deny_rule_enforcement_survives_the_epoch_boundary() {
                 node.state()
                     .epoch_store_for_testing()
                     .get_active_transaction_deny_rules()
-                    .denied_addresses
+                    .denied_addresses()
                     .contains(&denied),
                 "the on-chain rule must stay enforced after the boundary"
             );
@@ -844,7 +844,7 @@ async fn deny_rule_enforcement_survives_the_epoch_boundary() {
         assert!(
             walked_rules(&handle)
                 .unwrap()
-                .denied_addresses
+                .denied_addresses()
                 .contains(&denied)
         );
     }
@@ -879,7 +879,7 @@ async fn deny_rule_fullnode_converges_and_crosses_the_boundary() {
             .with(|node| {
                 get_transaction_deny_rules(node.state().get_object_store().as_ref()).unwrap()
             })
-            .is_some_and(|walked| walked.denied_addresses.contains(&denied))
+            .is_some_and(|walked| walked.denied_addresses().contains(&denied))
         {
             break;
         }
@@ -888,7 +888,7 @@ async fn deny_rule_fullnode_converges_and_crosses_the_boundary() {
     let fullnode_walked = fullnode
         .with(|node| get_transaction_deny_rules(node.state().get_object_store().as_ref()).unwrap())
         .expect("the fullnode must hold the object");
-    assert!(fullnode_walked.denied_addresses.contains(&denied));
+    assert!(fullnode_walked.denied_addresses().contains(&denied));
 
     // Epoch 2: the boundary must not fire the mirror guard on the fullnode,
     // and its next-epoch seed must equal the walked object.
@@ -949,7 +949,7 @@ async fn deny_rule_event_fold_matches_the_object() {
     // Chunked additions, then chunked removals via withdrawal.
     test_cluster.force_new_epoch().await;
     poll_all_validators(&test_cluster, "the chunked delta", |handle| {
-        walked_rules(handle).is_some_and(|walked| walked.denied_addresses.len() == denied.len())
+        walked_rules(handle).is_some_and(|walked| walked.denied_addresses().len() == denied.len())
     })
     .await;
     let names = test_cluster.get_validator_pubkeys();
@@ -962,13 +962,13 @@ async fn deny_rule_event_fold_matches_the_object() {
         .await;
     }
     poll_all_validators(&test_cluster, "the injected removals", |handle| {
-        walked_rules(handle).is_some_and(|walked| walked.denied_addresses.is_empty())
+        walked_rules(handle).is_some_and(|walked| walked.denied_addresses().is_empty())
     })
     .await;
     // The fold below reads the fullnode's checkpoints, which hold every chunk
     // only once the fullnode itself has applied the removals.
     poll_fullnode(&test_cluster, "the injected removals", |handle| {
-        walked_rules(handle).is_some_and(|walked| walked.denied_addresses.is_empty())
+        walked_rules(handle).is_some_and(|walked| walked.denied_addresses().is_empty())
     })
     .await;
 
@@ -984,7 +984,7 @@ async fn deny_rule_event_fold_matches_the_object() {
             .expect("checkpoints must exist")
             .sequence_number();
 
-        let mut fold = DenyRuleSetV2::default();
+        let mut fold = LatestDenyRuleSet::default();
         let mut event_count = 0usize;
         for sequence in 0..=highest {
             let Some(checkpoint) = checkpoint_store
@@ -1052,7 +1052,7 @@ async fn deny_rule_event_fold_matches_the_object() {
         let walked = get_transaction_deny_rules(state.get_object_store().as_ref())
             .unwrap()
             .expect("the object must exist");
-        (event_count, fold, walked)
+        (event_count, DenyRuleSetKind::from(fold), walked)
     });
 
     // 7 additions then 7 removals at 3 entries per transaction: at least
@@ -1088,7 +1088,7 @@ async fn deny_rule_chunks_are_checkpointed_on_every_validator() {
 
     test_cluster.force_new_epoch().await;
     poll_all_validators(&test_cluster, "the chunked delta", |handle| {
-        walked_rules(handle).is_some_and(|walked| walked.denied_addresses.len() == denied.len())
+        walked_rules(handle).is_some_and(|walked| walked.denied_addresses().len() == denied.len())
     })
     .await;
     // Give the injected chunks time to reach executed checkpoints everywhere.
@@ -1164,7 +1164,7 @@ async fn deny_rule_mid_epoch_restart_re_derives_identically() {
 
     test_cluster.force_new_epoch().await;
     poll_all_validators(&test_cluster, "the injected delta", |handle| {
-        walked_rules(handle).is_some_and(|walked| walked.denied_addresses.contains(&denied))
+        walked_rules(handle).is_some_and(|walked| walked.denied_addresses().contains(&denied))
     })
     .await;
 
@@ -1187,7 +1187,7 @@ async fn deny_rule_mid_epoch_restart_re_derives_identically() {
         restart_with_deny_config(&test_cluster, name, both.clone()).await;
     }
     poll_all_validators(&test_cluster, "the post-restart delta", |handle| {
-        walked_rules(handle).is_some_and(|walked| walked.denied_addresses.contains(&second))
+        walked_rules(handle).is_some_and(|walked| walked.denied_addresses().contains(&second))
     })
     .await;
 
@@ -1254,7 +1254,7 @@ async fn deny_rule_checkpoint_catch_up_crosses_the_boundary_quietly() {
     for attempt in 0..=120 {
         if names[..3]
             .iter()
-            .all(|name| live_walked(name).is_some_and(|w| w.denied_addresses.contains(&denied)))
+            .all(|name| live_walked(name).is_some_and(|w| w.denied_addresses().contains(&denied)))
         {
             break;
         }
@@ -1288,7 +1288,7 @@ async fn deny_rule_checkpoint_catch_up_crosses_the_boundary_quietly() {
     test_cluster.start_node(&victim).await;
     poll_all_validators(&test_cluster, "the catch-up convergence", |handle| {
         handle.with(|node| node.state().epoch_store_for_testing().epoch()) == epoch + 1
-            && walked_rules(handle).is_some_and(|w| w.denied_addresses.contains(&denied))
+            && walked_rules(handle).is_some_and(|w| w.denied_addresses().contains(&denied))
     })
     .await;
     let victim_handle = test_cluster
@@ -1318,7 +1318,7 @@ async fn deny_rule_checkpoint_catch_up_crosses_the_boundary_quietly() {
         restart_with_deny_config(&test_cluster, name, both.clone()).await;
     }
     poll_all_validators(&test_cluster, "the post-rejoin delta", |handle| {
-        walked_rules(handle).is_some_and(|w| w.denied_addresses.contains(&second))
+        walked_rules(handle).is_some_and(|w| w.denied_addresses().contains(&second))
     })
     .await;
     test_cluster.force_new_epoch().await;
@@ -1355,7 +1355,7 @@ async fn deny_rule_crash_before_flush_replays_the_derivation() {
         .await;
     test_cluster.force_new_epoch().await;
     poll_all_validators(&test_cluster, "the initial delta", |handle| {
-        walked_rules(handle).is_some_and(|walked| walked.denied_addresses.contains(&first))
+        walked_rules(handle).is_some_and(|walked| walked.denied_addresses().contains(&first))
     })
     .await;
 
@@ -1428,7 +1428,7 @@ async fn deny_rule_crash_before_flush_replays_the_derivation() {
         if victim_handle.with(|node| {
             get_transaction_deny_rules(node.state().get_object_store().as_ref())
                 .unwrap()
-                .is_some_and(|walked| walked.denied_addresses.contains(&second))
+                .is_some_and(|walked| walked.denied_addresses().contains(&second))
         }) {
             break;
         }
@@ -1506,7 +1506,7 @@ async fn deny_rule_committee_joiner_derives_identical_deltas() {
     // delta; the joiner follows from outside the committee.
     test_cluster.force_new_epoch().await;
     poll_all_validators(&test_cluster, "the injected delta", |handle| {
-        walked_rules(handle).is_some_and(|walked| walked.denied_addresses.contains(&denied))
+        walked_rules(handle).is_some_and(|walked| walked.denied_addresses().contains(&denied))
     })
     .await;
     joiner.with(|node| {
@@ -1529,7 +1529,7 @@ async fn deny_rule_committee_joiner_derives_identical_deltas() {
         assert!(
             store
                 .get_mirrored_transaction_deny_rules()
-                .denied_addresses
+                .denied_addresses()
                 .contains(&denied)
         );
     });
@@ -1545,7 +1545,7 @@ async fn deny_rule_committee_joiner_derives_identical_deltas() {
         restart_with_deny_config(&test_cluster, name, both.clone()).await;
     }
     poll_all_validators(&test_cluster, "the post-join delta", |handle| {
-        walked_rules(handle).is_some_and(|walked| walked.denied_addresses.contains(&second))
+        walked_rules(handle).is_some_and(|walked| walked.denied_addresses().contains(&second))
     })
     .await;
 
@@ -1574,7 +1574,7 @@ async fn deny_rule_switch_deactivation_waits_for_a_silent_validator() {
         deny_config,
         |walked| {
             walked
-                .switches
+                .switches()
                 .contains(deny_switches::PACKAGE_PUBLISH_DISABLED)
         },
         1,
@@ -1588,7 +1588,7 @@ async fn deny_rule_switch_deactivation_waits_for_a_silent_validator() {
         assert!(
             walked_rules(&handle)
                 .unwrap()
-                .switches
+                .switches()
                 .contains(deny_switches::PACKAGE_PUBLISH_DISABLED),
             "a deactivation must not reach the object while a validator is silent"
         );
@@ -1597,13 +1597,13 @@ async fn deny_rule_switch_deactivation_waits_for_a_silent_validator() {
             assert!(
                 store
                     .get_mirrored_transaction_deny_rules()
-                    .switches
+                    .switches()
                     .contains(deny_switches::PACKAGE_PUBLISH_DISABLED)
             );
             assert!(
                 store
                     .get_active_transaction_deny_rules()
-                    .switches
+                    .switches()
                     .contains(deny_switches::PACKAGE_PUBLISH_DISABLED),
                 "enforcement must not lapse while the deactivation is held"
             );
@@ -1617,7 +1617,7 @@ async fn deny_rule_switch_deactivation_waits_for_a_silent_validator() {
         assert!(
             walked_rules(&handle)
                 .unwrap()
-                .switches
+                .switches()
                 .contains(deny_switches::PACKAGE_PUBLISH_DISABLED)
         );
         handle.with(|node| {
@@ -1625,7 +1625,7 @@ async fn deny_rule_switch_deactivation_waits_for_a_silent_validator() {
                 node.state()
                     .epoch_store_for_testing()
                     .get_mirrored_transaction_deny_rules()
-                    .switches
+                    .switches()
                     .contains(deny_switches::PACKAGE_PUBLISH_DISABLED)
             );
         });
@@ -1643,7 +1643,7 @@ async fn deny_rule_switch_deactivation_waits_for_a_silent_validator() {
     poll_all_validators(&test_cluster, "the switch deactivation", |handle| {
         walked_rules(handle).is_some_and(|walked| {
             !walked
-                .switches
+                .switches()
                 .contains(deny_switches::PACKAGE_PUBLISH_DISABLED)
         })
     })
@@ -1669,7 +1669,7 @@ async fn deny_rule_switch_deactivation_clears_once_withdrawn() {
     poll_all_validators(&test_cluster, "the switch activation", |handle| {
         walked_rules(handle).is_some_and(|walked| {
             walked
-                .switches
+                .switches()
                 .contains(deny_switches::PACKAGE_PUBLISH_DISABLED)
         })
     })
@@ -1687,7 +1687,7 @@ async fn deny_rule_switch_deactivation_clears_once_withdrawn() {
     poll_all_validators(&test_cluster, "the switch deactivation", |handle| {
         walked_rules(handle).is_some_and(|walked| {
             !walked
-                .switches
+                .switches()
                 .contains(deny_switches::PACKAGE_PUBLISH_DISABLED)
         })
     })
@@ -1722,11 +1722,11 @@ async fn deny_rule_shipped_chunk_limit_executes_in_the_cluster() {
     let expected: std::collections::BTreeSet<Address> = denied.iter().copied().collect();
     test_cluster.force_new_epoch().await;
     poll_all_validators(&test_cluster, "the full-chunk delta", |handle| {
-        walked_rules(handle).is_some_and(|walked| walked.denied_addresses == expected)
+        walked_rules(handle).is_some_and(|walked| *walked.denied_addresses() == expected)
     })
     .await;
     poll_fullnode(&test_cluster, "the full-chunk delta", |handle| {
-        walked_rules(handle).is_some_and(|walked| walked.denied_addresses == expected)
+        walked_rules(handle).is_some_and(|walked| *walked.denied_addresses() == expected)
     })
     .await;
 }
@@ -1756,7 +1756,7 @@ async fn deny_rule_injection_metrics_and_rpc_rendering() {
 
     test_cluster.force_new_epoch().await;
     poll_all_validators(&test_cluster, "the chunked delta", |handle| {
-        walked_rules(handle).is_some_and(|walked| walked.denied_addresses.len() == denied.len())
+        walked_rules(handle).is_some_and(|walked| walked.denied_addresses().len() == denied.len())
     })
     .await;
 
@@ -1831,7 +1831,7 @@ async fn deny_rule_churn_with_restarts_converges() {
         .await;
     test_cluster.force_new_epoch().await;
     poll_all_validators(&test_cluster, "the initial delta", |handle| {
-        walked_rules(handle).is_some_and(|walked| walked.denied_addresses.contains(&first))
+        walked_rules(handle).is_some_and(|walked| walked.denied_addresses().contains(&first))
     })
     .await;
 
@@ -1855,7 +1855,7 @@ async fn deny_rule_churn_with_restarts_converges() {
         test_cluster.start_node(&restarting).await;
 
         poll_all_validators(&test_cluster, "the round's delta", |handle| {
-            walked_rules(handle).is_some_and(|walked| walked.denied_addresses.contains(&fresh))
+            walked_rules(handle).is_some_and(|walked| walked.denied_addresses().contains(&fresh))
         })
         .await;
         // A boundary per round: any drifted mirror aborts the simulation.
@@ -1897,7 +1897,7 @@ async fn deny_rule_delta_racing_the_epoch_close_is_never_lost() {
         .await;
     test_cluster.force_new_epoch().await;
     poll_all_validators(&test_cluster, "the initial delta", |handle| {
-        walked_rules(handle).is_some_and(|walked| walked.denied_addresses.contains(&first))
+        walked_rules(handle).is_some_and(|walked| walked.denied_addresses().contains(&first))
     })
     .await;
 
@@ -1917,7 +1917,7 @@ async fn deny_rule_delta_racing_the_epoch_close_is_never_lost() {
     // Whichever way the race went, the next epoch re-derives anything held
     // back, and the object converges without a fork.
     poll_all_validators(&test_cluster, "the racing delta", |handle| {
-        walked_rules(handle).is_some_and(|walked| walked.denied_addresses.contains(&second))
+        walked_rules(handle).is_some_and(|walked| walked.denied_addresses().contains(&second))
     })
     .await;
     test_cluster.force_new_epoch().await;

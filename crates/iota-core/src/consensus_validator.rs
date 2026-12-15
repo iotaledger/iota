@@ -277,7 +277,7 @@ impl IotaTxValidator {
                         });
                     }
                     if let Some(switch) = find_unsupported_deny_switch(
-                        &proposal.proposed_rules.switches,
+                        proposal.proposed_rules.switches(),
                         protocol_config,
                     ) {
                         return Err(IotaError::UnsupportedFeature {

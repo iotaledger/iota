@@ -14,7 +14,7 @@ use byteorder::{BigEndian, ReadBytesExt};
 use fastcrypto::{error::FastCryptoResult, groups::bls12381, hash::HashFunction};
 use fastcrypto_threshold::dkg_v1;
 use iota_sdk_types::{
-    DenyRuleSet, DenyRuleSetV2, Digest, MisbehaviorReportDigest, ObjectReference,
+    DenyRuleSet, DenyRuleSetKind, Digest, MisbehaviorReportDigest, ObjectReference,
     SenderSignedTransaction, TransactionDigest, crypto::IntentScope,
 };
 use once_cell::sync::OnceCell;
@@ -284,7 +284,7 @@ fn next_deny_rule_proposal_generation(last_generation: Option<u64>) -> u64 {
 }
 
 /// A validator's full-state proposal for the network transaction deny rules,
-/// with the switches that are on named in one set.
+/// holding the rule set at a version later than the first.
 ///
 /// Sent instead of [`TransactionDenyRuleProposal`] in epochs whose protocol
 /// config sets `transaction_deny_rules_v2`. The latest generation per
@@ -297,7 +297,7 @@ pub struct TransactionDenyRuleProposalV2 {
     /// supersedes earlier proposals from the same authority.
     pub generation: u64,
     /// The complete set of rules this authority proposes.
-    pub proposed_rules: DenyRuleSetV2,
+    pub proposed_rules: DenyRuleSetKind,
 }
 
 impl TransactionDenyRuleProposalV2 {
@@ -305,13 +305,13 @@ impl TransactionDenyRuleProposalV2 {
     /// [`TransactionDenyRuleProposal::new`].
     pub fn new(
         authority: AuthorityName,
-        proposed_rules: DenyRuleSetV2,
+        proposed_rules: impl Into<DenyRuleSetKind>,
         last_generation: Option<u64>,
     ) -> Self {
         Self {
             authority,
             generation: next_deny_rule_proposal_generation(last_generation),
-            proposed_rules,
+            proposed_rules: proposed_rules.into(),
         }
     }
 }
@@ -1153,8 +1153,9 @@ mod tests {
     }
 
     /// Pins `ConsensusTransactionKind::TransactionDenyRuleProposalV2`'s variant
-    /// tag (12) and body layout: `(authority, generation, DenyRuleSetV2)`,
-    /// whose switches are a sorted sequence of names.
+    /// tag (12) and body layout: `(authority, generation, DenyRuleSetKind)`,
+    /// where `DenyRuleSetKind::V2` has tag 0 and the switches are a sorted
+    /// sequence of names.
     #[test]
     fn deny_rule_proposal_v2_consensus_kind_wire_format() {
         use iota_sdk_types::{Address, DenyRuleSetV2, ObjectId, deny_switches};
@@ -1175,7 +1176,8 @@ mod tests {
                     deny_switches::CLAIM_ACCOUNT_DISABLED.to_owned(),
                 ]
                 .into(),
-            },
+            }
+            .into(),
         };
         let bytes = bcs::to_bytes(&ConsensusTransactionKind::TransactionDenyRuleProposalV2(
             proposal,
@@ -1187,6 +1189,7 @@ mod tests {
             bcs::to_bytes(&(
                 authority,
                 42u64,
+                0u8,
                 (
                     vec![address],
                     vec![object],
@@ -1216,7 +1219,7 @@ mod tests {
         let v2 = TransactionDenyRuleProposalV2::from(v1);
         assert_eq!(v2.generation, 42);
         assert_eq!(
-            v2.proposed_rules.switches,
+            *v2.proposed_rules.switches(),
             [deny_switches::USER_TRANSACTION_DISABLED.to_owned()].into()
         );
     }

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use iota_protocol_config::ProtocolConfig;
 use iota_sdk_types::{
-    Address, DenyRuleSet, DenyRuleSetV2, ObjectId, TransactionDenyRulesUpdate,
+    Address, DenyRuleSet, DenyRuleSetKind, ObjectId, TransactionDenyRulesUpdate,
     TransactionDenyRulesUpdateV2, deny_switches,
 };
 
@@ -14,7 +14,7 @@ use crate::error::{IotaError, IotaResult};
 /// Read access to a set of transaction deny rules.
 ///
 /// Implemented by both a validator's local `TransactionDenyConfig` and the
-/// consensus-governed [`DenyRuleSetV2`], so the deny checks can run against
+/// consensus-governed [`DenyRuleSetKind`], so the deny checks can run against
 /// either source without knowing which one is in effect.
 pub trait DenyRuleConfig: Send + Sync {
     /// Whether `address` is denied as a transaction sender or gas sponsor.
@@ -75,26 +75,40 @@ pub fn find_unsupported_deny_switch<'a>(
 /// `rules` in the first version's layout. Fails with
 /// [`IotaError::UnsupportedFeature`] if `rules` names a switch other than the
 /// six a [`DenyRuleSet`] has fields for.
-pub fn deny_rule_set_to_v1(rules: DenyRuleSetV2) -> IotaResult<DenyRuleSet> {
-    check_v1_switches(&rules.switches)?;
+pub fn deny_rule_set_to_v1(rules: DenyRuleSetKind) -> IotaResult<DenyRuleSet> {
+    check_v1_switches(rules.switches())?;
     Ok(deny_rule_set_to_v1_lossy(rules))
 }
 
 /// `rules` in the first version's layout, leaving out every switch other than
 /// the six a [`DenyRuleSet`] has fields for.
-pub fn deny_rule_set_to_v1_lossy(rules: DenyRuleSetV2) -> DenyRuleSet {
-    let on = |switch| rules.switches.contains(switch);
+pub fn deny_rule_set_to_v1_lossy(rules: DenyRuleSetKind) -> DenyRuleSet {
+    let [
+        package_publish_disabled,
+        package_upgrade_disabled,
+        shared_object_disabled,
+        user_transaction_disabled,
+        receiving_objects_disabled,
+        move_authenticator_disabled,
+    ] = v1_switch_values(rules.switches());
+    let rules = rules.into_latest();
     DenyRuleSet {
-        package_publish_disabled: on(deny_switches::PACKAGE_PUBLISH_DISABLED),
-        package_upgrade_disabled: on(deny_switches::PACKAGE_UPGRADE_DISABLED),
-        shared_object_disabled: on(deny_switches::SHARED_OBJECT_DISABLED),
-        user_transaction_disabled: on(deny_switches::USER_TRANSACTION_DISABLED),
-        receiving_objects_disabled: on(deny_switches::RECEIVING_OBJECTS_DISABLED),
-        move_authenticator_disabled: on(deny_switches::MOVE_AUTHENTICATOR_DISABLED),
         denied_addresses: rules.denied_addresses,
         denied_objects: rules.denied_objects,
         denied_packages: rules.denied_packages,
+        package_publish_disabled,
+        package_upgrade_disabled,
+        shared_object_disabled,
+        user_transaction_disabled,
+        receiving_objects_disabled,
+        move_authenticator_disabled,
     }
+}
+
+/// Whether each switch of [`deny_switches::V1_SWITCHES`] is on in `switches`,
+/// in that order.
+fn v1_switch_values(switches: &BTreeSet<String>) -> [bool; 6] {
+    deny_switches::V1_SWITCHES.map(|name| switches.contains(name))
 }
 
 /// The first-version update carrying the same delta and switches as
@@ -112,10 +126,14 @@ pub fn transaction_deny_rules_update_to_v1(
 pub fn transaction_deny_rules_update_to_v1_lossy(
     update: TransactionDenyRulesUpdateV2,
 ) -> TransactionDenyRulesUpdate {
-    let switches = deny_rule_set_to_v1_lossy(DenyRuleSetV2 {
-        switches: update.switches,
-        ..Default::default()
-    });
+    let [
+        package_publish_disabled,
+        package_upgrade_disabled,
+        shared_object_disabled,
+        user_transaction_disabled,
+        receiving_objects_disabled,
+        move_authenticator_disabled,
+    ] = v1_switch_values(&update.switches);
     TransactionDenyRulesUpdate {
         epoch: update.epoch,
         round: update.round,
@@ -125,12 +143,12 @@ pub fn transaction_deny_rules_update_to_v1_lossy(
         removed_objects: update.removed_objects,
         added_packages: update.added_packages,
         removed_packages: update.removed_packages,
-        package_publish_disabled: switches.package_publish_disabled,
-        package_upgrade_disabled: switches.package_upgrade_disabled,
-        shared_object_disabled: switches.shared_object_disabled,
-        user_transaction_disabled: switches.user_transaction_disabled,
-        receiving_objects_disabled: switches.receiving_objects_disabled,
-        move_authenticator_disabled: switches.move_authenticator_disabled,
+        package_publish_disabled,
+        package_upgrade_disabled,
+        shared_object_disabled,
+        user_transaction_disabled,
+        receiving_objects_disabled,
+        move_authenticator_disabled,
         deny_rules_obj_initial_shared_version: update.deny_rules_obj_initial_shared_version,
     }
 }
@@ -211,68 +229,68 @@ impl DenyRuleConfig for DenyRuleSet {
     }
 }
 
-impl DenyRuleConfig for DenyRuleSetV2 {
+impl DenyRuleConfig for DenyRuleSetKind {
     fn is_address_denied(&self, address: &Address) -> bool {
-        self.denied_addresses.contains(address)
+        self.denied_addresses().contains(address)
     }
 
     fn is_object_denied(&self, id: &ObjectId) -> bool {
-        self.denied_objects.contains(id)
+        self.denied_objects().contains(id)
     }
 
     fn is_package_denied(&self, id: &ObjectId) -> bool {
-        self.denied_packages.contains(id)
+        self.denied_packages().contains(id)
     }
 
     fn has_denied_addresses(&self) -> bool {
-        !self.denied_addresses.is_empty()
+        !self.denied_addresses().is_empty()
     }
 
     fn has_denied_objects(&self) -> bool {
-        !self.denied_objects.is_empty()
+        !self.denied_objects().is_empty()
     }
 
     fn has_denied_packages(&self) -> bool {
-        !self.denied_packages.is_empty()
+        !self.denied_packages().is_empty()
     }
 
     fn package_publish_disabled(&self) -> bool {
-        self.switches
+        self.switches()
             .contains(deny_switches::PACKAGE_PUBLISH_DISABLED)
     }
 
     fn package_upgrade_disabled(&self) -> bool {
-        self.switches
+        self.switches()
             .contains(deny_switches::PACKAGE_UPGRADE_DISABLED)
     }
 
     fn shared_object_disabled(&self) -> bool {
-        self.switches
+        self.switches()
             .contains(deny_switches::SHARED_OBJECT_DISABLED)
     }
 
     fn user_transaction_disabled(&self) -> bool {
-        self.switches
+        self.switches()
             .contains(deny_switches::USER_TRANSACTION_DISABLED)
     }
 
     fn receiving_objects_disabled(&self) -> bool {
-        self.switches
+        self.switches()
             .contains(deny_switches::RECEIVING_OBJECTS_DISABLED)
     }
 
     fn move_authenticator_disabled(&self) -> bool {
-        self.switches
+        self.switches()
             .contains(deny_switches::MOVE_AUTHENTICATOR_DISABLED)
     }
 
     fn claim_account_disabled(&self) -> bool {
-        self.switches
+        self.switches()
             .contains(deny_switches::CLAIM_ACCOUNT_DISABLED)
     }
 
     fn builtin_authenticator_disabled(&self) -> bool {
-        self.switches
+        self.switches()
             .contains(deny_switches::BUILTIN_AUTHENTICATOR_DISABLED)
     }
 }
@@ -281,7 +299,8 @@ impl DenyRuleConfig for DenyRuleSetV2 {
 mod tests {
     use iota_protocol_config::ProtocolConfig;
     use iota_sdk_types::{
-        Address, DenyRuleSet, DenyRuleSetV2, ObjectId, TransactionDenyRulesUpdateV2, deny_switches,
+        Address, DenyRuleSet, DenyRuleSetKind, LatestDenyRuleSet, ObjectId,
+        TransactionDenyRulesUpdateV2, deny_switches,
     };
 
     use crate::deny_rule_governance::{
@@ -336,7 +355,7 @@ mod tests {
     #[test]
     fn deny_rule_set_v2_reports_the_switches_it_names() {
         let v1 = sample_rule_set();
-        let mut v2 = DenyRuleSetV2::from(v1.clone());
+        let v2 = DenyRuleSetKind::from(v1.clone());
         assert_eq!(v2.package_publish_disabled(), v1.package_publish_disabled());
         assert_eq!(v2.package_upgrade_disabled(), v1.package_upgrade_disabled());
         assert_eq!(v2.shared_object_disabled(), v1.shared_object_disabled());
@@ -355,29 +374,30 @@ mod tests {
         assert!(!v2.claim_account_disabled());
         assert!(!v2.builtin_authenticator_disabled());
 
-        v2.switches
+        let mut latest = v2.into_latest();
+        latest
+            .switches
             .insert(deny_switches::CLAIM_ACCOUNT_DISABLED.to_owned());
-        v2.switches
+        latest
+            .switches
             .insert(deny_switches::BUILTIN_AUTHENTICATOR_DISABLED.to_owned());
+        let v2 = DenyRuleSetKind::from(latest);
         assert!(v2.claim_account_disabled());
         assert!(v2.builtin_authenticator_disabled());
         assert!(v2.is_address_denied(&Address::new([1u8; 32])));
     }
 
-    /// A [`DenyRuleSet`] goes through [`DenyRuleSetV2`] and back unchanged.
+    /// A [`DenyRuleSet`] goes through [`DenyRuleSetKind`] and back unchanged.
     /// A set naming a switch the first version has no field for does not
     /// convert back, except by leaving that switch out.
     #[test]
     fn deny_rule_set_converts_back_from_v2() {
         let v1 = sample_rule_set();
-        assert_eq!(
-            deny_rule_set_to_v1(DenyRuleSetV2::from(v1.clone())),
-            Ok(v1.clone())
-        );
+        assert_eq!(deny_rule_set_to_v1(v1.clone().into()), Ok(v1.clone()));
         for (i, name) in deny_switches::V1_SWITCHES.into_iter().enumerate() {
-            let mut v2 = DenyRuleSetV2::default();
+            let mut v2 = LatestDenyRuleSet::default();
             v2.switches.insert(name.to_owned());
-            let switches = deny_rule_set_to_v1(v2).unwrap();
+            let switches = deny_rule_set_to_v1(v2.into()).unwrap();
             let on = [
                 switches.package_publish_disabled,
                 switches.package_upgrade_disabled,
@@ -390,11 +410,12 @@ mod tests {
             assert!(on[i], "{name}");
         }
 
-        let mut v2 = DenyRuleSetV2::from(v1.clone());
+        let mut v2 = DenyRuleSetKind::from(v1.clone()).into_latest();
         v2.switches
             .insert(deny_switches::CLAIM_ACCOUNT_DISABLED.to_owned());
+        let v2 = DenyRuleSetKind::from(v2);
         assert_eq!(
-            non_v1_deny_switches(&v2.switches).collect::<Vec<_>>(),
+            non_v1_deny_switches(v2.switches()).collect::<Vec<_>>(),
             [deny_switches::CLAIM_ACCOUNT_DISABLED]
         );
         assert!(matches!(

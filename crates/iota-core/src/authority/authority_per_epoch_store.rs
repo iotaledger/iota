@@ -32,7 +32,7 @@ use iota_protocol_config::{
 };
 use iota_sdk_types::{
     Address, CanceledTransaction, CheckpointContents, CheckpointSummary, CheckpointTimestamp,
-    DenyRuleSet, DenyRuleSetV2, ObjectId, ObjectReference, RandomnessRound,
+    DenyRuleSet, DenyRuleSetKind, LatestDenyRuleSet, ObjectId, ObjectReference, RandomnessRound,
     SenderSignedTransaction, TransactionDenyRulesUpdate, TransactionDenyRulesUpdateV2,
     TransactionDigest, TransactionEffects, TransactionEffectsDigest, TransactionKind,
     UserSignature, Version,
@@ -901,7 +901,7 @@ pub struct AuthorityPerEpochStore {
     /// construction from the epoch-start object state and the
     /// `deny_rule_proposals` table, so enforcement carries across the epoch
     /// boundary before any announcement of the new epoch lands.
-    active_transaction_deny_rules: ArcSwap<DenyRuleSetV2>,
+    active_transaction_deny_rules: ArcSwap<DenyRuleSetKind>,
 
     /// The state the scheduled deny-rule updates bring the
     /// `TransactionDenyRules` object to, and the base of the injection diff:
@@ -909,7 +909,7 @@ pub struct AuthorityPerEpochStore {
     /// schedules updates — the only commit-deterministic point; execution
     /// completion is not and must not feed back in. A failed update leaves
     /// the object behind until the epoch boundary re-seeds the mirror.
-    mirrored_transaction_deny_rules: ArcSwap<DenyRuleSetV2>,
+    mirrored_transaction_deny_rules: ArcSwap<DenyRuleSetKind>,
 
     /// Pre-consensus soft locks for owned objects (P-COOL flow).
     ///
@@ -1166,7 +1166,7 @@ pub struct AuthorityEpochTables {
     deny_rule_mirror: DBMap<(), DenyRuleSet>,
 
     /// As `deny_rule_mirror`, for epochs with `transaction_deny_rules_v2`.
-    deny_rule_mirror_v2: DBMap<(), DenyRuleSetV2>,
+    deny_rule_mirror_v2: DBMap<(), DenyRuleSetKind>,
 
     /// Contains a single key, which overrides the value of
     /// ProtocolConfig::buffer_stake_for_protocol_upgrade_bps
@@ -4470,13 +4470,13 @@ impl AuthorityPerEpochStore {
 
     /// Returns the active deny rule set: the union of the mirrored on-chain
     /// state and the aggregate of the recorded proposals.
-    pub fn get_active_transaction_deny_rules(&self) -> Arc<DenyRuleSetV2> {
+    pub fn get_active_transaction_deny_rules(&self) -> Arc<DenyRuleSetKind> {
         self.active_transaction_deny_rules.load_full()
     }
 
     /// Returns the state the scheduled deny-rule updates bring the
     /// `TransactionDenyRules` object to.
-    pub fn get_mirrored_transaction_deny_rules(&self) -> Arc<DenyRuleSetV2> {
+    pub fn get_mirrored_transaction_deny_rules(&self) -> Arc<DenyRuleSetKind> {
         self.mirrored_transaction_deny_rules.load_full()
     }
 
@@ -4497,7 +4497,7 @@ impl AuthorityPerEpochStore {
         tables: &AuthorityEpochTables,
         epoch_start_configuration: &EpochStartConfiguration,
         transaction_deny_rules_v2: bool,
-    ) -> IotaResult<DenyRuleSetV2> {
+    ) -> IotaResult<DenyRuleSetKind> {
         let row = if transaction_deny_rules_v2 {
             tables.deny_rule_mirror_v2.get(&())?
         } else {
@@ -4507,7 +4507,7 @@ impl AuthorityPerEpochStore {
             return Ok(row);
         }
         let Some(seed) = epoch_start_configuration.transaction_deny_rules_state() else {
-            return Ok(DenyRuleSetV2::default());
+            return Ok(DenyRuleSetKind::default());
         };
         if tables
             .last_consensus_stats
@@ -4554,10 +4554,10 @@ impl AuthorityPerEpochStore {
             return false;
         }
         info!(
-            denied_addresses = rules.denied_addresses.len(),
-            denied_objects = rules.denied_objects.len(),
-            denied_packages = rules.denied_packages.len(),
-            switches = ?rules.switches,
+            denied_addresses = rules.denied_addresses().len(),
+            denied_objects = rules.denied_objects().len(),
+            denied_packages = rules.denied_packages().len(),
+            switches = ?rules.switches(),
             "active transaction deny rules changed"
         );
         self.active_transaction_deny_rules.store(Arc::new(rules));
@@ -4571,7 +4571,7 @@ impl AuthorityPerEpochStore {
     pub(crate) fn compute_active_transaction_deny_rules(
         proposals: &BTreeMap<AuthorityName, TransactionDenyRuleProposalV2>,
         committee: &Committee,
-    ) -> DenyRuleSetV2 {
+    ) -> DenyRuleSetKind {
         let mut address_stakes: BTreeMap<Address, StakeUnit> = BTreeMap::new();
         let mut object_stakes: BTreeMap<ObjectId, StakeUnit> = BTreeMap::new();
         let mut package_stakes: BTreeMap<ObjectId, StakeUnit> = BTreeMap::new();
@@ -4581,16 +4581,16 @@ impl AuthorityPerEpochStore {
             // Non-members weigh 0, so stale proposals cannot contribute.
             let stake = committee.weight(authority);
             let rules = &proposal.proposed_rules;
-            for address in &rules.denied_addresses {
+            for address in rules.denied_addresses() {
                 *address_stakes.entry(*address).or_default() += stake;
             }
-            for object in &rules.denied_objects {
+            for object in rules.denied_objects() {
                 *object_stakes.entry(*object).or_default() += stake;
             }
-            for package in &rules.denied_packages {
+            for package in rules.denied_packages() {
                 *package_stakes.entry(*package).or_default() += stake;
             }
-            for switch in &rules.switches {
+            for switch in rules.switches() {
                 *switch_stakes.entry(switch.clone()).or_default() += stake;
             }
         }
@@ -4605,12 +4605,13 @@ impl AuthorityPerEpochStore {
 
         let validity_threshold = committee.validity_threshold();
         let quorum_threshold = committee.quorum_threshold();
-        DenyRuleSetV2 {
+        LatestDenyRuleSet {
             denied_addresses: activated(address_stakes, validity_threshold),
             denied_objects: activated(object_stakes, validity_threshold),
             denied_packages: activated(package_stakes, validity_threshold),
             switches: activated(switch_stakes, quorum_threshold),
         }
+        .into()
     }
 
     /// Computes the part of `mirror` that may leave the object: a deny list
@@ -4623,8 +4624,8 @@ impl AuthorityPerEpochStore {
     pub(crate) fn compute_removable_transaction_deny_rules(
         proposals: &BTreeMap<AuthorityName, TransactionDenyRuleProposalV2>,
         committee: &Committee,
-        mirror: &DenyRuleSetV2,
-    ) -> DenyRuleSetV2 {
+        mirror: &DenyRuleSetKind,
+    ) -> DenyRuleSetKind {
         let announced = Self::announced_stake(proposals, committee);
         let mut address_stakes: BTreeMap<Address, StakeUnit> = BTreeMap::new();
         let mut object_stakes: BTreeMap<ObjectId, StakeUnit> = BTreeMap::new();
@@ -4635,18 +4636,21 @@ impl AuthorityPerEpochStore {
             let stake = committee.weight(authority);
             let rules = &proposal.proposed_rules;
             for address in rules
-                .denied_addresses
-                .intersection(&mirror.denied_addresses)
+                .denied_addresses()
+                .intersection(mirror.denied_addresses())
             {
                 *address_stakes.entry(*address).or_default() += stake;
             }
-            for object in rules.denied_objects.intersection(&mirror.denied_objects) {
+            for object in rules.denied_objects().intersection(mirror.denied_objects()) {
                 *object_stakes.entry(*object).or_default() += stake;
             }
-            for package in rules.denied_packages.intersection(&mirror.denied_packages) {
+            for package in rules
+                .denied_packages()
+                .intersection(mirror.denied_packages())
+            {
                 *package_stakes.entry(*package).or_default() += stake;
             }
-            for switch in rules.switches.intersection(&mirror.switches) {
+            for switch in rules.switches().intersection(mirror.switches()) {
                 *switch_stakes.entry(switch.clone()).or_default() += stake;
             }
         }
@@ -4666,32 +4670,33 @@ impl AuthorityPerEpochStore {
 
         let validity_threshold = committee.validity_threshold();
         let quorum_threshold = committee.quorum_threshold();
-        DenyRuleSetV2 {
+        LatestDenyRuleSet {
             denied_addresses: removable(
-                &mirror.denied_addresses,
+                mirror.denied_addresses(),
                 address_stakes,
                 announced,
                 quorum_threshold,
             ),
             denied_objects: removable(
-                &mirror.denied_objects,
+                mirror.denied_objects(),
                 object_stakes,
                 announced,
                 quorum_threshold,
             ),
             denied_packages: removable(
-                &mirror.denied_packages,
+                mirror.denied_packages(),
                 package_stakes,
                 announced,
                 quorum_threshold,
             ),
             switches: removable(
-                &mirror.switches,
+                mirror.switches(),
                 switch_stakes,
                 announced,
                 validity_threshold,
             ),
         }
+        .into()
     }
 
     pub fn get_quarantined_owned_object_lock(
@@ -5207,7 +5212,7 @@ impl AuthorityPerEpochStore {
                     return None;
                 }
                 if let Some(switch) = deny_rule_governance::find_unsupported_deny_switch(
-                    &proposal.proposed_rules.switches,
+                    proposal.proposed_rules.switches(),
                     self.protocol_config(),
                 ) {
                     warn!(
@@ -8061,8 +8066,8 @@ impl From<LockDetails> for LockDetailsWrapper {
 /// no other switch before the first `TransactionDenyRulesUpdateV2`. A switch
 /// the first version has no field for is reported and left out, the same on
 /// every validator, rather than stopping them all.
-pub(crate) fn deny_rule_set_v1(rules: DenyRuleSetV2) -> DenyRuleSet {
-    for switch in deny_rule_governance::non_v1_deny_switches(&rules.switches) {
+pub(crate) fn deny_rule_set_v1(rules: DenyRuleSetKind) -> DenyRuleSet {
+    for switch in deny_rule_governance::non_v1_deny_switches(rules.switches()) {
         debug_fatal!(
             "deny rules below transaction_deny_rules_v2 name the switch {switch:?}, which the \
              first version has no field for; it is left out"
@@ -8094,20 +8099,21 @@ fn transaction_deny_rules_update_v1(
 /// the current epoch's aggregate this way, so on-chain rules keep applying
 /// before their supporters have re-announced.
 pub(crate) fn union_deny_rule_sets(
-    mut rules: DenyRuleSetV2,
-    other: &DenyRuleSetV2,
-) -> DenyRuleSetV2 {
+    rules: DenyRuleSetKind,
+    other: &DenyRuleSetKind,
+) -> DenyRuleSetKind {
+    let mut rules = rules.into_latest();
     rules
         .denied_addresses
-        .extend(other.denied_addresses.iter().copied());
+        .extend(other.denied_addresses().iter().copied());
     rules
         .denied_objects
-        .extend(other.denied_objects.iter().copied());
+        .extend(other.denied_objects().iter().copied());
     rules
         .denied_packages
-        .extend(other.denied_packages.iter().copied());
-    rules.switches.extend(other.switches.iter().cloned());
-    rules
+        .extend(other.denied_packages().iter().copied());
+    rules.switches.extend(other.switches().iter().cloned());
+    rules.into()
 }
 
 /// Computes the deny-rule update transactions that bring the on-chain object
@@ -8120,14 +8126,14 @@ pub(crate) fn union_deny_rule_sets(
 /// mirror. Pure, so every validator derives the same transactions at the same
 /// commit.
 pub(crate) fn compute_deny_rule_update_chunks(
-    aggregate: &DenyRuleSetV2,
-    mirror: &DenyRuleSetV2,
-    removable: &DenyRuleSetV2,
+    aggregate: &DenyRuleSetKind,
+    mirror: &DenyRuleSetKind,
+    removable: &DenyRuleSetKind,
     max_entries_per_tx: usize,
     epoch: EpochId,
     round: u64,
     deny_rules_obj_initial_shared_version: Version,
-) -> (Vec<TransactionDenyRulesUpdateV2>, DenyRuleSetV2) {
+) -> (Vec<TransactionDenyRulesUpdateV2>, DenyRuleSetKind) {
     fn removed<T: Ord + Clone>(
         mirror: &BTreeSet<T>,
         aggregate: &BTreeSet<T>,
@@ -8141,10 +8147,14 @@ pub(crate) fn compute_deny_rule_update_chunks(
     }
     // A switch stays on while the aggregate has it, or while the object has
     // it and it may not leave yet.
-    let removed_switches = removed(&mirror.switches, &aggregate.switches, &removable.switches);
+    let removed_switches = removed(
+        mirror.switches(),
+        aggregate.switches(),
+        removable.switches(),
+    );
     let switches: BTreeSet<String> = aggregate
-        .switches
-        .union(&mirror.switches)
+        .switches()
+        .union(mirror.switches())
         .filter(|name| !removed_switches.contains(*name))
         .cloned()
         .collect();
@@ -8152,63 +8162,64 @@ pub(crate) fn compute_deny_rule_update_chunks(
         epoch,
         round,
         added_addresses: aggregate
-            .denied_addresses
-            .difference(&mirror.denied_addresses)
+            .denied_addresses()
+            .difference(mirror.denied_addresses())
             .copied()
             .collect(),
         removed_addresses: removed(
-            &mirror.denied_addresses,
-            &aggregate.denied_addresses,
-            &removable.denied_addresses,
+            mirror.denied_addresses(),
+            aggregate.denied_addresses(),
+            removable.denied_addresses(),
         ),
         added_objects: aggregate
-            .denied_objects
-            .difference(&mirror.denied_objects)
+            .denied_objects()
+            .difference(mirror.denied_objects())
             .copied()
             .collect(),
         removed_objects: removed(
-            &mirror.denied_objects,
-            &aggregate.denied_objects,
-            &removable.denied_objects,
+            mirror.denied_objects(),
+            aggregate.denied_objects(),
+            removable.denied_objects(),
         ),
         added_packages: aggregate
-            .denied_packages
-            .difference(&mirror.denied_packages)
+            .denied_packages()
+            .difference(mirror.denied_packages())
             .copied()
             .collect(),
         removed_packages: removed(
-            &mirror.denied_packages,
-            &aggregate.denied_packages,
-            &removable.denied_packages,
+            mirror.denied_packages(),
+            aggregate.denied_packages(),
+            removable.denied_packages(),
         ),
         switches,
         deny_rules_obj_initial_shared_version,
     };
 
     // The object state once the delta has executed.
-    let target = DenyRuleSetV2 {
+    let target = LatestDenyRuleSet {
         denied_addresses: mirror
-            .denied_addresses
+            .denied_addresses()
             .union(&delta.added_addresses)
             .filter(|key| !delta.removed_addresses.contains(key))
             .copied()
             .collect(),
         denied_objects: mirror
-            .denied_objects
+            .denied_objects()
             .union(&delta.added_objects)
             .filter(|key| !delta.removed_objects.contains(key))
             .copied()
             .collect(),
         denied_packages: mirror
-            .denied_packages
+            .denied_packages()
             .union(&delta.added_packages)
             .filter(|key| !delta.removed_packages.contains(key))
             .copied()
             .collect(),
         switches: delta.switches.clone(),
-    };
+    }
+    .into();
 
-    let switches_changed = delta.switches != mirror.switches;
+    let switches_changed = delta.switches != *mirror.switches();
     let entry_count = delta.added_addresses.len()
         + delta.removed_addresses.len()
         + delta.added_objects.len()

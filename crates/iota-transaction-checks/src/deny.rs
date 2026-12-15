@@ -300,9 +300,10 @@ mod tests {
     use std::collections::{BTreeMap, HashMap};
 
     use iota_sdk_types::{
-        Address, ClaimAccountTransaction, DenyRuleSet, DenyRuleSetV2, GasPayment, MovePackage,
-        ObjectId, ProgrammableTransaction, SmartAccountClaim, TransactionDigest,
-        TransactionExpiration, TransactionV1, UpgradeInfo, Version, deny_switches,
+        Address, ClaimAccountTransaction, DenyRuleSet, DenyRuleSetKind, GasPayment,
+        LatestDenyRuleSet, MovePackage, ObjectId, ProgrammableTransaction, SmartAccountClaim,
+        TransactionDigest, TransactionExpiration, TransactionV1, UpgradeInfo, Version,
+        deny_switches,
     };
     use iota_types::{
         account_abstraction::{
@@ -478,10 +479,10 @@ mod tests {
         ));
     }
 
-    fn switch_on(name: &str) -> DenyRuleSetV2 {
-        let mut rules = DenyRuleSetV2::default();
+    fn switch_on(name: &str) -> DenyRuleSetKind {
+        let mut rules = LatestDenyRuleSet::default();
         rules.switches.insert(name.to_owned());
-        rules
+        rules.into()
     }
 
     fn transaction(kind: TransactionKind) -> Transaction {
@@ -524,7 +525,7 @@ mod tests {
         let rules = switch_on(deny_switches::CLAIM_ACCOUNT_DISABLED);
         assert_denied(check(&rules, &claim_account()));
         check(&rules, &programmable()).unwrap();
-        check(&DenyRuleSetV2::default(), &claim_account()).unwrap();
+        check(&DenyRuleSetKind::default(), &claim_account()).unwrap();
     }
 
     #[test]
@@ -541,10 +542,11 @@ mod tests {
 
     #[test]
     fn denied_sender_of_a_claim_is_refused() {
-        let rules = DenyRuleSetV2 {
+        let rules: DenyRuleSetKind = LatestDenyRuleSet {
             denied_addresses: [Address::new([7; 32])].into(),
             ..Default::default()
-        };
+        }
+        .into();
         assert_denied(check(&rules, &claim_account()));
     }
 
@@ -558,7 +560,7 @@ mod tests {
         // The sponsor's authenticator is judged as well as the sender's.
         assert_denied(check_builtin_authenticator(&rules, [&custom, &builtin]));
         check_builtin_authenticator(&rules, [&custom]).unwrap();
-        check_builtin_authenticator(&DenyRuleSetV2::default(), [&builtin]).unwrap();
+        check_builtin_authenticator(&DenyRuleSetKind::default(), [&builtin]).unwrap();
         // Turning every Move authenticator off is a separate switch.
         check_builtin_authenticator(
             &switch_on(deny_switches::MOVE_AUTHENTICATOR_DISABLED),

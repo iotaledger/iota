@@ -54,7 +54,7 @@ mod simtests {
                         node.state()
                             .epoch_store_for_testing()
                             .get_active_transaction_deny_rules()
-                            .denied_addresses
+                            .denied_addresses()
                             .contains(&denied)
                     })
                 });

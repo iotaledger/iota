@@ -86,7 +86,7 @@ use iota_macros::fail_point;
 use iota_metrics::monitored_scope;
 use iota_protocol_config::ProtocolConfig;
 use iota_sdk_types::{
-    Address, DenyRuleSetV2, ObjectDigest, ObjectId, ObjectReference, SenderSignedTransaction,
+    Address, DenyRuleSetKind, ObjectDigest, ObjectId, ObjectReference, SenderSignedTransaction,
     Transaction, TransactionDigest, TransactionKind, UserSignature, Version,
 };
 use iota_transaction_checks::VerifierLimitsSource;
@@ -1069,7 +1069,7 @@ impl ReadAhead {
         authority_state: &AuthorityState,
         epoch_store: &Arc<AuthorityPerEpochStore>,
         reader: &Arc<CommitIndexedReader>,
-        deny_rules: &Arc<DenyRuleSetV2>,
+        deny_rules: &Arc<DenyRuleSetKind>,
         readers: usize,
     ) -> HashMap<usize, IotaResult<ValidationAtCommit>> {
         let this = Arc::new(self);

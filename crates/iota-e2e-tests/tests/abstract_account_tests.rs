@@ -2248,7 +2248,7 @@ async fn test_denied_authenticator_package_is_dropped_at_the_commit() -> Result<
                     node.state()
                         .epoch_store_for_testing()
                         .get_active_transaction_deny_rules()
-                        .denied_packages
+                        .denied_packages()
                         .contains(&denied_package)
                 })
             })

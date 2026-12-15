@@ -8,8 +8,8 @@ use dashmap::DashMap;
 use fastcrypto_threshold::{dkg_v1, nodes::PartyId};
 use iota_common::{fatal, random_util::randomize_cache_capacity_in_tests};
 use iota_sdk_types::{
-    CheckpointContents, ObjectId, ObjectReference, RandomnessRound, TransactionDigest,
-    UserSignature, Version,
+    CheckpointContents, DenyRuleSetKind, ObjectId, ObjectReference, RandomnessRound,
+    TransactionDigest, UserSignature, Version,
 };
 use iota_types::{
     base_types::AuthorityName,
@@ -127,7 +127,7 @@ pub(crate) struct ConsensusCommitOutput {
     // injected any. Written to `deny_rule_mirror_v2`, or `deny_rule_mirror`
     // without `transaction_deny_rules_v2`, atomically with
     // `last_consensus_stats`.
-    deny_rule_mirror: Option<DenyRuleSetV2>,
+    deny_rule_mirror: Option<DenyRuleSetKind>,
 }
 
 impl ConsensusCommitOutput {
@@ -319,7 +319,7 @@ impl ConsensusCommitOutput {
     }
 
     /// Records the mirror state reached by this commit's injected updates.
-    pub fn record_deny_rule_mirror(&mut self, rules: DenyRuleSetV2) {
+    pub fn record_deny_rule_mirror(&mut self, rules: DenyRuleSetKind) {
         self.deny_rule_mirror = Some(rules);
     }
 

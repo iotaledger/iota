@@ -37,11 +37,11 @@ use iota_sdk_move_types::iota_framework::{
     object::UID,
 };
 use iota_sdk_types::{
-    Address, Argument, Command, DenyRuleSet, DenyRuleSetV2, ExecutionStatus, GasCostSummary,
-    Identifier, MoveAuthenticator, MoveAuthenticatorV1, MoveStruct, ObjectDigest, ObjectId,
-    ObjectReference, OwnedObjectReference, Owner, ProgrammableTransaction, SharedObjectReference,
-    StructTag, Transaction, TransactionDigest, TransactionEffects, TypeTag, UserSignature, Version,
-    deny_switches,
+    Address, Argument, Command, DenyRuleSet, DenyRuleSetKind, ExecutionStatus, GasCostSummary,
+    Identifier, LatestDenyRuleSet, MoveAuthenticator, MoveAuthenticatorV1, MoveStruct,
+    ObjectDigest, ObjectId, ObjectReference, OwnedObjectReference, Owner, ProgrammableTransaction,
+    SharedObjectReference, StructTag, Transaction, TransactionDigest, TransactionEffects, TypeTag,
+    UserSignature, Version, deny_switches,
 };
 use iota_test_transaction_builder::TestTransactionBuilder;
 use iota_transaction_checks::VerifierLimitsSource;
@@ -2912,7 +2912,7 @@ async fn attested_tx_with_underfunded_gas_is_dropped() {
 /// higher `generation` supersedes a previously activated set.
 fn activate_deny_rules(
     epoch_store: &Arc<crate::authority::authority_per_epoch_store::AuthorityPerEpochStore>,
-    rules: impl Into<iota_sdk_types::DenyRuleSetV2>,
+    rules: impl Into<DenyRuleSetKind>,
     generation: u64,
 ) {
     let mut output = ConsensusCommitOutput::new(0, 0);
@@ -3075,7 +3075,7 @@ async fn post_consensus_validation_applies_relaxed_rules() {
     assert!(locks.is_empty());
 
     // Withdraw the rules with a newer-generation empty proposal.
-    activate_deny_rules(&epoch_store, iota_sdk_types::DenyRuleSetV2::default(), 2);
+    activate_deny_rules(&epoch_store, DenyRuleSetKind::default(), 2);
 
     // The dropped transaction did not execute, so the same object refs are
     // still current for a fresh transaction (distinct digest via a new
@@ -7522,10 +7522,11 @@ async fn validation_at_commit_denies_the_builtin_authenticator_while_it_is_disab
     };
     let by_builtin = transfer_by(builtin_account);
     let by_other = transfer_by(other_account);
-    let mut disabled = DenyRuleSetV2::default();
+    let mut disabled = LatestDenyRuleSet::default();
     disabled
         .switches
         .insert(deny_switches::BUILTIN_AUTHENTICATOR_DISABLED.to_owned());
+    let disabled = DenyRuleSetKind::from(disabled);
 
     let denial =
         authenticator_package_denial(&s.validate_at_commit_under(12, &by_builtin, &disabled));
@@ -7548,7 +7549,7 @@ async fn validation_at_commit_denies_the_builtin_authenticator_while_it_is_disab
     );
 
     assert_kept(s.validate_at_commit_under(12, &by_other, &disabled));
-    assert_kept(s.validate_at_commit_under(12, &by_builtin, &DenyRuleSetV2::default()));
+    assert_kept(s.validate_at_commit_under(12, &by_builtin, &DenyRuleSetKind::default()));
 }
 
 /// A package that post-consensus validation does not see at the commit cannot
@@ -8796,7 +8797,7 @@ async fn deferred_transaction_is_kept_without_being_validated_again() {
         }
     }
 
-    activate_deny_rules(&s.epoch_store, iota_sdk_types::DenyRuleSetV2::default(), 2);
+    activate_deny_rules(&s.epoch_store, DenyRuleSetKind::default(), 2);
     let kept_effects = s.execute(kept);
     let deferred_effects = s.execute(deferred);
     s.complete_commit(1, &[&kept_effects]);
@@ -14271,7 +14272,7 @@ async fn claim_is_dropped_while_claim_account_is_disabled() {
         true,
     )
     .await;
-    let mut rules = DenyRuleSetV2::default();
+    let mut rules = LatestDenyRuleSet::default();
     rules
         .switches
         .insert(deny_switches::CLAIM_ACCOUNT_DISABLED.to_owned());
@@ -14300,7 +14301,7 @@ async fn claim_is_dropped_while_claim_account_is_disabled() {
         "admission and the commit must deny with the same error"
     );
 
-    activate_deny_rules(&s.epoch_store, DenyRuleSetV2::default(), 2);
+    activate_deny_rules(&s.epoch_store, DenyRuleSetKind::default(), 2);
     let kept = s.build_claim(sender, &key, &gas[1]);
     let result = s.validate_at(2, std::slice::from_ref(&kept)).await;
     assert_eq!(result.kept, vec![*kept.digest()]);

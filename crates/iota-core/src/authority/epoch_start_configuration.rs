@@ -6,7 +6,7 @@ use std::fmt;
 
 use enum_dispatch::enum_dispatch;
 use iota_config::NodeConfig;
-use iota_sdk_types::{CheckpointDigest, DenyRuleSet, DenyRuleSetV2, Version};
+use iota_sdk_types::{CheckpointDigest, DenyRuleSet, DenyRuleSetKind, Version};
 use iota_types::{
     deny_list_v1::get_deny_list_obj_initial_shared_version,
     epoch_data::EpochData,
@@ -37,7 +37,7 @@ pub trait EpochStartConfigTrait {
     /// in the second version's layout whatever the configuration's version
     /// (`None` while the object does not exist). Seeds the enforcement cache
     /// and the mirrored on-chain state for the epoch.
-    fn transaction_deny_rules_state(&self) -> Option<DenyRuleSetV2>;
+    fn transaction_deny_rules_state(&self) -> Option<DenyRuleSetKind>;
 }
 
 // IMPORTANT: Assign explicit values to each variant to ensure that the values
@@ -125,7 +125,7 @@ impl EpochStartConfiguration {
     pub fn set_transaction_deny_rules_for_testing(
         &mut self,
         initial_shared_version: Version,
-        state: DenyRuleSetV2,
+        state: DenyRuleSetKind,
     ) {
         match self {
             Self::V4(config) => {
@@ -271,7 +271,7 @@ impl EpochStartConfigTrait for EpochStartConfigurationV1 {
         None
     }
 
-    fn transaction_deny_rules_state(&self) -> Option<DenyRuleSetV2> {
+    fn transaction_deny_rules_state(&self) -> Option<DenyRuleSetKind> {
         None
     }
 }
@@ -312,7 +312,7 @@ impl EpochStartConfigTrait for EpochStartConfigurationV2 {
         None
     }
 
-    fn transaction_deny_rules_state(&self) -> Option<DenyRuleSetV2> {
+    fn transaction_deny_rules_state(&self) -> Option<DenyRuleSetKind> {
         None
     }
 }
@@ -355,7 +355,7 @@ impl EpochStartConfigTrait for EpochStartConfigurationV3 {
         self.transaction_deny_rules_obj_initial_shared_version
     }
 
-    fn transaction_deny_rules_state(&self) -> Option<DenyRuleSetV2> {
+    fn transaction_deny_rules_state(&self) -> Option<DenyRuleSetKind> {
         self.transaction_deny_rules_state.clone().map(Into::into)
     }
 }
@@ -370,7 +370,7 @@ pub struct EpochStartConfigurationV4 {
     transaction_deny_rules_obj_initial_shared_version: Option<Version>,
     /// Present exactly when the initial shared version is: both come from the
     /// same object at epoch start.
-    transaction_deny_rules_state: Option<DenyRuleSetV2>,
+    transaction_deny_rules_state: Option<DenyRuleSetKind>,
 }
 
 impl EpochStartConfigTrait for EpochStartConfigurationV4 {
@@ -398,7 +398,7 @@ impl EpochStartConfigTrait for EpochStartConfigurationV4 {
         self.transaction_deny_rules_obj_initial_shared_version
     }
 
-    fn transaction_deny_rules_state(&self) -> Option<DenyRuleSetV2> {
+    fn transaction_deny_rules_state(&self) -> Option<DenyRuleSetKind> {
         self.transaction_deny_rules_state.clone()
     }
 }

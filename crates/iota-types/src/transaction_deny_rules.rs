@@ -12,7 +12,7 @@ use iota_sdk_move_types::{
         },
     },
 };
-use iota_sdk_types::{DenyRuleSet, DenyRuleSetV2, Identifier, Version};
+use iota_sdk_types::{DenyRuleSet, DenyRuleSetKind, DenyRuleSetV2, Identifier, Version};
 use move_core_types::{account_address::AccountAddress, ident_str, identifier::IdentStr};
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -75,7 +75,7 @@ pub const TRANSACTION_DENY_RULES_INNER_V2: u64 = 2;
 /// mirrored on-chain state from this at epoch start.
 pub fn get_transaction_deny_rules(
     object_store: &dyn ObjectStore,
-) -> IotaResult<Option<DenyRuleSetV2>> {
+) -> IotaResult<Option<DenyRuleSetKind>> {
     let Some(object) = object_store.try_get_object(&IOTA_TRANSACTION_DENY_RULES_OBJECT_ID)? else {
         return Ok(None);
     };
@@ -131,20 +131,23 @@ pub fn get_transaction_deny_rules(
                     })
                 })
                 .collect::<IotaResult<_>>()?;
-            Ok(Some(DenyRuleSetV2 {
-                denied_addresses: walk_linked_table(object_store, &inner.denied_addresses)?
-                    .into_iter()
-                    .collect(),
-                denied_objects: walk_linked_table(object_store, &inner.denied_objects)?
-                    .into_iter()
-                    .map(|id| id.bytes)
-                    .collect(),
-                denied_packages: walk_linked_table(object_store, &inner.denied_packages)?
-                    .into_iter()
-                    .map(|id| id.bytes)
-                    .collect(),
-                switches,
-            }))
+            Ok(Some(
+                DenyRuleSetV2 {
+                    denied_addresses: walk_linked_table(object_store, &inner.denied_addresses)?
+                        .into_iter()
+                        .collect(),
+                    denied_objects: walk_linked_table(object_store, &inner.denied_objects)?
+                        .into_iter()
+                        .map(|id| id.bytes)
+                        .collect(),
+                    denied_packages: walk_linked_table(object_store, &inner.denied_packages)?
+                        .into_iter()
+                        .map(|id| id.bytes)
+                        .collect(),
+                    switches,
+                }
+                .into(),
+            ))
         }
         _ => Err(IotaError::ObjectDeserialization {
             error: format!("unsupported TransactionDenyRules inner version {version}"),

@@ -4,7 +4,9 @@
 
 use std::collections::HashSet;
 
-use iota_sdk_types::{Address, DenyRuleSet, DenyRuleSetV2, ObjectId, deny_switches};
+use iota_sdk_types::{
+    Address, DenyRuleSet, DenyRuleSetKind, LatestDenyRuleSet, ObjectId, deny_switches,
+};
 use iota_types::deny_rule_governance::DenyRuleConfig;
 use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
@@ -139,9 +141,9 @@ impl TransactionDenyConfig {
         self.builtin_authenticator_disabled
     }
 
-    /// The full-state [`DenyRuleSetV2`] equivalent of this config, for
+    /// The full-state deny rule set equivalent of this config, for
     /// announcing it as a deny rule proposal.
-    pub fn to_deny_rule_set(&self) -> DenyRuleSetV2 {
+    pub fn to_deny_rule_set(&self) -> DenyRuleSetKind {
         let switches = [
             (
                 deny_switches::PACKAGE_PUBLISH_DISABLED,
@@ -176,7 +178,7 @@ impl TransactionDenyConfig {
                 self.builtin_authenticator_disabled,
             ),
         ];
-        DenyRuleSetV2 {
+        LatestDenyRuleSet {
             denied_addresses: self.address_deny_list.iter().copied().collect(),
             denied_objects: self.object_deny_list.iter().copied().collect(),
             denied_packages: self.package_deny_list.iter().copied().collect(),
@@ -186,6 +188,7 @@ impl TransactionDenyConfig {
                 .map(|(name, _)| name.to_owned())
                 .collect(),
         }
+        .into()
     }
 
     /// The first-version [`DenyRuleSet`] equivalent of this config, for
@@ -337,7 +340,7 @@ impl DenyRuleConfig for TransactionDenyConfig {
 
 #[cfg(test)]
 mod tests {
-    use iota_sdk_types::{Address, DenyRuleSet, DenyRuleSetV2, ObjectId};
+    use iota_sdk_types::{Address, DenyRuleSet, DenyRuleSetKind, ObjectId};
 
     use super::{DenyRuleConfig, TransactionDenyConfig, TransactionDenyConfigBuilder};
 
@@ -392,9 +395,9 @@ mod tests {
             .add_denied_package(pkg)
             .build()
             .to_deny_rule_set();
-        assert_eq!(rules.denied_addresses, [addr].into());
-        assert_eq!(rules.denied_objects, [obj].into());
-        assert_eq!(rules.denied_packages, [pkg].into());
+        assert_eq!(*rules.denied_addresses(), [addr].into());
+        assert_eq!(*rules.denied_objects(), [obj].into());
+        assert_eq!(*rules.denied_packages(), [pkg].into());
 
         // One switch per config, so each setter is pinned to its name.
         type Setter = fn(TransactionDenyConfigBuilder) -> TransactionDenyConfigBuilder;
@@ -436,14 +439,14 @@ mod tests {
             let rules = set(TransactionDenyConfigBuilder::new())
                 .build()
                 .to_deny_rule_set();
-            assert_eq!(rules.switches, [name.to_owned()].into(), "set {name}");
+            assert_eq!(*rules.switches(), [name.to_owned()].into(), "set {name}");
         }
 
         // An empty config produces the default (nothing denied) set — the node
         // uses this to decide whether to submit a proposal at all.
         assert_eq!(
             TransactionDenyConfig::default().to_deny_rule_set(),
-            DenyRuleSetV2::default()
+            DenyRuleSetKind::default()
         );
     }
 

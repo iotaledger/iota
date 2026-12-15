@@ -1138,11 +1138,11 @@ mod tests {
             .with_store(|store| get_transaction_deny_rules(store))
             .unwrap()
             .expect("object must exist");
-        assert_eq!(walked.denied_addresses, [denied_address].into());
-        assert!(walked.denied_objects.is_empty());
-        assert_eq!(walked.denied_packages, [denied_package].into());
+        assert_eq!(*walked.denied_addresses(), [denied_address].into());
+        assert!(walked.denied_objects().is_empty());
+        assert_eq!(*walked.denied_packages(), [denied_package].into());
         assert_eq!(
-            walked.switches,
+            *walked.switches(),
             [
                 deny_switches::SHARED_OBJECT_DISABLED,
                 deny_switches::CLAIM_ACCOUNT_DISABLED,
@@ -1211,7 +1211,7 @@ mod tests {
             .with_store(|store| get_transaction_deny_rules(store))
             .unwrap()
             .expect("object must exist");
-        assert_eq!(walked.denied_addresses.len(), CEILING as usize);
+        assert_eq!(walked.denied_addresses().len(), CEILING as usize);
 
         let (_, error) = sim
             .execute_transaction(update(1, BTreeSet::new(), addresses).into())
@@ -1221,7 +1221,7 @@ mod tests {
             .with_store(|store| get_transaction_deny_rules(store))
             .unwrap()
             .expect("object must exist");
-        assert!(walked.denied_addresses.is_empty());
+        assert!(walked.denied_addresses().is_empty());
     }
 
     #[test]

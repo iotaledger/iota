@@ -2066,7 +2066,8 @@ impl IotaNode {
                         // A first-version proposal has no field for the
                         // switches added later, so they are left out and
                         // the rest is still announced.
-                        for switch in non_v1_deny_switches(&deny_config.to_deny_rule_set().switches)
+                        for switch in
+                            non_v1_deny_switches(deny_config.to_deny_rule_set().switches())
                         {
                             warn!(
                                 %switch,

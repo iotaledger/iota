@@ -10,7 +10,10 @@ use std::{
 
 use iota_config::node::ExpensiveSafetyCheckConfig;
 use iota_protocol_config::PerObjectCongestionControlMode;
-use iota_sdk_types::{Address, DenyRuleSetV2, ObjectId, TransactionDigest, Version, deny_switches};
+use iota_sdk_types::{
+    Address, DenyRuleSetKind, LatestDenyRuleSet, ObjectId, TransactionDigest, Version,
+    deny_switches,
+};
 use iota_types::{
     attestation::{Attestation, AttestationData},
     base_types::AuthorityName,
@@ -463,12 +466,12 @@ async fn test_load_overload_notifications_invariant_under_disk_queue_split() {
 fn deny_proposal(
     authority: AuthorityName,
     generation: u64,
-    proposed_rules: DenyRuleSetV2,
+    proposed_rules: impl Into<DenyRuleSetKind>,
 ) -> TransactionDenyRuleProposalV2 {
     TransactionDenyRuleProposalV2 {
         authority,
         generation,
-        proposed_rules,
+        proposed_rules: proposed_rules.into(),
     }
 }
 
@@ -477,15 +480,15 @@ fn deny_switches_on(names: &[&str]) -> BTreeSet<String> {
     names.iter().map(|name| name.to_string()).collect()
 }
 
-fn rules_denying_address(address: Address) -> DenyRuleSetV2 {
-    DenyRuleSetV2 {
+fn rules_denying_address(address: Address) -> DenyRuleSetKind {
+    DenyRuleSetKind::from(LatestDenyRuleSet {
         denied_addresses: [address].into(),
         ..Default::default()
-    }
+    })
 }
 
 /// Sets one deny list entry or one switch on a rule set.
-type SetDenyRuleField = Box<dyn Fn(&mut DenyRuleSetV2)>;
+type SetDenyRuleField = Box<dyn Fn(&mut LatestDenyRuleSet)>;
 
 /// Reopens `store` with the deny-rules object present, as the epoch after its
 /// creation starts. The caller keeps a protocol config override alive for it.
@@ -496,7 +499,7 @@ fn reopen_with_deny_rules_object(
 ) -> Arc<AuthorityPerEpochStore> {
     let mut epoch_start_configuration = (*store.epoch_start_configuration).clone();
     epoch_start_configuration
-        .set_transaction_deny_rules_for_testing(initial_shared_version, DenyRuleSetV2::default());
+        .set_transaction_deny_rules_for_testing(initial_shared_version, DenyRuleSetKind::default());
     reopen_with_config(authority_state, store, epoch_start_configuration)
 }
 
@@ -639,7 +642,7 @@ fn compute_active_transaction_deny_rules_applies_stake_thresholds() {
         deny_proposal(
             names[0],
             1,
-            DenyRuleSetV2 {
+            DenyRuleSetKind::from(LatestDenyRuleSet {
                 denied_addresses: [active_address, minority_address].into(),
                 denied_objects: [active_object, minority_object].into(),
                 denied_packages: [active_package, minority_package].into(),
@@ -650,7 +653,7 @@ fn compute_active_transaction_deny_rules_applies_stake_thresholds() {
                     deny_switches::RECEIVING_OBJECTS_DISABLED,
                     deny_switches::MOVE_AUTHENTICATOR_DISABLED,
                 ]),
-            },
+            }),
         ),
     );
     proposals.insert(
@@ -658,7 +661,7 @@ fn compute_active_transaction_deny_rules_applies_stake_thresholds() {
         deny_proposal(
             names[1],
             1,
-            DenyRuleSetV2 {
+            DenyRuleSetKind::from(LatestDenyRuleSet {
                 denied_addresses: [active_address].into(),
                 denied_objects: [active_object].into(),
                 denied_packages: [active_package].into(),
@@ -668,7 +671,7 @@ fn compute_active_transaction_deny_rules_applies_stake_thresholds() {
                     deny_switches::RECEIVING_OBJECTS_DISABLED,
                     deny_switches::MOVE_AUTHENTICATOR_DISABLED,
                 ]),
-            },
+            }),
         ),
     );
     proposals.insert(
@@ -676,13 +679,13 @@ fn compute_active_transaction_deny_rules_applies_stake_thresholds() {
         deny_proposal(
             names[2],
             1,
-            DenyRuleSetV2 {
+            DenyRuleSetKind::from(LatestDenyRuleSet {
                 switches: deny_switches_on(&[
                     deny_switches::RECEIVING_OBJECTS_DISABLED,
                     deny_switches::MOVE_AUTHENTICATOR_DISABLED,
                 ]),
                 ..Default::default()
-            },
+            }),
         ),
     );
     // A non-member's proposal must weigh 0.
@@ -692,7 +695,7 @@ fn compute_active_transaction_deny_rules_applies_stake_thresholds() {
         deny_proposal(
             non_member,
             1,
-            DenyRuleSetV2 {
+            DenyRuleSetKind::from(LatestDenyRuleSet {
                 denied_addresses: [non_member_address, minority_address].into(),
                 denied_objects: [minority_object].into(),
                 denied_packages: [minority_package].into(),
@@ -700,49 +703,49 @@ fn compute_active_transaction_deny_rules_applies_stake_thresholds() {
                     deny_switches::USER_TRANSACTION_DISABLED,
                     deny_switches::PACKAGE_UPGRADE_DISABLED,
                 ]),
-            },
+            }),
         ),
     );
 
     let active =
         AuthorityPerEpochStore::compute_active_transaction_deny_rules(&proposals, &committee);
     // Deny lists: 5000 >= f+1 active; 2500 (+0 from the non-member) < f+1.
-    assert!(active.denied_addresses.contains(&active_address));
-    assert!(!active.denied_addresses.contains(&minority_address));
-    assert!(!active.denied_addresses.contains(&non_member_address));
-    assert!(active.denied_objects.contains(&active_object));
-    assert!(!active.denied_objects.contains(&minority_object));
-    assert!(active.denied_packages.contains(&active_package));
-    assert!(!active.denied_packages.contains(&minority_package));
+    assert!(active.denied_addresses().contains(&active_address));
+    assert!(!active.denied_addresses().contains(&minority_address));
+    assert!(!active.denied_addresses().contains(&non_member_address));
+    assert!(active.denied_objects().contains(&active_object));
+    assert!(!active.denied_objects().contains(&minority_object));
+    assert!(active.denied_packages().contains(&active_package));
+    assert!(!active.denied_packages().contains(&minority_package));
     // Kill switches: 7500 >= 2f+1 on; 5000, 2500 (+0), and 0 stay off.
     assert!(
         active
-            .switches
+            .switches()
             .contains(deny_switches::RECEIVING_OBJECTS_DISABLED)
     );
     assert!(
         active
-            .switches
+            .switches()
             .contains(deny_switches::MOVE_AUTHENTICATOR_DISABLED)
     );
     assert!(
         !active
-            .switches
+            .switches()
             .contains(deny_switches::SHARED_OBJECT_DISABLED)
     );
     assert!(
         !active
-            .switches
+            .switches()
             .contains(deny_switches::USER_TRANSACTION_DISABLED)
     );
     assert!(
         !active
-            .switches
+            .switches()
             .contains(deny_switches::PACKAGE_PUBLISH_DISABLED)
     );
     assert!(
         !active
-            .switches
+            .switches()
             .contains(deny_switches::PACKAGE_UPGRADE_DISABLED)
     );
 }
@@ -759,17 +762,17 @@ fn compute_active_transaction_deny_rules_applies_the_switch_threshold_to_every_n
         deny_switches::CLAIM_ACCOUNT_DISABLED,
         deny_switches::BUILTIN_AUTHENTICATOR_DISABLED,
     ] {
-        let rules = DenyRuleSetV2 {
+        let rules = DenyRuleSetKind::from(LatestDenyRuleSet {
             switches: deny_switches_on(&[switch]),
             ..Default::default()
-        };
+        });
         let mut proposals = BTreeMap::new();
         for name in &names[..2] {
             proposals.insert(*name, deny_proposal(*name, 1, rules.clone()));
         }
         let active =
             AuthorityPerEpochStore::compute_active_transaction_deny_rules(&proposals, &committee);
-        assert!(!active.switches.contains(switch), "{switch} below 2f+1");
+        assert!(!active.switches().contains(switch), "{switch} below 2f+1");
 
         proposals.insert(names[2], deny_proposal(names[2], 1, rules.clone()));
         let active =
@@ -788,7 +791,7 @@ fn union_deny_rule_sets_keeps_mirrored_state_active() {
     // Every list gets a mirrored-only, an aggregate-only, and a shared entry.
     // Each side turns on three switches of its own.
     let shared = Address::new([1u8; 32]);
-    let mirrored = DenyRuleSetV2 {
+    let mirrored = DenyRuleSetKind::from(LatestDenyRuleSet {
         denied_addresses: [shared, Address::new([2u8; 32])].into(),
         denied_objects: [ObjectId::new([3u8; 32])].into(),
         denied_packages: [ObjectId::new([4u8; 32])].into(),
@@ -797,8 +800,8 @@ fn union_deny_rule_sets_keeps_mirrored_state_active() {
             deny_switches::SHARED_OBJECT_DISABLED,
             deny_switches::RECEIVING_OBJECTS_DISABLED,
         ]),
-    };
-    let aggregate = DenyRuleSetV2 {
+    });
+    let aggregate = DenyRuleSetKind::from(LatestDenyRuleSet {
         denied_addresses: [shared, Address::new([5u8; 32])].into(),
         denied_objects: [ObjectId::new([6u8; 32])].into(),
         denied_packages: [ObjectId::new([7u8; 32])].into(),
@@ -807,55 +810,55 @@ fn union_deny_rule_sets_keeps_mirrored_state_active() {
             deny_switches::USER_TRANSACTION_DISABLED,
             deny_switches::MOVE_AUTHENTICATOR_DISABLED,
         ]),
-    };
+    });
 
     let active = union_deny_rule_sets(aggregate, &mirrored);
     assert_eq!(
-        active.denied_addresses,
+        *active.denied_addresses(),
         [shared, Address::new([2u8; 32]), Address::new([5u8; 32])].into()
     );
     assert_eq!(
-        active.denied_objects,
+        *active.denied_objects(),
         [ObjectId::new([3u8; 32]), ObjectId::new([6u8; 32])].into()
     );
     assert_eq!(
-        active.denied_packages,
+        *active.denied_packages(),
         [ObjectId::new([4u8; 32]), ObjectId::new([7u8; 32])].into()
     );
     assert!(
         active
-            .switches
+            .switches()
             .contains(deny_switches::PACKAGE_PUBLISH_DISABLED)
     );
     assert!(
         active
-            .switches
+            .switches()
             .contains(deny_switches::PACKAGE_UPGRADE_DISABLED)
     );
     assert!(
         active
-            .switches
+            .switches()
             .contains(deny_switches::SHARED_OBJECT_DISABLED)
     );
     assert!(
         active
-            .switches
+            .switches()
             .contains(deny_switches::USER_TRANSACTION_DISABLED)
     );
     assert!(
         active
-            .switches
+            .switches()
             .contains(deny_switches::RECEIVING_OBJECTS_DISABLED)
     );
     assert!(
         active
-            .switches
+            .switches()
             .contains(deny_switches::MOVE_AUTHENTICATOR_DISABLED)
     );
 
     // An empty aggregate changes nothing. A fresh epoch starts this way.
     // This also pins the switches the mirror leaves off.
-    let active = union_deny_rule_sets(DenyRuleSetV2::default(), &mirrored);
+    let active = union_deny_rule_sets(DenyRuleSetKind::default(), &mirrored);
     assert_eq!(active, mirrored);
 }
 
@@ -872,13 +875,13 @@ async fn announced_deny_rule_stake_counts_recorded_proposals() {
     // A non-member's recorded proposal contributes no stake.
     flush_deny_rule_proposal(
         &store,
-        deny_proposal(AuthorityName::ZERO, 1, DenyRuleSetV2::default()),
+        deny_proposal(AuthorityName::ZERO, 1, DenyRuleSetKind::default()),
     );
     assert_eq!(store.announced_deny_rule_stake(), 0);
 
     // An empty proposal is an announcement: the single-validator test
     // committee holds all stake.
-    flush_deny_rule_proposal(&store, deny_proposal(me, 1, DenyRuleSetV2::default()));
+    flush_deny_rule_proposal(&store, deny_proposal(me, 1, DenyRuleSetKind::default()));
     assert_eq!(
         store.announced_deny_rule_stake(),
         store.committee().total_votes()
@@ -946,7 +949,7 @@ async fn update_active_transaction_deny_rules_drops_withdrawn_rules() {
 
     assert_eq!(
         *store.get_active_transaction_deny_rules(),
-        DenyRuleSetV2::default()
+        DenyRuleSetKind::default()
     );
     assert!(!store.update_active_transaction_deny_rules().unwrap());
 
@@ -955,19 +958,19 @@ async fn update_active_transaction_deny_rules_drops_withdrawn_rules() {
         deny_proposal(
             me,
             1,
-            DenyRuleSetV2 {
+            DenyRuleSetKind::from(LatestDenyRuleSet {
                 denied_addresses: [address].into(),
                 switches: deny_switches_on(&[deny_switches::USER_TRANSACTION_DISABLED]),
                 ..Default::default()
-            },
+            }),
         ),
     );
     assert!(store.update_active_transaction_deny_rules().unwrap());
     let active = store.get_active_transaction_deny_rules();
-    assert!(active.denied_addresses.contains(&address));
+    assert!(active.denied_addresses().contains(&address));
     assert!(
         active
-            .switches
+            .switches()
             .contains(deny_switches::USER_TRANSACTION_DISABLED)
     );
 
@@ -975,19 +978,19 @@ async fn update_active_transaction_deny_rules_drops_withdrawn_rules() {
     flush_deny_rule_proposal(&store, deny_proposal(me, 2, rules_denying_address(address)));
     assert!(store.update_active_transaction_deny_rules().unwrap());
     let active = store.get_active_transaction_deny_rules();
-    assert!(active.denied_addresses.contains(&address));
+    assert!(active.denied_addresses().contains(&address));
     assert!(
         !active
-            .switches
+            .switches()
             .contains(deny_switches::USER_TRANSACTION_DISABLED)
     );
 
     // An empty proposal withdraws everything.
-    flush_deny_rule_proposal(&store, deny_proposal(me, 3, DenyRuleSetV2::default()));
+    flush_deny_rule_proposal(&store, deny_proposal(me, 3, DenyRuleSetKind::default()));
     assert!(store.update_active_transaction_deny_rules().unwrap());
     assert_eq!(
         *store.get_active_transaction_deny_rules(),
-        DenyRuleSetV2::default()
+        DenyRuleSetKind::default()
     );
     assert!(!store.update_active_transaction_deny_rules().unwrap());
 }
@@ -1048,11 +1051,11 @@ async fn restart_seed_restores_persisted_deny_rules() {
     let store = authority_state.epoch_store_for_testing();
     let me = store.name;
     let address = Address::new([1u8; 32]);
-    let rules = DenyRuleSetV2 {
+    let rules = DenyRuleSetKind::from(LatestDenyRuleSet {
         denied_addresses: [address].into(),
         switches: deny_switches_on(&[deny_switches::USER_TRANSACTION_DISABLED]),
         ..Default::default()
-    };
+    });
     flush_deny_rule_proposal(&store, deny_proposal(me, 1, rules.clone()));
 
     // Reopen over the same epoch DB, as a restart does.
@@ -1077,10 +1080,10 @@ async fn restart_seed_restores_persisted_deny_rules() {
     assert_eq!(persisted.get(&me).unwrap().generation, 1);
     assert_eq!(persisted.get(&me).unwrap().proposed_rules, rules);
     let active = reopened.get_active_transaction_deny_rules();
-    assert!(active.denied_addresses.contains(&address));
+    assert!(active.denied_addresses().contains(&address));
     assert!(
         active
-            .switches
+            .switches()
             .contains(deny_switches::USER_TRANSACTION_DISABLED)
     );
 }
@@ -1255,17 +1258,17 @@ fn compute_removable_transaction_deny_rules_waits_for_explicit_non_support() {
     let (committee, keys) = Committee::new_simple_test_committee_of_size(10);
     let names: Vec<AuthorityName> = keys.iter().map(|key| key.public().into()).collect();
     let address = Address::new([1u8; 32]);
-    let mirror = DenyRuleSetV2 {
+    let mirror = DenyRuleSetKind::from(LatestDenyRuleSet {
         denied_addresses: [address].into(),
         switches: deny_switches_on(&[deny_switches::USER_TRANSACTION_DISABLED]),
         ..Default::default()
-    };
+    });
     // Validators 0..4 deny the address; validators 0..7 support the switch.
     let proposal = |index: usize| {
         deny_proposal(
             names[index],
             1,
-            DenyRuleSetV2 {
+            DenyRuleSetKind::from(LatestDenyRuleSet {
                 denied_addresses: (index < 4).then_some(address).into_iter().collect(),
                 switches: if index < 7 {
                     deny_switches_on(&[deny_switches::USER_TRANSACTION_DISABLED])
@@ -1273,7 +1276,7 @@ fn compute_removable_transaction_deny_rules_waits_for_explicit_non_support() {
                     BTreeSet::new()
                 },
                 ..Default::default()
-            },
+            }),
         )
     };
     let active = |proposals: &BTreeMap<AuthorityName, TransactionDenyRuleProposalV2>| {
@@ -1287,7 +1290,7 @@ fn compute_removable_transaction_deny_rules_waits_for_explicit_non_support() {
 
     // No announcement yet: nothing is removable.
     let mut proposals = BTreeMap::new();
-    assert_eq!(removable(&proposals), DenyRuleSetV2::default());
+    assert_eq!(removable(&proposals), DenyRuleSetKind::default());
 
     // Validators 3..10 announce first, one supporting the address and four
     // the switch. Neither is removable: the 3 silent validators could still
@@ -1298,16 +1301,16 @@ fn compute_removable_transaction_deny_rules_waits_for_explicit_non_support() {
     }
     proposals.insert(
         AuthorityName::ZERO,
-        deny_proposal(AuthorityName::ZERO, 1, DenyRuleSetV2::default()),
+        deny_proposal(AuthorityName::ZERO, 1, DenyRuleSetKind::default()),
     );
     let aggregate = active(&proposals);
-    assert!(!aggregate.denied_addresses.contains(&address));
+    assert!(!aggregate.denied_addresses().contains(&address));
     assert!(
         !aggregate
-            .switches
+            .switches()
             .contains(deny_switches::USER_TRANSACTION_DISABLED)
     );
-    assert_eq!(removable(&proposals), DenyRuleSetV2::default());
+    assert_eq!(removable(&proposals), DenyRuleSetKind::default());
 
     // The silent validators announce: both reach their activation threshold.
     for index in 0..3 {
@@ -1315,13 +1318,13 @@ fn compute_removable_transaction_deny_rules_waits_for_explicit_non_support() {
         proposals.insert(announced.authority, announced);
     }
     let aggregate = active(&proposals);
-    assert!(aggregate.denied_addresses.contains(&address));
+    assert!(aggregate.denied_addresses().contains(&address));
     assert!(
         aggregate
-            .switches
+            .switches()
             .contains(deny_switches::USER_TRANSACTION_DISABLED)
     );
-    assert_eq!(removable(&proposals), DenyRuleSetV2::default());
+    assert_eq!(removable(&proposals), DenyRuleSetKind::default());
 
     // One supporter of each withdraws: 7 validators have announced without
     // the address and 4 without the switch.
@@ -1330,21 +1333,21 @@ fn compute_removable_transaction_deny_rules_waits_for_explicit_non_support() {
         deny_proposal(
             names[0],
             2,
-            DenyRuleSetV2 {
+            DenyRuleSetKind::from(LatestDenyRuleSet {
                 switches: deny_switches_on(&[deny_switches::USER_TRANSACTION_DISABLED]),
                 ..Default::default()
-            },
+            }),
         ),
     );
     proposals.insert(
         names[6],
-        deny_proposal(names[6], 2, DenyRuleSetV2::default()),
+        deny_proposal(names[6], 2, DenyRuleSetKind::default()),
     );
     let aggregate = active(&proposals);
-    assert!(!aggregate.denied_addresses.contains(&address));
+    assert!(!aggregate.denied_addresses().contains(&address));
     assert!(
         !aggregate
-            .switches
+            .switches()
             .contains(deny_switches::USER_TRANSACTION_DISABLED)
     );
     assert_eq!(removable(&proposals), mirror);
@@ -1447,8 +1450,9 @@ fn compute_removable_transaction_deny_rules_cuts_over_per_field_at_the_exact_sta
         ),
     ];
     for (cutoff, set) in fields {
-        let mut only = DenyRuleSetV2::default();
+        let mut only = LatestDenyRuleSet::default();
         set(&mut only);
+        let only = DenyRuleSetKind::from(only);
         // The supporter holds the rest of the stake, so non-support reaches
         // the cutoff exactly when the one-unit validator announces.
         let committee = Committee::new_for_testing_with_normalized_voting_power(
@@ -1470,17 +1474,17 @@ fn compute_removable_transaction_deny_rules_cuts_over_per_field_at_the_exact_sta
         proposals.insert(names[2], deny_proposal(names[2], 1, only.clone()));
         proposals.insert(
             names[0],
-            deny_proposal(names[0], 1, DenyRuleSetV2::default()),
+            deny_proposal(names[0], 1, DenyRuleSetKind::default()),
         );
         assert_eq!(
             removable(&proposals),
-            DenyRuleSetV2::default(),
+            DenyRuleSetKind::default(),
             "one stake unit short of the cutoff must hold {only:?}"
         );
 
         proposals.insert(
             names[1],
-            deny_proposal(names[1], 1, DenyRuleSetV2::default()),
+            deny_proposal(names[1], 1, DenyRuleSetKind::default()),
         );
         assert_eq!(
             removable(&proposals),
@@ -1501,16 +1505,16 @@ fn removable_deny_rules_cannot_be_reactivated_by_silent_stake() {
 
     let mut rng = StdRng::seed_from_u64(7);
     let address = Address::new([1u8; 32]);
-    let mirror = DenyRuleSetV2 {
+    let mirror = DenyRuleSetKind::from(LatestDenyRuleSet {
         denied_addresses: [address].into(),
         switches: deny_switches_on(&[deny_switches::USER_TRANSACTION_DISABLED]),
         ..Default::default()
-    };
-    let supporting = DenyRuleSetV2 {
+    });
+    let supporting = DenyRuleSetKind::from(LatestDenyRuleSet {
         denied_addresses: [address].into(),
         switches: deny_switches_on(&[deny_switches::USER_TRANSACTION_DISABLED]),
         ..Default::default()
-    };
+    });
     for _ in 0..500 {
         let size = rng.random_range(1..=12);
         let (members, keys) = Committee::new_simple_test_committee_of_size(size);
@@ -1528,7 +1532,7 @@ fn removable_deny_rules_cannot_be_reactivated_by_silent_stake() {
             match rng.random_range(0..3) {
                 0 => silent.push(*name),
                 1 => {
-                    proposals.insert(*name, deny_proposal(*name, 1, DenyRuleSetV2::default()));
+                    proposals.insert(*name, deny_proposal(*name, 1, DenyRuleSetKind::default()));
                 }
                 _ => {
                     proposals.insert(*name, deny_proposal(*name, 1, supporting.clone()));
@@ -1540,15 +1544,15 @@ fn removable_deny_rules_cannot_be_reactivated_by_silent_stake() {
         );
         let active =
             AuthorityPerEpochStore::compute_active_transaction_deny_rules(&proposals, &committee);
-        let entry_removable = removable.denied_addresses.contains(&address);
+        let entry_removable = removable.denied_addresses().contains(&address);
         let switch_removable = removable
-            .switches
+            .switches()
             .contains(deny_switches::USER_TRANSACTION_DISABLED);
-        assert!(!(entry_removable && active.denied_addresses.contains(&address)));
+        assert!(!(entry_removable && active.denied_addresses().contains(&address)));
         assert!(
             !(switch_removable
                 && active
-                    .switches
+                    .switches()
                     .contains(deny_switches::USER_TRANSACTION_DISABLED))
         );
 
@@ -1558,24 +1562,24 @@ fn removable_deny_rules_cannot_be_reactivated_by_silent_stake() {
         let active =
             AuthorityPerEpochStore::compute_active_transaction_deny_rules(&proposals, &committee);
         assert!(
-            !(entry_removable && active.denied_addresses.contains(&address)),
+            !(entry_removable && active.denied_addresses().contains(&address)),
             "a removable entry was reactivated by the silent stake"
         );
         assert!(
             !(switch_removable
                 && active
-                    .switches
+                    .switches()
                     .contains(deny_switches::USER_TRANSACTION_DISABLED)),
             "a removable switch was reactivated by the silent stake"
         );
         assert!(
-            entry_removable || active.denied_addresses.contains(&address),
+            entry_removable || active.denied_addresses().contains(&address),
             "an entry was held back although the silent stake could not activate it"
         );
         assert!(
             switch_removable
                 || active
-                    .switches
+                    .switches()
                     .contains(deny_switches::USER_TRANSACTION_DISABLED),
             "a switch was held back although the silent stake could not activate it"
         );
@@ -1640,10 +1644,11 @@ fn deny_rule_update_chunks_remove_each_field_on_its_own() {
                 .insert(deny_switches::BUILTIN_AUTHENTICATOR_DISABLED.to_owned());
         }),
     ];
-    let nothing = DenyRuleSetV2::default();
+    let nothing = DenyRuleSetKind::default();
     for set in fields {
-        let mut only = DenyRuleSetV2::default();
+        let mut only = LatestDenyRuleSet::default();
         set(&mut only);
+        let only = DenyRuleSetKind::from(only);
 
         let (chunks, target) =
             compute_deny_rule_update_chunks(&nothing, &only, &nothing, 1000, 7, 42, version);
@@ -1659,18 +1664,18 @@ fn deny_rule_update_chunks_remove_each_field_on_its_own() {
         assert!(chunk.added_packages.is_empty());
         // Lists leave through the removed sets, switches through their
         // absolute state in the chunk.
-        let removed = DenyRuleSetV2 {
+        let removed = DenyRuleSetKind::from(LatestDenyRuleSet {
             denied_addresses: chunk.removed_addresses.clone(),
             denied_objects: chunk.removed_objects.clone(),
             denied_packages: chunk.removed_packages.clone(),
             ..Default::default()
-        };
-        let lists = DenyRuleSetV2 {
-            denied_addresses: only.denied_addresses.clone(),
-            denied_objects: only.denied_objects.clone(),
-            denied_packages: only.denied_packages.clone(),
+        });
+        let lists = DenyRuleSetKind::from(LatestDenyRuleSet {
+            denied_addresses: only.denied_addresses().clone(),
+            denied_objects: only.denied_objects().clone(),
+            denied_packages: only.denied_packages().clone(),
             ..Default::default()
-        };
+        });
         assert_eq!(removed, lists, "removing {only:?}");
         assert!(chunk.switches.is_empty(), "removing {only:?}");
         assert_eq!(target, nothing);
@@ -1685,17 +1690,17 @@ fn deny_rule_update_chunks_remove_only_the_removable() {
     let staying = Address::new([1u8; 32]);
     let leaving = Address::new([2u8; 32]);
     let arriving = Address::new([3u8; 32]);
-    let mirror = DenyRuleSetV2 {
+    let mirror = DenyRuleSetKind::from(LatestDenyRuleSet {
         denied_addresses: [staying, leaving].into(),
         switches: deny_switches_on(&[deny_switches::USER_TRANSACTION_DISABLED]),
         ..Default::default()
-    };
-    let aggregate = DenyRuleSetV2 {
+    });
+    let aggregate = DenyRuleSetKind::from(LatestDenyRuleSet {
         denied_addresses: [staying, arriving].into(),
         switches: deny_switches_on(&[deny_switches::SHARED_OBJECT_DISABLED]),
         ..Default::default()
-    };
-    let nothing = DenyRuleSetV2::default();
+    });
+    let nothing = DenyRuleSetKind::default();
     let version = Version::from_u64(5);
 
     // Object already up to date: nothing to inject, whatever is removable.
@@ -1727,15 +1732,18 @@ fn deny_rule_update_chunks_remove_only_the_removable() {
             .switches
             .contains(deny_switches::USER_TRANSACTION_DISABLED)
     );
-    assert_eq!(target.denied_addresses, [staying, leaving, arriving].into());
+    assert_eq!(
+        *target.denied_addresses(),
+        [staying, leaving, arriving].into()
+    );
     assert!(
         target
-            .switches
+            .switches()
             .contains(deny_switches::SHARED_OBJECT_DISABLED)
     );
     assert!(
         target
-            .switches
+            .switches()
             .contains(deny_switches::USER_TRANSACTION_DISABLED)
     );
 
@@ -1762,10 +1770,10 @@ fn deny_rule_update_chunks_remove_only_the_removable() {
 
     // Only the entries removable: the leaving address goes while the
     // mirrored switch stays on.
-    let entries_only = DenyRuleSetV2 {
-        denied_addresses: mirror.denied_addresses.clone(),
+    let entries_only = DenyRuleSetKind::from(LatestDenyRuleSet {
+        denied_addresses: mirror.denied_addresses().clone(),
         ..Default::default()
-    };
+    });
     let (chunks, target) =
         compute_deny_rule_update_chunks(&aggregate, &mirror, &entries_only, 1000, 7, 42, version);
     assert_eq!(chunks.len(), 1);
@@ -1775,18 +1783,18 @@ fn deny_rule_update_chunks_remove_only_the_removable() {
             .switches
             .contains(deny_switches::USER_TRANSACTION_DISABLED)
     );
-    assert_eq!(target.denied_addresses, [staying, arriving].into());
+    assert_eq!(*target.denied_addresses(), [staying, arriving].into());
     assert!(
         target
-            .switches
+            .switches()
             .contains(deny_switches::USER_TRANSACTION_DISABLED)
     );
 
     // A switch deactivation alone is also held until the switch is removable.
-    let switch_off = DenyRuleSetV2 {
-        denied_addresses: mirror.denied_addresses.clone(),
+    let switch_off = DenyRuleSetKind::from(LatestDenyRuleSet {
+        denied_addresses: mirror.denied_addresses().clone(),
         ..Default::default()
-    };
+    });
     let (chunks, target) =
         compute_deny_rule_update_chunks(&switch_off, &mirror, &nothing, 1000, 7, 42, version);
     assert!(chunks.is_empty());
@@ -1806,16 +1814,16 @@ fn deny_rule_update_chunks_remove_only_the_removable() {
 /// same switch states — and the split is deterministic.
 #[test]
 fn deny_rule_update_chunks_split_deterministically() {
-    let mirror = DenyRuleSetV2 {
+    let mirror = DenyRuleSetKind::from(LatestDenyRuleSet {
         denied_packages: (0..2u8).map(|i| ObjectId::new([100 + i; 32])).collect(),
         ..Default::default()
-    };
-    let aggregate = DenyRuleSetV2 {
+    });
+    let aggregate = DenyRuleSetKind::from(LatestDenyRuleSet {
         denied_addresses: (0..5u8).map(|i| Address::new([i; 32])).collect(),
         denied_objects: (0..3u8).map(|i| ObjectId::new([50 + i; 32])).collect(),
         switches: deny_switches_on(&[deny_switches::USER_TRANSACTION_DISABLED]),
         ..Default::default()
-    };
+    });
     let version = Version::from_u64(5);
 
     // 5 added addresses + 3 added objects + 2 removed packages = 10 entries.
@@ -1858,9 +1866,9 @@ fn deny_rule_update_chunks_split_deterministically() {
         assert_eq!(chunk.round, 42);
         assert_eq!(chunk.deny_rules_obj_initial_shared_version, version);
     }
-    assert_eq!(added_addresses, aggregate.denied_addresses);
-    assert_eq!(added_objects, aggregate.denied_objects);
-    assert_eq!(removed_packages, mirror.denied_packages);
+    assert_eq!(added_addresses, *aggregate.denied_addresses());
+    assert_eq!(added_objects, *aggregate.denied_objects());
+    assert_eq!(removed_packages, *mirror.denied_packages());
 
     // Same inputs, same chunks.
     let (again, _) =
@@ -1885,7 +1893,7 @@ async fn restart_recovers_the_deny_rule_mirror() {
     // Fresh epoch: no persisted row, the mirror starts from the seed.
     assert_eq!(
         *store.get_mirrored_transaction_deny_rules(),
-        DenyRuleSetV2::default()
+        DenyRuleSetKind::default()
     );
 
     // An injecting commit persists the advanced mirror with its results.
@@ -1920,7 +1928,7 @@ async fn restart_recovers_the_deny_rule_mirror() {
     assert!(
         reopened
             .get_active_transaction_deny_rules()
-            .denied_addresses
+            .denied_addresses()
             .contains(&address)
     );
 }
@@ -1955,16 +1963,16 @@ async fn without_the_v2_flag_commits_inject_and_persist_the_first_versions() {
     let store = authority_state.epoch_store_for_testing();
     let me = store.name;
     let address = Address::new([1u8; 32]);
-    let rules = DenyRuleSetV2 {
+    let rules = DenyRuleSetKind::from(LatestDenyRuleSet {
         denied_addresses: [address].into(),
         switches: deny_switches_on(&[deny_switches::USER_TRANSACTION_DISABLED]),
         ..Default::default()
-    };
+    });
 
     let initial_shared_version = Version::from_u64(3);
     let mut epoch_start_configuration = (*store.epoch_start_configuration).clone();
     epoch_start_configuration
-        .set_transaction_deny_rules_for_testing(initial_shared_version, DenyRuleSetV2::default());
+        .set_transaction_deny_rules_for_testing(initial_shared_version, DenyRuleSetKind::default());
     let reopen = |store: &AuthorityPerEpochStore| {
         store.release_db_handles();
         AuthorityPerEpochStore::new(
@@ -2070,7 +2078,7 @@ async fn commit_injects_deny_rule_updates_and_advances_mirror() {
     let initial_shared_version = Version::from_u64(3);
     let mut epoch_start_configuration = (*store.epoch_start_configuration).clone();
     epoch_start_configuration
-        .set_transaction_deny_rules_for_testing(initial_shared_version, DenyRuleSetV2::default());
+        .set_transaction_deny_rules_for_testing(initial_shared_version, DenyRuleSetKind::default());
     store.release_db_handles();
     let store = AuthorityPerEpochStore::new(
         store.name,
@@ -2157,12 +2165,12 @@ async fn commit_injects_deny_rule_updates_and_advances_mirror() {
     // entry from the mirror. The recompute that follows the commit then
     // drops it from the enforced active set.
     let mut output = ConsensusCommitOutput::default();
-    let withdrawal = deny_proposal(me, 3, DenyRuleSetV2::default());
+    let withdrawal = deny_proposal(me, 3, DenyRuleSetKind::default());
     output.record_deny_rule_proposal(withdrawal.clone());
     assert!(
         store
             .get_active_transaction_deny_rules()
-            .denied_addresses
+            .denied_addresses()
             .contains(&address)
     );
     let mut transactions = VecDeque::new();
@@ -2180,14 +2188,14 @@ async fn commit_injects_deny_rule_updates_and_advances_mirror() {
     assert_eq!(update.removed_addresses, [address].into());
     assert_eq!(
         *store.get_mirrored_transaction_deny_rules(),
-        DenyRuleSetV2::default()
+        DenyRuleSetKind::default()
     );
     assert_eq!(roots, [transactions[0].key()].into_iter().collect());
     store.apply_deny_rule_proposal_to_cache_for_test(withdrawal);
     assert!(store.update_active_transaction_deny_rules().unwrap());
     assert_eq!(
         *store.get_active_transaction_deny_rules(),
-        DenyRuleSetV2::default()
+        DenyRuleSetKind::default()
     );
 }
 
@@ -2219,7 +2227,7 @@ async fn pushed_commit_records_the_proposal_and_recomputes_enforcement() {
 
     let mut epoch_start_configuration = (*store.epoch_start_configuration).clone();
     epoch_start_configuration
-        .set_transaction_deny_rules_for_testing(Version::from_u64(3), DenyRuleSetV2::default());
+        .set_transaction_deny_rules_for_testing(Version::from_u64(3), DenyRuleSetKind::default());
     store.release_db_handles();
     let store = AuthorityPerEpochStore::new(
         store.name,
@@ -2251,7 +2259,7 @@ async fn pushed_commit_records_the_proposal_and_recomputes_enforcement() {
     // Enforcement follows only once the commit is pushed.
     assert_eq!(
         *store.get_active_transaction_deny_rules(),
-        DenyRuleSetV2::default()
+        DenyRuleSetKind::default()
     );
     output.set_default_commit_stats_for_testing();
     store.push_consensus_output_for_tests(output);
@@ -2407,7 +2415,7 @@ async fn skipped_deny_rule_chunks_hold_the_mirror_back() {
     let initial_shared_version = Version::from_u64(3);
     let mut epoch_start_configuration = (*store.epoch_start_configuration).clone();
     epoch_start_configuration
-        .set_transaction_deny_rules_for_testing(initial_shared_version, DenyRuleSetV2::default());
+        .set_transaction_deny_rules_for_testing(initial_shared_version, DenyRuleSetKind::default());
     store.release_db_handles();
     let store = AuthorityPerEpochStore::new(
         store.name,
@@ -2441,7 +2449,7 @@ async fn skipped_deny_rule_chunks_hold_the_mirror_back() {
     assert!(roots.is_empty());
     assert_eq!(
         *store.get_mirrored_transaction_deny_rules(),
-        DenyRuleSetV2::default(),
+        DenyRuleSetKind::default(),
         "an ignored chunk must hold the mirror back"
     );
 
@@ -2450,7 +2458,7 @@ async fn skipped_deny_rule_chunks_hold_the_mirror_back() {
     let (chunks, target) = compute_deny_rule_update_chunks(
         &rules_denying_address(address),
         &mirror,
-        &DenyRuleSetV2::default(),
+        &DenyRuleSetKind::default(),
         1000,
         store.epoch(),
         1,
@@ -2484,14 +2492,14 @@ async fn every_injected_deny_rule_chunk_becomes_a_checkpoint_root() {
     let store = authority_state.epoch_store_for_testing();
     let _guard = ProtocolConfig::apply_overrides_for_testing(move |_, _| protocol_config.clone());
     let me = store.name;
-    let rules = DenyRuleSetV2 {
+    let rules = DenyRuleSetKind::from(LatestDenyRuleSet {
         denied_addresses: (0..4u8).map(|i| Address::new([i; 32])).collect(),
         ..Default::default()
-    };
+    });
 
     let mut epoch_start_configuration = (*store.epoch_start_configuration).clone();
     epoch_start_configuration
-        .set_transaction_deny_rules_for_testing(Version::from_u64(3), DenyRuleSetV2::default());
+        .set_transaction_deny_rules_for_testing(Version::from_u64(3), DenyRuleSetKind::default());
     store.release_db_handles();
     let store = AuthorityPerEpochStore::new(
         store.name,
@@ -2540,7 +2548,8 @@ async fn deny_rule_mirror_guard_exempts_nodes_outside_the_committee() {
     // Matching states (both default) pass for a committee member, as does a
     // configuration without the object.
     let mut matching = (*store.epoch_start_configuration).clone();
-    matching.set_transaction_deny_rules_for_testing(Version::from_u64(3), DenyRuleSetV2::default());
+    matching
+        .set_transaction_deny_rules_for_testing(Version::from_u64(3), DenyRuleSetKind::default());
     // `debug_fatal!` aborts test configurations, so returning is the assertion.
     authority_state.check_transaction_deny_rules_consistency(&store, &matching);
     authority_state
@@ -2592,7 +2601,7 @@ async fn lost_mirror_row_after_flushed_commits_fails_the_reopen() {
     let store = authority_state.epoch_store_for_testing();
     let mut with_object = (*store.epoch_start_configuration).clone();
     with_object
-        .set_transaction_deny_rules_for_testing(Version::from_u64(3), DenyRuleSetV2::default());
+        .set_transaction_deny_rules_for_testing(Version::from_u64(3), DenyRuleSetKind::default());
 
     // Fresh epoch with the object: the constructor writes the seed row.
     store.release_db_handles();
@@ -2617,7 +2626,7 @@ async fn lost_mirror_row_after_flushed_commits_fails_the_reopen() {
     // Flush a commit, then lose the row.
     flush_deny_rule_proposal(
         &store,
-        deny_proposal(store.name, 1, DenyRuleSetV2::default()),
+        deny_proposal(store.name, 1, DenyRuleSetKind::default()),
     );
     tables.deny_rule_mirror_v2.remove(&()).unwrap();
     drop(tables);
@@ -2685,7 +2694,7 @@ async fn deny_rule_mirror_guard_fails_on_a_missing_object() {
     let next_without_object = (*store.epoch_start_configuration).clone();
     let mut with_object = (*store.epoch_start_configuration).clone();
     with_object
-        .set_transaction_deny_rules_for_testing(Version::from_u64(3), DenyRuleSetV2::default());
+        .set_transaction_deny_rules_for_testing(Version::from_u64(3), DenyRuleSetKind::default());
     store.release_db_handles();
     let closing_store = AuthorityPerEpochStore::new(
         store.name,
@@ -3087,7 +3096,7 @@ async fn verify_consensus_transaction_mirrors_feature_gates(
                 TransactionDenyRuleProposalV2 {
                     authority: me,
                     generation: 1,
-                    proposed_rules: Default::default(),
+                    proposed_rules: DenyRuleSetKind::default(),
                 },
             ),
         ),

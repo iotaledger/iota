@@ -11698,7 +11698,7 @@ fn deny_rule_proposal(
     generation: u64,
     address: iota_sdk_types::Address,
 ) -> ConsensusTransaction {
-    use iota_sdk_types::{DenyRuleSet, DenyRuleSetV2, deny_switches};
+    use iota_sdk_types::{DenyRuleSet, LatestDenyRuleSet, deny_switches};
     use iota_types::messages_consensus::{
         TransactionDenyRuleProposal, TransactionDenyRuleProposalV2,
     };
@@ -11719,7 +11719,7 @@ fn deny_rule_proposal(
             TransactionDenyRuleProposalV2 {
                 authority,
                 generation,
-                proposed_rules: DenyRuleSetV2 {
+                proposed_rules: LatestDenyRuleSet {
                     denied_addresses: [address].into(),
                     switches: [
                         deny_switches::USER_TRANSACTION_DISABLED,
@@ -11728,7 +11728,8 @@ fn deny_rule_proposal(
                     .map(String::from)
                     .into(),
                     ..Default::default()
-                },
+                }
+                .into(),
             },
         ),
     }
