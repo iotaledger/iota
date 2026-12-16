@@ -2333,9 +2333,8 @@ mod tests {
                 default: deny,
                 dry_run: true,
                 peer: Some(D),
-                decision: Decision::LimitedAs(D),
+                decision: Decision::AllowedAs(D),
                 counters: Counters {
-                    tallies: 1,
                     dry_run_default_deny: 1,
                     ..Counters::default()
                 },
@@ -2346,9 +2345,8 @@ mod tests {
                 default: deny,
                 dry_run: true,
                 fields: &[(XFF, b"198.51.100.7")],
-                decision: Decision::LimitedAs(U),
+                decision: Decision::AllowedAs(U),
                 counters: Counters {
-                    tallies: 1,
                     forwarded: 1,
                     dry_run_default_deny: 1,
                     ..Counters::default()
@@ -2359,11 +2357,11 @@ mod tests {
                 name: "Y3 under dry run",
                 default: deny,
                 dry_run: true,
-                decision: Decision::LimitedAs(F),
-                counters: charged(Counters {
+                decision: Decision::AllowedAs(F),
+                counters: Counters {
                     dry_run_default_deny: 1,
                     ..stopped(no_header)
-                }),
+                },
                 warnings: &[NO_HEADER],
                 ..ROW
             },
@@ -2372,11 +2370,11 @@ mod tests {
                 default: deny,
                 dry_run: true,
                 fields: &[(XFF, b"not-an-address")],
-                decision: Decision::LimitedAs(F),
-                counters: charged(Counters {
+                decision: Decision::AllowedAs(F),
+                counters: Counters {
                     dry_run_default_deny: 1,
                     ..stopped(not_an_address)
-                }),
+                },
                 warnings: &[NOT_AN_ADDRESS],
                 ..ROW
             },
@@ -2385,9 +2383,8 @@ mod tests {
                 dry_run: true,
                 deny: &[F],
                 fields: &[(XFF, b"198.51.100.7")],
-                decision: Decision::LimitedAs(U),
+                decision: Decision::AllowedAs(U),
                 counters: Counters {
-                    tallies: 1,
                     forwarded: 1,
                     dry_run_deny_rule: 1,
                     ..Counters::default()
@@ -2398,11 +2395,11 @@ mod tests {
                 name: "R1 under dry run, no header",
                 dry_run: true,
                 deny: &[F],
-                decision: Decision::LimitedAs(F),
-                counters: charged(Counters {
+                decision: Decision::AllowedAs(F),
+                counters: Counters {
                     dry_run_deny_rule: 1,
                     ..stopped(no_header)
-                }),
+                },
                 warnings: &[NO_HEADER],
                 ..ROW
             },
@@ -3000,10 +2997,10 @@ mod tests {
                 dry_run: true,
                 deny: &[S],
                 fields: &[(XFF, b"198.51.100.7, 10.0.0.6")],
-                decision: Decision::LimitedAs(U),
+                decision: Decision::AllowedAs(U),
                 counters: Counters {
                     dry_run_deny_rule: 1,
-                    ..named
+                    ..named_forwarder
                 },
                 counted_for: S,
                 max_hops: 2,
@@ -3015,10 +3012,10 @@ mod tests {
                 dry_run: true,
                 deny: &[F, S],
                 fields: &[(XFF, b"198.51.100.7, 10.0.0.6")],
-                decision: Decision::LimitedAs(U),
+                decision: Decision::AllowedAs(U),
                 counters: Counters {
                     dry_run_deny_rule: 1,
-                    ..named
+                    ..named_forwarder
                 },
                 counted_for: S,
                 max_hops: 2,

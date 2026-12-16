@@ -1301,7 +1301,8 @@ impl ClientAccessManager {
     /// the default action decide. `named_by_header`
     /// is true when a header named `client`: the request is then counted as
     /// forwarded. Under dry run, a request that the forwarder check would
-    /// refuse is counted once, as refused for a forwarder.
+    /// refuse is counted once, as refused for a forwarder, and decided as
+    /// [`ClientAccess::Allowed`], so that nothing charges it.
     fn check_forwarders_then_client(
         &self,
         rules: &RuleSet,
@@ -1336,7 +1337,11 @@ impl ClientAccessManager {
             Decision::Refused(_) if refusal_counted_for_forwarder => Decision::Limited,
             decision => decision,
         };
-        self.apply_decision(rules, &client, client_decision)
+        let access = self.apply_decision(rules, &client, client_decision);
+        if refusal_counted_for_forwarder {
+            return ClientAccess::Allowed;
+        }
+        access
     }
 
     /// Follows the forwarders of a request that `peer`, a listed forwarder,
@@ -2787,14 +2792,14 @@ pub(crate) mod tests {
         let user_request = |user: &[u8]| manager.resolve_and_check(ip("10.0.0.5"), &[user]);
         assert_eq!(
             user_request(b"198.51.100.8"),
-            (named_by_forwarder("198.51.100.8"), ClientAccess::Limited)
+            (named_by_forwarder("198.51.100.8"), ClientAccess::Allowed)
         );
         assert_eq!(manager.metrics.num_dry_run_deny_rule_requests.get(), 1);
         // Enforcement would refuse the request once, for the forwarder, so dry
         // run counts it once too, although the user has a deny rule as well.
         assert_eq!(
             user_request(b"198.51.100.7"),
-            (named_by_forwarder("198.51.100.7"), ClientAccess::Limited)
+            (named_by_forwarder("198.51.100.7"), ClientAccess::Allowed)
         );
         assert_eq!(manager.metrics.num_dry_run_deny_rule_requests.get(), 2);
         // The user is still checked: its allow rule serves it.
@@ -3078,7 +3083,7 @@ pub(crate) mod tests {
         for values in HEADERS_NAMING_NO_USER {
             assert_eq!(
                 manager.resolve_and_check(ip("127.0.0.1"), values),
-                (forwarder_as_client("127.0.0.1"), ClientAccess::Limited),
+                (forwarder_as_client("127.0.0.1"), ClientAccess::Allowed),
                 "{values:?}"
             );
         }
@@ -3201,7 +3206,7 @@ pub(crate) mod tests {
         )));
         assert_eq!(
             no_header_request(&manager, "10.0.0.5"),
-            ClientAccess::Limited
+            ClientAccess::Allowed
         );
         assert_eq!(manager.metrics.num_dry_run_default_deny_requests.get(), 1);
 
@@ -3211,11 +3216,11 @@ pub(crate) mod tests {
         )));
         assert_eq!(
             no_header_request(&manager, "10.0.0.5"),
-            ClientAccess::Limited
+            ClientAccess::Allowed
         );
         assert_eq!(
             forwarded_request(&manager, "10.0.0.5", "198.51.100.7"),
-            ClientAccess::Limited
+            ClientAccess::Allowed
         );
         assert_eq!(manager.metrics.num_dry_run_deny_rule_requests.get(), 2);
         assert_eq!(manager.metrics.num_dry_run_default_deny_requests.get(), 0);
