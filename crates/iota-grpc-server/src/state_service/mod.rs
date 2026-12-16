@@ -39,6 +39,7 @@ impl grpc_state_service::state_service_server::StateService for StateGrpcService
             self.reader.clone(),
             self.config.max_json_move_value_size,
             &metrics,
+            self.config.max_message_size_bytes(),
             request.into_inner(),
         )
         .map(Response::new)
@@ -58,6 +59,7 @@ impl grpc_state_service::state_service_server::StateService for StateGrpcService
             self.reader.clone(),
             self.config.max_json_move_value_size,
             &metrics,
+            self.config.max_message_size_bytes(),
             request.into_inner(),
         )
         .map(Response::new)
@@ -77,6 +79,7 @@ impl grpc_state_service::state_service_server::StateService for StateGrpcService
             self.reader.clone(),
             self.config.max_json_move_value_size,
             &metrics,
+            self.config.max_message_size_bytes(),
             request.into_inner(),
         )
         .map(Response::new)

@@ -18,12 +18,20 @@ use iota_config::{
     local_ip_utils,
     node::{GrpcApiConfig, TlsConfig},
 };
-use iota_grpc_server::{GrpcReader, GrpcServerHandle, start_grpc_server};
+use iota_grpc_server::{
+    GrpcReader, GrpcServerHandle, constants::DEFAULT_MAX_MESSAGE_SIZE_BYTES, start_grpc_server,
+};
 use iota_grpc_types::v1::{
     bcs::BcsData,
+    dynamic_field::DynamicField,
+    ledger_service::ledger_service_client::LedgerServiceClient,
     move_package_service::move_package_service_client::MovePackageServiceClient,
+    object::Object as ProtoObject,
     signatures::UserSignatures,
-    state_service::state_service_client::StateServiceClient,
+    state_service::{
+        ListDynamicFieldsResponse, ListOwnedObjectsResponse, ListSmartAccountsByKeyResponse,
+        state_service_client::StateServiceClient,
+    },
     transaction::Transaction as ProtoTransaction,
     transaction_execution_service::{ExecuteTransactionItem, ExecuteTransactionsRequest},
     types::{Address as ProtoAddress, ObjectId as ProtoObjectId},
@@ -76,6 +84,202 @@ pub fn assert_messages_within_limit<M: prost::Message>(messages: &[M], limit: u3
     }
 }
 
+/// An operator `max-message-size-bytes` for the message size tests, above the
+/// size a client gets when it sets none and above the floor of the operator
+/// value, so that [`assert_messages_sized_by_operator_value`] can tell them
+/// apart.
+pub const OPERATOR_MAX_MESSAGE_SIZE_BYTES: u32 = 8 * 1024 * 1024;
+
+/// A client `max_message_size_bytes` above every operator value.
+pub const CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES: u32 = u32::MAX;
+
+/// An operator `max-message-size-bytes` below [`operator_value_floor`].
+pub const OPERATOR_MAX_MESSAGE_SIZE_BYTES_BELOW_FLOOR: u32 = 2 * 1024 * 1024;
+
+/// A client `max_message_size_bytes` above the operator values of the message
+/// size tests and not above 128 MiB.
+pub const CLIENT_MAX_MESSAGE_SIZE_BYTES_UP_TO_128_MIB: u32 = 64 * 1024 * 1024;
+
+/// The smallest message size limit that an operator `max-message-size-bytes`
+/// gives the node.
+pub fn operator_value_floor() -> u32 {
+    GrpcApiConfig {
+        max_message_size_bytes: 0,
+        ..GrpcApiConfig::default()
+    }
+    .max_message_size_bytes()
+}
+
+/// Asserts that `max_message_size` sized `messages`: no message is larger, and
+/// one message is larger than `smaller_limit`, so that no limit up to
+/// `smaller_limit` can have sized them.
+pub fn assert_messages_sized_by<M: prost::Message>(
+    messages: &[M],
+    max_message_size: u32,
+    smaller_limit: usize,
+) {
+    assert!(
+        usize::try_from(max_message_size).unwrap() > smaller_limit,
+        "the limit {max_message_size} must be above {smaller_limit} bytes to tell them apart"
+    );
+    assert_messages_within_limit(messages, max_message_size);
+    let largest = messages.iter().map(|m| m.encoded_len()).max().unwrap_or(0);
+    assert!(
+        largest > smaller_limit,
+        "the largest message has {largest} bytes, not more than {smaller_limit}: the limit \
+         {max_message_size} did not size the messages"
+    );
+}
+
+/// Asserts that the operator value `operator_max_message_size_bytes` sized
+/// `messages`: no message is larger, and one message is larger than both the
+/// size a client gets when it sets none and the floor of the operator value.
+pub fn assert_messages_sized_by_operator_value<M: prost::Message>(
+    messages: &[M],
+    operator_max_message_size_bytes: u32,
+) {
+    let other_limit =
+        DEFAULT_MAX_MESSAGE_SIZE_BYTES.max(usize::try_from(operator_value_floor()).unwrap());
+    assert_messages_sized_by(messages, operator_max_message_size_bytes, other_limit);
+}
+
+// ---------------------------------------------------------------------------
+// List page helpers
+// ---------------------------------------------------------------------------
+
+/// A page of a list response whose items have object ids.
+pub trait ListResponsePage: prost::Message + Sized {
+    type Item: prost::Message;
+
+    fn items(&self) -> &[Self::Item];
+
+    fn item_id(item: &Self::Item) -> ObjectId;
+
+    fn next_page_token_bytes(&self) -> Option<Bytes>;
+}
+
+/// The object id in the reference of `object`.
+fn proto_object_reference_id(object: &ProtoObject) -> ObjectId {
+    let reference = object
+        .reference
+        .as_ref()
+        .expect("the read mask names the reference");
+    ObjectId::from_bytes(&reference.object_id.as_ref().unwrap().object_id).unwrap()
+}
+
+impl ListResponsePage for ListOwnedObjectsResponse {
+    type Item = ProtoObject;
+
+    fn items(&self) -> &[ProtoObject] {
+        &self.objects
+    }
+
+    fn item_id(item: &ProtoObject) -> ObjectId {
+        proto_object_reference_id(item)
+    }
+
+    fn next_page_token_bytes(&self) -> Option<Bytes> {
+        self.next_page_token.clone()
+    }
+}
+
+impl ListResponsePage for ListSmartAccountsByKeyResponse {
+    type Item = ProtoObject;
+
+    fn items(&self) -> &[ProtoObject] {
+        &self.smart_accounts
+    }
+
+    fn item_id(item: &ProtoObject) -> ObjectId {
+        proto_object_reference_id(item)
+    }
+
+    fn next_page_token_bytes(&self) -> Option<Bytes> {
+        self.next_page_token.clone()
+    }
+}
+
+impl ListResponsePage for ListDynamicFieldsResponse {
+    type Item = DynamicField;
+
+    fn items(&self) -> &[DynamicField] {
+        &self.dynamic_fields
+    }
+
+    fn item_id(item: &DynamicField) -> ObjectId {
+        let field_id = item
+            .field_id
+            .as_ref()
+            .expect("the read mask names field_id");
+        ObjectId::from_bytes(&field_id.object_id).unwrap()
+    }
+
+    fn next_page_token_bytes(&self) -> Option<Bytes> {
+        self.next_page_token.clone()
+    }
+}
+
+/// Lists every page with `list_page(client, page_token)`, starting without a
+/// page token, and returns the pages. Fails after `max_pages` pages, so that a
+/// page token that does not advance fails the test instead of hanging it.
+pub async fn list_every_page<C, R: ListResponsePage>(
+    client: &mut C,
+    max_pages: usize,
+    list_page: impl AsyncFn(&mut C, Option<Bytes>) -> Result<R, tonic::Status>,
+) -> Vec<R> {
+    let mut pages: Vec<R> = Vec::new();
+    while pages.len() < max_pages {
+        let page_token = pages.last().and_then(R::next_page_token_bytes);
+        if !pages.is_empty() && page_token.is_none() {
+            return pages;
+        }
+        let page = list_page(&mut *client, page_token)
+            .await
+            .unwrap_or_else(|status| panic!("page {} failed: {status:?}", pages.len()));
+        pages.push(page);
+    }
+    assert!(
+        pages.last().unwrap().next_page_token_bytes().is_none(),
+        "the page token did not advance within {max_pages} pages"
+    );
+    pages
+}
+
+/// Asserts that `pages` list each of `expected_ids` once and in order, and
+/// that `max_message_size` sized them: no page is larger, and one page is
+/// larger than `max_message_size` less the largest item with the bytes that
+/// frame it, so that the limit and not a smaller one ended the page.
+pub fn assert_pages_list_each_item_once_within<R: ListResponsePage>(
+    pages: &[R],
+    expected_ids: &[ObjectId],
+    max_message_size: u32,
+) {
+    let listed_ids: Vec<ObjectId> = pages
+        .iter()
+        .flat_map(|page| page.items().iter().map(R::item_id))
+        .collect();
+    assert_eq!(
+        listed_ids, expected_ids,
+        "each item must be listed once, in order"
+    );
+    let largest_framed_item_len = pages
+        .iter()
+        .flat_map(|page| page.items().iter().map(prost::Message::encoded_len))
+        .map(|len| 1 + prost::length_delimiter_len(len) + len)
+        .max()
+        .unwrap_or(0);
+    assert_messages_sized_by(
+        pages,
+        max_message_size,
+        usize::try_from(max_message_size).unwrap() - largest_framed_item_len,
+    );
+}
+
+/// The ids `[1; 32]` to `[count; 32]`, in order.
+pub fn fixed_object_ids(count: u8) -> Vec<ObjectId> {
+    (1..=count).map(|i| ObjectId::new([i; 32])).collect()
+}
+
 // ---------------------------------------------------------------------------
 // Mock helpers
 // ---------------------------------------------------------------------------
@@ -84,22 +288,33 @@ pub fn assert_messages_within_limit<M: prost::Message>(messages: &[M], limit: u3
 /// objects exceeds the 1 MB minimum message size.
 pub fn create_large_object(padding_bytes_len: usize) -> (ObjectId, Object) {
     let id = ObjectId::random();
-    let owner = Address::random();
-    let mut contents = GasCoin::new(id, 100).to_bcs_bytes();
-    contents.extend(vec![0u8; padding_bytes_len]);
+    (
+        id,
+        make_large_gas_coin(Address::random(), id, 100, padding_bytes_len),
+    )
+}
+
+/// Create a large gas-coin `Object` with `padding` extra bytes in BCS.
+pub fn make_large_gas_coin(
+    owner: Address,
+    object_id: ObjectId,
+    balance: u64,
+    padding: usize,
+) -> Object {
+    let mut contents = GasCoin::new(object_id, balance).to_bcs_bytes();
+    contents.extend(vec![0u8; padding]);
     let move_struct = MoveStruct::new_from_execution_with_limit(
         StructTag::new_gas_coin(),
         OBJECT_START_VERSION,
         contents,
-        u64::try_from(padding_bytes_len).unwrap() + 1024,
+        u64::try_from(padding).unwrap() + 1024,
     )
     .unwrap();
-    let obj = Object::new_move(
+    Object::new_move(
         move_struct,
         Owner::Address(owner),
         TransactionDigest::GENESIS_MARKER,
-    );
-    (id, obj)
+    )
 }
 
 /// Create a mock `CertifiedCheckpointSummary` for the given sequence number.
@@ -409,6 +624,8 @@ pub struct MockGrpcStateReader {
     /// Objects by version, which `try_get_object_by_key` reads before
     /// `objects`.
     pub object_versions: HashMap<ObjectKey, Object>,
+    /// Layouts returned by `get_struct_layout`.
+    pub struct_layouts: HashMap<StructTag, move_core_types::annotated_value::MoveTypeLayout>,
 
     // -- Owned objects (for list_owned_objects pagination tests) --
     /// Pre-sorted in owner index key order. The iterator respects cursor-based
@@ -698,9 +915,9 @@ impl GrpcStateReader for MockGrpcStateReader {
 
     fn get_struct_layout(
         &self,
-        _type_tag: &StructTag,
+        type_tag: &StructTag,
     ) -> StorageResult<Option<move_core_types::annotated_value::MoveTypeLayout>> {
-        Ok(None)
+        Ok(self.struct_layouts.get(type_tag).cloned())
     }
 }
 
@@ -936,6 +1153,43 @@ pub async fn start_test_server(
     .await
 }
 
+/// Lists the first page from a server whose operator `max-message-size-bytes`
+/// is one byte less than the encoded size of a first page of
+/// `full_page_item_count` items with its `next_page_token`. Returns the page
+/// and that operator value.
+///
+/// `list_page(server, page_size)` lists the first page from `server`, asking
+/// for more than any operator value. The store must hold more than
+/// `full_page_item_count` items.
+pub async fn list_page_when_full_page_exceeds_operator_value<R: ListResponsePage>(
+    state_reader: MockGrpcStateReader,
+    full_page_item_count: u32,
+    list_page: impl AsyncFn(&GrpcServerHandle, u32) -> Result<R, tonic::Status>,
+) -> (R, u32) {
+    let state_reader = Arc::new(state_reader);
+
+    let (measuring_server, _) = start_test_server(state_reader.clone(), |_| {}).await;
+    let full_page = list_page(&measuring_server, full_page_item_count)
+        .await
+        .unwrap();
+    assert_eq!(
+        full_page.items().len(),
+        usize::try_from(full_page_item_count).unwrap()
+    );
+    measuring_server.shutdown().await.unwrap();
+
+    let operator_max_message_size_bytes = u32::try_from(full_page.encoded_len() - 1).unwrap();
+    let (server, _) = start_test_server(state_reader, |config| {
+        config.max_message_size_bytes = operator_max_message_size_bytes;
+    })
+    .await;
+    let page = list_page(&server, full_page_item_count + 1)
+        .await
+        .unwrap_or_else(|status| panic!("the page must fit the operator value: {status:?}"));
+    server.shutdown().await.unwrap();
+    (page, operator_max_message_size_bytes)
+}
+
 /// The metrics a test server has, as the node gives them to the server.
 fn test_metrics() -> iota_grpc_server::GrpcServerMetrics {
     iota_grpc_server::GrpcServerMetrics::new(&prometheus_filtered::Registry::new())
@@ -995,26 +1249,43 @@ pub fn object_id_proto(id: ObjectId) -> ProtoObjectId {
     ProtoObjectId::default().with_object_id(id.into_bytes().to_vec())
 }
 
-/// Connect a state-service client to the test server.
-pub async fn connect_state_client(handle: &GrpcServerHandle) -> StateServiceClient<Channel> {
-    let channel = Channel::from_shared(format!("http://{}", handle.address()))
+/// Connect a channel to the test server.
+async fn connect_channel(handle: &GrpcServerHandle) -> Channel {
+    Channel::from_shared(format!("http://{}", handle.address()))
         .unwrap()
         .connect()
         .await
-        .unwrap();
-    StateServiceClient::new(channel)
+        .unwrap()
+}
+
+/// Connect a state-service client to the test server.
+pub async fn connect_state_client(handle: &GrpcServerHandle) -> StateServiceClient<Channel> {
+    StateServiceClient::new(connect_channel(handle).await)
+}
+
+/// Connect a state-service client that decodes messages of any size, so that
+/// only the server limits the size of a response.
+pub async fn connect_state_client_without_decoding_limit(
+    handle: &GrpcServerHandle,
+) -> StateServiceClient<Channel> {
+    connect_state_client(handle)
+        .await
+        .max_decoding_message_size(usize::MAX)
+}
+
+/// Connect a ledger-service client that decodes messages of any size, so that
+/// only the server limits the size of a response.
+pub async fn connect_ledger_client_without_decoding_limit(
+    handle: &GrpcServerHandle,
+) -> LedgerServiceClient<Channel> {
+    LedgerServiceClient::new(connect_channel(handle).await).max_decoding_message_size(usize::MAX)
 }
 
 /// Connect a move-package-service client to the test server.
 pub async fn connect_move_package_service_client(
     handle: &GrpcServerHandle,
 ) -> MovePackageServiceClient<Channel> {
-    let channel = Channel::from_shared(format!("http://{}", handle.address()))
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    MovePackageServiceClient::new(channel)
+    MovePackageServiceClient::new(connect_channel(handle).await)
 }
 
 // ---------------------------------------------------------------------------
