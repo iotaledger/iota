@@ -2752,7 +2752,7 @@ mod object_cost_tests {
     // without transactions clear the debt, and the next one schedules 110 per
     // worker again.
     #[rstest]
-    fn test_worker_debt_carries_over_with_chain_limits(#[values(1, 8)] workers: u16) {
+    fn test_worker_debt_carries_over_with_chain_limits(#[values(1, 8, 24)] workers: u16) {
         const LIMIT: ExecutionTime = 10;
         const OVERSHOOT: ExecutionTime = 100;
         let mut congestion_control_parameters = CongestionControlParameters::new_for_test(
