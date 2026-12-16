@@ -10,10 +10,15 @@
 # A process runs at most one simulation, because the simulator keeps per-test
 # state in process globals; so each run is its own process.
 #
-# The test binaries are not built here: build them first, e.g. with
-#   scripts/simtest/cargo-simtest simtest --no-run
-# Each test below is looked up by name, without its module path, in the newest
-# binary of every test target of iota-e2e-tests, and must be found exactly once.
+# Usage: check-determinism.sh [package arguments]
+#
+# The test binaries are those cargo-simtest builds for the given packages, e.g.
+# --package iota-e2e-tests, or for the whole workspace without arguments. Pass
+# the package arguments, and set the environment (e.g. USE_MOCK_CRYPTO or
+# CARGO_PROFILE_SIMULATOR_DEBUG), that the tests were built with: cargo then
+# finds the binaries up to date, and builds them again otherwise.
+# Each test below is looked up by name, without its module path, in every test
+# binary of iota-e2e-tests, and must be found exactly once.
 #
 # MSIM_TEST_SEED (default 1) selects the seed used for both runs of every test.
 
@@ -45,24 +50,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Prints the newest executable binary of the test target NAME. Cargo puts test
-# binaries in <build dir>/simulator/deps (the target dir unless a build dir is
-# set), or with the newer build directory layout in
-# <build dir>/simulator/build/<package>/<hash>/out.
-find_binary() {
-  local name="${1//-/_}" f
-  while IFS= read -r f; do
-    case "$f" in *.d) continue ;; esac
-    if [ -x "$f" ]; then
-      echo "$f"
-      return 0
-    fi
-  done < <(ls -t "$TARGET_DIR"/simulator/deps/"$name"-* \
-    "$BUILD_DIR"/simulator/deps/"$name"-* \
-    "$BUILD_DIR"/simulator/build/iota-e2e-tests/*/out/"$name"-* 2>/dev/null)
-  return 1
-}
-
 # Prints the test target, the binary and the full name of the only test named
 # NAME, separated by tabs, or fails if there is no such test or more than one.
 find_test() {
@@ -77,14 +64,9 @@ find_test() {
   fi
   if [ "$count" -eq 0 ]; then
     echo "FAIL: no test named '$name' in the test binaries of iota-e2e-tests."
-    if [ "${#missing_targets[@]}" -gt 0 ]; then
-      echo "These test targets have no binary: ${missing_targets[*]}"
-      echo "Build them first, e.g.: scripts/simtest/cargo-simtest simtest --no-run"
-    fi
     if [ "${#unlisted_targets[@]}" -gt 0 ]; then
       echo "These test binaries could not list their tests: ${unlisted_targets[*]}"
-    fi
-    if [ "${#missing_targets[@]}" -eq 0 ] && [ "${#unlisted_targets[@]}" -eq 0 ]; then
+    else
       echo "Check the test name in TESTS in $0."
     fi
   else
@@ -94,52 +76,53 @@ find_test() {
   return 1
 }
 
-# The test targets of iota-e2e-tests, after the target and build directories.
-if ! cargo metadata --no-deps --format-version 1 --manifest-path "$ROOT_DIR/Cargo.toml" \
-  >"$WORK_DIR/metadata.json"; then
-  echo "FAIL: cargo metadata failed"
+# The test binaries of iota-e2e-tests, as "<test target>\t<binary>" lines.
+# cargo-simtest runs from the workspace root, where cargo without package
+# arguments selects the whole workspace rather than the package in the current
+# directory. Cargo reports up-to-date binaries as well as those it builds.
+CARGO_MESSAGES="$WORK_DIR/cargo-messages.json"
+if ! (cd "$ROOT_DIR" && scripts/simtest/cargo-simtest simtest build --tests \
+  --message-format json "$@") >"$CARGO_MESSAGES"; then
+  echo "FAIL: cargo-simtest could not build the test binaries"
   exit 1
 fi
-if ! metadata=$(python3 -c '
-import json, sys
-metadata = json.load(open(sys.argv[1]))
-print(metadata["target_directory"])
-print(metadata.get("build_directory", metadata["target_directory"]))
-for package in metadata["packages"]:
-    if package["name"] == "iota-e2e-tests":
-        for target in package["targets"]:
-            if "test" in target["kind"]:
-                print(target["name"])
-' "$WORK_DIR/metadata.json"); then
-  echo "FAIL: could not read the test targets from the cargo metadata"
+if ! binaries_by_target=$(python3 -c '
+import json, os, sys
+manifest = os.path.realpath(sys.argv[2])
+for line in open(sys.argv[1]):
+    if not line.startswith("{"):
+        continue
+    message = json.loads(line)
+    if (
+        message.get("reason") == "compiler-artifact"
+        and os.path.realpath(message["manifest_path"]) == manifest
+        and "test" in message["target"]["kind"]
+        and message.get("executable")
+    ):
+        print(message["target"]["name"] + "\t" + message["executable"])
+' "$CARGO_MESSAGES" "$PACKAGE_DIR/Cargo.toml"); then
+  echo "FAIL: could not read the test binaries from the cargo messages"
   exit 1
 fi
-metadata_lines=()
-while IFS= read -r line; do
-  metadata_lines+=("$line")
-done <<<"$metadata"
-TARGET_DIR="${metadata_lines[0]}"
-BUILD_DIR="${metadata_lines[1]}"
+if [ -z "$binaries_by_target" ]; then
+  echo "FAIL: cargo-simtest built no test binary of iota-e2e-tests with the arguments: $*"
+  exit 1
+fi
 
 # Every test of every built test target, as
 # "<test target>\t<binary>\t<full test name>" lines.
 TESTS_LIST="$WORK_DIR/tests.list"
 : >"$TESTS_LIST"
-missing_targets=()
 unlisted_targets=()
-for target in "${metadata_lines[@]:2}"; do
-  if ! binary=$(find_binary "$target"); then
-    missing_targets+=("$target")
-    continue
-  fi
-  if ! listed=$("$binary" --list --format terse 2>/dev/null); then
+while IFS=$'\t' read -r target binary; do
+  if ! listed=$("$binary" --list --format terse 2>/dev/null </dev/null); then
     unlisted_targets+=("$target")
     continue
   fi
   while IFS= read -r line; do
     case "$line" in *": test") printf '%s\t%s\t%s\n' "$target" "$binary" "${line%: test}" ;; esac
   done <<<"$listed" >>"$TESTS_LIST"
-done
+done <<<"$binaries_by_target"
 
 # Reduces a run's output to the content that must match between two processes:
 # drops ANSI colors, log timestamps, test durations, temp dir paths (each run has

@@ -29,6 +29,9 @@ if [ -z "$NUM_CPUS" ]; then
   fi
 fi
 
+# The determinism check must find the test binaries built with these packages.
+PACKAGES=(--package iota-core --package iota-e2e-tests)
+
 # filter out some tests that give spurious failures.
 FINAL_TEST_FILTER="(not (test(~batch_verification_tests)))"
 
@@ -87,8 +90,7 @@ for SEED in $SEEDS; do
   scripts/simtest/cargo-simtest simtest \
     --color always \
     --test-threads "$NUM_CPUS" \
-    --package iota-core \
-    --package iota-e2e-tests \
+    "${PACKAGES[@]}" \
     --profile simtestnightly \
     -E "$FINAL_TEST_FILTER" 2>&1 | tee "$LOG_FILE-$SEED"
 done
@@ -102,7 +104,7 @@ date
 # Runs a few tests twice in separate processes and compares their output.
 echo "Using MSIM_TEST_SEED=${MSIM_TEST_SEED}, logging to $LOG_DIR/determinism-log"
 MSIM_TEST_SEED=${MSIM_TEST_SEED} \
-scripts/simtest/check-determinism.sh 2>&1 | tee "$LOG_DIR/determinism-log"
+scripts/simtest/check-determinism.sh "${PACKAGES[@]}" 2>&1 | tee "$LOG_DIR/determinism-log"
 
 echo ""
 echo "============================================="

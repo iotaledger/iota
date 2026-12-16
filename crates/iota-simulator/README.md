@@ -69,7 +69,7 @@ The simtest command calls `cargo nextest`, so you can add any valid `nextest` op
 
   The test name must match exactly one test in the binary.
 
-- To check determinism, run a test twice in two separate processes with the same seed and compare the output. `scripts/simtest/check-determinism.sh` does this for a few tests and runs in CI.
+- To check determinism, run a test twice in two separate processes with the same seed and compare the output. `scripts/simtest/check-determinism.sh` does this for a few tests and runs in CI. Pass it the package arguments the tests were built with, e.g. `--package iota-e2e-tests`, and run it with the same environment, e.g. `USE_MOCK_CRYPTO`, so that it uses those binaries instead of building them again.
 
 ## How to write simulation tests:
 
