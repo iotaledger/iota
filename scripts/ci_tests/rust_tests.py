@@ -536,7 +536,7 @@ class RustTestOrchestrator:
         create_db_cmd = f'''echo "SELECT 'CREATE DATABASE {db_name}' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '{db_name}')\\gexec" | psql -h localhost -U {user}'''
         self.print_and_run_command(create_db_cmd, postgres_env)
         
-        config_cmd = f"psql -h localhost -U {user} -c 'ALTER SYSTEM SET max_connections = 500;'"
+        config_cmd = f"psql -h localhost -U {user} -c 'ALTER SYSTEM SET max_connections = 1000;'"
         self.print_and_run_command(config_cmd, postgres_env)
     
     # run_cargo_nextest runs cargo-nextest with the given filter set, config path and manifest path
@@ -761,9 +761,9 @@ class RustTestOrchestrator:
         # Run tests based on type
         if test_type == self.TEST_TYPE_NEXTEST:
             # Iota-indexer's RPC tests, which depend on a shared runtime, are incompatible with nextest due to its process-per-test execution model.
-            # They share no database or port with the nextest tests, so they run in the background during the nextest run,
-            # which ends with tests that run alone and leave most of the runner idle. They start after the build,
-            # so they don't slow it down.
+            # They share no database or port with the nextest tests, so they run in the background during the nextest run.
+            # nextest doesn't count them, so a test that nextest runs alone can still run next to them. They start
+            # after the build, so they don't slow it down.
             rpc_tests = None
             if tests_pg_integration:
                 result = self.run_cargo_nextest(combined_set, no_run=True)
