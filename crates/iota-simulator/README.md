@@ -65,7 +65,7 @@ The simtest command calls `cargo nextest`, so you can add any valid `nextest` op
 
 - To run a test with many seeds, use `scripts/simtest/seed-search.py`, which runs each seed in its own process, e.g.:
 
-      $ scripts/simtest/seed-search.py --test simulator_tests --num-seeds 10 my_test
+      $ scripts/simtest/seed-search.py --test my_test_binary --num-seeds 10 my_test
 
   The test name must match exactly one test in the binary.
 
