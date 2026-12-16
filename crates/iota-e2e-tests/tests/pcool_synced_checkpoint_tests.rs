@@ -785,16 +785,22 @@ async fn hold_executors_until_locally_built_checkpoints_are_unexecuted(
             }
         });
     }
+    // A validator that gets randomness only from synced checkpoints builds each
+    // checkpoint after state sync stored its transactions, so none of them
+    // count. Its builder is never ahead of its synced checkpoints, so the holds
+    // start once every builder is ahead.
     timeout(Duration::from_secs(60), async {
-        while names
-            .iter()
-            .any(|name| progress(test_cluster, name).unwrap().highest_executed < 3)
-        {
+        while names.iter().any(|name| {
+            let progress = progress(test_cluster, name).unwrap();
+            progress.highest_executed < 3 || progress.last_built <= progress.highest_synced
+        }) {
             sleep(Duration::from_millis(200)).await;
         }
     })
     .await
-    .expect("the validators must execute their first checkpoints");
+    .expect(
+        "the validators must execute their first checkpoints and build ahead of their synced ones",
+    );
 
     // Checkpoints built before the hold may already be past it, with their
     // transactions not yet on disk, so only later ones count. All holds start
@@ -806,6 +812,11 @@ async fn hold_executors_until_locally_built_checkpoints_are_unexecuted(
         .map(|name| last_locally_built_checkpoint(test_cluster, name))
         .collect();
     holding.store(true, Ordering::SeqCst);
+    // A builder can still fall behind its synced checkpoints after the holds
+    // start, e.g. after missing randomness rounds: it then gets them only from
+    // synced checkpoints, the held validators soon stop signing new rounds, and
+    // it may never build the checkpoints this waits for. The timeout message
+    // then shows that validator with `last_built` not above `highest_synced`.
     timeout(Duration::from_secs(60), async {
         while names
             .iter()
