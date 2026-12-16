@@ -58,7 +58,9 @@ pub(crate) async fn collect_get_result_with_progress(
     on_bytes: &(dyn Fn(u64) + Send + Sync),
 ) -> Result<Bytes> {
     use futures::StreamExt;
-    let mut buf = Vec::with_capacity(result.meta.size as usize);
+    // The size in `result.meta` is declared by the remote store, so the buffer
+    // grows only with the bytes actually received.
+    let mut buf = Vec::new();
     let mut stream = result.into_stream();
     // Fails once no chunk has arrived for `TRANSFER_STALL_TIMEOUT`.
     while let Some(chunk) = with_stall_timeout("GET result stream", src, stream.next()).await? {
@@ -272,8 +274,9 @@ mod tests {
     }
 
     /// A transfer that goes quiet part way through fails rather than hanging.
-    /// Runs on a paused clock, so the stall timeout elapses without the test
-    /// waiting for it.
+    /// The declared size is far beyond what can be allocated, so this also
+    /// checks that the buffer is not sized from it. Runs on a paused clock, so
+    /// the stall timeout elapses without the test waiting for it.
     #[tokio::test(start_paused = true)]
     async fn test_collect_get_result_with_progress_fails_on_a_stalled_stream() {
         let src = Path::from("file1");
@@ -283,12 +286,12 @@ mod tests {
         .chain(futures::stream::pending())
         .boxed();
         let result = GetResult {
-            range: 0..11,
+            range: 0..u64::MAX,
             payload: GetResultPayload::Stream(payload),
             meta: ObjectMeta {
                 location: src.clone(),
                 last_modified: chrono::Utc::now(),
-                size: 11,
+                size: u64::MAX,
                 e_tag: None,
                 version: None,
             },
