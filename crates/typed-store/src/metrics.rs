@@ -1277,7 +1277,7 @@ mod tests {
         assert!(interval.sample());
     }
 
-    /// Clones share the counter and the periods, as they shared the task.
+    /// Clones share the counter and the periods.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn clones_sample_once_per_period() {
         let interval = SamplingInterval::new(Duration::from_secs(1), 0);
