@@ -14,10 +14,12 @@
 //! would count as a single request regardless of how many items it carries.
 //! Handlers report each item through the [`TallyHandle`] request extension: an
 //! item counts as one request for the spam policy, and a per-item client error
-//! additionally feeds the error policy. Unary batch handlers report their items
-//! eagerly once the response is built; streaming handlers tally each item as
-//! its response stream is consumed, calling [`TallyHandle::mark_accounted`] up
-//! front so the layer still skips its default per-request tally.
+//! additionally feeds the error policy. A handler tallies its items in one of
+//! two ways. It tallies them before it returns, which also makes the layer
+//! skip its default per-request tally. Or it tallies them after it returns, as
+//! its response stream is consumed: it then calls
+//! [`TallyHandle::mark_accounted`] up front, so the layer still skips that
+//! tally.
 //!
 //! [check]: iota_traffic_controller::TrafficController::check
 //! [tally]: iota_traffic_controller::TrafficController::tally
@@ -218,9 +220,39 @@ impl TallyHandle {
         }
     }
 
+    /// Start to account for one item of a batch response. The returned guard
+    /// tallies the item once, as [`Self::tally_item`] does: with the code
+    /// passed to [`ItemTallyGuard::tally`], or with `Code::Ok` when it is
+    /// dropped before, as when the request ends while the item runs.
+    pub(crate) fn start_item_tally(&self) -> ItemTallyGuard<'_> {
+        ItemTallyGuard(Some(self))
+    }
+
     fn tally(&self, code: Code) {
         self.0.tallied.store(true, Ordering::Relaxed);
         tally(&self.0.traffic_controller, self.0.client, code);
+    }
+}
+
+/// Tallies one item of a batch response once, see
+/// [`TallyHandle::start_item_tally`].
+#[must_use = "dropping the guard tallies the item at once"]
+pub(crate) struct ItemTallyGuard<'a>(Option<&'a TallyHandle>);
+
+impl ItemTallyGuard<'_> {
+    /// Tally the item with `code`.
+    pub(crate) fn tally(mut self, code: Code) {
+        if let Some(tally_handle) = self.0.take() {
+            tally_handle.tally_item(code);
+        }
+    }
+}
+
+impl Drop for ItemTallyGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(tally_handle) = self.0.take() {
+            tally_handle.tally_item(Code::Ok);
+        }
     }
 }
 

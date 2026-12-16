@@ -15,7 +15,7 @@ use iota_grpc_types::{
         command::{CommandOutputs, InputArgument, input_argument},
         transaction_execution_service::{
             ExecutionError, ViewFunctionCallItem, ViewFunctionCallOutputs, ViewFunctionCallResult,
-            ViewFunctionCallsRequest, ViewFunctionCallsResponse,
+            ViewFunctionCallsRequest, ViewFunctionCallsResponse, view_function_call_result,
         },
         types::TypeTag as ProtoTypeTag,
     },
@@ -29,7 +29,6 @@ use iota_sdk_types::{
     Address, GasPayment, Identifier, ObjectId, TransactionExpiration, TransactionV1, TypeTag,
 };
 use iota_types::{
-    error::IotaError,
     move_package::MovePackageExt,
     parse_iota_fq_name,
     transaction_executor::{TransactionExecutor, VmChecks},
@@ -41,6 +40,8 @@ use super::CommandOutputsReadSource;
 use crate::{
     error::RpcError,
     merge::Merge,
+    traffic_control::TallyHandle,
+    transaction_execution_service::run_simulation,
     types::GrpcReader,
     utils::{quote_filter_input, shorten_parse_error},
     validation::validate_read_mask,
@@ -58,12 +59,17 @@ use crate::{
 /// - `error` — the server rejected the call before running it (not a `#[view]` function, unknown
 ///   package/module/function, or an argument that could not be resolved).
 ///
+/// Each call is tallied on `tally_handle` as it ends, with its status code. A
+/// call that still runs when the request is cut short is tallied with
+/// `Code::Ok`.
+///
 /// The request's `read_mask` selects which fields of each result to populate,
 /// defaulting to [`VIEW_FUNCTION_CALLS_READ_MASK`].
 #[tracing::instrument(skip_all, fields(batch_size = request.view_function_calls.len()))]
 pub async fn view_function_calls(
     reader: &Arc<GrpcReader>,
     executor: &Arc<dyn TransactionExecutor>,
+    tally_handle: Option<&TallyHandle>,
     build_client: &NodeTransactionBuilderLedgerClient,
     config: &iota_config::node::GrpcApiConfig,
     request: ViewFunctionCallsRequest,
@@ -79,6 +85,7 @@ pub async fn view_function_calls(
 
     let mut call_results = Vec::with_capacity(request.view_function_calls.len());
     for item in &request.view_function_calls {
+        let item_tally = tally_handle.map(TallyHandle::start_item_tally);
         let result = match view_function_call(
             reader,
             executor,
@@ -92,6 +99,17 @@ pub async fn view_function_calls(
             Ok(r) => r,
             Err(error) => ViewFunctionCallResult::default().with_error(error.into_status_proto()),
         };
+        // Each item is invisible to the transport-level traffic control: tally
+        // each one as it ends, so that a batch is charged per item, its per-item
+        // errors feed the error policy, and the items that ran count also when
+        // the request is cut short. A request cut short drops `item_tally`,
+        // which tallies the running item.
+        if let Some(item_tally) = item_tally {
+            item_tally.tally(match &result.result {
+                Some(view_function_call_result::Result::Error(error)) => Code::from(error.code),
+                _ => Code::Ok,
+            });
+        }
         call_results.push(result);
     }
 
@@ -138,18 +156,7 @@ async fn view_function_call(
     };
 
     // Dev-inspect the transaction
-    let simulation = executor
-        .simulate_transaction(transaction.into(), VmChecks::Disabled)
-        .map_err(|e| {
-            RpcError::new(
-                if matches!(e, IotaError::UserInput { .. }) {
-                    Code::InvalidArgument
-                } else {
-                    Code::Internal
-                },
-                format!("transaction simulation failed: {e}"),
-            )
-        })?;
+    let simulation = run_simulation(executor, transaction.into(), VmChecks::Disabled).await?;
 
     // Build the response
     let mut response = ViewFunctionCallResult::default();
@@ -184,9 +191,7 @@ async fn view_function_call(
             }
             Err(execution_error) => build_execution_error(&outputs_mask, &execution_error)?,
         };
-        response.result = Some(super::view_function_call_result::Result::CallOutputs(
-            outputs,
-        ));
+        response.result = Some(view_function_call_result::Result::CallOutputs(outputs));
     }
 
     Ok(response)

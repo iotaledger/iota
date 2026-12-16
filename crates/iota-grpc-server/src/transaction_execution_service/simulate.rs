@@ -14,13 +14,12 @@ use iota_grpc_types::{
         transaction_execution_service::{
             ExecutionError, SimulateTransactionItem, SimulateTransactionResult,
             SimulateTransactionsRequest, SimulateTransactionsResponse, SimulatedTransaction,
-            simulate_transaction_item::TransactionCheckModes,
+            simulate_transaction_item::TransactionCheckModes, simulate_transaction_result,
         },
     },
 };
 use iota_types::{
     effects::TransactionEffectsAPI,
-    error::IotaError,
     transaction::TransactionAPI,
     transaction_executor::{
         SimulateTransactionResult as InternalSimulateResult, TransactionExecutor, VmChecks,
@@ -29,8 +28,12 @@ use iota_types::{
 
 use super::TransactionReadSource;
 use crate::{
-    error::RpcError, merge::Merge, transaction_execution_service::CommandResultsReadSource,
-    types::GrpcReader, validation::validate_read_mask,
+    error::RpcError,
+    merge::Merge,
+    traffic_control::TallyHandle,
+    transaction_execution_service::{CommandResultsReadSource, run_simulation},
+    types::GrpcReader,
+    validation::validate_read_mask,
 };
 
 /// Simulate a batch of transactions.
@@ -39,6 +42,10 @@ use crate::{
 /// it does not see the effects of other transactions in the batch. Failure of
 /// one does not abort the rest. Results are returned in the same order as the
 /// input.
+///
+/// Each item is tallied on `tally_handle` as it ends, with its status code. An
+/// item that still runs when the request is cut short is tallied with
+/// `Code::Ok`.
 ///
 /// ## Available Read Mask Fields
 ///
@@ -130,6 +137,7 @@ use crate::{
 pub async fn simulate_transactions(
     reader: &Arc<GrpcReader>,
     executor: &Arc<dyn TransactionExecutor>,
+    tally_handle: Option<&TallyHandle>,
     config: &iota_config::node::GrpcApiConfig,
     request: SimulateTransactionsRequest,
 ) -> Result<SimulateTransactionsResponse, RpcError> {
@@ -145,6 +153,7 @@ pub async fn simulate_transactions(
     // Simulate each transaction sequentially, collecting per-item results
     let mut transaction_results = Vec::with_capacity(request.transactions.len());
     for item in &request.transactions {
+        let item_tally = tally_handle.map(TallyHandle::start_item_tally);
         let result =
             match simulate_single_transaction(reader, executor, config, item, &read_mask).await {
                 Ok(tx) => SimulateTransactionResult::default().with_simulated_transaction(tx),
@@ -152,6 +161,19 @@ pub async fn simulate_transactions(
                     SimulateTransactionResult::default().with_error(error.into_status_proto())
                 }
             };
+        // Each item is invisible to the transport-level traffic control: tally
+        // each one as it ends, so that a batch is charged per item, its per-item
+        // errors feed the error policy, and the items that ran count also when
+        // the request is cut short. A request cut short drops `item_tally`,
+        // which tallies the running item.
+        if let Some(item_tally) = item_tally {
+            item_tally.tally(match &result.result {
+                Some(simulate_transaction_result::Result::Error(error)) => {
+                    tonic::Code::from(error.code)
+                }
+                _ => tonic::Code::Ok,
+            });
+        }
         transaction_results.push(result);
     }
 
@@ -199,18 +221,7 @@ async fn simulate_single_transaction(
         mock_gas_id,
         suggested_gas_price,
         gas_data,
-    } = executor
-        .simulate_transaction(transaction_data.clone(), vm_checks)
-        .map_err(|e| {
-            RpcError::new(
-                if matches!(e, IotaError::UserInput { .. }) {
-                    tonic::Code::InvalidArgument
-                } else {
-                    tonic::Code::Internal
-                },
-                format!("transaction simulation failed: {e}"),
-            )
-        })?;
+    } = run_simulation(executor, transaction_data.clone(), vm_checks).await?;
 
     // Build the response
     let mut response = SimulatedTransaction::default();
