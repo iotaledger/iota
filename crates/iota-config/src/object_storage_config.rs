@@ -60,6 +60,9 @@ pub struct ObjectStoreConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[arg(long)]
     pub aws_region: Option<String>,
+    /// Not supported: building an S3 store fails when this is set. Remove it,
+    /// and set `--aws-access-key-id` and `--aws-secret-access-key` or rely on
+    /// the instance's IAM role.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[arg(long)]
     pub aws_profile: Option<String>,
@@ -137,6 +140,13 @@ impl ObjectStoreConfig {
     }
     fn new_s3(&self) -> Result<Arc<DynObjectStore>, anyhow::Error> {
         use object_store::limit::LimitStore;
+
+        if let Some(profile) = &self.aws_profile {
+            bail!(
+                "aws-profile `{profile}` is not supported: remove it, and set aws-access-key-id \
+                 and aws-secret-access-key or rely on the instance's IAM role"
+            );
+        }
 
         info!(bucket=?self.bucket, object_store_type="S3", "Object Store");
 
@@ -277,7 +287,12 @@ mod tests {
 
     #[test]
     fn make_s3() {
-        config(ObjectStoreType::S3).make().unwrap();
+        let mut config = config(ObjectStoreType::S3);
+        config.make().unwrap();
+
+        config.aws_profile = Some("profile".to_string());
+        let err = config.make().unwrap_err();
+        assert!(err.to_string().contains("aws-profile"), "{err}");
     }
 
     #[test]
