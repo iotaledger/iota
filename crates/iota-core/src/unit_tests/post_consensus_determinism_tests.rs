@@ -2151,6 +2151,7 @@ enum VerdictClass {
     ClaimPending,
     PlainSignature,
     PlainSignaturePending,
+    TooManyFailedClaims,
 }
 
 /// The oracle's result as a class; `None` for a duplicate, which never
@@ -2168,6 +2169,9 @@ fn oracle_class(verdict: Verdict) -> Option<VerdictClass> {
         Verdict::Dropped(oracle::DropClass::PlainSignature) => Some(VerdictClass::PlainSignature),
         Verdict::Dropped(oracle::DropClass::PlainSignaturePending) => {
             Some(VerdictClass::PlainSignaturePending)
+        }
+        Verdict::Dropped(oracle::DropClass::TooManyFailedClaims) => {
+            Some(VerdictClass::TooManyFailedClaims)
         }
     }
 }
@@ -2198,6 +2202,9 @@ fn real_class(verdict: &SavedPostConsensusDecision) -> VerdictClass {
         IotaError::UserInput {
             error: UserInputError::PlainSignatureForExplicitAccount { .. },
         } => VerdictClass::PlainSignature,
+        IotaError::UserInput {
+            error: UserInputError::TooManyFailedAccountClaims { .. },
+        } => VerdictClass::TooManyFailedClaims,
         _ => VerdictClass::InvisibleInput,
     }
 }
@@ -2247,6 +2254,15 @@ fn plain_signature_pending(
     )
 }
 
+/// A claim of `address` dropped because `limit` claims of the address failed,
+/// the most an address can have in the epoch.
+fn too_many_failed_claims(address: Address, limit: u64) -> SavedPostConsensusDecision {
+    SavedPostConsensusDecision::dropped(
+        PostConsensusDecision::Dropped,
+        &UserInputError::TooManyFailedAccountClaims { address, limit }.into(),
+    )
+}
+
 /// Where the validator's lookup of an address's claim locks ends, as
 /// `claim_lock_lookup` reports it.
 enum ClaimLocks {
@@ -2257,6 +2273,9 @@ enum ClaimLocks {
     Pending { holder: TransactionDigest },
     /// The holder keeps the address claimed until the epoch ends.
     Held,
+    /// `limit` claims of the address failed, the most it can have in the
+    /// epoch: it is not claimed, and no claim of it is kept.
+    TooManyFailedClaims { limit: u64 },
 }
 
 /// The reader's answer for one input, reduced to what the oracle models.
@@ -3174,6 +3193,14 @@ impl<'a> Validator<'a> {
                                     short_address(&address)
                                 ));
                             }
+                            ClaimLocks::TooManyFailedClaims { limit } => {
+                                return self.fail(format!(
+                                    "executed claim {} was kept after {limit} failed claims of \
+                                     {}",
+                                    candidate.digest,
+                                    short_address(&address)
+                                ));
+                            }
                         }
                     }
                     SavedPostConsensusDecision::kept()
@@ -3342,8 +3369,8 @@ impl<'a> Validator<'a> {
                 return Ok(ClaimLocks::Held);
             }
             failed_claims += 1;
-            if max_failed_claims.is_some_and(|max| failed_claims >= max) {
-                return Ok(ClaimLocks::Held);
+            if let Some(limit) = max_failed_claims.filter(|limit| failed_claims >= *limit) {
+                return Ok(ClaimLocks::TooManyFailedClaims { limit });
             }
             reference = claim_lock_reference_after(address, &holder);
         }
@@ -3366,11 +3393,14 @@ impl<'a> Validator<'a> {
                 ClaimLocks::Pending { holder } => {
                     return Ok(Err(claim_pending(address, holder)));
                 }
+                ClaimLocks::TooManyFailedClaims { limit } => {
+                    return Ok(Err(too_many_failed_claims(address, limit)));
+                }
             }
         }
         for address in &candidate.plain_signers {
             match self.claim_locks(commit, *address, candidate, commit_locks)? {
-                ClaimLocks::Free { .. } => {}
+                ClaimLocks::Free { .. } | ClaimLocks::TooManyFailedClaims { .. } => {}
                 ClaimLocks::Held => return Ok(Err(plain_signature(*address))),
                 ClaimLocks::Pending { holder } => {
                     return Ok(Err(plain_signature_pending(*address, holder)));
@@ -4805,8 +4835,9 @@ async fn flushed_claim_locks_are_found_after_failed_claims() {
 /// 3, whose horizon holds `X1`, claim `X3` is kept on the lock after `X1`,
 /// and fails too. At commit 4, whose horizon is below `X3`, a claim and a
 /// plain-signed transfer are dropped as pending. At commit 5, whose horizon
-/// holds `X3`, the second failed claim of `A`, a claim and a plain-signed
-/// transfer find `A` claimed, and no claim takes the lock after `X3`.
+/// holds `X3`, the second failed claim of `A`, a claim is dropped for too many
+/// failed claims and takes no lock after `X3`, and a plain-signed transfer is
+/// kept: `A` is not claimed.
 fn failed_claim_limit_history() -> History {
     let epoch_start = epoch_start_with_owned(8);
     let address = claim_address(0);
@@ -4863,10 +4894,22 @@ fn failed_claim_limit_history() -> History {
             vec![Verdict::Kept],
             pending,
             vec![
-                dropped(oracle::DropClass::AlreadyExplicit),
-                dropped(oracle::DropClass::PlainSignature),
+                dropped(oracle::DropClass::TooManyFailedClaims),
+                Verdict::Kept,
             ],
         ]
+    );
+    assert_eq!(
+        history
+            .oracle
+            .outcome(5)
+            .locks
+            .get(&claim_lock_reference_after(
+                address,
+                &transaction_digest(3, 0)
+            )),
+        None,
+        "no claim takes the lock after the second failed one"
     );
     assert_eq!(
         history
@@ -4885,8 +4928,9 @@ fn failed_claim_limit_history() -> History {
 
 /// The five commits execute and their checkpoints commit before any of them
 /// flushes. After a crash, the replay finds both kept claims executed, takes
-/// each claim's lock again and repeats every later result: the second failed
-/// claim keeps the address.
+/// each claim's lock again and repeats every later result: after the second
+/// failed claim, no claim of the address is kept and its plain signature is
+/// accepted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replayed_claims_stop_at_the_most_failed_claims() {
     let mut steps = validates(5);

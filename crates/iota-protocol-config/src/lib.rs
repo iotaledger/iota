@@ -1892,11 +1892,10 @@ pub struct ProtocolConfig {
     /// `Some` activates execution-worker congestion control, under which
     /// owned-object-only transactions are also scheduled, deferred and shed
     /// by the congestion tracker; `None` disables it. Must be positive when
-    /// set. Requires `enable_pcool_flow`. A version that sets it where
-    /// `ClaimAccount` is accepted must first make sure that a cancelled claim
-    /// cannot leave its address locked until the epoch ends: either the limit
-    /// never cancels a claim, or the address of a cancelled claim can be
-    /// claimed again in the same epoch.
+    /// set. Requires `enable_pcool_flow`. Where it is set and `ClaimAccount`
+    /// is accepted, the address of a cancelled claim can be claimed again in
+    /// the same epoch, so such a version must also set
+    /// `claim_account_max_failed_claims_per_address`.
     max_concurrent_execution_workers: Option<u16>,
 
     /// How many consensus commits back post-consensus validation reads object
@@ -2059,7 +2058,9 @@ pub struct ProtocolConfig {
     bcs_per_input_abstract_unit_cost: Option<u64>,
 
     /// The most failed claims of an address in an epoch, where an address can
-    /// be claimed again after a failed claim.
+    /// be claimed again after a failed claim. An address with that many is
+    /// not claimed, and no further claim of it is accepted until the epoch
+    /// ends.
     claim_account_max_failed_claims_per_address: Option<u64>,
 }
 

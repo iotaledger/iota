@@ -581,6 +581,35 @@ mod tests {
         assert_eq!(missing.is_retryable(), (true, true));
     }
 
+    /// A pending claim may still fail and leave its address claimable, so
+    /// both drivers retry a transaction refused or dropped for one. A claim
+    /// of an address with too many failed claims is dropped for good.
+    #[test]
+    fn pending_claim_is_retried() {
+        use iota_sdk_types::{Address, TransactionDigest};
+        use iota_types::error::UserInputError;
+
+        let address = Address::random();
+        let pending = IotaError::from(UserInputError::AccountClaimPending {
+            address,
+            pending_transaction: TransactionDigest::random(),
+        });
+        let too_many =
+            IotaError::from(UserInputError::TooManyFailedAccountClaims { address, limit: 2 });
+
+        assert_eq!(pending.categorize(), ErrorCategory::Aborted);
+        assert!(
+            TransactionRequestError::RejectedAtValidator(pending.clone()).is_submission_retriable()
+        );
+        assert_eq!(pending.is_retryable(), (true, true));
+        assert_eq!(too_many.categorize(), ErrorCategory::InvalidTransaction);
+        assert!(
+            !TransactionRequestError::RejectedAtValidator(too_many.clone())
+                .is_submission_retriable()
+        );
+        assert_eq!(too_many.is_retryable(), (false, true));
+    }
+
     /// Authenticator failures are invalid transactions, so neither driver
     /// retries them.
     #[test]

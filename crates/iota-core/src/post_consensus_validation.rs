@@ -48,10 +48,12 @@
 //!    lock held by the same transaction, which is exempt. Cheap; performed before expensive checks.
 //!    A `ClaimAccount` also looks up the lock on the address it claims (see `claim_lock_lookup`); a
 //!    lock held by another claim drops it with `AccountAlreadyExplicit`, or with
-//!    `AccountClaimPending` while that claim's outcome is not known at the horizon. Every address
-//!    that signs with a plain signature is looked up the same way; a held lock drops the copy with
-//!    `PlainSignatureForExplicitAccount`, or with `AccountClaimPending` while the claim's outcome
-//!    is not known at the horizon.
+//!    `AccountClaimPending` while that claim's outcome is not known at the horizon. An address with
+//!    as many failed claims in the epoch as it can have drops it with `TooManyFailedAccountClaims`.
+//!    Every address that signs with a plain signature is looked up the same way; a held lock drops
+//!    the copy with `PlainSignatureForExplicitAccount`, or with `AccountClaimPending` while the
+//!    claim's outcome is not known at the horizon. An address with that many failed claims is not
+//!    claimed, so its plain signature is accepted.
 //! 7. Transaction dependency (transactions with a dependency input only): decided from consensus
 //!    state, see `dependency_verdict` — drop with error when the dependency failed or is not
 //!    sequenced yet. A dependency whose outcome is not known yet keeps the transaction: it is
@@ -507,6 +509,13 @@ pub async fn validate_and_resolve_conflicts(
                              address locked by a different claim {holder:?}"
                         )
                     }
+                    ClaimLockLookup::TooManyFailedClaims { limit } => {
+                        fatal!(
+                            "already-executed ClaimAccount {digest:?} of {address} was kept \
+                             after {limit} failed claims of its address, the most an address \
+                             can have in an epoch"
+                        )
+                    }
                 },
                 None => None,
             };
@@ -650,10 +659,11 @@ pub async fn validate_and_resolve_conflicts(
             continue;
         }
         // A claim of an address that another claim, kept earlier in this
-        // epoch, holds the lock on. It follows from the transaction data
-        // alone, so the drop holds for every copy. While the holder's outcome
-        // is not known at the horizon, the drop is not final: the holder may
-        // still fail and leave the address claimable.
+        // epoch, holds the lock on, or that has as many failed claims in this
+        // epoch as it can have. It follows from the transaction data alone,
+        // so the drop holds for every copy. While the holder's outcome is not
+        // known at the horizon, the drop is not final: the holder may still
+        // fail and leave the address claimable.
         let mut claim_lock = None;
         if let Some(address) = claimed_address {
             // The error of a drop, and whether the drop is not final.
@@ -678,6 +688,10 @@ pub async fn validate_and_resolve_conflicts(
                         pending_transaction: holder,
                     },
                     true,
+                )),
+                ClaimLockLookup::TooManyFailedClaims { limit } => Some((
+                    UserInputError::TooManyFailedAccountClaims { address, limit },
+                    false,
                 )),
             };
             if let Some((error, not_final)) = dropped {
@@ -712,7 +726,8 @@ pub async fn validate_and_resolve_conflicts(
                     epoch_store,
                     authority_state,
                 )? {
-                    ClaimLockLookup::Free { .. } => {}
+                    // An address whose claims all failed is not claimed.
+                    ClaimLockLookup::Free { .. } | ClaimLockLookup::TooManyFailedClaims { .. } => {}
                     ClaimLockLookup::Held { .. } => {
                         dropped = Some((
                             UserInputError::PlainSignatureForExplicitAccount { address },
@@ -1677,8 +1692,14 @@ enum ClaimLockLookup {
     /// is a root of a commit later than the horizon.
     Pending { holder: TransactionDigest },
     /// The claim `holder` holds the lock until the epoch ends: it succeeded,
-    /// or it failed and its address cannot be claimed again in the epoch.
+    /// or the address of a failed claim cannot be claimed again in the epoch
+    /// (the protocol config's `allow_claim_account_after_failed_claim` does
+    /// not hold).
     Held { holder: TransactionDigest },
+    /// `limit` claims of the address failed in this epoch, the protocol
+    /// config's `claim_account_max_failed_claims_per_address`: the address is
+    /// not claimed, and no claim of it is kept until the epoch ends.
+    TooManyFailedClaims { limit: u64 },
 }
 
 /// Finds the lock the kept claims of `address` in this epoch leave on it at
@@ -1691,10 +1712,11 @@ enum ClaimLockLookup {
 /// commit, a cancellation at sequencing included, to
 /// [`claim_lock_reference_after`] that holder, once for each failed claim of
 /// the address in the epoch. Once the address has
-/// `claim_account_max_failed_claims_per_address` failed claims, the last of
-/// them keeps the lock until the epoch ends, so the lookup takes at most that
-/// many steps. Elsewhere the first holder keeps the lock until the epoch
-/// ends, whatever its outcome.
+/// `claim_account_max_failed_claims_per_address` failed claims, the lookup
+/// ends without a lock, so it takes at most that many steps: the address is
+/// not claimed, and no claim of it is kept until the epoch ends. Elsewhere
+/// the first holder keeps the lock until the epoch ends, whatever its
+/// outcome.
 ///
 /// A lock held by `validated`, the transaction being validated, counts as
 /// free: it is the lock that transaction took at the commit that kept it.
@@ -1731,8 +1753,8 @@ fn claim_lock_lookup(
             RootOutcome::Succeeded => return Ok(ClaimLockLookup::Held { holder }),
             RootOutcome::Failed => {
                 failed_claims += 1;
-                if max_failed_claims.is_some_and(|max| failed_claims >= max) {
-                    return Ok(ClaimLockLookup::Held { holder });
+                if let Some(limit) = max_failed_claims.filter(|limit| failed_claims >= *limit) {
+                    return Ok(ClaimLockLookup::TooManyFailedClaims { limit });
                 }
                 reference = claim_lock_reference_after(address, &holder);
             }

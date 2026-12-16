@@ -2021,7 +2021,9 @@ async fn claim_whose_key_does_not_derive_the_sender_from_a_faulty_validator_is_d
 /// With an execution worker limit, congestion control cancels all but one of
 /// the claims that reach one commit. The address of a cancelled claim is
 /// claimed again in the same epoch, also on a validator restarted in between,
-/// and every node executes the second claim.
+/// and every node executes the second claim. The second claim first reaches
+/// commits where the cancelled claim's outcome is not at the horizon yet:
+/// there it is dropped, not for good, and the client submits it again.
 #[cfg(msim)]
 #[sim_test]
 async fn address_of_a_cancelled_claim_is_claimed_again_after_a_validator_restart() {
@@ -2032,6 +2034,11 @@ async fn address_of_a_cancelled_claim_is_claimed_again_after_a_validator_restart
     use iota_protocol_config::{PerObjectCongestionControlMode, ProtocolConfig};
     use iota_sdk_types::{ExecutionError, ExecutionStatus, ObjectId};
     use iota_types::{effects::TransactionEffectsAPI, messages_grpc::TxStatusUpdate};
+
+    // Far more commits than pass between the cancelled claim and the second
+    // claim's first submission, so the second claim is first dropped behind
+    // the cancelled claim, whose outcome is not at the horizon yet.
+    const HORIZON_DISTANCE: u64 = 50;
 
     telemetry_subscribers::init_for_testing();
     // One execution worker, one transaction per commit and no deferral
@@ -2045,6 +2052,7 @@ async fn address_of_a_cancelled_claim_is_claimed_again_after_a_validator_restart
         config.set_max_concurrent_execution_workers_for_testing(1);
         config.set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
         config.set_max_deferral_rounds_for_congestion_control_for_testing(0);
+        config.set_pcool_deterministic_validation_horizon_distance_for_testing(HORIZON_DISTANCE);
         config
     });
     let test_cluster = TestClusterBuilder::new().build().await;
@@ -2137,28 +2145,14 @@ async fn address_of_a_cancelled_claim_is_claimed_again_after_a_validator_restart
         second_gas,
         rgp,
     ));
-    // Dropped, not for good, until the commit of the cancelled claim is at
-    // the horizon.
-    let mut last_error = None;
-    let mut response = None;
-    for _ in 0..30 {
-        match test_cluster
-            .wallet
-            .execute_transaction_may_fail(second.clone())
-            .await
-        {
-            Ok(executed) => {
-                response = Some(executed);
-                break;
-            }
-            Err(error) => {
-                last_error = Some(error);
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
-    }
-    let response =
-        response.unwrap_or_else(|| panic!("the address must be claimed again: {last_error:?}"));
+    // One call: until the commit of the cancelled claim is at the horizon,
+    // the claim is dropped with `AccountClaimPending`, which the client
+    // retries.
+    let response = test_cluster
+        .wallet
+        .execute_transaction_may_fail(second.clone())
+        .await
+        .expect("the address must be claimed again");
     let effects = response.effects.expect("response must include effects");
     assert!(effects.status().is_ok(), "{:?}", effects.status());
     assert!(

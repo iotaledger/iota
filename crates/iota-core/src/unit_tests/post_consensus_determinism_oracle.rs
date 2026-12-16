@@ -43,7 +43,8 @@
 //!      claimed as above. A holder that executed there and failed, a cancelled claim included,
 //!      moves the lookup on to the account's id at version 0 with that holder's digest. With
 //!      `max_failed_claims`, the failed holder that brings the address to that many failed claims
-//!      keeps the address claimed as above instead;
+//!      ends the lookup instead: a claim is dropped for too many failed claims, and the address is
+//!      not claimed, so a plain signer drops nothing;
 //! 6. a claim of an address whose authenticator function field is live in `S_{C-K}` is dropped as
 //!    already explicit, and a candidate with a plain signer whose field is live there is dropped
 //!    for the plain signature;
@@ -228,6 +229,8 @@ pub enum DropClass {
     /// A plain signature for an address whose claim has no outcome at the
     /// horizon yet (item 5).
     PlainSignaturePending,
+    /// A claim of an address with `max_failed_claims` failed claims (item 5).
+    TooManyFailedClaims,
 }
 
 /// Where the lookup of an address's claim locks ends at a commit (item 5 of
@@ -241,6 +244,9 @@ pub enum ClaimLookup {
     Pending,
     /// The holder keeps the address claimed until the epoch ends.
     Held,
+    /// The address has `max_failed_claims` failed claims: it is not claimed,
+    /// and no claim of it is kept until the epoch ends.
+    TooManyFailedClaims,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -429,7 +435,7 @@ impl Oracle {
                         .max_failed_claims
                         .is_some_and(|max| failed_claims >= max)
                     {
-                        return ClaimLookup::Held;
+                        return ClaimLookup::TooManyFailedClaims;
                     }
                     reference = claim_lock_after(address, holder);
                 }
@@ -516,10 +522,13 @@ impl Oracle {
             Some(ClaimLookup::Free { .. }) | None => {}
             Some(ClaimLookup::Held) => return Verdict::Dropped(DropClass::AlreadyExplicit),
             Some(ClaimLookup::Pending) => return Verdict::Dropped(DropClass::ClaimPending),
+            Some(ClaimLookup::TooManyFailedClaims) => {
+                return Verdict::Dropped(DropClass::TooManyFailedClaims);
+            }
         }
         for address in candidate.plain_signers.iter().copied() {
             match lookup(address) {
-                ClaimLookup::Free { .. } => {}
+                ClaimLookup::Free { .. } | ClaimLookup::TooManyFailedClaims => {}
                 ClaimLookup::Held => return Verdict::Dropped(DropClass::PlainSignature),
                 ClaimLookup::Pending => {
                     return Verdict::Dropped(DropClass::PlainSignaturePending);

@@ -14817,6 +14817,12 @@ fn claim_pending(address: Address, holder: &VerifiedTransaction) -> IotaError {
     .into()
 }
 
+/// The error a claim of `address` is dropped with once `limit` claims of the
+/// address failed, the most an address can have in an epoch.
+fn too_many_failed_claims(address: Address, limit: u64) -> IotaError {
+    UserInputError::TooManyFailedAccountClaims { address, limit }.into()
+}
+
 /// Under the execution worker limit, the address of a claim that congestion
 /// control cancelled can be claimed again in the same epoch.
 ///
@@ -14991,12 +14997,12 @@ async fn cancel_second_claim(c: &CancelledClaim) -> VerifiedTransaction {
     second
 }
 
-/// Where an address can have at most two failed claims in an epoch, the
-/// second cancelled claim of an address keeps the lock on it until the epoch
-/// ends. While that claim has no outcome at the horizon, a third claim and a
-/// plain signature of the address are dropped, not for good. Once it is at
-/// the horizon, they are dropped for good and no claim takes the lock after
-/// it.
+/// Where an address can have at most two failed claims in an epoch, no claim
+/// of an address is kept after its second cancelled claim until the epoch
+/// ends, and the address is not claimed. While that claim has no outcome at
+/// the horizon, a third claim and a plain signature of the address are
+/// dropped, not for good. Once it is at the horizon, the third claim is
+/// dropped for good and takes no lock, and the plain signature is accepted.
 #[tokio::test]
 async fn address_cannot_be_claimed_again_after_the_most_failed_claims() {
     let c = cancel_one_of_two_claims_under(
@@ -15033,13 +15039,10 @@ async fn address_cannot_be_claimed_again_after_the_most_failed_claims() {
     // The horizon of commit `2 * k + 1` is commit `k + 1`, where the second
     // claim was cancelled.
     let result = s.validate_at(2 * k + 1, &candidates).await;
-    assert!(result.kept.is_empty(), "{:?}", result.kept);
+    assert_eq!(result.kept, vec![*transfer.digest()]);
     assert_eq!(
         result.dropped,
-        vec![
-            (*third.digest(), already_explicit(c.address)),
-            (*transfer.digest(), plain_signature_for(c.address)),
-        ]
+        vec![(*third.digest(), too_many_failed_claims(c.address, 2))]
     );
     assert_eq!(
         s.saved_decision(2 * k + 1, third.digest()),
@@ -15047,7 +15050,7 @@ async fn address_cannot_be_claimed_again_after_the_most_failed_claims() {
     );
     assert_eq!(
         s.saved_decision(2 * k + 1, transfer.digest()),
-        Some(PostConsensusDecision::DroppedCopy)
+        Some(PostConsensusDecision::Kept)
     );
     assert_eq!(
         s.epoch_store.get_quarantined_owned_object_lock(
@@ -15057,12 +15060,13 @@ async fn address_cannot_be_claimed_again_after_the_most_failed_claims() {
     );
 }
 
-/// Where an address can have at most one failed claim in an epoch, a
-/// cancelled claim keeps the lock on its address until the epoch ends: once
-/// it is at the horizon, a second claim and a plain signature of the address
-/// are dropped for good.
+/// Where an address can have at most one failed claim in an epoch, the
+/// address of a cancelled claim is not claimed and cannot be claimed again
+/// until the epoch ends: once the cancelled claim is at the horizon, a second
+/// claim is dropped for good and a plain signature of the address is
+/// accepted.
 #[tokio::test]
-async fn cancelled_claim_keeps_its_address_where_one_claim_can_fail() {
+async fn address_of_a_cancelled_claim_is_not_claimed_again_where_one_claim_can_fail() {
     let c = cancel_one_of_two_claims_under(
         one_execution_worker_without_deferral_and_max_failed_claims(Some(1)),
         3,
@@ -15078,13 +15082,10 @@ async fn cancelled_claim_keeps_its_address_where_one_claim_can_fail() {
     let result = s
         .validate_at(k + 1, &[second.clone(), transfer.clone()])
         .await;
-    assert!(result.kept.is_empty(), "{:?}", result.kept);
+    assert_eq!(result.kept, vec![*transfer.digest()]);
     assert_eq!(
         result.dropped,
-        vec![
-            (*second.digest(), already_explicit(c.address)),
-            (*transfer.digest(), plain_signature_for(c.address)),
-        ]
+        vec![(*second.digest(), too_many_failed_claims(c.address, 1))]
     );
     assert_eq!(
         s.saved_decision(k + 1, second.digest()),
@@ -15092,7 +15093,13 @@ async fn cancelled_claim_keeps_its_address_where_one_claim_can_fail() {
     );
     assert_eq!(
         s.saved_decision(k + 1, transfer.digest()),
-        Some(PostConsensusDecision::DroppedCopy)
+        Some(PostConsensusDecision::Kept)
+    );
+    assert_eq!(
+        s.epoch_store.get_quarantined_owned_object_lock(
+            &post_consensus_validation::claim_lock_reference_after(c.address, c.cancelled.digest())
+        ),
+        None
     );
 }
 
