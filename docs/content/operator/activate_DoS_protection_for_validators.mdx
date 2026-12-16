@@ -119,7 +119,7 @@ The node compares rules in their canonical form, so `10.0.0.1`, `10.0.0.1/32` an
 
 A rule that several earlier rules hold only together, such as a `/24` after its two `/25` halves, is not an error.
 
-An unknown key directly under `access-rules` makes the node refuse to start, because a misspelled `rules` would drop every rule. A key that `policy-config` does not know elsewhere has no effect.
+An unknown key inside `access-rules` loads and has no effect, as in the rest of `policy-config`. Check the spelling: a misspelled `rules` leaves the node with no rules.
 
 A deny rule refuses the request in the node only. The spam and error policies then no longer count the client, so the node logs no `client_blocked` line for it, and a host firewall that acts on these lines no longer bans it. To keep an attacking network out at the host, add the network to the host firewall.
 

@@ -269,7 +269,7 @@ pub enum DefaultAction {
 ///   default: limit
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(rename_all = "kebab-case")]
 pub struct AccessRules {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<AccessRule>,
@@ -461,16 +461,21 @@ mod tests {
         assert!(config.access_rules.is_default());
     }
 
-    /// Unlike any other key of `policy-config`, an unknown key of
-    /// `access-rules` stops the node: a misspelled `rules` would drop every rule.
+    /// An unknown key of `access-rules` loads and changes nothing, as in the
+    /// rest of the node config.
     #[test]
-    fn an_unknown_access_rules_key_fails_to_load() {
-        let error = serde_json::from_str::<super::PolicyConfig>(
+    fn an_unknown_access_rules_key_loads_and_changes_nothing() {
+        let config = serde_json::from_str::<super::PolicyConfig>(
             r#"{"access-rules": {"default-action": "deny"}}"#,
         )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("unknown field `default-action`"), "{error}");
+        .unwrap();
+        assert_eq!(config.access_rules, super::AccessRules::default());
+        // The keys that a valid entry holds are still read next to it.
+        let config = serde_json::from_str::<super::PolicyConfig>(
+            r#"{"access-rules": {"default-action": "deny", "default": "deny"}}"#,
+        )
+        .unwrap();
+        assert_eq!(config.access_rules.default, super::DefaultAction::Deny);
     }
 
     fn rule(action: super::AccessRuleAction, network: &str) -> super::AccessRule {
@@ -543,16 +548,15 @@ mod tests {
         }
     }
 
-    /// The keys `allow` and `deny` of `access-rules` are keys that the node does not know.
+    /// The keys `allow` and `deny` of `access-rules` load and add no rule.
     #[test]
-    fn the_two_lists_of_an_earlier_form_fail_to_load() {
+    fn the_two_lists_of_an_earlier_form_load_and_add_no_rule() {
         for key in ["allow", "deny"] {
-            let error = serde_json::from_str::<super::PolicyConfig>(&format!(
+            let config = serde_json::from_str::<super::PolicyConfig>(&format!(
                 r#"{{"access-rules": {{"{key}": ["198.51.100.0/24"]}}}}"#
             ))
-            .unwrap_err()
-            .to_string();
-            assert!(error.contains(&format!("unknown field `{key}`")), "{error}");
+            .unwrap();
+            assert_eq!(config.access_rules, super::AccessRules::default(), "{key}");
         }
     }
 
