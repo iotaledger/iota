@@ -110,6 +110,8 @@ impl TestSetup {
         protocol_config.set_max_congestion_limit_overshoot_per_commit_for_testing(
             max_congestion_limit_overshoot_per_commit,
         );
+        // Tests of execution-worker congestion control set the limit themselves.
+        protocol_config.disable_max_concurrent_execution_workers_for_testing();
 
         // Set max deferral rounds to 0 to testr cancellation. All deferred transactions
         // will be cancelled.

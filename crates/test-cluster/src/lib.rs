@@ -182,7 +182,8 @@ impl Drop for ProtocolEnvOverride {
 
 /// Sets the P-COOL protocol flag for every node of a test cluster built while
 /// the returned guard is alive. Turning the flow off also turns validator
-/// attestation and `ClaimAccount` off, since neither can run without the flow.
+/// attestation, `ClaimAccount` and execution-worker congestion control off,
+/// since none of them can run without the flow.
 pub fn override_pcool_flow(enabled: bool) -> ProtocolEnvOverride {
     let flag = enabled.to_string();
     let mut overrides = vec![

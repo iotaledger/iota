@@ -349,6 +349,11 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             certifies its units, in devnet and testnet.
 //             Allow random beacon DKG to complete after its timeout on
 //             mainnet.
+//             Enable execution-worker congestion control on devnet with 24
+//             execution workers. Randomness-using transactions there share
+//             the suggested gas price calculator of all other transactions.
+//             An address there is left unclaimed until the epoch ends once
+//             10 claims of it failed.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -1904,11 +1909,17 @@ pub struct ProtocolConfig {
     /// be scheduled to execute concurrently (the execution-worker pool size).
     /// `Some` activates execution-worker congestion control, under which
     /// owned-object-only transactions are also scheduled, deferred and shed
-    /// by the congestion tracker; `None` disables it. Must be positive when
-    /// set. Requires `enable_pcool_flow`. Where it is set and `ClaimAccount`
-    /// is accepted, the address of a cancelled claim can be claimed again in
-    /// the same epoch, so such a version must also set
-    /// `claim_account_max_failed_claims_per_address`.
+    /// by the congestion tracker; `None` disables it.
+    ///
+    /// Must be positive. Requires `enable_pcool_flow`,
+    /// `max_accumulated_txn_cost_per_object_in_mysticeti_commit`, a
+    /// `per_object_congestion_control_mode` other than `None` and
+    /// `congestion_control_gas_price_feedback_mechanism`, and excludes
+    /// `separate_gas_price_feedback_mechanism_for_randomness`.
+    ///
+    /// Where it is set and `ClaimAccount` is accepted, the address of a
+    /// cancelled claim can be claimed again in the same epoch, so such a
+    /// version must also set `claim_account_max_failed_claims_per_address`.
     max_concurrent_execution_workers: Option<u16>,
 
     /// How many consensus commits back post-consensus validation reads object
@@ -2459,42 +2470,6 @@ impl ProtocolConfig {
         report_move_authentication_error
     }
 
-    /// Named to avoid colliding with the derive-generated
-    /// `max_concurrent_execution_workers[_as_option]()`, which bypass the
-    /// checks below — always read the parameter through this getter.
-    pub fn concurrent_execution_workers(&self) -> Option<u16> {
-        let res = self.max_concurrent_execution_workers;
-        assert!(
-            res.is_none() || self.enable_pcool_flow(),
-            "max_concurrent_execution_workers requires enable_pcool_flow to be enabled"
-        );
-        assert!(
-            res.is_none()
-                || self
-                    .max_accumulated_txn_cost_per_object_in_mysticeti_commit
-                    .is_some(),
-            "max_concurrent_execution_workers requires per-object congestion control \
-                (max_accumulated_txn_cost_per_object_in_mysticeti_commit) to be enabled"
-        );
-        assert!(
-            res.is_none() || self.congestion_control_gas_price_feedback_mechanism(),
-            "max_concurrent_execution_workers requires the gas price feedback mechanism \
-                (congestion_control_gas_price_feedback_mechanism), which carries the suggested \
-                gas price of an execution-worker congestion cancellation"
-        );
-        assert!(
-            res.is_none() || !self.separate_gas_price_feedback_mechanism_for_randomness(),
-            "max_concurrent_execution_workers implies a single congestion tracker and suggested \
-                gas price calculator for all transactions, which is incompatible with \
-                separate_gas_price_feedback_mechanism_for_randomness"
-        );
-        assert!(
-            res != Some(0),
-            "max_concurrent_execution_workers must be positive when set"
-        );
-        res
-    }
-
     pub fn allow_unbounded_system_objects(&self) -> bool {
         self.feature_flags.allow_unbounded_system_objects
     }
@@ -2703,7 +2678,7 @@ impl ProtocolConfig {
     }
 
     pub fn allow_claim_account_after_failed_claim(&self) -> bool {
-        self.enable_claim_account_transaction() && self.concurrent_execution_workers().is_some()
+        self.enable_claim_account_transaction() && self.max_concurrent_execution_workers.is_some()
     }
 
     pub fn charge_gas_owner_for_judge_rerun(&self) -> bool {
@@ -2827,6 +2802,44 @@ impl ProtocolConfig {
             "scorer_version 3 and above require consensus_absent_rounds_min_gap"
         );
 
+        if let Some(execution_workers) = ret.max_concurrent_execution_workers {
+            assert!(
+                execution_workers > 0,
+                "max_concurrent_execution_workers must be positive"
+            );
+            assert!(
+                ret.enable_pcool_flow(),
+                "max_concurrent_execution_workers requires enable_pcool_flow"
+            );
+            assert!(
+                ret.max_accumulated_txn_cost_per_object_in_mysticeti_commit
+                    .is_some(),
+                "max_concurrent_execution_workers requires \
+                 max_accumulated_txn_cost_per_object_in_mysticeti_commit"
+            );
+            // Under `None` every estimated duration is 0, so the workers never
+            // fill.
+            assert!(
+                !ret.per_object_congestion_control_mode().is_none(),
+                "max_concurrent_execution_workers requires a per_object_congestion_control_mode \
+                 other than None"
+            );
+            // The gas price feedback mechanism carries the suggested gas price
+            // of a transaction cancelled for execution-worker congestion.
+            assert!(
+                ret.congestion_control_gas_price_feedback_mechanism(),
+                "max_concurrent_execution_workers requires \
+                 congestion_control_gas_price_feedback_mechanism"
+            );
+            // Randomness-using transactions are scheduled onto the same
+            // workers, so one suggested gas price calculator serves them all.
+            assert!(
+                !ret.separate_gas_price_feedback_mechanism_for_randomness(),
+                "max_concurrent_execution_workers excludes \
+                 separate_gas_price_feedback_mechanism_for_randomness"
+            );
+        }
+
         if ret.enable_validator_attestation() {
             assert!(
                 ret.enable_pcool_flow(),
@@ -2916,6 +2929,13 @@ impl ProtocolConfig {
         let feature_flag_overrides: FeatureFlagsOptional =
             serde_env::from_iter_with_prefix(vars(), "IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE")
                 .expect("failed to parse ProtocolConfig feature flags override env variables");
+
+        // An environment override cannot unset an optional setting, so
+        // turning the P-COOL flow off this way also turns off
+        // execution-worker congestion control, which cannot run without it.
+        if feature_flag_overrides.enable_pcool_flow == Some(false) {
+            self.max_concurrent_execution_workers = None;
+        }
         feature_flag_overrides.apply_to(&mut self.feature_flags);
 
         // An environment override can switch attestation off but cannot
@@ -4524,6 +4544,17 @@ impl ProtocolConfig {
                     // Keep random beacon DKG running after its timeout round, so
                     // randomness is enabled again mid-epoch if DKG completes late.
                     cfg.feature_flags.allow_dkg_completion_after_timeout = true;
+
+                    if chain != Chain::Testnet && chain != Chain::Mainnet {
+                        // One execution worker per CPU of a reference machine.
+                        cfg.max_concurrent_execution_workers = Some(24);
+                        // Excluded by execution-worker congestion control.
+                        cfg.feature_flags
+                            .separate_gas_price_feedback_mechanism_for_randomness = false;
+                        // The limit can cancel a claim, and the address of a
+                        // failed claim can be claimed again in the same epoch.
+                        cfg.claim_account_max_failed_claims_per_address = Some(10);
+                    }
                 }
                 // Use this template when making changes:
                 //
@@ -4878,8 +4909,9 @@ impl ProtocolConfig {
     /// Turning the flow on also turns on the flags it requires, turns off
     /// `pre_consensus_sponsor_only_move_authentication`, which it excludes, and
     /// fills in the settings it requires when unset, whatever the version.
-    /// Turning the flow off also turns validator attestation and `ClaimAccount`
-    /// off, since neither can run without the flow.
+    /// Turning the flow off also turns validator attestation, `ClaimAccount`
+    /// and execution-worker congestion control off, since none of them can
+    /// run without the flow.
     pub fn set_enable_pcool_flow_for_testing(&mut self, val: bool) {
         self.feature_flags.enable_pcool_flow = val;
         if val {
@@ -4896,6 +4928,7 @@ impl ProtocolConfig {
         } else {
             self.set_enable_validator_attestation_for_testing(false);
             self.set_enable_claim_account_transaction_for_testing(false);
+            self.max_concurrent_execution_workers = None;
         }
     }
 
@@ -5741,6 +5774,121 @@ mod test {
     }
 
     #[test]
+    fn every_version_meets_the_max_concurrent_execution_workers_requirements() {
+        for chain in [Chain::Unknown, Chain::Mainnet, Chain::Testnet] {
+            for version in MIN_PROTOCOL_VERSION..=MAX_PROTOCOL_VERSION {
+                let config = ProtocolConfig::get_for_version(ProtocolVersion::new(version), chain);
+                let Some(execution_workers) = config.max_concurrent_execution_workers_as_option()
+                else {
+                    continue;
+                };
+                let at = format!("version {version} on {chain:?}");
+                assert!(execution_workers > 0, "{at}");
+                assert!(config.enable_pcool_flow(), "{at}");
+                assert!(
+                    config
+                        .max_accumulated_txn_cost_per_object_in_mysticeti_commit_as_option()
+                        .is_some(),
+                    "{at}"
+                );
+                assert!(
+                    !config.per_object_congestion_control_mode().is_none(),
+                    "{at}"
+                );
+                assert!(
+                    config.congestion_control_gas_price_feedback_mechanism(),
+                    "{at}"
+                );
+                assert!(
+                    !config.separate_gas_price_feedback_mechanism_for_randomness(),
+                    "{at}"
+                );
+            }
+        }
+    }
+
+    /// Sets 8 execution workers and turns off the separate randomness gas
+    /// price feedback they exclude. The latest Devnet config meets their
+    /// other requirements.
+    fn with_max_concurrent_execution_workers(mut config: ProtocolConfig) -> ProtocolConfig {
+        config.set_max_concurrent_execution_workers_for_testing(8);
+        config.set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
+        config
+    }
+
+    #[test]
+    #[should_panic(expected = "excludes separate_gas_price_feedback_mechanism_for_randomness")]
+    fn max_concurrent_execution_workers_with_separate_randomness_gas_price_feedback_is_rejected() {
+        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, config| {
+            let mut config = with_max_concurrent_execution_workers(config);
+            config.set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(true);
+            config
+        });
+        let _ = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+    }
+
+    #[test]
+    #[should_panic(expected = "max_concurrent_execution_workers requires enable_pcool_flow")]
+    fn max_concurrent_execution_workers_without_the_pcool_flow_is_rejected() {
+        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, config| {
+            let mut config = with_max_concurrent_execution_workers(config);
+            config.feature_flags.enable_pcool_flow = false;
+            config
+        });
+        let _ = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "max_concurrent_execution_workers requires max_accumulated_txn_cost_per_object_in_mysticeti_commit"
+    )]
+    fn max_concurrent_execution_workers_without_per_object_congestion_control_is_rejected() {
+        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, config| {
+            let mut config = with_max_concurrent_execution_workers(config);
+            config.disable_max_accumulated_txn_cost_per_object_in_mysticeti_commit_for_testing();
+            config
+        });
+        let _ = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+    }
+
+    #[test]
+    #[should_panic(expected = "requires a per_object_congestion_control_mode other than None")]
+    fn max_concurrent_execution_workers_with_congestion_control_mode_none_is_rejected() {
+        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, config| {
+            let mut config = with_max_concurrent_execution_workers(config);
+            config.set_per_object_congestion_control_mode_for_testing(
+                PerObjectCongestionControlMode::None,
+            );
+            config
+        });
+        let _ = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "max_concurrent_execution_workers requires congestion_control_gas_price_feedback_mechanism"
+    )]
+    fn max_concurrent_execution_workers_without_gas_price_feedback_is_rejected() {
+        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, config| {
+            let mut config = with_max_concurrent_execution_workers(config);
+            config.set_congestion_control_gas_price_feedback_mechanism_for_testing(false);
+            config
+        });
+        let _ = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+    }
+
+    #[test]
+    #[should_panic(expected = "max_concurrent_execution_workers must be positive")]
+    fn zero_execution_workers_are_rejected() {
+        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, config| {
+            let mut config = with_max_concurrent_execution_workers(config);
+            config.set_max_concurrent_execution_workers_for_testing(0);
+            config
+        });
+        let _ = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+    }
+
+    #[test]
     fn limit_range_fn_test() {
         let low = 100u32;
         let high = 10000u64;
@@ -5943,10 +6091,10 @@ mod test {
     fn allow_claim_account_after_failed_claim_follows_the_execution_worker_limit() {
         let mut config = ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Unknown);
         assert!(config.enable_claim_account_transaction());
+        config.disable_max_concurrent_execution_workers_for_testing();
         assert!(!config.allow_claim_account_after_failed_claim());
 
         config.set_max_concurrent_execution_workers_for_testing(1);
-        config.set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
         assert!(config.allow_claim_account_after_failed_claim());
 
         config.set_enable_claim_account_transaction_for_testing(false);
