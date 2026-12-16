@@ -205,7 +205,7 @@ pub enum AttestationVerdict {
     /// well. Recorded under
     /// `charge_gas_owner_for_judge_rerun`; without it such a verdict is
     /// `Valid`.
-    RerunPassed { units: u64 },
+    ValidAfterRerun { units: u64 },
 }
 
 impl AttestationVerdict {
@@ -237,6 +237,8 @@ impl AttestationVerdict {
         }
     }
 
+    /// True only for `Valid`, the one verdict the checkpoint summary does not
+    /// certify.
     pub fn is_valid(&self) -> bool {
         matches!(self, Self::Valid)
     }
@@ -639,7 +641,7 @@ mod tests {
             None,
             record(0, AttestationVerdict::Refuted { units: 3 }),
             record(1, AttestationVerdict::Undecided),
-            record(2, AttestationVerdict::RerunPassed { units: 4 }),
+            record(2, AttestationVerdict::ValidAfterRerun { units: 4 }),
         ]);
 
         assert_eq!(
@@ -648,7 +650,7 @@ mod tests {
                 entry(1, 2, AttestationVerdict::Inaccurate),
                 entry(3, 0, AttestationVerdict::Refuted { units: 3 }),
                 entry(4, 1, AttestationVerdict::Undecided),
-                entry(5, 2, AttestationVerdict::RerunPassed { units: 4 }),
+                entry(5, 2, AttestationVerdict::ValidAfterRerun { units: 4 }),
             ]
         );
     }
@@ -662,7 +664,7 @@ mod tests {
             record(1, AttestationVerdict::Valid),
             record(1, AttestationVerdict::Inaccurate),
             record(0, AttestationVerdict::Undecided),
-            record(0, AttestationVerdict::RerunPassed { units: 4 }),
+            record(0, AttestationVerdict::ValidAfterRerun { units: 4 }),
             None,
             record(2, refuted(25)),
         ]);

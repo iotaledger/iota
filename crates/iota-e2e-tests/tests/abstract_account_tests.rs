@@ -1632,13 +1632,13 @@ async fn assert_validator_built_the_certified_checkpoint(
 }
 
 /// Asserts that the attestation of the transaction `digest` by `attestor` is
-/// recorded as `RerunPassed`: the judge's re-run passed at the recorded version
+/// recorded as `ValidAfterRerun`: the judge's re-run passed at the recorded version
 /// and consumed some computation units, which the gas owner pays on top of
 /// execution's run. Every validator judged it at execution and stored the same
 /// record. The checkpoint certifies it, so the fullnode stores it too, and it
 /// reaches the effects of `attestor`.
 #[cfg(msim)]
-fn assert_attestation_recorded_rerun_passed(
+fn assert_attestation_recorded_valid_after_rerun(
     test_cluster: &TestCluster,
     attestor: &AuthorityName,
     digest: &iota_sdk_types::TransactionDigest,
@@ -1686,21 +1686,21 @@ fn assert_attestation_recorded_rerun_passed(
                 read(node),
             )
         });
-    let rerun_passed = AttestationRecord {
+    let valid_after_rerun = AttestationRecord {
         attestor: attestor_index,
         verdict: match attestor_record.map(|record| record.verdict) {
-            Some(AttestationVerdict::RerunPassed { units }) if units > 0 => {
-                AttestationVerdict::RerunPassed { units }
+            Some(AttestationVerdict::ValidAfterRerun { units }) if units > 0 => {
+                AttestationVerdict::ValidAfterRerun { units }
             }
-            verdict => panic!("expected a RerunPassed record with units, got {verdict:?}"),
+            verdict => panic!("expected a ValidAfterRerun record with units, got {verdict:?}"),
         },
     };
     for handle in test_cluster.all_validator_handles() {
         let (name, record) = handle.with(|node| (node.state().name, read(node).0));
         assert_eq!(
             record,
-            Some(rerun_passed),
-            "validator {} must record the attestation as RerunPassed",
+            Some(valid_after_rerun),
+            "validator {} must record the attestation as ValidAfterRerun",
             name.concise()
         );
     }
@@ -1708,7 +1708,7 @@ fn assert_attestation_recorded_rerun_passed(
     let (record, effects_digest) = test_cluster.fullnode_handle.iota_node.with(read);
     assert_eq!(
         record,
-        Some(rerun_passed),
+        Some(valid_after_rerun),
         "the fullnode stores the certified record"
     );
     assert_eq!(
@@ -1916,7 +1916,7 @@ async fn run_stale_transaction_after_key_rotation(attestation: bool) -> Result<(
     )
     .await;
     if attestation {
-        assert_attestation_recorded_rerun_passed(
+        assert_attestation_recorded_valid_after_rerun(
             &test_env.test_cluster,
             &paused_validator,
             &stale_digest,
@@ -1957,7 +1957,7 @@ async fn test_stale_abstract_account_tx_fails_with_effects_with_the_pcool_flow()
 }
 
 /// [`run_stale_transaction_after_key_rotation()`] with validator attestation
-/// on: the attestation is recorded as `RerunPassed` and the account pays, also
+/// on: the attestation is recorded as `ValidAfterRerun` and the account pays, also
 /// for the judge's re-run. The checkpoint certifies the record, so the fullnode
 /// charges the re-run as well and reaches the same effects.
 ///
@@ -2124,7 +2124,7 @@ async fn run_stale_transaction_after_account_deletion(
     )
     .await;
     if attestation {
-        assert_attestation_recorded_rerun_passed(
+        assert_attestation_recorded_valid_after_rerun(
             &test_env.test_cluster,
             &paused_validator,
             &stale_digest,
@@ -2146,7 +2146,7 @@ async fn test_stale_abstract_account_tx_after_deletion_fails_with_effects_pcool_
 }
 
 /// [`run_stale_transaction_after_account_deletion()`] with validator
-/// attestation on: the attestation is recorded as `RerunPassed` and the account
+/// attestation on: the attestation is recorded as `ValidAfterRerun` and the account
 /// pays, also for the judge's re-run. The checkpoint certifies the record, so the
 /// fullnode charges the re-run as well and reaches the same effects.
 ///
@@ -6370,7 +6370,7 @@ impl StaleRun {
     /// a gas price of `gas_price_factor` times the reference gas price, of
     /// which only the part at the reference gas price is burned. Also asserts
     /// that the validator built the checkpoint holding it, and that its
-    /// attestation is recorded as `RerunPassed`.
+    /// attestation is recorded as `ValidAfterRerun`.
     async fn assert_account_charged(
         &self,
         index: usize,
@@ -6387,7 +6387,7 @@ impl StaleRun {
             digest,
         )
         .await;
-        assert_attestation_recorded_rerun_passed(
+        assert_attestation_recorded_valid_after_rerun(
             &self.test_env.test_cluster,
             &self.validator,
             digest,
@@ -6624,7 +6624,7 @@ async fn run_stale_smart_account_transactions(
 }
 
 /// [`run_stale_smart_account_transactions()`] after `rotate_public_key`: the
-/// attestation is recorded as `RerunPassed` and the account pays the smallest
+/// attestation is recorded as `ValidAfterRerun` and the account pays the smallest
 /// charge, 1,000 computation units, for execution's run and the judge's re-run
 /// together, and nothing for storage: both runs check one Ed25519 signature
 /// and cost far less than a rounding step.
@@ -6648,7 +6648,7 @@ async fn attested_stale_smart_account_tx_after_key_rotation_charges_account()
 
 /// [`run_stale_smart_account_transactions()`] after
 /// `rotate_to_custom_authenticator_v1`: the attestation is recorded as
-/// `RerunPassed` and the account pays the smallest charge for both runs
+/// `ValidAfterRerun` and the account pays the smallest charge for both runs
 /// together, as after `rotate_public_key`.
 ///
 /// Simulator only, because the pause is a fail point.
@@ -6933,7 +6933,7 @@ async fn run_stale_smart_account_transactions_recorded_at_the_old_version(
 
 /// [`run_stale_smart_account_transactions_recorded_at_the_old_version()`] with
 /// three transactions right after the rotation: each attestation is recorded
-/// as `RerunPassed`, and the account pays the smallest charge for both runs of
+/// as `ValidAfterRerun`, and the account pays the smallest charge for both runs of
 /// each transaction, all with the same gas coin.
 ///
 /// Simulator only, because the faulty validator acts through fail points.
@@ -6951,7 +6951,7 @@ async fn stale_smart_account_txs_recorded_at_the_old_version_charge_account_each
         let (digest, effects) = run.executed(index);
         assert_failed_authentication_after(Rotation::PublicKey, effects);
         assert_account_paid(effects, GAS_ROUNDING_STEP, 1, run.rgp);
-        assert_attestation_recorded_rerun_passed(
+        assert_attestation_recorded_valid_after_rerun(
             &run.test_env.test_cluster,
             &run.validator,
             digest,

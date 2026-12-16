@@ -900,7 +900,7 @@ mod faulty_attestor {
         /// The judge's re-run passes at the recorded versions. The gas owner
         /// pays for execution's own run and for the re-run, and the record
         /// carries the units of the re-run.
-        RerunPassed,
+        ValidAfterRerun,
         /// The attestation is refuted without a re-run: the failure reproduces
         /// at the recorded versions, or a recorded version refutes the
         /// attestation on its own. Nobody pays, and the record carries the
@@ -931,7 +931,7 @@ mod faulty_attestor {
     /// - the version the attestor read: [`Refuted`], no re-run;
     /// - a version superseded in the previous epoch: [`Refuted`], no re-run;
     /// - a version ahead of the executed one: [`Refuted`], no re-run;
-    /// - a version superseded this epoch, holding the signer's key: [`RerunPassed`];
+    /// - a version superseded this epoch, holding the signer's key: [`ValidAfterRerun`];
     /// - the same version, with a wrong signature: [`Refuted`] by the re-run;
     /// - the same version, signer's key, internal re-run error: [`Undecided`].
     ///
@@ -957,7 +957,7 @@ mod faulty_attestor {
     /// and leave the other scores whole.
     ///
     /// [`Valid`]: AttestationVerdict::Valid
-    /// [`RerunPassed`]: AttestationVerdict::RerunPassed
+    /// [`ValidAfterRerun`]: AttestationVerdict::ValidAfterRerun
     /// [`Refuted`]: AttestationVerdict::Refuted
     /// [`Undecided`]: AttestationVerdict::Undecided
     #[sim_test]
@@ -1069,7 +1069,7 @@ mod faulty_attestor {
                 .await,
             attestor,
             authenticates: false,
-            expected_verdict: ExpectedVerdict::RerunPassed,
+            expected_verdict: ExpectedVerdict::ValidAfterRerun,
         });
 
         let tx = env
@@ -2141,9 +2141,9 @@ mod faulty_attestor {
             let certified_verdict = certified.map(|record| record.verdict);
             let matches_scenario = match scenario.expected_verdict {
                 ExpectedVerdict::Valid => certified_verdict.is_none(),
-                ExpectedVerdict::RerunPassed => matches!(
+                ExpectedVerdict::ValidAfterRerun => matches!(
                     certified_verdict,
-                    Some(AttestationVerdict::RerunPassed { units }) if units > 0
+                    Some(AttestationVerdict::ValidAfterRerun { units }) if units > 0
                 ),
                 ExpectedVerdict::Refuted | ExpectedVerdict::RefutedByRerun => matches!(
                     certified_verdict,
@@ -2237,7 +2237,7 @@ mod faulty_attestor {
             .expect("the gas object is a coin")
             .value();
         match scenario.expected_verdict {
-            ExpectedVerdict::Valid | ExpectedVerdict::RerunPassed => {
+            ExpectedVerdict::Valid | ExpectedVerdict::ValidAfterRerun => {
                 assert!(
                     summary.gas_used() > 0,
                     "{}: the gas owner must be charged, got {summary:?}",

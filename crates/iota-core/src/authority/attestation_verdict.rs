@@ -9,7 +9,7 @@
 //! and the gas owner pays only when the account is, because authentication
 //! passes at the attested state. Under `charge_gas_owner_for_judge_rerun` it
 //! then also pays for the judge's re-run, and the record is
-//! [`attestation::AttestationVerdict::RerunPassed`] with the re-run's units,
+//! [`attestation::AttestationVerdict::ValidAfterRerun`] with the re-run's units,
 //! certified so that a node executing from a checkpoint charges them as well.
 //! A gas owner that authorized the transaction
 //! is judged only under `refuted_attestation_charges_nobody`, and never for a

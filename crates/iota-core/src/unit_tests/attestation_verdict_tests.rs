@@ -14,7 +14,7 @@
 //! the gas owner pays only when the account is at fault, because
 //! authentication passes at the attested state; under
 //! `charge_gas_owner_for_judge_rerun` it then pays for the judge's re-run too,
-//! and the record is `RerunPassed`. A gas owner that authorized the transaction
+//! and the record is `ValidAfterRerun`. A gas owner that authorized the transaction
 //! always pays without `refuted_attestation_charges_nobody`.
 //! Most tests rotate the account after the transaction is built - its key or
 //! its authenticator function - so the same transaction authenticates
@@ -159,16 +159,19 @@ fn assert_refuted(env: &AbstractAccountTestEnv, effects: &TransactionEffects) ->
     units
 }
 
-/// Asserts that the transaction's record is `RerunPassed` and returns its units:
+/// Asserts that the transaction's record is `ValidAfterRerun` and returns its units:
 /// the judge's re-run, not rounded to the rounding step and within
 /// `max_auth_gas`.
-fn assert_rerun_passed(env: &AbstractAccountTestEnv, effects: &TransactionEffects) -> u64 {
+fn assert_valid_after_rerun(env: &AbstractAccountTestEnv, effects: &TransactionEffects) -> u64 {
     let record = env
         .attestation_record(effects.transaction_digest())
         .expect("an attested transaction has a record");
     assert_eq!(record.attestor, 0);
-    let AttestationVerdict::RerunPassed { units } = record.verdict else {
-        panic!("expected a RerunPassed record, got {:?}", record.verdict);
+    let AttestationVerdict::ValidAfterRerun { units } = record.verdict else {
+        panic!(
+            "expected a ValidAfterRerun record, got {:?}",
+            record.verdict
+        );
     };
     let max_auth_units = env
         .authority
@@ -244,7 +247,7 @@ async fn submit_attested_before_key_rotation_with_execution_error(
 /// the recorded versions confirms the attestation, and the account, which
 /// authorized the transaction at that state, pays for the failure.
 #[tokio::test]
-async fn honest_attestation_of_a_rotated_account_is_recorded_rerun_passed_and_charged() {
+async fn honest_attestation_of_a_rotated_account_is_recorded_valid_after_rerun_and_charged() {
     let _guard = attestation_config(None);
 
     let mut env = AbstractAccountTestEnv::new().await;
@@ -252,9 +255,9 @@ async fn honest_attestation_of_a_rotated_account_is_recorded_rerun_passed_and_ch
     let effects = submit_attested_before_key_rotation(&mut env, tx).await;
 
     assert_move_authentication_error(&effects);
-    assert_rerun_passed(&env, &effects);
+    assert_valid_after_rerun(&env, &effects);
     assert_charged(&effects);
-    assert_eq!(counted_verdicts(&env, "rerun_passed"), 1);
+    assert_eq!(counted_verdicts(&env, "valid_after_rerun"), 1);
 }
 
 /// Executes an account transaction attested before a key rotation on
@@ -296,14 +299,14 @@ async fn judged_and_unrecorded_effects(
 }
 
 /// Like [`judged_and_unrecorded_effects()`], and asserts that the record is
-/// `RerunPassed`. Returns the computation units the first and the second
+/// `ValidAfterRerun`. Returns the computation units the first and the second
 /// charged, and the re-run's units the judge recorded.
 async fn judged_and_unrecorded_computation_units(
     validator: &mut AbstractAccountTestEnv,
     node: &AbstractAccountTestEnv,
 ) -> (u64, u64, u64) {
     let (judged, unrecorded) = judged_and_unrecorded_effects(validator, node).await;
-    let rerun_units = assert_rerun_passed(validator, &judged);
+    let rerun_units = assert_valid_after_rerun(validator, &judged);
 
     let units = |effects: &TransactionEffects| {
         effects.gas_cost_summary().computation_cost / validator.rgp()
@@ -315,7 +318,7 @@ async fn judged_and_unrecorded_computation_units(
 /// added to execution's run before the computation is rounded, so the sum is
 /// rounded once.
 #[tokio::test]
-async fn rerun_passed_record_charges_the_gas_owner_for_the_rerun() {
+async fn valid_after_rerun_record_charges_the_gas_owner_for_the_rerun() {
     // Without rounding, the judged transaction costs the re-run's units more
     // than the same transaction without a record.
     let both_runs = {
@@ -436,7 +439,7 @@ async fn budget_below_both_runs_runs_out_of_gas() {
     // execution's run costs.
     let tx = env.account_transaction();
     let effects = submit_attested_before_key_rotation(&mut env, tx).await;
-    let rerun_units = assert_rerun_passed(&env, &effects);
+    let rerun_units = assert_valid_after_rerun(&env, &effects);
     let execution_run = effects.gas_cost_summary().computation_cost - rerun_units * env.rgp();
 
     // Half the re-run above execution's run.
@@ -457,7 +460,7 @@ async fn budget_below_both_runs_runs_out_of_gas() {
         effects.status()
     );
     assert_eq!(effects.gas_cost_summary().computation_cost, budget);
-    let rerun_units = assert_rerun_passed(&env, &effects);
+    let rerun_units = assert_valid_after_rerun(&env, &effects);
 
     let source = error
         .expect("the transaction failed")
@@ -478,7 +481,7 @@ async fn budget_below_both_runs_runs_out_of_gas() {
 /// attestor's dry run did, so it passes at the recorded versions and the
 /// account pays.
 #[tokio::test]
-async fn honest_attestation_of_a_rotated_account_whose_authenticator_reads_the_nonce_is_recorded_rerun_passed_and_charged()
+async fn honest_attestation_of_a_rotated_account_whose_authenticator_reads_the_nonce_is_recorded_valid_after_rerun_and_charged()
  {
     let _guard = attestation_config(None);
 
@@ -503,7 +506,7 @@ async fn honest_attestation_of_a_rotated_account_whose_authenticator_reads_the_n
     let effects = env.submit(tx, Some(attestation)).await;
 
     assert_move_authentication_error(&effects);
-    assert_rerun_passed(&env, &effects);
+    assert_valid_after_rerun(&env, &effects);
     assert_charged(&effects);
 }
 
@@ -583,7 +586,7 @@ async fn attestation_that_fails_at_its_own_versions_is_recorded_refuted_and_not_
 /// pays. The record needs no entry for the account's authenticator function
 /// reference: rotating it gives the account a new version.
 #[tokio::test]
-async fn honest_attestation_of_a_rotated_authenticator_is_recorded_rerun_passed_and_charged() {
+async fn honest_attestation_of_a_rotated_authenticator_is_recorded_valid_after_rerun_and_charged() {
     let _guard = attestation_config(None);
 
     let mut env = AbstractAccountTestEnv::new().await;
@@ -599,7 +602,7 @@ async fn honest_attestation_of_a_rotated_authenticator_is_recorded_rerun_passed_
     let effects = env.submit(tx, Some(attestation)).await;
 
     assert_move_authentication_error(&effects);
-    assert_rerun_passed(&env, &effects);
+    assert_valid_after_rerun(&env, &effects);
     assert_charged(&effects);
 }
 
@@ -642,9 +645,9 @@ async fn submit_after_deleting_the_account(
 /// An authenticator input deleted after an honest attestation is a changed
 /// one: the deletion superseded the recorded version, so the judge re-runs
 /// authentication there, where it passes. The account pays, as for a failure
-/// it authorized, and the record is `RerunPassed`.
+/// it authorized, and the record is `ValidAfterRerun`.
 #[tokio::test]
-async fn deleted_authenticator_input_is_charged_and_recorded_rerun_passed() {
+async fn deleted_authenticator_input_is_charged_and_recorded_valid_after_rerun() {
     let _guard = attestation_config(None);
 
     let mut env = AbstractAccountTestEnv::new().await;
@@ -655,7 +658,7 @@ async fn deleted_authenticator_input_is_charged_and_recorded_rerun_passed() {
     let effects = submit_after_deleting_the_account(&mut env, tx, attestation).await;
 
     assert_charged(&effects);
-    assert_rerun_passed(&env, &effects);
+    assert_valid_after_rerun(&env, &effects);
 }
 
 /// The same deletion, but the transaction fails authentication at the recorded
@@ -741,7 +744,8 @@ async fn sponsored_failed_authentication_charges_the_sponsor_without_the_flag() 
 /// attestation was honest and a key rotation made the authentication fail
 /// afterwards, so the judge's re-run passes at the recorded versions.
 #[tokio::test]
-async fn sponsored_honest_attestation_of_a_rotated_account_is_recorded_rerun_passed_and_charged() {
+async fn sponsored_honest_attestation_of_a_rotated_account_is_recorded_valid_after_rerun_and_charged()
+ {
     let _guard = attestation_config(None);
 
     let mut env = AbstractAccountTestEnv::new().await;
@@ -752,7 +756,7 @@ async fn sponsored_honest_attestation_of_a_rotated_account_is_recorded_rerun_pas
     let effects = env.submit(tx, Some(attestation)).await;
 
     assert_move_authentication_error(&effects);
-    assert_rerun_passed(&env, &effects);
+    assert_valid_after_rerun(&env, &effects);
     assert_charged(&effects);
     assert_eq!(
         effects.gas_object().owner(),
@@ -1118,11 +1122,11 @@ async fn certified_valid_attestation_charges_the_sponsor_without_a_judge() {
     );
 }
 
-/// A node executing from a checkpoint applies a certified `RerunPassed` record
+/// A node executing from a checkpoint applies a certified `ValidAfterRerun` record
 /// without a judge: the gas owner pays the re-run's units the record carries,
 /// on top of what it pays without a record.
 #[tokio::test]
-async fn certified_rerun_passed_record_charges_the_rerun_without_a_judge() {
+async fn certified_valid_after_rerun_record_charges_the_rerun_without_a_judge() {
     let _guard = attestation_config(None);
 
     let mut env = AbstractAccountTestEnv::new().await;
@@ -1142,7 +1146,7 @@ async fn certified_rerun_passed_record_charges_the_rerun_without_a_judge() {
     let units = 3 * gas_rounding_step(&env);
     let record = AttestationRecord {
         attestor: 0,
-        verdict: AttestationVerdict::RerunPassed { units },
+        verdict: AttestationVerdict::ValidAfterRerun { units },
     };
     let tx = env.account_transaction_signed_with(&unrelated_key);
     let attestation = env.attest_with_account_version(env.account_ref().version());
@@ -1288,7 +1292,7 @@ async fn overclaim_is_not_assessed_when_the_body_never_ran() {
     let effects = env.submit(tx, Some(attestation)).await;
 
     assert_move_authentication_error(&effects);
-    assert_rerun_passed(&env, &effects);
+    assert_valid_after_rerun(&env, &effects);
     assert_charged(&effects);
 }
 

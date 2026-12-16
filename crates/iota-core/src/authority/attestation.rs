@@ -481,7 +481,7 @@ pub(super) fn attestation_record(
                         // Certified, so a node executing from the checkpoint
                         // charges the gas owner for the re-run, as the
                         // validators did.
-                        AttestationVerdict::RerunPassed {
+                        AttestationVerdict::ValidAfterRerun {
                             units: rerun_computation_units,
                         }
                     } else {
@@ -687,13 +687,13 @@ mod tests {
         );
     }
 
-    /// When the judge's re-run passed, the record is `RerunPassed` with the
+    /// When the judge's re-run passed, the record is `ValidAfterRerun` with the
     /// units of the re-run alone, so it is certified and a node executing from the
     /// checkpoint charges the gas owner for the re-run as well. Without
     /// `charge_gas_owner_for_judge_rerun` it is valid, as the gas owner pays
     /// for execution's run only.
     #[test]
-    fn account_blame_is_recorded_rerun_passed_with_the_rerun_units() {
+    fn account_blame_is_recorded_valid_after_rerun_with_the_rerun_units() {
         let attestation = attestation::Attestation::new_authority(
             AttestationData::V1 {
                 computation_units: 1_000,
@@ -730,7 +730,7 @@ mod tests {
             record(true),
             Some(AttestationRecord {
                 attestor: 0,
-                verdict: AttestationVerdict::RerunPassed { units: 7 },
+                verdict: AttestationVerdict::ValidAfterRerun { units: 7 },
             })
         );
         assert_eq!(

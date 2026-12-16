@@ -2901,7 +2901,7 @@ impl AuthorityState {
             AttestationVerdict::Inaccurate => "inaccurate",
             AttestationVerdict::Refuted { .. } => "refuted",
             AttestationVerdict::Undecided => "undecided",
-            AttestationVerdict::RerunPassed { .. } => "rerun_passed",
+            AttestationVerdict::ValidAfterRerun { .. } => "valid_after_rerun",
         };
         self.metrics
             .attestation_verdicts_total
@@ -3294,7 +3294,7 @@ impl AuthorityState {
                             Some(
                                 AttestationVerdict::Refuted { .. } | AttestationVerdict::Undecided,
                             ) => None,
-                            Some(AttestationVerdict::RerunPassed { units }) => Some(units),
+                            Some(AttestationVerdict::ValidAfterRerun { units }) => Some(units),
                             Some(AttestationVerdict::Valid | AttestationVerdict::Inaccurate)
                             | None => Some(0),
                         };

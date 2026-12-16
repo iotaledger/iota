@@ -62,7 +62,7 @@ AttestationVerdict:
     3:
       Undecided: UNIT
     4:
-      RerunPassed:
+      ValidAfterRerun:
         STRUCT:
           - units: U64
 AuthorityPublicKeyBytes:
