@@ -13,7 +13,11 @@ use iota_json_rpc_types::{
 };
 use iota_macros::sim_test;
 use iota_protocol_config::ProtocolConfig;
-use iota_sdk_move_types::iota_framework::{object::UID, vec_map::VecMap};
+use iota_sdk_move_types::{
+    iota_framework::{object::UID, url::Url, vec_map::VecMap},
+    move_stdlib::string,
+    stardust::{irc27::Irc27Metadata, nft::Nft},
+};
 use iota_sdk_types::{
     Address, Command, Identifier, MoveStruct, ObjectData, ObjectId, Owner, StructTag, Transaction,
     TransactionDigest, TypeTag,
@@ -27,7 +31,6 @@ use iota_types::{
     object::{MoveStructExt, OBJECT_START_VERSION, ObjectInner},
     programmable_transaction_builder::ProgrammableTransactionBuilder,
     quorum_driver_types::ExecuteTransactionRequestType,
-    stardust::output::{Irc27Metadata, Nft},
     transaction::{CallArg, TransactionAPI},
 };
 use move_core_types::annotated_value::MoveValue;
@@ -41,21 +44,21 @@ async fn test_nft_display_object() -> Result<(), anyhow::Error> {
     let nft = Nft {
         id: UID::new(ObjectId::random()),
         legacy_sender: Some(Address::ZERO),
-        metadata: Some(String::from("metadata value").into_bytes()),
-        tag: Some(String::from("tag value").into_bytes()),
+        metadata: Some(b"metadata value".to_vec()),
+        tag: Some(b"tag value".to_vec()),
         immutable_issuer: Some(
             Address::from_str("0x1000000000000000002000000000000003000000000000040000000000000005")
                 .unwrap(),
         ),
         immutable_metadata: Irc27Metadata {
-            version: String::from("version value"),
-            media_type: String::from("media type value"),
-            uri: String::from("url value").try_into().unwrap(),
-            name: String::from("name value"),
-            collection_name: Some(String::from("collection name value")),
+            version: string::String::new(b"version value".to_vec()),
+            media_type: string::String::new(b"media type value".to_vec()),
+            uri: Url::try_from_ascii("url value").unwrap(),
+            name: string::String::new(b"name value".to_vec()),
+            collection_name: Some(string::String::new(b"collection name value".to_vec())),
             royalties: VecMap { contents: vec![] },
-            issuer_name: Some(String::from("issuer name value")),
-            description: Some(String::from("description value")),
+            issuer_name: Some(string::String::new(b"issuer name value".to_vec())),
+            description: Some(string::String::new(b"description value".to_vec())),
             attributes: VecMap { contents: vec![] },
             non_standard_fields: VecMap { contents: vec![] },
         },
