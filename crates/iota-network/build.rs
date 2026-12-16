@@ -7,6 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use prost::Message;
+use prost_types::FileDescriptorSet;
 use tonic_build::{
     Method as MethodTrait, Service as ServiceTrait,
     manual::{Builder, Method, Service},
@@ -112,16 +114,14 @@ fn main() -> Result<()> {
         )
         .build();
 
-    // Generate the method path constants before compiling the service.
-    generate_method_paths(&validator_service, &out_dir);
+    let proto_services = build_proto_services(&out_dir)?;
+    generate_method_paths(&validator_service, &proto_services, &out_dir)?;
 
     Builder::new()
         .out_dir(&out_dir)
         .compile(&[validator_service]);
 
     build_anemo_services(&out_dir);
-
-    build_proto_services(&out_dir)?;
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=proto/");
@@ -130,32 +130,38 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn build_proto_services(out_dir: &Path) -> Result<()> {
+fn build_proto_services(out_dir: &Path) -> Result<FileDescriptorSet> {
+    let descriptor_path = out_dir.join("validator_descriptor_set.bin");
     tonic_prost_build::configure()
         .build_client(true)
         .build_server(true)
         .bytes(".")
+        .file_descriptor_set_path(&descriptor_path)
         .out_dir(out_dir)
         .compile_protos(
             &["proto/validator_v2.proto", "proto/validator_peer.proto"],
             &["proto/"],
         )?;
 
-    Ok(())
+    let descriptor_bytes = std::fs::read(&descriptor_path)
+        .map_err(|e| format!("reading descriptor set {}: {e}", descriptor_path.display()))?;
+    FileDescriptorSet::decode(descriptor_bytes.as_slice())
+        .map_err(|e| format!("decoding descriptor set {}: {e}", descriptor_path.display()).into())
 }
 
-/// Generate a Rust source file containing a constant array of all known gRPC
-/// method paths for the given service (plus the standard health check path).
-///
-/// This keeps `VALIDATOR_METHOD_PATHS` in sync with the service definition
-/// automatically — no manual updates needed when methods are added or removed.
-fn generate_method_paths(service: &Service, out_dir: &Path) {
+/// Writes `VALIDATOR_METHOD_PATHS` for the validator and health services.
+fn generate_method_paths(
+    service: &Service,
+    proto_services: &FileDescriptorSet,
+    out_dir: &Path,
+) -> Result<()> {
     let package = ServiceTrait::package(service);
     let service_name = ServiceTrait::name(service);
 
     let mut paths = vec![
-        // The health check service is always registered by ServerBuilder.
+        // The health service is always registered by ServerBuilder.
         "\"/grpc.health.v1.Health/Check\"".to_string(),
+        "\"/grpc.health.v1.Health/Watch\"".to_string(),
     ];
 
     for method in ServiceTrait::methods(service) {
@@ -167,18 +173,32 @@ fn generate_method_paths(service: &Service, out_dir: &Path) {
         ));
     }
 
+    for file in &proto_services.file {
+        for service in &file.service {
+            for method in &service.method {
+                paths.push(format!(
+                    "\"/{}.{}/{}\"",
+                    file.package(),
+                    service.name(),
+                    method.name()
+                ));
+            }
+        }
+    }
+
     let count = paths.len();
     let entries = paths.join(",\n    ");
     let code = format!(
-        "/// Known gRPC method paths for the {service_name} service and the health\n\
-         /// check service that is always registered alongside it.\n\
+        "/// Known gRPC method paths for the validator and health services.\n\
          ///\n\
-         /// Auto-generated from the service definition in `build.rs`.\n\
+         /// Auto-generated from `build.rs` and the protobuf service definitions.\n\
          /// Do not edit manually.\n\
          pub const VALIDATOR_METHOD_PATHS: [&str; {count}] = [\n    {entries}\n];\n"
     );
 
-    std::fs::write(out_dir.join("validator_method_paths.rs"), code).unwrap();
+    let path = out_dir.join("validator_method_paths.rs");
+    std::fs::write(&path, code).map_err(|e| format!("writing {}: {e}", path.display()))?;
+    Ok(())
 }
 
 fn build_anemo_services(out_dir: &Path) {

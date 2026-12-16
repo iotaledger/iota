@@ -35,3 +35,26 @@ pub use validator_peer::{
     validator_peer_client::ValidatorPeerClient,
     validator_peer_server::{ValidatorPeer, ValidatorPeerServer},
 };
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        VALIDATOR_METHOD_PATHS, validator::validator_server, validator_peer::validator_peer_server,
+        validator_v2::validator_v2_server,
+    };
+
+    #[test]
+    fn method_paths_match_the_routes_tonic_serves() {
+        for path in [
+            format!("/{}/Transaction", validator_server::SERVICE_NAME),
+            format!("/{}/SubmitTx", validator_v2_server::SERVICE_NAME),
+            format!("/{}/GetCheckpoint", validator_peer_server::SERVICE_NAME),
+            "/grpc.health.v1.Health/Watch".to_owned(),
+        ] {
+            assert!(
+                VALIDATOR_METHOD_PATHS.contains(&path.as_str()),
+                "missing {path}"
+            );
+        }
+    }
+}

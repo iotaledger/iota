@@ -5,6 +5,7 @@ pub mod backward_history;
 pub mod object_versions;
 
 use std::{
+    fmt,
     future::Future,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -72,7 +73,6 @@ use tokio::{
     runtime::Runtime,
     sync::{Mutex, OnceCell},
     task::JoinHandle,
-    time::error::Elapsed,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -195,10 +195,40 @@ pub async fn start_test_cluster_with_read_write_indexer(
     (cluster, pg_store, rpc_client)
 }
 
+/// Error returned by [`retry_with_timeout`] when the timeout expires.
+///
+/// Its message also says that a slow build can cause the timeout, so a test
+/// that panics on it shows that too.
+pub struct RetryTimedOut {
+    timeout: Duration,
+}
+
+impl fmt::Display for RetryTimedOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "gave up after {:?}; CI builds the tests unoptimized (cargo's test profile, see \
+             scripts/ci_tests/rust_tests.py), so raise the timeout if the awaited condition \
+             was still progressing",
+            self.timeout
+        )
+    }
+}
+
+// `expect` prints the error with `Debug`, so it shows the same message.
+impl fmt::Debug for RetryTimedOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for RetryTimedOut {}
+
 /// Calls `f` every 100 ms until it returns `Some`, returning an error if
 /// the given `timeout` is reached first.
 ///
-/// Returns `Ok(value)` upon success, or `Err(Elapsed)` if the timeout expires.
+/// Returns `Ok(value)` upon success, or `Err(RetryTimedOut)` if the timeout
+/// expires.
 ///
 /// # Example
 ///
@@ -209,7 +239,7 @@ pub async fn start_test_cluster_with_read_write_indexer(
 /// .await
 /// .expect("timeout waiting for the first row");
 /// ```
-pub async fn retry_with_timeout<T, F, Fut>(timeout: Duration, mut f: F) -> Result<T, Elapsed>
+pub async fn retry_with_timeout<T, F, Fut>(timeout: Duration, mut f: F) -> Result<T, RetryTimedOut>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Option<T>>,
@@ -223,6 +253,7 @@ where
         }
     })
     .await
+    .map_err(|_| RetryTimedOut { timeout })
 }
 
 /// Wait for the indexer to catch up to the given checkpoint sequence number
@@ -538,9 +569,9 @@ pub async fn assert_reports_data_pruned<F, Fut, T>(
         }
     })
     .await
-    .unwrap_or_else(|_| {
+    .unwrap_or_else(|error| {
         panic!(
-            "timeout waiting for {method} to report checkpoint {oldest_available_checkpoint}, the first of epoch {oldest_available_epoch}"
+            "timeout waiting for {method} to report checkpoint {oldest_available_checkpoint}, the first of epoch {oldest_available_epoch}: {error}"
         )
     });
 
