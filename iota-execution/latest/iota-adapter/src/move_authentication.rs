@@ -236,7 +236,7 @@ mod checked {
         // Deleted and cancelled objects come from both authentication and transaction
         // inputs
         let contains_deleted_input = input_objects.contains_deleted_objects();
-        let mut cancelled_objects = input_objects.get_cancelled_objects();
+        let cancelled_objects = input_objects.get_cancelled_objects();
         let failed_dependency = input_objects.failed_transaction_dependency();
 
         // Prepare the temporary store.
@@ -316,13 +316,8 @@ mod checked {
         // is left to the input checks after authentication: only an
         // authenticator that ran shows whether a Move account authorized
         // paying for the transaction.
-        let cancellation_check = run_inputs_checks(
-            protocol_config,
-            false,
-            false,
-            cancelled_objects.take(),
-            None,
-        );
+        let cancellation_check =
+            run_inputs_checks(protocol_config, false, false, cancelled_objects, None);
 
         // Next to the result, whether the gas owner authorized the transaction.
         // An owner that signed it did, as its signature is checked before
@@ -1021,7 +1016,7 @@ mod checked {
     /// the module or function name in `authenticator_function_ref` is not a
     /// valid Move identifier.
     #[instrument(name = "tx_validate", level = "debug", skip_all)]
-    pub fn authenticate_transaction_inner(
+    fn authenticate_transaction_inner(
         temporary_store: &mut TemporaryStore<'_>,
         // Configuration
         protocol_config: &ProtocolConfig,
