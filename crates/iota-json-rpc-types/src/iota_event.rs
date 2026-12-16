@@ -14,7 +14,10 @@ use iota_types::{
 use json_to_table::json_to_table;
 use move_core_types::annotated_value::MoveDatatypeLayout;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{MapAccess, Visitor, value::MapAccessDeserializer},
+};
 use serde_json::{Value, json, value::RawValue};
 use serde_with::{DisplayFromStr, serde_as};
 use tabled::settings::Style as TableStyle;
@@ -64,9 +67,37 @@ impl From<IotaEventID> for EventID {
 }
 
 /// The fields of a Move event as JSON text.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(transparent)]
 pub struct ParsedJson(Box<RawValue>);
+
+impl<'de> Deserialize<'de> for ParsedJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ParsedJsonVisitor;
+
+        impl<'de> Visitor<'de> for ParsedJsonVisitor {
+            type Value = ParsedJson;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("any valid JSON value")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                <Box<RawValue>>::deserialize(MapAccessDeserializer::new(map)).map(ParsedJson)
+            }
+
+            fn visit_newtype_struct<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                Value::deserialize(deserializer).map(ParsedJson::from)
+            }
+        }
+
+        // serde_json hands over the text only when asked under this name.
+        deserializer.deserialize_newtype_struct("$serde_json::private::RawValue", ParsedJsonVisitor)
+    }
+}
 
 impl ParsedJson {
     /// Returns the JSON text.
@@ -545,6 +576,36 @@ mod test {
         )
         .unwrap();
         assert_eq!(text, serde_json::to_string(&from_value).unwrap());
+    }
+
+    #[test]
+    fn parsed_json_keeps_the_text_as_written() {
+        let text = r#"{ "a" : 1 }"#;
+        assert_eq!(
+            text,
+            serde_json::from_str::<ParsedJson>(text).unwrap().get()
+        );
+    }
+
+    #[test]
+    fn event_reads_back_through_an_untagged_enum_and_a_flattened_field() {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Reply {
+            Event(IotaEvent),
+        }
+
+        #[derive(Deserialize)]
+        struct Stored {
+            #[serde(flatten)]
+            event: IotaEvent,
+        }
+
+        let event = event();
+        let text = serde_json::to_string(&event).unwrap();
+        let Reply::Event(from_enum) = serde_json::from_str(&text).unwrap();
+        assert_eq!(event, from_enum);
+        assert_eq!(event, serde_json::from_str::<Stored>(&text).unwrap().event);
     }
 
     #[test]
