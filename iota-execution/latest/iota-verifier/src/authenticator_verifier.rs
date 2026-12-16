@@ -11,8 +11,7 @@ use iota_types::{
     auth_context::{AuthContext, AuthContextKind},
     base_types::{TxContext, TxContextKind},
     error::ExecutionError,
-    is_object_struct, is_primitive_strict,
-    transfer::Receiving,
+    is_object_struct, is_primitive_strict, is_receiving,
 };
 use move_binary_format::{
     CompiledModule,
@@ -193,7 +192,7 @@ fn verify_authenticate_param_type(
     use SignatureToken::*;
 
     // Reject receiving objects even if passed by immutable reference
-    if Receiving::is_receiving(module, param) {
+    if is_receiving(module, param) {
         return Err(format!(
             "Invalid authenticator function parameter type: {}. Receiving objects are invalid. Valid types are immutable references to objects or primitive types.",
             format_signature_token(module, param),
