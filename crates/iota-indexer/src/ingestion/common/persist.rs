@@ -60,11 +60,10 @@ pub enum CommitterTables {
     TxWrappedOrDeletedObjects,
     TxGlobalOrder,
     Checkpoints,
-    PrunerCpWatermark,
 }
 
 impl CommitterTables {
-    pub const BASIC: [Self; 13] = [
+    pub const BASIC: [Self; 12] = [
         Self::ChainIdentifier,
         Self::Display,
         Self::Epochs,
@@ -77,7 +76,6 @@ impl CommitterTables {
         Self::Transactions,
         Self::TxGlobalOrder,
         Self::Checkpoints,
-        Self::PrunerCpWatermark,
     ];
 
     pub const OBJECTS_HISTORY: [Self; 1] = [Self::ObjectsBackwardHistory];
