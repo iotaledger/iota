@@ -628,6 +628,7 @@ pub trait ConsensusStatsAPI {
 #[enum_dispatch(ConsensusStatsAPI)]
 pub enum ConsensusStats {
     V1(ConsensusStatsV1),
+    V2(ConsensusStatsV2),
 }
 
 impl ConsensusStats {
@@ -652,6 +653,79 @@ pub struct ConsensusStatsV1 {
 }
 
 impl ConsensusStatsAPI for ConsensusStatsV1 {
+    fn is_initialized(&self) -> bool {
+        !self.num_messages.is_empty()
+    }
+
+    fn get_num_messages(&self, authority: usize) -> u64 {
+        self.num_messages[authority]
+    }
+
+    fn inc_num_messages(&mut self, authority: usize, num_of_new_messages: u64) -> u64 {
+        self.num_messages[authority] += num_of_new_messages;
+        self.num_messages[authority]
+    }
+
+    fn get_num_user_transactions(&self, authority: usize) -> u64 {
+        self.num_user_transactions[authority]
+    }
+
+    fn inc_num_user_transactions(&mut self, authority: usize) -> u64 {
+        self.num_user_transactions[authority] += 1;
+        self.num_user_transactions[authority]
+    }
+}
+
+/// Per-authority consensus stats that also count absences.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ConsensusStatsV2 {
+    pub num_messages: Vec<u64>,
+    pub num_user_transactions: Vec<u64>,
+    /// Gaps of at least this many rounds without a committed header of an
+    /// authority count as its absence.
+    pub absent_rounds_min_gap: u64,
+    /// Per authority, the highest round of its committed headers so far, or 0
+    /// before its first one.
+    pub last_committed_header_round: Vec<u64>,
+    /// Per authority, the distinct rounds with a committed header so far.
+    pub num_committed_header_rounds: Vec<u64>,
+    /// Per authority, the rounds counted as absences so far.
+    pub absent_rounds: Vec<u64>,
+}
+
+impl ConsensusStatsV2 {
+    /// Empty stats for `size` authorities that count gaps of at least
+    /// `absent_rounds_min_gap` rounds as absences.
+    pub fn new(size: usize, absent_rounds_min_gap: u64) -> Self {
+        Self {
+            num_messages: vec![0; size],
+            num_user_transactions: vec![0; size],
+            absent_rounds_min_gap,
+            last_committed_header_round: vec![0; size],
+            num_committed_header_rounds: vec![0; size],
+            absent_rounds: vec![0; size],
+        }
+    }
+
+    /// Records a committed header of `authority` at `round`. A round not above
+    /// the authority's last recorded one is ignored. Otherwise the rounds
+    /// since that one (since round 0 for its first header) count in full as
+    /// an absence if there are at least `absent_rounds_min_gap` of them.
+    pub fn record_committed_header_round(&mut self, authority: usize, round: u64) {
+        let last = self.last_committed_header_round[authority];
+        if round <= last {
+            return;
+        }
+        let gap = round - last - 1;
+        if gap >= self.absent_rounds_min_gap {
+            self.absent_rounds[authority] += gap;
+        }
+        self.num_committed_header_rounds[authority] += 1;
+        self.last_committed_header_round[authority] = round;
+    }
+}
+
+impl ConsensusStatsAPI for ConsensusStatsV2 {
     fn is_initialized(&self) -> bool {
         !self.num_messages.is_empty()
     }
@@ -810,6 +884,13 @@ pub struct AuthorityPerEpochStore {
     /// resolution. Allows `wait_for_effects` to return immediately with a
     /// `Rejected` response instead of waiting for the gRPC deadline.
     dropped_tx_status_cache: super::dropped_tx_status_cache::DroppedTxStatusCache,
+
+    /// The attestors cut off for the rest of the epoch, as of the last
+    /// checkpoint this node executed: the squared units of their refuted
+    /// attestations reached `attestation_max_refuted_units_squared`, so every
+    /// validator drops the transactions they attest. A fullnode reads the set
+    /// to submit through other validators. Kept by the checkpoint executor.
+    cut_off_attestors: RwLock<BTreeSet<AuthorityName>>,
 
     /// The active deny rule set: the union of the mirrored on-chain state
     /// and the stake-weighted aggregate of the recorded deny rule proposals.
@@ -1164,6 +1245,12 @@ pub struct AuthorityEpochTables {
     /// construction.
     pub(crate) received_reports_state:
         DBMap<u8, report_aggregator::DBReceivedReportsStatePerAuthority>,
+
+    /// The scores computed in the commit that completes the EndOfPublish
+    /// quorum, by a scorer version that scores there (singleton, keyed by
+    /// `SINGLETON_KEY`). Written in that commit's batch; read when the store
+    /// opens.
+    pub(crate) final_validator_scores: DBMap<u64, Vec<u64>>,
 }
 
 fn signed_transactions_table_default_config() -> DBOptions {
@@ -1506,6 +1593,13 @@ impl AuthorityPerEpochStore {
         // correct for the fresh-epoch path.
         if protocol_config.calculate_validator_scores() {
             scoreboard.update_scores(&report_aggregator);
+            if let Some(scores) = tables
+                .final_validator_scores
+                .get(&SINGLETON_KEY)
+                .expect("AuthorityEpochTables should be readable")
+            {
+                scoreboard.restore_final_scores(scores);
+            }
         }
 
         let s = Arc::new(Self {
@@ -1538,6 +1632,7 @@ impl AuthorityPerEpochStore {
             executed_digests_notify_read: NotifyRead::new(),
             signed_effects_digests_cache,
             dropped_tx_status_cache: super::dropped_tx_status_cache::DroppedTxStatusCache::new(),
+            cut_off_attestors: Default::default(),
             active_transaction_deny_rules,
             mirrored_transaction_deny_rules,
             soft_locks: OnceCell::new(),
@@ -1729,9 +1824,11 @@ impl AuthorityPerEpochStore {
     }
 
     /// Feeds `report` into this epoch's report aggregator as if `reporter`
-    /// had sent it through consensus, then republishes the score vector. The
-    /// aggregator row is not persisted, so the report does not survive a
-    /// restart of the node.
+    /// had sent it through consensus, then recomputes the scores of scorer
+    /// versions 1 and 2. Scorer version 3 scores only in the commit that
+    /// completes the EndOfPublish quorum, so this call leaves its scores
+    /// unchanged. The aggregator row is not persisted, so the report does not
+    /// survive a restart of the node.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn process_misbehavior_report_for_testing(
         &self,
@@ -1745,8 +1842,9 @@ impl AuthorityPerEpochStore {
         self.scoreboard.update_scores(&self.report_aggregator);
     }
 
-    /// The score vector the checkpoint builder passes to the change-epoch
-    /// transaction, one entry per consensus authority index.
+    /// The latest published scores, one entry per consensus authority index.
+    /// Under scorer version 3 they stay at `MAX_SCORE` until the commit that
+    /// completes the EndOfPublish quorum.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn current_scores_for_testing(&self) -> Vec<u64> {
         self.scoreboard.current_scores()
@@ -1819,6 +1917,20 @@ impl AuthorityPerEpochStore {
 
     pub fn committee(&self) -> &Arc<Committee> {
         &self.committee
+    }
+
+    /// Returns the hostname of the validator at `authority_index` in this
+    /// epoch's committee, or `None` when the committee has no such member.
+    pub(crate) fn hostname_by_authority_index(&self, authority_index: u32) -> Option<&str> {
+        // `committee_validators()` is not in authority index order, so the
+        // validator is found by its name.
+        let name = self.committee.authority_by_index(authority_index)?;
+
+        self.epoch_start_state()
+            .committee_validators()
+            .iter()
+            .find(|validator| validator.authority_name() == *name)
+            .map(|validator| validator.hostname.as_str())
     }
 
     /// Returns the scores in committee member index order, which is how
@@ -2324,6 +2436,26 @@ impl AuthorityPerEpochStore {
         state
             .is_cut_off_as_of_highest_horizon(index, max_refuted_units_squared)
             .then_some(index)
+    }
+
+    /// The attestors cut off for the rest of the epoch, as of the last
+    /// checkpoint this node executed; empty when the cutoff is off.
+    pub fn cut_off_attestors(&self) -> BTreeSet<AuthorityName> {
+        self.cut_off_attestors.read().clone()
+    }
+
+    /// Replaces the cut-off attestors with `attestors` and logs each one
+    /// that was not among them before.
+    pub(crate) fn set_cut_off_attestors(&self, attestors: BTreeSet<AuthorityName>) {
+        let mut cut_off_attestors = self.cut_off_attestors.write();
+        for attestor in attestors.difference(&cut_off_attestors) {
+            info!(
+                epoch = self.epoch(),
+                attestor = ?attestor.concise(),
+                "attestor cut off for the rest of the epoch, as of the last executed checkpoint"
+            );
+        }
+        *cut_off_attestors = attestors;
     }
 
     /// `attestation_max_refuted_units_squared`, when set and this node keeps
@@ -2961,8 +3093,9 @@ impl AuthorityPerEpochStore {
 
     /// Wait for any drop of a transaction at a commit. Unlike
     /// [`Self::notify_read_dropped_digests`], this also returns on the drop of
-    /// one copy of the transaction for a reason that may come from that
-    /// copy's own signatures, which leaves the digest open for another copy.
+    /// this validator's own copy of the transaction for a reason that may come
+    /// from that copy's own signatures, which leaves the digest open for
+    /// another copy.
     /// Not for answering a client: the error returned is not necessarily
     /// the final status of the transaction.
     pub(crate) async fn notify_read_any_drop(&self, digest: TransactionDigest) -> IotaError {
@@ -4043,6 +4176,9 @@ impl AuthorityPerEpochStore {
 
     /// Note: caller usually need to call consensus_message_processed_notify
     /// before this call
+    ///
+    /// Does not remove the signatures; `process_constructed_checkpoint` drops
+    /// them once the checkpoints that contain the transactions are built.
     pub fn user_signatures_for_checkpoint(
         &self,
         transactions: &[VerifiedTransaction],
@@ -4051,17 +4187,17 @@ impl AuthorityPerEpochStore {
         assert_eq!(transactions.len(), digests.len());
 
         let signatures: Vec<_> = {
-            let mut user_sigs = self
+            let user_sigs = self
                 .consensus_output_cache
                 .user_signatures_for_checkpoints
                 .lock();
-            digests.iter().map(|d| user_sigs.remove(d)).collect()
+            digests.iter().map(|d| user_sigs.get(d).cloned()).collect()
         };
 
         let mut result = Vec::with_capacity(digests.len());
         for (signatures, transaction) in signatures.into_iter().zip(transactions.iter()) {
             let signatures = if let Some(signatures) = signatures {
-                signatures
+                signatures.to_vec()
             } else if matches!(
                 transaction.inner().transaction().kind(),
                 TransactionKind::RandomnessStateUpdate(_)
@@ -4082,6 +4218,18 @@ impl AuthorityPerEpochStore {
             result.push(signatures);
         }
         Ok(result)
+    }
+
+    /// Drops all user signatures kept for the checkpoint builder. Call once
+    /// the checkpoint builder of this epoch has stopped.
+    pub(crate) fn clear_user_signatures_for_checkpoints(&self) {
+        let removed = std::mem::take(
+            &mut *self
+                .consensus_output_cache
+                .user_signatures_for_checkpoints
+                .lock(),
+        );
+        drop(removed);
     }
 
     pub fn clear_override_protocol_upgrade_buffer_stake(&self) -> IotaResult {
@@ -4572,7 +4720,7 @@ impl AuthorityPerEpochStore {
         self.consensus_output_cache
             .user_signatures_for_checkpoints
             .lock()
-            .insert(digest, signatures);
+            .insert(digest, signatures.into());
         // Match the key the checkpoint builder waits on: in the P-COOL flow
         // user transactions are submitted as UserTransaction, not as
         // Certificate.
@@ -4591,6 +4739,15 @@ impl AuthorityPerEpochStore {
             .push_consensus_output(output, self)
             .expect("push_consensus_output should not fail");
         self.consensus_notify_read.notify(&key, &());
+    }
+
+    /// The final validator scores of each commit still in the consensus
+    /// quarantine, oldest first.
+    #[cfg(test)]
+    pub(crate) fn queued_final_validator_scores_for_tests(&self) -> Vec<Option<Vec<u64>>> {
+        self.consensus_quarantine
+            .read()
+            .queued_final_validator_scores_for_test()
     }
 
     #[cfg(test)]
@@ -4636,7 +4793,7 @@ impl AuthorityPerEpochStore {
         let sigs: Vec<_> = transactions
             .filter_map(|schedulable| match schedulable {
                 Schedulable::Transaction(transaction) => {
-                    Some((*transaction.digest(), transaction.signatures().to_vec()))
+                    Some((*transaction.digest(), Arc::from(transaction.signatures())))
                 }
                 Schedulable::RandomnessStateUpdate(_, _) => None,
             })
@@ -5410,6 +5567,12 @@ impl AuthorityPerEpochStore {
                 );
             }
             drop(phase_scope.take());
+            // The digests this validator has a copy of in the commit.
+            let own_copies: HashSet<TransactionDigest> = sequenced_transactions
+                .iter()
+                .filter(|tx| tx.0.certificate_author == self.name)
+                .filter_map(|tx| tx.0.transaction.user_transaction_digest())
+                .collect();
             let (dropped, owned_object_locks, soft_lock_digests) =
                 post_consensus_validation::validate_and_resolve_conflicts(
                     authority_state,
@@ -5438,17 +5601,28 @@ impl AuthorityPerEpochStore {
                 // A drop that may come from the signatures of the copy
                 // validated is not even reported to the current waiters:
                 // another copy can be kept, so they wait for its outcome, or
-                // until their own timeout or the end of the epoch. The
-                // consensus adapter is still told, so that it stops waiting
-                // for the transaction it submitted.
+                // until their own timeout or the end of the epoch. Only the
+                // consensus adapter of a validator whose own copy was dropped
+                // is told; another validator's adapter waits for its own copy.
                 let mut final_drops = Vec::new();
                 let mut not_final = Vec::new();
                 let mut dropped_copies = Vec::new();
                 for (digest, error, decision) in dropped {
                     match decision {
-                        PostConsensusDecision::DroppedCopy => dropped_copies.push((digest, error)),
+                        PostConsensusDecision::DroppedCopy => {
+                            if own_copies.contains(&digest) {
+                                dropped_copies.push((digest, error))
+                            }
+                        }
                         PostConsensusDecision::DroppedInputNotVisibleYet => {
                             not_final.push((digest, error))
+                        }
+                        // The client is told too: the copy can be kept when
+                        // sequenced again.
+                        PostConsensusDecision::DroppedCopyInputNotVisibleYet => {
+                            if own_copies.contains(&digest) {
+                                not_final.push((digest, error))
+                            }
                         }
                         _ => final_drops.push((digest, error)),
                     }
@@ -5587,6 +5761,11 @@ impl AuthorityPerEpochStore {
         system_transactions.extend(sequenced_transactions);
         let sequenced_non_randomness_transactions = system_transactions;
 
+        // Only `process_consensus_transactions` below stops accepting consensus
+        // certificates, in the commit where EndOfPublish reaches a quorum.
+        let accepted_consensus_certs = self
+            .get_reconfig_state_read_lock_guard()
+            .should_accept_consensus_certs();
         let (
             verified_non_randomness_transactions,
             verified_randomness_transactions,
@@ -5627,9 +5806,31 @@ impl AuthorityPerEpochStore {
         // All validators see the same `report_state_snapshots` emptiness, so
         // they all skip / run in lock-step — `current_scores` stays consistent
         // across the network.
-        if self.protocol_config().calculate_validator_scores() && output.has_report_state_changes()
-        {
-            self.scoreboard.update_scores(&self.report_aggregator);
+        if self.protocol_config().calculate_validator_scores() {
+            if output.has_report_state_changes() {
+                self.scoreboard.update_scores(&self.report_aggregator);
+            }
+            let completes_end_of_publish_quorum = accepted_consensus_certs
+                && lock
+                    .as_ref()
+                    .is_some_and(|lock| !lock.should_accept_consensus_certs());
+            if completes_end_of_publish_quorum {
+                if let Some(scores) = self.scoreboard.finalize_scores(
+                    &self.report_aggregator,
+                    self.committee.quorum_threshold(),
+                    &consensus_stats.stats,
+                    consensus_commit_info.round,
+                ) {
+                    info!(
+                        epoch = self.epoch(),
+                        commit_index = consensus_commit_info.index,
+                        round = consensus_commit_info.round,
+                        ?scores,
+                        "Final validator scores, by authority index",
+                    );
+                    output.record_final_validator_scores(scores);
+                }
+            }
         }
         self.process_user_signatures(
             verified_non_randomness_transactions
@@ -7396,6 +7597,23 @@ impl AuthorityPerEpochStore {
         commit_height: CheckpointHeight,
         content_info: NonEmpty<(CheckpointSummary, CheckpointContents)>,
     ) {
+        // A build that fails before this point reads the user signatures
+        // again when it retries.
+        let removed_signatures: Vec<_> = {
+            let mut user_sigs = self
+                .consensus_output_cache
+                .user_signatures_for_checkpoints
+                .lock();
+            content_info
+                .iter()
+                .flat_map(|(_, contents)| contents.iter())
+                .filter_map(|digests| user_sigs.remove(&digests.transaction))
+                .collect()
+        };
+        // Free the signatures without holding the lock the consensus handler
+        // needs.
+        drop(removed_signatures);
+
         let mut consensus_quarantine = self.consensus_quarantine.write();
         for (position_in_commit, (summary, transactions)) in content_info.into_iter().enumerate() {
             let sequence_number = summary.sequence_number;

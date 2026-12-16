@@ -982,6 +982,9 @@ pub type OwnedObjectIteratorItem =
 
 pub type DynamicFieldIteratorItem = Result<DynamicFieldKey, TypedStoreError>;
 
+/// An account a public key is attached to, from the account key index.
+pub type AccountKeyIteratorItem = Result<ObjectId, TypedStoreError>;
+
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct DynamicFieldKey {
     pub parent: ObjectId,

@@ -2,6 +2,8 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod smart_account;
+
 use std::{
     collections::HashMap,
     ffi::OsString,
@@ -22,6 +24,7 @@ use iota_config::{
     transaction_deny_config::TransactionDenyConfig,
 };
 use iota_core::{
+    authority::authority_per_epoch_store::ConsensusStats,
     authority_aggregator::AuthorityAggregator,
     authority_client::{NetworkAuthorityClient, validator_v2::ValidatorV2API},
 };
@@ -178,7 +181,7 @@ impl Drop for ProtocolEnvOverride {
 
 /// Sets the P-COOL protocol flag for every node of a test cluster built while
 /// the returned guard is alive. Turning the flow off also turns validator
-/// attestation off, since attestation cannot run without the flow.
+/// attestation and `ClaimAccount` off, since neither can run without the flow.
 pub fn override_pcool_flow(enabled: bool) -> ProtocolEnvOverride {
     let flag = enabled.to_string();
     let mut overrides = vec![
@@ -191,6 +194,10 @@ pub fn override_pcool_flow(enabled: bool) -> ProtocolEnvOverride {
     if !enabled {
         overrides.push((
             "IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE_ENABLE_VALIDATOR_ATTESTATION",
+            "false",
+        ));
+        overrides.push((
+            "IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE_ENABLE_CLAIM_ACCOUNT_TRANSACTION",
             "false",
         ));
     }
@@ -595,6 +602,48 @@ impl TestCluster {
         timeout(Duration::from_secs(40), join_all(tasks))
             .await
             .expect("timed out waiting for reconfiguration to complete");
+    }
+
+    /// Waits until a header of every committee member has been committed in
+    /// `epoch`. Scorer version 3 gives a member without one a score of 0 for
+    /// the epoch.
+    pub async fn wait_for_committed_header_of_each_committee_member(&self, epoch: EpochId) {
+        let handle = self
+            .swarm
+            .committee_validators()
+            .next()
+            .and_then(|node| node.get_node_handle())
+            .expect("a committee validator must be running");
+        timeout(Duration::from_secs(60), async {
+            loop {
+                let all_committed = handle.with(|node| {
+                    let epoch_store = node.state().epoch_store_for_testing();
+                    epoch_store.epoch() == epoch
+                        && match epoch_store
+                            .tables()
+                            .unwrap()
+                            .get_last_consensus_stats()
+                            .unwrap()
+                        {
+                            Some(stats) => match stats.stats {
+                                ConsensusStats::V2(stats) => {
+                                    stats.num_committed_header_rounds.iter().all(|&n| n > 0)
+                                }
+                                ConsensusStats::V1(_) => true,
+                            },
+                            None => false,
+                        }
+                });
+                if all_committed {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("every committee member must have a committed header in epoch {epoch}")
+        });
     }
 
     /// Upgrade the network protocol version, by restarting every validator with
@@ -1556,12 +1605,14 @@ impl TestClusterBuilder {
         let wallet_conf = swarm.dir().join(IOTA_CLIENT_CONFIG);
         let wallet = WalletContext::new(&wallet_conf).unwrap();
 
-        TestCluster {
+        let test_cluster = TestCluster {
             swarm,
             wallet,
             fullnode_handle,
             faucet,
-        }
+        };
+        test_cluster.wait_for_checkpoint(0, None).await;
+        test_cluster
     }
 
     /// Start a Swarm and set up WalletConfig

@@ -35,8 +35,8 @@ use crate::{
     authority::{
         AuthorityMetrics, AuthorityState, ExecutionEnv,
         authority_per_epoch_store::{
-            AuthorityPerEpochStore, ConsensusStats, ConsensusStatsAPI, ExecutionIndices,
-            ExecutionIndicesWithStats,
+            AuthorityPerEpochStore, ConsensusStats, ConsensusStatsAPI, ConsensusStatsV2,
+            ExecutionIndices, ExecutionIndicesWithStats,
             handler_object_state::{AssignedCommit, CommitIndex, handler_rows_for_commit},
         },
         backpressure::{BackpressureManager, BackpressureSubscriber},
@@ -179,7 +179,15 @@ impl<C> ConsensusHandler<C> {
             .expect("Should be able to read last consensus index");
         // stats is empty at the beginning of epoch.
         if !last_consensus_stats.stats.is_initialized() {
-            last_consensus_stats.stats = ConsensusStats::new(committee.size());
+            last_consensus_stats.stats = match epoch_store
+                .protocol_config()
+                .consensus_absent_rounds_min_gap_as_option()
+            {
+                Some(min_gap) => {
+                    ConsensusStats::V2(ConsensusStatsV2::new(committee.size(), min_gap))
+                }
+                None => ConsensusStats::new(committee.size()),
+            };
         }
         let transaction_scheduler =
             AsyncTransactionScheduler::start(execution_scheduler, epoch_store.clone());
@@ -191,7 +199,7 @@ impl<C> ConsensusHandler<C> {
 
         // Seed the gauges so series exist from epoch start, not only after the
         // first commit.
-        publish_scoring_gauges(&epoch_store, &committee, &metrics);
+        publish_scoring_gauges(&epoch_store, &committee, &metrics, &last_consensus_stats);
 
         Self {
             epoch_store,
@@ -418,6 +426,13 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                 .stats
                 .inc_num_messages(authority_index as usize, number_of_committed_headers);
         }
+        // The stats created at the start of the epoch decide whether absences
+        // are counted.
+        if let ConsensusStats::V2(stats) = &mut self.last_consensus_stats.stats {
+            for (authority_index, round) in consensus_output.committed_header_rounds() {
+                stats.record_committed_header_round(authority_index as usize, round);
+            }
+        }
 
         {
             let span = trace_span!("process_consensus_certs");
@@ -585,7 +600,12 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
             self.processed_cache.put(key, ());
         }
 
-        publish_scoring_gauges(&self.epoch_store, &self.committee, &self.metrics);
+        publish_scoring_gauges(
+            &self.epoch_store,
+            &self.committee,
+            &self.metrics,
+            &self.last_consensus_stats,
+        );
 
         fail_point_if!("correlated-crash-after-consensus-commit-boundary", || {
             let key = [commit_sub_dag_index, self.epoch_store.epoch()];
@@ -609,18 +629,23 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
 }
 
 /// Publishes the per-authority validator-scoring gauges sourced from
-/// `Scoreboard` and `ReportAggregator`. No-op when validator scores are
-/// disabled by protocol config.
+/// `Scoreboard`, `ReportAggregator` and the consensus stats after the last
+/// commit. No-op when validator scores are disabled by protocol config.
 fn publish_scoring_gauges(
     epoch_store: &AuthorityPerEpochStore,
     committee: &ConsensusCommittee,
     metrics: &AuthorityMetrics,
+    last_consensus_stats: &ExecutionIndicesWithStats,
 ) {
     if !epoch_store.protocol_config().calculate_validator_scores() {
         return;
     }
     let scores = epoch_store.scoreboard.current_scores();
     let invalid_reports = epoch_store.report_aggregator.invalid_reports_counts();
+    let round = last_consensus_stats.index.last_committed_round;
+    let presence = epoch_store
+        .scoreboard
+        .presence(&last_consensus_stats.stats, round);
     for (i, authority) in committee.authorities() {
         let labels = &[authority.hostname.as_str()];
         metrics
@@ -631,6 +656,38 @@ fn publish_scoring_gauges(
             .invalid_misbehavior_reports_by_authority
             .with_label_values(labels)
             .set(invalid_reports[i.value()] as i64);
+        if let Some(presence) = &presence {
+            let presence = presence[i.value()];
+            metrics
+                .validator_absent_rounds
+                .with_label_values(labels)
+                .set(presence.absent_rounds as i64);
+            metrics
+                .validator_rounds_without_committed_header
+                .with_label_values(labels)
+                .set(presence.rounds_without_committed_header as i64);
+            metrics
+                .validator_presence_credit
+                .with_label_values(labels)
+                .set(presence.credit as i64);
+        }
+    }
+    if presence.is_some() {
+        metrics.validator_presence_round.set(round as i64);
+    }
+    let epoch = epoch_store.epoch() as i64;
+    if metrics.validator_final_scores_epoch.get() != epoch {
+        if let Some(final_scores) = epoch_store.scoreboard.final_scores() {
+            // Drops the authorities of the previous epoch's committee.
+            metrics.validator_final_scores.reset();
+            for (i, authority) in committee.authorities() {
+                metrics
+                    .validator_final_scores
+                    .with_label_values(&[authority.hostname.as_str()])
+                    .set(final_scores[i.value()] as i64);
+            }
+            metrics.validator_final_scores_epoch.set(epoch);
+        }
     }
 }
 
@@ -1259,8 +1316,10 @@ mod tests {
     use super::*;
     use crate::{
         authority::{
-            AuthorityMetrics, authority_per_epoch_store::ConsensusStatsAPI,
-            backpressure::BackpressureManager, test_authority_builder::TestAuthorityBuilder,
+            AuthorityMetrics,
+            authority_per_epoch_store::{ConsensusStatsAPI, authority_per_epoch_store_tests},
+            backpressure::BackpressureManager,
+            test_authority_builder::TestAuthorityBuilder,
         },
         checkpoints::CheckpointServiceNoop,
         consensus_adapter::consensus_tests::{
@@ -1672,28 +1731,7 @@ mod tests {
         epoch_store.start_executing_synced_checkpoints().await;
         drop(consensus_handler);
 
-        let reopened =
-            crate::authority::authority_per_epoch_store::authority_per_epoch_store_tests::reopen(
-                &state,
-                &epoch_store,
-            );
-        // The commit boundary insists on a randomness manager; one whose DKG
-        // never completes keeps randomness out of the commits.
-        let randomness_manager = crate::epoch::randomness::RandomnessManager::try_new(
-            Arc::downgrade(&reopened),
-            Box::new(crate::mock_consensus::MockConsensusClient::new(
-                Arc::downgrade(&state),
-                crate::mock_consensus::ConsensusMode::Noop,
-            )),
-            iota_network::randomness::Handle::new_stub(),
-            network_config.validator_configs()[0].authority_key_pair(),
-        )
-        .await
-        .unwrap();
-        reopened
-            .set_randomness_manager(randomness_manager)
-            .await
-            .unwrap();
+        let reopened = reopen_for_handler(&state, &network_config, &epoch_store).await;
         let mut consensus_handler = new_handler(reopened.clone());
         for (round, index) in [(100, 1), (101, 2), (102, 3)] {
             consensus_handler
@@ -1707,6 +1745,372 @@ mod tests {
              before the switch"
         );
         assert!(reopened.is_executing_synced_checkpoints());
+    }
+
+    /// The handler counts absences and rounds with a committed header from the
+    /// committed headers, counts two headers of one author at one round once,
+    /// and after a restart resumes from the stored stats.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn consensus_handler_counts_absent_rounds() {
+        telemetry_subscribers::init_for_testing();
+        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+            config.set_scorer_version_for_testing(3);
+            config.set_calculate_validator_scores_for_testing(true);
+            config.set_pass_calculated_validator_scores_to_advance_epoch_for_testing(false);
+            config.set_consensus_absent_rounds_min_gap_for_testing(10);
+            // The second commit waits for the first to execute.
+            config.set_pcool_deterministic_validation_horizon_distance_for_testing(1);
+            config
+        });
+        let network_config =
+            iota_swarm_config::network_config_builder::ConfigBuilder::new_with_temp_dir()
+                .committee_size(NonZeroUsize::new(4).unwrap())
+                .build();
+        let state = TestAuthorityBuilder::new()
+            .with_network_config(&network_config, 0)
+            .build()
+            .await;
+        let epoch_store = state.epoch_store_for_testing().clone();
+        let consensus_committee = get_consensus_committee(epoch_store.epoch_start_state());
+        let backpressure_manager = BackpressureManager::new_for_tests();
+        let new_handler = |epoch_store: Arc<AuthorityPerEpochStore>| {
+            ConsensusHandler::new(
+                epoch_store,
+                state.clone(),
+                Arc::new(CheckpointServiceNoop {}),
+                state.execution_scheduler().clone(),
+                state.get_object_cache_reader().clone(),
+                Arc::new(ArcSwap::default()),
+                consensus_committee.clone(),
+                Arc::new(AuthorityMetrics::new(&Registry::new())),
+                backpressure_manager.subscribe(),
+            )
+        };
+        // Headers are (round, author, timestamp); the first one leads the
+        // commit. Headers that differ only in their timestamp are two headers
+        // of one author at one round.
+        let commit = |index: u32, headers: &[(u32, u8, u64)]| {
+            let headers: Vec<_> = headers
+                .iter()
+                .map(|&(round, author, timestamp_ms)| {
+                    VerifiedBlockHeader::new_for_test(
+                        TestBlockHeader::new(round, author)
+                            .set_timestamp_ms(timestamp_ms)
+                            .build(),
+                    )
+                })
+                .collect();
+            CommittedSubDag::new(
+                headers[0].reference(),
+                headers.clone(),
+                headers.iter().map(|header| header.reference()).collect(),
+                vec![],
+                headers[0].timestamp_ms(),
+                CommitRef::new(index, CommitDigest::MIN),
+                vec![],
+                vec![],
+            )
+        };
+        let commits = [
+            commit(1, &[(20, 1, 0), (10, 0, 0), (11, 0, 0)]),
+            commit(2, &[(40, 1, 0), (30, 0, 0), (11, 2, 1), (11, 2, 2)]),
+        ];
+        // Per authority: the absent rounds, and the rounds with a committed
+        // header.
+        let counts = |handler: &ConsensusHandler<CheckpointServiceNoop>| {
+            let ConsensusStats::V2(stats) = &handler.last_consensus_stats.stats else {
+                panic!("the setting makes the handler count absences");
+            };
+            (
+                stats.absent_rounds.clone(),
+                stats.num_committed_header_rounds.clone(),
+            )
+        };
+
+        let mut consensus_handler = new_handler(epoch_store.clone());
+        consensus_handler
+            .handle_consensus_output_for_test(commits[0].clone())
+            .await;
+        // Authority 0: a gap of 9 rounds, one below the minimum. Authority 1: a
+        // gap of 19.
+        assert_eq!(
+            counts(&consensus_handler),
+            (vec![0, 19, 0, 0], vec![2, 1, 0, 0])
+        );
+        // A restart between the two commits finds the stats of the first one.
+        let stored = consensus_handler.last_consensus_stats.clone();
+        authority_per_epoch_store_tests::store_last_consensus_stats(&epoch_store, &stored);
+
+        let authority =
+            consensus_committee.authority(consensus_committee.to_authority_index(1).unwrap());
+        let absent_rounds = |metrics: &AuthorityMetrics| {
+            metrics
+                .validator_absent_rounds
+                .with_label_values(&[authority.hostname.as_str()])
+                .get()
+        };
+        let metrics = consensus_handler.metrics.clone();
+        let mut second =
+            Box::pin(consensus_handler.handle_consensus_output_for_test(commits[1].clone()));
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(metrics.consensus_handler_leader_round.get(), 40);
+        assert_eq!(metrics.validator_presence_round.get(), 20);
+        assert_eq!(absent_rounds(&metrics), 19);
+        second.await;
+        assert_eq!(metrics.validator_presence_round.get(), 40);
+        assert_eq!(absent_rounds(&metrics), 38);
+        // Authority 0: a gap of 18. Authority 1: a gap of 19 more. Authority 2:
+        // a gap of exactly the minimum, with two headers at one round.
+        // Authority 3: nothing committed yet.
+        assert_eq!(
+            counts(&consensus_handler),
+            (vec![18, 38, 10, 0], vec![3, 2, 1, 0])
+        );
+        let after_both = consensus_handler.last_consensus_stats.clone();
+        drop(consensus_handler);
+
+        let reopened = reopen_for_handler(&state, &network_config, &epoch_store).await;
+        let mut consensus_handler = new_handler(reopened);
+        assert_eq!(consensus_handler.last_consensus_stats, stored);
+        assert_eq!(consensus_handler.metrics.validator_presence_round.get(), 20);
+        assert_eq!(absent_rounds(&consensus_handler.metrics), 19);
+        // The replay skips the first commit, which the stored stats include.
+        for commit in &commits {
+            consensus_handler
+                .handle_consensus_output_for_test(commit.clone())
+                .await;
+        }
+        assert_eq!(consensus_handler.last_consensus_stats, after_both);
+        assert_eq!(consensus_handler.metrics.validator_presence_round.get(), 40);
+    }
+
+    /// Scorer version 3 scores once, in the commit that completes the
+    /// EndOfPublish quorum, from the reports up to that commit and the
+    /// committed headers after it. A restart before that commit is flushed
+    /// computes the same scores again.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn scorer_v3_scores_in_the_end_of_publish_quorum_commit() {
+        use std::collections::BTreeMap;
+
+        use iota_types::messages_consensus::{
+            MisbehaviorObservationsV2, VersionedMisbehaviorReport,
+        };
+        use prometheus_filtered::prometheus::core::Collector;
+
+        use crate::authority::authority_per_epoch_store::scorer::MAX_SCORE;
+
+        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+            config.set_scorer_version_for_testing(3);
+            config.set_consensus_absent_rounds_min_gap_for_testing(10);
+            config.set_calculate_validator_scores_for_testing(true);
+            config
+        });
+        let network_config =
+            iota_swarm_config::network_config_builder::ConfigBuilder::new_with_temp_dir()
+                .committee_size(NonZeroUsize::new(4).unwrap())
+                .build();
+        let state = TestAuthorityBuilder::new()
+            .with_network_config(&network_config, 0)
+            .build()
+            .await;
+        let epoch_store = state.epoch_store_for_testing().clone();
+        let consensus_committee = get_consensus_committee(epoch_store.epoch_start_state());
+        let backpressure_manager = BackpressureManager::new_for_tests();
+        let metrics = Arc::new(AuthorityMetrics::new(&Registry::new()));
+        let new_handler = |epoch_store: Arc<AuthorityPerEpochStore>| {
+            ConsensusHandler::new(
+                epoch_store,
+                state.clone(),
+                Arc::new(CheckpointServiceNoop {}),
+                state.execution_scheduler().clone(),
+                state.get_object_cache_reader().clone(),
+                Arc::new(ArcSwap::default()),
+                consensus_committee.clone(),
+                metrics.clone(),
+                backpressure_manager.subscribe(),
+            )
+        };
+        let name = |index: u8| {
+            *epoch_store
+                .committee()
+                .authority_by_index(index.into())
+                .unwrap()
+        };
+        // A report from `reporter` that `offender` equivocated three times,
+        // which is past the allowance, or an empty one.
+        let report =
+            |reporter: u8, offender: Option<usize>| {
+                let mut equivocations = vec![0; 4];
+                if let Some(offender) = offender {
+                    equivocations[offender] = 3;
+                }
+                let observations = MisbehaviorObservationsV2 {
+                    faulty_blocks_provable: vec![0; 4],
+                    faulty_blocks_unprovable: vec![0; 4],
+                    missing_proposals: vec![0; 4],
+                    equivocations,
+                    invalid_bundle_parts: vec![0; 4],
+                };
+                (
+                    reporter,
+                    ConsensusTransaction::new_misbehavior_report(
+                        VersionedMisbehaviorReport::new_v2(name(reporter), 0, observations),
+                    ),
+                )
+            };
+        let end_of_publish = |author: u8| {
+            (
+                author,
+                ConsensusTransaction::new_end_of_publish(name(author)),
+            )
+        };
+        let commits = [
+            commit_with_transactions(
+                1,
+                1,
+                vec![report(1, Some(0)), report(2, Some(0)), report(0, None)],
+            ),
+            // Authority 3's report completes the report quorum after the
+            // EndOfPublish messages complete theirs, and its header is its
+            // only one.
+            commit_with_transactions(
+                2,
+                2,
+                vec![
+                    end_of_publish(0),
+                    end_of_publish(1),
+                    end_of_publish(2),
+                    report(3, Some(0)),
+                ],
+            ),
+            commit_with_transactions(
+                3,
+                3,
+                vec![report(0, Some(1)), report(2, Some(1)), report(3, Some(1))],
+            ),
+        ];
+        // Authority 0 equivocated. Authority 3 has a committed header in one of
+        // the 2 rounds: 65536 * (1_000_000 - 500_000) / (1_000_000 - 200_000).
+        let expected = vec![0, MAX_SCORE, MAX_SCORE, 40960];
+        let reports = |epoch_store: &AuthorityPerEpochStore| {
+            (0..4)
+                .map(|authority| {
+                    epoch_store
+                        .report_aggregator
+                        .received_reports_state_per_authority_snapshot(authority)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let published = |gauge: &prometheus_filtered::IntGaugeVec| -> BTreeMap<String, i64> {
+            gauge
+                .collect()
+                .iter()
+                .flat_map(|family| family.get_metric())
+                .map(|metric| {
+                    (
+                        metric.get_label()[0].value().to_string(),
+                        metric.get_gauge().value() as i64,
+                    )
+                })
+                .collect()
+        };
+        let by_hostname = |values: [u64; 4]| -> BTreeMap<String, i64> {
+            consensus_committee
+                .authorities()
+                .map(|(i, authority)| (authority.hostname.clone(), values[i.value()] as i64))
+                .collect()
+        };
+
+        // An authority of an earlier committee, dropped when the scores are final.
+        metrics
+            .validator_final_scores
+            .with_label_values(&["departed"])
+            .set(1);
+        let mut consensus_handler = new_handler(epoch_store.clone());
+        for commit in &commits[..2] {
+            consensus_handler
+                .handle_consensus_output_for_test(commit.clone())
+                .await;
+        }
+        assert_eq!(epoch_store.scoreboard.scores_for_change_epoch(), expected);
+        // The presence gauges show the parts of the score from the committed
+        // headers.
+        assert_eq!(
+            published(&metrics.validator_absent_rounds),
+            by_hostname([0; 4])
+        );
+        assert_eq!(
+            published(&metrics.validator_rounds_without_committed_header),
+            by_hostname([0, 0, 0, 1])
+        );
+        assert_eq!(
+            published(&metrics.validator_presence_credit),
+            by_hostname([MAX_SCORE, MAX_SCORE, MAX_SCORE, 40960])
+        );
+        // Only that commit stores them.
+        assert_eq!(
+            epoch_store.queued_final_validator_scores_for_tests(),
+            vec![None, Some(expected.clone())]
+        );
+        // A later commit changes neither the reports nor the scores.
+        let reports_after_quorum = reports(&epoch_store);
+        consensus_handler
+            .handle_consensus_output_for_test(commits[2].clone())
+            .await;
+        assert_eq!(reports(&epoch_store), reports_after_quorum);
+        assert_eq!(epoch_store.scoreboard.scores_for_change_epoch(), expected);
+        // The final scores stay published through the epoch change.
+        metrics.reset_on_reconfigure();
+        assert_eq!(metrics.validator_presence_round.get(), 0);
+        assert_eq!(
+            published(&metrics.validator_final_scores),
+            by_hostname(expected.clone().try_into().unwrap())
+        );
+        assert_eq!(
+            metrics.validator_final_scores_epoch.get(),
+            epoch_store.epoch() as i64
+        );
+        drop(consensus_handler);
+
+        // Nothing was flushed, so the restart replays the commits.
+        let reopened = reopen_for_handler(&state, &network_config, &epoch_store).await;
+        assert_eq!(reopened.scoreboard.current_scores(), vec![MAX_SCORE; 4]);
+        let mut consensus_handler = new_handler(reopened.clone());
+        for commit in &commits {
+            consensus_handler
+                .handle_consensus_output_for_test(commit.clone())
+                .await;
+        }
+        assert_eq!(reopened.scoreboard.scores_for_change_epoch(), expected);
+    }
+
+    /// [`authority_per_epoch_store_tests::reopen`] for a handler: the commit
+    /// boundary insists on a randomness manager, so the reopened store gets
+    /// one whose DKG never completes, which keeps randomness out of the
+    /// commits.
+    async fn reopen_for_handler(
+        state: &Arc<AuthorityState>,
+        network_config: &NetworkConfig,
+        epoch_store: &AuthorityPerEpochStore,
+    ) -> Arc<AuthorityPerEpochStore> {
+        let reopened = authority_per_epoch_store_tests::reopen(state, epoch_store);
+        let randomness_manager = crate::epoch::randomness::RandomnessManager::try_new(
+            Arc::downgrade(&reopened),
+            Box::new(crate::mock_consensus::MockConsensusClient::new(
+                Arc::downgrade(state),
+                crate::mock_consensus::ConsensusMode::Noop,
+            )),
+            iota_network::randomness::Handle::new_stub(),
+            network_config.validator_configs()[0].authority_key_pair(),
+        )
+        .await
+        .unwrap();
+        reopened
+            .set_randomness_manager(randomness_manager)
+            .await
+            .unwrap();
+        reopened
     }
 
     /// A commit mixing a shared-object certificate with an owned-object-only
@@ -2466,27 +2870,43 @@ mod tests {
     }
 
     /// A submitter already waiting for the status of an honest transaction
-    /// when a faulty validator's copy of it is dropped on its authenticator
-    /// is not told about the drop: the honest copy can still be kept, so the
-    /// submitter keeps waiting for its outcome. The consensus adapter that
-    /// submitted the transaction stops waiting for it at the drop, which
-    /// frees its in-flight slot. The same holds when the commit is replayed
-    /// over its saved verdicts, as after a restart.
+    /// when a copy of it with a failing authenticator is dropped is not told
+    /// about the drop: the honest copy can still be kept. The consensus
+    /// adapter stops waiting at the drop only when the copy was in its own
+    /// validator's block, which frees its in-flight slot; otherwise it waits
+    /// until the honest copy is kept. The same holds when the commit is
+    /// replayed over its saved verdicts, as after a restart. When the
+    /// authenticator names an input that is not visible, the submitter is
+    /// told as well, but only on the validator whose block held the copy.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn waiting_submitter_is_not_told_about_the_drop_of_a_failing_copy() {
+    async fn only_the_author_of_a_failing_copy_stops_waiting_at_its_drop() {
         let saved_error: IotaError =
             UserInputError::Unsupported("saved drop of a copy".to_string()).into();
-        for saved in [None, Some(saved_error)] {
-            assert_only_the_adapter_is_told_about_the_drop_of_a_failing_copy(saved).await;
+        for missing_input in [false, true] {
+            for own_copy in [true, false] {
+                for saved in [None, Some(saved_error.clone())] {
+                    assert_adapter_wait_at_the_drop_of_a_failing_copy(
+                        missing_input,
+                        own_copy,
+                        saved,
+                    )
+                    .await;
+                }
+            }
         }
     }
 
     /// Submits an honest transaction through a consensus adapter, then
-    /// handles a commit with a failing copy of it and a commit with the honest
-    /// transaction. With `saved`, the failing copy's drop is saved with that
-    /// error for the first commit before it is handled, so the commit repeats
-    /// the saved verdict instead of validating the copy.
-    async fn assert_only_the_adapter_is_told_about_the_drop_of_a_failing_copy(
+    /// handles a commit with a failing copy of it, in this validator's block
+    /// when `own_copy`, and a commit with the honest transaction. The copy's
+    /// authenticator names an input that is not visible when `missing_input`,
+    /// and fails its validity check otherwise. With
+    /// `saved`, the failing copy's drop is saved with that error for the first
+    /// commit before it is handled, so the commit repeats the saved verdict
+    /// instead of validating the copy.
+    async fn assert_adapter_wait_at_the_drop_of_a_failing_copy(
+        missing_input: bool,
+        own_copy: bool,
         saved: Option<IotaError>,
     ) {
         use crate::{
@@ -2504,25 +2924,35 @@ mod tests {
         let ids: Vec<_> = objects.iter().map(|object| object.id()).collect();
         let (state, epoch, mut handler) = four_member_committee_handler(objects).await;
         let honest = transfer_in_current_epoch(&state, &epoch, sender, &key, ids[0], ids[1]);
-        let failing_copy = copy_with_failing_authenticator(honest.data().transaction().clone());
+        let failing_copy =
+            copy_with_authenticator_input(honest.data().transaction().clone(), !missing_input);
+        let dropped_as = if missing_input {
+            PostConsensusDecision::DroppedCopyInputNotVisibleYet
+        } else {
+            PostConsensusDecision::DroppedCopy
+        };
         let digest = *honest.digest();
+        let own_index = u8::try_from(epoch.committee().authority_index(&state.name).unwrap())
+            .expect("a four-member committee index fits in a byte");
+        let copy_author = if own_copy {
+            own_index
+        } else {
+            (own_index + 1) % 4
+        };
         if let Some(error) = &saved {
             epoch
                 .persist_post_consensus_decisions(
                     1,
                     &[(
                         digest,
-                        SavedPostConsensusDecision::dropped(
-                            PostConsensusDecision::DroppedCopy,
-                            error,
-                        ),
+                        SavedPostConsensusDecision::dropped(dropped_as, error),
                     )],
                 )
                 .unwrap();
         }
 
-        // A consensus client that sequences nothing, so only the drop can end
-        // the adapter's wait.
+        // A consensus client that sequences nothing, so only the handler can
+        // end the adapter's wait.
         let adapter = Arc::new(ConsensusAdapter::new(
             Arc::new(MockConsensusClient::new(
                 Arc::downgrade(&state),
@@ -2538,7 +2968,7 @@ mod tests {
             ConsensusAdapterMetrics::new_test(),
             50,
         ));
-        let adapter_wait = adapter
+        let mut adapter_wait = adapter
             .submit(
                 ConsensusTransaction::new_user_transaction(honest.clone()),
                 None,
@@ -2559,7 +2989,10 @@ mod tests {
             .handle_consensus_output_for_test(commit_with_transactions(
                 1,
                 100,
-                vec![(1, ConsensusTransaction::new_user_transaction(failing_copy))],
+                vec![(
+                    copy_author,
+                    ConsensusTransaction::new_user_transaction(failing_copy),
+                )],
             ))
             .await;
 
@@ -2567,30 +3000,37 @@ mod tests {
         match &saved {
             Some(error) => assert_eq!(
                 verdict,
-                Some(SavedPostConsensusDecision::dropped(
-                    PostConsensusDecision::DroppedCopy,
-                    error
-                )),
+                Some(SavedPostConsensusDecision::dropped(dropped_as, error)),
                 "the commit must repeat the saved verdict"
             ),
-            None => assert!(
-                matches!(
-                    verdict.as_ref().map(|saved| saved.decision),
-                    Some(PostConsensusDecision::DroppedCopy)
-                ),
+            None => assert_eq!(
+                verdict.as_ref().map(|saved| saved.decision),
+                Some(dropped_as),
                 "{verdict:?}"
             ),
         }
-        tokio::time::timeout(Duration::from_secs(5), adapter_wait)
+        let at_the_drop = tokio::time::timeout(Duration::from_secs(5), &mut adapter_wait).await;
+        if own_copy {
+            at_the_drop
+                .expect("the adapter must stop waiting at the drop of its own copy")
+                .unwrap();
+        } else {
+            assert!(
+                at_the_drop.is_err(),
+                "the adapter must keep waiting at the drop of another validator's copy"
+            );
+        }
+        assert_eq!(
+            adapter.num_inflight_transactions(),
+            if own_copy { 0 } else { 1 }
+        );
+        let told = tokio::time::timeout(Duration::from_secs(5), &mut waiting_submitter)
             .await
-            .expect("the adapter must stop waiting at the drop of the copy")
-            .unwrap();
-        assert_eq!(adapter.num_inflight_transactions(), 0);
-        assert!(
-            tokio::time::timeout(Duration::from_secs(5), &mut waiting_submitter)
-                .await
-                .is_err(),
-            "the submitter must not get the failing copy's drop"
+            .is_ok();
+        assert_eq!(
+            told,
+            missing_input && own_copy,
+            "the submitter gets the drop only for an input not visible in its validator's copy"
         );
         handler
             .handle_consensus_output_for_test(commit_with_transactions(
@@ -2606,6 +3046,13 @@ mod tests {
                 .map(|saved| saved.decision),
             Some(PostConsensusDecision::Kept)
         );
+        if !own_copy {
+            tokio::time::timeout(Duration::from_secs(5), adapter_wait)
+                .await
+                .expect("the adapter must stop waiting once the honest copy is kept")
+                .unwrap();
+            assert_eq!(adapter.num_inflight_transactions(), 0);
+        }
     }
 
     /// `data` with a Move authenticator for its sender in place of its
@@ -2614,6 +3061,17 @@ mod tests {
     /// check at the commit.
     fn copy_with_failing_authenticator(
         data: Transaction,
+    ) -> iota_types::transaction::TransactionEnvelope {
+        copy_with_authenticator_input(data, true)
+    }
+
+    /// Like [`copy_with_failing_authenticator`], with the shared input the
+    /// authenticator declares `mutable` or read-only. The input does not
+    /// exist, so a read-only one passes the validity check and is not
+    /// visible at the commit.
+    fn copy_with_authenticator_input(
+        data: Transaction,
+        mutable: bool,
     ) -> iota_types::transaction::TransactionEnvelope {
         use iota_sdk_types::{
             MoveAuthenticator, MoveAuthenticatorV1, SharedObjectReference, UserSignature, Version,
@@ -2628,7 +3086,7 @@ mod tests {
                     vec![CallArg::Shared(SharedObjectReference::new(
                         ObjectId::random(),
                         Version::from(1),
-                        true,
+                        mutable,
                     ))],
                     vec![],
                     SharedObjectReference::new(sender.into(), Version::from(1), false),

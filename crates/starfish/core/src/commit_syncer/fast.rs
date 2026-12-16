@@ -43,6 +43,7 @@ use crate::{
     dag_state::{DagState, DataSource},
     error::{ConsensusError, ConsensusResult},
     header_synchronizer::HeaderSynchronizerHandle,
+    leader_schedule::backlog_last_interval_end,
     misbehavior_store::MisbehaviorStore,
     network::{FetchedCommitsAndTransactions, NetworkClient, SerializedTransactionsV2},
     sliding_window_schedule::SlidingWindowSchedule,
@@ -632,7 +633,7 @@ impl<C: NetworkClient> FastCommitSyncer<C> {
             .inspect_err(|e| {
                 inner
                     .misbehavior_store
-                    .record_fetch_fault(target_authority, e);
+                    .record_fault(e, None, [target_authority]);
             })?;
 
         // 2. Verify the response contains block headers that can certify the last returned commit,
@@ -693,7 +694,7 @@ impl<C: NetworkClient> FastCommitSyncer<C> {
                 Err(e) => {
                     inner
                         .misbehavior_store
-                        .record_fetch_fault(target_authority, &e);
+                        .record_fault(&e, None, [target_authority]);
                     return Err(e);
                 }
             };
@@ -703,13 +704,13 @@ impl<C: NetworkClient> FastCommitSyncer<C> {
                 &mut committed_tx_refs,
                 &mut first_commit_awaited,
             )
-            .inspect_err(|_| {
+            .inspect_err(|e| {
                 // Truncation drops whole entries and never corrupts or
                 // reorders one, so a malformed, uncommitted or out-of-order
                 // entry is the peer's fault.
                 inner
                     .misbehavior_store
-                    .record_faulty_transactions(None, [target_authority]);
+                    .record_fault(e, None, [target_authority]);
             })?;
             // Charged as the server charges, less each entry's ref and length
             // prefixes, so an honest server with the same budget stops first.
@@ -769,7 +770,7 @@ impl<C: NetworkClient> FastCommitSyncer<C> {
                 return Err(stream_error.unwrap_or_else(|| {
                     inner
                         .misbehavior_store
-                        .record_fetch_fault(target_authority, &mismatch);
+                        .record_fault(&mismatch, None, [target_authority]);
                     mismatch
                 }));
             }
@@ -834,67 +835,53 @@ impl<C: NetworkClient> FastCommitSyncer<C> {
     /// Fetches block headers needed for component reinitialization from the
     /// network. This is called when close_to_quorum mode is active and all
     /// pending fetches complete. Fetches headers for the maximum of
-    /// cached_rounds, gc_depth * 2, leader_schedule_window, and
-    /// commits_since_schedule_update to satisfy DagState cache, linearizer,
-    /// and leader schedule recovery requirements.
+    /// cached_rounds, gc_depth * 2, and the commits the leader-schedule scorer
+    /// replays to satisfy DagState cache, linearizer, and leader schedule
+    /// recovery requirements.
     async fn fetch_headers_for_reinitialization(
         inner: Arc<Inner<C>>,
     ) -> ConsensusResult<Vec<VerifiedBlockHeader>> {
         // We need headers for three purposes:
         // 1. DagState cache: at least cached_rounds commits back
         // 2. Linearizer recovery: at least gc_depth * 2 commits back
-        // 3. Leader schedule recovery: at least leader_schedule_window commits back, or all commits
-        //    since the last stored commit info (commits_since_schedule_update)
+        // 3. Leader schedule recovery: the commits the scorer replays
         // Fetch the maximum to satisfy all requirements
         let cached_rounds = inner.context.parameters.dag_state_cached_rounds;
         let gc_depth = inner.context.protocol_config.gc_depth();
-        let leader_schedule_window = inner.context.protocol_config.commits_per_schedule();
         // Get block refs from recent commits stored during fast sync
-        // TODO: The commits might not yet stored, but only fetched and pending
-        // processing.
-        let (last_commit_index, commits_since_schedule_update, block_refs) = {
+        let (last_commit_index, block_refs) = {
             let dag_state = inner.dag_state.read();
             let last_commit_index = dag_state.last_commit_index();
-            let last_commit_info_index = dag_state.last_commit_info_index();
-            let commits_since_schedule_update =
-                last_commit_index.saturating_sub(last_commit_info_index);
+            // Recovery replays the leader-schedule scorer up to the last commit,
+            // and a recovered backlog replays it up to the end of its last full
+            // interval as well; fetch enough commits to cover both replays so
+            // the replayed window matches a fully-synced node
+            let replay_end = backlog_last_interval_end(
+                dag_state.last_schedule_update_index(),
+                last_commit_index,
+                inner.context.protocol_config.commits_per_schedule(),
+            )
+            .unwrap_or(last_commit_index);
+            let window = inner.context.protocol_config.leader_schedule_window_size();
+            let replay_start = SlidingWindowSchedule::replay_start(replay_end, window);
             let num_commits = max(
-                commits_since_schedule_update,
-                max(leader_schedule_window, max(cached_rounds, gc_depth * 2)),
+                max(cached_rounds, gc_depth * 2),
+                last_commit_index
+                    .saturating_sub(replay_start)
+                    .saturating_add(1),
             );
-            // When the sliding-window leader schedule is enabled, recovery replays
-            // the scorer over `replay_start..=last`; fetch enough commits to cover
-            // that range so the replayed window matches a fully-synced node
-            let num_commits = if inner
-                .context
-                .protocol_config
-                .consensus_enable_sliding_window_leader_schedule()
-            {
-                let window = inner.context.protocol_config.leader_schedule_window_size();
-                let replay_start = SlidingWindowSchedule::replay_start(last_commit_index, window);
-                max(
-                    num_commits,
-                    last_commit_index
-                        .saturating_sub(replay_start)
-                        .saturating_add(1),
-                )
-            } else {
-                num_commits
-            };
             let block_refs = dag_state.get_block_refs_for_recent_commits(num_commits);
-            (last_commit_index, commits_since_schedule_update, block_refs)
+            (last_commit_index, block_refs)
         };
 
         let max_headers_per_fetch = inner.context.parameters.max_headers_per_commit_sync_fetch;
 
         info!(
-            "[{}] Fetching {} block headers for reinitialization (cached_rounds={}, gc_depth*2={}, leader_schedule_window={}, commits_since_schedule_update={})",
+            "[{}] Fetching {} block headers for reinitialization (cached_rounds={}, gc_depth*2={})",
             inner.sync_type.as_str(),
             block_refs.len(),
             cached_rounds,
             gc_depth * 2,
-            leader_schedule_window,
-            commits_since_schedule_update
         );
 
         let mut target_authorities: Vec<_> = inner
@@ -978,9 +965,7 @@ impl<C: NetworkClient> FastCommitSyncer<C> {
                                 break;
                             }
                             Err(e) => {
-                                inner
-                                    .misbehavior_store
-                                    .record_faulty_block(authority, None, &e);
+                                inner.misbehavior_store.record_fault(&e, None, [authority]);
                                 record_headers_for_reinitialization_failure(
                                     &inner,
                                     &mut failed_authorities,
@@ -996,7 +981,7 @@ impl<C: NetworkClient> FastCommitSyncer<C> {
                         }
                     }
                     Ok(Err(e)) => {
-                        inner.misbehavior_store.record_fetch_fault(authority, &e);
+                        inner.misbehavior_store.record_fault(&e, None, [authority]);
                         record_headers_for_reinitialization_failure(
                             &inner,
                             &mut failed_authorities,
@@ -1428,18 +1413,11 @@ mod tests {
         }
 
         fn fast_sync_context() -> Arc<Context> {
-            let (mut context, _) = Context::new_for_test(4);
-            context
-                .protocol_config
-                .set_consensus_fast_commit_sync_for_testing(true);
-            Arc::new(context)
+            Arc::new(Context::new_for_test(4).0)
         }
 
         fn fast_sync_context_with_budget(byte_budget: usize) -> Arc<Context> {
             let (mut context, _) = Context::new_for_test(4);
-            context
-                .protocol_config
-                .set_consensus_fast_commit_sync_for_testing(true);
             context.parameters.max_fast_commit_sync_transaction_bytes = byte_budget;
             Arc::new(context)
         }
@@ -1843,9 +1821,6 @@ mod tests {
         ] {
             let (mut context, _) = Context::new_for_test(4);
             context
-                .protocol_config
-                .set_consensus_fast_commit_sync_for_testing(true);
-            context
                 .parameters
                 .enable_block_stream_reset_on_fast_sync_exit = enabled;
             let context = Arc::new(context);
@@ -1894,9 +1869,6 @@ mod tests {
         /// serve, and reports the order peers were asked in.
         async fn asked_peers(enabled: bool, voters: &[u8]) -> Vec<AuthorityIndex> {
             let (mut context, _) = Context::new_for_test(4);
-            context
-                .protocol_config
-                .set_consensus_fast_commit_sync_for_testing(true);
             context
                 .parameters
                 .enable_commit_sync_peer_selection_by_commit_votes = enabled;
@@ -1961,9 +1933,6 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn reinitialization_asks_voters_first() {
             let (mut context, _) = Context::new_for_test(4);
-            context
-                .protocol_config
-                .set_consensus_fast_commit_sync_for_testing(true);
             context.parameters.enable_peer_responsiveness_ranking = true;
             let context = Arc::new(context);
             for peer in [1, 2] {
@@ -2014,9 +1983,6 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn reinitialization_drops_preference_for_a_failed_voter() {
             let (mut context, _) = Context::new_for_test(4);
-            context
-                .protocol_config
-                .set_consensus_fast_commit_sync_for_testing(true);
             context.parameters.max_headers_per_commit_sync_fetch = 1;
             let context = Arc::new(context);
             let headers: Vec<_> = (0..2)
@@ -2094,11 +2060,7 @@ mod tests {
         const FAILURE_PENALTY_MS: f64 = 2_000.0;
 
         fn fast_sync_context(committee_size: usize) -> Arc<Context> {
-            let (mut context, _) = Context::new_for_test(committee_size);
-            context
-                .protocol_config
-                .set_consensus_fast_commit_sync_for_testing(true);
-            Arc::new(context)
+            Arc::new(Context::new_for_test(committee_size).0)
         }
 
         #[tokio::test]

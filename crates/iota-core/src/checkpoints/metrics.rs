@@ -23,10 +23,15 @@ pub struct CheckpointMetrics {
     pub last_skipped_checkpoint_signature_submission: IntGauge,
     pub last_ignored_checkpoint_signature_received: IntGauge,
     pub highest_accumulated_epoch: IntGauge,
+    /// The validator scores that this node passed to the last change-epoch
+    /// transaction it created, after the cut for refuted attestations, by
+    /// validator's hostname.
+    pub advance_epoch_scores: IntGaugeVec,
     pub checkpoint_creation_latency: Histogram,
     pub commits_per_checkpoint: Histogram,
     pub remote_checkpoint_forks: IntCounter,
     pub split_brain_checkpoint_forks: IntCounter,
+    pub conflicting_checkpoint_signatures: IntCounterVec,
     pub last_created_checkpoint_age: Histogram,
     pub last_certified_checkpoint_age: Histogram,
 }
@@ -120,6 +125,14 @@ impl CheckpointMetrics {
                 registry
             )
             .unwrap(),
+            advance_epoch_scores: register_int_gauge_vec_with_registry!(
+                "advance_epoch_scores",
+                "Validator scores passed to the last change-epoch transaction this node created, after the cut for refuted attestations, by validator's hostname",
+                &["authority"],
+                registry;
+                MetricLevel::Warn,
+            )
+            .unwrap(),
             checkpoint_creation_latency: register_histogram_with_registry!(
                 "checkpoint_creation_latency",
                 "Latency from consensus commit timestamp to local checkpoint creation in milliseconds",
@@ -146,6 +159,13 @@ impl CheckpointMetrics {
                 "Number of checkpoints that have resulted in a split brain",
                 registry;
                 MetricLevel::Info,
+            )
+            .unwrap(),
+            conflicting_checkpoint_signatures: register_int_counter_vec_with_registry!(
+                "conflicting_checkpoint_signatures",
+                "Number of checkpoint signatures ignored because their validator already signed another summary of that checkpoint that differs from the local one",
+                &["signer"],
+                registry
             )
             .unwrap(),
         };

@@ -896,10 +896,12 @@ fn write_history_archive(damaged: bool) -> tempfile::TempDir {
 async fn history_archive_reader(
     archive: &std::path::Path,
     starting_checkpoint_number: CheckpointSequenceNumber,
+    data_limit: Option<usize>,
 ) -> CheckpointReader {
     let config = CheckpointReaderConfig {
         reader_options: ReaderOptions {
             tick_interval_ms: 10,
+            data_limit: data_limit.unwrap_or_default(),
             ..Default::default()
         },
         ingestion_path: None,
@@ -918,7 +920,7 @@ async fn historical_reader_reads_every_checkpoint_of_an_archive() {
     let archive = write_history_archive(false);
     // Starting at 1 begins in the middle of `0.chk`.
     for start in [0, 1] {
-        let mut reader = history_archive_reader(archive.path(), start).await;
+        let mut reader = history_archive_reader(archive.path(), start, None).await;
         for seq in start..4 {
             let checkpoint = timeout(Duration::from_secs(10), reader.checkpoint())
                 .await
@@ -930,14 +932,41 @@ async fn historical_reader_reads_every_checkpoint_of_an_archive() {
     }
 }
 
-/// A checkpoint file that ends early because a blob declares a length beyond
-/// the file is a read error for that file: the reader sends none of its
-/// checkpoints, retries, and keeps running.
+/// The reader stops at the data limit, even in the middle of a checkpoint file.
 #[tokio::test]
-async fn historical_reader_rejects_a_checkpoint_file_with_a_blob_length_beyond_the_file() {
-    let archive = write_history_archive(true);
-    let mut reader = history_archive_reader(archive.path(), 0).await;
-    // A panic in the reader task closes the channel and ends this wait early.
+async fn historical_reader_stops_at_the_data_limit_in_the_middle_of_a_file() {
+    let archive = write_history_archive(false);
+    // Checkpoint 0 alone exceeds a data limit of 1 byte.
+    let mut reader = history_archive_reader(archive.path(), 0, Some(1)).await;
+    let checkpoint = timeout(Duration::from_secs(2), reader.checkpoint())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(checkpoint.checkpoint_summary.sequence_number, 0);
+    // Checkpoint 1 is in the same file, `0.chk`.
+    assert!(
+        timeout(Duration::from_secs(2), reader.checkpoint())
+            .await
+            .is_err()
+    );
+    reader.shutdown().await.unwrap();
+}
+
+/// A checkpoint file that ends early because a blob declares a length beyond
+/// the file is a read error for that file: the reader sends all the checkpoints
+/// before the damaged one, retries, and keeps running.
+#[tokio::test]
+async fn historical_reader_rejects_a_checkpoint_with_a_blob_length_beyond_the_file() {
+    let archive = write_history_archive(true); // checkpoint 0 is valid, checkpoint 1 is damaged
+    let mut reader = history_archive_reader(archive.path(), 0, None).await;
+    // The first checkpoint should be read without errors.
+    let checkpoint = timeout(Duration::from_secs(2), reader.checkpoint())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(checkpoint.checkpoint_summary.sequence_number, 0);
+    // The checkpoint has an invalid blob length and causes the HistoricalReader
+    // to return an error on each retry.
     assert!(
         timeout(Duration::from_secs(2), reader.checkpoint())
             .await
@@ -966,7 +995,7 @@ async fn historical_reader_rejects_a_manifest_whose_files_leave_a_gap() {
             finalize_manifest(manifest).unwrap(),
         )
         .unwrap();
-        let mut reader = history_archive_reader(archive.path(), 0).await;
+        let mut reader = history_archive_reader(archive.path(), 0, None).await;
         // A panic in the reader task closes the channel and ends this wait
         // early.
         assert!(

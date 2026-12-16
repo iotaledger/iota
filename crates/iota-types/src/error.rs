@@ -355,7 +355,6 @@ pub enum UserInputError {
         "Invalid authenticator function ref field value found for the account {account_object_id}"
     )]
     InvalidAuthenticatorFunctionRefField { account_object_id: ObjectId },
-
     #[error("Package {package_id} is in the `MoveAuthenticator` input that is unsupported")]
     PackageIsInMoveAuthenticatorInput { package_id: ObjectId },
     #[error(
@@ -420,6 +419,19 @@ pub enum UserInputError {
         "A transaction with a transaction dependency input must set an epoch expiration equal to the current epoch"
     )]
     TransactionDependencyRequiresExpiration,
+    #[error(
+        "Account {address} is already explicit: the address has been claimed, or another claim of it was accepted earlier in this epoch"
+    )]
+    AccountAlreadyExplicit { address: Address },
+    #[error(
+        "Account {address} is explicit, so it must sign with a MoveAuthenticator, not a plain signature"
+    )]
+    PlainSignatureForExplicitAccount { address: Address },
+    #[error("Account {address} has another claim pending on this validator: {pending_transaction}")]
+    AccountClaimPending {
+        address: Address,
+        pending_transaction: TransactionDigest,
+    },
 }
 
 /// Formats `version` as " at version {version}", or as nothing when it is
@@ -860,6 +872,9 @@ pub enum VMMemoryLimitExceededSubStatusCode {
     OBJECT_RUNTIME_CACHE_LIMIT_EXCEEDED = 5,
     OBJECT_RUNTIME_STORE_LIMIT_EXCEEDED = 6,
     TOTAL_EVENT_SIZE_LIMIT_EXCEEDED = 7,
+    // 8 and 9 are upstream codes that are not ported; later codes keep
+    // upstream's numbers.
+    OBJECT_RUNTIME_LOADED_VALUE_SIZE_LIMIT_EXCEEDED = 10,
 }
 
 pub type IotaResult<T = ()> = Result<T, IotaError>;
@@ -993,6 +1008,8 @@ impl IotaError {
                     UserInputError::InputObjectNotAvailableAtCommit { .. } => false,
                     // The dependency may still be submitted or executed.
                     UserInputError::TransactionDependencyNotFound { .. } => true,
+                    // As a lock conflict on an owned object.
+                    UserInputError::AccountClaimPending { .. } => false,
                     _ => false,
                 }
             }
@@ -1033,6 +1050,8 @@ impl IotaError {
             IotaError::IncorrectSigner { .. } => false,
             IotaError::UnknownSigner { .. } => false,
             IotaError::InvalidAuthenticator => false,
+            IotaError::InvalidMoveAuthenticatorDigest => false,
+            IotaError::MoveAuthenticatorExecutionFailure { .. } => false,
 
             // Transaction lifecycle — non-retryable
             IotaError::TransactionExpired => false,
@@ -1106,6 +1125,7 @@ pub fn categorize(error: &IotaError) -> ErrorCategory {
                 ErrorCategory::InvalidTransaction
             }
             UserInputError::TransactionDependencyNotFound { .. } => ErrorCategory::Aborted,
+            UserInputError::AccountClaimPending { .. } => ErrorCategory::LockConflict,
             _ => ErrorCategory::InvalidTransaction,
         },
         IotaError::InvalidSignature { .. }
@@ -1113,6 +1133,9 @@ pub fn categorize(error: &IotaError) -> ErrorCategory {
         | IotaError::SignerSignatureNumberMismatch { .. }
         | IotaError::IncorrectSigner { .. }
         | IotaError::UnknownSigner { .. }
+        | IotaError::InvalidAuthenticator
+        | IotaError::InvalidMoveAuthenticatorDigest
+        | IotaError::MoveAuthenticatorExecutionFailure { .. }
         | IotaError::TransactionExpired => ErrorCategory::InvalidTransaction,
 
         IotaError::ObjectLockConflict { .. } => ErrorCategory::LockConflict,

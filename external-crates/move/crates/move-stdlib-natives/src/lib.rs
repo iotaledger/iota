@@ -37,6 +37,7 @@ impl GasParameters {
         Self {
             bcs: bcs::GasParameters {
                 to_bytes: bcs::ToBytesGasParameters {
+                    per_input_abstract_unit: None,
                     per_byte_serialized: 0.into(),
                     legacy_min_output_size: 0.into(),
                     failure: 0.into(),

@@ -278,7 +278,9 @@ fn parse_transaction_proto(
 ///   - `events.events.sender` - the sender that triggered the event
 ///   - `events.events.event_type` - the type of the event
 ///   - `events.events.bcs_contents` - the full BCS-encoded contents of the event
-///   - `events.events.json_contents` - the JSON-encoded contents of the event
+///   - `events.events.json_contents` - the JSON-encoded contents of the event, returned only when
+///     this exact path is named in the read mask (a `*` wildcard or bare parent does not include
+///     it)
 ///
 /// ## Checkpoint Fields
 /// - `checkpoint` - the checkpoint that included the transaction. Requires

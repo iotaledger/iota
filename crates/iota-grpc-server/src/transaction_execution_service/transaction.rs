@@ -10,12 +10,17 @@ use iota_grpc_types::{
     v1::{
         bcs::{self as grpc_bcs, BcsData},
         command::{CommandOutput, CommandOutputs, CommandResult, CommandResults},
-        event as grpc_event, object as grpc_obj, signatures as grpc_sig, transaction as grpc_tx,
+        event as grpc_event, signatures as grpc_sig, transaction as grpc_tx,
     },
 };
 use iota_sdk_types::{Transaction, TransactionEffects, TransactionEvents, TypeTag, UserSignature};
 
-use crate::{GrpcReader, error::RpcError, merge::Merge, utils::render_json};
+use crate::{
+    GrpcReader,
+    error::RpcError,
+    merge::Merge,
+    utils::{mask_names_field, render_json},
+};
 
 /// Source for building ExecutedTransaction using the Merge trait
 pub struct TransactionReadSource<'a> {
@@ -82,16 +87,20 @@ impl Merge<&TransactionReadSource<'_>> for grpc_tx::ExecutedTransaction {
 
         // Handle input_objects if requested
         if let Some(input_objects_mask) = mask.subtree(Self::INPUT_OBJECTS_FIELD.name) {
-            self.input_objects = Some(grpc_obj::Objects::merge_from(
+            self.input_objects = Some(crate::merge::merge_objects(
                 source.input_objects.clone(),
+                &source.reader,
+                source.config.max_json_move_value_size,
                 &input_objects_mask,
             )?);
         }
 
         // Handle output_objects if requested
         if let Some(output_objects_mask) = mask.subtree(Self::OUTPUT_OBJECTS_FIELD.name) {
-            self.output_objects = Some(grpc_obj::Objects::merge_from(
+            self.output_objects = Some(crate::merge::merge_objects(
                 source.output_objects.clone(),
+                &source.reader,
+                source.config.max_json_move_value_size,
                 &output_objects_mask,
             )?);
         }
@@ -244,7 +253,7 @@ impl Merge<&TransactionReadSource<'_>> for grpc_tx::TransactionEvents {
         if mask
             .subtree(Self::EVENTS_FIELD.name)
             .is_some_and(|event_mask| {
-                event_mask.contains(grpc_event::Event::JSON_CONTENTS_FIELD.name)
+                mask_names_field(&event_mask, grpc_event::Event::JSON_CONTENTS_FIELD.name)
             })
         {
             match self.events.as_mut() {
@@ -441,7 +450,7 @@ impl Merge<&CommandOutputReadSource<'_>> for CommandOutput {
             self.bcs = Some(BcsData::default().with_data(source.bcs_bytes.to_vec()));
         }
 
-        if mask.contains(Self::JSON_FIELD.name) {
+        if mask_names_field(mask, Self::JSON_FIELD.name) {
             self.json = render_json(
                 source.reader.clone(),
                 source.config.max_json_move_value_size,

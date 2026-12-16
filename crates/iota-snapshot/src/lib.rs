@@ -11,6 +11,7 @@
 #[cfg(test)]
 mod tests;
 
+mod download_queue;
 pub mod progress;
 pub mod reader;
 pub mod restore;
@@ -39,7 +40,7 @@ use iota_core::{
     epoch::committee_store::CommitteeStore,
     global_state_hasher::GlobalStateHasher,
 };
-use iota_sdk_types::{ObjectId, ObjectReference};
+use iota_sdk_types::{Digest, ObjectId, ObjectReference};
 use iota_storage::{
     FileCompression, SHA3_BYTES, compute_sha3_checksum, object_store::util::path_to_filesystem,
 };
@@ -192,9 +193,27 @@ const FILE_METADATA_BYTES: usize =
 
 pub fn default_download_concurrency() -> NonZeroUsize {
     const MAX_PARALLEL_DOWNLOADS: usize = 8;
-    let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    NonZeroUsize::new(cores.saturating_sub(1).clamp(1, MAX_PARALLEL_DOWNLOADS))
-        .unwrap_or(NonZeroUsize::MIN)
+    cores_minus_one_capped_at(logical_cores(), MAX_PARALLEL_DOWNLOADS)
+}
+
+/// How many partitions to insert at the same time by default.
+pub fn default_insert_concurrency() -> NonZeroUsize {
+    default_insert_concurrency_for_cores(logical_cores())
+}
+
+/// How many partitions to insert at the same time by default on a host with
+/// `cores` logical cores.
+fn default_insert_concurrency_for_cores(cores: usize) -> NonZeroUsize {
+    const MAX_PARALLEL_INSERTS: usize = 4;
+    cores_minus_one_capped_at(cores, MAX_PARALLEL_INSERTS)
+}
+
+fn logical_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
+}
+
+fn cores_minus_one_capped_at(cores: usize, max: usize) -> NonZeroUsize {
+    NonZeroUsize::new(cores.saturating_sub(1).min(max)).unwrap_or(NonZeroUsize::MIN)
 }
 
 #[derive(
@@ -221,15 +240,15 @@ pub struct FileMetadata {
 impl FileMetadata {
     pub fn file_path(&self, dir_path: &Path) -> Path {
         match self.file_type {
-            FileType::Object => {
-                dir_path.child(&*format!("{}_{}.obj", self.bucket_num, self.part_num))
-            }
-            FileType::Reference => {
-                dir_path.child(&*format!("{}_{}.ref", self.bucket_num, self.part_num))
-            }
+            FileType::Object => dir_path
+                .clone()
+                .join(&*format!("{}_{}.obj", self.bucket_num, self.part_num)),
+            FileType::Reference => dir_path
+                .clone()
+                .join(&*format!("{}_{}.ref", self.bucket_num, self.part_num)),
             // EPOCH_INFO is a singleton per snapshot, so bucket/part numbers
             // do not contribute to the filename.
-            FileType::EpochInfo => dir_path.child("EPOCH_INFO"),
+            FileType::EpochInfo => dir_path.clone().join("EPOCH_INFO"),
         }
     }
     pub fn local_file_path(&self, root_path: &std::path::Path, dir_path: &Path) -> Result<PathBuf> {
@@ -607,6 +626,48 @@ pub fn create_file_metadata(
     Ok(file_metadata)
 }
 
+/// The live objects of a restore of the end of epoch `epoch` do not hash to
+/// the root state digest they are checked against.
+#[derive(Debug)]
+pub struct LiveObjectDigestMismatch {
+    pub epoch: u64,
+    /// The root state digest the live objects are checked against.
+    pub expected: Digest,
+    /// Where `expected` comes from, e.g. "the commitment of the epoch".
+    pub expected_from: &'static str,
+    /// The root state digest of the live objects.
+    pub local: Digest,
+    /// Where the live objects were read from, e.g. "the snapshot's
+    /// reference files".
+    pub read_from: &'static str,
+}
+
+impl std::fmt::Display for LiveObjectDigestMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "end of epoch {}: the root state digest {} of {} does not match the root state digest \
+             {} of {}",
+            self.epoch, self.local, self.read_from, self.expected, self.expected_from
+        )
+    }
+}
+
+impl std::error::Error for LiveObjectDigestMismatch {}
+
+/// Seeds the restored database with the state at the start of the epoch after
+/// `epoch`. With `verify`, also checks the restored live objects against
+/// `state_hash`.
+///
+/// # Errors
+///
+/// Returns a [`LiveObjectDigestMismatch`] if `verify` is set and the restored
+/// live objects do not hash to `state_hash`.
+///
+/// # Panics
+///
+/// Panics if the checkpoint store holds no last checkpoint of `epoch` or
+/// cannot be read, or if the epoch start configuration cannot be built.
 pub async fn setup_db_state(
     epoch: u64,
     state_hash: GlobalStateHash,
@@ -649,12 +710,16 @@ pub async fn setup_db_state(
                 .await?
                 .digest(),
         );
-        assert_eq!(
-            root_digest, local_digest,
-            "End of epoch {} root state digest {} does not match \
-                local root state hash {} after restoring db from formal snapshot",
-            epoch, root_digest.digest, local_digest.digest,
-        );
+        if root_digest != local_digest {
+            return Err(LiveObjectDigestMismatch {
+                epoch,
+                expected: root_digest.digest,
+                expected_from: "the snapshot's reference files",
+                local: local_digest.digest,
+                read_from: "the restored database",
+            }
+            .into());
+        }
         println!("DB live object state verification completed successfully!");
     }
 
@@ -690,11 +755,6 @@ pub async fn accumulate_live_object_iter(
         GlobalStateHasher::accumulate_live_object(&mut acc, &live_object?);
         accum_counter.fetch_add(1, Ordering::Relaxed);
     }
-    let num_accumulated = accum_counter.load(Ordering::Relaxed);
-    assert!(
-        num_accumulated <= num_live_objects,
-        "Accumulated more objects ({num_accumulated}) than expected ({num_live_objects})"
-    );
     accum_ticker.finish_with_message("DB live object accumulation completed");
     Ok(acc)
 }

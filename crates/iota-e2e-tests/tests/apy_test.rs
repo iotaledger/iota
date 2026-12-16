@@ -10,7 +10,7 @@ use iota_types::{
     crypto::{AccountPrivateKey, get_key_pair_from_rng},
     gas_coin::NANOS_PER_IOTA,
 };
-use test_cluster::TestClusterBuilder;
+use test_cluster::{ProtocolEnvOverride, TestClusterBuilder};
 
 /// This e2e test ensures that the tokenomics implementation gives an ~6% APY
 /// under certain assumptions. These assumptions are:
@@ -51,6 +51,15 @@ use test_cluster::TestClusterBuilder;
 /// epoch 1, this is totally fine.
 #[sim_test]
 async fn test_apy() {
+    // Full rewards for every validator: scores must not lower the payout.
+    let _env = ProtocolEnvOverride::new(&[
+        ("IOTA_PROTOCOL_CONFIG_OVERRIDE_ENABLE", "1"),
+        (
+            "IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE_PASS_CALCULATED_VALIDATOR_SCORES_TO_ADVANCE_EPOCH",
+            "false",
+        ),
+    ]);
+
     // clean up the `cached` cache before running the test.
     #[cfg(msim)]
     {

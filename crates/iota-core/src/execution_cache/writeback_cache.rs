@@ -1120,20 +1120,22 @@ impl WritebackCache {
         }
 
         // Write children before parents to ensure that readers do not observe a parent
-        // object before its most recent children are visible.
+        // object before its most recent children are visible. Packages are written first too,
+        // so that no reader observes an object before the package that defines its type.
         for (object_id, object) in written.iter() {
-            if object.is_child_object() {
+            if object.is_child_object() || object.is_package() {
                 self.write_object_entry(object_id, object.version(), object.clone().into());
+            }
+
+            if object.is_package() {
+                debug!("caching package: {:?}", object.object_ref());
+                self.packages
+                    .insert(*object_id, PackageObject::new(object.clone()));
             }
         }
         for (object_id, object) in written.iter() {
-            if !object.is_child_object() {
+            if !object.is_child_object() && !object.is_package() {
                 self.write_object_entry(object_id, object.version(), object.clone().into());
-                if object.is_package() {
-                    debug!("caching package: {:?}", object.object_ref());
-                    self.packages
-                        .insert(*object_id, PackageObject::new(object.clone()));
-                }
             }
         }
 

@@ -33,6 +33,7 @@ The gRPC API provides the following services:
 - `ListDynamicFields` **[FM]**: List dynamic fields owned by a parent object with pagination.
 - `ListOwnedObjects` **[FM]**: List objects owned by an address with optional type filtering and pagination.
 - `GetCoinInfo`: Get coin metadata, treasury cap, and regulated coin metadata.
+- `ListSmartAccountsByKey` **[FM]**: List the SmartAccounts a public key is attached to, with pagination.
 
 ### Move Package Service
 

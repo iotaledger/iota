@@ -11,29 +11,48 @@
 //! package, which contains a basic implementation of an abstract account
 //! inspired by the `examples/move/iotaccount` implementation. This is needed in
 //! order to not depend on an external folder and to enable easier changes to
-//! the Move code.
+//! the Move code. The built-in authenticator tests publish
+//! `./tests/abstract_account/builtin_abstract_account` on top of it, since
+//! that package needs framework modules that protocol version 42 brings.
 use std::{net::SocketAddr, str::FromStr};
 
 use fastcrypto::{
     ed25519::Ed25519Signature,
     encoding::{Encoding, Hex},
+    hash::HashFunction,
     traits::Authenticator,
 };
 use iota_config::transaction_deny_config::TransactionDenyConfigBuilder;
 use iota_core::authority_client::validator::ValidatorAPI;
+use iota_json_rpc_api::IndexerApiClient;
 use iota_json_rpc_types::{DryRunTransactionBlockResponse, IotaTransactionBlockEffectsAPI};
 use iota_keys::keystore::AccountKeystore;
 use iota_macros::sim_test;
 use iota_protocol_config::{PerObjectCongestionControlMode, ProtocolConfig};
+use iota_sdk_crypto::{
+    Signer, ed25519::Ed25519PrivateKey, secp256k1::Secp256k1PrivateKey,
+    secp256r1::Secp256r1PrivateKey, simple::SimpleKeypair,
+};
 use iota_sdk_types::{
     Address, Argument, ExecutionError, Identifier, MoveAuthenticatorV1, MoveLocation, ObjectId,
-    ObjectReference, OwnedObjectReference, Owner, ProgrammableTransaction, SharedObjectReference,
-    SignatureScheme, Transaction, TransactionEffects, TypeTag, UserSignature, WriteKind,
-    crypto::{Intent, SimpleSignature},
+    ObjectReference, OwnedObjectReference, Owner, PersonalMessage, ProgrammableTransaction,
+    SenderSignedTransaction, SharedObjectReference, SignatureScheme, Transaction,
+    TransactionEffects, TypeTag, UserSignature, WriteKind,
+    crypto::{
+        Intent, IntentMessage, MultisigAggregatedSignature, MultisigCommittee, MultisigMember,
+        PasskeyAuthenticator, SimpleSignature,
+    },
+    key_proof::key_proof_message_v1,
 };
-use iota_test_transaction_builder::{publish_basics_package, publish_package};
+use iota_test_transaction_builder::{
+    publish_basics_package, publish_package, publish_package_with_unpublished_deps,
+};
 use iota_types::{
     IOTA_FRAMEWORK_PACKAGE_ID,
+    account_abstraction::builtin_authenticator_functions::{
+        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME, BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME,
+        INVALID_SIGNATURE_ERROR_CODE,
+    },
     base_types::AuthorityName,
     crypto::PublicKey,
     effects::{TransactionEffectsAPI, TransactionEffectsExt},
@@ -43,12 +62,28 @@ use iota_types::{
     programmable_transaction_builder::ProgrammableTransactionBuilder,
     quorum_driver_types::QuorumDriverResponse,
     transaction::{
-        CallArg, TEST_ONLY_GAS_UNIT_FOR_HEAVY_COMPUTATION_STORAGE, TransactionAPI,
-        TransactionEnvelope,
+        CallArg, DEFAULT_VALIDATOR_GAS_PRICE, TEST_ONLY_GAS_UNIT_FOR_HEAVY_COMPUTATION_STORAGE,
+        TransactionAPI, TransactionEnvelope,
     },
 };
 use move_command_line_common::error_bitset::ErrorBitset;
+use p256::pkcs8::DecodePublicKey;
+use passkey_authenticator::{Authenticator as PasskeyClient, UserCheck, UserValidationMethod};
+use passkey_client::Client as WebAuthnClient;
+use passkey_types::{
+    Bytes, Passkey,
+    ctap2::{Aaguid, Ctap2Error},
+    rand::random_vec,
+    webauthn::{
+        AttestationConveyancePreference, CredentialCreationOptions, CredentialRequestOptions,
+        PublicKeyCredentialCreationOptions, PublicKeyCredentialParameters,
+        PublicKeyCredentialRequestOptions, PublicKeyCredentialRpEntity, PublicKeyCredentialType,
+        PublicKeyCredentialUserEntity, UserVerificationRequirement,
+    },
+};
+use rand::{SeedableRng, rngs::StdRng};
 use test_cluster::{TestCluster, TestClusterBuilder, override_pcool_flow};
+use url::Url;
 
 const AA_PACKAGE_PATH: &str = "tests/abstract_account/abstract_account";
 const AA_MODULE_NAME: &str = "abstract_account";
@@ -69,6 +104,27 @@ const AA_AUTHENTICATE_FN_NAME_ED25519_VIA_SIGNING_DIGEST: &str =
     "authenticate_ed25519_via_signing_digest";
 const AA_RECEIVE_OBJECT_FN_NAME: &str = "receive_object";
 const AA_RECEIVE_OBJECT_FN_NAME_NO_SENDER_CHECK: &str = "receive_object_without_sender_check";
+
+// The package of the `builtin_keyed_aa` Move module, published together with
+// the `abstract_account` package it depends on.
+const AA_BUILTIN_PACKAGE_PATH: &str = "tests/abstract_account/builtin_abstract_account";
+#[cfg(msim)]
+const SMART_ACCOUNT_FREE_ACCESS_PACKAGE_PATH: &str =
+    "tests/abstract_account/smart_account_free_access";
+#[cfg(msim)]
+const SMART_ACCOUNT_FREE_ACCESS_MODULE_NAME: &str = "smart_account_free_access";
+#[cfg(msim)]
+const SMART_ACCOUNT_FREE_ACCESS_FN_NAME: &str = "authenticate";
+#[cfg(msim)]
+const LARGE_OBJECT_PACKAGE_PATH: &str = "tests/abstract_account/large_object";
+/// The code of `smart_account::ESmartAccountsNotEnabled`.
+#[cfg(msim)]
+const SMART_ACCOUNTS_NOT_ENABLED_ERROR_CODE: u8 = 1;
+/// The last epoch in which the key proofs of the `SmartAccount` tests are
+/// valid.
+const KEY_PROOF_VALID_UNTIL_EPOCH: u64 = 10;
+const AA_BUILTIN_MODULE_NAME: &str = "builtin_keyed_aa";
+const AA_BUILTIN_CREATE_FN: &str = "create";
 
 // ------------------------------
 // --- Abstract Account tests ---
@@ -711,6 +767,11 @@ const PCOOL_FLOW_OFF_VERSION: u64 = PCOOL_FLOW_ON_VERSION - 1;
 /// on.
 #[cfg(msim)]
 const PCOOL_FLOW_ON_VERSION: u64 = iota_protocol_config::ProtocolVersion::MAX.as_u64();
+
+/// The protocol version that brings the `SmartAccount` modules and the
+/// built-in authenticators.
+#[cfg(msim)]
+const SMART_ACCOUNTS_VERSION: u64 = 42;
 
 /// How long the upgrade tests wait for each condition on the nodes.
 #[cfg(msim)]
@@ -2413,8 +2474,8 @@ async fn test_denied_authenticator_package_is_dropped_at_the_commit() -> Result<
 }
 
 /// Under P-COOL, a transaction that names, as an owned input, a version that a
-/// receive already used never reaches execution: every validator reports it
-/// missing, and drops it once resubmitted.
+/// receive already used never reaches execution: the validator that submitted
+/// it reports it missing, and every validator drops it once resubmitted.
 ///
 /// An object can be received from its parent only while the parent is not an
 /// account, but the parent can become one afterwards and then send
@@ -2564,18 +2625,22 @@ async fn test_received_version_named_as_owned_input_never_executes() -> Result<(
         .authority_clients
         .clone();
     // Submits the transaction through the validator that skips its input
-    // checks, and waits for every validator to reject it on the input that
-    // decided: with the "object not found" error when the input is missing,
-    // and with the error for an input not available at the commit when it
-    // drops. A missing verdict is not recorded as the transaction's status,
-    // only sent to the queries waiting for it, so the queries start before
-    // the submission.
+    // checks, and waits for the rejection on the input that decided: from
+    // every validator, with the error for an input not available at the
+    // commit, when it drops; from the submitting validator, with the "object
+    // not found" error, when the account is missing. A missing verdict is not
+    // recorded as the transaction's status, only sent to the queries waiting
+    // for it, so the queries start before the submission.
     let submit_and_expect_rejection = |object_id: ObjectId, dropped: bool| {
         let stale_tx = stale_tx.clone();
         let authority_clients = authority_clients.clone();
         async move {
             let queries = authority_clients
                 .iter()
+                // A missing account is named only by the Move authenticator,
+                // so only the validator with its own copy in the commit
+                // reports it.
+                .filter(|(validator, _)| dropped || **validator == stale_validator)
                 .map(|(validator, client)| {
                     let (validator, client) = (*validator, client.clone());
                     tokio::spawn(async move {
@@ -2657,7 +2722,7 @@ async fn test_received_version_named_as_owned_input_never_executes() -> Result<(
     };
 
     // Submitted while the account's creation is above the horizon: the
-    // account is missing on every validator.
+    // submitting validator reports the account missing.
     submit_and_expect_rejection(aa_ref.object_id, false).await;
     assert!(
         flushed_commit() < made_account_commit + HORIZON_DISTANCE,
@@ -4717,6 +4782,2561 @@ async fn test_non_sponsored_tx_sender_aa_rejected_pre_consensus_with_sponsor_onl
 }
 
 // ---------------------------------------------------
+// --- Built-in authenticator tests ------------------
+// ---------------------------------------------------
+
+/// Test that the built-in Ed25519 authenticator lets the account's owner key
+/// authorize a transaction. The wallet's existing Ed25519 keypair is reused.
+#[sim_test]
+async fn test_builtin_ed25519_authenticator() -> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+
+    let mut test_env = TestEnvironment::new().await;
+    test_env.init_builtin_abstract_account_state().await;
+
+    let owner = test_env.owner.unwrap();
+    let kp = test_env
+        .test_cluster
+        .wallet
+        .config()
+        .keystore()
+        .get_key(&owner)?
+        .as_keypair()?
+        .clone();
+    let pk = kp.public_key();
+
+    test_env
+        .setup_builtin_account(pk.scheme(), pk.as_ref().to_vec())
+        .await?;
+    let aa_ref = test_env.aa_ref.unwrap();
+    let aa_sender: Address = aa_ref.object_id.into();
+
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    let aa_gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), aa_sender)
+        .await;
+
+    let pt = test_env.craft_aa_simple_ptb(AA_MODULE_NAME)?;
+    let tx_data = test_env
+        .craft_tx_from_pt(pt, aa_gas, aa_sender, None)
+        .await?;
+    let sig = builtin_sig_for_keypair(&kp, &tx_data, aa_ref)?;
+    let aa_tx = TransactionEnvelope::new(SenderSignedTransaction::new(tx_data, vec![sig]));
+    test_env.execute_and_check_tx_correctness(aa_tx).await
+}
+
+/// Test that the built-in authenticator charges the cost of an Ed25519
+/// signature within `max_auth_gas`: an Ed25519 account is authenticated with
+/// `max_auth_gas` buying exactly what its authentication costs, and with one
+/// gas unit less runs out of gas inside the signature check.
+#[sim_test]
+async fn test_builtin_ed25519_authenticator_passes_at_max_auth_gas_and_fails_one_gas_unit_below()
+-> Result<(), anyhow::Error> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    const ED25519_COST_GAS_UNITS: u64 = 500;
+    // The Ed25519 signature and 3 gas units for the rest of the
+    // authentication, rounded up to a whole gas unit.
+    const AUTH_GAS_UNITS: u64 = ED25519_COST_GAS_UNITS + 3;
+
+    telemetry_subscribers::init_for_testing();
+    // The protocol config is read again at each epoch, so a new
+    // `max_auth_gas` takes effect from the next epoch.
+    let max_auth_gas = Arc::new(AtomicU64::new(AUTH_GAS_UNITS * DEFAULT_VALIDATOR_GAS_PRICE));
+    let _guard = ProtocolConfig::apply_overrides_for_testing({
+        let max_auth_gas = max_auth_gas.clone();
+        move |_, mut config| {
+            config
+                .set_public_key_verify_builtin_authenticator_signature_impl_ed25519_cost_for_testing(
+                    // The cost is in internal gas units, a thousand to a gas unit.
+                    ED25519_COST_GAS_UNITS * 1000,
+                );
+            config.set_max_auth_gas_for_testing(max_auth_gas.load(Ordering::SeqCst));
+            config
+        }
+    });
+
+    let mut test_env = TestEnvironment::new().await;
+    test_env.init_builtin_abstract_account_state().await;
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    assert_eq!(rgp, DEFAULT_VALIDATOR_GAS_PRICE);
+
+    let owner = test_env.owner.unwrap();
+    let key_pair = test_env
+        .test_cluster
+        .wallet
+        .config()
+        .keystore()
+        .get_key(&owner)?
+        .as_keypair()?
+        .clone();
+    test_env
+        .setup_builtin_account(
+            key_pair.public_key().scheme(),
+            key_pair.public_key().as_ref().to_vec(),
+        )
+        .await?;
+    let aa_ref = test_env.aa_ref.unwrap();
+    let aa_sender: Address = aa_ref.object_id.into();
+
+    let mut aa_txs = Vec::new();
+    for _ in 0..2 {
+        let aa_gas = test_env
+            .test_cluster
+            .fund_address_and_return_gas(rgp, Some(20_000_000_000), aa_sender)
+            .await;
+        let pt = test_env.craft_aa_simple_ptb(AA_MODULE_NAME)?;
+        let tx_data = test_env
+            .craft_tx_from_pt(pt, aa_gas, aa_sender, None)
+            .await?;
+        let sig = builtin_sig_for_keypair(&key_pair, &tx_data, aa_ref)?;
+        aa_txs.push(TransactionEnvelope::new(SenderSignedTransaction::new(
+            tx_data,
+            vec![sig],
+        )));
+    }
+    let [passing_tx, failing_tx] = <[_; 2]>::try_from(aa_txs).unwrap();
+
+    // `execute_transaction` panics unless the transaction is executed.
+    test_env.test_cluster.execute_transaction(passing_tx).await;
+
+    let smaller_max_auth_gas = (AUTH_GAS_UNITS - 1) * rgp;
+    max_auth_gas.store(smaller_max_auth_gas, Ordering::SeqCst);
+    test_env.test_cluster.force_new_epoch().await;
+
+    let err = test_env.admission_error(true, failing_tx).await;
+    let IotaError::MoveAuthenticatorExecutionFailure { error } = &err else {
+        panic!("Expected MoveAuthenticatorExecutionFailure, got: {err:?}");
+    };
+    assert!(
+        error.contains(&format!("ran out of max_auth_gas ({smaller_max_auth_gas})"))
+            && error.contains("OUT_OF_GAS"),
+        "Expected the authentication to run out of max_auth_gas ({smaller_max_auth_gas}), got: {error}"
+    );
+    assert!(
+        error.contains(r#"name: Identifier("public_key")"#),
+        "Expected the authentication to run out of gas in the `public_key` native, got: {error}"
+    );
+    Ok(())
+}
+
+/// Test that the built-in authenticator charges the cost of an Ed25519
+/// signature from the protocol config.
+#[sim_test]
+async fn test_builtin_ed25519_authenticator_charges_the_signature_cost() -> Result<(), anyhow::Error>
+{
+    // Far more than the rest of the transaction costs, so a wrong charge
+    // cannot go unnoticed.
+    const ED25519_COST_GAS_UNITS: u64 = 500;
+
+    telemetry_subscribers::init_for_testing();
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_public_key_verify_builtin_authenticator_signature_impl_ed25519_cost_for_testing(
+            // The cost is in internal gas units, a thousand to a gas unit.
+            ED25519_COST_GAS_UNITS * 1000,
+        );
+        // The computation cost is otherwise rounded up.
+        config.set_gas_rounding_step_for_testing(1);
+        config
+    });
+
+    let mut test_env = TestEnvironment::new().await;
+    test_env.init_builtin_abstract_account_state().await;
+
+    let owner = test_env.owner.unwrap();
+    let key_pair = test_env
+        .test_cluster
+        .wallet
+        .config()
+        .keystore()
+        .get_key(&owner)?
+        .as_keypair()?
+        .clone();
+    test_env
+        .setup_builtin_account(
+            key_pair.public_key().scheme(),
+            key_pair.public_key().as_ref().to_vec(),
+        )
+        .await?;
+    let aa_ref = test_env.aa_ref.unwrap();
+    let aa_sender: Address = aa_ref.object_id.into();
+
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    let aa_gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), aa_sender)
+        .await;
+
+    let pt = test_env.craft_aa_simple_ptb(AA_MODULE_NAME)?;
+    let tx_data = test_env
+        .craft_tx_from_pt(pt, aa_gas, aa_sender, None)
+        .await?;
+    let sig = builtin_sig_for_keypair(&key_pair, &tx_data, aa_ref)?;
+    let aa_tx = TransactionEnvelope::new(SenderSignedTransaction::new(tx_data, vec![sig]));
+    let effects = test_env.test_cluster.execute_transaction(aa_tx).await;
+
+    // The rest of the transaction, authentication included, costs 132 gas
+    // units.
+    assert_eq!(
+        effects.gas_cost_summary().computation_cost,
+        (ED25519_COST_GAS_UNITS + 132) * rgp,
+    );
+    Ok(())
+}
+
+/// Test that the built-in authenticator charges a MultiSig signature for the
+/// member signatures it carries, not for every member of its committee: a
+/// 2-of-3 Ed25519 MultiSig signed by two members pays for two Ed25519
+/// signatures.
+#[sim_test]
+async fn test_builtin_multisig_authenticator_charges_each_member_signature()
+-> Result<(), anyhow::Error> {
+    // Far more than the rest of the transaction costs, so the computation
+    // cost tells how many signatures were charged.
+    const ED25519_COST_GAS_UNITS: u64 = 500;
+
+    telemetry_subscribers::init_for_testing();
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_public_key_verify_builtin_authenticator_signature_impl_ed25519_cost_for_testing(
+            // The cost is in internal gas units, a thousand to a gas unit.
+            ED25519_COST_GAS_UNITS * 1000,
+        );
+        // Room for a signature of each committee member.
+        config
+            .set_max_auth_gas_for_testing(4 * ED25519_COST_GAS_UNITS * DEFAULT_VALIDATOR_GAS_PRICE);
+        // The computation cost is otherwise rounded up.
+        config.set_gas_rounding_step_for_testing(1);
+        config
+    });
+
+    let mut test_env = TestEnvironment::new().await;
+    test_env.init_builtin_abstract_account_state().await;
+
+    let keys =
+        [80u8, 81, 82].map(|seed| Ed25519PrivateKey::random_with(StdRng::from_seed([seed; 32])));
+    let committee = MultisigCommittee::new(
+        keys.iter()
+            .map(|key| MultisigMember::new(key.public_key(), 1))
+            .collect(),
+        2,
+    )?;
+    test_env
+        .setup_builtin_account(SignatureScheme::Multisig, bcs::to_bytes(&committee)?)
+        .await?;
+    let aa_ref = test_env.aa_ref.unwrap();
+    let aa_sender: Address = aa_ref.object_id.into();
+
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    assert_eq!(rgp, DEFAULT_VALIDATOR_GAS_PRICE);
+    let aa_gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), aa_sender)
+        .await;
+
+    let pt = test_env.craft_aa_simple_ptb(AA_MODULE_NAME)?;
+    let tx_data = test_env
+        .craft_tx_from_pt(pt, aa_gas, aa_sender, None)
+        .await?;
+
+    let signing_digest =
+        IntentMessage::new(Intent::iota_transaction(), tx_data.clone()).signing_digest();
+    let member_signatures = keys[..2]
+        .iter()
+        .map(|key| {
+            let signature: SimpleSignature = key.sign(&signing_digest);
+            signature.into()
+        })
+        .collect();
+    let multisig = MultisigAggregatedSignature::new(member_signatures, committee)?;
+    let wire_bytes = UserSignature::Multisig(multisig).to_bytes();
+    let aa_tx = builtin_authenticated_tx(
+        &tx_data,
+        aa_ref,
+        vec![CallArg::Pure(bcs::to_bytes(&wire_bytes)?)],
+        vec![],
+    );
+    let effects = test_env.test_cluster.execute_transaction(aa_tx).await;
+
+    // The rest of the transaction costs less than one signature.
+    let computation_cost_gas_units = effects.gas_cost_summary().computation_cost / rgp;
+    assert!(
+        (2 * ED25519_COST_GAS_UNITS..3 * ED25519_COST_GAS_UNITS)
+            .contains(&computation_cost_gas_units),
+        "Expected the cost of two Ed25519 signatures and less than one more, got \
+         {computation_cost_gas_units} gas units"
+    );
+    Ok(())
+}
+
+/// Test that a signature the built-in authenticator fails to decode pays only
+/// the base cost and the cost per byte of the signature, and not the cost of a
+/// signature of its scheme.
+///
+/// `max_auth_gas` is set below the cost of an Ed25519 signature, and the cost
+/// per byte to a gas unit. A signature with the Ed25519 flag that does not
+/// decode is then refused as invalid while its bytes fit in `max_auth_gas`,
+/// and runs out of `max_auth_gas` in the signature check once they do not.
+#[sim_test]
+async fn test_builtin_authenticator_charges_an_undecodable_signature_only_per_byte()
+-> Result<(), anyhow::Error> {
+    const ED25519_COST_GAS_UNITS: u64 = 500;
+    const MAX_AUTH_GAS_UNITS: u64 = 100;
+
+    telemetry_subscribers::init_for_testing();
+    let max_auth_gas = MAX_AUTH_GAS_UNITS * DEFAULT_VALIDATOR_GAS_PRICE;
+    let _guard = ProtocolConfig::apply_overrides_for_testing(move |_, mut config| {
+        // The costs are in internal gas units, a thousand to a gas unit.
+        config.set_public_key_verify_builtin_authenticator_signature_impl_ed25519_cost_for_testing(
+            ED25519_COST_GAS_UNITS * 1000,
+        );
+        config
+            .set_public_key_verify_builtin_authenticator_signature_impl_cost_per_byte_for_testing(
+                1000,
+            );
+        config.set_max_auth_gas_for_testing(max_auth_gas);
+        config
+    });
+
+    let (test_env, _, tx_data, aa_ref) = setup_builtin_ed25519_tx([83u8; 32]).await?;
+    assert_eq!(
+        test_env.test_cluster.get_reference_gas_price().await,
+        DEFAULT_VALIDATOR_GAS_PRICE
+    );
+    // The Ed25519 flag followed by zeros: an Ed25519 signature has a fixed
+    // length, which neither length below is.
+    let undecodable_signature_tx = |len: usize| -> anyhow::Result<TransactionEnvelope> {
+        let mut signature = vec![SignatureScheme::Ed25519.to_u8()];
+        signature.resize(len, 0);
+        Ok(builtin_authenticated_tx(
+            &tx_data,
+            aa_ref,
+            vec![CallArg::Pure(bcs::to_bytes(&signature)?)],
+            vec![],
+        ))
+    };
+
+    let err = test_env
+        .admission_error(true, undecodable_signature_tx(10)?)
+        .await;
+    let IotaError::MoveAuthenticatorExecutionFailure { error } = &err else {
+        panic!("Expected MoveAuthenticatorExecutionFailure, got: {err:?}");
+    };
+    assert_move_authentication_abort(
+        error,
+        BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME.as_str(),
+        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME,
+        INVALID_SIGNATURE_ERROR_CODE,
+    );
+
+    let err = test_env
+        .admission_error(
+            true,
+            undecodable_signature_tx(2 * MAX_AUTH_GAS_UNITS as usize)?,
+        )
+        .await;
+    let IotaError::MoveAuthenticatorExecutionFailure { error } = &err else {
+        panic!("Expected MoveAuthenticatorExecutionFailure, got: {err:?}");
+    };
+    assert!(
+        error.contains(&format!("ran out of max_auth_gas ({max_auth_gas})"))
+            && error.contains("OUT_OF_GAS")
+            && error.contains(r#"name: Identifier("public_key")"#),
+        "Expected the authentication to run out of max_auth_gas ({max_auth_gas}) in the \
+         `public_key` native, got: {error}"
+    );
+    Ok(())
+}
+
+/// Test that the built-in Secp256k1 authenticator lets a fresh Secp256k1
+/// keypair authorize a transaction.
+#[sim_test]
+async fn test_builtin_secp256k1_authenticator() -> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+
+    let mut test_env = TestEnvironment::new().await;
+    test_env.init_builtin_abstract_account_state().await;
+
+    let kp = SimpleKeypair::from(Secp256k1PrivateKey::random_with(StdRng::from_seed(
+        [1u8; 32],
+    )));
+    let pk = kp.public_key();
+
+    test_env
+        .setup_builtin_account(pk.scheme(), pk.as_ref().to_vec())
+        .await?;
+    let aa_ref = test_env.aa_ref.unwrap();
+    let aa_sender: Address = aa_ref.object_id.into();
+
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    let aa_gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), aa_sender)
+        .await;
+
+    let pt = test_env.craft_aa_simple_ptb(AA_MODULE_NAME)?;
+    let tx_data = test_env
+        .craft_tx_from_pt(pt, aa_gas, aa_sender, None)
+        .await?;
+    let sig = builtin_sig_for_keypair(&kp, &tx_data, aa_ref)?;
+    let aa_tx = TransactionEnvelope::new(SenderSignedTransaction::new(tx_data, vec![sig]));
+    test_env.execute_and_check_tx_correctness(aa_tx).await
+}
+
+/// Test that the built-in Secp256r1 authenticator lets a fresh Secp256r1
+/// keypair authorize a transaction.
+#[sim_test]
+async fn test_builtin_secp256r1_authenticator() -> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+
+    let mut test_env = TestEnvironment::new().await;
+    test_env.init_builtin_abstract_account_state().await;
+
+    let kp = SimpleKeypair::from(Secp256r1PrivateKey::random_with(StdRng::from_seed(
+        [2u8; 32],
+    )));
+    let pk = kp.public_key();
+
+    test_env
+        .setup_builtin_account(pk.scheme(), pk.as_ref().to_vec())
+        .await?;
+    let aa_ref = test_env.aa_ref.unwrap();
+    let aa_sender: Address = aa_ref.object_id.into();
+
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    let aa_gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), aa_sender)
+        .await;
+
+    let pt = test_env.craft_aa_simple_ptb(AA_MODULE_NAME)?;
+    let tx_data = test_env
+        .craft_tx_from_pt(pt, aa_gas, aa_sender, None)
+        .await?;
+    let sig = builtin_sig_for_keypair(&kp, &tx_data, aa_ref)?;
+    let aa_tx = TransactionEnvelope::new(SenderSignedTransaction::new(tx_data, vec![sig]));
+    test_env.execute_and_check_tx_correctness(aa_tx).await
+}
+
+/// Test that the built-in MultiSig authenticator accepts a multisig that meets
+/// the threshold (2-of-2 Ed25519 keys).
+#[sim_test]
+async fn test_builtin_multisig_authenticator() -> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+
+    let mut test_env = TestEnvironment::new().await;
+    test_env.init_builtin_abstract_account_state().await;
+
+    // Build a 2-of-2 multisig key.
+    let kp1 = Ed25519PrivateKey::random_with(StdRng::from_seed([3u8; 32]));
+    let kp2 = Ed25519PrivateKey::random_with(StdRng::from_seed([4u8; 32]));
+    let multisig_pk = MultisigCommittee::new(
+        vec![
+            MultisigMember::new(kp1.public_key(), 1),
+            MultisigMember::new(kp2.public_key(), 1),
+        ],
+        2,
+    )?;
+
+    test_env
+        .setup_builtin_account(SignatureScheme::Multisig, bcs::to_bytes(&multisig_pk)?)
+        .await?;
+    let aa_ref = test_env.aa_ref.unwrap();
+    let aa_sender: Address = aa_ref.object_id.into();
+
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    let aa_gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), aa_sender)
+        .await;
+
+    let pt = test_env.craft_aa_simple_ptb(AA_MODULE_NAME)?;
+    let tx_data = test_env
+        .craft_tx_from_pt(pt, aa_gas, aa_sender, None)
+        .await?;
+
+    // Sign with both keys and combine into a MultiSig.
+    let intent_msg = IntentMessage::new(Intent::iota_transaction(), tx_data.clone());
+    let msg = intent_msg.signing_digest();
+    let sig1: SimpleSignature = kp1.sign(&msg);
+    let sig2: SimpleSignature = kp2.sign(&msg);
+    let multisig = MultisigAggregatedSignature::new(vec![sig1.into(), sig2.into()], multisig_pk)?;
+    let wire_bytes = UserSignature::Multisig(multisig).to_bytes();
+
+    let object_arg = SharedObjectReference::new(aa_ref.object_id, aa_ref.version, false);
+    let auth_sig = UserSignature::MoveAuthenticator(
+        MoveAuthenticatorV1::new(
+            vec![CallArg::Pure(bcs::to_bytes(&wire_bytes)?)],
+            vec![],
+            object_arg,
+        )
+        .into(),
+    );
+    let aa_tx = TransactionEnvelope::new(SenderSignedTransaction::new(tx_data, vec![auth_sig]));
+    test_env.execute_and_check_tx_correctness(aa_tx).await
+}
+
+/// Test that the built-in Passkey authenticator accepts a WebAuthn credential
+/// signature over the transaction intent message.
+#[sim_test]
+async fn test_builtin_passkey_authenticator() -> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+
+    let mut test_env = TestEnvironment::new().await;
+    test_env.init_builtin_abstract_account_state().await;
+
+    // Set up a mock WebAuthn authenticator and register a passkey credential.
+    let store: Option<Passkey> = None;
+    let my_authenticator = PasskeyClient::new(Aaguid::new_empty(), store, AlwaysApprove);
+    let mut my_client = WebAuthnClient::new(my_authenticator);
+    let origin = Url::parse("https://www.iota.org").unwrap();
+
+    let creation_opts = CredentialCreationOptions {
+        public_key: PublicKeyCredentialCreationOptions {
+            rp: PublicKeyCredentialRpEntity {
+                id: None,
+                name: origin.domain().unwrap().into(),
+            },
+            user: PublicKeyCredentialUserEntity {
+                id: random_vec(32).into(),
+                display_name: "Test".into(),
+                name: "test@iota.org".into(),
+            },
+            challenge: random_vec(32).into(),
+            pub_key_cred_params: vec![PublicKeyCredentialParameters {
+                ty: PublicKeyCredentialType::PublicKey,
+                alg: coset::iana::Algorithm::ES256,
+            }],
+            timeout: None,
+            exclude_credentials: None,
+            authenticator_selection: None,
+            hints: None,
+            attestation: AttestationConveyancePreference::None,
+            attestation_formats: None,
+            extensions: None,
+        },
+    };
+    let credential = my_client
+        .register(&origin, creation_opts, None)
+        .await
+        .expect("passkey registration failed");
+
+    // Derive the compressed Secp256r1 public key from the DER-encoded WebAuthn key.
+    let verifying_key = p256::ecdsa::VerifyingKey::from_public_key_der(
+        credential.response.public_key.unwrap().as_slice(),
+    )?;
+    let ep = verifying_key.to_encoded_point(false);
+    let prefix = if ep.y().unwrap()[31] % 2 == 0 {
+        0x02
+    } else {
+        0x03
+    };
+    let mut pk_bytes = vec![prefix];
+    pk_bytes.extend_from_slice(ep.x().unwrap());
+
+    test_env
+        .setup_builtin_account(SignatureScheme::PasskeyAuthenticator, pk_bytes.clone())
+        .await?;
+    let aa_ref = test_env.aa_ref.unwrap();
+    let aa_sender: Address = aa_ref.object_id.into();
+
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    let aa_gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), aa_sender)
+        .await;
+
+    let pt = test_env.craft_aa_simple_ptb(AA_MODULE_NAME)?;
+    let tx_data = test_env
+        .craft_tx_from_pt(pt, aa_gas, aa_sender, None)
+        .await?;
+
+    // The passkey challenge is the blake2b hash of bcs(IntentMessage(tx_data)).
+    let intent_msg = IntentMessage::new(Intent::iota_transaction(), tx_data.clone());
+    let passkey_challenge: Bytes = intent_msg.signing_digest().to_vec().into();
+
+    let auth_request = CredentialRequestOptions {
+        public_key: PublicKeyCredentialRequestOptions {
+            challenge: passkey_challenge,
+            timeout: None,
+            rp_id: Some(origin.domain().unwrap().into()),
+            allow_credentials: None,
+            user_verification: UserVerificationRequirement::default(),
+            attestation: Default::default(),
+            attestation_formats: None,
+            extensions: None,
+            hints: None,
+        },
+    };
+    let auth_cred = my_client
+        .authenticate(&origin, auth_request, None)
+        .await
+        .expect("passkey authentication failed");
+
+    // Build the Secp256r1 signature in wire format (flag || sig || pk).
+    let sig_der = auth_cred.response.signature.as_slice();
+    let sig = p256::ecdsa::Signature::from_der(sig_der)?;
+    let sig_bytes = sig.normalize_s().unwrap_or(sig).to_bytes();
+    let mut user_sig_bytes = vec![SignatureScheme::Secp256r1.to_u8()];
+    user_sig_bytes.extend_from_slice(&sig_bytes);
+    user_sig_bytes.extend_from_slice(&pk_bytes);
+
+    let passkey_auth = PasskeyAuthenticator::new(
+        auth_cred.response.authenticator_data.as_slice().to_vec(),
+        String::from_utf8_lossy(auth_cred.response.client_data_json.as_slice()).into(),
+        SimpleSignature::from_bytes(&user_sig_bytes)?,
+    )?;
+    let wire_bytes = UserSignature::PasskeyAuthenticator(passkey_auth).to_bytes();
+
+    let object_arg = SharedObjectReference::new(aa_ref.object_id, aa_ref.version, false);
+    let auth_sig = UserSignature::MoveAuthenticator(
+        MoveAuthenticatorV1::new(
+            vec![CallArg::Pure(bcs::to_bytes(&wire_bytes)?)],
+            vec![],
+            object_arg,
+        )
+        .into(),
+    );
+    let aa_tx = TransactionEnvelope::new(SenderSignedTransaction::new(tx_data, vec![auth_sig]));
+    test_env.execute_and_check_tx_correctness(aa_tx).await
+}
+
+// ---------------------------------------------------
+// --- Built-in authenticator failure tests ----------
+// ---------------------------------------------------
+
+/// Test that the built-in Ed25519 authenticator rejects a transaction signed
+/// by a key that does not match the account's registered public key.
+#[sim_test]
+async fn test_builtin_ed25519_authenticator_wrong_key() -> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+
+    let mut test_env = TestEnvironment::new().await;
+    test_env.init_builtin_abstract_account_state().await;
+
+    // Register the account with kp1.
+    let kp1 = SimpleKeypair::from(Ed25519PrivateKey::random_with(StdRng::from_seed(
+        [10u8; 32],
+    )));
+    test_env
+        .setup_builtin_account(
+            kp1.public_key().scheme(),
+            kp1.public_key().as_ref().to_vec(),
+        )
+        .await?;
+    let aa_ref = test_env.aa_ref.unwrap();
+    let aa_sender: Address = aa_ref.object_id.into();
+
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    let aa_gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), aa_sender)
+        .await;
+
+    let pt = test_env.craft_aa_simple_ptb(AA_MODULE_NAME)?;
+    let tx_data = test_env
+        .craft_tx_from_pt(pt, aa_gas, aa_sender, None)
+        .await?;
+
+    // Sign with kp2 (a different, unrelated Ed25519 key).
+    let kp2 = SimpleKeypair::from(Ed25519PrivateKey::random_with(StdRng::from_seed(
+        [11u8; 32],
+    )));
+    let sig = builtin_sig_for_keypair(&kp2, &tx_data, aa_ref)?;
+    let aa_tx = TransactionEnvelope::new(SenderSignedTransaction::new(tx_data, vec![sig]));
+
+    let err = test_env.admission_error(true, aa_tx).await;
+    let IotaError::MoveAuthenticatorExecutionFailure { error } = &err else {
+        panic!("Expected MoveAuthenticatorExecutionFailure for wrong Ed25519 key, got: {err:?}");
+    };
+    assert_move_authentication_abort(
+        error,
+        BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME.as_str(),
+        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME,
+        INVALID_SIGNATURE_ERROR_CODE,
+    );
+    Ok(())
+}
+
+/// Test that the built-in Secp256k1 authenticator rejects a transaction signed
+/// by a key that does not match the account's registered public key.
+#[sim_test]
+async fn test_builtin_secp256k1_authenticator_wrong_key() -> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+
+    let mut test_env = TestEnvironment::new().await;
+    test_env.init_builtin_abstract_account_state().await;
+
+    // Register the account with kp1.
+    let kp1 = SimpleKeypair::from(Secp256k1PrivateKey::random_with(StdRng::from_seed(
+        [20u8; 32],
+    )));
+    test_env
+        .setup_builtin_account(
+            kp1.public_key().scheme(),
+            kp1.public_key().as_ref().to_vec(),
+        )
+        .await?;
+    let aa_ref = test_env.aa_ref.unwrap();
+    let aa_sender: Address = aa_ref.object_id.into();
+
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    let aa_gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), aa_sender)
+        .await;
+
+    let pt = test_env.craft_aa_simple_ptb(AA_MODULE_NAME)?;
+    let tx_data = test_env
+        .craft_tx_from_pt(pt, aa_gas, aa_sender, None)
+        .await?;
+
+    // Sign with kp2 (a different, unrelated Secp256k1 key).
+    let kp2 = SimpleKeypair::from(Secp256k1PrivateKey::random_with(StdRng::from_seed(
+        [21u8; 32],
+    )));
+    let sig = builtin_sig_for_keypair(&kp2, &tx_data, aa_ref)?;
+    let aa_tx = TransactionEnvelope::new(SenderSignedTransaction::new(tx_data, vec![sig]));
+
+    let err = test_env.admission_error(true, aa_tx).await;
+    let IotaError::MoveAuthenticatorExecutionFailure { error } = &err else {
+        panic!("Expected MoveAuthenticatorExecutionFailure for wrong Secp256k1 key, got: {err:?}");
+    };
+    assert_move_authentication_abort(
+        error,
+        BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME.as_str(),
+        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME,
+        INVALID_SIGNATURE_ERROR_CODE,
+    );
+    Ok(())
+}
+
+/// Test that the built-in Secp256r1 authenticator rejects a transaction signed
+/// by a key that does not match the account's registered public key.
+#[sim_test]
+async fn test_builtin_secp256r1_authenticator_wrong_key() -> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+
+    let mut test_env = TestEnvironment::new().await;
+    test_env.init_builtin_abstract_account_state().await;
+
+    // Register the account with kp1.
+    let kp1 = SimpleKeypair::from(Secp256r1PrivateKey::random_with(StdRng::from_seed(
+        [30u8; 32],
+    )));
+    test_env
+        .setup_builtin_account(
+            kp1.public_key().scheme(),
+            kp1.public_key().as_ref().to_vec(),
+        )
+        .await?;
+    let aa_ref = test_env.aa_ref.unwrap();
+    let aa_sender: Address = aa_ref.object_id.into();
+
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    let aa_gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), aa_sender)
+        .await;
+
+    let pt = test_env.craft_aa_simple_ptb(AA_MODULE_NAME)?;
+    let tx_data = test_env
+        .craft_tx_from_pt(pt, aa_gas, aa_sender, None)
+        .await?;
+
+    // Sign with kp2 (a different, unrelated Secp256r1 key).
+    let kp2 = SimpleKeypair::from(Secp256r1PrivateKey::random_with(StdRng::from_seed(
+        [31u8; 32],
+    )));
+    let sig = builtin_sig_for_keypair(&kp2, &tx_data, aa_ref)?;
+    let aa_tx = TransactionEnvelope::new(SenderSignedTransaction::new(tx_data, vec![sig]));
+
+    let err = test_env.admission_error(true, aa_tx).await;
+    let IotaError::MoveAuthenticatorExecutionFailure { error } = &err else {
+        panic!("Expected MoveAuthenticatorExecutionFailure for wrong Secp256r1 key, got: {err:?}");
+    };
+    assert_move_authentication_abort(
+        error,
+        BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME.as_str(),
+        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME,
+        INVALID_SIGNATURE_ERROR_CODE,
+    );
+    Ok(())
+}
+
+/// Test that the built-in MultiSig authenticator rejects a transaction when the
+/// combined signature weight does not meet the required threshold (1 of 2 sigs
+/// provided for a 2-of-2 scheme).
+#[sim_test]
+async fn test_builtin_multisig_authenticator_threshold_not_met() -> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+
+    let mut test_env = TestEnvironment::new().await;
+    test_env.init_builtin_abstract_account_state().await;
+
+    // Build a 2-of-2 multisig key.
+    let kp1 = Ed25519PrivateKey::random_with(StdRng::from_seed([40u8; 32]));
+    let kp2 = Ed25519PrivateKey::random_with(StdRng::from_seed([41u8; 32]));
+    let multisig_pk = MultisigCommittee::new(
+        vec![
+            MultisigMember::new(kp1.public_key(), 1),
+            MultisigMember::new(kp2.public_key(), 1),
+        ],
+        2,
+    )?;
+
+    test_env
+        .setup_builtin_account(SignatureScheme::Multisig, bcs::to_bytes(&multisig_pk)?)
+        .await?;
+    let aa_ref = test_env.aa_ref.unwrap();
+    let aa_sender: Address = aa_ref.object_id.into();
+
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    let aa_gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), aa_sender)
+        .await;
+
+    let pt = test_env.craft_aa_simple_ptb(AA_MODULE_NAME)?;
+    let tx_data = test_env
+        .craft_tx_from_pt(pt, aa_gas, aa_sender, None)
+        .await?;
+
+    // Only provide kp1's signature — weight 1 is below the required threshold of 2.
+    let intent_msg = IntentMessage::new(Intent::iota_transaction(), tx_data.clone());
+    let msg = intent_msg.signing_digest();
+    let sig1: SimpleSignature = kp1.sign(&msg);
+    let multisig = MultisigAggregatedSignature::new(vec![sig1.into()], multisig_pk)?;
+    let wire_bytes = UserSignature::Multisig(multisig).to_bytes();
+
+    let object_arg = SharedObjectReference::new(aa_ref.object_id, aa_ref.version, false);
+    let auth_sig = UserSignature::MoveAuthenticator(
+        MoveAuthenticatorV1::new(
+            vec![CallArg::Pure(bcs::to_bytes(&wire_bytes)?)],
+            vec![],
+            object_arg,
+        )
+        .into(),
+    );
+    let aa_tx = TransactionEnvelope::new(SenderSignedTransaction::new(tx_data, vec![auth_sig]));
+
+    let err = test_env.admission_error(true, aa_tx).await;
+    let IotaError::MoveAuthenticatorExecutionFailure { error } = &err else {
+        panic!(
+            "Expected MoveAuthenticatorExecutionFailure for insufficient MultiSig weight, got: \
+             {err:?}"
+        );
+    };
+    assert_move_authentication_abort(
+        error,
+        BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME.as_str(),
+        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME,
+        INVALID_SIGNATURE_ERROR_CODE,
+    );
+    Ok(())
+}
+
+/// Test that the built-in Passkey authenticator rejects a transaction signed by
+/// a WebAuthn credential whose public key does not match the one registered in
+/// the account.
+#[sim_test]
+async fn test_builtin_passkey_authenticator_wrong_key() -> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+
+    let mut test_env = TestEnvironment::new().await;
+    test_env.init_builtin_abstract_account_state().await;
+
+    let origin = Url::parse("https://www.iota.org").unwrap();
+
+    let make_credential_creation_opts = || CredentialCreationOptions {
+        public_key: PublicKeyCredentialCreationOptions {
+            rp: PublicKeyCredentialRpEntity {
+                id: None,
+                name: origin.domain().unwrap().into(),
+            },
+            user: PublicKeyCredentialUserEntity {
+                id: random_vec(32).into(),
+                display_name: "Test".into(),
+                name: "test@iota.org".into(),
+            },
+            challenge: random_vec(32).into(),
+            pub_key_cred_params: vec![PublicKeyCredentialParameters {
+                ty: PublicKeyCredentialType::PublicKey,
+                alg: coset::iana::Algorithm::ES256,
+            }],
+            timeout: None,
+            exclude_credentials: None,
+            authenticator_selection: None,
+            hints: None,
+            attestation: AttestationConveyancePreference::None,
+            attestation_formats: None,
+            extensions: None,
+        },
+    };
+
+    // Register credential A — this key will be stored in the account.
+    let store_a: Option<Passkey> = None;
+    let authenticator_a = PasskeyClient::new(Aaguid::new_empty(), store_a, AlwaysApprove);
+    let mut client_a = WebAuthnClient::new(authenticator_a);
+    let credential_a = client_a
+        .register(&origin, make_credential_creation_opts(), None)
+        .await
+        .expect("passkey A registration failed");
+
+    let verifying_key_a = p256::ecdsa::VerifyingKey::from_public_key_der(
+        credential_a.response.public_key.unwrap().as_slice(),
+    )?;
+    let ep_a = verifying_key_a.to_encoded_point(false);
+    let prefix_a = if ep_a.y().unwrap()[31] % 2 == 0 {
+        0x02
+    } else {
+        0x03
+    };
+    let mut pk_bytes_a = vec![prefix_a];
+    pk_bytes_a.extend_from_slice(ep_a.x().unwrap());
+
+    test_env
+        .setup_builtin_account(SignatureScheme::PasskeyAuthenticator, pk_bytes_a)
+        .await?;
+    let aa_ref = test_env.aa_ref.unwrap();
+    let aa_sender: Address = aa_ref.object_id.into();
+
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    let aa_gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), aa_sender)
+        .await;
+
+    let pt = test_env.craft_aa_simple_ptb(AA_MODULE_NAME)?;
+    let tx_data = test_env
+        .craft_tx_from_pt(pt, aa_gas, aa_sender, None)
+        .await?;
+
+    // Register credential B (a completely different passkey).
+    let store_b: Option<Passkey> = None;
+    let authenticator_b = PasskeyClient::new(Aaguid::new_empty(), store_b, AlwaysApprove);
+    let mut client_b = WebAuthnClient::new(authenticator_b);
+    let credential_b = client_b
+        .register(&origin, make_credential_creation_opts(), None)
+        .await
+        .expect("passkey B registration failed");
+
+    // Authenticate with credential B using the correct transaction challenge.
+    let intent_msg = IntentMessage::new(Intent::iota_transaction(), tx_data.clone());
+    let passkey_challenge: Bytes = intent_msg.signing_digest().to_vec().into();
+
+    let auth_request = CredentialRequestOptions {
+        public_key: PublicKeyCredentialRequestOptions {
+            challenge: passkey_challenge,
+            timeout: None,
+            rp_id: Some(origin.domain().unwrap().into()),
+            allow_credentials: None,
+            user_verification: UserVerificationRequirement::default(),
+            attestation: Default::default(),
+            attestation_formats: None,
+            extensions: None,
+            hints: None,
+        },
+    };
+    let auth_cred_b = client_b
+        .authenticate(&origin, auth_request, None)
+        .await
+        .expect("passkey B authentication failed");
+
+    // Derive credential B's compressed Secp256r1 public key.
+    let verifying_key_b = p256::ecdsa::VerifyingKey::from_public_key_der(
+        credential_b.response.public_key.unwrap().as_slice(),
+    )?;
+    let ep_b = verifying_key_b.to_encoded_point(false);
+    let prefix_b = if ep_b.y().unwrap()[31] % 2 == 0 {
+        0x02
+    } else {
+        0x03
+    };
+    let mut pk_bytes_b = vec![prefix_b];
+    pk_bytes_b.extend_from_slice(ep_b.x().unwrap());
+
+    // Build the Secp256r1 signature in wire format using credential B's key.
+    let sig_der = auth_cred_b.response.signature.as_slice();
+    let sig = p256::ecdsa::Signature::from_der(sig_der)?;
+    let sig_bytes = sig.normalize_s().unwrap_or(sig).to_bytes();
+    let mut user_sig_bytes = vec![SignatureScheme::Secp256r1.to_u8()];
+    user_sig_bytes.extend_from_slice(&sig_bytes);
+    user_sig_bytes.extend_from_slice(&pk_bytes_b);
+
+    let passkey_auth = PasskeyAuthenticator::new(
+        auth_cred_b.response.authenticator_data.as_slice().to_vec(),
+        String::from_utf8_lossy(auth_cred_b.response.client_data_json.as_slice()).into(),
+        SimpleSignature::from_bytes(&user_sig_bytes)?,
+    )?;
+    let wire_bytes = UserSignature::PasskeyAuthenticator(passkey_auth).to_bytes();
+
+    let object_arg = SharedObjectReference::new(aa_ref.object_id, aa_ref.version, false);
+    let auth_sig = UserSignature::MoveAuthenticator(
+        MoveAuthenticatorV1::new(
+            vec![CallArg::Pure(bcs::to_bytes(&wire_bytes)?)],
+            vec![],
+            object_arg,
+        )
+        .into(),
+    );
+    let aa_tx = TransactionEnvelope::new(SenderSignedTransaction::new(tx_data, vec![auth_sig]));
+
+    let err = test_env.admission_error(true, aa_tx).await;
+    let IotaError::MoveAuthenticatorExecutionFailure { error } = &err else {
+        panic!(
+            "Expected MoveAuthenticatorExecutionFailure for wrong Passkey credential, got: {err:?}"
+        );
+    };
+    assert_move_authentication_abort(
+        error,
+        BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME.as_str(),
+        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME,
+        INVALID_SIGNATURE_ERROR_CODE,
+    );
+    Ok(())
+}
+
+/// Test that the built-in authenticator rejects a transaction signed with a
+/// Secp256k1 key for an account whose attached public key is Ed25519: the
+/// submitted signature's scheme does not match the attached key's scheme.
+#[sim_test]
+async fn test_builtin_ed25519_authenticator_signature_scheme_mismatch() -> Result<(), anyhow::Error>
+{
+    telemetry_subscribers::init_for_testing();
+
+    let mut test_env = TestEnvironment::new().await;
+    test_env.init_builtin_abstract_account_state().await;
+
+    let owner = test_env.owner.unwrap();
+    let ed25519_kp = test_env
+        .test_cluster
+        .wallet
+        .config()
+        .keystore()
+        .get_key(&owner)?
+        .as_keypair()?
+        .clone();
+    let pk = ed25519_kp.public_key();
+
+    test_env
+        .setup_builtin_account(pk.scheme(), pk.as_ref().to_vec())
+        .await?;
+    let aa_ref = test_env.aa_ref.unwrap();
+    let aa_sender: Address = aa_ref.object_id.into();
+
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    let aa_gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), aa_sender)
+        .await;
+
+    let pt = test_env.craft_aa_simple_ptb(AA_MODULE_NAME)?;
+    let tx_data = test_env
+        .craft_tx_from_pt(pt, aa_gas, aa_sender, None)
+        .await?;
+
+    // Sign with a Secp256k1 key — wrong scheme for the attached Ed25519 key.
+    let secp256k1_kp = SimpleKeypair::from(Secp256k1PrivateKey::random_with(StdRng::from_seed(
+        [50u8; 32],
+    )));
+    let sig = builtin_sig_for_keypair(&secp256k1_kp, &tx_data, aa_ref)?;
+    let aa_tx = TransactionEnvelope::new(SenderSignedTransaction::new(tx_data, vec![sig]));
+
+    let err = test_env.admission_error(true, aa_tx).await;
+    let IotaError::MoveAuthenticatorExecutionFailure { error } = &err else {
+        panic!(
+            "Expected MoveAuthenticatorExecutionFailure for Secp256k1 sig on Ed25519 account, \
+             got: {err:?}"
+        );
+    };
+    assert_move_authentication_abort(
+        error,
+        BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME.as_str(),
+        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME,
+        INVALID_SIGNATURE_ERROR_CODE,
+    );
+    Ok(())
+}
+
+/// Test that supplying a built-in-format signature to an account backed by a
+/// custom Ed25519 authenticator is rejected.
+///
+/// The custom `authenticate_ed25519` expects its `signature` arg to be a
+/// hex-encoded 64-byte value (it calls `iota::hex::decode` on it).
+/// `builtin_sig_for_keypair` instead produces flag-prefixed wire bytes
+/// (`0x00 | 64_sig_bytes | 32_pk_bytes`) which are not valid hex, so the
+/// Move authenticator aborts.
+#[sim_test]
+async fn test_builtin_sig_rejected_by_custom_ed25519_authenticator() -> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+
+    let mut test_env = TestEnvironment::new().await;
+    test_env
+        .setup_abstract_account(AA_AUTHENTICATE_FN_NAME_ED25519)
+        .await?;
+    let aa_ref = test_env.aa_ref.unwrap();
+    let aa_sender: Address = aa_ref.object_id.into();
+
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    let aa_gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), aa_sender)
+        .await;
+
+    let pt = test_env.craft_aa_simple_ptb(AA_MODULE_NAME)?;
+    let tx_data = test_env
+        .craft_tx_from_pt(pt, aa_gas, aa_sender, None)
+        .await?;
+
+    // Use the owner keypair (the one registered in the account) but wrap it in
+    // the builtin wire format — incompatible with the custom authenticator.
+    let owner = test_env.owner.unwrap();
+    let kp = test_env
+        .test_cluster
+        .wallet
+        .config()
+        .keystore()
+        .get_key(&owner)?
+        .as_keypair()?
+        .clone();
+    let sig = builtin_sig_for_keypair(&kp, &tx_data, aa_ref)?;
+    let aa_tx = TransactionEnvelope::new(SenderSignedTransaction::new(tx_data, vec![sig]));
+
+    let err = test_env.admission_error(true, aa_tx).await;
+    let IotaError::MoveAuthenticatorExecutionFailure { error } = &err else {
+        panic!(
+            "Expected MoveAuthenticatorExecutionFailure when a builtin-format signature is used \
+             with a custom authenticator, got: {err:?}"
+        );
+    };
+    // The custom authenticator calls `iota::hex::decode` on the raw wire bytes.
+    // The wire format is 97 bytes (odd), so `hex::decode` aborts immediately with
+    // `EInvalidHexLength` (code 0) before any signature verification is attempted.
+    assert_move_authentication_abort(error, "hex", "decode", 0);
+    Ok(())
+}
+
+/// Test that the built-in authenticator rejects a `MoveAuthenticator` that
+/// carries a type argument, even with a valid signature: the built-in function
+/// takes the account type as its only type argument.
+#[sim_test]
+async fn test_builtin_authenticator_rejects_type_argument() -> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+
+    let (test_env, kp, tx_data, aa_ref) = setup_builtin_ed25519_tx([70u8; 32]).await?;
+    let validator = test_env.test_cluster.get_validator_pubkeys()[0];
+    let signature = builtin_signature_arg(&kp, &tx_data)?;
+
+    let err = test_env
+        .test_cluster
+        .submit_tx_expecting_rejection(
+            &validator,
+            builtin_authenticated_tx(&tx_data, aa_ref, vec![signature.clone()], vec![TypeTag::U8]),
+        )
+        .await;
+    assert_move_authentication_failure(&err, "NUMBER_OF_TYPE_ARGUMENTS_MISMATCH");
+
+    // The same authenticator without the type argument is accepted.
+    test_env
+        .execute_and_check_tx_correctness(builtin_authenticated_tx(
+            &tx_data,
+            aa_ref,
+            vec![signature],
+            vec![],
+        ))
+        .await
+}
+
+/// Test that the built-in authenticator rejects malformed signature arguments:
+/// none, one too many, bytes that are not a BCS `vector<u8>`, and an object in
+/// place of the signature bytes.
+#[sim_test]
+async fn test_builtin_authenticator_rejects_malformed_signature_argument()
+-> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+
+    let (test_env, kp, tx_data, aa_ref) = setup_builtin_ed25519_tx([71u8; 32]).await?;
+    let validator = test_env.test_cluster.get_validator_pubkeys()[0];
+    let signature = builtin_signature_arg(&kp, &tx_data)?;
+
+    for (call_args, expected) in [
+        (vec![], "Arity mismatch"),
+        (vec![signature.clone(), signature.clone()], "Arity mismatch"),
+        (
+            vec![CallArg::Pure(vec![])],
+            "Invalid command argument at 1. The argument cannot be deserialized",
+        ),
+        (
+            vec![CallArg::CLOCK_IMMUTABLE],
+            "Invalid command argument at 1",
+        ),
+    ] {
+        let err = test_env
+            .test_cluster
+            .submit_tx_expecting_rejection(
+                &validator,
+                builtin_authenticated_tx(&tx_data, aa_ref, call_args, vec![]),
+            )
+            .await;
+        assert_move_authentication_failure(&err, expected);
+    }
+
+    // The same transaction with a well-formed signature argument is accepted.
+    test_env
+        .execute_and_check_tx_correctness(builtin_authenticated_tx(
+            &tx_data,
+            aa_ref,
+            vec![signature],
+            vec![],
+        ))
+        .await
+}
+
+/// Test that a built-in account cannot be created when
+/// `enable_builtin_move_authenticators` is disabled in the protocol config.
+/// Ed25519 is used as a representative scheme.
+///
+/// `builtin_authenticator_function_ref_v1` calls
+/// `check_builtin_authenticators_enabled()` and aborts with
+/// `EBuiltinAuthenticatorsNotEnabled` (code 0) before an
+/// `AuthenticatorFunctionRefV1` is ever produced, so the account creation
+/// transaction itself fails — it never reaches the authentication step.
+///
+/// Simulator only: the protocol config override reaches the validators only
+/// there.
+#[cfg(msim)]
+#[sim_test]
+async fn test_builtin_move_gate_blocks_account_creation() -> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_enable_builtin_move_authenticators_for_testing(false);
+        config
+    });
+
+    let mut test_env = TestEnvironment::new().await;
+    test_env.init_builtin_abstract_account_state().await;
+
+    let owner = test_env.owner.unwrap();
+    let kp = test_env
+        .test_cluster
+        .wallet
+        .config()
+        .keystore()
+        .get_key(&owner)?
+        .as_keypair()?
+        .clone();
+    let pk = kp.public_key();
+
+    // With the feature disabled, `builtin_authenticator_function_ref_v1` aborts
+    // with EBuiltinAuthenticatorsNotEnabled (code 0) inside account creation.
+    let transaction = test_env
+        .craft_create_builtin_account(pk.scheme(), pk.as_ref())
+        .await?;
+    let (effects, _) = test_env
+        .test_cluster
+        .execute_transaction_return_raw_effects(transaction)
+        .await?;
+
+    let status = effects.into_status();
+    assert!(
+        status.is_failure(),
+        "Expected account creation to fail when built-in authenticators are disabled, \
+         got: {status:?}"
+    );
+    assert!(
+        matches!(
+            status.unwrap_err().0,
+            ExecutionError::MoveAbort{location: MoveLocation { module, .. }, code: abort_code}
+            if module.as_str() == BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME.as_str()
+                && ErrorBitset::from_u64(abort_code).unwrap().error_code() == Some(0)
+        ),
+        "Expected MoveAbort in builtin_authenticator_functions with code 0 \
+         (EBuiltinAuthenticatorsNotEnabled)"
+    );
+
+    Ok(())
+}
+
+// ---------------------------------------------------
+// --- SmartAccount tests ----------------------------
+// ---------------------------------------------------
+
+/// A `SmartAccount` created by `smart_account_builtin_authenticator::builder_v1` and
+/// `smart_account::build_v1` sends a transaction authorized by its key under
+/// the P-COOL flow.
+#[sim_test]
+async fn test_smart_account_sends_a_transaction() -> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+
+    let test_env = TestEnvironment::new().await;
+    assert_pcool_flow_on(&test_env.test_cluster);
+    let kp = SimpleKeypair::from(Ed25519PrivateKey::random_with(StdRng::from_seed(
+        [20u8; 32],
+    )));
+    let account = test_env.create_builtin_smart_account(&kp).await?;
+
+    let (tx_data, _) = test_env.smart_account_transfer(account).await?;
+    let sig = builtin_sig_for_keypair(&kp, &tx_data, account)?;
+    test_env
+        .execute_and_check_tx_correctness(TransactionEnvelope::new(SenderSignedTransaction::new(
+            tx_data,
+            vec![sig],
+        )))
+        .await
+}
+
+/// Under the P-COOL flow, every validator refuses a transaction of a
+/// `SmartAccount` signed by a key other than the account's when it is
+/// submitted, so it never executes and nobody pays for it.
+#[sim_test]
+async fn test_smart_account_wrong_key_refused_at_submission() -> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+
+    let test_env = TestEnvironment::new().await;
+    assert_pcool_flow_on(&test_env.test_cluster);
+    let kp = SimpleKeypair::from(Ed25519PrivateKey::random_with(StdRng::from_seed(
+        [21u8; 32],
+    )));
+    let account = test_env.create_builtin_smart_account(&kp).await?;
+
+    let (tx_data, gas) = test_env.smart_account_transfer(account).await?;
+    let other_kp = SimpleKeypair::from(Ed25519PrivateKey::random_with(StdRng::from_seed(
+        [22u8; 32],
+    )));
+    let sig = builtin_sig_for_keypair(&other_kp, &tx_data, account)?;
+    let tx = TransactionEnvelope::new(SenderSignedTransaction::new(tx_data, vec![sig]));
+    assert_refused_for_an_invalid_builtin_signature(&test_env.test_cluster, tx, gas).await
+}
+
+/// A sponsored transaction whose sender is a `SmartAccount` and whose sponsor
+/// is a key account executes under the P-COOL flow.
+#[sim_test]
+async fn test_smart_account_sends_a_sponsored_transaction() -> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+
+    let test_env = TestEnvironment::new().await;
+    assert_pcool_flow_on(&test_env.test_cluster);
+    let kp = SimpleKeypair::from(Ed25519PrivateKey::random_with(StdRng::from_seed(
+        [23u8; 32],
+    )));
+    let account = test_env.create_builtin_smart_account(&kp).await?;
+    let sender: Address = account.object_id.into();
+    let sponsor = test_env.test_cluster.get_address_0();
+
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    let sponsor_gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), sponsor)
+        .await;
+    let coin = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(1_000_000), sender)
+        .await;
+    let pt = test_env.craft_object_transfer(coin, Address::random())?;
+    let tx_data = test_env
+        .craft_tx_from_pt(pt, sponsor_gas, sender, Some(sponsor))
+        .await?;
+
+    let sender_sig = builtin_sig_for_keypair(&kp, &tx_data, account)?;
+    let sponsor_sig = UserSignature::Simple(
+        test_env
+            .test_cluster
+            .wallet
+            .config()
+            .keystore()
+            .sign_secure(&sponsor, &tx_data, Intent::iota_transaction())?,
+    );
+    test_env
+        .execute_and_check_tx_correctness(TransactionEnvelope::from_user_sig_data(
+            tx_data,
+            vec![sender_sig, sponsor_sig],
+        ))
+        .await
+}
+
+/// A sponsored transaction whose sender is a key account and whose sponsor is
+/// a `SmartAccount` executes under the P-COOL flow.
+#[sim_test]
+async fn test_smart_account_sponsors_a_transaction() -> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+
+    let test_env = TestEnvironment::new().await;
+    assert_pcool_flow_on(&test_env.test_cluster);
+    let kp = SimpleKeypair::from(Ed25519PrivateKey::random_with(StdRng::from_seed(
+        [24u8; 32],
+    )));
+    let account = test_env.create_builtin_smart_account(&kp).await?;
+    let sponsor: Address = account.object_id.into();
+    let sender = test_env.test_cluster.get_address_0();
+
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    let sponsor_gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), sponsor)
+        .await;
+    let coin = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(1_000_000), sender)
+        .await;
+    let pt = test_env.craft_object_transfer(coin, Address::random())?;
+    let tx_data = test_env
+        .craft_tx_from_pt(pt, sponsor_gas, sender, Some(sponsor))
+        .await?;
+
+    let sender_sig = UserSignature::Simple(
+        test_env
+            .test_cluster
+            .wallet
+            .config()
+            .keystore()
+            .sign_secure(&sender, &tx_data, Intent::iota_transaction())?,
+    );
+    let sponsor_sig = builtin_sig_for_keypair(&kp, &tx_data, account)?;
+    test_env
+        .execute_and_check_tx_correctness(TransactionEnvelope::from_user_sig_data(
+            tx_data,
+            vec![sender_sig, sponsor_sig],
+        ))
+        .await
+}
+
+/// After `smart_account_builtin_authenticator::rotate_public_key`, the new key
+/// authorizes the account's transactions and the old key is refused when a
+/// transaction is submitted.
+#[sim_test]
+async fn test_smart_account_key_rotation() -> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+
+    let test_env = TestEnvironment::new().await;
+    assert_pcool_flow_on(&test_env.test_cluster);
+    let old_kp = SimpleKeypair::from(Ed25519PrivateKey::random_with(StdRng::from_seed(
+        [25u8; 32],
+    )));
+    let new_kp = SimpleKeypair::from(Secp256k1PrivateKey::random_with(StdRng::from_seed(
+        [26u8; 32],
+    )));
+    let account = test_env.create_builtin_smart_account(&old_kp).await?;
+    let sender: Address = account.object_id.into();
+    wait_for_smart_accounts_by_key(
+        &test_env.test_cluster,
+        &old_kp.public_key(),
+        &[account.object_id],
+    )
+    .await;
+
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    let gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), sender)
+        .await;
+    let tx_data = test_env
+        .craft_smart_account_public_key_rotation(account, &new_kp, gas)
+        .await?;
+    let sig = builtin_sig_for_keypair(&old_kp, &tx_data, account)?;
+    test_env
+        .execute_and_check_tx_correctness(TransactionEnvelope::new(SenderSignedTransaction::new(
+            tx_data,
+            vec![sig],
+        )))
+        .await?;
+    wait_for_smart_accounts_by_key(
+        &test_env.test_cluster,
+        &new_kp.public_key(),
+        &[account.object_id],
+    )
+    .await;
+    wait_for_smart_accounts_by_key(&test_env.test_cluster, &old_kp.public_key(), &[]).await;
+
+    let (tx_data, _) = test_env.smart_account_transfer(account).await?;
+    let sig = builtin_sig_for_keypair(&new_kp, &tx_data, account)?;
+    test_env
+        .execute_and_check_tx_correctness(TransactionEnvelope::new(SenderSignedTransaction::new(
+            tx_data,
+            vec![sig],
+        )))
+        .await?;
+
+    let (tx_data, gas) = test_env.smart_account_transfer(account).await?;
+    let sig = builtin_sig_for_keypair(&old_kp, &tx_data, account)?;
+    let tx = TransactionEnvelope::new(SenderSignedTransaction::new(tx_data, vec![sig]));
+    assert_refused_for_an_invalid_builtin_signature(&test_env.test_cluster, tx, gas).await
+}
+
+/// How a scenario takes the old key away from a `SmartAccount`.
+#[cfg(msim)]
+#[derive(Clone, Copy, Debug)]
+enum Rotation {
+    /// `smart_account_builtin_authenticator::rotate_public_key` replaces the
+    /// key. At execution, the built-in authenticator refuses the old key's
+    /// signature.
+    PublicKey,
+    /// `rotate_to_custom_authenticator_v1` sets the free-access authenticator
+    /// and deletes the key field. At execution, the free-access authenticator
+    /// takes no argument, so the signature the transaction carries for the
+    /// built-in one fails it with `ArityMismatch`.
+    CustomAuthenticator,
+}
+
+/// A transaction signed with a `SmartAccount`'s old key, as
+/// [`craft_smart_account_gas_transfer()`] crafts it.
+#[cfg(msim)]
+#[derive(Clone, Copy, Debug)]
+struct StaleTransaction {
+    /// The gas coin that pays, by its index among the run's gas coins.
+    gas_coin: usize,
+    /// The gas price, as a multiple of the reference gas price.
+    gas_price_factor: u64,
+    /// How many `LargeObject`s, of about 240,000 bytes each, the transaction
+    /// takes as inputs it does not use.
+    large_inputs: usize,
+}
+
+#[cfg(msim)]
+impl StaleTransaction {
+    /// Paid by the gas coin `gas_coin` at the reference gas price, with no
+    /// large inputs.
+    fn paid_by(gas_coin: usize) -> Self {
+        Self {
+            gas_coin,
+            gas_price_factor: 1,
+            large_inputs: 0,
+        }
+    }
+}
+
+/// What became of a [`StaleTransaction`].
+#[cfg(msim)]
+#[derive(Debug)]
+enum StaleOutcome {
+    /// It executed, with these effects on the fullnode.
+    Executed(TransactionEffects),
+    /// It never executed. The last status the validator it was submitted to
+    /// gave for it.
+    NotExecuted(iota_types::messages_grpc::TxStatusUpdate),
+}
+
+/// What [`run_stale_smart_account_transactions()`] and
+/// [`run_stale_smart_account_transactions_recorded_at_the_old_version()`]
+/// leave to check.
+#[cfg(msim)]
+struct StaleRun {
+    test_env: TestEnvironment,
+    /// The validator the transactions were submitted to.
+    validator: AuthorityName,
+    rgp: u64,
+    /// Each transaction's digest and outcome, in the order they were given.
+    outcomes: Vec<(iota_sdk_types::TransactionDigest, StaleOutcome)>,
+    /// The protocol config overrides the cluster was built with. Declared
+    /// after `test_env`, so they stay in force until the cluster is dropped.
+    _protocol_overrides: test_cluster::ProtocolEnvOverride,
+}
+
+#[cfg(msim)]
+impl StaleRun {
+    /// The digest and effects of transaction `index`. Panics unless it
+    /// executed.
+    fn executed(&self, index: usize) -> (&iota_sdk_types::TransactionDigest, &TransactionEffects) {
+        match &self.outcomes[index] {
+            (digest, StaleOutcome::Executed(effects)) => (digest, effects),
+            (digest, outcome) => {
+                panic!("transaction {index} ({digest}) must execute, got {outcome:?}")
+            }
+        }
+    }
+
+    /// Asserts that transaction `index` executed, failed authentication as a
+    /// transaction signed with the old key fails after `rotation`, and charged
+    /// the account `units` computation units at a gas price of
+    /// `gas_price_factor` times the reference gas price, of which only the
+    /// part at the reference gas price is burned. Also asserts that the
+    /// validator built the checkpoint holding it, and that its attestation is
+    /// recorded valid.
+    async fn assert_account_charged(
+        &self,
+        index: usize,
+        rotation: Rotation,
+        gas_price_factor: u64,
+        units: u64,
+    ) {
+        let (digest, effects) = self.executed(index);
+        assert_failed_authentication_after(rotation, effects);
+        assert_account_paid(effects, units, gas_price_factor, self.rgp);
+        assert_validator_built_the_certified_checkpoint(
+            &self.test_env.test_cluster,
+            &self.validator,
+            digest,
+        )
+        .await;
+        assert_attestation_recorded_valid(&self.test_env.test_cluster, &self.validator, digest);
+    }
+}
+
+/// The `gas_rounding_step` of the protocol config, in gas units: the smallest
+/// computation charge.
+#[cfg(msim)]
+const GAS_ROUNDING_STEP: u64 = 1_000;
+/// The budget of a stale transaction, in gas units: 0.1 IOTA at the reference
+/// gas price, and half a gas coin at the highest gas price.
+#[cfg(msim)]
+const STALE_TX_BUDGET_UNITS: u64 = 100_000;
+/// The balance of each gas coin a scenario funds the account with.
+#[cfg(msim)]
+const STALE_GAS_COIN_BALANCE: u64 = 20_000_000_000;
+/// The size of each chunk a `LargeObject` holds: a pure argument just under
+/// `max_pure_argument_size`.
+#[cfg(msim)]
+const LARGE_OBJECT_CHUNK_SIZE: usize = 16_000;
+/// How many chunks a `LargeObject` holds: 240,000 bytes in all, just under
+/// `max_move_object_size`.
+#[cfg(msim)]
+const LARGE_OBJECT_CHUNKS: u64 = 15;
+/// The gas budget of the transaction that freezes the `LargeObject`s. Storing
+/// one costs about 1.8 IOTA, so this covers about 20.
+#[cfg(msim)]
+const FREEZE_LARGE_OBJECTS_GAS_BUDGET: u64 = 40_000_000_000;
+
+/// Under P-COOL, an honest validator whose view is behind admits transactions
+/// signed with a `SmartAccount`'s old key after `rotation`, and consensus
+/// orders them after it. Runs the transactions `stale` and returns what
+/// became of each.
+///
+/// The validator refuses, before consensus, a transaction whose
+/// authentication needs more than `max_auth_gas` buys at its gas price, and
+/// one that reuses a gas coin version it already locked.
+///
+/// Who pays for a transaction that executes depends on `attestation`, which
+/// turns validator attestation on or off:
+/// - on: the validator attests the transaction at the account version it read, before the rotation.
+///   Execution fails it on every validator. The judge re-runs authentication at the recorded
+///   version, where the built-in authenticator reads the account's key field as it was then, finds
+///   the old key, and passes, also after `rotate_to_custom_authenticator_v1` deleted the field. So
+///   the attestation is valid and the account pays, as for a failure it authorized.
+/// - off: the account pays its own gas but did not authorize the transaction, so nobody is charged.
+///
+/// Staging: execution on one validator is paused before the rotation executes
+/// there, so that validator still admits transactions signed with the old
+/// key. Execution resumes once the fullnode has executed each transaction the
+/// validator submitted to consensus. Panics if one does not execute there
+/// within 60 seconds.
+#[cfg(msim)]
+async fn run_stale_smart_account_transactions(
+    rotation: Rotation,
+    attestation: bool,
+    stale: &[StaleTransaction],
+) -> anyhow::Result<StaleRun> {
+    use std::{sync::atomic::Ordering, time::Duration};
+
+    use iota_core::authority_client::validator_v2::ValidatorV2API;
+    use iota_macros::clear_fail_point;
+    use iota_types::messages_grpc::TxStatusUpdate;
+    use test_cluster::override_validator_attestation;
+
+    telemetry_subscribers::init_for_testing();
+    let client_ip = SocketAddr::new([127, 0, 0, 1].into(), 0);
+
+    let protocol_overrides = override_validator_attestation(attestation);
+    let mut test_env = TestEnvironment::with_cluster(
+        TestClusterBuilder::new()
+            .with_epoch_duration_ms(600_000)
+            .build()
+            .await,
+    );
+    assert_pcool_flow_on(&test_env.test_cluster);
+    let old_kp = SimpleKeypair::from(Ed25519PrivateKey::random_with(StdRng::from_seed(
+        [28u8; 32],
+    )));
+    let account = test_env.create_builtin_smart_account(&old_kp).await?;
+    let sender: Address = account.object_id.into();
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+
+    // Every coin and object the transactions use exists on every validator
+    // before any execution is paused, and so does the free-access package.
+    let rotate_gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), sender)
+        .await;
+    let gas_coin_count = stale.iter().map(|tx| tx.gas_coin + 1).max().unwrap_or(0);
+    let mut gas_coins = Vec::with_capacity(gas_coin_count);
+    for _ in 0..gas_coin_count {
+        gas_coins.push(
+            test_env
+                .test_cluster
+                .fund_address_and_return_gas(rgp, Some(STALE_GAS_COIN_BALANCE), sender)
+                .await,
+        );
+    }
+    let large_input_count = stale.iter().map(|tx| tx.large_inputs).max().unwrap_or(0);
+    let large_objects = if large_input_count > 0 {
+        test_env.freeze_large_objects(large_input_count).await?
+    } else {
+        vec![]
+    };
+    let stale_txs = stale
+        .iter()
+        .map(|tx| {
+            craft_smart_account_gas_transfer(
+                sender,
+                gas_coins[tx.gas_coin],
+                tx.gas_price_factor * rgp,
+                &large_objects[..tx.large_inputs],
+            )
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let rotation = match rotation {
+        Rotation::PublicKey => {
+            let new_kp = SimpleKeypair::from(Secp256k1PrivateKey::random_with(StdRng::from_seed(
+                [29u8; 32],
+            )));
+            test_env
+                .craft_smart_account_public_key_rotation(account, &new_kp, rotate_gas)
+                .await?
+        }
+        Rotation::CustomAuthenticator => {
+            let package_id = test_env.publish_smart_account_free_access_package().await;
+            test_env
+                .craft_smart_account_rotation_to_custom_authenticator(
+                    account, package_id, rotate_gas,
+                )
+                .await?
+        }
+    };
+
+    // Pause execution on one validator until the transactions signed with the
+    // old key have been admitted and executed by the others.
+    let paused_validator = test_env.test_cluster.get_validator_pubkeys()[0];
+    let paused = pause_execution_on(&test_env.test_cluster, &paused_validator);
+
+    // The rotation, signed with the old key, executes on every validator but
+    // the paused one.
+    let sig = builtin_sig_for_keypair(&old_kp, &rotation, account)?;
+    test_env
+        .execute_and_check_tx_correctness(TransactionEnvelope::new(SenderSignedTransaction::new(
+            rotation,
+            vec![sig],
+        )))
+        .await?;
+
+    // The transactions signed with the old key, each submitted to the paused
+    // validator. Its view still has the built-in authenticator and the old
+    // key, so the authentication it runs before submitting passes, as long as
+    // `max_auth_gas` covers it at the transaction's gas price.
+    let paused_client = test_env
+        .test_cluster
+        .authority_aggregator()
+        .authority_clients[&paused_validator]
+        .clone();
+    // The validator answers each submission once it has refused the
+    // transaction or submitted it to consensus. The transactions are submitted
+    // one at a time, in the order given, so that of two paid by the same gas
+    // coin version, the first always takes the lock.
+    let mut answers = Vec::with_capacity(stale_txs.len());
+    for tx_data in stale_txs {
+        let sig = builtin_sig_for_keypair(&old_kp, &tx_data, account)?;
+        let tx = TransactionEnvelope::new(SenderSignedTransaction::new(tx_data, vec![sig]));
+        let digest = *tx.digest();
+        let updates = tokio::time::timeout(
+            Duration::from_secs(60),
+            paused_client
+                .authority_client()
+                .submit_tx(vec![tx], Some(client_ip)),
+        )
+        .await
+        .expect("the paused validator must answer each submission within 60s")?;
+        let Some((_, update)) = updates.into_iter().last() else {
+            panic!("the paused validator must answer the submission of {digest}");
+        };
+        answers.push((digest, update));
+    }
+
+    // The others execute a submitted transaction and certify its checkpoint,
+    // which the fullnode then executes.
+    let executed_on_the_fullnode = |digest: &iota_sdk_types::TransactionDigest| {
+        test_env
+            .test_cluster
+            .fullnode_handle
+            .iota_node
+            .with(|node| {
+                node.state()
+                    .get_transaction_cache_reader()
+                    .try_get_executed_effects(digest)
+                    .unwrap()
+                    .is_some()
+            })
+    };
+    let all_executed = tokio::time::timeout(Duration::from_secs(60), async {
+        while !answers.iter().all(|(digest, update)| {
+            !matches!(
+                update,
+                TxStatusUpdate::Submitted | TxStatusUpdate::Executed { .. }
+            ) || executed_on_the_fullnode(digest)
+        }) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+
+    paused.store(false, Ordering::SeqCst);
+    clear_fail_point("transaction_execution_delay");
+    all_executed.expect(
+        "the fullnode must execute each transaction the paused validator submitted within 60s",
+    );
+    let mut outcomes = Vec::with_capacity(answers.len());
+    for (digest, update) in answers {
+        let outcome = if executed_on_the_fullnode(&digest) {
+            StaleOutcome::Executed(wait_for_fullnode_effects(&test_env.test_cluster, digest).await?)
+        } else {
+            StaleOutcome::NotExecuted(update)
+        };
+        outcomes.push((digest, outcome));
+    }
+
+    Ok(StaleRun {
+        test_env,
+        validator: paused_validator,
+        rgp,
+        outcomes,
+        _protocol_overrides: protocol_overrides,
+    })
+}
+
+/// [`run_stale_smart_account_transactions()`] after `rotate_public_key`: the
+/// attestation is recorded valid and the account pays the smallest charge,
+/// 1,000 computation units, and nothing for storage.
+///
+/// Simulator only, because the pause is a fail point.
+#[cfg(msim)]
+#[sim_test]
+async fn attested_stale_smart_account_tx_after_key_rotation_charges_account()
+-> Result<(), anyhow::Error> {
+    let run = run_stale_smart_account_transactions(
+        Rotation::PublicKey,
+        true,
+        &[StaleTransaction::paid_by(0)],
+    )
+    .await?;
+    run.assert_account_charged(0, Rotation::PublicKey, 1, GAS_ROUNDING_STEP)
+        .await;
+
+    Ok(())
+}
+
+/// [`run_stale_smart_account_transactions()`] after
+/// `rotate_to_custom_authenticator_v1`: the attestation is recorded valid and
+/// the account pays the smallest charge, as after `rotate_public_key`.
+///
+/// Simulator only, because the pause is a fail point.
+#[cfg(msim)]
+#[sim_test]
+async fn attested_stale_smart_account_tx_after_rotation_to_custom_authenticator_charges_account()
+-> Result<(), anyhow::Error> {
+    let run = run_stale_smart_account_transactions(
+        Rotation::CustomAuthenticator,
+        true,
+        &[StaleTransaction::paid_by(0)],
+    )
+    .await?;
+    run.assert_account_charged(0, Rotation::CustomAuthenticator, 1, GAS_ROUNDING_STEP)
+        .await;
+
+    Ok(())
+}
+
+/// [`run_stale_smart_account_transactions()`] with validator attestation off:
+/// the transaction executes and fails, and nobody is charged.
+///
+/// Simulator only, because the pause is a fail point.
+#[cfg(msim)]
+#[sim_test]
+async fn stale_smart_account_tx_without_attestation_charges_nobody() -> Result<(), anyhow::Error> {
+    use iota_sdk_types::GasCostSummary;
+
+    let run = run_stale_smart_account_transactions(
+        Rotation::PublicKey,
+        false,
+        &[StaleTransaction::paid_by(0)],
+    )
+    .await?;
+    let (digest, effects) = run.executed(0);
+    assert_failed_authentication_after(Rotation::PublicKey, effects);
+    assert_eq!(
+        effects.gas_cost_summary(),
+        &GasCostSummary::default(),
+        "nobody may be charged for a transaction the gas owner did not authorize"
+    );
+    assert_validator_built_the_certified_checkpoint(
+        &run.test_env.test_cluster,
+        &run.validator,
+        digest,
+    )
+    .await;
+
+    Ok(())
+}
+
+/// The gas prices of [`attested_stale_smart_account_txs_across_gas_prices()`],
+/// as multiples of the reference gas price, up to `max_gas_price`.
+#[cfg(msim)]
+const SWEPT_GAS_PRICE_FACTORS: [u64; 7] = [1, 2, 5, 10, 20, 50, 100];
+
+/// [`run_stale_smart_account_transactions()`] after `rotate_public_key`, with
+/// one transaction at each of [`SWEPT_GAS_PRICE_FACTORS`], each paid by its
+/// own gas coin. `max_auth_gas` buys fewer units the higher the gas price, but
+/// even at `max_gas_price` it covers the built-in authenticator's check of an
+/// Ed25519 signature, so the validator admits each transaction, and the
+/// account pays the smallest charge, 1,000 computation units, at its gas
+/// price.
+///
+/// Simulator only, because the pause is a fail point.
+#[cfg(msim)]
+#[sim_test]
+async fn attested_stale_smart_account_txs_across_gas_prices() -> Result<(), anyhow::Error> {
+    let stale = SWEPT_GAS_PRICE_FACTORS
+        .iter()
+        .enumerate()
+        .map(|(gas_coin, &gas_price_factor)| StaleTransaction {
+            gas_coin,
+            gas_price_factor,
+            large_inputs: 0,
+        })
+        .collect::<Vec<_>>();
+    let run = run_stale_smart_account_transactions(Rotation::PublicKey, true, &stale).await?;
+
+    for (index, factor) in SWEPT_GAS_PRICE_FACTORS.into_iter().enumerate() {
+        run.assert_account_charged(index, Rotation::PublicKey, factor, GAS_ROUNDING_STEP)
+            .await;
+    }
+
+    Ok(())
+}
+
+/// [`run_stale_smart_account_transactions()`] after `rotate_public_key`, with
+/// two transactions paid by the same gas coin version. The validator refuses
+/// the second, since the first holds the lock on that version, so the account
+/// pays once.
+///
+/// Simulator only, because the pause is a fail point.
+#[cfg(msim)]
+#[sim_test]
+async fn attested_stale_smart_account_txs_on_one_gas_coin_charge_account_once()
+-> Result<(), anyhow::Error> {
+    use iota_types::messages_grpc::TxStatusUpdate;
+
+    let run = run_stale_smart_account_transactions(
+        Rotation::PublicKey,
+        true,
+        &[StaleTransaction::paid_by(0), StaleTransaction::paid_by(0)],
+    )
+    .await?;
+
+    run.assert_account_charged(0, Rotation::PublicKey, 1, GAS_ROUNDING_STEP)
+        .await;
+    let (first_digest, _) = run.executed(0);
+    let (_, outcome) = &run.outcomes[1];
+    assert!(
+        matches!(
+            outcome,
+            StaleOutcome::NotExecuted(TxStatusUpdate::Rejected {
+                error: IotaError::ObjectLockConflict { pending_transaction, .. },
+            }) if pending_transaction == first_digest
+        ),
+        "the validator must refuse the second transaction on the gas coin version the first \
+         holds, got {outcome:?}"
+    );
+
+    Ok(())
+}
+
+/// How many `LargeObject`s the transaction of
+/// [`attested_stale_smart_account_tx_with_large_inputs_charges_their_reads()`]
+/// takes as inputs.
+#[cfg(msim)]
+const LARGE_INPUTS: usize = 10;
+/// The computation units the account pays for that transaction: reading
+/// [`LARGE_INPUTS`] objects of about 240,000 bytes each, at 15 internal units
+/// a byte, plus the authentication, rounded up to 1,000 units.
+#[cfg(msim)]
+const LARGE_INPUTS_COMPUTATION_UNITS: u64 = 37_000;
+
+/// [`run_stale_smart_account_transactions()`] after `rotate_public_key`, with a
+/// transaction that also takes [`LARGE_INPUTS`] large immutable objects as
+/// inputs. Execution charges reading the input objects after it runs the
+/// authentication, also when the authentication fails, and `max_auth_gas` does
+/// not cap that, so the account pays [`LARGE_INPUTS_COMPUTATION_UNITS`].
+///
+/// Simulator only, because the pause is a fail point.
+#[cfg(msim)]
+#[sim_test]
+async fn attested_stale_smart_account_tx_with_large_inputs_charges_their_reads()
+-> Result<(), anyhow::Error> {
+    let run = run_stale_smart_account_transactions(
+        Rotation::PublicKey,
+        true,
+        &[StaleTransaction {
+            gas_coin: 0,
+            gas_price_factor: 1,
+            large_inputs: LARGE_INPUTS,
+        }],
+    )
+    .await?;
+    run.assert_account_charged(0, Rotation::PublicKey, 1, LARGE_INPUTS_COMPUTATION_UNITS)
+        .await;
+
+    Ok(())
+}
+
+/// Under P-COOL with validator attestation, a validator can record, for a
+/// transaction signed with a `SmartAccount`'s old key, the account version from
+/// before `rotate_public_key`, as a faulty validator can. Only
+/// `attestation_freshness_window_commits` bounds how old that version may be:
+/// within it, the judge re-runs authentication there, finds the old key, and
+/// the attestation is valid, so the account pays. Outside it, the attestation
+/// is refuted and nobody pays.
+///
+/// Runs `count` transactions signed with the old key one after the other,
+/// each paid at the reference gas price by the same gas coin at its next
+/// version, and each submitted to the same validator, which records the old
+/// account version. The first is submitted `wait` after the rotation.
+/// `freshness_window_commits` overrides `attestation_freshness_window_commits`
+/// when given. Returns once every validator has executed each transaction.
+///
+/// Simulator only, because the faulty validator acts through fail points.
+#[cfg(msim)]
+async fn run_stale_smart_account_transactions_recorded_at_the_old_version(
+    count: usize,
+    freshness_window_commits: Option<u64>,
+    wait: std::time::Duration,
+) -> anyhow::Result<StaleRun> {
+    use iota_types::messages_grpc::TxStatusUpdate;
+    use test_cluster::ProtocolEnvOverride;
+
+    telemetry_subscribers::init_for_testing();
+
+    let window = freshness_window_commits.map(|window| window.to_string());
+    let mut overrides = vec![
+        ("IOTA_PROTOCOL_CONFIG_OVERRIDE_ENABLE", "1"),
+        (
+            "IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE_ENABLE_VALIDATOR_ATTESTATION",
+            "true",
+        ),
+    ];
+    if let Some(window) = &window {
+        overrides.push((
+            "IOTA_PROTOCOL_CONFIG_OVERRIDE_ATTESTATION_FRESHNESS_WINDOW_COMMITS",
+            window,
+        ));
+    }
+    let protocol_overrides = ProtocolEnvOverride::new(&overrides);
+    let test_env = TestEnvironment::with_cluster(
+        TestClusterBuilder::new()
+            .with_epoch_duration_ms(600_000)
+            .build()
+            .await,
+    );
+    assert_pcool_flow_on(&test_env.test_cluster);
+    let old_kp = SimpleKeypair::from(Ed25519PrivateKey::random_with(StdRng::from_seed(
+        [30u8; 32],
+    )));
+    let new_kp = SimpleKeypair::from(Secp256k1PrivateKey::random_with(StdRng::from_seed(
+        [31u8; 32],
+    )));
+    let account = test_env.create_builtin_smart_account(&old_kp).await?;
+    let sender: Address = account.object_id.into();
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+
+    let rotate_gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), sender)
+        .await;
+    let rotation = test_env
+        .craft_smart_account_public_key_rotation(account, &new_kp, rotate_gas)
+        .await?;
+    let sig = builtin_sig_for_keypair(&old_kp, &rotation, account)?;
+    test_env
+        .execute_and_check_tx_correctness(TransactionEnvelope::new(SenderSignedTransaction::new(
+            rotation,
+            vec![sig],
+        )))
+        .await?;
+    tokio::time::sleep(wait).await;
+
+    let attestor = test_env.test_cluster.get_validator_pubkeys()[0];
+    let mut gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(STALE_GAS_COIN_BALANCE), sender)
+        .await;
+    let mut outcomes = Vec::with_capacity(count);
+    for _ in 0..count {
+        let tx_data = craft_smart_account_gas_transfer(sender, gas, rgp, &[])?;
+        let sig = builtin_sig_for_keypair(&old_kp, &tx_data, account)?;
+        let tx = TransactionEnvelope::new(SenderSignedTransaction::new(tx_data, vec![sig]));
+        let digest = *tx.digest();
+        let updates = submit_recording_account_version(
+            &test_env.test_cluster,
+            &attestor,
+            tx,
+            account.version,
+        )
+        .await?;
+        assert!(
+            matches!(
+                updates.last(),
+                Some((
+                    _,
+                    TxStatusUpdate::Submitted | TxStatusUpdate::Executed { .. }
+                ))
+            ),
+            "the validator must attest and submit the transaction, got {updates:?}"
+        );
+        let effects = wait_for_fullnode_effects(&test_env.test_cluster, digest).await?;
+        wait_for_every_validator_to_execute(&test_env.test_cluster, digest).await?;
+        gas = *effects.gas_object().reference();
+        outcomes.push((digest, StaleOutcome::Executed(effects)));
+    }
+
+    Ok(StaleRun {
+        test_env,
+        validator: attestor,
+        rgp,
+        outcomes,
+        _protocol_overrides: protocol_overrides,
+    })
+}
+
+/// [`run_stale_smart_account_transactions_recorded_at_the_old_version()`] with
+/// three transactions right after the rotation: each attestation is recorded
+/// valid, and the account pays the smallest charge for each, all with the same
+/// gas coin.
+///
+/// Simulator only, because the faulty validator acts through fail points.
+#[cfg(msim)]
+#[sim_test]
+async fn stale_smart_account_txs_recorded_at_the_old_version_charge_account_each_time()
+-> Result<(), anyhow::Error> {
+    let run = run_stale_smart_account_transactions_recorded_at_the_old_version(
+        3,
+        None,
+        std::time::Duration::ZERO,
+    )
+    .await?;
+    for index in 0..run.outcomes.len() {
+        let (digest, effects) = run.executed(index);
+        assert_failed_authentication_after(Rotation::PublicKey, effects);
+        assert_account_paid(effects, GAS_ROUNDING_STEP, 1, run.rgp);
+        assert_attestation_recorded_valid(&run.test_env.test_cluster, &run.validator, digest);
+    }
+
+    Ok(())
+}
+
+/// [`run_stale_smart_account_transactions_recorded_at_the_old_version()`] with
+/// an `attestation_freshness_window_commits` of 10 and one transaction 10
+/// seconds after the rotation, more than 10 commits later: the attestation is
+/// recorded refuted, and nobody pays.
+///
+/// Simulator only, because the faulty validator acts through fail points.
+#[cfg(msim)]
+#[sim_test]
+async fn stale_smart_account_tx_recorded_at_the_old_version_after_the_window_charges_nobody()
+-> Result<(), anyhow::Error> {
+    use iota_sdk_types::GasCostSummary;
+
+    let run = run_stale_smart_account_transactions_recorded_at_the_old_version(
+        1,
+        Some(10),
+        std::time::Duration::from_secs(10),
+    )
+    .await?;
+    let (digest, effects) = run.executed(0);
+    assert_failed_authentication_after(Rotation::PublicKey, effects);
+    assert_eq!(
+        effects.gas_cost_summary(),
+        &GasCostSummary::default(),
+        "nobody may be charged for a refuted attestation"
+    );
+    assert_attestation_recorded_refuted(&run.test_env.test_cluster, digest);
+
+    Ok(())
+}
+
+/// Crafts an unsigned transaction, sent by the `SmartAccount` at `sender` and
+/// paid with `gas` at `gas_price` with a budget of [`STALE_TX_BUDGET_UNITS`],
+/// that transfers one nano of `gas` to a random address and takes
+/// `extra_inputs` as inputs it does not use.
+#[cfg(msim)]
+fn craft_smart_account_gas_transfer(
+    sender: Address,
+    gas: ObjectReference,
+    gas_price: u64,
+    extra_inputs: &[ObjectReference],
+) -> anyhow::Result<Transaction> {
+    let mut builder = ProgrammableTransactionBuilder::new();
+    builder.pay_iota(vec![Address::random()], vec![1])?;
+    for input in extra_inputs {
+        builder.obj(CallArg::ImmutableOrOwned(*input))?;
+    }
+    Ok(Transaction::new_programmable_allow_sponsor(
+        sender,
+        vec![gas],
+        builder.finish(),
+        STALE_TX_BUDGET_UNITS * gas_price,
+        gas_price,
+        sender,
+    ))
+}
+
+/// Submits `tx` to `attestor`, which attests it although its Move
+/// authentication fails there, as a faulty validator can, and records
+/// `account_version` for the account of its Move authenticator in place of
+/// the version it read. Returns the validator's answers.
+#[cfg(msim)]
+async fn submit_recording_account_version(
+    test_cluster: &TestCluster,
+    attestor: &AuthorityName,
+    tx: TransactionEnvelope,
+    account_version: iota_sdk_types::Version,
+) -> anyhow::Result<
+    Vec<(
+        iota_sdk_types::TransactionDigest,
+        iota_types::messages_grpc::TxStatusUpdate,
+    )>,
+> {
+    use iota_core::authority_client::validator_v2::ValidatorV2API;
+    use iota_macros::{clear_fail_point, register_fail_point_arg};
+    use iota_types::attestation::SharedInputIndex;
+
+    let attestor_sim_id = test_cluster
+        .swarm
+        .node(attestor)
+        .unwrap()
+        .get_node_handle()
+        .unwrap()
+        .with(|_| iota_simulator::current_simnode_id());
+    // The attestor claims every unit the budget pays for, so that the claim
+    // does not cut the judge's re-run short.
+    let transaction = tx.data().transaction();
+    let claimed_units = transaction.gas_budget() / transaction.gas_price();
+    register_fail_point_arg("attest-ignore-auth-failure", move || {
+        (iota_simulator::current_simnode_id() == attestor_sim_id).then_some(claimed_units)
+    });
+    let versions = vec![(
+        SharedInputIndex::AuthenticatorAccount { authenticator: 0 },
+        account_version,
+    )];
+    register_fail_point_arg("attest-shared-object-versions", move || {
+        (iota_simulator::current_simnode_id() == attestor_sim_id).then(|| versions.clone())
+    });
+
+    let client = test_cluster.authority_aggregator().authority_clients[attestor].clone();
+    let updates = client
+        .authority_client()
+        .submit_tx(vec![tx], Some(SocketAddr::new([127, 0, 0, 1].into(), 0)))
+        .await;
+    clear_fail_point("attest-ignore-auth-failure");
+    clear_fail_point("attest-shared-object-versions");
+
+    Ok(updates?)
+}
+
+/// Waits up to 60 seconds for the fullnode to execute the transaction
+/// `digest`, and returns its effects.
+#[cfg(msim)]
+async fn wait_for_fullnode_effects(
+    test_cluster: &TestCluster,
+    digest: iota_sdk_types::TransactionDigest,
+) -> anyhow::Result<TransactionEffects> {
+    let mut effects = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        test_cluster
+            .fullnode_handle
+            .iota_node
+            .with_async(|node| async move {
+                node.state()
+                    .get_transaction_cache_reader()
+                    .try_notify_read_executed_effects("", &[digest])
+                    .await
+            }),
+    )
+    .await
+    .expect("the fullnode must execute the transaction within 60s")?;
+
+    Ok(effects.remove(0))
+}
+
+/// Waits up to 60 seconds for every validator to execute the transaction
+/// `digest`.
+#[cfg(msim)]
+async fn wait_for_every_validator_to_execute(
+    test_cluster: &TestCluster,
+    digest: iota_sdk_types::TransactionDigest,
+) -> anyhow::Result<()> {
+    for handle in test_cluster.all_validator_handles() {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            handle.with_async(|node| async move {
+                node.state()
+                    .get_transaction_cache_reader()
+                    .try_notify_read_executed_effects("", &[digest])
+                    .await
+            }),
+        )
+        .await
+        .expect("every validator must execute the transaction within 60s")?;
+    }
+
+    Ok(())
+}
+
+/// Asserts that `effects` are those of a transaction that failed its Move
+/// authentication, before any command ran, as a transaction signed with a
+/// `SmartAccount`'s old key fails after `rotation`.
+#[cfg(msim)]
+fn assert_failed_authentication_after(rotation: Rotation, effects: &TransactionEffects) {
+    use iota_sdk_types::ExecutionStatus;
+
+    let ExecutionStatus::Failure { error, command } = effects.status() else {
+        panic!(
+            "expected the transaction to fail, got {:?}",
+            effects.status()
+        );
+    };
+    assert!(
+        command.is_none(),
+        "the authentication failure must carry no command index"
+    );
+    let ExecutionError::MoveAuthentication { error } = error else {
+        panic!("expected a MoveAuthentication failure, got {error:?}");
+    };
+    match rotation {
+        Rotation::PublicKey => assert!(
+            matches!(
+                &**error,
+                ExecutionError::MoveAbort { location: MoveLocation { module, function_name, .. }, code }
+                if module.as_str() == BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME.as_str()
+                && function_name
+                    .as_ref()
+                    .is_some_and(|f| f.as_str() == BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME)
+                && ErrorBitset::from_u64(*code)
+                    .and_then(|bitset| bitset.error_code())
+                    .map(u64::from)
+                    == Some(INVALID_SIGNATURE_ERROR_CODE)
+            ),
+            "expected the built-in authenticator to refuse the signature, got {error:?}"
+        ),
+        Rotation::CustomAuthenticator => assert!(
+            matches!(&**error, ExecutionError::ArityMismatch),
+            "expected the free-access authenticator to fail with ArityMismatch, got {error:?}"
+        ),
+    }
+}
+
+/// Asserts that the gas owner paid `units` computation units at
+/// `gas_price_factor` times the reference gas price `rgp` for `effects`, of
+/// which only the part at `rgp` is burned, and nothing for storage: its gas
+/// coin only moves to its next version.
+#[cfg(msim)]
+fn assert_account_paid(effects: &TransactionEffects, units: u64, gas_price_factor: u64, rgp: u64) {
+    let gas_cost = effects.gas_cost_summary();
+    let gas_price = gas_price_factor * rgp;
+    assert_eq!(
+        gas_cost.computation_cost,
+        units * gas_price,
+        "the account must pay {units} computation units at a gas price of {gas_price}, got \
+         {gas_cost:?}"
+    );
+    assert_eq!(
+        gas_cost.computation_cost_burned,
+        units * rgp,
+        "only the {units} computation units at the reference gas price of {rgp} may be burned, \
+         got {gas_cost:?}"
+    );
+    assert_eq!(
+        gas_cost.storage_cost, gas_cost.storage_rebate,
+        "the account must pay nothing for storage, got {gas_cost:?}"
+    );
+}
+
+/// Asserts that every node records the attestation of the transaction
+/// `digest` as refuted. The validators judged it at execution, and the
+/// checkpoint certifies the record, so the fullnode holds it too.
+#[cfg(msim)]
+fn assert_attestation_recorded_refuted(
+    test_cluster: &TestCluster,
+    digest: &iota_sdk_types::TransactionDigest,
+) {
+    use iota_types::attestation::{AttestationRecord, AttestationVerdict};
+
+    let read = |node: &iota_node::IotaNode| {
+        let state = node.state();
+        state
+            .get_transaction_cache_reader()
+            .multi_get_attestation_records_in_epoch(
+                state.epoch_store_for_testing().epoch(),
+                &[*digest],
+            )
+            .pop()
+            .expect("one result per digest")
+    };
+    let records = test_cluster
+        .all_validator_handles()
+        .into_iter()
+        .map(|handle| handle.with(read))
+        .chain(std::iter::once(
+            test_cluster.fullnode_handle.iota_node.with(read),
+        ));
+    for record in records {
+        assert!(
+            matches!(
+                record,
+                Some(AttestationRecord {
+                    verdict: AttestationVerdict::Refuted { .. },
+                    ..
+                })
+            ),
+            "every node must record the attestation refuted, got {record:?}"
+        );
+    }
+}
+
+/// Where `enable_smart_accounts` is off, as on testnet and mainnet,
+/// `smart_account::builder_v1` refuses an account with a custom authenticator
+/// too.
+///
+/// Simulator only: the protocol config override reaches the validators only
+/// there.
+#[cfg(msim)]
+#[sim_test]
+async fn test_smart_account_with_custom_authenticator_refused_without_smart_accounts()
+-> Result<(), anyhow::Error> {
+    telemetry_subscribers::init_for_testing();
+
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_enable_smart_accounts_for_testing(false);
+        config
+    });
+
+    let mut test_env = TestEnvironment::new().await;
+    let package_id = test_env.publish_smart_account_free_access_package().await;
+    let transaction = test_env
+        .craft_create_custom_authenticator_smart_account(package_id)
+        .await?;
+    let (effects, _) = test_env
+        .test_cluster
+        .execute_transaction_return_raw_effects(transaction)
+        .await?;
+
+    let status = effects.into_status();
+    anyhow::ensure!(
+        matches!(
+            &status,
+            iota_sdk_types::ExecutionStatus::Failure {
+                error: ExecutionError::MoveAbort {
+                    location: MoveLocation { module, .. },
+                    code,
+                },
+                ..
+            } if module.as_str() == "smart_account"
+                && ErrorBitset::from_u64(*code).unwrap().error_code()
+                    == Some(SMART_ACCOUNTS_NOT_ENABLED_ERROR_CODE)
+        ),
+        "expected an abort with ESmartAccountsNotEnabled in smart_account, got: \
+         {status:?}"
+    );
+    Ok(())
+}
+
+/// The `SmartAccount` modules and the built-in authenticators come with
+/// protocol version `SMART_ACCOUNTS_VERSION`. On a network one version below,
+/// a `SmartAccount` cannot be created. After the upgrade, an account with the built-in
+/// authenticator and one with a custom authenticator are created and send
+/// transactions under the P-COOL flow.
+///
+/// Simulator only: every node must run the new framework from the upgrade on,
+/// and only the simulator gives the test that control over the nodes.
+#[cfg(msim)]
+#[sim_test]
+async fn test_smart_account_created_after_the_protocol_upgrade() -> Result<(), anyhow::Error> {
+    use iota_types::{
+        iota_system_state::IotaSystemStateTrait,
+        supported_protocol_versions::SupportedProtocolVersions,
+    };
+
+    telemetry_subscribers::init_for_testing();
+
+    let mut test_env = TestEnvironment::with_cluster(
+        TestClusterBuilder::new()
+            .with_num_validators(4)
+            .with_epoch_duration_ms(30_000)
+            .with_protocol_version((SMART_ACCOUNTS_VERSION - 1).into())
+            .with_supported_protocol_versions(SupportedProtocolVersions::new_for_testing(
+                SMART_ACCOUNTS_VERSION - 1,
+                SMART_ACCOUNTS_VERSION,
+            ))
+            .build()
+            .await,
+    );
+    let kp = SimpleKeypair::from(Ed25519PrivateKey::random_with(StdRng::from_seed(
+        [27u8; 32],
+    )));
+
+    let before = test_env.craft_create_builtin_smart_account(&kp).await?;
+    match test_env
+        .test_cluster
+        .wallet
+        .execute_transaction_may_fail(before)
+        .await
+    {
+        Err(_) => {}
+        Ok(response) => anyhow::ensure!(
+            response
+                .effects
+                .as_ref()
+                .is_some_and(|effects| effects.status().is_err()),
+            "a SmartAccount must not be created before the upgrade, got: {response:?}"
+        ),
+    }
+
+    let system_state = test_env
+        .test_cluster
+        .wait_for_protocol_version_with_timeout(SMART_ACCOUNTS_VERSION.into(), UPGRADE_TEST_TIMEOUT)
+        .await;
+    wait_for_running_nodes_to_reach_epoch(&test_env.test_cluster, system_state.epoch()).await;
+    assert_pcool_flow_on(&test_env.test_cluster);
+
+    let account = test_env.create_builtin_smart_account(&kp).await?;
+    let (tx_data, _) = test_env.smart_account_transfer(account).await?;
+    let sig = builtin_sig_for_keypair(&kp, &tx_data, account)?;
+    test_env
+        .execute_and_check_tx_correctness(TransactionEnvelope::new(SenderSignedTransaction::new(
+            tx_data,
+            vec![sig],
+        )))
+        .await?;
+
+    let package_id = test_env.publish_smart_account_free_access_package().await;
+    let transaction = test_env
+        .craft_create_custom_authenticator_smart_account(package_id)
+        .await?;
+    let (effects, _) = test_env
+        .test_cluster
+        .execute_transaction_return_raw_effects(transaction)
+        .await?;
+    let custom_account = abstract_account_from_all_changed_objects(&effects.all_changed_objects());
+    let (tx_data, _) = test_env.smart_account_transfer(custom_account).await?;
+    let sig = test_env.create_move_authenticator_for_free_access_for_ref(custom_account)?;
+    test_env
+        .execute_and_check_tx_correctness(TransactionEnvelope::new(SenderSignedTransaction::new(
+            tx_data,
+            vec![sig],
+        )))
+        .await
+}
+
+// ---------------------------------------------------
 // --- Test Environment for Abstract Account tests ---
 // ---------------------------------------------------
 
@@ -4772,6 +7392,18 @@ impl TestEnvironment {
     /// - derive owner from keystore
     /// - publish AA package and store its ID
     async fn init_abstract_account_state(&mut self, authenticate_fn_name: &str) {
+        self.init_account_state(authenticate_fn_name, false).await;
+    }
+
+    /// The initialization for the tests that create their account with the
+    /// built-in authenticator: publishes the `builtin_abstract_account`
+    /// package together with the `abstract_account` package it depends on, as
+    /// one package.
+    async fn init_builtin_abstract_account_state(&mut self) {
+        self.init_account_state("", true).await;
+    }
+
+    async fn init_account_state(&mut self, authenticate_fn_name: &str, builtin: bool) {
         // Store the authenticate function name
         self.authenticate_fn_name = Some(authenticate_fn_name.to_string());
 
@@ -4788,10 +7420,18 @@ impl TestEnvironment {
         );
 
         // Publish the Move Account Abstraction package
-        let (aa_package_id, aa_package_metadata_ref) =
-            self.publish_account_abstraction_package().await;
+        let (aa_package_id, aa_package_metadata_ref) = if builtin {
+            (
+                self.publish_builtin_account_abstraction_package().await,
+                None,
+            )
+        } else {
+            let (aa_package_id, aa_package_metadata_ref) =
+                self.publish_account_abstraction_package().await;
+            (aa_package_id, Some(aa_package_metadata_ref))
+        };
         self.aa_package_id = Some(aa_package_id);
-        self.aa_package_metadata_ref = Some(aa_package_metadata_ref);
+        self.aa_package_metadata_ref = aa_package_metadata_ref;
     }
 
     /// Setup an Abstract Account that must be created successfully. This method
@@ -4905,6 +7545,20 @@ impl TestEnvironment {
             .await;
 
         (aa_package_id, aa_package_metadata_ref)
+    }
+
+    /// Publishes the `builtin_abstract_account` package with the
+    /// `abstract_account` package it depends on bundled into it. A bundled
+    /// publish ships the dependency modules without their runtime metadata,
+    /// so the package has no metadata object; the built-in authenticator
+    /// tests authenticate through the framework and do not need it.
+    async fn publish_builtin_account_abstraction_package(&mut self) -> ObjectId {
+        let path = [env!("CARGO_MANIFEST_DIR"), AA_BUILTIN_PACKAGE_PATH]
+            .iter()
+            .collect();
+        publish_package_with_unpublished_deps(self.test_cluster.wallet(), path)
+            .await
+            .object_id
     }
 
     /// Main method to create an Abstract Account on the ledger. Can be invoked
@@ -5608,6 +8262,374 @@ impl TestEnvironment {
         }
     }
 
+    // -----------------------------------------------
+    // --- Built-in authenticator helpers ------------
+    // -----------------------------------------------
+
+    /// Publishes the AA package (assumed already done via
+    /// `init_builtin_abstract_account_state`), then creates an
+    /// `AbstractAccount` shared object backed by a built-in authenticator.
+    ///
+    /// `scheme` and `raw_bytes` are passed directly to Move's
+    /// `public_key::create`.
+    async fn setup_builtin_account(
+        &mut self,
+        scheme: SignatureScheme,
+        raw_bytes: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        let transaction = self
+            .craft_create_builtin_account(scheme, &raw_bytes)
+            .await?;
+        let (effects, _) = self
+            .test_cluster
+            .execute_transaction_return_raw_effects(transaction)
+            .await?;
+        self.aa_ref = Some(abstract_account_from_all_changed_objects(
+            &effects.all_changed_objects(),
+        ));
+        Ok(())
+    }
+
+    /// Craft a signed transaction that calls
+    /// `builtin_keyed_aa::create` with the given public key.
+    async fn craft_create_builtin_account(
+        &self,
+        scheme: SignatureScheme,
+        raw_bytes: &[u8],
+    ) -> anyhow::Result<TransactionEnvelope> {
+        let Some(aa_package_id) = self.aa_package_id else {
+            anyhow::bail!("AA package id not set — call init_builtin_abstract_account_state first");
+        };
+
+        let pt = {
+            let mut builder = ProgrammableTransactionBuilder::new();
+            let public_key = move_public_key_arg(&mut builder, scheme, raw_bytes)?;
+            builder.programmable_move_call(
+                aa_package_id,
+                Identifier::new(AA_BUILTIN_MODULE_NAME)?,
+                Identifier::new(AA_BUILTIN_CREATE_FN)?,
+                vec![],
+                vec![public_key],
+            );
+            builder.finish()
+        };
+
+        let tx_data = self
+            .test_cluster
+            .test_transaction_builder()
+            .await
+            .programmable(pt)
+            .build();
+        Ok(self.test_cluster.wallet.sign_transaction(&tx_data))
+    }
+
+    // -----------------------------------------------
+    // --- SmartAccount helpers ----------------------
+    // -----------------------------------------------
+
+    /// Creates a `SmartAccount` with the built-in authenticator and `kp`'s
+    /// public key, and returns the reference it was created with.
+    async fn create_builtin_smart_account(
+        &self,
+        kp: &SimpleKeypair,
+    ) -> anyhow::Result<ObjectReference> {
+        let transaction = self.craft_create_builtin_smart_account(kp).await?;
+        let (effects, _) = self
+            .test_cluster
+            .execute_transaction_return_raw_effects(transaction)
+            .await?;
+        Ok(abstract_account_from_all_changed_objects(
+            &effects.all_changed_objects(),
+        ))
+    }
+
+    /// Crafts a transaction, sent and signed by address 0 of the test
+    /// cluster, that creates a `SmartAccount` through
+    /// `smart_account_builtin_authenticator::builder_v1` and `smart_account::build_v1`
+    /// with `kp`'s public key and `kp`'s key proof.
+    async fn craft_create_builtin_smart_account(
+        &self,
+        kp: &SimpleKeypair,
+    ) -> anyhow::Result<TransactionEnvelope> {
+        let pk = kp.public_key();
+        let create_account_pt = |key_proof: Vec<u8>| -> anyhow::Result<ProgrammableTransaction> {
+            let mut builder = ProgrammableTransactionBuilder::new();
+            let arguments = vec![
+                move_public_key_arg(&mut builder, pk.scheme(), pk.as_ref())?,
+                builder.pure(key_proof)?,
+                builder.pure(KEY_PROOF_VALID_UNTIL_EPOCH)?,
+            ];
+            let account_builder = builder.programmable_move_call(
+                IOTA_FRAMEWORK_PACKAGE_ID,
+                Identifier::from_static("smart_account_builtin_authenticator"),
+                Identifier::from_static("builder_v1"),
+                vec![],
+                arguments,
+            );
+            builder.programmable_move_call(
+                IOTA_FRAMEWORK_PACKAGE_ID,
+                Identifier::from_static("smart_account"),
+                Identifier::from_static("build_v1"),
+                vec![],
+                vec![account_builder],
+            );
+            Ok(builder.finish())
+        };
+        let sender = self.test_cluster.get_address_0();
+        let rgp = self.test_cluster.get_reference_gas_price().await;
+        let gas = self
+            .test_cluster
+            .fund_address_and_return_gas(rgp, Some(20_000_000_000), sender)
+            .await;
+        let unsigned_tx = self
+            .craft_tx_from_pt(create_account_pt(vec![])?, gas, sender, None)
+            .await?;
+        let key_proof = self.sign_key_proof(kp, &unsigned_tx, sender, true)?;
+        let tx_data = self
+            .craft_tx_from_pt(create_account_pt(key_proof)?, gas, sender, None)
+            .await?;
+        Ok(self.test_cluster.wallet.sign_transaction(&tx_data))
+    }
+
+    /// Returns `kp`'s key proof for attaching its key to `account` in `tx`,
+    /// valid until `KEY_PROOF_VALID_UNTIL_EPOCH`: its signature, as an IOTA
+    /// personal message, of the key proof text. `new_account` tells whether
+    /// `tx` creates the account; then `account` is the sender of `tx`.
+    ///
+    /// The nonce in the text comes from the gas payment of `tx` only, so `tx`
+    /// may be built with an empty proof.
+    fn sign_key_proof(
+        &self,
+        kp: &SimpleKeypair,
+        tx: &Transaction,
+        account: Address,
+        new_account: bool,
+    ) -> anyhow::Result<Vec<u8>> {
+        let chain_identifier: [u8; 32] = *self
+            .test_cluster
+            .swarm
+            .config()
+            .genesis
+            .checkpoint()
+            .digest()
+            .bytes();
+        let nonce = tx
+            .nonce()
+            .ok_or_else(|| anyhow::anyhow!("a transaction with a gas coin has a nonce"))?;
+        let message = key_proof_message_v1(
+            &chain_identifier,
+            &account,
+            new_account,
+            &nonce,
+            KEY_PROOF_VALID_UNTIL_EPOCH,
+        );
+        let signature: SimpleSignature =
+            kp.sign(&PersonalMessage(message.as_bytes().into()).signing_digest());
+        Ok(UserSignature::Simple(signature).to_bytes())
+    }
+
+    /// Crafts an unsigned transaction, sent by the `SmartAccount` `account` and
+    /// paid with `gas`, that replaces the account's public key with `new_kp`'s
+    /// through `smart_account_builtin_authenticator::rotate_public_key`, with
+    /// `new_kp`'s key proof.
+    async fn craft_smart_account_public_key_rotation(
+        &self,
+        account: ObjectReference,
+        new_kp: &SimpleKeypair,
+        gas: ObjectReference,
+    ) -> anyhow::Result<Transaction> {
+        let sender: Address = account.object_id.into();
+        let new_pk = new_kp.public_key();
+        let rotate_pt = |key_proof: Vec<u8>| -> anyhow::Result<ProgrammableTransaction> {
+            let mut builder = ProgrammableTransactionBuilder::new();
+            let arguments = vec![
+                builder.obj(CallArg::Shared(SharedObjectReference::new(
+                    account.object_id,
+                    account.version,
+                    true,
+                )))?,
+                move_public_key_arg(&mut builder, new_pk.scheme(), new_pk.as_ref())?,
+                builder.pure(key_proof)?,
+                builder.pure(KEY_PROOF_VALID_UNTIL_EPOCH)?,
+            ];
+            builder.programmable_move_call(
+                IOTA_FRAMEWORK_PACKAGE_ID,
+                Identifier::from_static("smart_account_builtin_authenticator"),
+                Identifier::from_static("rotate_public_key"),
+                vec![],
+                arguments,
+            );
+            Ok(builder.finish())
+        };
+        let unsigned_tx = self
+            .craft_tx_from_pt(rotate_pt(vec![])?, gas, sender, None)
+            .await?;
+        let key_proof = self.sign_key_proof(new_kp, &unsigned_tx, sender, false)?;
+        self.craft_tx_from_pt(rotate_pt(key_proof)?, gas, sender, None)
+            .await
+    }
+
+    /// Crafts an unsigned transaction, sent by the `SmartAccount` `account` and
+    /// paid with `gas`, that replaces the account's built-in authenticator
+    /// with the free-access authenticator of the package `package_id` through
+    /// `smart_account_builtin_authenticator::rotate_to_custom_authenticator_v1`,
+    /// which detaches the account's public key.
+    #[cfg(msim)]
+    async fn craft_smart_account_rotation_to_custom_authenticator(
+        &self,
+        account: ObjectReference,
+        package_id: ObjectId,
+        gas: ObjectReference,
+    ) -> anyhow::Result<Transaction> {
+        let metadata_ref = self
+            .test_cluster
+            .get_latest_object_ref(&move_package::derive_package_metadata_id(package_id))
+            .await;
+        let mut builder = ProgrammableTransactionBuilder::new();
+        let account_arg = builder.obj(CallArg::Shared(SharedObjectReference::new(
+            account.object_id,
+            account.version,
+            true,
+        )))?;
+        let authenticator = free_access_authenticator_arg(&mut builder, metadata_ref)?;
+        builder.programmable_move_call(
+            IOTA_FRAMEWORK_PACKAGE_ID,
+            Identifier::from_static("smart_account_builtin_authenticator"),
+            Identifier::from_static("rotate_to_custom_authenticator_v1"),
+            vec![],
+            vec![account_arg, authenticator],
+        );
+        self.craft_tx_from_pt(builder.finish(), gas, account.object_id.into(), None)
+            .await
+    }
+
+    /// Publishes the package with a custom authenticator for `SmartAccount`.
+    #[cfg(msim)]
+    async fn publish_smart_account_free_access_package(&mut self) -> ObjectId {
+        let path = [
+            env!("CARGO_MANIFEST_DIR"),
+            SMART_ACCOUNT_FREE_ACCESS_PACKAGE_PATH,
+        ]
+        .iter()
+        .collect();
+        publish_package(self.test_cluster.wallet(), path)
+            .await
+            .object_id
+    }
+
+    /// Publishes the `large_object` package and freezes `count` `LargeObject`s,
+    /// each holding [`LARGE_OBJECT_CHUNKS`] chunks of
+    /// [`LARGE_OBJECT_CHUNK_SIZE`] bytes, in one transaction sent by address 0
+    /// of the test cluster. Returns their references.
+    #[cfg(msim)]
+    async fn freeze_large_objects(&mut self, count: usize) -> anyhow::Result<Vec<ObjectReference>> {
+        let path = [env!("CARGO_MANIFEST_DIR"), LARGE_OBJECT_PACKAGE_PATH]
+            .iter()
+            .collect();
+        let package_id = publish_package(self.test_cluster.wallet(), path)
+            .await
+            .object_id;
+        let mut builder = ProgrammableTransactionBuilder::new();
+        let chunk = builder.pure(vec![0u8; LARGE_OBJECT_CHUNK_SIZE])?;
+        let copies = builder.pure(LARGE_OBJECT_CHUNKS)?;
+        for _ in 0..count {
+            builder.programmable_move_call(
+                package_id,
+                Identifier::from_static("large_object"),
+                Identifier::from_static("freeze_new"),
+                vec![],
+                vec![chunk, copies],
+            );
+        }
+        let tx = self
+            .test_cluster
+            .test_transaction_builder()
+            .await
+            .programmable(builder.finish())
+            .with_gas_budget(FREEZE_LARGE_OBJECTS_GAS_BUDGET)
+            .build();
+        let effects = self.test_cluster.sign_and_execute_transaction(&tx).await;
+        let large_objects = effects
+            .all_changed_objects()
+            .into_iter()
+            .filter_map(|(changed, kind)| {
+                matches!(
+                    (changed.owner(), kind),
+                    (Owner::Immutable, WriteKind::Create)
+                )
+                .then_some(*changed.reference())
+            })
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            large_objects.len() == count,
+            "expected {count} frozen objects, got {large_objects:?}"
+        );
+
+        Ok(large_objects)
+    }
+
+    /// Crafts a signed transaction that creates a `SmartAccount` through
+    /// `smart_account::builder_v1` and `smart_account::build_v1`, with the
+    /// free-access authenticator of the package `package_id`.
+    #[cfg(msim)]
+    async fn craft_create_custom_authenticator_smart_account(
+        &self,
+        package_id: ObjectId,
+    ) -> anyhow::Result<TransactionEnvelope> {
+        let metadata_ref = self
+            .test_cluster
+            .get_latest_object_ref(&move_package::derive_package_metadata_id(package_id))
+            .await;
+        let pt = {
+            let mut builder = ProgrammableTransactionBuilder::new();
+            let authenticator = free_access_authenticator_arg(&mut builder, metadata_ref)?;
+            let account_builder = builder.programmable_move_call(
+                IOTA_FRAMEWORK_PACKAGE_ID,
+                Identifier::from_static("smart_account"),
+                Identifier::from_static("builder_v1"),
+                vec![],
+                vec![authenticator],
+            );
+            builder.programmable_move_call(
+                IOTA_FRAMEWORK_PACKAGE_ID,
+                Identifier::from_static("smart_account"),
+                Identifier::from_static("build_v1"),
+                vec![],
+                vec![account_builder],
+            );
+            builder.finish()
+        };
+        let tx_data = self
+            .test_cluster
+            .test_transaction_builder()
+            .await
+            .programmable(pt)
+            .build();
+        Ok(self.test_cluster.wallet.sign_transaction(&tx_data))
+    }
+
+    /// Funds the account `account` with a gas coin and a coin to send, and
+    /// returns a transfer of that coin to a random address sent by the
+    /// account, together with the gas coin it pays with.
+    async fn smart_account_transfer(
+        &self,
+        account: ObjectReference,
+    ) -> anyhow::Result<(Transaction, ObjectReference)> {
+        let sender: Address = account.object_id.into();
+        let rgp = self.test_cluster.get_reference_gas_price().await;
+        let gas = self
+            .test_cluster
+            .fund_address_and_return_gas(rgp, Some(20_000_000_000), sender)
+            .await;
+        let coin = self
+            .test_cluster
+            .fund_address_and_return_gas(rgp, Some(1_000_000), sender)
+            .await;
+        let pt = self.craft_object_transfer(coin, Address::random())?;
+        let tx_data = self.craft_tx_from_pt(pt, gas, sender, None).await?;
+        Ok((tx_data, gas))
+    }
+
     async fn handle_tx(
         &self,
         tx: TransactionEnvelope,
@@ -5627,6 +8649,33 @@ impl TestEnvironment {
 // ---------------------------------------------------
 // --- Utilities -------------------------------------
 // ---------------------------------------------------
+
+/// Asserts that `error` is a `MoveAuthentication` failure wrapping an abort
+/// with `error_code` raised in `module::function`. For an abort raised with a
+/// `#[error]` constant, `error_code` is the code encoded in the abort code.
+fn assert_move_authentication_abort(error: &str, module: &str, function: &str, error_code: u64) {
+    assert!(
+        error.starts_with("MoveAuthentication: Move authentication failed: Move Runtime Abort."),
+        "Expected a MoveAuthentication error wrapping a Move abort, got: {error}"
+    );
+    assert!(
+        error.contains(&format!("::{module}::{function} ")),
+        "Expected an abort in `{module}::{function}`, got: {error}"
+    );
+    let abort_code = error
+        .split("Abort Code: ")
+        .nth(1)
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|code| code.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("Expected an abort code in error, got: {error}"));
+    let actual_error_code = ErrorBitset::from_u64(abort_code)
+        .and_then(|bitset| bitset.error_code())
+        .map_or(abort_code, u64::from);
+    assert_eq!(
+        actual_error_code, error_code,
+        "Unexpected abort code in error: {error}"
+    );
+}
 
 fn abstract_account_type_tag(aa_package_id: &ObjectId) -> TypeTag {
     TypeTag::from_str(format!("{aa_package_id}::{AA_MODULE_NAME}::{AA_ACCOUNT_NAME}").as_str())
@@ -5656,4 +8705,315 @@ fn abstract_account_from_all_changed_objects(
             .then_some(changed.reference())
         })
         .expect("Expected a shared or immutable object in the transaction response")
+}
+
+// ---------------------------------------------------
+// --- Built-in authenticator utilities --------------
+// ---------------------------------------------------
+
+/// Waits until the fullnode lists exactly `expected` for `public_key`, both
+/// through gRPC `ListSmartAccountsByKey` and through JSON-RPC
+/// `iotax_getSmartAccounts`. The index follows the fullnode's executed
+/// checkpoints, so it can lag a transaction the test just executed.
+async fn wait_for_smart_accounts_by_key(
+    test_cluster: &TestCluster,
+    public_key: &iota_sdk_types::PublicKey,
+    expected: &[ObjectId],
+) {
+    let grpc_client = test_cluster.grpc_client();
+    let key_id = smart_account_key_id(public_key);
+    let mut listed = Vec::new();
+    let mut listed_by_json_rpc = Vec::new();
+    let found = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            listed = grpc_client
+                .smart_account_ids_by_key(public_key)
+                .collect(100)
+                .await
+                .expect("ListSmartAccountsByKey must succeed")
+                .into_inner();
+            listed_by_json_rpc = test_cluster
+                .rpc_client()
+                .get_smart_accounts(key_id, None, Some(100))
+                .await
+                .expect("iotax_getSmartAccounts must succeed")
+                .data;
+            if listed == expected && listed_by_json_rpc == expected {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    })
+    .await;
+    assert!(
+        found.is_ok(),
+        "ListSmartAccountsByKey listed {listed:?} and iotax_getSmartAccounts listed \
+         {listed_by_json_rpc:?}, expected {expected:?}"
+    );
+}
+
+/// The `key_id` that `iotax_getSmartAccounts` takes for `public_key`: the
+/// Blake2b-256 hash of the scheme flag followed by the raw key bytes.
+fn smart_account_key_id(public_key: &iota_sdk_types::PublicKey) -> iota_sdk_types::Digest {
+    let mut hasher = iota_types::crypto::DefaultHash::default();
+    hasher.update([public_key.scheme().to_u8()]);
+    hasher.update(public_key.as_ref());
+    iota_sdk_types::Digest::new(hasher.finalize().digest)
+}
+
+/// Sign `tx_data` with the intent message using `kp` and wrap the resulting
+/// `UserSignature` wire bytes in a `MoveAuthenticator` that authenticates
+/// against `aa_ref`.
+fn builtin_sig_for_keypair(
+    kp: &SimpleKeypair,
+    tx_data: &Transaction,
+    aa_ref: ObjectReference,
+) -> anyhow::Result<UserSignature> {
+    let intent_msg = IntentMessage::new(Intent::iota_transaction(), tx_data.clone());
+    let sig: SimpleSignature = kp.sign(&intent_msg.signing_digest());
+    let wire_bytes = UserSignature::Simple(sig).to_bytes();
+    let object_arg = SharedObjectReference::new(aa_ref.object_id, aa_ref.version, false);
+    Ok(UserSignature::MoveAuthenticator(
+        MoveAuthenticatorV1::new(
+            vec![CallArg::Pure(bcs::to_bytes(&wire_bytes)?)],
+            vec![],
+            object_arg,
+        )
+        .into(),
+    ))
+}
+
+/// Adds the command that builds the `AuthenticatorFunctionRefV1<SmartAccount>`
+/// of the free-access authenticator to `builder`, and returns its result.
+/// `metadata_ref` is the `PackageMetadata` of the package with that
+/// authenticator.
+#[cfg(msim)]
+fn free_access_authenticator_arg(
+    builder: &mut ProgrammableTransactionBuilder,
+    metadata_ref: ObjectReference,
+) -> anyhow::Result<Argument> {
+    let arguments = vec![
+        builder.obj(CallArg::ImmutableOrOwned(metadata_ref))?,
+        builder.pure(SMART_ACCOUNT_FREE_ACCESS_MODULE_NAME)?,
+        builder.pure(SMART_ACCOUNT_FREE_ACCESS_FN_NAME)?,
+    ];
+    Ok(builder.programmable_move_call(
+        IOTA_FRAMEWORK_PACKAGE_ID,
+        Identifier::from_static("authenticator_function"),
+        Identifier::from_static("create_auth_function_ref_v1"),
+        vec![TypeTag::from_str("0x2::smart_account::SmartAccount")?],
+        arguments,
+    ))
+}
+
+/// Panics unless the test cluster's fullnode runs the P-COOL flow.
+fn assert_pcool_flow_on(test_cluster: &TestCluster) {
+    assert!(
+        test_cluster.fullnode_handle.iota_node.with(|node| {
+            node.state()
+                .epoch_store_for_testing()
+                .protocol_config()
+                .enable_pcool_flow()
+        }),
+        "the test must run with the P-COOL flow on"
+    );
+}
+
+/// Submits `tx` to every validator and checks that each one refuses it because
+/// the built-in authenticator found its signature invalid, that no node
+/// executed it, and that its gas coin `gas` is unchanged.
+async fn assert_refused_for_an_invalid_builtin_signature(
+    test_cluster: &TestCluster,
+    tx: TransactionEnvelope,
+    gas: ObjectReference,
+) -> anyhow::Result<()> {
+    use iota_core::authority_client::validator_v2::ValidatorV2API;
+    use iota_types::{base_types::ConciseableName, messages_grpc::TxStatusUpdate};
+
+    let client_ip = SocketAddr::new([127, 0, 0, 1].into(), 0);
+    let aggregator = test_cluster.authority_aggregator();
+    for (name, client) in aggregator.authority_clients.iter() {
+        let answer = client
+            .authority_client()
+            .submit_tx(vec![tx.clone()], Some(client_ip))
+            .await?;
+        let [
+            (
+                _,
+                TxStatusUpdate::Rejected {
+                    error: IotaError::MoveAuthenticatorExecutionFailure { error },
+                },
+            ),
+        ] = answer.as_slice()
+        else {
+            anyhow::bail!(
+                "validator {} must refuse the transaction for its signature, got {answer:?}",
+                name.concise()
+            );
+        };
+        assert_move_authentication_abort(
+            error,
+            BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME.as_str(),
+            BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME,
+            INVALID_SIGNATURE_ERROR_CODE,
+        );
+    }
+    for handle in test_cluster.all_node_handles() {
+        anyhow::ensure!(
+            handle.with(|node| {
+                node.state()
+                    .get_transaction_cache_reader()
+                    .get_executed_effects(tx.digest())
+                    .is_none()
+            }),
+            "a refused transaction must not execute"
+        );
+    }
+    anyhow::ensure!(
+        test_cluster.get_latest_object_ref(&gas.object_id).await == gas,
+        "nobody must pay for a refused transaction"
+    );
+    Ok(())
+}
+
+/// Adds the commands that build the Move `PublicKey` of `scheme` and
+/// `raw_bytes` to `builder`, and returns their result.
+///
+/// Pure arguments can only carry primitives and `vector<u8>`, so the key is
+/// built by `signature_scheme::<scheme>()` and `public_key::create()` in the
+/// PTB.
+fn move_public_key_arg(
+    builder: &mut ProgrammableTransactionBuilder,
+    scheme: SignatureScheme,
+    raw_bytes: &[u8],
+) -> anyhow::Result<Argument> {
+    let scheme_fn = match scheme {
+        SignatureScheme::Ed25519 => "ed25519",
+        SignatureScheme::Secp256k1 => "secp256k1",
+        SignatureScheme::Secp256r1 => "secp256r1",
+        SignatureScheme::Multisig => "multisig",
+        SignatureScheme::PasskeyAuthenticator => "passkey",
+        _ => anyhow::bail!("Unsupported scheme for built-in account: {scheme:?}"),
+    };
+    let scheme_arg = builder.programmable_move_call(
+        IOTA_FRAMEWORK_PACKAGE_ID,
+        Identifier::new("signature_scheme")?,
+        Identifier::new(scheme_fn)?,
+        vec![],
+        vec![],
+    );
+    let raw_arg = builder.pure(raw_bytes.to_vec())?;
+    Ok(builder.programmable_move_call(
+        IOTA_FRAMEWORK_PACKAGE_ID,
+        Identifier::new("public_key")?,
+        Identifier::new("create")?,
+        vec![],
+        vec![scheme_arg, raw_arg],
+    ))
+}
+
+/// Asserts that `err` is a `MoveAuthentication` failure whose message contains
+/// `expected`.
+fn assert_move_authentication_failure(err: &IotaError, expected: &str) {
+    let IotaError::MoveAuthenticatorExecutionFailure { error } = err else {
+        panic!("Expected MoveAuthenticatorExecutionFailure, got: {err:?}");
+    };
+    assert!(
+        error.starts_with("MoveAuthentication: Move authentication failed: ")
+            && error.contains(expected),
+        "Expected a MoveAuthentication error containing `{expected}`, got: {error}"
+    );
+}
+
+/// Creates a built-in Ed25519 account for a key drawn from `seed` and a funded
+/// transaction sent by it.
+async fn setup_builtin_ed25519_tx(
+    seed: [u8; 32],
+) -> anyhow::Result<(TestEnvironment, SimpleKeypair, Transaction, ObjectReference)> {
+    let mut test_env = TestEnvironment::new().await;
+    test_env.init_builtin_abstract_account_state().await;
+
+    let kp = SimpleKeypair::from(Ed25519PrivateKey::random_with(StdRng::from_seed(seed)));
+    test_env
+        .setup_builtin_account(kp.public_key().scheme(), kp.public_key().as_ref().to_vec())
+        .await?;
+    let aa_ref = test_env.aa_ref.unwrap();
+    let aa_sender: Address = aa_ref.object_id.into();
+
+    let rgp = test_env.test_cluster.get_reference_gas_price().await;
+    let aa_gas = test_env
+        .test_cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), aa_sender)
+        .await;
+
+    let pt = test_env.craft_aa_simple_ptb(AA_MODULE_NAME)?;
+    let tx_data = test_env
+        .craft_tx_from_pt(pt, aa_gas, aa_sender, None)
+        .await?;
+    Ok((test_env, kp, tx_data, aa_ref))
+}
+
+/// Returns the signature call argument of a built-in authenticator: the
+/// BCS-encoded `UserSignature` wire bytes of `kp`'s signature of `tx_data`.
+fn builtin_signature_arg(kp: &SimpleKeypair, tx_data: &Transaction) -> anyhow::Result<CallArg> {
+    let intent_msg = IntentMessage::new(Intent::iota_transaction(), tx_data.clone());
+    let sig: SimpleSignature = kp.sign(&intent_msg.signing_digest());
+    Ok(CallArg::Pure(bcs::to_bytes(
+        &UserSignature::Simple(sig).to_bytes(),
+    )?))
+}
+
+/// Returns `tx_data` authenticated by a `MoveAuthenticator` for the shared
+/// account `aa_ref` with the given call and type arguments.
+fn builtin_authenticated_tx(
+    tx_data: &Transaction,
+    aa_ref: ObjectReference,
+    call_args: Vec<CallArg>,
+    type_args: Vec<TypeTag>,
+) -> TransactionEnvelope {
+    let authenticator = UserSignature::MoveAuthenticator(
+        MoveAuthenticatorV1::new(
+            call_args,
+            type_args,
+            SharedObjectReference::new(aa_ref.object_id, aa_ref.version, false),
+        )
+        .into(),
+    );
+    TransactionEnvelope::new(SenderSignedTransaction::new(
+        tx_data.clone(),
+        vec![authenticator],
+    ))
+}
+
+// ---------------------------------------------------
+// --- Passkey test helper ---------------------------
+// ---------------------------------------------------
+
+/// Minimal `UserValidationMethod` that always approves — used by the mock
+/// WebAuthn client in `test_builtin_passkey_authenticator`.
+struct AlwaysApprove;
+
+#[async_trait::async_trait]
+impl UserValidationMethod for AlwaysApprove {
+    type PasskeyItem = Passkey;
+
+    async fn check_user<'a>(
+        &self,
+        _credential: Option<&'a Self::PasskeyItem>,
+        _presence: bool,
+        _verification: bool,
+    ) -> Result<UserCheck, Ctap2Error> {
+        Ok(UserCheck {
+            presence: true,
+            verification: true,
+        })
+    }
+
+    fn is_verification_enabled(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    fn is_presence_enabled(&self) -> bool {
+        true
+    }
 }

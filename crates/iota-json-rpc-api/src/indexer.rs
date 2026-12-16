@@ -6,14 +6,14 @@ use iota_json_rpc_types::{
     DynamicFieldNameSchema, DynamicFieldPage, EventFilter, EventPage, IotaDynamicFieldInfo,
     IotaEvent, IotaEventID, IotaNameRecord, IotaObjectDataOptions, IotaObjectResponse,
     IotaObjectResponseQuery, IotaTransactionBlockResponse, IotaTransactionBlockResponseQuery,
-    IotaTransactionBlockResponseQueryV2, ObjectsPage, OwnedObjectCursor, Page,
+    IotaTransactionBlockResponseQueryV2, ObjectsPage, OwnedObjectCursor, Page, SmartAccountsPage,
     TransactionBlocksPage,
     iota_primitives::{
         Address as AddressSchema, Base58 as Base58Schema, ObjectId as ObjectIdSchema,
     },
 };
 use iota_open_rpc_macros::open_rpc;
-use iota_sdk_types::{Address, ObjectId, TransactionDigest};
+use iota_sdk_types::{Address, Digest, ObjectId, TransactionDigest};
 use iota_types::{dynamic_field::DynamicFieldName, event::EventID};
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 
@@ -38,7 +38,7 @@ pub trait IndexerApi {
     async fn get_owned_objects(
         &self,
         /// the owner's IOTA address
-        #[schemars(with = "AddressSchema")] 
+        #[schemars(with = "AddressSchema")]
         address: Address,
         /// the objects query criteria.
         query: Option<IotaObjectResponseQuery>,
@@ -113,6 +113,23 @@ pub trait IndexerApi {
         /// Maximum item returned per page, default to [QUERY_MAX_RESULT_LIMIT] if not specified.
         limit: Option<usize>,
     ) -> RpcResult<DynamicFieldPage>;
+
+    /// Return the ids of the `SmartAccount` objects that have the public key with the given
+    /// `key_id` attached.
+    #[rustfmt::skip]
+    #[method(name = "getSmartAccounts")]
+    #[schemars(with = "Page<ObjectIdSchema, ObjectIdSchema>")]
+    async fn get_smart_accounts(
+        &self,
+        /// The hash of the public key: blake2b256(scheme flag || raw public key bytes).
+        #[schemars(with = "Base58Schema")]
+        key_id: Digest,
+        /// An optional paging cursor. If provided, the query will start from the next item after the specified cursor. Default to start from the first item if not specified.
+        #[schemars(with = "Option<ObjectIdSchema>")]
+        cursor: Option<ObjectId>,
+        /// Maximum item returned per page, default to [QUERY_MAX_RESULT_LIMIT] if not specified.
+        limit: Option<usize>,
+    ) -> RpcResult<SmartAccountsPage>;
 
     /// Return the dynamic field object information for a specified object
     #[rustfmt::skip]

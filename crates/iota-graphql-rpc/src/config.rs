@@ -191,15 +191,16 @@ pub struct Limits {
     pub max_type_argument_depth: u32,
     /// Maximum number of type parameters a type can have.
     pub max_type_argument_width: u32,
-    /// Maximum size of a fully qualified type.
+    /// Maximum number of datatypes processed and nodes in each type tag during resolution.
     pub max_type_nodes: u32,
     /// Maximum deph of a move value.
     pub max_move_value_depth: u32,
+    /// Maximum cumulative number of layout and type-tag nodes constructed or
+    /// copied.
+    pub max_type_resolution_work: u32,
     /// Maximum number of transaction ids that can be passed to a
-    /// `TransactionBlockFilter` or to `transaction_blocks_by_digests`.
+    /// `TransactionBlockFilter` or to `transactions_by_digests`.
     pub max_transaction_ids: u32,
-    /// Maximum number of candidates to scan when gathering a page of results.
-    pub max_scan_limit: u32,
     /// Maximum number of checkpoints a subscription may replay from the
     /// database when resuming from `startAfter`, measured as the difference
     /// between the sequence number of the latest indexed checkpoint and that
@@ -413,8 +414,8 @@ impl ServiceConfig {
         try_into_int(self.limits.max_type_argument_width).extend()
     }
 
-    /// Maximum number of structs that need to be processed when calculating the
-    /// layout of a single Move Type.
+    /// Maximum number of datatypes processed and nodes in each type tag during
+    /// resolution.
     async fn max_type_nodes(&self) -> Result<i32> {
         try_into_int(self.limits.max_type_nodes).extend()
     }
@@ -425,15 +426,16 @@ impl ServiceConfig {
         try_into_int(self.limits.max_move_value_depth).extend()
     }
 
+    /// Maximum cumulative number of layout and type-tag nodes constructed or
+    /// copied.
+    async fn max_type_resolution_work(&self) -> Result<i32> {
+        try_into_int(self.limits.max_type_resolution_work).extend()
+    }
+
     /// Maximum number of transaction ids that can be passed to a
     /// `TransactionBlockFilter`.
     async fn max_transaction_ids(&self) -> Result<i32> {
         try_into_int(self.limits.max_transaction_ids).extend()
-    }
-
-    /// Maximum number of candidates to scan when gathering a page of results.
-    async fn max_scan_limit(&self) -> Result<i32> {
-        try_into_int(self.limits.max_scan_limit).extend()
     }
 }
 
@@ -527,6 +529,7 @@ impl Limits {
             max_type_argument_width: self.max_type_argument_width as usize,
             max_type_nodes: self.max_type_nodes as usize,
             max_move_value_depth: self.max_move_value_depth as usize,
+            max_type_resolution_work: self.max_type_resolution_work as usize,
         }
     }
 }
@@ -601,10 +604,11 @@ impl Default for Limits {
             max_type_nodes: 256,
             // <https://github.com/iotaledger/iota/blob/4b934f87acae862cecbcbefb3da34cabb79805aa/crates/iota-protocol-config/src/lib.rs#L1988>
             max_move_value_depth: 128,
+            max_type_resolution_work: iota_package_resolver::DEFAULT_MAX_TYPE_RESOLUTION_WORK
+                as u32,
             // Filter-specific limits, such as the number of transaction ids that can be specified
             // for the `TransactionBlockFilter`.
             max_transaction_ids: 1000,
-            max_scan_limit: 1_000_000,
             // Protocol limit for max transaction bytes allowed + base64
             // overhead (roughly 1/3 of the original string). This is rounded up.
             //
@@ -676,8 +680,8 @@ mod tests {
                 max-type-argument-width = 64
                 max-type-nodes = 128
                 max-move-value-depth = 256
+                max-type-resolution-work = 5000
                 max-transaction-ids = 11
-                max-scan-limit = 50
                 max-subscription-recovery-checkpoints = 500
                 max-active-subscriptions = 20
             "#,
@@ -700,8 +704,8 @@ mod tests {
                 max_type_argument_width: 64,
                 max_type_nodes: 128,
                 max_move_value_depth: 256,
+                max_type_resolution_work: 5000,
                 max_transaction_ids: 11,
-                max_scan_limit: 50,
                 max_subscription_recovery_checkpoints: NonZeroU32::new(500).unwrap(),
                 max_active_subscriptions: NonZeroU32::new(20).unwrap(),
             },
@@ -767,8 +771,8 @@ mod tests {
                 max-type-argument-width = 64
                 max-type-nodes = 128
                 max-move-value-depth = 256
+                max-type-resolution-work = 4200
                 max-transaction-ids = 42
-                max-scan-limit = 420
                 max-subscription-recovery-checkpoints = 4200
                 max-active-subscriptions = 42
 
@@ -794,8 +798,8 @@ mod tests {
                 max_type_argument_width: 64,
                 max_type_nodes: 128,
                 max_move_value_depth: 256,
+                max_type_resolution_work: 4200,
                 max_transaction_ids: 42,
-                max_scan_limit: 420,
                 max_subscription_recovery_checkpoints: NonZeroU32::new(4200).unwrap(),
                 max_active_subscriptions: NonZeroU32::new(42).unwrap(),
             },

@@ -737,7 +737,7 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
                             }
                         },
                         Err(err) => {
-                            misbehavior_store.record_fetch_fault(peer_index, &err);
+                            misbehavior_store.record_fault(&err, None, [peer_index]);
                             context.metrics.node_metrics.synchronizer_fetch_failures_by_peer.with_label_values(&[peer_hostname.as_str(), "live"]).inc();
                             if retries <= MAX_RETRIES {
                                 requests.push(Self::fetch_block_headers_request(context.clone(), network_client.clone(), peer_index, blocks_guard, highest_rounds, FETCH_REQUEST_TIMEOUT, true, retries).boxed())
@@ -909,7 +909,7 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
                 author: block_ref.author,
                 round: block_ref.round,
             };
-            misbehavior_store.record_faulty_block(peer_index, None, &e);
+            misbehavior_store.record_fault(&e, None, [peer_index]);
             metrics
                 .synchronizer_fetch_window_violations
                 .with_label_values(&[peer_hostname.as_str(), sync_method])
@@ -1065,7 +1065,7 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
                 .map_err(ConsensusError::MalformedHeader)
                 .inspect_err(|e| {
                     // Author is unknown when deserialization fails — blame the peer.
-                    misbehavior_store.record_faulty_block(peer_index, None, e);
+                    misbehavior_store.record_fault(e, None, [peer_index]);
                 })?;
 
             if already_verified {
@@ -1082,10 +1082,10 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
                         .synchronizer_invalid_block_headers
                         .with_label_values(&[hostname.as_str(), "synchronizer", e.name()])
                         .inc();
-                    misbehavior_store.record_faulty_block(
-                        peer_index,
-                        Some(signed_block_header.slot()),
+                    misbehavior_store.record_fault(
                         &e,
+                        Some(signed_block_header.slot()),
+                        [peer_index],
                     );
                     warn!("Invalid block received from {}: {}", peer_index, e);
                     return Err(e);
@@ -1262,10 +1262,10 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
                                             .map_err(ConsensusError::MalformedHeader)
                                             .inspect_err(|e| {
                                                 // Author unknown when deserialization fails — blame the peer.
-                                                misbehavior_store.record_faulty_block(
-                                                    authority_index,
-                                                    None,
+                                                misbehavior_store.record_fault(
                                                     e,
+                                                    None,
+                                                    [authority_index],
                                                 );
                                             })?;
                                         block_verifier.verify(&signed_block_header).tap_err(|err|{
@@ -1276,10 +1276,10 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
                                                 .synchronizer_invalid_block_headers
                                                 .with_label_values(&[hostname.as_str(), "synchronizer_own_block_header", err.clone().name()])
                                                 .inc();
-                                            misbehavior_store.record_faulty_block(
-                                                authority_index,
-                                                Some(signed_block_header.slot()),
+                                            misbehavior_store.record_fault(
                                                 err,
+                                                Some(signed_block_header.slot()),
+                                                [authority_index],
                                             );
                                             warn!("Invalid block header received from {}: {}", authority_index, err);
                                         })?;
@@ -1287,7 +1287,7 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
                                         let verified_block_header = VerifiedBlockHeader::new_verified(signed_block_header, serialized_block_header);
                                         if verified_block_header.author() != context.own_index {
                                             let e = ConsensusError::UnexpectedLastOwnHeader { index: authority_index, block_ref: verified_block_header.reference()};
-                                            misbehavior_store.record_faulty_block(authority_index, None, &e);
+                                            misbehavior_store.record_fault(&e, None, [authority_index]);
                                             return Err(e);
                                         }
                                         result.push(verified_block_header);
@@ -1366,7 +1366,7 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
                                         }
                                     },
                                     Err(err) => {
-                                        misbehavior_store.record_fetch_fault(authority_index, &err);
+                                        misbehavior_store.record_fault(&err, None, [authority_index]);
                                         record_probe(false);
                                         warn!("Error {err} while fetching our own block header from peer {authority_index}. Will retry.");
                                         results.push(fetch_own_block_header(authority_index, FETCH_OWN_BLOCK_HEADER_RETRY_DELAY));
@@ -1812,7 +1812,9 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
 
         tokio::pin!(fetcher_timeout);
 
-        loop {
+        // Stop once no request is in flight: none may have been sent because
+        // all headers were locked, or the last one failed with no peer left.
+        while !request_futures.is_empty() {
             tokio::select! {
                 Some((response, blocks_guard, _retries, peer_index, highest_rounds)) = request_futures.next() => {
                     let peer_hostname = &context.committee.authority(peer_index).hostname;
@@ -1820,14 +1822,9 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
                         Ok(fetched) => {
                             debug!("Fetched {} block headers from peer {}", fetched.serialized_headers.len(), peer_hostname);
                             results.push((blocks_guard, fetched, peer_index, highest_rounds));
-
-                            // no more pending requests are left, just break the loop
-                            if request_futures.is_empty() {
-                                break;
-                            }
                         },
                         Err(err) => {
-                            misbehavior_store.record_fetch_fault(peer_index, &err);
+                            misbehavior_store.record_fault(&err, None, [peer_index]);
                             context.metrics.node_metrics.synchronizer_fetch_failures_by_peer.with_label_values(&[peer_hostname.as_str(), "periodic"]).inc();
                             // try again if there is any peer left
                             if let Some(next_peer) = remaining_peers.next() {
@@ -3763,6 +3760,71 @@ mod tests {
             None,
             "a speculatively asked peer returning nothing should not be recorded"
         );
+    }
+
+    /// Periodic sync returns as soon as no request is in flight instead of
+    /// waiting out `FETCH_FROM_PEERS_TIMEOUT`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn periodic_fetch_returns_when_no_request_is_in_flight() {
+        let (context, _) = Context::new_for_test(4);
+        let context = Arc::new(context);
+        let store = Arc::new(MemStore::new());
+        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
+        let header = VerifiedBlockHeader::new_for_test(TestBlockHeader::new(10, 1).build());
+        let peers = [1, 2, 3].map(AuthorityIndex::new_for_test);
+        // Known by every peer, so each is asked at once and none is left for a retry.
+        let missing = BTreeMap::from([(header.reference(), BTreeSet::from(peers))]);
+
+        let fetch = |inflight: Arc<InflightBlockHeadersMap>,
+                     network_client: Arc<MockNetworkClient>| {
+            HeaderSynchronizer::<MockNetworkClient, NoopBlockVerifier, SyncMockDispatcher>
+                ::fetch_block_headers_from_authorities_periodic(
+                    context.clone(),
+                    inflight,
+                    network_client,
+                    missing.clone(),
+                    dag_state.clone(),
+                    Arc::new(MisbehaviorStore::new(&context)),
+                )
+        };
+
+        // No request is sent: other fetches already hold every lock on the header.
+        let inflight = InflightBlockHeadersMap::new();
+        let _held_locks = peers.map(|peer| {
+            inflight
+                .lock_headers(
+                    BTreeSet::from([header.reference()]),
+                    peer,
+                    SyncMethod::Periodic,
+                )
+                .unwrap()
+        });
+        let network_client = Arc::new(MockNetworkClient::default());
+        let start = tokio::time::Instant::now();
+        let results = fetch(inflight, network_client.clone()).await;
+        assert!(results.is_empty());
+        assert!(network_client.fetch_headers_requests().await.is_empty());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        // Every peer is asked at once and fails, so no peer is left to retry.
+        let network_client = Arc::new(MockNetworkClient::default());
+        for peer in peers {
+            network_client
+                .stub_fetch_headers_response(
+                    vec![header.clone()],
+                    peer,
+                    Some(2 * FETCH_REQUEST_TIMEOUT),
+                )
+                .await;
+        }
+        let start = tokio::time::Instant::now();
+        let results = fetch(InflightBlockHeadersMap::new(), network_client.clone()).await;
+        assert!(results.is_empty());
+        assert_eq!(
+            network_client.fetch_headers_requests().await.len(),
+            peers.len()
+        );
+        assert_eq!(start.elapsed(), FETCH_REQUEST_TIMEOUT);
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -69,7 +69,7 @@ impl TransactionSubmitter {
             &options.allowed_validators,
             &options.blocked_validators,
         );
-        retrier.exclude(&options.cut_off_validators);
+        retrier.exclude(&options.cut_off_attestors);
 
         let mut retries = 0;
         let mut request_rpcs = FuturesUnordered::new();
@@ -362,6 +362,71 @@ mod tests {
             .filter(|client| !client.authority_client().submit_requests().is_empty())
             .count();
         assert_eq!(asked, 3);
+    }
+
+    /// A Move authenticator failure is final once f+1 stake rejects it,
+    /// without polling the remaining validators or penalizing them in the
+    /// client monitor.
+    #[tokio::test(start_paused = true)]
+    async fn submission_rejected_for_move_authenticator_failure_stops_at_validity_threshold() {
+        let aggregator =
+            AuthorityAggregatorBuilder::from_committee_size(4).build_mock_authority_aggregator();
+        let transaction = iota_types::utils::create_fake_transaction();
+        let rejected = TxStatusUpdate::Rejected {
+            error: IotaError::MoveAuthenticatorExecutionFailure {
+                error: "Move authentication failed".to_string(),
+            },
+        };
+        for client in aggregator.authority_clients.values() {
+            client
+                .authority_client()
+                .stub_submit_tx(Ok(vec![(*transaction.digest(), rejected.clone())]));
+        }
+        let submitter =
+            TransactionSubmitter::new(Arc::new(TransactionDriverMetrics::new_for_tests()));
+        let monitor_metrics = Arc::new(ValidatorClientMetrics::new_for_tests());
+        let monitor = ValidatorClientMonitor::new(
+            ValidatorClientMonitorConfig::default(),
+            monitor_metrics.clone(),
+        );
+
+        let error = submitter
+            .submit_transaction(
+                &aggregator,
+                &monitor,
+                1,
+                Some(transaction),
+                &SubmitTransactionOptions::default(),
+            )
+            .await
+            .expect_err("f+1 stake rejecting Move authentication is final");
+
+        assert!(
+            matches!(error, TransactionDriverError::RejectedByValidators { .. }),
+            "{error}"
+        );
+        assert!(!error.is_submission_retriable(), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to execute the Move authenticator"),
+            "{error}"
+        );
+        let asked = aggregator
+            .authority_clients
+            .values()
+            .filter(|client| !client.authority_client().submit_requests().is_empty())
+            .count();
+        assert_eq!(asked, 2);
+        for name in aggregator.committee.names() {
+            let display_name = aggregator.get_display_name(name);
+            let (_, failures) =
+                monitor_metrics.operation_counts(&display_name, OperationType::Submit);
+            assert_eq!(
+                failures, 0,
+                "validator {display_name} must not be penalized for a user authentication failure"
+            );
+        }
     }
 
     /// Longer than the mock client's delay.

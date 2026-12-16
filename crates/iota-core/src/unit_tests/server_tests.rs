@@ -502,8 +502,9 @@ async fn test_v2_submit_tx_resubmission_suppressed() {
 
 /// P-COOL counterpart of `test_authority_txn_signing_pushback`: with the
 /// consensus queue at its limit, `submit_tx` rejects the transaction without
-/// taking soft locks, also when it is already in flight. The validator's own
-/// execution overload is not checked at admission.
+/// taking soft locks, also when it is already in flight. With validator
+/// attestation, the validator's own execution overload rejects it the same
+/// way.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn test_v2_submit_tx_pushback_when_consensus_queue_is_full() {
     let (validator_service, tx, expected_digest) = setup_v2_transfer_tx().await;
@@ -550,6 +551,28 @@ async fn test_v2_submit_tx_pushback_when_consensus_queue_is_full() {
 
     consensus_adapter.set_num_inflight_transactions_for_testing(0);
     validator_service.state.overload_info.set_overload(100);
+    let update = submit().await;
+    assert!(
+        matches!(
+            update,
+            TxStatusUpdate::Rejected {
+                error: IotaError::ValidatorOverloadedRetryAfter { .. }
+            }
+        ),
+        "Expected ValidatorOverloadedRetryAfter, got {update:?}"
+    );
+    assert_eq!(
+        validator_service
+            .state
+            .metrics
+            .transaction_overload_sources
+            .with_label_values(&["execution_queue"])
+            .get(),
+        1
+    );
+    assert_eq!(soft_locks.lock_count(), 0);
+
+    validator_service.state.overload_info.clear_overload();
     let update = submit().await;
     assert!(
         matches!(update, TxStatusUpdate::Submitted),

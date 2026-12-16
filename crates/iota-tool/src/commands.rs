@@ -2,7 +2,9 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::BTreeMap, env, num::NonZeroUsize, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap, env, num::NonZeroUsize, path::PathBuf, sync::Arc, time::Duration,
+};
 
 use anyhow::Result;
 use clap::*;
@@ -212,10 +214,15 @@ pub enum ToolCommand {
         /// `live` subdirectory of this path.
         #[arg(long)]
         path: PathBuf,
-        /// Number of parallel downloads to perform. Defaults to logical cores -
-        /// 1, capped at 8.
+        /// Most downloads to run at once. Defaults to logical cores - 1, capped
+        /// at 8. Fewer run while the download server throttles.
         #[arg(long)]
         num_parallel_downloads: Option<NonZeroUsize>,
+        /// Number of object files to insert into the database in parallel.
+        /// Defaults to logical cores - 1, capped at 4. Each additional insert
+        /// holds one more object file and its write batch in memory.
+        #[arg(long)]
+        num_parallel_inserts: Option<NonZeroUsize>,
         /// Verification mode to employ.
         #[arg(long, default_value = "normal")]
         verify: Option<SnapshotVerifyMode>,
@@ -246,13 +253,12 @@ pub enum ToolCommand {
             help = "if set, no authentication is needed for snapshot restore"
         )]
         no_sign_request: bool,
-        /// Download snapshot of the latest available epoch.
-        /// If `--epoch` is specified, then this flag gets ignored.
-        #[arg(
-            long,
-            conflicts_with = "epoch",
-            help = "defaults to latest available snapshot in chosen bucket"
-        )]
+        /// Restore the latest snapshot available in the chosen bucket. To
+        /// continue an interrupted restore after a newer snapshot became
+        /// available, run the command with `--epoch` and the epoch of that
+        /// restore instead; with `--latest` it starts over with the newer
+        /// snapshot.
+        #[arg(long, conflicts_with = "epoch")]
         latest: bool,
         /// If false (default), log level will be overridden to "off",
         /// and output will be reduced to necessary status information.
@@ -263,12 +269,27 @@ pub enum ToolCommand {
         #[arg(long)]
         disable_progress_bar: bool,
 
-        /// Skip building the RPC index store during the restore. By default
-        /// it is built from the same object stream that restores the state,
-        /// so a fullnode opens it in place instead of re-indexing the whole
-        /// restored state on first start.
+        /// Skip building the RPC index store during the restore. Otherwise a
+        /// new restore builds it from the same object stream that restores the
+        /// state, so a fullnode opens it in place instead of re-indexing the
+        /// whole restored state on first start.
         #[arg(long)]
         skip_rpc_indexes: bool,
+
+        /// How long the download of one file is retried, in seconds, counting
+        /// its attempts and the pauses between them. A failed download is
+        /// tried at least twice, unless the file is missing or access is
+        /// denied. A file that still fails after that ends the restore, and so
+        /// does a failed retry when no download made progress for that long; run
+        /// the command again to continue it.
+        #[arg(long, default_value_t = iota_snapshot::progress::DEFAULT_DOWNLOAD_RETRY_TIMEOUT.as_secs())]
+        download_retry_timeout_secs: u64,
+
+        /// Start over instead of continuing an interrupted restore of the
+        /// same snapshot. A continued restore does not build the RPC index
+        /// store; the node builds it on its first start.
+        #[arg(long)]
+        no_resume: bool,
     },
 
     /// Backfill the full checkpoint summary history from the checkpoint
@@ -596,6 +617,7 @@ impl ToolCommand {
                 genesis,
                 path,
                 num_parallel_downloads,
+                num_parallel_inserts,
                 verify,
                 network,
                 snapshot_bucket,
@@ -606,6 +628,8 @@ impl ToolCommand {
                 verbose,
                 disable_progress_bar,
                 skip_rpc_indexes,
+                download_retry_timeout_secs,
+                no_resume,
             } => {
                 if !verbose {
                     tracing_handle
@@ -614,6 +638,8 @@ impl ToolCommand {
                 }
                 let num_parallel_downloads = num_parallel_downloads
                     .unwrap_or_else(iota_snapshot::default_download_concurrency);
+                let num_parallel_inserts =
+                    num_parallel_inserts.unwrap_or_else(iota_snapshot::default_insert_concurrency);
                 let snapshot_bucket =
                     snapshot_bucket.or_else(|| match (network, no_sign_request) {
                         (Network::Mainnet, false) => Some(
@@ -721,9 +747,12 @@ impl ToolCommand {
                     &genesis,
                     snapshot_store_config,
                     num_parallel_downloads,
+                    num_parallel_inserts,
                     verify,
                     skip_rpc_indexes,
                     disable_progress_bar,
+                    Duration::from_secs(download_retry_timeout_secs),
+                    no_resume,
                 )
                 .await?;
             }

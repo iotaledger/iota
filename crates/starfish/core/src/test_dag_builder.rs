@@ -9,7 +9,11 @@ use std::{
 };
 
 use parking_lot::RwLock;
-use rand::{RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
+use rand::{
+    RngExt, SeedableRng,
+    rngs::StdRng,
+    seq::{IndexedRandom, SliceRandom},
+};
 use starfish_config::{AuthorityIndex, ProtocolKeyPair};
 
 use crate::{
@@ -21,7 +25,7 @@ use crate::{
         TestBlockHeaderVersion, Transaction, TransactionsCommitment, VerifiedBlock,
         VerifiedBlockHeader, genesis_block_headers,
     },
-    commit::{CertifiedCommit, CommitAPI, CommitDigest, TrustedCommit, WAVE_LENGTH},
+    commit::{CertifiedCommit, CommitAPI, CommitDigest, TrustedCommit},
     context::Context,
     dag_state::{DagState, DataSource},
     encoder::{ShardEncoder, create_encoder},
@@ -45,8 +49,7 @@ use crate::{
 /// dag_builder.layers(2..=10).build(); // Rounds 2 ~ 10 are fully connected with parents by default.
 /// dag_builder.layers(11).skip_acknowledgements(vec![1,2]).build(); // Round 11 skips acknowledgments for blocks from authorities 1 and 2.
 /// dag_builder.layers(12).min_parent_links().build(); // Round 11 is minimally and randomly connected with parents, without weak links.
-/// dag_builder.layers(13).no_leader_block(0).build(); // Round 12 misses leader block. Other blocks are fully connected with parents.
-/// dag_builder.layers(14).no_leader_link(12, 0).build(); // Round 13 misses votes for leader block. Other blocks are fully connected with parents.
+/// dag_builder.layer(13).no_leader_link(12); // Round 13 omits links to the round-12 leader.
 /// dag_builder.layers(15).authorities(vec![3,5]).skip_block().build(); // Round 14 authorities 3 and 5 will not propose any block.
 /// dag_builder.layers(16).authorities(vec![3,5]).skip_ancestor_links(vec![1,2]).build(); // Round 15 authorities 3 and 5 will not link to ancestors 1 and 2
 /// dag_builder.layers(17).authorities(vec![3,5]).equivocate(3).build(); // Round 16 authorities 3 and 5 will produce 3 equivocating blocks.
@@ -115,9 +118,6 @@ pub(crate) struct DagBuilder {
     pub(crate) committed_sub_dags: Vec<(CommittedSubDag, TrustedCommit)>,
     pub(crate) last_committed_rounds: Vec<Round>,
 
-    wave_length: Round,
-    number_of_leaders: u32,
-    pipeline: bool,
     // Protocol keypairs are used to compute signature for headers. If it is None, then the Default
     // signature is used
     protocol_keypair: Option<Vec<ProtocolKeyPair>>,
@@ -167,9 +167,6 @@ impl DagBuilder {
             available_transactions: vec![HashSet::new(); context.committee.size()],
             context,
             leader_schedule,
-            wave_length: WAVE_LENGTH,
-            number_of_leaders: 1,
-            pipeline: false,
             genesis,
             last_ancestors,
             block_headers: BTreeMap::new(),
@@ -391,27 +388,9 @@ impl DagBuilder {
         );
         self.block_headers.iter().find_map(|(block_ref, block)| {
             (block_ref.round == round
-                && block_ref.author == self.leader_schedule.elect_leader(round, 0))
+                && block_ref.author == self.leader_schedule.elect_leader(round))
             .then_some(block.clone())
         })
-    }
-
-    #[expect(unused)]
-    pub(crate) fn with_wave_length(mut self, wave_length: Round) -> Self {
-        self.wave_length = wave_length;
-        self
-    }
-
-    #[expect(unused)]
-    pub(crate) fn with_number_of_leaders(mut self, number_of_leaders: u32) -> Self {
-        self.number_of_leaders = number_of_leaders;
-        self
-    }
-
-    #[expect(unused)]
-    pub(crate) fn with_pipeline(mut self, pipeline: bool) -> Self {
-        self.pipeline = pipeline;
-        self
     }
 
     pub(crate) fn layer(&mut self, round: Round) -> LayerBuilder<'_> {
@@ -663,7 +642,7 @@ impl DagBuilder {
         self.available_transactions[author].extend(acknowledgments.iter().copied());
 
         let leader_round = round - 1;
-        let leader_authority = self.leader_schedule.elect_leader(leader_round, 0);
+        let leader_authority = self.leader_schedule.elect_leader(leader_round);
         let mut missing = AuthoritySet::new();
         if leader_round == GENESIS_ROUND {
             // A genesis block carries no transactions, so none can be missing.
@@ -714,14 +693,13 @@ pub struct LayerBuilder<'a> {
     skip_acknowledgements: Option<Vec<AuthorityIndex>>,
     // Only acknowledge blocks from specified authorities
     only_acknowledge: Option<Vec<AuthorityIndex>>,
+    // Each block acknowledges each block of the previous round with this
+    // percent chance, using the seed of the minimal ancestor links
+    random_acknowledgment_percentage: Option<u64>,
     // Skip leader link for specified authorities
     no_leader_link: bool,
 
-    // Skip leader block proposal
-    no_leader_block: bool,
     // Used for leader based configurations
-    specified_leader_link_offsets: Option<Vec<u32>>,
-    specified_leader_block_offsets: Option<Vec<u32>>,
     leader_round: Option<Round>,
 
     // All ancestors will be linked to the current layer
@@ -764,9 +742,6 @@ impl<'a> LayerBuilder<'a> {
             skip_block: false,
             skip_ancestor_links: None,
             no_leader_link: false,
-            no_leader_block: false,
-            specified_leader_link_offsets: None,
-            specified_leader_block_offsets: None,
             leader_round: None,
             fully_linked_ancestors: true,
             min_ancestor_links: false,
@@ -776,6 +751,7 @@ impl<'a> LayerBuilder<'a> {
             fully_linked_acknowledgments: true,
             skip_acknowledgements: None,
             only_acknowledge: None,
+            random_acknowledgment_percentage: None,
             timestamp_delay_ms: None,
             ancestors,
             timestamps: vec![],
@@ -817,28 +793,11 @@ impl<'a> LayerBuilder<'a> {
         self
     }
 
-    // Should be called when building a leader round. Will ensure leader block is
-    // missing. A list of specified leader offsets can be provided to skip those
-    // leaders. If none are provided all potential leaders for the round will be
-    // skipped.
-    pub fn no_leader_block(mut self, specified_leader_offsets: Vec<u32>) -> Self {
-        self.no_leader_block = true;
-        self.specified_leader_block_offsets = Some(specified_leader_offsets);
-        self
-    }
-
-    // Should be called when building a voting round. Will ensure vote is missing.
-    // A list of specified leader offsets can be provided to skip those leader
-    // links. If none are provided all potential leaders for the round will be
-    // skipped. note: configuration is terminal and layer will be built after
-    // this call.
-    pub fn no_leader_link(
-        mut self,
-        leader_round: Round,
-        specified_leader_offsets: Vec<u32>,
-    ) -> Self {
+    // Should be called when building a voting round. Will ensure the vote for
+    // the leader of `leader_round` is missing. note: configuration is terminal
+    // and layer will be built after this call.
+    pub fn no_leader_link(mut self, leader_round: Round) -> Self {
         self.no_leader_link = true;
-        self.specified_leader_link_offsets = Some(specified_leader_offsets);
         self.leader_round = Some(leader_round);
         self.fully_linked_ancestors = false;
         self.build()
@@ -880,6 +839,16 @@ impl<'a> LayerBuilder<'a> {
     // Only acknowledge blocks from specified authorities
     pub fn only_acknowledge(mut self, only_acknowledge: Vec<AuthorityIndex>) -> Self {
         self.only_acknowledge = Some(only_acknowledge);
+        self.fully_linked_acknowledgments = false;
+        self
+    }
+
+    // Each block acknowledges each block of the previous round with the given
+    // percent chance. Only applies together with `min_ancestor_links`, whose
+    // seed it uses.
+    pub fn random_acknowledgments(mut self, percentage: u64) -> Self {
+        assert!(percentage <= 100, "percentage must be in the range 0..=100");
+        self.random_acknowledgment_percentage = Some(percentage);
         self.fully_linked_acknowledgments = false;
         self
     }
@@ -936,6 +905,8 @@ impl<'a> LayerBuilder<'a> {
                 self.configure_skipped_acknowledgements(authorities, acks_to_skip)
             } else if let Some(only_acknowledge) = self.only_acknowledge.clone() {
                 self.configure_only_acknowledge(authorities, only_acknowledge)
+            } else if let Some(percentage) = self.random_acknowledgment_percentage {
+                self.configure_random_acknowledgments(percentage)
             } else {
                 HashMap::new()
             };
@@ -970,10 +941,13 @@ impl<'a> LayerBuilder<'a> {
         self
     }
 
-    // Layer round is minimally and randomly connected with ancestors.
+    // Layer round is minimally and randomly connected with ancestors: each block
+    // links its own previous block and other authors up to a quorum, plus the
+    // leaders if configured, with one block per author. When an author
+    // equivocated, one of its blocks is picked at random.
     pub fn configure_min_parent_links(&mut self) -> Vec<(AuthorityIndex, Vec<BlockRef>)> {
         let quorum_threshold = self.dag_builder.context.committee.quorum_threshold() as usize;
-        let mut authorities: Vec<AuthorityIndex> = self
+        let authorities: Vec<AuthorityIndex> = self
             .dag_builder
             .context
             .committee
@@ -986,43 +960,53 @@ impl<'a> LayerBuilder<'a> {
             None => rand::make_rng::<StdRng>(),
         };
 
-        let mut authorities_to_shuffle = authorities.clone();
+        let mut ancestors_by_author: BTreeMap<AuthorityIndex, Vec<BlockRef>> = BTreeMap::new();
+        for ancestor in &self.ancestors {
+            ancestors_by_author
+                .entry(ancestor.author)
+                .or_default()
+                .push(*ancestor);
+        }
 
         let mut leaders = vec![];
         if let Some(leader_round) = self.leader_round {
-            let leader_offsets = (0..self.dag_builder.number_of_leaders).collect::<Vec<_>>();
-
-            for leader_offset in leader_offsets {
-                leaders.push(
-                    self.dag_builder
-                        .leader_schedule
-                        .elect_leader(leader_round, leader_offset),
-                );
-            }
+            leaders.push(self.dag_builder.leader_schedule.elect_leader(leader_round));
         }
 
         authorities
             .iter()
             .map(|authority| {
-                authorities_to_shuffle.shuffle(&mut rng);
+                let mut others: Vec<AuthorityIndex> = ancestors_by_author
+                    .keys()
+                    .filter(|author| *author != authority)
+                    .copied()
+                    .collect();
+                others.shuffle(&mut rng);
 
                 // TODO: handle quorum threshold properly with stake
-                let min_ancestors: HashSet<AuthorityIndex> = authorities_to_shuffle
-                    .iter()
+                let mut parent_authors: Vec<AuthorityIndex> = ancestors_by_author
+                    .contains_key(authority)
+                    .then_some(*authority)
+                    .into_iter()
+                    .chain(others)
                     .take(quorum_threshold)
-                    .cloned()
                     .collect();
+                for leader in &leaders {
+                    if !parent_authors.contains(leader) && ancestors_by_author.contains_key(leader)
+                    {
+                        parent_authors.push(*leader);
+                    }
+                }
 
-                (
-                    *authority,
-                    self.ancestors
-                        .iter()
-                        .filter(|a| {
-                            leaders.contains(&a.author) || min_ancestors.contains(&a.author)
-                        })
-                        .cloned()
-                        .collect::<Vec<BlockRef>>(),
-                )
+                let parents = parent_authors
+                    .iter()
+                    .map(|author| {
+                        *ancestors_by_author[author]
+                            .choose(&mut rng)
+                            .expect("every listed author has a block")
+                    })
+                    .collect();
+                (*authority, parents)
             })
             .collect()
     }
@@ -1039,28 +1023,34 @@ impl<'a> LayerBuilder<'a> {
         authorities: &[AuthorityIndex],
         round: Round,
     ) -> Vec<(AuthorityIndex, Vec<BlockRef>)> {
-        let mut missing_leaders = Vec::new();
-        let mut specified_leader_offsets = self
-            .specified_leader_link_offsets
-            .clone()
-            .expect("specified_leader_offsets should be set");
         let leader_round = self.leader_round.expect("leader round should be set");
+        let leader = self.dag_builder.leader_schedule.elect_leader(leader_round);
+        self.configure_skipped_ancestor_links(authorities, vec![leader])
+    }
 
-        // When no specified leader offsets are available, all leaders are
-        // expected to be missing.
-        if specified_leader_offsets.is_empty() {
-            specified_leader_offsets.extend(0..self.dag_builder.number_of_leaders);
-        }
-
-        for leader_offset in specified_leader_offsets {
-            missing_leaders.push(
-                self.dag_builder
-                    .leader_schedule
-                    .elect_leader(leader_round, leader_offset),
-            );
-        }
-
-        self.configure_skipped_ancestor_links(authorities, missing_leaders)
+    fn configure_random_acknowledgments(
+        &mut self,
+        percentage: u64,
+    ) -> HashMap<AuthorityIndex, Vec<BlockRef>> {
+        // Offset the seed so acknowledgments do not repeat the parent choices.
+        let mut rng = match self.min_ancestor_links_random_seed {
+            Some(seed) => StdRng::seed_from_u64(seed.wrapping_add(1)),
+            None => rand::make_rng::<StdRng>(),
+        };
+        self.dag_builder
+            .context
+            .committee
+            .authorities()
+            .map(|authority| {
+                let acknowledged = self
+                    .ancestors
+                    .iter()
+                    .filter(|_| rng.random_range(0..100) < percentage)
+                    .copied()
+                    .collect();
+                (authority.0, acknowledged)
+            })
+            .collect()
     }
 
     fn configure_fully_linked_acknowledgments(&mut self) -> HashMap<AuthorityIndex, Vec<BlockRef>> {
@@ -1141,11 +1131,16 @@ impl<'a> LayerBuilder<'a> {
         transaction_acknowledgments: HashMap<AuthorityIndex, Vec<BlockRef>>,
     ) {
         let mut references = Vec::new();
-        let mut rng = rand::make_rng::<StdRng>();
+        // Offset the seed so the transactions do not repeat the parent or
+        // acknowledgment choices.
+        let mut rng = match self.min_ancestor_links_random_seed {
+            Some(seed) => StdRng::seed_from_u64(seed.wrapping_add(2)),
+            None => rand::make_rng::<StdRng>(),
+        };
         let version = TestBlockHeaderVersion::V2;
 
         for (authority, ancestors) in connections {
-            if self.should_skip_block(round, authority) {
+            if self.should_skip_block(authority) {
                 continue;
             };
             let num_blocks = self.num_blocks_to_create(authority);
@@ -1247,42 +1242,15 @@ impl<'a> LayerBuilder<'a> {
         base_ts + (author + round + num_block) as u64 + self.timestamp_delay_ms.unwrap_or_default()
     }
 
-    fn should_skip_block(&self, round: Round, authority: AuthorityIndex) -> bool {
+    fn should_skip_block(&self, authority: AuthorityIndex) -> bool {
         // Safe to unwrap as specified authorities has to be set before skip
         // is specified.
-        if self.skip_block
+        self.skip_block
             && self
                 .specified_authorities
                 .clone()
                 .unwrap()
                 .contains(&authority)
-        {
-            return true;
-        }
-        if self.no_leader_block {
-            let mut specified_leader_offsets = self
-                .specified_leader_block_offsets
-                .clone()
-                .expect("specified_leader_block_offsets should be set");
-
-            // When no specified leader offsets are available, all leaders are
-            // expected to be skipped.
-            if specified_leader_offsets.is_empty() {
-                specified_leader_offsets.extend(0..self.dag_builder.number_of_leaders);
-            }
-
-            for leader_offset in specified_leader_offsets {
-                let leader = self
-                    .dag_builder
-                    .leader_schedule
-                    .elect_leader(round, leader_offset);
-
-                if leader == authority {
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     // reorder ancestors in connections such that the reference to own block is

@@ -42,8 +42,8 @@ use crate::{
     header_synchronizer::HeaderSynchronizerHandle,
     misbehavior_store::MisbehaviorStore,
     network::{
-        BlockBundleStream, ChunkStream, FetchedCommitsAndTransactions, NetworkService,
-        SerializedBlock, SerializedBlockBundle, SerializedBlockBundleParts,
+        BlockBundleOutcome, BlockBundleStream, ChunkStream, FetchedCommitsAndTransactions,
+        NetworkService, SerializedBlock, SerializedBlockBundle, SerializedBlockBundleParts,
         SerializedHeaderAndTransactions, SerializedTransactionsV2, StreamPosition,
         admission::AdmissionGuard,
         tonic_network::{
@@ -200,13 +200,13 @@ impl<C: CoreThreadDispatcher> AuthorityService<C> {
             serialized_transactions,
         } = SerializedHeaderAndTransactions::try_from(SerializedBlock { serialized_block })
             .inspect_err(|e| {
-                self.misbehavior_store.record_faulty_block(peer, None, e);
+                self.misbehavior_store.record_fault(e, None, [peer]);
             })?;
 
         let signed_block_header: SignedBlockHeader = bcs::from_bytes(&serialized_block_header)
             .map_err(ConsensusError::MalformedHeader)
             .inspect_err(|e| {
-                self.misbehavior_store.record_faulty_block(peer, None, e);
+                self.misbehavior_store.record_fault(e, None, [peer]);
             })?;
 
         // Reject blocks not produced by the peer.
@@ -218,7 +218,7 @@ impl<C: CoreThreadDispatcher> AuthorityService<C> {
                 .bundles_with_invalid_parts
                 .with_label_values(&[peer_hostname, "header", e.name()])
                 .inc();
-            self.misbehavior_store.record_faulty_block(peer, None, &e);
+            self.misbehavior_store.record_fault(&e, None, [peer]);
             info!("Block with wrong authority from {}: {}", peer, e);
             return Err(e);
         }
@@ -230,10 +230,10 @@ impl<C: CoreThreadDispatcher> AuthorityService<C> {
                 .with_label_values(&[peer_hostname, "header", e.name()])
                 .inc();
             // peer == author is guaranteed by the UnexpectedAuthority check above.
-            // Pass both so record_faulty_block can attribute correctly:
+            // Pass both so record_fault can attribute correctly:
             // provable errors → author, unprovable (bad signature) → peer.
             self.misbehavior_store
-                .record_faulty_block(peer, Some(signed_block_header.slot()), &e);
+                .record_fault(&e, Some(signed_block_header.slot()), [peer]);
             info!("Invalid block header from {}: {}", peer, e);
             return Err(e);
         }
@@ -318,7 +318,7 @@ impl<C: CoreThreadDispatcher> AuthorityService<C> {
             .with_label_values(&[peer_hostname, "transactions", error.name()])
             .inc();
         self.misbehavior_store
-            .record_faulty_block(header_slot.authority, Some(header_slot), error);
+            .record_fault(error, Some(header_slot), [header_slot.authority]);
     }
 
     fn validate_additional_header_round(
@@ -341,8 +341,7 @@ impl<C: CoreThreadDispatcher> AuthorityService<C> {
             .bundles_with_invalid_parts
             .with_label_values(&[peer_hostname, "header", "invalid round in header"])
             .inc();
-        self.misbehavior_store
-            .record_faulty_block(peer, None, &error);
+        self.misbehavior_store.record_fault(&error, None, [peer]);
         info!("Invalid additional block header from {}: {}", peer, error);
         Err(error)
     }
@@ -385,7 +384,7 @@ impl<C: CoreThreadDispatcher> AuthorityService<C> {
                 .map_err(ConsensusError::MalformedHeader)
                 .inspect_err(|e| {
                     // Author is unknown when deserialization fails — blame the peer.
-                    self.misbehavior_store.record_faulty_block(peer, None, e);
+                    self.misbehavior_store.record_fault(e, None, [peer]);
                 })?;
 
             self.validate_additional_header_round(
@@ -420,11 +419,8 @@ impl<C: CoreThreadDispatcher> AuthorityService<C> {
                 // (the sender) and author separately so provable errors (valid
                 // signature, protocol violation) are charged to the block author
                 // while unprovable errors (bad signature) are charged to the peer.
-                self.misbehavior_store.record_faulty_block(
-                    peer,
-                    Some(signed_block_header.slot()),
-                    &e,
-                );
+                self.misbehavior_store
+                    .record_fault(&e, Some(signed_block_header.slot()), [peer]);
                 info!("Invalid additional block header from {}: {}", peer, e);
                 return Err(e);
             }
@@ -465,7 +461,7 @@ impl<C: CoreThreadDispatcher> AuthorityService<C> {
             let shard: ShardWithProof = bcs::from_bytes(serialized_shard)
                 .map_err(ConsensusError::MalformedShard)
                 .inspect_err(|e| {
-                    self.misbehavior_store.record_faulty_block(peer, None, e);
+                    self.misbehavior_store.record_fault(e, None, [peer]);
                 })?;
 
             if let Err(e) = check_shard_version(&shard) {
@@ -486,7 +482,7 @@ impl<C: CoreThreadDispatcher> AuthorityService<C> {
                     .bundles_with_invalid_parts
                     .with_label_values(&[peer_hostname, "shard", e.name()])
                     .inc();
-                self.misbehavior_store.record_faulty_block(peer, None, &e);
+                self.misbehavior_store.record_fault(&e, None, [peer]);
                 info!("Invalid shard from {}: {}", peer, e);
                 return Err(e);
             }
@@ -502,7 +498,7 @@ impl<C: CoreThreadDispatcher> AuthorityService<C> {
                     .bundles_with_invalid_parts
                     .with_label_values(&[peer_hostname, "shard", e.name()])
                     .inc();
-                self.misbehavior_store.record_faulty_block(peer, None, &e);
+                self.misbehavior_store.record_fault(&e, None, [peer]);
                 info!("Invalid shard from {}: {}", peer, e);
                 return Err(e);
             }
@@ -519,7 +515,7 @@ impl<C: CoreThreadDispatcher> AuthorityService<C> {
                     .bundles_with_invalid_parts
                     .with_label_values(&[peer_hostname, "shard", e.name()])
                     .inc();
-                self.misbehavior_store.record_faulty_block(peer, None, &e);
+                self.misbehavior_store.record_fault(&e, None, [peer]);
                 info!("Invalid shard from {}: {}", peer, e);
                 return Err(e);
             }
@@ -542,7 +538,7 @@ impl<C: CoreThreadDispatcher> AuthorityService<C> {
                     .bundles_with_invalid_parts
                     .with_label_values(&[peer_hostname, "shard", e.name()])
                     .inc();
-                self.misbehavior_store.record_faulty_block(peer, None, &e);
+                self.misbehavior_store.record_fault(&e, None, [peer]);
                 info!("Invalid shard from {}: {}", peer, e);
                 return Err(e);
             }
@@ -555,11 +551,13 @@ impl<C: CoreThreadDispatcher> AuthorityService<C> {
             .inc_by(verified_shards.len() as u64);
         Ok(verified_shards)
     }
-    fn ensure_commit_lag_within_threshold(
+    /// Returns whether the block is rejected because the last commit lags the
+    /// quorum commit too far.
+    fn exceeds_commit_lag_threshold(
         &self,
         block_ref: BlockRef,
         last_commit_index: CommitIndex,
-    ) -> ConsensusResult<()> {
+    ) -> bool {
         let quorum_commit_index = self.commit_vote_monitor.quorum_commit_index();
         // The threshold to ignore block should be larger than commit_sync_batch_size,
         // to avoid excessive block rejections and synchronizations.
@@ -578,14 +576,9 @@ impl<C: CoreThreadDispatcher> AuthorityService<C> {
                 "Block {:?} is rejected because last commit index is lagging quorum commit index too much ({} < {})",
                 block_ref, last_commit_index, quorum_commit_index,
             );
-            return Err(ConsensusError::BlockRejected {
-                block_ref,
-                reason: format!(
-                    "Last commit index is lagging quorum commit index too much ({last_commit_index} < {quorum_commit_index})",
-                ),
-            });
+            return true;
         }
-        Ok(())
+        false
     }
     async fn add_digests_to_filter(
         &self,
@@ -782,18 +775,18 @@ impl<C: CoreThreadDispatcher> AuthorityService<C> {
         }
     }
 
-    /// Rejects the block when local commits run too far ahead of the last
-    /// solid commit, i.e. transaction payloads are not keeping up. New headers
-    /// would only widen the round window in which shards and payloads are
-    /// retained, so ingestion pauses until the transactions synchronizer
-    /// closes the gap.
-    fn ensure_solid_commit_lag_within_threshold(
+    /// Returns whether the block is rejected because local commits run too far
+    /// ahead of the last solid commit, i.e. transaction payloads are not
+    /// keeping up. New headers would only widen the round window in which
+    /// shards and payloads are retained, so ingestion pauses until the
+    /// transactions synchronizer closes the gap.
+    fn exceeds_solid_commit_lag_threshold(
         &self,
         block_ref: BlockRef,
         solid_commit_lag: Option<Round>,
-    ) -> ConsensusResult<()> {
+    ) -> bool {
         let Some(solid_commit_lag) = solid_commit_lag else {
-            return Ok(());
+            return false;
         };
         self.context
             .metrics
@@ -804,12 +797,7 @@ impl<C: CoreThreadDispatcher> AuthorityService<C> {
         debug!(
             "Block {block_ref:?} is rejected because the last solid commit is lagging the last commit by {solid_commit_lag} rounds",
         );
-        Err(ConsensusError::BlockRejected {
-            block_ref,
-            reason: format!(
-                "Last solid commit is lagging the last commit by {solid_commit_lag} rounds",
-            ),
-        })
+        true
     }
 }
 
@@ -1352,7 +1340,7 @@ impl<C: CoreThreadDispatcher> NetworkService for AuthorityService<C> {
         serialized_block_bundle: SerializedBlockBundle,
         encoder: &mut Box<dyn ShardEncoder + Send + Sync>,
         last_streamed_block: &mut StreamPosition,
-    ) -> ConsensusResult<()> {
+    ) -> ConsensusResult<BlockBundleOutcome> {
         fail_point_async!("consensus-rpc-response");
         let _s = self
             .context
@@ -1365,7 +1353,7 @@ impl<C: CoreThreadDispatcher> NetworkService for AuthorityService<C> {
         let peer_hostname = &self.context.committee.authority(peer).hostname;
         let mut serialized_block_bundle_parts =
             SerializedBlockBundleParts::try_from(serialized_block_bundle).inspect_err(|e| {
-                self.misbehavior_store.record_faulty_block(peer, None, e);
+                self.misbehavior_store.record_fault(e, None, [peer]);
             })?;
         if let Err(e) =
             serialized_block_bundle_parts.validate_useful_authorities(&self.context.committee)
@@ -1376,7 +1364,7 @@ impl<C: CoreThreadDispatcher> NetworkService for AuthorityService<C> {
                 .bundles_with_invalid_parts
                 .with_label_values(&[peer_hostname.as_str(), "metadata", e.name()])
                 .inc();
-            self.misbehavior_store.record_faulty_block(peer, None, &e);
+            self.misbehavior_store.record_fault(&e, None, [peer]);
             warn!("Invalid bundle metadata from {}: {}", peer, e);
             return Err(e);
         }
@@ -1450,7 +1438,7 @@ impl<C: CoreThreadDispatcher> NetworkService for AuthorityService<C> {
                     ])
                     .inc();
             } else {
-                self.misbehavior_store.record_faulty_block(peer, None, &e);
+                self.misbehavior_store.record_fault(&e, None, [peer]);
                 self.context
                     .metrics
                     .node_metrics
@@ -1561,8 +1549,12 @@ impl<C: CoreThreadDispatcher> NetworkService for AuthorityService<C> {
                 .then(|| dag_state.solid_commit_lag_rounds());
             (dag_state.last_commit_index(), solid_commit_lag)
         };
-        self.ensure_commit_lag_within_threshold(block_ref, last_commit_index)?;
-        self.ensure_solid_commit_lag_within_threshold(block_ref, solid_commit_lag)?;
+        if self.exceeds_commit_lag_threshold(block_ref, last_commit_index) {
+            return Ok(BlockBundleOutcome::RejectedCommitLag);
+        }
+        if self.exceeds_solid_commit_lag_threshold(block_ref, solid_commit_lag) {
+            return Ok(BlockBundleOutcome::RejectedSolidCommitLag);
+        }
 
         self.context
             .metrics
@@ -1706,7 +1698,11 @@ impl<C: CoreThreadDispatcher> NetworkService for AuthorityService<C> {
                 );
             }
         }
-        Ok(())
+        Ok(if primary_block_far_future {
+            BlockBundleOutcome::DroppedFarFuture
+        } else {
+            BlockBundleOutcome::ForwardedToCore
+        })
     }
 
     async fn handle_subscribe_block_bundles_request(
@@ -2478,9 +2474,10 @@ mod tests {
         leader_schedule::LeaderSchedule,
         misbehavior_store::MisbehaviorStore,
         network::{
-            BlockBundle, BlockBundleStream, FetchedCommitsAndTransactions, NetworkClient,
-            NetworkService, SerializedBlock, SerializedBlockBundle, SerializedBlockBundleParts,
-            SerializedHeaderAndTransactions, SerializedTransactionsV2, StreamPosition,
+            BlockBundle, BlockBundleOutcome, BlockBundleStream, FetchedCommitsAndTransactions,
+            NetworkClient, NetworkService, SerializedBlock, SerializedBlockBundle,
+            SerializedBlockBundleParts, SerializedHeaderAndTransactions, SerializedTransactionsV2,
+            StreamPosition,
             admission::{AdmissionGuard, AdmissionLayer},
             tonic_network::{CONSENSUS_SERVICE_PATH_PREFIX, MAX_FETCH_RESPONSE_BYTES, PeerInfo},
         },
@@ -2723,7 +2720,7 @@ mod tests {
         );
         let bundle = SerializedBlockBundle::try_from(input_block).unwrap();
 
-        authority_service
+        let outcome = authority_service
             .handle_subscribed_block_bundle(
                 peer,
                 bundle,
@@ -2732,6 +2729,7 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(outcome, BlockBundleOutcome::DroppedFarFuture);
 
         // The far-future block is dropped at ingress: counted, not forwarded to
         // the core, and not sent to the shard reconstructor.
@@ -3270,18 +3268,16 @@ mod tests {
         );
         let bundle = SerializedBlockBundle::try_from(input_block.clone()).unwrap();
 
-        let result = authority_service
+        let outcome = authority_service
             .handle_subscribed_block_bundle(
                 peer,
                 bundle.clone(),
                 &mut encoder,
                 &mut StreamPosition::default(),
             )
-            .await;
-        assert!(
-            matches!(result, Err(ConsensusError::BlockRejected { .. })),
-            "expected BlockRejected while solidification lags, got {result:?}"
-        );
+            .await
+            .unwrap();
+        assert_eq!(outcome, BlockBundleOutcome::RejectedSolidCommitLag);
         assert!(
             tx_message_receiver.try_recv().is_err(),
             "a rejected bundle must not feed the shard reconstructor"
@@ -3311,7 +3307,7 @@ mod tests {
             reputation_scores_desc: vec![],
         });
 
-        authority_service
+        let outcome = authority_service
             .handle_subscribed_block_bundle(
                 peer,
                 bundle,
@@ -3320,6 +3316,7 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(outcome, BlockBundleOutcome::ForwardedToCore);
         assert_eq!(core_dispatcher.get_blocks(), vec![input_block]);
     }
 
@@ -7094,8 +7091,13 @@ mod tests {
                 async { Ok::<_, Infallible>(http::Response::new(tonic::body::Body::default())) }
             }
         });
-        let service =
-            AdmissionLayer::new(Arc::new(context), Duration::from_secs(60)).layer(handler);
+        let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
+        let service = AdmissionLayer::new(
+            Arc::new(context),
+            Duration::from_secs(60),
+            misbehavior_store,
+        )
+        .layer(handler);
         let fetch_is_rejected = || {
             let mut request = http::Request::new(());
             *request.uri_mut() = format!("{CONSENSUS_SERVICE_PATH_PREFIX}FetchTransactions")

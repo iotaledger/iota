@@ -384,8 +384,9 @@ impl ConsensusAdapter {
     }
 
     /// Submits to consensus the transactions that the pending consensus table
-    /// holds after a restart, except those larger than consensus accepts,
-    /// which are removed from the table. Also submits
+    /// holds after a restart, except those larger than consensus accepts and
+    /// the user transactions that carry an attestation, which are removed from
+    /// the table. Also submits
     /// [`ConsensusTransactionKind::EndOfPublish`] when the [`ReconfigState`]
     /// rejects user certificates, no certificate is pending and the table
     /// holds no such message.
@@ -405,19 +406,30 @@ impl ConsensusAdapter {
         // submitted. Only a build that stored transactions without checking
         // their size leaves them in the table. They are removed before the
         // check for pending certificates below, since removing one can change
-        // its result.
+        // its result. User transactions that carry an attestation are removed
+        // as well: it was made before the stop, and the client submits the
+        // transaction again.
         recovered.retain(|transaction| {
-            let Err(error) = check_consensus_transactions_fit(
+            if matches!(
+                transaction.kind.as_user_transaction_with_attestation(),
+                Some((_, Some(_)))
+            ) {
+                info!(
+                    key = ?transaction.key(),
+                    "Dropping a recovered user transaction attested before the restart",
+                );
+            } else if let Err(error) = check_consensus_transactions_fit(
                 std::slice::from_ref(transaction),
                 epoch_store.protocol_config(),
-            ) else {
+            ) {
+                warn!(
+                    key = ?transaction.key(),
+                    ?error,
+                    "Dropping a recovered pending consensus transaction larger than consensus accepts",
+                );
+            } else {
                 return true;
-            };
-            warn!(
-                key = ?transaction.key(),
-                ?error,
-                "Dropping a recovered pending consensus transaction larger than consensus accepts",
-            );
+            }
             epoch_store
                 .remove_pending_consensus_transactions(&[transaction.key()])
                 .expect("Storage error when removing consensus transaction");
@@ -1750,9 +1762,9 @@ fn check_consensus_transactions_fit(
 
     starfish_core::check_transactions_fit(
         &transaction_sizes,
-        starfish_core::TransactionSubmissionLimits::new(protocol_config),
+        starfish_core::BlockTransactionLimits::new(protocol_config),
     )
-    .map_err(to_iota_error)
+    .map_err(|error| to_iota_error(error.into()))
 }
 
 pub fn position_submit_certificate(

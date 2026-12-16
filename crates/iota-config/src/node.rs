@@ -1472,7 +1472,8 @@ pub struct AuthorityOverloadConfig {
     pub safe_transaction_ready_rate: u32,
 
     /// When set to true, transaction signing may be rejected when the validator
-    /// is overloaded.
+    /// is overloaded, and so may a submission in the P-COOL flow with validator
+    /// attestation.
     #[serde(default = "default_check_system_overload_at_signing")]
     pub check_system_overload_at_signing: bool,
 

@@ -563,6 +563,28 @@ mod tests {
         assert_eq!(missing.is_retryable(), (true, true));
     }
 
+    /// Authenticator failures are invalid transactions, so neither driver
+    /// retries them.
+    #[test]
+    fn authenticator_errors_are_not_retried() {
+        let errors = [
+            IotaError::MoveAuthenticatorExecutionFailure {
+                error: "abort".to_string(),
+            },
+            IotaError::InvalidAuthenticator,
+            IotaError::InvalidMoveAuthenticatorDigest,
+        ];
+
+        for error in errors {
+            assert_eq!(error.categorize(), ErrorCategory::InvalidTransaction);
+            assert!(
+                !TransactionRequestError::RejectedAtValidator(error.clone())
+                    .is_submission_retriable()
+            );
+            assert_eq!(error.is_retryable(), (false, true));
+        }
+    }
+
     /// Dominance requires overloaded stake to exceed all other error stake
     /// combined.
     #[test]

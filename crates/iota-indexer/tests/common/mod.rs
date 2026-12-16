@@ -7,7 +7,7 @@ pub mod object_versions;
 use std::{
     future::Future,
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -659,11 +659,11 @@ pub async fn start_simulacrum_grpc_with_read_write_indexer(
     (server_handle, pg_store, pg_handle, rpc_client)
 }
 
-pub async fn publish_test_move_package(
+pub async fn publish_move_package(
     client: &HttpClient,
     address: Address,
     account_keypair: &SimpleKeypair,
-    test_package_name: &str,
+    path: &Path,
 ) -> Result<(ObjectReference, IotaTransactionBlockResponse), anyhow::Error> {
     let _lock = PACKAGE_PUBLISH_LOCK
         .get_or_init(async || Arc::new(tokio::sync::Mutex::new(0)))
@@ -678,10 +678,7 @@ pub async fn publish_test_move_package(
         .data;
     let gas = &coins[0];
 
-    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    path.extend(["tests", "data", test_package_name]);
-
-    let compiled_package = BuildConfig::new_for_testing().build(&path).unwrap();
+    let compiled_package = BuildConfig::new_for_testing().build(path).unwrap();
     let with_unpublished_deps = false;
     let compiled_modules_bytes = compiled_package.get_package_base64(with_unpublished_deps);
     let dependencies = compiled_package.get_dependency_storage_package_ids();
@@ -725,4 +722,15 @@ pub async fn publish_test_move_package(
         .unwrap();
 
     Ok((package_object_ref, tx_response))
+}
+
+pub async fn publish_test_move_package(
+    client: &HttpClient,
+    address: Address,
+    account_keypair: &SimpleKeypair,
+    test_package_name: &str,
+) -> Result<(ObjectReference, IotaTransactionBlockResponse), anyhow::Error> {
+    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    path.extend(["tests", "data", test_package_name]);
+    publish_move_package(client, address, account_keypair, &path).await
 }

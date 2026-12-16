@@ -6,7 +6,7 @@ use async_graphql::connection::CursorType;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{
-    cursor::{JsonCursor, ScanLimited},
+    cursor::JsonCursor,
     uint53::{MAX_UINT53, UInt53},
 };
 
@@ -42,6 +42,14 @@ pub(crate) trait Checkpointed: CursorType {
     fn checkpoint_viewed_at(&self) -> u64;
 }
 
+/// Trait for cursors that paginate in a live view, where the checkpoint
+/// sequence number of the cursor can be replaced.
+pub(crate) trait LiveCursor: Checkpointed {
+    /// Sets the checkpoint sequence number of the cursor to
+    /// `checkpoint_viewed_at`.
+    fn set_checkpoint_viewed_at(&mut self, checkpoint_viewed_at: u64);
+}
+
 /// Trait for cursors that point at a transaction.
 pub(crate) trait TransactionCursor: CursorType {
     fn tx_sequence_number(&self) -> u64;
@@ -58,7 +66,3 @@ impl Checkpointed for JsonCursor<ConsistentNamedCursor> {
         self.c.into()
     }
 }
-
-impl ScanLimited for JsonCursor<ConsistentIndexCursor> {}
-
-impl ScanLimited for JsonCursor<ConsistentNamedCursor> {}

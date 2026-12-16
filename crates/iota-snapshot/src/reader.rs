@@ -3,15 +3,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
+    future::Future,
     io::Read,
     num::NonZeroUsize,
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
@@ -19,8 +21,9 @@ use byteorder::{BigEndian, ByteOrder, ReadBytesExt};
 use bytes::{Buf, Bytes};
 use fastcrypto::hash::{HashFunction, MultisetHash, Sha3_256};
 use futures::{
-    StreamExt, TryStreamExt,
+    FutureExt, StreamExt,
     future::{AbortRegistration, Abortable},
+    stream::FuturesUnordered,
 };
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use integer_encoding::VarIntReader;
@@ -32,8 +35,9 @@ use iota_core::authority::authority_store_tables::{
 use iota_sdk_types::{ObjectDigest, ObjectId, ObjectReference, Version};
 use iota_storage::{
     blob::{Blob, BlobEncoding},
+    compute_sha3_checksum,
     object_store::{
-        ObjectStoreGetExt, ObjectStoreListExt, ObjectStorePutExt,
+        ObjectStoreGetExt, ObjectStorePutExt,
         http::HttpDownloaderBuilder,
         util::{MANIFEST_FILENAME, RootManifest, copy_file, get_path, path_to_filesystem},
     },
@@ -50,12 +54,154 @@ use crate::{
     EPOCH_INFO_FILE_MAGIC, EpochInfo, FileMetadata, FileType, MAGIC_BYTES, MANIFEST_FILE_MAGIC,
     Manifest, OBJECT_FILE_MAGIC, OBJECT_ID_BYTES, OBJECT_REF_BYTES, REFERENCE_FILE_MAGIC,
     SEQUENCE_NUM_BYTES, SHA3_BYTES,
+    download_queue::{DownloadQueue, DownloadRetries, FailedAttempt, ParallelDownloads},
     progress::{
-        DownloadProgressBar, ProgressTicker, ProgressUnit, copy_files_with_progress,
-        fetch_total_bytes, get_single_file_with_progress, get_with_progress, println_or_log,
+        DEFAULT_DOWNLOAD_RETRY_TIMEOUT, DownloadProgressBar, ProgressTicker, ProgressUnit,
+        copy_files_with_progress, download_attempt, fetch_total_bytes,
+        get_single_file_with_progress, println_or_log,
     },
     restore::Restore,
 };
+
+/// A downloaded object file: its bytes and metadata, and the sha3 digest of
+/// its partition.
+type DownloadedObjectFile = (Bytes, FileMetadata, [u8; 32]);
+
+/// One object file to download.
+#[derive(Clone)]
+struct ObjectFileDownload {
+    bucket: u32,
+    part_num: u32,
+    file_metadata: FileMetadata,
+}
+
+/// Makes one attempt to download an object file. Returns it with the sha3
+/// digest of its partition from `sha3_digests`.
+///
+/// # Panics
+///
+/// Panics if `sha3_digests` holds no digest for the partition.
+async fn download_object_file(
+    remote_object_store: Arc<dyn ObjectStoreGetExt>,
+    file_path: Path,
+    obj_progress: Arc<DownloadProgressBar>,
+    sha3_digests: Arc<Mutex<DigestByBucketAndPartition>>,
+    download: ObjectFileDownload,
+) -> Result<DownloadedObjectFile, FailedAttempt> {
+    let bytes = download_attempt(&remote_object_store, &file_path, &obj_progress).await?;
+
+    // Gets the sha3 digest of the partition
+    let sha3_digest = *sha3_digests
+        .lock()
+        .await
+        .get(&download.bucket)
+        .expect("Bucket not in digest map")
+        .get(&download.part_num)
+        .expect("sha3 digest not in bucket map");
+    Ok((bytes, download.file_metadata, sha3_digest))
+}
+
+/// Computes the state hash of the objects that one reference file lists.
+/// Returns it with the number of these objects.
+///
+/// # Panics
+///
+/// Panics if the reference file cannot be opened or has a wrong magic header,
+/// or if the computation is cancelled.
+async fn compute_state_hash_of_ref_file(
+    file_metadata: FileMetadata,
+    local_staging_dir_root: PathBuf,
+    epoch_dir: Path,
+) -> (GlobalStateHash, u64) {
+    let hashed = tokio::task::spawn_blocking(move || {
+        let obj_digests = ObjectRefIter::new(&file_metadata, local_staging_dir_root, epoch_dir)
+            .expect("Failed to create object ref iter")
+            .map(|obj_ref| obj_ref.digest);
+        let mut num_objects = 0u64;
+        let mut state_hash = GlobalStateHash::default();
+        state_hash.insert_all(obj_digests.inspect(|_| num_objects += 1));
+        (state_hash, num_objects)
+    })
+    .await;
+    match hashed {
+        Ok(hashed) => hashed,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        // No completion is sent after this panic, so the restore fails. A
+        // release build aborts the process.
+        Err(e) => panic!("hashing a .ref file was cancelled: {e}"),
+    }
+}
+
+/// A spawned download attempt, which is aborted when this is dropped.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<Output> AbortOnDrop<Result<Output, FailedAttempt>> {
+    /// Waits for the attempt to end.
+    ///
+    /// # Errors
+    ///
+    /// Returns what the attempt returned, or [`FailedAttempt::Other`] if its
+    /// task was cancelled.
+    ///
+    /// # Panics
+    ///
+    /// Re-raises a panic of the attempt.
+    async fn join(mut self) -> Result<Output, FailedAttempt> {
+        match (&mut self.0).await {
+            Ok(result) => result,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            // A cancelled download is an error: its partition would be missing.
+            Err(e) => Err(FailedAttempt::Other(
+                anyhow::Error::new(e).context("download cancelled"),
+            )),
+        }
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Inserts one partition.
+///
+/// An insert that has not started when `stop` is set does not start; it
+/// returns `Ok(())` without inserting.
+async fn insert_partition_unless_stopped(
+    database: &impl Restore,
+    file_metadata: FileMetadata,
+    bytes: Bytes,
+    sha3_digest: [u8; 32],
+    stop: &AtomicBool,
+) -> Result<()> {
+    // The check is here, not where the reader takes the insert: the insert
+    // starts at its first poll, and a failure can come before that poll.
+    if stop.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let (bucket, part) = (file_metadata.bucket_num, file_metadata.part_num);
+    database
+        .insert_partition(file_metadata, bytes, &sha3_digest)
+        .await
+        .with_context(|| format!("failed to insert object file {bucket}_{part}"))
+}
+
+/// Stops `downloads` and the inserts of `inserts` that have not started.
+/// Returns when no insert runs any more.
+///
+/// The inserts must check `stop_inserts` before they start.
+async fn stop_downloads_and_inserts<File, Output, StartAttempt>(
+    downloads: DownloadQueue<'_, File, Output, StartAttempt>,
+    mut inserts: FuturesUnordered<impl Future<Output = Result<()>>>,
+    stop_inserts: &AtomicBool,
+) {
+    stop_inserts.store(true, Ordering::SeqCst);
+    drop(downloads);
+    // The errors of these inserts are not reported: the caller already has
+    // the first error, which is almost always enough.
+    while inserts.next().await.is_some() {}
+}
 
 pub type SnapshotChecksums = (DigestByBucketAndPartition, GlobalStateHash);
 pub type DigestByBucketAndPartition = BTreeMap<u32, BTreeMap<u32, [u8; 32]>>;
@@ -81,7 +227,6 @@ pub struct StateSnapshotReaderV1 {
     local_staging_dir_root: PathBuf,
     remote_object_store: Arc<dyn ObjectStoreGetExt>,
     local_object_store: Arc<dyn ObjectStorePutExt>,
-    local_object_store_list: Arc<dyn ObjectStoreListExt>,
     ref_files: BTreeMap<u32, BTreeMap<u32, FileMetadata>>,
     object_files: BTreeMap<u32, BTreeMap<u32, FileMetadata>>,
     epoch_info_metadata: FileMetadata,
@@ -89,9 +234,13 @@ pub struct StateSnapshotReaderV1 {
     chain_id: ChainIdentifier,
     multi_progress_bar: MultiProgress,
     concurrency: NonZeroUsize,
-    /// When set, the staging directory is left as it is and any reference
-    /// files already in it are not downloaded again.
+    /// When set, the staging directory is left as it is, reference files in
+    /// it that match the manifest are not downloaded again, and partitions
+    /// that the database already holds are skipped.
     skip_reset_local_store: bool,
+    /// The sha3 digest at the end of the MANIFEST file.
+    manifest_digest: [u8; 32],
+    download_retries: DownloadRetries,
 }
 
 impl StateSnapshotReaderV1 {
@@ -102,6 +251,9 @@ impl StateSnapshotReaderV1 {
     /// both come down in [`Self::read`], so a caller can read and check
     /// [`Self::read_epoch_info`] first and reject the snapshot before any of
     /// it is transferred.
+    ///
+    /// With `skip_reset_local_store`, a read continues an earlier read into
+    /// the same database, see [`Self::read_to_db`].
     pub async fn new(
         epoch: u64,
         remote_store_config: &ObjectStoreConfig,
@@ -110,37 +262,67 @@ impl StateSnapshotReaderV1 {
         multi_progress_bar: MultiProgress,
         skip_reset_local_store: bool,
     ) -> Result<Self> {
-        let epoch_dir = format!("epoch_{epoch}");
         let remote_object_store = make_remote_store(remote_store_config)?;
+        Self::new_from_store(
+            epoch,
+            remote_object_store,
+            local_store_config,
+            download_concurrency,
+            multi_progress_bar,
+            skip_reset_local_store,
+        )
+        .await
+    }
+
+    /// [`Self::new`] with the remote store already built.
+    pub(crate) async fn new_from_store(
+        epoch: u64,
+        remote_object_store: Arc<dyn ObjectStoreGetExt>,
+        local_store_config: &ObjectStoreConfig,
+        download_concurrency: NonZeroUsize,
+        multi_progress_bar: MultiProgress,
+        skip_reset_local_store: bool,
+    ) -> Result<Self> {
+        let epoch_dir = format!("epoch_{epoch}");
         let local_object_store: Arc<dyn ObjectStorePutExt> =
-            local_store_config.make().map(Arc::new)?;
-        let local_object_store_list: Arc<dyn ObjectStoreListExt> =
             local_store_config.make().map(Arc::new)?;
         let local_staging_dir_root = local_store_config
             .directory
             .as_ref()
             .context("No directory specified")?
             .clone();
-        if !skip_reset_local_store {
-            let local_epoch_dir_path = local_staging_dir_root.join(&epoch_dir);
-            if local_epoch_dir_path.exists() {
-                // A previous run's staging files can be a whole snapshot's
-                // worth, so removing them is not always quick.
-                println_or_log(
-                    &multi_progress_bar,
-                    format!(
-                        "Removing the files a previous run staged in {}",
-                        local_epoch_dir_path.display()
-                    ),
-                )?;
-                fs::remove_dir_all(&local_epoch_dir_path)?;
-            }
-            fs::create_dir_all(&local_epoch_dir_path)?;
+        let local_epoch_dir_path = local_staging_dir_root.join(&epoch_dir);
+        if !skip_reset_local_store && local_epoch_dir_path.exists() {
+            // A previous run's staging files can be a whole snapshot's
+            // worth, so removing them is not always quick.
+            println_or_log(
+                &multi_progress_bar,
+                format!(
+                    "Removing the files a previous run staged in {}",
+                    local_epoch_dir_path.display()
+                ),
+            )?;
+            fs::remove_dir_all(&local_epoch_dir_path)?;
         }
+        fs::create_dir_all(&local_epoch_dir_path)?;
         let epoch_dir_path = Path::from(epoch_dir);
         // Downloads MANIFEST from remote store
         println_or_log(&multi_progress_bar, "Reading the snapshot MANIFEST")?;
-        let manifest_file_path = epoch_dir_path.child("MANIFEST");
+        let manifest_file_path = epoch_dir_path.join("MANIFEST");
+        let local_manifest_path =
+            path_to_filesystem(local_staging_dir_root.clone(), &manifest_file_path)?;
+        // An empty download is not written, so a MANIFEST that an earlier run
+        // left would be read in its place.
+        match fs::remove_file(&local_manifest_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(anyhow::Error::new(e).context(format!(
+                    "failed to remove {}",
+                    local_manifest_path.display()
+                )));
+            }
+        }
         copy_file(
             &manifest_file_path,
             &manifest_file_path,
@@ -148,10 +330,7 @@ impl StateSnapshotReaderV1 {
             &local_object_store,
         )
         .await?;
-        let manifest = Self::read_manifest(path_to_filesystem(
-            local_staging_dir_root.clone(),
-            &manifest_file_path,
-        )?)?;
+        let (manifest, manifest_digest) = Self::read_manifest(local_manifest_path)?;
         let chain_id = Self::validate_v2_manifest(&manifest, epoch)?;
         if manifest.address_length() as usize > ObjectId::LENGTH {
             bail!("Max possible address length is: {}", ObjectId::LENGTH);
@@ -190,7 +369,6 @@ impl StateSnapshotReaderV1 {
             local_staging_dir_root,
             remote_object_store,
             local_object_store,
-            local_object_store_list,
             ref_files,
             object_files,
             epoch_info_metadata,
@@ -198,55 +376,171 @@ impl StateSnapshotReaderV1 {
             multi_progress_bar,
             concurrency: download_concurrency,
             skip_reset_local_store,
+            manifest_digest,
+            download_retries: DownloadRetries::new(DEFAULT_DOWNLOAD_RETRY_TIMEOUT),
         })
     }
 
-    /// Downloads every reference file into the local staging directory, where
-    /// [`Self::ref_iter`] reads them from, and returns the bar it advanced —
-    /// whose totals also cover the object files that
-    /// [`Self::sync_live_objects`] downloads onto the same bar.
-    async fn download_reference_files(&self) -> Result<Arc<DownloadProgressBar>> {
+    /// Sets how long the download of one file is retried, counting its
+    /// attempts and the pauses between them. A file still gets a second
+    /// attempt when its first attempt alone took longer. A file that still
+    /// fails after that ends the read, and so does a failed retry when no
+    /// download made progress for that long, see [`Self::read_to_db`].
+    pub fn with_download_retry_timeout(mut self, timeout: Duration) -> Self {
+        self.download_retries.timeout = timeout;
+        self
+    }
+
+    /// Makes every pause between two attempts of a file last `pause`.
+    #[cfg(test)]
+    pub(crate) fn with_download_retry_pauses(mut self, pause: Duration) -> Self {
+        self.download_retries.pauses = crate::download_queue::constant_pauses(pause);
+        self
+    }
+
+    /// The sha3 digest at the end of the snapshot's MANIFEST file, which
+    /// identifies the snapshot.
+    pub fn manifest_digest(&self) -> [u8; 32] {
+        self.manifest_digest
+    }
+
+    /// The local reference files that match the manifest, by bucket and
+    /// partition. Hashes every listed reference file in the staging
+    /// directory; a missing or unreadable file does not match.
+    ///
+    /// # Panics
+    ///
+    /// Re-raises a panic of the hashing on the blocking pool.
+    async fn matching_local_ref_files(&self) -> Result<BTreeSet<(u32, u32)>> {
+        let epoch_dir = self.epoch_dir();
+        let ref_files: Vec<FileMetadata> = self
+            .ref_files
+            .values()
+            .flat_map(|parts| parts.values().cloned())
+            .collect();
+        let mut matching = BTreeSet::new();
+        let mut checks = futures::stream::iter(ref_files)
+            .map(|file_metadata| {
+                let root = self.local_staging_dir_root.clone();
+                let epoch_dir = epoch_dir.clone();
+                async move {
+                    let matches = tokio::task::spawn_blocking(move || {
+                        file_metadata
+                            .local_file_path(&root, &epoch_dir)
+                            .and_then(|path| compute_sha3_checksum(&path))
+                            .is_ok_and(|digest| digest == file_metadata.sha3_digest)
+                            .then_some((file_metadata.bucket_num, file_metadata.part_num))
+                    })
+                    .await;
+                    match matches {
+                        Ok(matches) => Ok(matches),
+                        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                        Err(e) => {
+                            Err(anyhow::Error::new(e).context("hashing a .ref file was cancelled"))
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(self.concurrency.get());
+        while let Some(result) = checks.next().await {
+            matching.extend(result?);
+        }
+        Ok(matching)
+    }
+
+    /// The partitions among `ref_files` that `database` already holds, by
+    /// bucket and partition.
+    ///
+    /// # Panics
+    ///
+    /// Re-raises a panic of reading a reference file on the blocking pool.
+    async fn inserted_partitions(
+        &self,
+        database: &impl Restore,
+        ref_files: &BTreeSet<(u32, u32)>,
+    ) -> Result<BTreeSet<(u32, u32)>> {
+        let epoch_dir = self.epoch_dir();
+        let ref_file_metadata: Vec<FileMetadata> = self
+            .ref_files
+            .values()
+            .flat_map(|parts| parts.values().cloned())
+            .filter(|file_metadata| {
+                ref_files.contains(&(file_metadata.bucket_num, file_metadata.part_num))
+            })
+            .collect();
+        let mut inserted = BTreeSet::new();
+        let mut lookups = futures::stream::iter(ref_file_metadata)
+            .map(|file_metadata| {
+                let root = self.local_staging_dir_root.clone();
+                let epoch_dir = epoch_dir.clone();
+                async move {
+                    let partition = (file_metadata.bucket_num, file_metadata.part_num);
+                    let last_object = match tokio::task::spawn_blocking(move || {
+                        ObjectRefIter::new(&file_metadata, root, epoch_dir)
+                            .map(|object_refs| object_refs.last())
+                    })
+                    .await
+                    {
+                        Ok(last_object) => last_object?,
+                        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                        Err(e) => {
+                            return Err(
+                                anyhow::Error::new(e).context("reading a .ref file was cancelled")
+                            );
+                        }
+                    };
+                    let is_inserted = match last_object {
+                        Some(last_object) => database.partition_is_inserted(&last_object).await?,
+                        None => false,
+                    };
+                    Ok(is_inserted.then_some(partition))
+                }
+            })
+            .buffer_unordered(self.concurrency.get());
+        while let Some(result) = lookups.next().await {
+            inserted.extend(result?);
+        }
+        Ok(inserted)
+    }
+
+    /// Downloads every reference file not in `local_ref_files` into the local
+    /// staging directory, where [`Self::ref_iter`] reads them from, and
+    /// returns the bar it advanced — whose totals also cover the object files
+    /// not in `inserted_partitions`, which [`Self::sync_live_objects`]
+    /// downloads onto the same bar. The limit of `parallel_downloads` bounds
+    /// the downloads, and keeps its changes.
+    async fn download_reference_files(
+        &self,
+        local_ref_files: &BTreeSet<(u32, u32)>,
+        inserted_partitions: &BTreeSet<(u32, u32)>,
+        parallel_downloads: &mut ParallelDownloads,
+    ) -> Result<Arc<DownloadProgressBar>> {
         let epoch_dir_path = self.epoch_dir();
         // Each reference file is paired with its manifest digest, which the
         // download checks the received bytes against.
-        let ref_files: Vec<(Path, [u8; 32])> = self
+        let files_to_download: Vec<(Path, [u8; 32])> = self
             .ref_files
             .values()
-            .flat_map(|entry| {
-                entry.values().map(|file_metadata| {
-                    (
-                        file_metadata.file_path(&epoch_dir_path),
-                        file_metadata.sha3_digest,
-                    )
-                })
+            .flat_map(|entry| entry.values())
+            .filter(|file_metadata| {
+                !local_ref_files.contains(&(file_metadata.bucket_num, file_metadata.part_num))
+            })
+            .map(|file_metadata| {
+                (
+                    file_metadata.file_path(&epoch_dir_path),
+                    file_metadata.sha3_digest,
+                )
             })
             .collect();
-
-        let files_to_download = if self.skip_reset_local_store {
-            let mut list_stream = self
-                .local_object_store_list
-                .list_objects(Some(&epoch_dir_path))
-                .await;
-            let mut existing_files = std::collections::HashSet::new();
-            while let Some(Ok(meta)) = list_stream.next().await {
-                existing_files.insert(meta.location);
-            }
-            ref_files
-                .into_iter()
-                .filter(|(file, _)| !existing_files.contains(file))
-                .collect()
-        } else {
-            ref_files
-        };
 
         let object_file_paths: Vec<Path> = self
             .object_files
             .values()
-            .flat_map(|entry| {
-                entry
-                    .values()
-                    .map(|file_metadata| file_metadata.file_path(&epoch_dir_path))
+            .flat_map(|entry| entry.values())
+            .filter(|file_metadata| {
+                !inserted_partitions.contains(&(file_metadata.bucket_num, file_metadata.part_num))
             })
+            .map(|file_metadata| file_metadata.file_path(&epoch_dir_path))
             .collect();
         let num_files = (files_to_download.len() + object_file_paths.len()) as u64;
         let total_bytes = fetch_total_bytes(
@@ -274,8 +568,9 @@ impl StateSnapshotReaderV1 {
             &files_to_download,
             &self.remote_object_store,
             &self.local_object_store,
-            self.concurrency.get(),
+            parallel_downloads,
             &download_progress,
+            &self.download_retries,
         )
         .await?;
         Ok(download_progress)
@@ -332,6 +627,7 @@ impl StateSnapshotReaderV1 {
             &epoch_info_path,
             "Downloading EPOCH_INFO",
             &self.multi_progress_bar,
+            &self.download_retries,
         )
         .await?;
         println_or_log(&self.multi_progress_bar, "Checking and decoding EPOCH_INFO")?;
@@ -375,16 +671,62 @@ impl StateSnapshotReaderV1 {
     ///    and verify the root hash of the live objects encoded in the snapshot. See
     ///    [`GlobalStateHash`].
     /// 4. Reading, inserting, and verifying all encoded live objects to the given `database`.
+    ///
+    /// A reader made with `skip_reset_local_store` reuses the reference files in the staging
+    /// directory that match the manifest, and skips the partitions that
+    /// [`Restore::partition_is_inserted`] reports. The checksums and state hashes still cover
+    /// every partition.
+    ///
+    /// # Errors
+    ///
+    /// When an insert of an object file fails, a download fails with a missing file or denied
+    /// access, a file still fails to download after its retries used up the retry timeout (a
+    /// failed download is tried at least twice), a file fails again after a retry while no
+    /// download made progress for the retry timeout, or a reference file does not match its
+    /// manifest checksum in three attempts, the read returns the first such error, after the
+    /// inserts that still run have ended. A failed download is retried after a pause, while
+    /// other files download. A dropped or aborted read does not wait for the running inserts.
     pub async fn read_to_db(
         &mut self,
         database: &impl Restore,
         abort_registration: AbortRegistration,
         accumulator: Option<StateAccumulatorSender>,
     ) -> Result<()> {
+        let (local_ref_files, inserted_partitions) = if self.skip_reset_local_store {
+            println_or_log(
+                &self.multi_progress_bar,
+                "Checking which files an earlier run already restored",
+            )?;
+            let local_ref_files = self.matching_local_ref_files().await?;
+            let inserted_partitions = self.inserted_partitions(database, &local_ref_files).await?;
+            (local_ref_files, inserted_partitions)
+        } else {
+            (BTreeSet::new(), BTreeSet::new())
+        };
+        if !inserted_partitions.is_empty() {
+            let num_object_files = self.object_files.values().map(BTreeMap::len).sum::<usize>();
+            println_or_log(
+                &self.multi_progress_bar,
+                format!(
+                    "Skipping {} of {num_object_files} object files that an earlier run inserted",
+                    inserted_partitions.len()
+                ),
+            )?;
+        }
+
+        // A limit of parallel downloads that a throttling server lowered stays
+        // lowered from the reference files to the object files.
+        let mut parallel_downloads = ParallelDownloads::new(self.concurrency);
         // The reference files have to be local before their checksums can be
         // computed. Their download shares a bar with the object files, which
         // `sync_live_objects` downloads onto it below.
-        let download_progress = self.download_reference_files().await?;
+        let download_progress = self
+            .download_reference_files(
+                &local_ref_files,
+                &inserted_partitions,
+                &mut parallel_downloads,
+            )
+            .await?;
 
         // This computes and stores the sha3 digest of object references in REFERENCE
         // file for each bucket partition. When downloading objects, we will
@@ -472,8 +814,13 @@ impl StateSnapshotReaderV1 {
 
         checksum_ticker.finish_with_message("Checksumming complete");
 
-        let accum_handle = accumulator
-            .map(|accumulator| self.spawn_accumulation_tasks(accumulator, num_part_files));
+        let accum_handle = accumulator.map(|accumulator| {
+            let this = self.clone();
+            tokio::spawn(async move {
+                this.compute_and_send_state_hashes(accumulator, num_part_files)
+                    .await
+            })
+        });
 
         // Downloads all object files from remote in parallel and inserts the objects
         // into the database of choice
@@ -483,6 +830,8 @@ impl StateSnapshotReaderV1 {
                 abort_registration,
                 sha3_digests,
                 download_progress,
+                &inserted_partitions,
+                &mut parallel_downloads,
             )
             .await;
 
@@ -499,19 +848,19 @@ impl StateSnapshotReaderV1 {
         sync_result
     }
 
-    /// Spawns accumulation tasks to accumulate the sha3 digests of all objects
-    /// then sends the accumulator to the sender.
-    fn spawn_accumulation_tasks(
+    /// Computes the state hash of each reference file and sends each one
+    /// through `accumulator`, then the completion.
+    async fn compute_and_send_state_hashes(
         &self,
         accumulator: StateAccumulatorSender,
         num_part_files: usize,
-    ) -> JoinHandle<()> {
+    ) {
         let StateAccumulatorSender {
             partials: sender,
             completion,
         } = accumulator;
         // Spawns accumulation progress bar, whose position the ticker takes
-        // from the counter the accumulation task below advances
+        // from the counter the loop below advances
         let concurrency = self.concurrency;
         let accum_counter = Arc::new(AtomicU64::new(0));
         let accum_ticker = ProgressTicker::spawn(
@@ -529,154 +878,146 @@ impl StateSnapshotReaderV1 {
             Some(accum_counter.clone()),
         );
 
-        // spawns accumualation task
-        let ref_files = self.ref_files.clone();
         let epoch_dir = self.epoch_dir();
-        let local_staging_dir_root = self.local_staging_dir_root.clone();
-        tokio::task::spawn(async move {
-            let local_staging_dir_root_clone = local_staging_dir_root.clone();
-            let epoch_dir_clone = epoch_dir.clone();
-            for (bucket, part_files) in ref_files.clone().iter() {
-                futures::stream::iter(part_files.iter())
-                    .map(|(part, _part_files)| {
-                        // TODO depending on concurrency limit here, we may be
-                        // materializing too many refs into memory at once.
-
-                        // Takes the sha3 digests of every object in the partition
-                        // This is only done because ObjectRefIter is not Send
-                        let obj_digests = {
-                            // TODO: Make sure that we can remove this getter, just take _part_files
-                            // here
-                            let file_metadata = ref_files
-                                .get(bucket)
-                                .expect("No ref files found for bucket: {bucket_num}")
-                                .get(part)
-                                .expect(
-                                    "No ref files found for bucket: {bucket_num}, part: {part_num}",
-                                );
-                            ObjectRefIter::new(
-                                file_metadata,
-                                local_staging_dir_root_clone.clone(),
-                                epoch_dir_clone.clone(),
-                            )
-                            .expect("Failed to create object ref iter")
-                        }
-                        .map(|obj_ref| obj_ref.digest)
-                        .collect::<Vec<ObjectDigest>>();
-
-                        // Spawns a task to accumulate the sha3 digests and send the accumulator
-                        // to the sender.
-                        let sender_clone = sender.clone();
-                        tokio::spawn(async move {
-                            let mut partial_acc = GlobalStateHash::default();
-                            let num_objects = obj_digests.len();
-                            partial_acc.insert_all(obj_digests);
-                            // The receiver is only dropped once the caller
-                            // has given up on the restore, so a failed send
-                            // has nothing left to report to.
-                            let _ = sender_clone.send((partial_acc, num_objects as u64)).await;
-                        })
-                    })
-                    .boxed()
-                    .buffer_unordered(concurrency.into())
-                    .for_each(|result| {
-                        // Update the progress bar
-                        result.expect("Failed to generate partial accumulator");
-                        accum_counter.fetch_add(1, Ordering::Relaxed);
-                        futures::future::ready(())
-                    })
-                    .await;
-            }
-            accum_ticker.finish_with_message("Accumulation complete");
-            let _ = completion.send(());
-        })
+        for part_files in self.ref_files.values() {
+            futures::stream::iter(part_files.values())
+                .map(|file_metadata| {
+                    compute_state_hash_of_ref_file(
+                        file_metadata.clone(),
+                        self.local_staging_dir_root.clone(),
+                        epoch_dir.clone(),
+                    )
+                })
+                .boxed()
+                .buffer_unordered(concurrency.into())
+                .for_each(|state_hash_and_num_objects| async {
+                    // The receiver is only dropped once the caller
+                    // has given up on the restore, so a failed send
+                    // has nothing left to report to.
+                    let _ = sender.send(state_hash_and_num_objects).await;
+                    // Update the progress bar
+                    accum_counter.fetch_add(1, Ordering::Relaxed);
+                })
+                .await;
+        }
+        accum_ticker.finish_with_message("Accumulation complete");
+        let _ = completion.send(());
     }
 
-    /// Downloads all object files from remote in parallel and inserts the
-    /// objects into the given database.
+    /// Downloads all object files not in `inserted_partitions` from remote in
+    /// parallel and inserts the objects into the given database. The limit of
+    /// `parallel_downloads` bounds the downloads.
     async fn sync_live_objects(
         &self,
         database: &impl Restore,
         abort_registration: AbortRegistration,
         sha3_digests: Arc<Mutex<DigestByBucketAndPartition>>,
         download_progress: Arc<DownloadProgressBar>,
+        inserted_partitions: &BTreeSet<(u32, u32)>,
+        parallel_downloads: &mut ParallelDownloads,
     ) -> Result<(), anyhow::Error> {
         let epoch_dir = self.epoch_dir();
-        let concurrency = self.concurrency;
         let remote_object_store = self.remote_object_store.clone();
-        // collects a vector of all object FileMetadata in the form of:
-        // (bucket, (partition, File_metadata))
-        let input_files: Vec<_> = self
+        let files_to_download: Vec<(Path, ObjectFileDownload)> = self
             .object_files
             .iter()
-            .flat_map(|(bucket, parts)| {
+            .flat_map(|(&bucket, parts)| {
                 parts
-                    .clone()
-                    .into_iter()
-                    .map(|entry| (bucket, entry))
-                    .collect::<Vec<_>>()
+                    .iter()
+                    .map(move |(&part_num, file_metadata)| ObjectFileDownload {
+                        bucket,
+                        part_num,
+                        file_metadata: file_metadata.clone(),
+                    })
             })
+            .filter(|download| !inserted_partitions.contains(&(download.bucket, download.part_num)))
+            .map(|download| (download.file_metadata.file_path(&epoch_dir), download))
             .collect();
         // Continues the bar the reference files were downloaded on, whose
         // totals already include these object files.
         let obj_progress = download_progress;
-        let obj_progress_clone = obj_progress.clone();
+        let obj_progress_insert = obj_progress.clone();
         let obj_progress_download = obj_progress.clone();
 
         let ret = Abortable::new(
             async move {
-                // Downloads all object files from remote store to local store in parallel
-                // and inserts the objects into the AuthorityPerpetualTables
-                futures::stream::iter(input_files.iter())
-                    .map(|(bucket, (part_num, file_metadata))| {
-                        let epoch_dir = epoch_dir.clone();
-                        let file_path = file_metadata.file_path(&epoch_dir);
-                        let remote_object_store = remote_object_store.clone();
-                        let sha3_digests_cloned = sha3_digests.clone();
-                        let obj_progress = obj_progress_download.clone();
-                        async move {
-                            // Downloads object file with retries
-                            let bytes =
-                                get_with_progress(&remote_object_store, &file_path, &obj_progress)
-                                    .await
-                                    .with_context(|| {
-                                        format!("Failed to download object file {file_path}")
-                                    })?;
-
-                            // Gets the sha3 digest of the partition
-                            let sha3_digest = sha3_digests_cloned.lock().await;
-                            let bucket_map = sha3_digest
-                                .get(bucket)
-                                .expect("Bucket not in digest map")
-                                .clone();
-                            let sha3_digest = *bucket_map
-                                .get(part_num)
-                                .expect("sha3 digest not in bucket map");
-                            Ok::<(Bytes, FileMetadata, [u8; 32]), anyhow::Error>((
-                                bytes,
-                                (*file_metadata).clone(),
-                                sha3_digest,
-                            ))
-                        }
-                    })
+                // Each attempt is its own task, so that it keeps running while a
+                // partition is inserted. The queue starts the next download before
+                // it returns a downloaded file. Dropping the queue aborts the tasks.
+                let start_attempt = |path: &Path, download: &ObjectFileDownload| {
+                    AbortOnDrop(tokio::spawn(download_object_file(
+                        remote_object_store.clone(),
+                        path.clone(),
+                        obj_progress_download.clone(),
+                        sha3_digests.clone(),
+                        download.clone(),
+                    )))
+                    .join()
                     .boxed()
-                    .buffer_unordered(concurrency.into())
-                    .try_for_each(|(bytes, file_metadata, sha3_digest)| {
-                        let obj_progress = &obj_progress_clone;
-                        async move {
-                            database
-                                .insert_partition(file_metadata, bytes, &sha3_digest)
-                                .await?;
-                            obj_progress.file_done();
-                            Ok(())
+                };
+                let mut queue = DownloadQueue::new(
+                    files_to_download,
+                    start_attempt,
+                    parallel_downloads,
+                    self.download_retries.clone(),
+                    self.multi_progress_bar.clone(),
+                    obj_progress_download.bytes_received(),
+                );
+                // A finished download stays in the queue until an insert slot is free,
+                // so it still counts as a running download.
+                let max_inserts = database.max_concurrent_inserts().get();
+                let stop_inserts = AtomicBool::new(false);
+                let mut inserts = FuturesUnordered::new();
+                // This loop runs in one task, and nothing else touches `queue` and `inserts`.
+                let download_and_insert_all = async {
+                    loop {
+                        let insert_slot_is_free = inserts.len() < max_inserts;
+                        tokio::select! {
+                            // A download is ready and an insert slot is free: start the insert.
+                            Some(downloaded) = queue.next(), if insert_slot_is_free => {
+                                let (_download, (bytes, file_metadata, sha3_digest)) = downloaded?;
+                                inserts.push(insert_partition_unless_stopped(
+                                    database,
+                                    file_metadata,
+                                    bytes,
+                                    sha3_digest,
+                                    &stop_inserts,
+                                ));
+                            }
+                            // An insert ended.
+                            Some(insert_result) = inserts.next() => {
+                                insert_result?;
+                                obj_progress_insert.file_done();
+                            }
+                            // No download and no insert is left.
+                            else => return Ok(()),
                         }
-                    })
-                    .await
+                    }
+                };
+                let result = download_and_insert_all.await;
+                if let Err(error) = result {
+                    if !inserts.is_empty() {
+                        // A panic of a running insert would end the restore before this
+                        // error is returned.
+                        println_or_log(
+                            &self.multi_progress_bar,
+                            format!("Restore failed, waiting for the running inserts: {error:#}"),
+                        )
+                        .ok();
+                    }
+                    // An abort, a drop of the read future or a panic does not wait for the running
+                    // inserts.
+                    stop_downloads_and_inserts(queue, inserts, &stop_inserts).await;
+                    return Err(error);
+                }
+                Ok(())
             },
             abort_registration,
         )
         .await?;
-        obj_progress.finish_with_message("Download complete");
+        if ret.is_ok() {
+            obj_progress.finish_with_message("Download complete");
+        }
         ret
     }
 
@@ -708,8 +1049,8 @@ impl StateSnapshotReaderV1 {
     }
 
     /// Reads the MANIFEST file, verifies it with the checksum, and returns the
-    /// Manifest.
-    fn read_manifest(path: PathBuf) -> anyhow::Result<Manifest> {
+    /// Manifest with the checksum.
+    fn read_manifest(path: PathBuf) -> anyhow::Result<(Manifest, [u8; 32])> {
         let mut buf = Vec::new();
         File::open(path)?.read_to_end(&mut buf)?;
         Self::read_manifest_from_bytes(&buf)
@@ -717,7 +1058,8 @@ impl StateSnapshotReaderV1 {
 
     /// Parses a snapshot MANIFEST from its raw on-disk bytes: validates the
     /// magic header, verifies the trailing sha3 digest, and BCS-decodes it.
-    fn read_manifest_from_bytes(buf: &[u8]) -> anyhow::Result<Manifest> {
+    /// Returns the manifest with that digest.
+    fn read_manifest_from_bytes(buf: &[u8]) -> anyhow::Result<(Manifest, [u8; 32])> {
         if buf.len() < MAGIC_BYTES + SHA3_BYTES {
             bail!("MANIFEST is shorter than the magic header plus checksum");
         }
@@ -734,7 +1076,7 @@ impl StateSnapshotReaderV1 {
             bail!("Checksum: {computed_digest:?} don't match: {sha3_digest:?}");
         }
         let manifest = bcs::from_bytes(&content[MAGIC_BYTES..])?;
-        Ok(manifest)
+        Ok((manifest, computed_digest))
     }
 }
 

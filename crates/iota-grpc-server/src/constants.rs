@@ -7,10 +7,6 @@ use crate::error::RpcError;
 
 /// Name of the response header carrying
 /// [`IOTA_SDK_GRPC_CLIENT_VERSION_MIN`].
-// TODO(https://github.com/iotaledger/iota/issues/13598): replace with
-// `iota_grpc_types::headers::X_IOTA_SDK_GRPC_CLIENT_VERSION_MIN`
-// once an `iota-sdk-grpc-types` release has it, and test that the bundled
-// `iota-sdk-grpc-client` accepts the minimum.
 pub const X_IOTA_SDK_GRPC_CLIENT_VERSION_MIN: &str = "x-iota-sdk-grpc-client-version-min";
 
 /// Lowest `iota-sdk-grpc-client` version able to decode this node's gRPC

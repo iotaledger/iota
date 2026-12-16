@@ -16,15 +16,16 @@ use std::{
 use anyhow::bail;
 use fastcrypto::{encoding::Base64, hash::HashFunction};
 use iota_protocol_config::ProtocolConfig;
+use iota_sdk_move_types::iota_framework::public_key::PublicKey as MovePublicKey;
 use iota_sdk_types::{
-    Address, Argument, CanceledTransaction, CertificateDigest, Command, ConsensusCommitDigest,
-    ConsensusCommitPrologueV1, ConsensusDeterminedVersionAssignments, EndOfEpochTransactionKind,
-    Event, GasPayment, GenesisObject, GenesisTransaction, Identifier, Input, MakeMoveVector,
-    MergeCoins, MoveAuthenticator, MoveCall, MoveStruct, ObjectDigest, ObjectId, ObjectReference,
-    Owner, ProgrammableTransaction, Publish, RandomnessRound, RandomnessStateUpdate,
-    SenderSignedTransaction, SharedObjectReference, SplitCoins, Transaction,
-    TransactionDenyRulesUpdate, TransactionDigest, TransactionExpiration, TransactionKind,
-    TransactionV1, TransferObjects, TypeTag, Upgrade, UserSignature, Version,
+    AccountClaimKind, Address, Argument, CanceledTransaction, CertificateDigest, Command,
+    ConsensusCommitDigest, ConsensusCommitPrologueV1, ConsensusDeterminedVersionAssignments,
+    EndOfEpochTransactionKind, Event, GasPayment, GenesisObject, GenesisTransaction, Identifier,
+    Input, MakeMoveVector, MergeCoins, MoveAuthenticator, MoveCall, MoveStruct, ObjectDigest,
+    ObjectId, ObjectReference, Owner, ProgrammableTransaction, Publish, RandomnessRound,
+    RandomnessStateUpdate, SenderSignedTransaction, SharedObjectReference, SignatureScheme,
+    SplitCoins, Transaction, TransactionDenyRulesUpdate, TransactionDigest, TransactionExpiration,
+    TransactionKind, TransactionV1, TransferObjects, TypeTag, Upgrade, UserSignature, Version,
     crypto::{Intent, IntentMessage, IntentScope, SimpleSignature},
 };
 use itertools::Either;
@@ -76,6 +77,14 @@ const BLOCKED_MOVE_FUNCTIONS: [(ObjectId, &str, &str); 0] = [];
 #[path = "unit_tests/messages_tests.rs"]
 mod messages_tests;
 
+#[cfg(test)]
+#[path = "unit_tests/claim_account_validity_tests.rs"]
+mod claim_account_validity_tests;
+
+#[cfg(test)]
+#[path = "unit_tests/claim_account_public_key_tests.rs"]
+mod claim_account_public_key_tests;
+
 /// Type alias for the SDK's `Input` type, used as transaction call arguments.
 pub type CallArg = Input;
 
@@ -94,8 +103,9 @@ fn input_object_version_validity_check(version: Version) -> UserInputResult {
     Ok(())
 }
 
-/// Rejects an identifier that move-core rejects. The SDK `Identifier` also
-/// accepts `<SELF>`, which no module or type can be named.
+/// Rejects an identifier that move-core rejects. An SDK `Identifier` built
+/// without validation can hold one: the SDK does not validate the module name
+/// of a `MoveCall` that it decodes from BCS.
 pub fn move_core_identifier_validity_check(identifier: &Identifier) -> UserInputResult {
     fp_ensure!(
         move_core_types::identifier::Identifier::is_valid(identifier.as_str()),
@@ -1066,7 +1076,8 @@ impl TransactionKindExt for TransactionKind {
             | TransactionKind::AuthenticatorStateUpdateV1Deprecated
             | TransactionKind::RandomnessStateUpdate(_)
             | TransactionKind::TransactionDenyRulesUpdate(_)
-            | TransactionKind::EndOfEpoch(_) => vec![],
+            | TransactionKind::EndOfEpoch(_)
+            | TransactionKind::ClaimAccount(_) => vec![],
             TransactionKind::Programmable(pt) => pt.receiving_objects(),
             _ => unimplemented!(
                 "a new TransactionKind enum variant was added and needs to be handled"
@@ -1122,6 +1133,7 @@ impl TransactionKindExt for TransactionKind {
                 after_dedup
             }
             Self::Programmable(p) => return p.input_objects(),
+            Self::ClaimAccount(_) => vec![],
             _ => unimplemented!(
                 "a new TransactionKind enum variant was added and needs to be handled"
             ),
@@ -1171,6 +1183,39 @@ impl TransactionKindExt for TransactionKind {
                     ));
                 }
             }
+            TransactionKind::ClaimAccount(claim) => {
+                fp_ensure!(
+                    config.enable_claim_account_transaction(),
+                    UserInputError::Unsupported(
+                        "claim account transactions are not enabled on this network".to_string()
+                    )
+                );
+                match &claim.kind {
+                    AccountClaimKind::SmartAccount(smart) => {
+                        // Apply `public_key::create`'s validation here, so that a
+                        // claim with an invalid key is rejected before execution
+                        // rather than aborting in it.
+                        let scheme =
+                            SignatureScheme::from_byte(smart.public_key_scheme).map_err(|e| {
+                                UserInputError::Unsupported(format!(
+                                    "invalid claim account public key scheme: {e}"
+                                ))
+                            })?;
+                        MovePublicKey::new(scheme, smart.public_key_raw_bytes.clone()).map_err(
+                            |e| {
+                                UserInputError::Unsupported(format!(
+                                    "invalid claim account public key: {e}"
+                                ))
+                            },
+                        )?;
+                    }
+                    _ => {
+                        return Err(UserInputError::Unsupported(
+                            "unsupported claim account kind".to_string(),
+                        ));
+                    }
+                }
+            }
             _ => unimplemented!(
                 "a new TransactionKind enum variant was added and needs to be handled"
             ),
@@ -1195,6 +1240,7 @@ impl TransactionKindExt for TransactionKind {
             Self::RandomnessStateUpdate(_) => "RandomnessStateUpdate",
             Self::TransactionDenyRulesUpdate(_) => "TransactionDenyRulesUpdate",
             Self::EndOfEpoch(_) => "EndOfEpoch",
+            Self::ClaimAccount(_) => "ClaimAccount",
             _ => unimplemented!(
                 "a new TransactionKind enum variant was added and needs to be handled"
             ),
@@ -1658,6 +1704,7 @@ impl TransactionAPI for Transaction {
                 input_object_version_validity_check(gas_object.version)?;
             }
         }
+        check_claim_account_gas_budget(self, config)?;
         self.validity_check_no_gas_check(config)
     }
 
@@ -1670,6 +1717,7 @@ impl TransactionAPI for Transaction {
                 UserInputError::TransactionDependencyRequiresExpiration
             );
         }
+        check_claimed_key_derives_sender(self)?;
         self.check_sponsorship()
     }
 
@@ -1699,7 +1747,10 @@ impl TransactionAPI for Transaction {
         if self.gas_owner() == self.sender() {
             return Ok(());
         }
-        if matches!(self.kind(), TransactionKind::Programmable(_)) {
+        if matches!(
+            self.kind(),
+            TransactionKind::Programmable(_) | TransactionKind::ClaimAccount(_)
+        ) {
             return Ok(());
         }
         Err(UserInputError::UnsupportedSponsoredTransactionKind)
@@ -2875,6 +2926,145 @@ impl VerifiedSignedTransaction {
             authority,
         ))
     }
+}
+
+/// Requires a `ClaimAccount`'s public key to derive the transaction sender,
+/// the address the claim mints the account object at. A no-op for every
+/// other transaction kind.
+///
+/// This is the authoritative check: a claim that fails it is rejected at
+/// validation, before it is signed, sequenced or paid for.
+/// `claim::claim_address` asserts the same in Move, but only at execution.
+/// Must run after `TransactionKind::validity_check`, which already rejects a
+/// disabled claim kind, an unknown scheme and malformed key bytes.
+fn check_claimed_key_derives_sender(data: &Transaction) -> UserInputResult {
+    let TransactionKind::ClaimAccount(claim) = data.kind() else {
+        return Ok(());
+    };
+    let smart = match &claim.kind {
+        AccountClaimKind::SmartAccount(smart) => smart,
+        _ => {
+            return Err(UserInputError::Unsupported(
+                "unsupported claim account kind".to_string(),
+            ));
+        }
+    };
+
+    // Infallible here: the kind-level check has already validated both.
+    let scheme = SignatureScheme::from_byte(smart.public_key_scheme).map_err(|error| {
+        UserInputError::IncorrectUserSignature {
+            error: format!("invalid claimed public key: {error}"),
+        }
+    })?;
+    let public_key =
+        MovePublicKey::new(scheme, smart.public_key_raw_bytes.clone()).map_err(|error| {
+            UserInputError::IncorrectUserSignature {
+                error: format!("invalid claimed public key: {error}"),
+            }
+        })?;
+    let derived =
+        public_key
+            .derive_address()
+            .map_err(|error| UserInputError::IncorrectUserSignature {
+                error: format!("invalid claimed public key: {error}"),
+            })?;
+    fp_ensure!(
+        derived == data.sender(),
+        UserInputError::IncorrectUserSignature {
+            error: format!(
+                "claimed public key derives {} but the sender is {}",
+                derived,
+                data.sender()
+            ),
+        }
+    );
+    Ok(())
+}
+
+/// Smallest gas budget a `ClaimAccount` carrying `public_key_len` raw key
+/// bytes may declare at `gas_price`: the pipeline's computation bound charged
+/// at that price plus the storage it creates, from the protocol parameters
+/// `claim_account_max_computation_units` and
+/// `claim_account_storage_bytes_bound`. Requires
+/// `enable_claim_account_transaction`.
+pub fn claim_account_min_gas_budget(
+    config: &ProtocolConfig,
+    gas_price: u64,
+    public_key_len: u64,
+) -> u64 {
+    let computation = config
+        .claim_account_max_computation_units()
+        .saturating_mul(gas_price);
+    let storage = config
+        .claim_account_storage_bytes_bound()
+        .saturating_add(public_key_len)
+        .saturating_mul(config.obj_data_cost_refundable())
+        .saturating_mul(config.storage_gas_price());
+    computation.saturating_add(storage)
+}
+
+/// [`claim_account_min_gas_budget`] of `data` at its own gas price and key
+/// size. `None` for every transaction kind other than `ClaimAccount`, and when
+/// the claim kind is disabled.
+///
+/// # Errors
+///
+/// [`UserInputError::Unsupported`] for an `AccountClaimKind` this node does
+/// not know.
+pub(crate) fn claim_account_min_gas_budget_of_transaction(
+    data: &Transaction,
+    config: &ProtocolConfig,
+) -> UserInputResult<Option<u64>> {
+    if !config.enable_claim_account_transaction() {
+        return Ok(None);
+    }
+    let TransactionKind::ClaimAccount(claim) = data.kind() else {
+        return Ok(None);
+    };
+    let smart = match &claim.kind {
+        AccountClaimKind::SmartAccount(smart) => smart,
+        _ => {
+            return Err(UserInputError::Unsupported(
+                "unsupported claim account kind".to_string(),
+            ));
+        }
+    };
+    // The cost scales with the declared gas price and the key bytes the claim
+    // stores, so the floor does too.
+    Ok(Some(claim_account_min_gas_budget(
+        config,
+        data.gas_price(),
+        smart.public_key_raw_bytes.len() as u64,
+    )))
+}
+
+/// Requires a `ClaimAccount`'s gas budget to cover the claim pipeline at the
+/// transaction's own gas price and key size, so a claim that is accepted
+/// cannot run out of gas at execution. A no-op for every other transaction
+/// kind, and when the claim kind is disabled.
+///
+/// Reads the gas price and the gas budget, so a simulation can only run it
+/// once it has filled in the ones its caller left unset.
+///
+/// # Errors
+///
+/// - [`UserInputError::GasBudgetTooLow`] when the budget does not cover the claim.
+/// - [`UserInputError::Unsupported`] for an `AccountClaimKind` this node does not know.
+pub fn check_claim_account_gas_budget(
+    data: &Transaction,
+    config: &ProtocolConfig,
+) -> UserInputResult {
+    let Some(min_budget) = claim_account_min_gas_budget_of_transaction(data, config)? else {
+        return Ok(());
+    };
+    fp_ensure!(
+        data.gas_budget() >= min_budget,
+        UserInputError::GasBudgetTooLow {
+            gas_budget: data.gas_budget(),
+            min_budget,
+        }
+    );
+    Ok(())
 }
 
 /// A transaction that is signed by a sender but not yet by an authority.

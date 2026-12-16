@@ -2,19 +2,12 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::time::Duration;
-
-use diesel::{
-    ExpressionMethods, QueryDsl, RunQueryDsl, SelectableHelper, connection::BoxableConnection,
-};
+use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl, SelectableHelper};
 use iota_indexer::{
     errors::{Context, IndexerError},
-    insert_or_ignore_into,
     models::transactions::{StoredTransaction, TxGlobalOrder},
     schema::{transactions, tx_global_order},
     store::{PgIndexerStore, indexer_store::IndexerStore},
-    test_utils::DBInitHook,
-    transactional_blocking_with_retry,
     types::TxIndex,
 };
 use iota_sdk_types::TransactionDigest;
@@ -22,7 +15,9 @@ use iota_types::effects::TransactionEffectsAPI;
 
 use crate::{
     common::indexer_wait_for_checkpoint,
-    utils::{TestSim, read_only_blocking},
+    utils::{
+        TestSim, emulate_insertion_order_set_earlier_by_optimistic_indexing, read_only_blocking,
+    },
 };
 
 async fn read_tx_global_order(
@@ -36,30 +31,6 @@ async fn read_tx_global_order(
             .first::<TxGlobalOrder>(conn)
     })
     .context("failed reading `tx_global_order` from PostgresDB")
-}
-
-/// Returns a hook that inserts the `tx_global_order` row of `digest`
-/// without sequence numbers, as optimistic indexing does before the
-/// checkpoint arrives.
-fn emulate_insertion_order_set_earlier_by_optimistic_indexing(
-    digest: TransactionDigest,
-) -> DBInitHook {
-    Box::new(move |pg_store: &PgIndexerStore| {
-        transactional_blocking_with_retry!(
-            &pg_store.blocking_cp(),
-            |conn| {
-                let insertable = TxGlobalOrder {
-                    tx_digest: digest.bytes().to_vec(),
-                    optimistic_sequence_number: None,
-                    tx_sequence_number: None,
-                };
-                insert_or_ignore_into!(tx_global_order::table, insertable, conn);
-                Ok::<(), IndexerError>(())
-            },
-            Duration::from_secs(60)
-        )
-        .unwrap()
-    })
 }
 
 #[tokio::test]

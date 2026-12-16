@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    cell::RefCell,
+    cell::{Ref, RefCell},
     fmt::{self, Debug, Display},
     iter,
     ops::Add,
@@ -225,6 +225,10 @@ pub struct GlobalValue(GlobalValueImpl);
 /// taken reference from.
 #[derive(Debug)]
 pub struct Locals(Rc<RefCell<Vec<ValueImpl>>>);
+
+/// A borrowed view of one local, returned by [`Locals::copy_loc_view`].
+#[derive(Debug)]
+pub struct LocalView<'a>(Ref<'a, ValueImpl>);
 
 /// A Move enum value (aka a variant).
 #[derive(Debug)]
@@ -1250,6 +1254,24 @@ impl Locals {
             )
             .with_message(format!("cannot copy invalid value at index {}", idx))),
             Some(v) => Ok(Value(v.copy_value()?)),
+            None => Err(
+                PartialVMError::new(StatusCode::VERIFIER_INVARIANT_VIOLATION).with_message(
+                    format!("local index out of bounds: got {}, len: {}", idx, v.len()),
+                ),
+            ),
+        }
+    }
+
+    /// A view of the local that `copy_loc` would copy, with the same errors,
+    /// without copying it.
+    pub fn copy_loc_view(&self, idx: usize) -> PartialVMResult<LocalView<'_>> {
+        let v = self.0.borrow();
+        match v.get(idx) {
+            Some(ValueImpl::Invalid) => Err(PartialVMError::new(
+                StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR,
+            )
+            .with_message(format!("cannot copy invalid value at index {}", idx))),
+            Some(_) => Ok(LocalView(Ref::map(v, |v| &v[idx]))),
             None => Err(
                 PartialVMError::new(StatusCode::VERIFIER_INVARIANT_VIOLATION).with_message(
                     format!("local index out of bounds: got {}, len: {}", idx, v.len()),
@@ -3408,6 +3430,28 @@ impl Value {
     }
 }
 
+impl Reference {
+    /// Serializes the value this reference points to, as `read_ref` followed
+    /// by `Value::simple_serialize` would, without copying a referenced
+    /// container.
+    ///
+    /// # Errors
+    ///
+    /// Fails only if reading through an indexed reference fails. A value that
+    /// does not match `layout`, or that BCS cannot serialize, gives `Ok(None)`.
+    pub fn simple_serialize(self, layout: &MoveTypeLayout) -> PartialVMResult<Option<Vec<u8>>> {
+        Ok(match self.0 {
+            ReferenceImpl::ContainerRef(r) => bcs::to_bytes(&AnnotatedValue {
+                layout,
+                val: &ValueImpl::Container(r.container().copy_by_ref()),
+            })
+            .ok(),
+            // An indexed reference points to a primitive.
+            ReferenceImpl::IndexedRef(r) => r.read_ref()?.simple_serialize(layout),
+        })
+    }
+}
+
 struct AnnotatedValue<'a, 'b, T1, T2> {
     layout: &'a T1,
     val: &'b T2,
@@ -3961,6 +4005,12 @@ impl ValueView for ValueImpl {
 }
 
 impl ValueView for Value {
+    fn visit(&self, visitor: &mut impl ValueVisitor) {
+        self.0.visit(visitor)
+    }
+}
+
+impl ValueView for LocalView<'_> {
     fn visit(&self, visitor: &mut impl ValueVisitor) {
         self.0.visit(visitor)
     }

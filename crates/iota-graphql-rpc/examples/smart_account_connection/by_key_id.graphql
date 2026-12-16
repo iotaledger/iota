@@ -1,0 +1,19 @@
+# SmartAccounts by the hash of their public key
+{
+  smartAccounts(
+    first: 10
+    filter: { keyId: "CYUgQxhfDhByJchQGBw3kU9mw1XWjyMnjgfDC67WJx9A" }
+  ) {
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+    nodes {
+      address
+      version
+      contents {
+        json
+      }
+    }
+  }
+}

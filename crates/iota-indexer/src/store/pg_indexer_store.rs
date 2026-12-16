@@ -3,7 +3,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use core::result::Result::Ok;
-use std::{any::Any as StdAny, collections::HashMap, time::Duration};
+use std::{
+    any::Any as StdAny,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use diesel::{
@@ -48,6 +53,9 @@ use crate::{
             StoredObject, StoredObjects,
         },
         packages::StoredPackage,
+        smart_account_keys::{
+            StoredSmartAccountKey, key_rows_to_delete, keys_of_smart_accounts, smart_accounts_among,
+        },
         transactions::{OptimisticTransaction, StoredTransaction, TxGlobalOrder},
         tx_indices::TxIndexSplit,
         watermarks::StoredWatermark,
@@ -61,9 +69,9 @@ use crate::{
         event_emit_package, event_senders, event_struct_instantiation, event_struct_module,
         event_struct_name, event_struct_package, events, feature_flags, objects,
         objects_backward_history, objects_version, optimistic_transactions, packages,
-        protocol_configs, pruner_cp_watermark, transactions, tx_calls_fun, tx_calls_mod,
-        tx_calls_pkg, tx_changed_objects, tx_global_order, tx_input_objects, tx_kinds,
-        tx_recipients, tx_senders, tx_wrapped_or_deleted_objects, watermarks,
+        protocol_configs, pruner_cp_watermark, smart_account_keys, transactions, tx_calls_fun,
+        tx_calls_mod, tx_calls_pkg, tx_changed_objects, tx_global_order, tx_input_objects,
+        tx_kinds, tx_recipients, tx_senders, tx_wrapped_or_deleted_objects, watermarks,
     },
     store::{IndexerStore, diesel_macro},
     transactional_blocking_with_retry,
@@ -257,10 +265,39 @@ impl PgIndexerStore {
         Ok(())
     }
 
+    /// Persists to `objects` only, without writing to `smart_account_keys`.
     pub(crate) fn persist_live_objects(
         &self,
         objects: Vec<LiveObject>,
     ) -> Result<(), IndexerError> {
+        self.persist_live_objects_and_smart_account_keys(objects, &HashSet::new())
+    }
+
+    /// Writes `objects`, and the public key fields among them that are attached to one of
+    /// `smart_accounts` to `smart_account_keys`, in one database transaction.
+    ///
+    /// Since the keys are picked from `objects`, the synchronization between optimistic and
+    /// checkpoint indexing that we have for `objects` also covers `smart_account_keys`.
+    ///
+    /// The rows/versions already written earlier by the optimistic path are skipped, for both
+    /// tables.
+    ///
+    /// # Errors
+    /// Fails if a key field does not decode as a public key, see
+    /// [`StoredSmartAccountKey::from_key_field`].
+    pub(crate) fn persist_live_objects_and_smart_account_keys(
+        &self,
+        objects: Vec<LiveObject>,
+        smart_accounts: &HashSet<ObjectId>,
+    ) -> Result<(), IndexerError> {
+        let smart_account_keys = keys_of_smart_accounts(&objects, smart_accounts)
+            .map(|live| {
+                Ok((
+                    StoredSmartAccountKey::from_key_field(live.object())?,
+                    live.transaction_digest.into_bytes().to_vec(),
+                ))
+            })
+            .collect::<Result<Vec<_>, IndexerError>>()?;
         let guard = self
             .metrics
             .checkpoint_db_commit_latency_objects_chunks
@@ -364,6 +401,7 @@ impl PgIndexerStore {
             &self.blocking_cp,
             |conn| {
                 query.clone().execute(conn)?;
+                self.persist_checkpointed_smart_account_keys(conn, &smart_account_keys)?;
                 Ok::<(), IndexerError>(())
             },
             PG_DB_COMMIT_SLEEP_DURATION
@@ -377,12 +415,15 @@ impl PgIndexerStore {
         })
     }
 
+    /// Removes `objects` from `objects` table and the corresponding rows from `smart_account_keys`
+    /// table, in one database transaction.
     fn persist_removed_objects(&self, objects: Vec<RemovedObject>) -> Result<(), IndexerError> {
         let guard = self
             .metrics
             .checkpoint_db_commit_latency_objects_chunks
             .start_timer();
         let len = objects.len();
+        let smart_account_key_deletions = key_rows_to_delete(&objects);
         let raw_query = r#"
             DELETE FROM objects
             USING (
@@ -416,6 +457,10 @@ impl PgIndexerStore {
             &self.blocking_cp,
             |conn| {
                 query.clone().execute(conn)?;
+                self.delete_smart_account_keys_in_existing_transaction(
+                    conn,
+                    &smart_account_key_deletions,
+                )?;
                 Ok::<(), IndexerError>(())
             },
             PG_DB_COMMIT_SLEEP_DURATION
@@ -539,6 +584,143 @@ impl PgIndexerStore {
             .map_err(IndexerError::from)
             .context("Failed to write object deletion to PostgresDB")?;
         Ok::<(), IndexerError>(())
+    }
+
+    /// Writes `keys` to `smart_account_keys`, skipping the rows of the transactions that the
+    /// optimistic path already wrote, analogous to [`Self::persist_live_objects`]. Like the
+    /// `objects` upsert, a row is replaced only by a higher version.
+    ///
+    /// Every key comes with the digest of the transaction that wrote it.
+    fn persist_checkpointed_smart_account_keys(
+        &self,
+        conn: &mut PgConnection,
+        keys: &[(StoredSmartAccountKey, Vec<u8>)],
+    ) -> Result<(), IndexerError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let raw_query = r#"
+            INSERT INTO smart_account_keys (object_id, object_version, account_id, key_id)
+            SELECT new_key.object_id, new_key.object_version, new_key.account_id, new_key.key_id
+            FROM UNNEST(
+                $1::BYTEA[],
+                $2::BIGINT[],
+                $3::BYTEA[],
+                $4::BYTEA[],
+                $5::BYTEA[]
+            ) AS new_key(object_id, object_version, account_id, key_id, tx_digest)
+            LEFT JOIN tx_global_order tx_order ON tx_order.tx_digest = new_key.tx_digest
+            WHERE tx_order.optimistic_sequence_number IS NULL OR tx_order.optimistic_sequence_number = -1
+            ON CONFLICT (object_id) DO UPDATE
+            SET
+                object_version = EXCLUDED.object_version,
+                account_id = EXCLUDED.account_id,
+                key_id = EXCLUDED.key_id
+            WHERE EXCLUDED.object_version > smart_account_keys.object_version
+        "#;
+        let mut object_ids = Vec::with_capacity(keys.len());
+        let mut object_versions = Vec::with_capacity(keys.len());
+        let mut account_ids = Vec::with_capacity(keys.len());
+        let mut key_ids = Vec::with_capacity(keys.len());
+        let mut tx_digests = Vec::with_capacity(keys.len());
+        for (key, tx_digest) in keys {
+            object_ids.push(key.object_id.clone());
+            object_versions.push(key.object_version);
+            account_ids.push(key.account_id.clone());
+            key_ids.push(key.key_id.clone());
+            tx_digests.push(tx_digest.clone());
+        }
+        diesel::sql_query(raw_query)
+            .bind::<Array<Bytea>, _>(object_ids)
+            .bind::<Array<BigInt>, _>(object_versions)
+            .bind::<Array<Bytea>, _>(account_ids)
+            .bind::<Array<Bytea>, _>(key_ids)
+            .bind::<Array<Bytea>, _>(tx_digests)
+            .execute(conn)
+            .map_err(IndexerError::from)
+            .context("Failed to write smart account keys to PostgresDB")?;
+        info!("Persisted {} smart account keys", keys.len());
+        Ok(())
+    }
+
+    /// Writes `keys` to `smart_account_keys`. Like the `objects` upsert, a row
+    /// is replaced only by a higher version.
+    fn persist_smart_account_keys_in_existing_transaction(
+        &self,
+        conn: &mut PgConnection,
+        keys: &[StoredSmartAccountKey],
+    ) -> Result<(), IndexerError> {
+        for chunk in keys.chunks(PG_COMMIT_CHUNK_SIZE_INTRA_DB_TX) {
+            on_conflict_do_update_with_condition!(
+                smart_account_keys::table,
+                chunk,
+                smart_account_keys::object_id,
+                (
+                    smart_account_keys::object_version
+                        .eq(excluded(smart_account_keys::object_version)),
+                    smart_account_keys::account_id.eq(excluded(smart_account_keys::account_id)),
+                    smart_account_keys::key_id.eq(excluded(smart_account_keys::key_id)),
+                ),
+                excluded(smart_account_keys::object_version).gt(smart_account_keys::object_version),
+                conn
+            );
+        }
+        Ok(())
+    }
+
+    /// Removes from `smart_account_keys` the rows specified in `deletions`.
+    ///
+    /// Rows with version newer than the one in `deletions` are silently ignored.
+    /// Nonexistent rows (e.g. of a field attached to an object other than a `SmartAccount`) are
+    /// silently ignored.
+    /// Returns how many rows were removed.
+    fn delete_smart_account_keys_in_existing_transaction(
+        &self,
+        conn: &mut PgConnection,
+        deletions: &[StoredDeletedObject],
+    ) -> Result<usize, IndexerError> {
+        if deletions.is_empty() {
+            return Ok(0);
+        }
+        let (object_ids, object_versions): (Vec<_>, Vec<_>) = deletions
+            .iter()
+            .map(|o| (o.object_id.clone(), o.object_version))
+            .unzip();
+        let raw_query = r#"
+            DELETE FROM smart_account_keys
+            USING UNNEST($1::BYTEA[], $2::BIGINT[]) AS to_delete(object_id, object_version)
+            WHERE smart_account_keys.object_id = to_delete.object_id
+            AND smart_account_keys.object_version < to_delete.object_version
+        "#;
+        diesel::sql_query(raw_query)
+            .bind::<Array<Bytea>, _>(object_ids)
+            .bind::<Array<BigInt>, _>(object_versions)
+            .execute(conn)
+            .map_err(IndexerError::from)
+            .context("Failed to delete smart account keys from PostgresDB")
+            .tap_ok(|deleted| {
+                if *deleted > 0 {
+                    info!("Deleted {deleted} smart account keys");
+                }
+            })
+    }
+
+    pub(crate) fn persist_smart_account_keys_chunk(
+        &self,
+        keys: Vec<StoredSmartAccountKey>,
+    ) -> Result<(), IndexerError> {
+        let len = keys.len();
+        transactional_blocking_with_retry!(
+            &self.blocking_cp,
+            |conn| self.persist_smart_account_keys_in_existing_transaction(conn, &keys),
+            PG_DB_COMMIT_SLEEP_DURATION
+        )
+        .tap_ok(|_| {
+            info!("Persisted {len} smart account keys");
+        })
+        .tap_err(|e| {
+            tracing::error!("failed to persist smart account keys with error: {e}");
+        })
     }
 
     fn persist_objects_backward_history_chunk(
@@ -1785,6 +1967,9 @@ impl IndexerStore for PgIndexerStore {
         }
 
         let (indexed_mutations, indexed_deletions) = retain_latest_indexed_objects(object_changes);
+        let smart_account_keys = StoredSmartAccountKey::from_objects(
+            indexed_mutations.iter().map(|mutation| &mutation.object),
+        )?;
         let object_mutations = indexed_mutations
             .into_iter()
             .map(StoredObject::from)
@@ -1795,6 +1980,10 @@ impl IndexerStore for PgIndexerStore {
             .collect::<Vec<_>>();
 
         self.persist_object_mutation_chunk_in_existing_transaction(conn, object_mutations)?;
+        self.persist_smart_account_keys_in_existing_transaction(conn, &smart_account_keys)?;
+        // We have no type information for deleted objects here, so we pass all of them. For
+        // objects that are not key fields it is a no-op anyway.
+        self.delete_smart_account_keys_in_existing_transaction(conn, &object_deletions)?;
         self.persist_object_deletion_chunk_in_existing_transaction(conn, object_deletions)?;
 
         Ok(())
@@ -2199,12 +2388,20 @@ impl IndexerStore for PgIndexerStore {
         } = retain_latest_objects_from_checkpoint_batch(objects);
         let mutation_len = mutations.len();
         let deletion_len = deletions.len();
+        // A key field and its SmartAccount can be in different chunks, so we collect accounts from
+        // the whole batch first.
+        let smart_accounts = Arc::new(smart_accounts_among(
+            mutations.iter().map(LiveObject::object),
+        ));
 
         let mutation_chunks = chunk!(mutations, self.config.parallel_objects_chunk_size);
         let deletion_chunks = chunk!(deletions, self.config.parallel_objects_chunk_size);
-        let mutation_futures = mutation_chunks
-            .into_iter()
-            .map(|c| self.spawn_blocking_task(move |this| this.persist_live_objects(c)));
+        let mutation_futures = mutation_chunks.into_iter().map(|chunk| {
+            let smart_accounts = Arc::clone(&smart_accounts);
+            self.spawn_blocking_task(move |this| {
+                this.persist_live_objects_and_smart_account_keys(chunk, &smart_accounts)
+            })
+        });
         let deletion_futures = deletion_chunks
             .into_iter()
             .map(|c| self.spawn_blocking_task(move |this| this.persist_removed_objects(c)));

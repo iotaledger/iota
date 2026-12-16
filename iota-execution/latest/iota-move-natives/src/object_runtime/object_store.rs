@@ -21,6 +21,7 @@ use move_core_types::{
 use move_vm_types::{
     loaded_data::runtime_types::Type,
     values::{GlobalValue, StructRef, Value},
+    views::ValueView,
 };
 
 use crate::object_runtime::{fingerprint::ObjectFingerprint, get_all_uids};
@@ -86,6 +87,8 @@ struct Inner<'a> {
     // cached objects from the resolver. An object might be in this map but not in the store
     // if it's existence was queried, but the value was not used.
     cached_objects: BTreeMap<ObjectId, Option<Object>>,
+    // Total initial abstract size of child values loaded from storage.
+    loaded_child_value_size: u64,
     // whether or not this TX is gas metered
     is_metered: bool,
     // Protocol config used to enforce limits
@@ -317,6 +320,12 @@ impl Inner<'_> {
         // we copy the reference to the protocol config ahead of time for lifetime
         // reasons
         let protocol_config = self.protocol_config;
+        let size_limit = if self.is_metered {
+            protocol_config.object_runtime_max_loaded_child_value_size_as_option()
+        } else {
+            None
+        };
+        let previous_size = self.loaded_child_value_size;
         // retrieve the object from storage if it exists
         let obj = match self.get_or_fetch_object_from_store(parent, child)? {
             None => {
@@ -346,6 +355,23 @@ impl Inner<'_> {
                 );
             }
         };
+        let loaded_size = if let Some(limit) = size_limit {
+            let size = u64::from(v.abstract_memory_size(true));
+            let total = previous_size.saturating_add(size);
+            if total > limit {
+                return Err(PartialVMError::new(StatusCode::MEMORY_LIMIT_EXCEEDED)
+                    .with_message(format!(
+                        "Object runtime loaded child value size limit ({limit} abstract units) exceeded"
+                    ))
+                    .with_sub_status(
+                        VMMemoryLimitExceededSubStatusCode::OBJECT_RUNTIME_LOADED_VALUE_SIZE_LIMIT_EXCEEDED
+                            as u64,
+                    ));
+            }
+            total
+        } else {
+            previous_size
+        };
         // save a fingerprint
         let fingerprint =
             ObjectFingerprint::preexisting(protocol_config, &parent, child_struct_tag, &v)
@@ -370,6 +396,7 @@ impl Inner<'_> {
                 PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
                     .with_message(format!("Failed to find UIDs. ERROR: {e}"))
             })?;
+        self.loaded_child_value_size = loaded_size;
         let parents_root_version = self.root_version.get(&parent).copied();
         if let Some(v) = parents_root_version {
             debug_assert!(contained_uids.contains(&child));
@@ -433,6 +460,7 @@ impl<'a> ChildObjectStore<'a> {
                 root_version,
                 wrapped_object_containers,
                 cached_objects: BTreeMap::new(),
+                loaded_child_value_size: 0,
                 is_metered,
                 protocol_config,
                 metrics,

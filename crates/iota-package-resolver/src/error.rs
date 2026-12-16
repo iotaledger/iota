@@ -52,7 +52,7 @@ pub enum Error {
     #[error("Datatype not found: {0}::{1}::{2}")]
     DatatypeNotFound(Address, String, String),
 
-    #[error("More than {0} struct definitions required to resolve type")]
+    #[error("Type resolution exceeds node limit of {0}; got {1}")]
     TooManyTypeNodes(usize, usize),
 
     #[error("Expected at most {0} type parameters, got {1}")]

@@ -2564,6 +2564,8 @@ fn config_with_self_identifier_check() -> ProtocolConfig {
     config
 }
 
+/// The configuration before the flag. `validity_check` rejects `<SELF>` there
+/// too, since the SDK's own rule for an identifier does.
 fn config_without_self_identifier_check() -> ProtocolConfig {
     let config = ProtocolConfig::get_for_version(ProtocolVersion::new(39), Chain::Unknown);
     assert!(!config.disallow_self_identifier_in_transactions());
@@ -2598,9 +2600,9 @@ fn assert_self_identifier_rejected(result: UserInputResult) {
 fn command_validity_check_rejects_self_type_arg_name() {
     let command = move_call_command(vec![self_type()]);
     assert_self_identifier_rejected(command.validity_check(&config_with_self_identifier_check()));
-    command
-        .validity_check(&config_without_self_identifier_check())
-        .unwrap();
+    assert_self_identifier_rejected(
+        command.validity_check(&config_without_self_identifier_check()),
+    );
 }
 
 #[test]
@@ -2611,9 +2613,9 @@ fn command_validity_check_rejects_self_type_arg_module() {
         vec![],
     )]);
     assert_self_identifier_rejected(command.validity_check(&config_with_self_identifier_check()));
-    command
-        .validity_check(&config_without_self_identifier_check())
-        .unwrap();
+    assert_self_identifier_rejected(
+        command.validity_check(&config_without_self_identifier_check()),
+    );
 }
 
 #[test]
@@ -2625,9 +2627,9 @@ fn command_validity_check_rejects_nested_self_type_arg() {
     );
     let command = move_call_command(vec![TypeTag::Vector(Box::new(coin_of_self))]);
     assert_self_identifier_rejected(command.validity_check(&config_with_self_identifier_check()));
-    command
-        .validity_check(&config_without_self_identifier_check())
-        .unwrap();
+    assert_self_identifier_rejected(
+        command.validity_check(&config_without_self_identifier_check()),
+    );
 }
 
 #[test]
@@ -2675,9 +2677,9 @@ fn command_validity_check_rejects_self_module_and_function() {
         assert_self_identifier_rejected(
             command.validity_check(&config_with_self_identifier_check()),
         );
-        command
-            .validity_check(&config_without_self_identifier_check())
-            .unwrap();
+        assert_self_identifier_rejected(
+            command.validity_check(&config_without_self_identifier_check()),
+        );
     }
 }
 
@@ -2688,9 +2690,9 @@ fn make_move_vector_validity_check_rejects_self_type() {
         elements: vec![],
     });
     assert_self_identifier_rejected(command.validity_check(&config_with_self_identifier_check()));
-    command
-        .validity_check(&config_without_self_identifier_check())
-        .unwrap();
+    assert_self_identifier_rejected(
+        command.validity_check(&config_without_self_identifier_check()),
+    );
 }
 
 #[test]
@@ -2707,9 +2709,9 @@ fn move_authenticator_validity_check_rejects_self_type_arg() {
     assert_self_identifier_rejected(
         authenticator.validity_check(&config_with_self_identifier_check()),
     );
-    authenticator
-        .validity_check(&config_without_self_identifier_check())
-        .unwrap();
+    assert_self_identifier_rejected(
+        authenticator.validity_check(&config_without_self_identifier_check()),
+    );
 }
 
 fn signed_transaction_with_commands(commands: Vec<Command>) -> SenderSignedTransaction {

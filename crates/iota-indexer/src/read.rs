@@ -34,12 +34,13 @@ use iota_json_rpc_types::{
     TransactionFilter, TransactionFilterV2,
 };
 use iota_package_resolver::{
-    Package, PackageStore, PackageStoreWithLruCache, Resolver, error::Error as PackageResolverError,
+    Limits, Package, PackageStore, PackageStoreWithLruCache, Resolver,
+    error::Error as PackageResolverError,
 };
 use iota_sdk_move_types::iota_framework::vec_map::VecMap;
 use iota_sdk_types::{
-    Address, CheckpointDigest, ObjectId, StructTag, TransactionDigest, TransactionEvents, TypeTag,
-    Version,
+    Address, CheckpointDigest, Digest, ObjectId, StructTag, TransactionDigest, TransactionEvents,
+    TypeTag, Version,
 };
 use iota_transaction_builder::DataReader;
 use iota_types::{
@@ -94,7 +95,7 @@ use crate::{
     schema::{
         address_metrics, addresses, chain_identifier, checkpoints, display, epochs, events,
         objects, objects_version, optimistic_transactions, packages, pruner_cp_watermark,
-        transactions, tx_global_order,
+        smart_account_keys, transactions, tx_global_order,
     },
     store::{diesel_macro::*, package_resolver::IndexerStorePackageResolver},
     types::{IndexerResult, OwnerType},
@@ -151,6 +152,26 @@ fn escape_like(value: &str) -> String {
         .replace('%', r"\%")
 }
 
+/// The `tx_kind` condition that matches every system transaction, and the
+/// transactions of the `requested` kinds.
+///
+/// Every kind outside `IotaTransactionKind::NON_SYSTEM_KINDS` is a system
+/// kind, so the condition excludes the non-system kinds that were not
+/// requested.
+fn system_tx_kind_condition(requested: &[IotaTransactionKind]) -> String {
+    let excluded = IotaTransactionKind::NON_SYSTEM_KINDS
+        .iter()
+        .filter(|kind| !requested.contains(kind))
+        .map(|kind| *kind as u8)
+        .join(", ");
+
+    if excluded.is_empty() {
+        "1 = 1".to_string()
+    } else {
+        format!("tx_kind NOT IN ({excluded})")
+    }
+}
+
 /// A condition on the type of an object in the `objects` table.
 type ObjectTypeFilter = Box<dyn BoxableExpression<objects::table, Pg, SqlType = Nullable<Bool>>>;
 
@@ -181,7 +202,8 @@ impl IndexerReader {
     pub fn new(pool: ConnectionPool, watermark_cache: WatermarkCache) -> Self {
         let indexer_store_pkg_resolver = IndexerStorePackageResolver::new(pool.clone());
         let package_cache = PackageStoreWithLruCache::new(indexer_store_pkg_resolver);
-        let package_resolver = Arc::new(Resolver::new(package_cache));
+        let package_resolver =
+            Arc::new(Resolver::new_with_limits(package_cache, Limits::default()));
         let obj_type_cache = Arc::new(Mutex::new(SizedCache::with_size(10000)));
         Self {
             pool,
@@ -1710,7 +1732,7 @@ impl IndexerReader {
                 // The `SystemTransaction` variant can be used to filter for all types of system
                 // transactions.
                 if kind == IotaTransactionKind::SystemTransaction {
-                    ("tx_kinds".into(), "tx_kind != 1".to_string())
+                    ("tx_kinds".into(), system_tx_kind_condition(&[]))
                 } else {
                     ("tx_kinds".into(), format!("tx_kind = {}", kind as u8))
                 }
@@ -1723,52 +1745,14 @@ impl IndexerReader {
                     ));
                 }
 
-                let mut has_system_transaction = false;
-                let mut has_programmable_transaction = false;
-                let mut other_kinds = HashSet::new();
-
-                for kind in kind_vec.iter() {
-                    match kind {
-                        IotaTransactionKind::SystemTransaction => has_system_transaction = true,
-                        IotaTransactionKind::ProgrammableTransaction => {
-                            has_programmable_transaction = true
-                        }
-                        other => {
-                            other_kinds.insert(*other as u8);
-                        }
-                    }
-                }
-
-                let query = if has_system_transaction {
-                    // Case: If `SystemTransaction` is present but `ProgrammableTransaction` is not,
-                    // we need to filter out `ProgrammableTransaction`.
-                    if !has_programmable_transaction {
-                        "tx_kind != 1".to_string()
-                    } else {
-                        // No filter applied if both exist
-                        "1 = 1".to_string()
-                    }
+                let query = if kind_vec.contains(&IotaTransactionKind::SystemTransaction) {
+                    // `SystemTransaction` stands for every system kind.
+                    system_tx_kind_condition(&kind_vec)
                 } else {
-                    // Case: `ProgrammableTransaction` is present
-                    if has_programmable_transaction {
-                        other_kinds.insert(IotaTransactionKind::ProgrammableTransaction as u8);
-                    }
-
-                    if other_kinds.is_empty() {
-                        // If there's nothing to filter on, return an empty query
-                        "1 = 1".to_string()
-                    } else {
-                        let mut query = String::from("tx_kind IN (");
-                        query.push_str(
-                            &other_kinds
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                        );
-                        query.push(')');
-                        query
-                    }
+                    format!(
+                        "tx_kind IN ({})",
+                        kind_vec.iter().map(|kind| *kind as u8).unique().join(", ")
+                    )
                 };
 
                 ("tx_kinds".into(), query)
@@ -2330,6 +2314,46 @@ impl IndexerReader {
             this.get_dynamic_fields_raw(parent_object_id, cursor, limit)
         })
         .await
+    }
+
+    pub async fn get_smart_accounts_in_blocking_task(
+        &self,
+        key_id: Digest,
+        cursor: Option<ObjectId>,
+        limit: usize,
+    ) -> Result<Vec<ObjectId>, IndexerError> {
+        self.spawn_blocking(move |this| this.get_smart_accounts(key_id, cursor, limit))
+            .await
+    }
+
+    fn get_smart_accounts(
+        &self,
+        key_id: Digest,
+        cursor: Option<ObjectId>,
+        limit: usize,
+    ) -> Result<Vec<ObjectId>, IndexerError> {
+        let account_ids: Vec<Vec<u8>> = read_only_blocking!(&self.pool, |conn| {
+            let mut query = smart_account_keys::table
+                .filter(smart_account_keys::key_id.eq(key_id.into_bytes().to_vec()))
+                .select(smart_account_keys::account_id)
+                .order(smart_account_keys::account_id.asc())
+                .limit(limit as i64)
+                .into_boxed();
+            if let Some(cursor) = cursor {
+                query = query.filter(smart_account_keys::account_id.gt(cursor.as_bytes().to_vec()));
+            }
+            query.load::<Vec<u8>>(conn)
+        })?;
+        account_ids
+            .into_iter()
+            .map(|id| {
+                ObjectId::from_bytes(&id).map_err(|e| {
+                    IndexerError::PersistentStorageDataCorruption(format!(
+                        "failed to convert {id:?} to account_id for smart_account_keys with key_id {key_id}: {e}"
+                    ))
+                })
+            })
+            .collect()
     }
 
     fn get_dynamic_fields_raw(
@@ -3780,9 +3804,9 @@ pub(crate) enum TransactionFilterKind {
 mod tests {
     use std::num::NonZeroUsize;
 
-    use iota_json_rpc_types::Checkpoint;
+    use iota_json_rpc_types::{Checkpoint, IotaTransactionKind};
 
-    use super::{IndexerReader, escape_like};
+    use super::{IndexerReader, escape_like, system_tx_kind_condition};
 
     #[test]
     fn escape_like_escapes_wildcards() {
@@ -3790,6 +3814,29 @@ mod tests {
         assert_eq!(escape_like("100%"), r"100\%");
         assert_eq!(escape_like(r"back\slash"), r"back\\slash");
         assert_eq!(escape_like("plain"), "plain");
+    }
+
+    #[test]
+    fn system_tx_kind_condition_excludes_the_non_system_kinds_not_requested() {
+        use IotaTransactionKind::*;
+
+        assert_eq!(system_tx_kind_condition(&[]), "tx_kind NOT IN (1, 8)");
+        assert_eq!(
+            system_tx_kind_condition(&[SystemTransaction, Genesis]),
+            "tx_kind NOT IN (1, 8)"
+        );
+        assert_eq!(
+            system_tx_kind_condition(&[SystemTransaction, ProgrammableTransaction]),
+            "tx_kind NOT IN (8)"
+        );
+        assert_eq!(
+            system_tx_kind_condition(&[SystemTransaction, ClaimAccount]),
+            "tx_kind NOT IN (1)"
+        );
+        assert_eq!(
+            system_tx_kind_condition(&[SystemTransaction, ProgrammableTransaction, ClaimAccount]),
+            "1 = 1"
+        );
     }
 
     fn dummy_checkpoint(sequence_number: u64) -> Checkpoint {
