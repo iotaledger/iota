@@ -1014,6 +1014,12 @@ mod checked {
     /// call to its `#[authenticator]` function.
     ///
     /// Returns an error on the first failure; an empty value on success.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `transaction_kind` is not a programmable transaction, or if
+    /// the module or function name in `authenticator_function_ref` is not a
+    /// valid Move identifier.
     #[instrument(name = "tx_validate", level = "debug", skip_all)]
     pub fn authenticate_transaction_inner(
         temporary_store: &mut TemporaryStore<'_>,
@@ -1277,6 +1283,11 @@ mod checked {
     /// `MoveAuthenticator::object_to_authenticate` is added as the first
     /// argument to the created PTB, followed by all arguments in
     /// `MoveAuthenticator::call_args`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the module or function name in `authenticator_function_ref`
+    /// is not a valid Move identifier.
     fn setup_authenticator_move_call(
         authenticator: MoveAuthenticator,
         authenticator_function_ref: AuthenticatorFunctionRefV1,
@@ -1312,6 +1323,11 @@ mod checked {
     /// `MoveAuthenticator::type_args`. As in `setup_authenticator_move_call`,
     /// `MoveAuthenticator::object_to_authenticate` is the first argument,
     /// followed by all arguments in `MoveAuthenticator::call_args`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the module or function name in `authenticator_function_ref`
+    /// is not a valid Move identifier.
     fn setup_builtin_authenticator_call(
         temporary_store: &TemporaryStore<'_>,
         authenticator: MoveAuthenticator,
