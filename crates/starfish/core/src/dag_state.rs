@@ -1246,8 +1246,10 @@ impl DagState {
     /// Like `resolve_block_refs` for each of `tx_refs`, but also finds the
     /// headers in the store at or below the evicted transaction round of the
     /// author, where the in-memory lookup can miss them, such as after a
-    /// restart. The store is read with one scan per author and one batched
-    /// header read. A store error is logged and finds nothing there.
+    /// restart. Per-author scans merge requested rounds across gaps of at most
+    /// one unrequested round. Only refs from requested rounds are included in
+    /// the single batched header read. On a store error, only in-memory
+    /// matches are returned.
     pub(crate) fn resolve_block_refs_with_store(
         &self,
         tx_refs: &[TransactionRef],
@@ -1277,23 +1279,33 @@ impl DagState {
             .dag_state_store_read_count
             .with_label_values(&["resolve_block_refs_with_store"])
             .inc();
-        let headers = rounds_by_author
-            .iter()
-            .filter_map(|(&author, rounds)| {
-                let scanned_rounds = *rounds.first()?..=*rounds.last()?;
-                Some(
-                    self.store
-                        .scan_block_references_by_author_in_rounds(author, scanned_rounds)
-                        .map(|block_refs| {
-                            block_refs
-                                .into_iter()
-                                .filter(|block_ref| rounds.contains(&block_ref.round))
-                                .collect::<Vec<_>>()
-                        }),
-                )
-            })
-            .collect::<ConsensusResult<Vec<_>>>()
-            .and_then(|block_refs| self.store.read_verified_block_headers(&block_refs.concat()));
+        // Allow one extra round of digest reads to save a RocksDB iterator and seek.
+        const MAX_SCAN_GAP: Round = 1;
+        let block_refs = rounds_by_author.into_iter().try_fold(
+            Vec::new(),
+            |mut block_refs, (author, rounds)| {
+                let mut unscanned = rounds.iter().copied().peekable();
+                while let Some(first) = unscanned.next() {
+                    let mut last = first;
+                    while let Some(next) =
+                        unscanned.next_if(|&next| next <= last.saturating_add(MAX_SCAN_GAP + 1))
+                    {
+                        last = next;
+                    }
+                    let scanned = self
+                        .store
+                        .scan_block_references_by_author_in_rounds(author, first..=last)?;
+                    block_refs.extend(
+                        scanned
+                            .into_iter()
+                            .filter(|block_ref| rounds.contains(&block_ref.round)),
+                    );
+                }
+                Ok(block_refs)
+            },
+        );
+        let headers =
+            block_refs.and_then(|block_refs| self.store.read_verified_block_headers(&block_refs));
         let headers = match headers {
             Ok(headers) => headers,
             Err(e) => {
@@ -4327,7 +4339,7 @@ mod test {
     /// solid yet are still found from their payload refs.
     #[tokio::test]
     async fn test_recovery_resolves_headers_of_committed_blocks_not_solid_yet() {
-        const NUM_ROUNDS: Round = 30;
+        const NUM_ROUNDS: Round = 35;
         let (mut context, _) = Context::new_for_test(4);
         context.parameters.dag_state_cached_rounds = 10;
         context.protocol_config.set_gc_depth_for_testing(2);
@@ -4346,7 +4358,7 @@ mod test {
         for transactions in dag_builder.transactions(1..=NUM_ROUNDS) {
             dag_state.add_transactions(transactions, DataSource::Test);
         }
-        let subdags_and_commits = dag_builder.get_sub_dag_and_commits(1..=24);
+        let subdags_and_commits = dag_builder.get_sub_dag_and_commits(1..=27);
         for (_, commit) in &subdags_and_commits {
             dag_state.add_commit(commit.clone());
         }
@@ -4354,7 +4366,8 @@ mod test {
         dag_state.update_last_solid_subdag_base(subdags_and_commits[18].0.base.clone());
         dag_state.flush();
 
-        // Rounds 18 and 20 but not 19, and a payload no header carries.
+        // Rounds 18 and 20 but not 19, round 23 after a wider gap, and a
+        // payload no header carries.
         let unknown_tx_ref = TransactionRef {
             round: 20,
             author: AuthorityIndex::new_for_test(0),
@@ -4364,6 +4377,7 @@ mod test {
             .block_headers(18..=18)
             .iter()
             .chain(&dag_builder.block_headers(20..=20))
+            .chain(&dag_builder.block_headers(23..=23))
             .map(|header| header.transaction_ref())
             .chain([unknown_tx_ref])
             .collect::<Vec<_>>();
@@ -4378,7 +4392,7 @@ mod test {
                 .all(|block_refs| block_refs.len() == 1)
         );
         live_block_refs.push(Vec::new());
-        let mut found = vec![true; 8];
+        let mut found = vec![true; 12];
         found.push(false);
         assert_eq!(
             dag_state.resolve_block_refs_with_store(&tx_refs),
