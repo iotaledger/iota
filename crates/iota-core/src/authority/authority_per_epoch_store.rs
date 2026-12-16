@@ -3897,7 +3897,8 @@ impl AuthorityPerEpochStore {
     }
 
     /// The final drop this validator recorded for `digest` at a commit, if
-    /// any. Validator-local: admission uses it to reject a dependent early.
+    /// any. Validator-local: admission uses it to refuse a copy of the
+    /// transaction and to reject a dependent early.
     pub(crate) fn recorded_dropped_transaction(
         &self,
         digest: &TransactionDigest,

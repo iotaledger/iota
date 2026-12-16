@@ -503,6 +503,28 @@ impl ValidatorService {
             return (build_executed(effects), Weight::one());
         }
 
+        // A copy of a transaction that this validator recorded as dropped can
+        // never be kept. If admitted, it would lock its owned objects, and the
+        // only effect of those locks would be that this validator refuses
+        // later transactions that use the same objects. So the copy is refused
+        // before it takes any lock.
+        //
+        // A denial is the exception: the deny rules and the coin deny list can
+        // change within the epoch, so a copy of a denied transaction may pass
+        // later.
+        //
+        // This comes before the overload checks: while this validator refuses
+        // submissions for overload, a copy still gets its recorded error, which
+        // is final, instead of an overload error, which the client would retry.
+        if let Some(error) = epoch_store
+            .recorded_dropped_transaction(&tx_digest)
+            .filter(|error| !is_denial(error))
+        {
+            let weight = normalize(&error);
+
+            return (TxStatusUpdate::Rejected { error }, weight);
+        }
+
         // A validator whose execution is overloaded sheds a share of the dry
         // runs, which use the same cores. Before the slot, so nothing is spent
         // on a submission it refuses.
