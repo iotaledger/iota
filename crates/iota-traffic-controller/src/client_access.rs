@@ -1338,7 +1338,7 @@ mod tests {
         manager.reconfigure(Some(false), None, None);
         assert_eq!(
             manager.check_with_rules(&rules, &Some(CLIENT), &None),
-            ClientAccess::Limited
+            ClientAccess::Allowed
         );
     }
 

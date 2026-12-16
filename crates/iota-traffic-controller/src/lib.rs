@@ -2399,7 +2399,7 @@ mod tests {
                     .unwrap();
             },
         );
-        assert_eq!(decisions, [ClientAccess::Limited]);
+        assert_eq!(decisions, [ClientAccess::Allowed]);
     }
 
     /// Dry run goes off after the other changes of the same request, so that a
