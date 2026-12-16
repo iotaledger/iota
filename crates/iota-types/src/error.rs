@@ -1140,7 +1140,9 @@ pub fn categorize(error: &IotaError) -> ErrorCategory {
         | IotaError::InvalidAuthenticator
         | IotaError::InvalidMoveAuthenticatorDigest
         | IotaError::MoveAuthenticatorExecutionFailure { .. }
-        | IotaError::TransactionExpired => ErrorCategory::InvalidTransaction,
+        | IotaError::TransactionExpired
+        | IotaError::TxAlreadyFinalizedWithDifferentUserSigs
+        | IotaError::TxAlreadySignedWithDifferentUserSigs => ErrorCategory::InvalidTransaction,
 
         IotaError::ObjectLockConflict { .. } => ErrorCategory::LockConflict,
 

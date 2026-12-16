@@ -1952,7 +1952,7 @@ impl AuthorityState {
             }
             // It happens frequently that while we are checking the validity of the transaction, it
             // has just been executed.
-            // In that case, we could still return Ok to avoid showing confusing errors.
+            // In that case, return the stored status to avoid showing confusing errors.
             Err(err) => {
                 self.handle_transaction_failure(&tx_digest, &user_signatures, err, epoch_store)
             }
@@ -1961,8 +1961,8 @@ impl AuthorityState {
 
     /// Answers a request to sign the transaction `tx_digest`, sent with
     /// `user_signatures`, whose signing failed with `err`. If this validator
-    /// has signed or executed the transaction in the meantime, it returns that
-    /// status, otherwise `err`.
+    /// has executed the transaction, or signed a copy with the same user
+    /// signatures, in the meantime, it returns that status, otherwise `err`.
     fn handle_transaction_failure(
         &self,
         tx_digest: &TransactionDigest,
@@ -1970,10 +1970,14 @@ impl AuthorityState {
         err: IotaError,
         epoch_store: &Arc<AuthorityPerEpochStore>,
     ) -> IotaResult<HandleTransactionResponse> {
-        let (stored, status) = self
-            .get_transaction_status(tx_digest, epoch_store)?
-            .ok_or(err)?;
-        check_signed_copy(&stored, user_signatures, &status)?;
+        let Some((stored, status)) = self.get_transaction_status(tx_digest, epoch_store)? else {
+            return Err(err);
+        };
+        // `err` is about this copy, so it stays retryable when it is, and
+        // says more than that another copy was signed.
+        if check_signed_copy(&stored, user_signatures, &status).is_err() {
+            return Err(err);
+        }
         Ok(HandleTransactionResponse { status })
     }
 
@@ -8190,14 +8194,13 @@ impl From<MoveAccountCheckError> for IotaError {
 
 /// Fails if `status` holds this validator's signature over a stored copy of a
 /// transaction whose user signatures differ from `user_signatures`.
-///
-/// The validator signs one copy per transaction digest, and its signature
-/// covers the user signatures, so it does not verify over another copy.
 fn check_signed_copy(
     stored: &SenderSignedTransaction,
     user_signatures: &[UserSignature],
     status: &TransactionStatus,
 ) -> IotaResult {
+    // The validator signs one copy per transaction digest, and its signature
+    // covers the user signatures, so it does not verify over another copy.
     if matches!(status, TransactionStatus::Signed(_)) && stored.signatures() != user_signatures {
         return Err(IotaError::TxAlreadySignedWithDifferentUserSigs);
     }

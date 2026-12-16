@@ -61,7 +61,9 @@ use iota_types::{
     iota_system_state::IotaSystemStateTrait,
     messages_checkpoint::CheckpointContentsExt,
     messages_consensus::{AuthorityCapabilitiesV1, ConsensusTransaction, ConsensusTransactionKind},
-    messages_grpc::{LayoutGenerationOption, ObjectInfoRequest, TransactionInfoRequest},
+    messages_grpc::{
+        LayoutGenerationOption, ObjectInfoRequest, TransactionInfoRequest, TransactionStatus,
+    },
     object::{GAS_VALUE_FOR_TESTING, MoveStructExt, OBJECT_START_VERSION, Object, PastObjectRead},
     programmable_transaction_builder::ProgrammableTransactionBuilder,
     randomness_state::get_randomness_state_obj_initial_shared_version,
@@ -3799,10 +3801,29 @@ async fn test_handle_transaction_impl_returns_the_stored_signature_for_another_c
         err,
         &epoch_store,
     );
+    assert!(matches!(result, Err(IotaError::ValidatorHaltedAtEpochEnd)));
+
+    // A copy sent after the first copy was stored.
+    let result = authority_state
+        .handle_transaction(&epoch_store, long_copy.clone())
+        .await;
     assert!(matches!(
         result,
         Err(IotaError::TxAlreadySignedWithDifferentUserSigs)
     ));
+
+    // A copy sent after the first copy was executed.
+    let certificate = certify_transaction(&authority_state, short_copy.into_inner())
+        .await
+        .unwrap();
+    execute_certificate_with_execution_error(&authority_state, None, certificate, false, false)
+        .await
+        .unwrap();
+    let response = authority_state
+        .handle_transaction(&epoch_store, long_copy)
+        .await
+        .unwrap();
+    assert!(matches!(response.status, TransactionStatus::Executed(..)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
