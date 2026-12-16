@@ -1440,9 +1440,10 @@ mod tests {
             let checked_client = controller.check(&Some(CLIENT), &None);
             if dry_run {
                 let checked_client = checked_client.expect("dry run serves a denied client");
-                assert!(!checked_client.allowed);
+                assert!(checked_client.allowed);
                 tally_breaching(&checked_client, PolicyKind::Spam);
-                assert_eq!(controller.metrics.tallies.get(), 1);
+                assert_eq!(controller.metrics.tallies.get(), 0);
+                assert_eq!(controller.metrics.connection_ip_blocklist_len.get(), 0);
             } else {
                 assert_eq!(checked_client.unwrap_err(), ClientRefused);
             }
