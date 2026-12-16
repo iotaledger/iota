@@ -2320,6 +2320,44 @@ mod tests {
         );
     }
 
+    /// The template with `policy_config` as its `policy-config`, as the YAML
+    /// of a node config file.
+    fn node_config_yaml_with_policy_config(policy_config: &str) -> String {
+        let mut config: serde_yaml::Mapping = serde_yaml::from_str(TEMPLATE).unwrap();
+        config.insert(
+            "policy-config".into(),
+            serde_yaml::from_str(policy_config).unwrap(),
+        );
+        serde_yaml::to_string(&config).unwrap()
+    }
+
+    /// serde_yaml appends the position to the message of the error, so the
+    /// YAML block of the message must be followed by a sentence: otherwise the
+    /// position ends up on the last line of the block.
+    #[test]
+    fn a_node_config_file_with_an_allow_list_fails_to_load_and_ends_the_error_with_a_sentence() {
+        let yaml = node_config_yaml_with_policy_config("allow-list:\n  - 10.0.0.1\n");
+        let error = serde_yaml::from_str::<NodeConfig>(&yaml)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        let expected = "policy-config: `allow-list` is no longer supported. To serve only the \
+                        listed clients, use `access-rules` instead:\n\n  access-rules:\n    \
+                        rules:\n      - action: allow\n        network: <IP address or CIDR \
+                        network>\n    default: deny\n\nRemove `allow-list` from the config at \
+                        line ";
+        assert!(error.starts_with(expected), "{error}");
+        let position = error.strip_prefix(expected).unwrap();
+        assert!(
+            position
+                .split_once(" column ")
+                .is_some_and(|(line, column)| {
+                    line.parse::<usize>().is_ok() && column.parse::<usize>().is_ok()
+                }),
+            "{error}"
+        );
+    }
+
     #[test]
     fn a_policy_config_survives_a_round_trip_in_all_three_states() {
         let mut config = template_config();

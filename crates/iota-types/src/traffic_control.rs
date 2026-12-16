@@ -284,10 +284,12 @@ impl AccessRules {
     }
 }
 
-/// The error a config that sets `allow-list` fails to load with.
+/// The error a config that sets `allow-list` fails to load with. A sentence
+/// follows the YAML block, as a parser appends the position of the error.
 const ALLOW_LIST_REMOVED: &str = "`allow-list` is no longer supported. To serve only the \
     listed clients, use `access-rules` instead:\n\n  access-rules:\n    rules:\n      \
-    - action: allow\n        network: <IP address or CIDR network>\n    default: deny";
+    - action: allow\n        network: <IP address or CIDR network>\n    default: deny\n\n\
+    Remove `allow-list` from the config";
 
 /// Accepts `allow-list` only when it is `null`, which older versions wrote
 /// for a config without an allowlist.
