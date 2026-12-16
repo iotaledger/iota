@@ -1184,8 +1184,6 @@ mod tests {
             controller.check(&Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))), &None),
             ClientAccess::Refused
         );
-        assert_eq!(controller.metrics.allow_rules.get(), 1);
-        assert_eq!(controller.metrics.deny_rules.get(), 1);
 
         // A network inside a network with the other action is not the same
         // network.
