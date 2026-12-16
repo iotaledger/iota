@@ -23,9 +23,6 @@ pub struct TrafficControllerMetrics {
     pub deny_rule_requests: IntCounter,
     pub blocklist_requests: IntCounter,
     pub default_deny_requests: IntCounter,
-    pub allow_rules: IntGauge,
-    pub deny_rules: IntGauge,
-    pub default_deny: IntGauge,
     pub tally_handled: IntCounter,
     pub error_tally_handled: IntCounter,
     pub tally_error_types: IntCounterVec,
@@ -121,24 +118,6 @@ impl TrafficControllerMetrics {
             default_deny_requests: register_int_counter_with_registry!(
                 "traffic_control_default_deny_requests",
                 "Number of requests that the default action deny refused",
-                registry
-            )
-            .unwrap(),
-            allow_rules: register_int_gauge_with_registry!(
-                "traffic_control_allow_rules",
-                "Number of allow rules in force",
-                registry
-            )
-            .unwrap(),
-            deny_rules: register_int_gauge_with_registry!(
-                "traffic_control_deny_rules",
-                "Number of deny rules in force",
-                registry
-            )
-            .unwrap(),
-            default_deny: register_int_gauge_with_registry!(
-                "traffic_control_default_deny",
-                "If 1, the default action is deny; if 0, it is limit",
                 registry
             )
             .unwrap(),

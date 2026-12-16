@@ -339,7 +339,7 @@ enum Refusal {
 pub(crate) struct ClientAccessManager {
     rules: ArcSwap<RuleSet>,
     /// Held while the rules change, so that two changes do not overwrite each
-    /// other and the rule gauges show the last change.
+    /// other.
     rules_update: Mutex<()>,
     blocklist: Blocklist,
     metrics: Arc<TrafficControllerMetrics>,
@@ -387,7 +387,6 @@ impl ClientAccessManager {
             fatal!("{error}");
         }
         warn_about_rules(&rules, policy_config);
-        set_rule_metrics(&rules, &metrics);
         Self {
             rules: ArcSwap::from_pointee(rules),
             rules_update: Mutex::new(()),
@@ -490,7 +489,6 @@ impl ClientAccessManager {
         let _update = self.rules_update.lock();
         let mut rules = RuleSet::clone(&self.rules.load());
         let outcome = update(&mut rules);
-        set_rule_metrics(&rules, &self.metrics);
         self.rules.store(Arc::new(rules));
         outcome
     }
@@ -623,18 +621,6 @@ fn warn_about_rules(rules: &RuleSet, policy_config: &PolicyConfig) {
              header, since the node resolves no client for it and no allow rule can match it"
         );
     }
-}
-
-fn set_rule_metrics(rules: &RuleSet, metrics: &TrafficControllerMetrics) {
-    metrics
-        .allow_rules
-        .set(rules.count(AccessRuleAction::Allow) as i64);
-    metrics
-        .deny_rules
-        .set(rules.count(AccessRuleAction::Deny) as i64);
-    metrics
-        .default_deny
-        .set((rules.default == DefaultAction::Deny) as i64);
 }
 
 /// Rejects a blocklist TTL above [`MAX_BLOCKLIST_TTL_SEC`].
@@ -1155,12 +1141,10 @@ mod tests {
     #[tokio::test]
     async fn a_rule_changed_at_runtime_applies_to_the_next_check() {
         let manager = manager(base_policy_config(false, 120));
-        assert_eq!(manager.metrics.default_deny.get(), 0);
         let rule = parse_access_rule("10.0.0.0/24").unwrap();
         assert!(manager.add_rule(AccessRuleAction::Deny, rule).unwrap());
         assert!(!manager.add_rule(AccessRuleAction::Deny, rule).unwrap());
         assert_eq!(manager.check(&Some(CLIENT), &None), ClientAccess::Refused);
-        assert_eq!(manager.metrics.deny_rules.get(), 1);
 
         assert!(
             manager
@@ -1171,11 +1155,9 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(manager.check(&Some(CLIENT), &None), ClientAccess::Allowed);
-        assert_eq!(manager.metrics.allow_rules.get(), 1);
 
         assert!(manager.remove_rule(AccessRuleAction::Deny, rule));
         assert!(!manager.remove_rule(AccessRuleAction::Deny, rule));
-        assert_eq!(manager.metrics.deny_rules.get(), 0);
         assert_eq!(manager.check(&ip("10.0.0.2"), &None), ClientAccess::Limited);
     }
 
@@ -1191,7 +1173,7 @@ mod tests {
     }
 
     /// The rules after one add, with the result of the add, and the effects
-    /// that every add must keep: a valid order, and the rule gauges.
+    /// that every add must keep: a valid order.
     fn rules_after_add(
         start: &[(AccessRuleAction, &str)],
         action: AccessRuleAction,
@@ -1201,17 +1183,6 @@ mod tests {
         let result = manager.add_rule(action, parse_access_rule(network).unwrap());
         assert_eq!(manager.rules.load().check_order(), Ok(()), "{network}");
         let held = held_rules(&manager);
-        for (action, gauge) in [
-            (AccessRuleAction::Allow, &manager.metrics.allow_rules),
-            (AccessRuleAction::Deny, &manager.metrics.deny_rules),
-        ] {
-            let prefix = format!("{action} ");
-            assert_eq!(
-                gauge.get(),
-                held.iter().filter(|rule| rule.starts_with(&prefix)).count() as i64,
-                "{action} gauge, rules {held:?}"
-            );
-        }
         (result, held)
     }
 
@@ -1351,8 +1322,6 @@ mod tests {
             held_rules(&manager),
             ["deny 10.1.2.0/24", "deny 10.0.0.0/8"]
         );
-        assert_eq!(manager.metrics.allow_rules.get(), 0);
-        assert_eq!(manager.metrics.deny_rules.get(), 2);
         assert_eq!(manager.rules.load().check_order(), Ok(()));
     }
 
@@ -1390,7 +1359,6 @@ mod tests {
                 );
             }
         }
-        assert_eq!(manager.metrics.allow_rules.get(), total as i64);
     }
 
     #[test]
@@ -2197,14 +2165,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// The rule gauges are not request counters, so the table above does not
-    /// read them.
-    #[tokio::test]
-    async fn the_gauges_show_the_allow_rules_and_the_default_action_deny() {
-        let manager = manager(with_rules(&["10.0.0.1"], &[], DefaultAction::Deny));
-        assert_eq!(manager.metrics.allow_rules.get(), 1);
-        assert_eq!(manager.metrics.default_deny.get(), 1);
     }
 }
