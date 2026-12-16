@@ -249,8 +249,8 @@ pub enum DefaultAction {
 /// as an IPv4-mapped IPv6 address. IPv4 rules match such a client, and IPv6
 /// rules do not. The one exception is an IPv4-mapped rule of `/96` or longer,
 /// which the node reads as the IPv4 rule. Under dry run the node serves the
-/// clients that a deny rule, the blocklist or the default `deny` refuse, and
-/// counts them.
+/// clients that a deny rule, the blocklist or the default `deny` refuse,
+/// counts them, and charges nothing for them.
 ///
 /// The node does not start with a list that holds the same network twice, or
 /// that holds a rule after a rule that matches all of its addresses, because

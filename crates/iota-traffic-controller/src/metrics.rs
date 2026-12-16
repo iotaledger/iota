@@ -80,20 +80,20 @@ impl TrafficControllerMetrics {
             .unwrap(),
             num_dry_run_blocked_requests: register_int_counter_with_registry!(
                 "traffic_control_num_dry_run_blocked_requests",
-                "Number of requests from blocklisted clients that dry run mode served",
+                "Number of requests from blocklisted clients that dry run mode served and did not charge",
                 registry
             )
             .unwrap(),
             num_dry_run_deny_rule_requests: register_int_counter_with_registry!(
                 "traffic_control_num_dry_run_deny_rule_requests",
-                "Number of requests that a deny rule matched and dry run mode served",
+                "Number of requests that a deny rule matched and dry run mode served and did not charge",
                 registry
             )
             .unwrap(),
             num_dry_run_default_deny_requests: register_int_counter_with_registry!(
                 "traffic_control_num_dry_run_default_deny_requests",
                 "Number of requests that the default action deny would refuse and dry run \
-                    mode served",
+                    mode served and did not charge",
                 registry
             )
             .unwrap(),

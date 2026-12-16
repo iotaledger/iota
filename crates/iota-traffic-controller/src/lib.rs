@@ -47,8 +47,9 @@ struct Policies {
 /// What [`TrafficController::check`] decided for a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClientAccess {
-    /// An allow rule decides for the client: serve the request, and do not
-    /// tally it, so that no policy counts or blocks the client.
+    /// Serve the request, and charge nothing for it: do not tally it, so that
+    /// no policy counts or blocks the client. An allow rule decides for the
+    /// client, or dry run serves a request that the node would refuse.
     Allowed,
     /// Serve the request, and tally it.
     Limited,
@@ -242,7 +243,8 @@ impl TrafficController {
     /// client access manager refuse each client that breaches one, before
     /// returning. An IPv6 client is charged for the first `ipv6-prefix-len`
     /// bits of its address. Do not tally a request that [`Self::check`]
-    /// decided as [`ClientAccess::Allowed`].
+    /// decided as [`ClientAccess::Allowed`], whether an allow rule or dry run
+    /// decided it.
     pub fn tally(&self, mut tally: TrafficTally) {
         let policies = &self.policies;
         let ipv6_prefix_len = self.policy_config.ipv6_prefix_len;
@@ -635,6 +637,94 @@ mod tests {
             line.ends_with("client_blocked client=10.0.0.1 reason=spam ttl_secs=120"),
             "{line}"
         );
+    }
+
+    /// Handles one request as each transport does: tallies it unless the check
+    /// decided `Allowed`.
+    fn serve(controller: &TrafficController) -> ClientAccess {
+        let access = controller.check(&Some(CLIENT), &None);
+        if access != ClientAccess::Allowed && access.is_served() {
+            controller.tally(breach(PolicyKind::Spam));
+        }
+        access
+    }
+
+    /// Under dry run the node serves a request that it would refuse, counts it
+    /// in the dry-run counter of its refusal step, and charges nothing for it:
+    /// no tally, so no block, no block line when dry run goes off.
+    #[tokio::test]
+    async fn dry_run_charges_nothing_for_a_request_that_it_would_refuse() {
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            DenyRule,
+            DefaultDeny,
+            Blocklist,
+        }
+        const REQUESTS: u64 = 5;
+        for step in [Step::DenyRule, Step::DefaultDeny, Step::Blocklist] {
+            let mut config = policy_config(true, PolicyKind::Spam);
+            match step {
+                Step::DenyRule => {
+                    config.access_rules.rules = vec![AccessRule {
+                        action: AccessRuleAction::Deny,
+                        network: CLIENT.to_string(),
+                    }]
+                }
+                Step::DefaultDeny => config.access_rules.default = DefaultAction::Deny,
+                Step::Blocklist => {}
+            }
+            let controller = TrafficController::init_for_test(config);
+            let tallies_before = match step {
+                Step::Blocklist => {
+                    controller.tally(breach(PolicyKind::Spam));
+                    1
+                }
+                _ => 0,
+            };
+            for _ in 0..REQUESTS {
+                assert!(serve(&controller).is_served(), "{step:?}");
+            }
+            let metrics = &controller.metrics;
+            let dry_run_counts = [
+                metrics.num_dry_run_deny_rule_requests.get(),
+                metrics.num_dry_run_default_deny_requests.get(),
+                metrics.num_dry_run_blocked_requests.get(),
+            ];
+            assert_eq!(
+                dry_run_counts,
+                match step {
+                    Step::DenyRule => [REQUESTS, 0, 0],
+                    Step::DefaultDeny => [0, REQUESTS, 0],
+                    Step::Blocklist => [0, 0, REQUESTS],
+                },
+                "{step:?}"
+            );
+            assert_eq!(metrics.tallies.get(), tallies_before, "{step:?}");
+            assert_eq!(
+                metrics.connection_ip_blocklist_len.get(),
+                tallies_before as i64,
+                "{step:?}"
+            );
+
+            let mut turn_dry_run_off = controller.get_current_state();
+            turn_dry_run_off.dry_run = Some(false);
+            let log = capture_plain(|| {
+                controller
+                    .admin_reconfigure(turn_dry_run_off)
+                    .expect("the request changes only the dry-run flag");
+            });
+            assert_eq!(
+                log.block_lines().len(),
+                tallies_before as usize,
+                "{step:?} {:?}",
+                log.block_lines()
+            );
+            assert_eq!(
+                controller.check(&Some(CLIENT), &None),
+                ClientAccess::Refused,
+                "{step:?}"
+            );
+        }
     }
 
     #[tokio::test]
