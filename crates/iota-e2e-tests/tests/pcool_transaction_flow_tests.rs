@@ -56,7 +56,8 @@ async fn build_pcool_cluster(use_execution_scheduler: bool) -> TestCluster {
     // default is ever flipped to ExecutionScheduler. Read at runtime by every
     // node in this one process, so this selects the scheduler
     // cluster-wide; nextest/simtest isolate each test in its own process, so it
-    // does not leak. Must be set before the nodes are constructed.
+    // does not leak there (under plain `cargo test` it would). Must be set before
+    // the nodes are constructed.
     // SAFETY (edition 2021): plain env mutation, no other threads race it here.
     if use_execution_scheduler {
         std::env::set_var("ENABLE_EXECUTION_SCHEDULER", "1");

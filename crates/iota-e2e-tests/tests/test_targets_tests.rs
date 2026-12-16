@@ -13,7 +13,6 @@ fn every_test_file_is_a_module_of_one_test_target() {
     let tests_dir = crate_dir.join("tests");
     let manifest = fs::read_to_string(crate_dir.join("Cargo.toml"))
         .expect("the crate's Cargo.toml is readable");
-    // The `path` of every `[[test]]` target, relative to `tests/`.
     let targets: Vec<String> = manifest
         .lines()
         .filter_map(|line| {

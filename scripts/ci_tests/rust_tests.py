@@ -36,6 +36,8 @@ class RustTestOrchestrator:
 
     TEST_TYPE_NEXTEST="nextest"
     TEST_TYPE_SIMTEST="simtest"
+    # How long finish_rpc_tests waits for the rpc-tests after the nextest run. They take about 2 minutes in all.
+    RPC_TESTS_WAIT_TIMEOUT_SECS=20 * 60
 
     EXCLUDE_SET_EXTERNAL = [
         "test(prove)",
@@ -600,25 +602,39 @@ class RustTestOrchestrator:
         # The build runs first and in the foreground, so it doesn't compete with the nextest run. Cargo doesn't hold
         # its build lock while the tests run, so the background "cargo test" doesn't block nextest.
         result = self.print_and_run_command(rpc_test_cmd + " --no-run")
-        if result != 0 or self.config['dry_run']:
+        if result != 0:
             return result
         # `--nocapture` is an option of the test binaries, not of cargo, so it goes after `--`.
         if self.config['no_capture']:
             rpc_test_cmd += " -- --nocapture"
-        log = tempfile.TemporaryFile(mode='w+')
+        if self.config['dry_run']:
+            self.logger.info(f"[DRY RUN] In the background: {rpc_test_cmd}")
+            return result
+        # Test output can hold bytes that are not valid text.
+        log = tempfile.TemporaryFile(mode='w+', errors='replace')
         self.logger.info(f"Running in the background: {rpc_test_cmd}")
         process = subprocess.Popen(rpc_test_cmd, shell=True, cwd=self.root_dir, stdout=log, stderr=subprocess.STDOUT, text=True)
         return process, log
 
     # finish_rpc_tests waits for the rpc-tests started by start_rpc_tests, prints their output and returns their exit code.
+    # The output is printed only at the end, so the wait has a time limit: a test that hangs would otherwise show nothing
+    # before the CI job reaches its own time limit.
     def finish_rpc_tests(self, rpc_tests) -> int:
         process, log = rpc_tests
-        result = process.wait()
-        log.seek(0)
-        print("==== iota-indexer rpc-tests output ====", flush=True)
-        sys.stdout.write(log.read())
-        sys.stdout.flush()
-        log.close()
+        try:
+            result = process.wait(timeout=self.RPC_TESTS_WAIT_TIMEOUT_SECS)
+        except subprocess.TimeoutExpired:
+            self.logger.error(
+                f"The rpc-tests were still running {self.RPC_TESTS_WAIT_TIMEOUT_SECS // 60} min after the nextest run, stopping them")
+            process.kill()
+            process.wait()
+            result = 1
+        finally:
+            log.seek(0)
+            print("==== iota-indexer rpc-tests output ====", flush=True)
+            sys.stdout.write(log.read())
+            sys.stdout.flush()
+            log.close()
         return result
 
     # run_cargo_simtest runs cargo-simtest with the given filter set and exclude set

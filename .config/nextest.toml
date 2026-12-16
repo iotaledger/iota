@@ -129,7 +129,7 @@ or (package(iota-e2e-tests) and (test(test_reconfig_with_committee_change_stress
 '''
 
 # The merge-queue simulator run: same settings as `ci`, but the tests above
-# keep their threads.
+# keep their threads, and one test gets a longer timeout (below).
 [profile.ci-simtest]
 status-level = "skip"
 fail-fast = true
