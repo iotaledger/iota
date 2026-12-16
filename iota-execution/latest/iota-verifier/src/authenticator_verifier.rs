@@ -11,8 +11,7 @@ use iota_types::{
     auth_context::{AuthContext, AuthContextKind},
     base_types::{TxContext, TxContextKind},
     error::ExecutionError,
-    is_object_struct, is_primitive_strict,
-    transfer::is_receiving,
+    is_object_struct, is_primitive_strict, is_receiving,
 };
 use move_binary_format::{
     CompiledModule,

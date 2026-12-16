@@ -21,6 +21,7 @@ use object::OBJECT_START_VERSION;
 use crate::{
     base_types::{RESOLVED_ASCII_STR, RESOLVED_IOTA_ID, RESOLVED_STD_OPTION, RESOLVED_UTF8_STR},
     iota_sdk_types_conversions::{struct_tag_core_to_sdk, type_tag_core_to_sdk},
+    transfer::RESOLVED_RECEIVING_STRUCT,
 };
 
 #[macro_use]
@@ -346,6 +347,19 @@ pub fn is_object_struct(
                 .map_err(|vm_err| vm_err.to_string())?;
             Ok(abilities.has_key())
         }
+    }
+}
+
+pub fn is_receiving(view: &CompiledModule, s: &SignatureToken) -> bool {
+    use SignatureToken as S;
+    match s {
+        S::MutableReference(inner) | S::Reference(inner) => is_receiving(view, inner),
+        S::DatatypeInstantiation(inst) => {
+            let (idx, type_args) = &**inst;
+            let struct_tag = resolve_struct(view, *idx);
+            struct_tag == RESOLVED_RECEIVING_STRUCT && type_args.len() == 1
+        }
+        _ => false,
     }
 }
 

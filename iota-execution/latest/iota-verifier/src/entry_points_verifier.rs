@@ -7,10 +7,9 @@ use iota_types::{
     base_types::{TxContext, TxContextKind},
     clock::is_mutable_clock,
     error::ExecutionError,
-    is_object, is_object_vector, is_primitive,
+    is_object, is_object_vector, is_primitive, is_receiving,
     move_package::{FnInfoMap, is_test_fun},
     randomness_state::is_mutable_random,
-    transfer::is_receiving,
 };
 use move_binary_format::{
     CompiledModule,
