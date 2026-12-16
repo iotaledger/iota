@@ -102,9 +102,10 @@ impl CheckedClient {
 
     /// Reserves gas for one simulation of the client. Returns `None` when
     /// there is nothing to reserve: simulations have no gas limit, an allow
-    /// rule served the client at its check, or the node could not resolve the
-    /// address of the client, as the policies charge nobody for such a
-    /// request. In dry run a client over the limit is served, and counted.
+    /// rule served the client at its check, dry run served a request that the
+    /// node would refuse, or the node could not resolve the address of the
+    /// client, as the policies charge nobody for such a request. In dry run a
+    /// client over the limit is served, and counted.
     ///
     /// # Errors
     ///
@@ -1264,6 +1265,67 @@ mod tests {
         });
         controller.set_max_simulation_computation(100);
         controller
+    }
+
+    /// Under dry run the node serves a request that a deny rule, the default
+    /// action deny or the blocklist would refuse, and reserves no simulation
+    /// gas for it: nothing charges the client, as nothing charges it outside
+    /// dry run, where the node refuses the request.
+    #[tokio::test]
+    async fn dry_run_reserves_no_simulation_gas_for_a_request_that_it_would_refuse() {
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            DenyRule,
+            DefaultDeny,
+            Blocklist,
+        }
+        for step in [Step::DenyRule, Step::DefaultDeny, Step::Blocklist] {
+            let mut config = policy_config(true, PolicyKind::Spam);
+            config.simulation_gas_limit = Some(SimulationGasLimitConfig {
+                gas_per_sec: 1,
+                burst_gas: 100,
+            });
+            match step {
+                Step::DenyRule => {
+                    config.access_rules.rules = vec![AccessRule {
+                        action: AccessRuleAction::Deny,
+                        network: CLIENT.to_string(),
+                    }]
+                }
+                Step::DefaultDeny => config.access_rules.default = DefaultAction::Deny,
+                Step::Blocklist => {}
+            }
+            let controller = TrafficController::init_for_test(config);
+            controller.set_max_simulation_computation(100);
+            if matches!(step, Step::Blocklist) {
+                controller.tally(breach(PolicyKind::Spam));
+            }
+            let served_instead_of_refused = controller
+                .check(&Some(CLIENT), &None)
+                .expect("dry run serves the client");
+            for _ in 0..3 {
+                assert!(
+                    matches!(served_instead_of_refused.reserve_simulation_gas(), Ok(None)),
+                    "{step:?}"
+                );
+            }
+            assert_eq!(controller.metrics.simulation_gas_refusals.get(), 0);
+            assert_eq!(
+                controller.metrics.num_dry_run_simulation_gas_refusals.get(),
+                0,
+                "{step:?}"
+            );
+            assert_eq!(controller.metrics.simulation_gas_charged.get(), 0);
+
+            // A client that no refusal step decides reserves gas, as a
+            // positive control: the same limit holds its first reservation.
+            if !matches!(step, Step::DefaultDeny) {
+                let other = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+                let limited = controller.check(&Some(other), &None).unwrap();
+                let held = limited.reserve_simulation_gas().unwrap();
+                assert!(held.is_some(), "{step:?}");
+            }
+        }
     }
 
     #[tokio::test]
