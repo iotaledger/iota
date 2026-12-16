@@ -2347,10 +2347,18 @@ impl SharedObjectSequencing {
         protocol_config.set_max_deferral_rounds_for_congestion_control_for_testing(10);
         protocol_config.set_enable_transaction_dependencies_for_testing(true);
         protocol_config.set_report_pending_transaction_dependency_error_for_testing(false);
-        if let Some(workers) = workers {
-            protocol_config.set_max_concurrent_execution_workers_for_testing(workers);
-            protocol_config
-                .set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
+        match workers {
+            Some(workers) => {
+                protocol_config.set_max_concurrent_execution_workers_for_testing(workers);
+                protocol_config
+                    .set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
+            }
+            // As on the chains without the execution worker limit.
+            None => {
+                protocol_config.disable_max_concurrent_execution_workers_for_testing();
+                protocol_config
+                    .set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(true);
+            }
         }
         adjust(&mut protocol_config);
         let authority = TestAuthorityBuilder::new()
