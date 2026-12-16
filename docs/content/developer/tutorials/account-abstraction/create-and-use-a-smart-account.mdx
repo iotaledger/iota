@@ -1,0 +1,135 @@
+---
+title: 'Create and Use a SmartAccount'
+description: 'Create a SmartAccount on a local network with the Rust SDK, send a transaction from it, replace its key and find it by its key.'
+tags:
+  - tutorial
+  - account-abstraction
+  - rust-sdk
+  - localnet
+---
+
+import SmartAccountAvailability from '../../../_snippets/developer/move/smart-account.mdx';
+
+<SmartAccountAvailability />
+
+## Introduction
+
+In this tutorial you write a small Rust program that uses a [`SmartAccount`](../../account-abstraction/explanations/smart-account/overview.mdx) from start to end on a local network. The program:
+
+1. creates a key and an address that pays for the account;
+2. creates a `SmartAccount` for the key, with the key holder's key proof;
+3. sends 1 IOTA from the account, signed with its key;
+4. replaces the account's key;
+5. finds the account by its new key.
+
+You need no Move package: `SmartAccount` and its built-in authenticator are part of the IOTA framework.
+
+## Prerequisites
+
+- [Rust and Cargo](https://www.rust-lang.org/tools/install).
+- The `iota-localnet` binary of an IOTA release that has `SmartAccount`. See [Install IOTA](/developer/getting-started/install-iota.mdx).
+
+## 1. Start a Local Network
+
+In a terminal of its own, start a new local network with a faucet. `--with-faucet` also turns on the full node's gRPC API, which the program uses.
+
+```sh
+iota-localnet start --force-regenesis --with-faucet
+```
+
+Leave it running while you follow the tutorial.
+
+## 2. Create the Project
+
+Create a Rust project:
+
+```sh
+cargo new smart-account-tutorial
+cd smart-account-tutorial
+```
+
+Add the dependencies to `Cargo.toml`. The `unstable` features of the SDK crates enable the `SmartAccount` parts of the SDK.
+
+```toml
+[dependencies]
+anyhow = "1"
+iota-sdk-crypto = { version = "1.1", features = ["ed25519", "rand"] }
+iota-sdk-grpc-client = { version = "1.1", features = ["unstable"] }
+iota-sdk-transaction-builder = { version = "1.1", features = ["unstable"] }
+iota-sdk-types = { version = "1.1", features = ["hash", "serde", "unstable"] }
+reqwest = { version = "0.13", features = ["json"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+Replace `src/main.rs` with the [program of this tutorial](https://github.com/iotaledger/iota/blob/develop/docs/examples/rust/smart_account/tutorial.rs). The following steps walk through its `main` function; the helper functions it calls are at the end of the file.
+
+## 3. Create a Key and Fund the Paying Address
+
+The program connects to the local network over gRPC, creates the key the account will hold, and creates a second key whose address pays for creating the account. The faucet funds that address.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/tutorial.rs#L30-L39
+```
+
+## 4. Create the SmartAccount
+
+Creating the account needs two signatures. The account's key signs a **key proof**, a short text that approves attaching the key to an account created by this sender, in this transaction, on this network. Then the paying address signs the transaction.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/tutorial.rs#L41-L44
+```
+
+The key proof names the transaction's nonce, which comes from the gas coin, so the program builds the transaction once without the proof to compute the nonce, has the key sign, and builds it again with the proof:
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/tutorial.rs#L128-L169
+```
+
+The account is the shared object that the transaction creates. Its object ID is its address.
+
+## 5. Send IOTA from the Account
+
+Fund the account's address, then build a transaction with the account as sender. The account's key signs it, and the signature becomes the argument of the account's `MoveAuthenticator`, which runs the built-in authenticator.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/tutorial.rs#L46-L57
+```
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/tutorial.rs#L182-L201
+```
+
+## 6. Replace the Account's Key
+
+The account replaces its key with `rotate_public_key`. The transaction is sent by the account, so the **current** key authenticates it, and the **new** key's holder signs a key proof for this existing account.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/tutorial.rs#L59-L100
+```
+
+The account keeps its address and its coins. From now on only the new key signs for it.
+
+## 7. Find the Account by Its New Key
+
+A wallet that only has the key can ask the node which accounts the key controls. The index behind that lookup follows the chain checkpoint by checkpoint, so the program asks until the account appears.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/tutorial.rs#L102-L115
+```
+
+## 8. Run the Program
+
+```sh
+cargo run
+```
+
+The output looks like this, with other addresses:
+
+```text
+Payer: 0x62b37dc382a4e726fd2a8ee476c44a6a806442a63b8dffb556d1cf2c8bed836c
+Account: 0xae11989da9ae080128e465187d9c97af3d559483741ac5ed7cb97b3238a80aed
+Sent 1 IOTA to 0x216693540f76f2d26204603e85a838472baecda293382034181980e1b1ea1270
+Replaced the account's key
+The new key controls: [ObjectId("0xae11989da9ae080128e465187d9c97af3d559483741ac5ed7cb97b3238a80aed")]
+```
+
+## Next Steps
+
+- Do the same, and a claim and a custom authenticator, in TypeScript with [Use a SmartAccount from TypeScript](./smart-account-typescript.mdx).
+- Learn what a `SmartAccount` is and why it works this way in the [SmartAccount explanation](../../account-abstraction/explanations/smart-account/overview.mdx) and [Key Proof](../../account-abstraction/explanations/smart-account/key-proof.mdx).
+- Turn an existing address into a `SmartAccount` in [Claim an Address with ClaimAccount](../../account-abstraction/how-tos/smart-account/claim-address.mdx).
+- See the other [SmartAccount how-tos](/developer/account-abstraction/how-tos/smart-account) for other key schemes, sponsored transactions, custom authenticators and gas budgets.

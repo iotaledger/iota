@@ -1603,10 +1603,10 @@ mod checked {
     /// Runs checks on the input objects of a transaction to ensure that they
     /// meet the necessary conditions for execution.
     ///
-    /// It checks for denied certificates, deleted input objects, and cancelled
-    /// objects due to congestion or randomness unavailability. If any of
-    /// these conditions are met, it returns an appropriate
-    /// `ExecutionError`.
+    /// It checks for denied certificates, deleted input objects, and a
+    /// cancellation at sequencing: for congestion, for unavailable randomness
+    /// or for a pending transaction dependency. If any of these conditions
+    /// are met, it returns an appropriate `ExecutionError`.
     ///
     /// If all checks pass, it returns `Ok(())`, indicating that the transaction
     /// can proceed with execution.
@@ -1632,9 +1632,9 @@ mod checked {
             match reason {
                 version if version.is_congested() => Err(ExecutionError::new(
                     match cancelled_objects {
-                        // A transaction cancelled through its gas object has no shared
-                        // inputs, so the execution workers are the congested resource
-                        // and no individual object is responsible.
+                        // A congestion version on the gas object means that no
+                        // object caused the cancellation: the execution workers
+                        // are the congested resource.
                         CancelledObjects::GasObject => {
                             ExecutionErrorKind::ExecutionCanceledDueToExecutionWorkerCongestion {
                                 suggested_gas_price: version
@@ -1668,6 +1668,10 @@ mod checked {
                 )),
                 Version::RANDOMNESS_UNAVAILABLE => Err(ExecutionError::new(
                     ExecutionErrorKind::ExecutionCanceledDueToRandomnessUnavailable,
+                    None,
+                )),
+                Version::TRANSACTION_DEPENDENCY_PENDING => Err(ExecutionError::new(
+                    ExecutionErrorKind::ExecutionCanceledDueToPendingTransactionDependency,
                     None,
                 )),
                 _ => panic!("invalid cancellation reason Version: {reason}"),

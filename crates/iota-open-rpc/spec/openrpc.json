@@ -1376,6 +1376,7 @@
                 "reject_plain_signatures_for_explicit_accounts": true,
                 "relocate_event_module": true,
                 "report_move_authentication_error": true,
+                "report_pending_transaction_dependency_error": false,
                 "rethrow_serialization_type_layout_errors": true,
                 "secp256r1_ecrecover_checks_x_below_p": true,
                 "secp256r1_strict_public_keys": true,

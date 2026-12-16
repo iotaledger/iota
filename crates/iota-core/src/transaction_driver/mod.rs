@@ -180,7 +180,7 @@ where
 
         let retry_loop = async {
             loop {
-                match self
+                let overload = match self
                     .drive_transaction_once(
                         amplification_factor,
                         transaction.clone(),
@@ -229,14 +229,24 @@ where
                                 e
                             );
                         }
-                        // Buffer the latest retriable error to be returned in case of timeout
-                        latest_retriable_error = Some(e);
+                        let overload = e.is_overload_dominated();
+                        // A timeout returns this error, so an earlier error
+                        // that names a cause is not replaced by an attempt
+                        // with some overload refusals, which name none. An
+                        // overload-dominated attempt still replaces it, so the
+                        // client gets the validators' retry hint.
+                        if !e.has_overloaded_validators()
+                            || overload
+                            || latest_retriable_error
+                                .as_ref()
+                                .is_none_or(TransactionDriverError::has_overloaded_validators)
+                        {
+                            latest_retriable_error = Some(e);
+                        }
+                        overload
                     }
-                }
+                };
 
-                let overload = latest_retriable_error
-                    .as_ref()
-                    .is_some_and(|e| e.is_overload_dominated());
                 let delay = if overload {
                     // Increase delay during overload.
                     const OVERLOAD_ADDITIONAL_DELAY: Duration = Duration::from_secs(10);

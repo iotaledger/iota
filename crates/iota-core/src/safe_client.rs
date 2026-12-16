@@ -558,13 +558,9 @@ where
         client_addr: Option<SocketAddr>,
     ) -> Result<Vec<(TransactionDigest, TxStatusUpdate)>, IotaError> {
         let _timer = self.metrics.submit_tx_latency.start_timer();
-        check_error!(
-            self.address,
-            self.authority_client
-                .submit_tx(transactions, client_addr)
-                .await,
-            "Client error in submit_tx"
-        )
+        self.authority_client
+            .submit_tx(transactions, client_addr)
+            .await
     }
 
     #[instrument(level = "trace", skip_all, fields(authority = ?self.address.concise()))]
@@ -574,13 +570,9 @@ where
         client_addr: Option<SocketAddr>,
     ) -> Result<Vec<(TransactionDigest, TxStatusUpdate)>, IotaError> {
         let _timer = self.metrics.get_tx_status_latency.start_timer();
-        check_error!(
-            self.address,
-            self.authority_client
-                .get_tx_status(request, client_addr)
-                .await,
-            "Client error in get_tx_status"
-        )
+        self.authority_client
+            .get_tx_status(request, client_addr)
+            .await
     }
 
     #[instrument(level = "trace", skip_all, fields(authority = ?self.address.concise()))]
@@ -589,11 +581,7 @@ where
         request: HandleCapabilityNotificationRequestV1,
     ) -> Result<HandleCapabilityNotificationResponseV1, IotaError> {
         let _timer = self.metrics.notify_capabilities_v2_latency.start_timer();
-        check_error!(
-            self.address,
-            self.authority_client.notify_capabilities_v2(request).await,
-            "Client error in notify_capabilities_v2"
-        )
+        self.authority_client.notify_capabilities_v2(request).await
     }
 
     #[instrument(level = "trace", skip_all, fields(authority = ?self.address.concise()))]
@@ -602,11 +590,7 @@ where
         request: ValidatorHealthRequest,
     ) -> Result<ValidatorHealthResponse, IotaError> {
         let _timer = self.metrics.health_check_latency.start_timer();
-        check_error!(
-            self.address,
-            self.authority_client.health_check(request).await,
-            "Client error in health_check"
-        )
+        self.authority_client.health_check(request).await
     }
 
     // --- ValidatorPeer wrappers ---
@@ -617,10 +601,6 @@ where
         request: CheckpointRequest,
     ) -> Result<CheckpointResponse, IotaError> {
         let _timer = self.metrics.get_checkpoint_v2_latency.start_timer();
-        check_error!(
-            self.address,
-            self.authority_client.get_checkpoint_v2(request).await,
-            "Client error in get_checkpoint_v2"
-        )
+        self.authority_client.get_checkpoint_v2(request).await
     }
 }
