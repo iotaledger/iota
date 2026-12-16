@@ -998,91 +998,6 @@ mod tests {
         Some(address.parse().unwrap())
     }
 
-    #[tokio::test]
-    async fn an_allowed_client_is_served_although_it_is_blocked() {
-        let manager = manager(with_rules(&["10.0.0.1"], &[], DefaultAction::Limit));
-        manager.block_client(CLIENT, BlockReason::Spam);
-        assert_eq!(manager.check(&Some(CLIENT), &None), ClientAccess::Allowed);
-        assert_eq!(manager.metrics.allow_rule_requests.get(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_deny_rule_refuses_a_client_that_breached_no_policy() {
-        let manager = manager(with_rules(&[], &["10.0.0.1"], DefaultAction::Limit));
-        assert_eq!(manager.check(&Some(CLIENT), &None), ClientAccess::Refused);
-        assert_eq!(manager.metrics.deny_rule_requests.get(), 1);
-        assert_eq!(manager.check(&ip("10.0.0.2"), &None), ClientAccess::Limited);
-        assert_eq!(manager.metrics.requests_blocked_at_protocol.get(), 1);
-    }
-
-    #[tokio::test]
-    async fn dry_run_serves_a_denied_client_and_counts_it() {
-        let manager = manager(PolicyConfig {
-            dry_run: true,
-            ..with_rules(&[], &["10.0.0.1"], DefaultAction::Limit)
-        });
-        assert_eq!(manager.check(&Some(CLIENT), &None), ClientAccess::Limited);
-        assert_eq!(manager.metrics.num_dry_run_deny_rule_requests.get(), 1);
-        assert_eq!(manager.metrics.deny_rule_requests.get(), 0);
-    }
-
-    #[tokio::test]
-    async fn an_allowed_address_inside_a_denied_network_is_served() {
-        let manager = manager(with_rules(
-            &["10.0.0.1"],
-            &["10.0.0.0/8"],
-            DefaultAction::Deny,
-        ));
-        assert_eq!(manager.check(&Some(CLIENT), &None), ClientAccess::Allowed);
-        assert_eq!(manager.check(&ip("10.0.0.2"), &None), ClientAccess::Refused);
-    }
-
-    #[tokio::test]
-    async fn a_denied_address_inside_an_allowed_network_is_refused() {
-        let manager = manager(with_rules(
-            &["198.51.100.0/24"],
-            &["198.51.100.7"],
-            DefaultAction::Limit,
-        ));
-        assert_eq!(
-            manager.check(&ip("198.51.100.7"), &None),
-            ClientAccess::Refused
-        );
-        assert_eq!(manager.metrics.deny_rule_requests.get(), 1);
-        assert_eq!(
-            manager.check(&ip("198.51.100.8"), &None),
-            ClientAccess::Allowed
-        );
-    }
-
-    /// The two examples of the operator docs, as goals: the first rule that
-    /// matches decides, so a narrower network written first can differ from
-    /// the wider network after it.
-    #[tokio::test]
-    async fn the_first_rule_that_matches_decides() {
-        use AccessRuleAction::{Allow, Deny};
-        let manager = manager(with_ordered_rules(
-            &[
-                (Deny, "198.51.100.7"),
-                (Allow, "198.51.100.0/24"),
-                (Allow, "192.0.2.7"),
-                (Deny, "192.0.2.0/24"),
-            ],
-            DefaultAction::Limit,
-        ));
-        for (client, access) in [
-            ("198.51.100.7", ClientAccess::Refused),
-            ("198.51.100.8", ClientAccess::Allowed),
-            ("192.0.2.7", ClientAccess::Allowed),
-            ("192.0.2.8", ClientAccess::Refused),
-            ("203.0.113.1", ClientAccess::Limited),
-        ] {
-            assert_eq!(manager.check(&ip(client), &None), access, "{client}");
-        }
-        assert_eq!(manager.metrics.allow_rule_requests.get(), 2);
-        assert_eq!(manager.metrics.deny_rule_requests.get(), 2);
-    }
-
     /// Rules nested three deep, in IPv4 and in IPv6, with the narrower
     /// network first.
     #[tokio::test]
@@ -1158,88 +1073,6 @@ mod tests {
             manager.check(&ip("2001:db8::2"), &None),
             ClientAccess::Refused
         );
-    }
-
-    #[tokio::test]
-    async fn the_default_deny_refuses_unmatched_and_unresolved_clients() {
-        let denying = manager(with_rules(&["10.0.0.1"], &[], DefaultAction::Deny));
-        assert_eq!(denying.check(&ip("10.0.0.2"), &None), ClientAccess::Refused);
-        assert_eq!(denying.check(&None, &None), ClientAccess::Refused);
-        assert_eq!(denying.metrics.unresolved_client_requests.get(), 1);
-        assert_eq!(denying.metrics.requests_blocked_at_protocol.get(), 2);
-        assert_eq!(denying.metrics.allow_rules.get(), 1);
-        assert_eq!(denying.metrics.default_deny.get(), 1);
-
-        let dry_run_manager = manager(PolicyConfig {
-            dry_run: true,
-            ..with_rules(&["10.0.0.1"], &[], DefaultAction::Deny)
-        });
-        assert_eq!(dry_run_manager.check(&None, &None), ClientAccess::Limited);
-        assert_eq!(
-            dry_run_manager
-                .metrics
-                .num_dry_run_default_deny_requests
-                .get(),
-            1
-        );
-    }
-
-    /// A deny rule, the blocklist and the default action deny each count
-    /// their refusals in a counter of their own, outside dry run as under dry
-    /// run, and outside dry run each refusal also counts in
-    /// `requests_blocked_at_protocol`. Each refusal has its own number of
-    /// requests, so that a request counted under the wrong refusal shows. The
-    /// counts under dry run must equal the counts outside it.
-    #[tokio::test]
-    async fn each_refusal_has_its_own_counter_outside_dry_run_and_under_it() {
-        let refusals = |dry_run: bool| {
-            let manager = manager(PolicyConfig {
-                dry_run,
-                ..with_rules(&["198.51.100.0/24"], &["192.0.2.0/24"], DefaultAction::Deny)
-            });
-            manager.block_client(CLIENT, BlockReason::Spam);
-            for (client, requests) in [
-                ("192.0.2.7", 1),
-                ("10.0.0.1", 2),
-                ("203.0.113.9", 2),
-                ("198.51.100.7", 4),
-            ] {
-                for _ in 0..requests {
-                    manager.check(&ip(client), &None);
-                }
-            }
-            let access = manager.check(&None, &None);
-            assert_eq!(access.is_served(), dry_run, "dry run {dry_run}");
-            let metrics = &manager.metrics;
-            (
-                [
-                    metrics.deny_rule_requests.get(),
-                    metrics.blocklist_requests.get(),
-                    metrics.default_deny_requests.get(),
-                ],
-                [
-                    metrics.num_dry_run_deny_rule_requests.get(),
-                    metrics.num_dry_run_blocked_requests.get(),
-                    metrics.num_dry_run_default_deny_requests.get(),
-                ],
-                metrics.requests_blocked_at_protocol.get(),
-            )
-        };
-        let (enforced, dry_run_counts_while_enforcing, blocked) = refusals(false);
-        assert_eq!(enforced, [1, 2, 3]);
-        assert_eq!(dry_run_counts_while_enforcing, [0, 0, 0]);
-        assert_eq!(blocked, 6);
-        let (counts_under_dry_run, dry_run_counts, blocked) = refusals(true);
-        assert_eq!(counts_under_dry_run, [0, 0, 0]);
-        assert_eq!(dry_run_counts, enforced);
-        assert_eq!(blocked, 0);
-    }
-
-    #[tokio::test]
-    async fn without_rules_an_unresolved_client_is_served_and_counted() {
-        let manager = manager(base_policy_config(false, 120));
-        assert_eq!(manager.check(&None, &None), ClientAccess::Limited);
-        assert_eq!(manager.metrics.unresolved_client_requests.get(), 1);
     }
 
     /// The warnings the node logs at startup for `policy_config`.
@@ -2246,6 +2079,22 @@ mod tests {
                 Effect::DenyRule,
             ),
             (
+                &docs_allow_first,
+                DefaultAction::Deny,
+                "192.0.2.7",
+                false,
+                Allowed,
+                Effect::Allowed,
+            ),
+            (
+                &docs_allow_first,
+                DefaultAction::Deny,
+                "192.0.2.8",
+                false,
+                Refused,
+                Effect::DenyRule,
+            ),
+            (
                 &docs_deny_first,
                 DefaultAction::Deny,
                 "203.0.113.1",
@@ -2312,20 +2161,50 @@ mod tests {
                 );
             }
         }
-        // A client the node could not resolve matches no rule.
-        for dry_run in [false, true] {
-            let manager = manager(PolicyConfig {
-                dry_run,
-                ..with_ordered_rules(&docs_deny_first, DefaultAction::Deny)
-            });
-            assert_eq!(
-                manager.check(&None, &None),
-                if dry_run { Limited } else { Refused }
-            );
-            assert_eq!(
-                Counters::of(&manager.metrics),
-                counters_of(Effect::DefaultDeny, dry_run, true)
-            );
+        // A client the node could not resolve matches no rule, so the default
+        // action decides, with or without rules.
+        for (rules, default, effect) in [
+            (
+                &docs_deny_first[..],
+                DefaultAction::Deny,
+                Effect::DefaultDeny,
+            ),
+            (
+                &docs_deny_first[..],
+                DefaultAction::Limit,
+                Effect::NoRuleServed,
+            ),
+            (&[][..], DefaultAction::Limit, Effect::NoRuleServed),
+        ] {
+            for dry_run in [false, true] {
+                let manager = manager(PolicyConfig {
+                    dry_run,
+                    ..with_ordered_rules(rules, default)
+                });
+                let expected_access = match (effect, dry_run) {
+                    (Effect::DefaultDeny, false) => Refused,
+                    _ => Limited,
+                };
+                assert_eq!(
+                    manager.check(&None, &None),
+                    expected_access,
+                    "{rules:?} {default:?} dry run {dry_run}"
+                );
+                assert_eq!(
+                    Counters::of(&manager.metrics),
+                    counters_of(effect, dry_run, true),
+                    "{rules:?} {default:?} dry run {dry_run}"
+                );
+            }
         }
+    }
+
+    /// The rule gauges are not request counters, so the table above does not
+    /// read them.
+    #[tokio::test]
+    async fn the_gauges_show_the_allow_rules_and_the_default_action_deny() {
+        let manager = manager(with_rules(&["10.0.0.1"], &[], DefaultAction::Deny));
+        assert_eq!(manager.metrics.allow_rules.get(), 1);
+        assert_eq!(manager.metrics.default_deny.get(), 1);
     }
 }
