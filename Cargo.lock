@@ -6246,6 +6246,7 @@ dependencies = [
  "prost-types 0.14.3",
  "rand 0.10.3",
  "rand 0.8.6",
+ "rstest",
  "serde",
  "serde_json",
  "telemetry-subscribers",
@@ -6254,6 +6255,7 @@ dependencies = [
  "tokio",
  "tonic 0.14.6",
  "tracing",
+ "typed-store",
  "url",
 ]
 
