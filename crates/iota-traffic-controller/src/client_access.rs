@@ -399,7 +399,10 @@ impl ClientAccessManager {
     /// Whether to serve a request from `client`, with dry run considered. The
     /// access rules match `client` only, and the first matching rule decides. When no rule matches,
     /// the blocklist and then the default action decide. A request whose client IP the node
-    /// could not resolve matches no rule.
+    /// could not resolve matches no rule. Under dry run, a request that a deny
+    /// rule, the blocklist or the default action would refuse is served,
+    /// counted in the dry-run counter of that step, and decided as
+    /// [`ClientAccess::Allowed`], so that nothing charges it.
     pub(crate) fn check(
         &self,
         client: &Option<IpAddr>,
@@ -427,7 +430,7 @@ impl ClientAccessManager {
                 Refusal::Default => &self.metrics.num_dry_run_default_deny_requests,
             }
             .inc();
-            return ClientAccess::Limited;
+            return ClientAccess::Allowed;
         }
         debug!("Blocked request from client {:?}", client);
         self.metrics.requests_blocked_at_protocol.inc();
@@ -592,7 +595,8 @@ fn warn_about_rules(rules: &RuleSet, policy_config: &PolicyConfig) {
     {
         warn!(
             "Traffic control runs in dry run mode, thus the node serves the clients that the \
-             deny rules or the default action `deny` refuse, and only counts them"
+             deny rules or the default action `deny` refuse, counts them, and charges \
+             nothing for them"
         );
     }
     for rule in deny_rules() {
@@ -2114,7 +2118,7 @@ mod tests {
                     manager.block_client(client.unwrap().to_canonical(), BlockReason::Spam);
                 }
                 let expected_access = match (access, dry_run) {
-                    (Refused, true) => Limited,
+                    (Refused, true) => Allowed,
                     (access, _) => access,
                 };
                 assert_eq!(
@@ -2151,6 +2155,7 @@ mod tests {
                 });
                 let expected_access = match (effect, dry_run) {
                     (Effect::DefaultDeny, false) => Refused,
+                    (Effect::DefaultDeny, true) => Allowed,
                     _ => Limited,
                 };
                 assert_eq!(
