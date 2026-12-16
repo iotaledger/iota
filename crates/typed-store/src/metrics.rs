@@ -56,7 +56,8 @@ pub struct SamplingInterval {
     created_at: Instant,
     // Number of the latest period in which `sample` was called, or 0 before
     // the first call. A call in a later period is the first one of that
-    // period, and only such a call can restart the counter.
+    // period. With `after_num_ops` at 0, that call is the one sampled;
+    // otherwise, only such a call can restart the counter.
     last_seen_period: Arc<AtomicU64>,
 }
 
@@ -85,10 +86,32 @@ impl SamplingInterval {
             self.counter
                 .fetch_add(1, Ordering::Relaxed)
                 .is_multiple_of(self.after_num_ops + 1)
+        } else if self.after_num_ops == 0 {
+            // With no operations to wait for, the first call in each period is
+            // the one sampled, and the counter is not needed. The `load` lets
+            // the later calls of a period skip the write that `fetch_max` does.
+            let current_period = self.current_period();
+
+            self.last_seen_period.load(Ordering::Relaxed) < current_period
+                && self
+                    .last_seen_period
+                    .fetch_max(current_period, Ordering::SeqCst)
+                    < current_period
         } else {
             self.reset_counter_on_new_period();
             self.counter.fetch_add(1, Ordering::Relaxed) == 0
         }
+    }
+
+    /// Returns the number of the current period of `once_every_duration`,
+    /// counted from 1 since this interval was created.
+    fn current_period(&self) -> u64 {
+        let elapsed_periods =
+            self.created_at.elapsed().as_nanos() / self.once_every_duration.as_nanos();
+
+        u64::try_from(elapsed_periods)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1)
     }
 
     /// Resets the counter on the first call in each period of
@@ -96,11 +119,7 @@ impl SamplingInterval {
     /// counted since the last sample. The operation that `sample` is deciding
     /// on is then the one sampled.
     fn reset_counter_on_new_period(&self) {
-        let elapsed_periods =
-            self.created_at.elapsed().as_nanos() / self.once_every_duration.as_nanos();
-        let current_period = u64::try_from(elapsed_periods)
-            .unwrap_or(u64::MAX)
-            .saturating_add(1);
+        let current_period = self.current_period();
         let seen = self
             .last_seen_period
             .fetch_max(current_period, Ordering::SeqCst);
