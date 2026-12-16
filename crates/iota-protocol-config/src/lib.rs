@@ -1892,11 +1892,10 @@ pub struct ProtocolConfig {
     /// `Some` activates execution-worker congestion control, under which
     /// owned-object-only transactions are also scheduled, deferred and shed
     /// by the congestion tracker; `None` disables it. Must be positive when
-    /// set. Requires `enable_pcool_flow`. A version that sets it where
-    /// `ClaimAccount` is accepted must first make sure that a cancelled claim
-    /// cannot leave its address locked until the epoch ends: either the limit
-    /// never cancels a claim, or the address of a cancelled claim can be
-    /// claimed again in the same epoch.
+    /// set. Requires `enable_pcool_flow`. Where it is set and `ClaimAccount`
+    /// is accepted, the address of a cancelled claim can be claimed again in
+    /// the same epoch, so such a version must also set
+    /// `claim_account_max_failed_claims_per_address`.
     max_concurrent_execution_workers: Option<u16>,
 
     /// How many consensus commits back post-consensus validation reads object
@@ -2057,6 +2056,12 @@ pub struct ProtocolConfig {
     // Cost param for the Move native function `bcs::to_bytes<T>(&T): vector<u8>`, per abstract
     // unit of the input.
     bcs_per_input_abstract_unit_cost: Option<u64>,
+
+    /// The most failed claims of an address in an epoch, where an address can
+    /// be claimed again after a failed claim. An address with that many is
+    /// not claimed, and no further claim of it is accepted until the epoch
+    /// ends.
+    claim_account_max_failed_claims_per_address: Option<u64>,
 }
 
 // feature flags
@@ -2682,6 +2687,10 @@ impl ProtocolConfig {
 
     pub fn type_layout_cache_v2(&self) -> bool {
         self.feature_flags.type_layout_cache_v2
+    }
+
+    pub fn allow_claim_account_after_failed_claim(&self) -> bool {
+        self.enable_claim_account_transaction() && self.concurrent_execution_workers().is_some()
     }
 }
 
@@ -3473,6 +3482,8 @@ impl ProtocolConfig {
             max_generic_instantiation_type_nodes_per_module: None,
 
             bcs_per_input_abstract_unit_cost: None,
+
+            claim_account_max_failed_claims_per_address: None,
 
             // When adding a new constant, set it to None in the earliest version, like this:
             // new_constant: None,
@@ -5697,26 +5708,20 @@ mod test {
         }
     }
 
-    /// No version and chain accepts `ClaimAccount` together with the execution
-    /// worker limit, and every one that accepts it sets the costs of the
-    /// natives the claim calls. A claim has no shared input, so only that limit
-    /// can defer or cancel it, and a kept claim that does not create its
-    /// account would leave the address unable to claim again or to sign with a
-    /// plain signature until the epoch ends. Overrides in tests are not
+    /// Every version and chain that accepts `ClaimAccount` sets the costs of
+    /// the natives the claim calls. A claim has no shared input, so only the
+    /// execution worker limit can defer or cancel it, and where that limit is
+    /// set the address of a failed claim can be claimed again (see
+    /// `allow_claim_account_after_failed_claim`). Overrides in tests are not
     /// covered.
     #[test]
-    fn every_kept_claim_account_can_execute() {
+    fn every_version_with_claim_account_sets_the_native_costs() {
         for chain in [Chain::Unknown, Chain::Mainnet, Chain::Testnet] {
             for version in MIN_PROTOCOL_VERSION..=MAX_PROTOCOL_VERSION {
                 let config = ProtocolConfig::get_for_version(ProtocolVersion::new(version), chain);
                 if !config.enable_claim_account_transaction() {
                     continue;
                 }
-                assert!(
-                    config.concurrent_execution_workers().is_none(),
-                    "version {version} on {chain:?} accepts ClaimAccount with an execution \
-                     worker limit, which can cancel a kept claim"
-                );
                 for (name, cost) in [
                     (
                         "ed25519_ed25519_validate_pubkey_cost_base",
@@ -5843,5 +5848,44 @@ mod test {
         // Turning the rule off turns claims off too; turn them back on.
         config.set_enable_claim_account_transaction_for_testing(true);
         config.enable_claim_account_transaction();
+    }
+
+    /// An address can be claimed again after a failed claim exactly where
+    /// claims are accepted under the execution worker limit.
+    #[test]
+    fn allow_claim_account_after_failed_claim_follows_the_execution_worker_limit() {
+        let mut config = ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Unknown);
+        assert!(config.enable_claim_account_transaction());
+        assert!(!config.allow_claim_account_after_failed_claim());
+
+        config.set_max_concurrent_execution_workers_for_testing(1);
+        config.set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
+        assert!(config.allow_claim_account_after_failed_claim());
+
+        config.set_enable_claim_account_transaction_for_testing(false);
+        assert!(!config.allow_claim_account_after_failed_claim());
+    }
+
+    /// Every version and chain where an address can be claimed again after a
+    /// failed claim limits the failed claims of an address in an epoch, so
+    /// the lookup of the lock on an address takes a limited number of steps.
+    /// Overrides in tests are not covered.
+    #[test]
+    fn every_version_that_allows_a_claim_after_a_failed_claim_limits_the_failed_claims() {
+        for chain in [Chain::Unknown, Chain::Mainnet, Chain::Testnet] {
+            for version in MIN_PROTOCOL_VERSION..=MAX_PROTOCOL_VERSION {
+                let config = ProtocolConfig::get_for_version(ProtocolVersion::new(version), chain);
+                if !config.allow_claim_account_after_failed_claim() {
+                    continue;
+                }
+                assert!(
+                    config
+                        .claim_account_max_failed_claims_per_address_as_option()
+                        .is_some_and(|max| max > 0),
+                    "version {version} on {chain:?} lets an address be claimed again after a \
+                     failed claim without a positive claim_account_max_failed_claims_per_address"
+                );
+            }
+        }
     }
 }

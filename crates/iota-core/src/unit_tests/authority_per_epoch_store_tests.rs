@@ -570,7 +570,8 @@ fn wait_for_epoch_db_to_close() {
 /// Empties every table a run of P-COOL post-consensus validation writes: the
 /// handler object state and its attestation totals, the saved validation
 /// decisions, the owned-object locks, the processed consensus messages, the
-/// resume point and the commit the node switched to synced checkpoints after.
+/// commit of each root, the resume point and the commit the node switched to
+/// synced checkpoints after.
 /// A [`reopen`] after it starts from an empty epoch.
 #[cfg(not(msim))]
 pub(crate) fn clear_pcool_validation_tables(store: &AuthorityPerEpochStore) -> IotaResult {
@@ -585,6 +586,7 @@ pub(crate) fn clear_pcool_validation_tables(store: &AuthorityPerEpochStore) -> I
         .owned_object_locked_transactions
         .schedule_delete_all()?;
     tables.consensus_message_processed.schedule_delete_all()?;
+    tables.root_commits.schedule_delete_all()?;
     tables.last_consensus_stats.schedule_delete_all()?;
     tables
         .last_commit_before_synced_checkpoint_execution
