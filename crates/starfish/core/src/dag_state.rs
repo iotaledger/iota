@@ -3343,9 +3343,7 @@ mod test {
 
     #[tokio::test]
     async fn test_get_cached_block_headers() {
-        let (mut context, _) = Context::new_for_test(4);
-        context.parameters.dag_state_cached_rounds = 5;
-
+        let (context, _) = Context::new_for_test(4);
         let context = Arc::new(context);
         let store = Arc::new(MemStore::new());
         let mut dag_state = DagState::new(context.clone(), store);
@@ -3354,13 +3352,11 @@ mod test {
         // Create one block header (round 10) for authority 1
         // Create two block headers (rounds 10,11) for authority 2
         // Create three block headers (rounds 10,11,12) for authority 3
-        let mut all_block_headers = Vec::new();
         for author in 1..=3 {
             for round in 10..(10 + author) {
                 let block_header = VerifiedBlockHeader::new_for_test(
                     TestBlockHeader::new(round, author as u8).build(),
                 );
-                all_block_headers.push(block_header.clone());
                 dag_state.accept_block_header(block_header, DataSource::Test);
             }
         }
