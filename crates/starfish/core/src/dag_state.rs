@@ -3465,40 +3465,31 @@ mod test {
             dag_state.accept_block_header(block_header, DataSource::Test);
         }
 
-        // WHEN search for the latest block headers
-        let end_round = 4;
-        let expected_rounds = vec![0, 1, 2, 3];
-        let expected_excluded_and_equivocating_blocks = vec![0, 0, 1, 0];
+        // WHEN search for the latest block headers below each end round
         // THEN
-        let last_block_headers = dag_state.get_last_cached_block_header_per_authority(end_round);
-        assert_eq!(
-            last_block_headers
-                .iter()
-                .map(|b| b.0.round())
-                .collect::<Vec<_>>(),
-            expected_rounds
-        );
-        assert_eq!(
-            last_block_headers
-                .iter()
-                .map(|b| b.1.len())
-                .collect::<Vec<_>>(),
-            expected_excluded_and_equivocating_blocks
-        );
-
-        // AND we request before round 3
-        let end_round = 3;
-        let expected_rounds = vec![0, 1, 2, 2];
-
-        // THEN
-        let last_block_headers = dag_state.get_last_cached_block_header_per_authority(end_round);
-        assert_eq!(
-            last_block_headers
-                .iter()
-                .map(|b| b.0.round())
-                .collect::<Vec<_>>(),
-            expected_rounds
-        );
+        for (end_round, expected_rounds, expected_equivocating_blocks) in [
+            (4, vec![0, 1, 2, 3], vec![0, 0, 1, 0]),
+            (3, vec![0, 1, 2, 2], vec![0, 0, 1, 0]),
+        ] {
+            let last_block_headers =
+                dag_state.get_last_cached_block_header_per_authority(end_round);
+            assert_eq!(
+                last_block_headers
+                    .iter()
+                    .map(|b| b.0.round())
+                    .collect::<Vec<_>>(),
+                expected_rounds,
+                "end round {end_round}"
+            );
+            assert_eq!(
+                last_block_headers
+                    .iter()
+                    .map(|b| b.1.len())
+                    .collect::<Vec<_>>(),
+                expected_equivocating_blocks,
+                "end round {end_round}"
+            );
+        }
     }
 
     #[tokio::test]
