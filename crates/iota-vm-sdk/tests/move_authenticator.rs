@@ -21,7 +21,6 @@ use iota_sdk_types::{
     TransactionKind, UserSignature, Version,
 };
 use iota_types::{
-    error::{IotaError, UserInputError},
     move_authenticator::MoveAuthenticatorExt,
     object::{Object, ObjectInner},
     transaction::TransactionAPI,
@@ -406,23 +405,12 @@ fn signed_with_receiving_input(f: &Fixture, receiving: ObjectReference) -> Sende
     SenderSignedTransaction::new(Transaction::V1(transaction), f.decoded_signatures())
 }
 
-fn assert_signing_check_refuses(
-    result: Result<SignatureStatus, VmSdkError>,
-    expected: impl Fn(&UserInputError) -> bool,
-) {
-    let Err(VmSdkError::Validation(validation)) = &result else {
-        panic!("the signing check must refuse the transaction, got {result:?}");
-    };
-    let IotaError::UserInput { error } = &validation.source else {
-        panic!("the signing check must refuse it as a user input error, got {validation:?}");
-    };
-    assert!(expected(error), "unexpected error: {error:?}");
-}
-
-/// A receiving reference at a version no object can have is refused by the
-/// signing check, as a validator refuses it at signing.
+/// The signing check runs the authenticators without the transaction body,
+/// which alone reads the receiving references, so one at a version no object
+/// can have does not stop it. A validator refuses such a reference with its
+/// input checks, which the signing check does not model.
 #[test]
-fn check_signing_authentication_refuses_a_receiving_reference_at_an_invalid_version() {
+fn check_signing_authentication_does_not_read_a_receiving_reference_at_an_invalid_version() {
     let f = load("move_auth_free_access_valid.json");
     let receiving = ObjectReference::new(
         ObjectId::random(),
@@ -430,19 +418,21 @@ fn check_signing_authentication_refuses_a_receiving_reference_at_an_invalid_vers
         ObjectDigest::ZERO,
     );
 
-    let result = f
+    let status = f
         .vm()
-        .check_signing_authentication(signed_with_receiving_input(&f, receiving));
+        .check_signing_authentication(signed_with_receiving_input(&f, receiving))
+        .expect("the signing check must run the authenticators");
 
-    assert_signing_check_refuses(result, |error| {
-        matches!(error, UserInputError::InvalidSequenceNumber)
-    });
+    assert!(
+        matches!(status, SignatureStatus::Verified),
+        "the free-access authenticator must pass, got {status:?}"
+    );
 }
 
-/// A receiving reference to the account the authenticator checks is refused
-/// by the signing check: one object cannot be both an input and received.
+/// Nor does a receiving reference to the account the authenticator checks
+/// stop the signing check.
 #[test]
-fn check_signing_authentication_refuses_a_receiving_reference_to_an_authenticator_input() {
+fn check_signing_authentication_does_not_read_a_receiving_reference_to_an_authenticator_input() {
     let f = load("move_auth_free_access_valid.json");
     let UserSignature::MoveAuthenticator(authenticator) = move_authenticator_sig(&f) else {
         unreachable!("move_authenticator_sig returns a MoveAuthenticator signature");
@@ -456,13 +446,15 @@ fn check_signing_authentication_refuses_a_receiving_reference_to_an_authenticato
         .find(|object| object.id() == account_id)
         .expect("the fixture holds the account object");
 
-    let result = f
+    let status = f
         .vm()
-        .check_signing_authentication(signed_with_receiving_input(&f, account.object_ref()));
+        .check_signing_authentication(signed_with_receiving_input(&f, account.object_ref()))
+        .expect("the signing check must run the authenticators");
 
-    assert_signing_check_refuses(result, |error| {
-        matches!(error, UserInputError::DuplicateObjectRefInput)
-    });
+    assert!(
+        matches!(status, SignatureStatus::Verified),
+        "the free-access authenticator must pass, got {status:?}"
+    );
 }
 
 /// With the coin deny-list check enabled but no on-chain `DenyList` in the

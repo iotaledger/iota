@@ -232,8 +232,6 @@ mod checked {
         };
         // Shared object refs come from both authentication and transaction inputs
         let shared_object_refs = input_objects.filter_shared_objects();
-        // Receiving objects can only come from the transaction inputs
-        let transaction_receiving_objects = transaction_kind.receiving_objects();
         // Transaction dependencies come from both authentication and transaction inputs
         let transaction_dependencies = input_objects.transaction_dependencies();
         // Deleted and cancelled objects come from both authentication and transaction
@@ -242,11 +240,12 @@ mod checked {
         let cancelled_objects = input_objects.get_cancelled_objects();
         let failed_dependency = input_objects.failed_transaction_dependency();
 
-        // Prepare the temporary store.
+        // Prepare the temporary store. It gets the transaction's receiving
+        // references with the body, which alone can receive an object.
         let mut temporary_store = TemporaryStore::new(
             store,
             input_objects,
-            transaction_receiving_objects,
+            vec![],
             transaction_digest,
             protocol_config,
             *epoch_id,
@@ -420,6 +419,11 @@ mod checked {
         /// [`authenticate_then_execute_transaction_to_effects`] does after the
         /// authenticators, and produces the effects. When the authentication
         /// failed, the body does not run and the effects carry the failure.
+        ///
+        /// # Panics
+        ///
+        /// Panics if a receiving reference of the transaction is at a version
+        /// that is not valid. The input checks of a transaction refuse it.
         #[instrument(
             name = "tx_execute_authenticated_to_effects",
             level = "debug",
@@ -437,7 +441,7 @@ mod checked {
                 enable_expensive_checks,
                 epoch_id,
                 move_vm,
-                temporary_store,
+                mut temporary_store,
                 mut gas_charger,
                 tx_ctx,
                 mutable_inputs,
@@ -451,6 +455,11 @@ mod checked {
                 authentication_result: authentication_execution_result,
                 gas_owner_authorized,
             } = self;
+            // Receiving objects can only come from the transaction inputs. The
+            // store gets them before any effects are built, so the effects are
+            // those of a store built with them.
+            temporary_store.set_receiving_objects(transaction_kind.receiving_objects());
+
             // The cancellation check of `authenticate_transaction` took the
             // cancelled objects, so the transaction execution gets none.
             let cancelled_objects = None;

@@ -43,6 +43,11 @@ pub trait AuthenticatedTransaction {
     /// [`Executor::authenticate_then_execute_transaction_to_effects`] does
     /// after the authenticators, with the same meaning for
     /// `certificate_deny_set` and `gas_owner_pays`, and produces the effects.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a receiving reference of the transaction is at a version
+    /// that is not valid. The input checks of a transaction refuse it.
     fn execute_to_effects(
         self: Box<Self>,
         certificate_deny_set: &HashSet<TransactionDigest>,

@@ -1405,6 +1405,9 @@ struct MoveAccountSponsorInputs {
     recipient: Address,
     /// The gas budget of the transfer; ten transfers' worth when not given.
     gas_budget: Option<u64>,
+    /// When given, the transfer names a receiving reference, which no command
+    /// uses, to an object of the sender at this version.
+    receiving_version: Option<Version>,
 }
 
 impl MoveAccountSponsorInputs {
@@ -1416,6 +1419,7 @@ impl MoveAccountSponsorInputs {
             gas_id: ObjectId::random(),
             recipient: get_key_pair::<AccountPrivateKey>().0,
             gas_budget: None,
+            receiving_version: None,
         }
     }
 }
@@ -1453,6 +1457,17 @@ impl MoveAccountSponsorSetup {
             Object::with_id_owner_for_testing(inputs.transfer_id, sender_address),
             Object::with_id_owner_for_testing(inputs.gas_id, sponsor_address),
         ]);
+        let receiving_id = inputs.receiving_version.map(|version| {
+            let id = ObjectId::random();
+            chain
+                .authority
+                .insert_genesis_object(Object::with_id_owner_version_for_testing(
+                    id,
+                    version,
+                    Owner::Address(sender_address),
+                ));
+            id
+        });
 
         let latest = |id: &ObjectId| chain.authority.get_object(id).unwrap().object_ref();
         let rgp = chain.reference_gas_price();
@@ -1460,6 +1475,11 @@ impl MoveAccountSponsorSetup {
         builder
             .transfer_object(inputs.recipient, latest(&inputs.transfer_id))
             .unwrap();
+        if let Some(receiving_id) = receiving_id {
+            builder
+                .input(CallArg::Receiving(latest(&receiving_id)))
+                .unwrap();
+        }
         let tx = Transaction::new_programmable_allow_sponsor(
             sender_address,
             vec![latest(&inputs.gas_id)],
@@ -2057,6 +2077,51 @@ async fn authenticators_on_their_own_run_in_the_order_of_execution() {
         failure.contains("sub status 2"),
         "the sponsor's failure must be reported: {failure}"
     );
+}
+
+/// A transfer of two Move accounts, both of whose authenticators cost several
+/// gas units and the sender's as `sender` says, naming a receiving reference
+/// at [`RECEIVING_VERSION`].
+async fn transfer_with_receiving_reference(sender: TestAuthenticator) -> MoveAccountSponsorSetup {
+    let inputs = MoveAccountSponsorInputs {
+        receiving_version: Some(RECEIVING_VERSION),
+        ..MoveAccountSponsorInputs::random()
+    };
+
+    MoveAccountSponsorSetup::new(
+        &inputs,
+        TestAccount::Account(sender),
+        TestAccount::Account(TestAuthenticator::PassesAfterLoop),
+        SponsorSignature::Second,
+    )
+    .await
+}
+
+/// A version above that of every object a [`TestChain`] holds.
+const RECEIVING_VERSION: Version = Version::from_u64(1_000_000);
+
+/// The effects of a transaction write its objects at one version above its
+/// inputs and its receiving references. The transaction body alone reads the
+/// receiving references, and they count for that version whether the Move
+/// authenticators pass, and the body runs, or fail.
+#[tokio::test]
+async fn effects_are_above_the_receiving_references_whether_authentication_passes_or_fails() {
+    for (sender, passes) in [
+        (TestAuthenticator::PassesAfterLoop, true),
+        (TestAuthenticator::Fails, false),
+    ] {
+        let setup = transfer_with_receiving_reference(sender).await;
+
+        let effects = setup.execute();
+
+        assert_eq!(
+            effects.status().is_success(),
+            passes,
+            "{:?}",
+            effects.status()
+        );
+        assert_eq!(effects.lamport_version(), RECEIVING_VERSION.next().unwrap());
+    }
 }
 
 /// Without the P-COOL flow, as on Mainnet and Testnet, authenticators keep

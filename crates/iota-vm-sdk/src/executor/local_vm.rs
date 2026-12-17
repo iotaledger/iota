@@ -301,9 +301,7 @@ impl LocalVm {
     ///
     /// Returns [`VmSdkError::SignatureVerification`] for an invalid
     /// standard-scheme signature, [`VmSdkError::UnsupportedProtocolVersion`]
-    /// when the protocol version predates Move authentication,
-    /// [`VmSdkError::Validation`] for a receiving reference at an invalid
-    /// version or naming an authenticator input, or another
+    /// when the protocol version predates Move authentication, or another
     /// [`VmSdkError`] on a VM fault. An authenticator that rejects or exceeds
     /// `max_auth_gas` is reported via the returned
     /// [`SignatureStatus::Failed`], not as an error.
