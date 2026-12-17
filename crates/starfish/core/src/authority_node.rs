@@ -851,42 +851,40 @@ pub(crate) mod tests {
 
         let mut expected_transactions = submitted_transactions.clone();
 
-        let start_time = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut last_committed_index = vec![0; num_of_authorities];
         let mut last_round_committed_blocks = vec![0; num_of_authorities];
-        let mut record_commit = |index: usize, committed_subdag: CommittedSubDag| {
-            for block_ref in &committed_subdag.base.committed_header_refs {
-                if block_ref.round > GENESIS_ROUND {
-                    let author_index = block_ref.author;
-                    last_round_committed_blocks[author_index] =
-                        max(last_round_committed_blocks[author_index], block_ref.round);
-                }
-            }
-
-            if index == stopped_authority_index.value() {
-                for txns in &committed_subdag.transactions {
-                    for txn in txns.transactions().iter().map(|t| t.data().to_vec()) {
-                        assert!(
-                            expected_transactions.remove(&txn),
-                            "Transaction not submitted or already seen: {txn:?}"
-                        );
+        let spread = |values: &[u32]| values.iter().max().unwrap() - values.iter().min().unwrap();
+        loop {
+            let mut record_commit = |index: usize, committed_subdag: CommittedSubDag| {
+                for block_ref in &committed_subdag.base.committed_header_refs {
+                    if block_ref.round > GENESIS_ROUND {
+                        let author_index = block_ref.author;
+                        last_round_committed_blocks[author_index] =
+                            max(last_round_committed_blocks[author_index], block_ref.round);
                     }
                 }
-            }
-            let commit_index = committed_subdag.commit_ref.index;
-            assert!(last_committed_index[index] < commit_index);
-            last_committed_index[index] = commit_index;
-            // Manually update the commit consumer monitor with the highest handled commit
-            consumer_monitors[index].set_highest_handled_commit(commit_index);
-        };
-        loop {
-            if start_time.elapsed() > Duration::from_secs(60) {
-                break;
-            }
+
+                if index == stopped_authority_index.value() {
+                    for txns in &committed_subdag.transactions {
+                        for txn in txns.transactions().iter().map(|t| t.data().to_vec()) {
+                            assert!(
+                                expected_transactions.remove(&txn),
+                                "Transaction not submitted or already seen: {txn:?}"
+                            );
+                        }
+                    }
+                }
+                let commit_index = committed_subdag.commit_ref.index;
+                assert!(last_committed_index[index] < commit_index);
+                last_committed_index[index] = commit_index;
+                // Manually update the commit consumer monitor with the highest handled commit
+                consumer_monitors[index].set_highest_handled_commit(commit_index);
+            };
             for (index, receiver) in output_receivers.iter_mut().enumerate() {
-                let deadline = Instant::now() + Duration::from_millis(25);
-                while Instant::now() < deadline {
-                    let remaining = deadline - Instant::now();
+                let pass_deadline = Instant::now() + Duration::from_millis(25);
+                while Instant::now() < pass_deadline {
+                    let remaining = pass_deadline - Instant::now();
                     if let Ok(Some(committed_subdag)) =
                         tokio::time::timeout(remaining, receiver.recv()).await
                     {
@@ -897,13 +895,21 @@ pub(crate) mod tests {
                     }
                 }
             }
-        }
 
-        // The loop above reads the receivers one after another while authorities keep
-        // committing; draining them without awaiting reads all of them at one moment.
-        for (index, receiver) in output_receivers.iter_mut().enumerate() {
-            while let Ok(committed_subdag) = receiver.try_recv() {
-                record_commit(index, committed_subdag);
+            // The pass above reads the receivers one after another while authorities keep
+            // committing; draining them without awaiting reads all of them at one moment.
+            for (index, receiver) in output_receivers.iter_mut().enumerate() {
+                while let Ok(committed_subdag) = receiver.try_recv() {
+                    record_commit(index, committed_subdag);
+                }
+            }
+
+            // Stop as soon as the asserts below hold.
+            let synced = expected_transactions.is_empty()
+                && spread(&last_committed_index) < 5
+                && spread(&last_round_committed_blocks) < 5;
+            if synced || Instant::now() >= deadline {
+                break;
             }
         }
 
