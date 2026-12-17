@@ -2543,10 +2543,6 @@ mod test {
     async fn test_core_set_min_propose_round() {
         telemetry_subscribers::init_for_testing();
         let (context, _keys) = Context::new_for_test(4);
-        let context = context.with_parameters(Parameters {
-            sync_last_known_own_block_timeout: Duration::from_millis(2_000),
-            ..Default::default()
-        });
         let mut fixture = CoreTestFixture::new(
             context.clone(),
             vec![1; 4],
