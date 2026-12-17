@@ -776,8 +776,8 @@ mod tests {
         }
     }
 
-    /// Tests that `missing_blocks()` correctly infers the authorities
-    /// referencing each missing block based on accepted blocks in the DAG.
+    /// `blocks_to_fetch()` lists, for each missing block, its own author and
+    /// the authors of the suspended blocks that reference it.
     #[tokio::test]
     async fn authorities_that_know_missing_blocks() {
         let (context, _key_pairs) = Context::new_for_test(4);
