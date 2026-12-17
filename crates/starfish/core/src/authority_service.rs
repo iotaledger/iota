@@ -4646,7 +4646,6 @@ mod tests {
         // Set up DAG with blocks
         let mut dag_builder = DagBuilder::new(context.clone());
         dag_builder.layers(1..=rounds).build();
-        // dag_builder.persist_all_blocks(dag_state.clone());
 
         // Get all block headers
         let mut all_block_headers: Vec<Vec<VerifiedBlockHeader>> = vec![];
@@ -4663,12 +4662,12 @@ mod tests {
 
         // Manually construct headers with commit votes
         let range = CommitRange::new(1..=rounds);
-        let commits = store.scan_commits(range.clone()).unwrap();
-        let mut commit_refs = vec![];
-        for commit in commits {
-            let commit_ref = commit.reference();
-            commit_refs.push(commit_ref);
-        }
+        let commit_refs: Vec<CommitRef> = store
+            .scan_commits(range.clone())
+            .unwrap()
+            .iter()
+            .map(TrustedCommit::reference)
+            .collect();
         let mut new_block_headers = vec![];
         let refs_to_headers_from_prev_round = all_block_headers[rounds as usize]
             .iter()
