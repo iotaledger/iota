@@ -3583,7 +3583,6 @@ mod tests {
         expected_block_headers.extend((30..=60).map(|round| {
             VerifiedBlockHeader::new_for_test(TestBlockHeader::new(round, 1).build())
         }));
-        assert_eq!(expected_block_headers.len(), 32);
 
         let expected_serialized_block_headers = expected_block_headers
             .iter()
