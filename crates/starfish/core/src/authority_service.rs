@@ -2568,7 +2568,6 @@ mod tests {
             TestBlockHeader::new_with_commitment(1, 0, &context, &mut encoder).build(),
         );
 
-        let service = fixture.authority_service.clone();
         let serialized_block_bundle = SerializedBlockBundle::try_from(input_block.clone()).unwrap();
 
         // Test sending a block from wrong peer
@@ -2590,18 +2589,16 @@ mod tests {
         }
 
         // Now send from correct peer
-        tokio::spawn(async move {
-            service
-                .handle_subscribed_block_bundle(
-                    context.committee.to_authority_index(0).unwrap(),
-                    serialized_block_bundle,
-                    &mut encoder,
-                    &mut StreamPosition::default(),
-                )
-                .await
-                .unwrap();
-        });
-        sleep(Duration::from_millis(200)).await; // wait for the block to be processed
+        fixture
+            .authority_service
+            .handle_subscribed_block_bundle(
+                context.committee.to_authority_index(0).unwrap(),
+                serialized_block_bundle,
+                &mut encoder,
+                &mut StreamPosition::default(),
+            )
+            .await
+            .unwrap();
         let blocks = fixture.core_dispatcher.get_blocks();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0], input_block);
@@ -3333,8 +3330,6 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        let service = fixture.authority_service.clone();
-
         let block_bundle_with_big_rounds = BlockBundle {
             verified_block: input_block.clone(),
             verified_headers: headers.clone(),
@@ -3439,18 +3434,16 @@ mod tests {
         .unwrap();
 
         // Send a correct bundle
-        tokio::spawn(async move {
-            service
-                .handle_subscribed_block_bundle(
-                    context.committee.to_authority_index(0).unwrap(),
-                    serialized_block_bundle,
-                    &mut encoder,
-                    &mut StreamPosition::default(),
-                )
-                .await
-                .unwrap();
-        });
-        sleep(Duration::from_millis(200)).await; // wait for the block to be processed
+        fixture
+            .authority_service
+            .handle_subscribed_block_bundle(
+                context.committee.to_authority_index(0).unwrap(),
+                serialized_block_bundle,
+                &mut encoder,
+                &mut StreamPosition::default(),
+            )
+            .await
+            .unwrap();
         let blocks = fixture.core_dispatcher.get_blocks();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0], input_block);
