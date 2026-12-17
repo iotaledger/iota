@@ -84,6 +84,9 @@ pub(crate) struct CommitObserver {
     /// Tracks the last commit index sent through the channel. Only solid
     /// commits are sent. Used to prevent resending already sent commits.
     last_sent_commit_index: CommitIndex,
+    /// The last commit in storage when this node started or finished fast
+    /// sync. Later commits were made by this node in this process.
+    last_recovered_commit_index: CommitIndex,
 }
 
 impl CommitObserver {
@@ -109,6 +112,7 @@ impl CommitObserver {
             dag_state,
             leader_schedule,
             last_sent_commit_index: last_processed_commit_index,
+            last_recovered_commit_index: 0,
         };
 
         observer
@@ -173,9 +177,15 @@ impl CommitObserver {
         // First, add the commits to the commit solidifier to make sure that the data is
         // available. This function returns not only the just-created commits but also
         // any pending ones that'd become solid since the last commit.
-        let (solid_sub_dags, missing_transactions) = self
+        let (mut solid_sub_dags, missing_transactions) = self
             .commit_solidifier
             .try_get_solid_sub_dags(&pending_sub_dags);
+        let committed_at = std::time::Instant::now();
+        for sub_dag in &mut solid_sub_dags {
+            if sub_dag.commit_ref.index > self.last_recovered_commit_index {
+                sub_dag.committed_at = Some(committed_at);
+            }
+        }
 
         tracing::trace!("Missing committed transactions {missing_transactions:#?}");
 
@@ -281,6 +291,7 @@ impl CommitObserver {
             last_commit_index >= last_processed_commit_index,
             "The consensus DB is behind the node DB!"
         );
+        self.last_recovered_commit_index = last_commit_index;
         if last_commit_index == 0 {
             info!("No commits to recover in commit observer");
             return Ok(());

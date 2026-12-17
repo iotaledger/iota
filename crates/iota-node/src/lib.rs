@@ -2698,7 +2698,7 @@ impl IotaNode {
             // starts here.
             let epoch_metrics = cur_epoch_store.epoch_metrics().clone();
             let next_epoch = cur_epoch_store.epoch() + 1;
-            epoch_metrics.begin_epoch_change(next_epoch);
+            epoch_metrics.begin_epoch_change(next_epoch, &cur_epoch_store.epoch_close_stages());
 
             // Safe to call because we are in the middle of reconfiguration.
             let latest_system_state = self

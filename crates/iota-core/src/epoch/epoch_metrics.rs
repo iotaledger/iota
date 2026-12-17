@@ -161,7 +161,8 @@ pub struct EpochMetrics {
     /// failed — always an invariant violation.
     pub deny_rule_update_execution_failures: IntCounter,
 
-    /// Milliseconds from the start of the last epoch change to each stage.
+    /// Milliseconds from the start of the last epoch change to each stage;
+    /// negative for the stages of closing the epoch before it.
     pub epoch_change_stage_ms: IntGaugeVec,
 
     /// Unix time in milliseconds at which the last epoch change started.
@@ -351,7 +352,7 @@ impl EpochMetrics {
             .unwrap(),
             epoch_change_stage_ms: register_int_gauge_vec_with_registry!(
                 "epoch_change_stage_ms",
-                "Milliseconds from the execution of the last checkpoint of the epoch to each stage of the epoch change",
+                "Milliseconds from the execution of the last checkpoint of the epoch to each stage of the epoch change, negative for the stages of closing the epoch before it",
                 &["stage"],
                 registry;
                 MetricLevel::Warn,
@@ -371,17 +372,27 @@ impl EpochMetrics {
 
     /// Starts recording the stages of the change to `target_epoch`, measured
     /// from now, and clears the stages of the previous change. Call it once
-    /// the last checkpoint of the previous epoch has been executed.
-    pub fn begin_epoch_change(&self, target_epoch: EpochId) {
+    /// the last checkpoint of the previous epoch has been executed, passing
+    /// the stages of closing that epoch that this process reached; they are
+    /// recorded with negative values.
+    pub fn begin_epoch_change(
+        &self,
+        target_epoch: EpochId,
+        epoch_close_stages: &[(&str, Instant)],
+    ) {
         let start_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
+        let start = Instant::now();
         let mut epoch_change = self.epoch_change.lock();
         self.epoch_change_stage_ms.reset();
         self.epoch_change_start_timestamp_ms
             .set(start_unix_ms as i64);
-        *epoch_change = Some((target_epoch, Instant::now()));
+        *epoch_change = Some((target_epoch, start));
+        for (stage, at) in epoch_close_stages {
+            self.set_epoch_change_stage(start, stage, *at);
+        }
     }
 
     /// Records that the change to `target_epoch` reached `stage` at `at`.
@@ -400,9 +411,17 @@ impl EpochMetrics {
         else {
             return;
         };
+        self.set_epoch_change_stage(*start, stage, at);
+    }
+
+    fn set_epoch_change_stage(&self, start: Instant, stage: &str, at: Instant) {
+        let ms = match at.checked_duration_since(start) {
+            Some(after) => after.as_millis() as i64,
+            None => -(start.duration_since(at).as_millis() as i64),
+        };
         self.epoch_change_stage_ms
             .with_label_values(&[stage])
-            .set(at.saturating_duration_since(*start).as_millis() as i64);
+            .set(ms);
     }
 
     /// Records that the change to `target_epoch` reached `stage` now.
@@ -427,7 +446,7 @@ mod tests {
                 .get()
         };
         metrics.record_epoch_change_stage_now(5, "no_change");
-        metrics.begin_epoch_change(4);
+        metrics.begin_epoch_change(4, &[]);
         metrics.record_epoch_change_stage(
             4,
             "previous_change",
@@ -435,11 +454,13 @@ mod tests {
         );
         assert!(stage("previous_change") >= 1);
 
-        metrics.begin_epoch_change(5);
+        let closed = Instant::now() - Duration::from_millis(20);
+        metrics.begin_epoch_change(5, &[("closed", closed)]);
         metrics.record_epoch_change_stage_now(4, "other_epoch");
         metrics.record_epoch_change_stage(5, "stage", Instant::now() + Duration::from_millis(30));
 
         assert!(stage("stage") >= 30);
+        assert!(stage("closed") <= -20);
         assert!(metrics.epoch_change_start_timestamp_ms.get() > 0);
         // Beginning a change clears the stages of the previous one.
         for ignored in ["no_change", "previous_change", "other_epoch"] {

@@ -380,6 +380,12 @@ impl CheckpointExecutor {
         debug!("executing checkpoint");
         let sequence_number = checkpoint.sequence_number;
         let is_last_checkpoint_of_epoch = checkpoint.is_last_checkpoint_of_epoch();
+        if is_last_checkpoint_of_epoch {
+            self.epoch_store.record_epoch_close_stage(
+                "last_checkpoint_execution_started",
+                std::time::Instant::now(),
+            );
+        }
 
         checkpoint.report_checkpoint_age(&self.metrics.checkpoint_contents_age);
         self.backpressure_manager

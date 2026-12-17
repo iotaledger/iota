@@ -7,6 +7,7 @@ use std::{
     hash::Hash,
     num::NonZeroUsize,
     sync::Arc,
+    time::Instant,
 };
 
 use arc_swap::ArcSwap;
@@ -150,6 +151,9 @@ pub struct ConsensusHandler<C> {
     /// on, the per-commit duplicate check keeps one copy of a user
     /// transaction per author.
     pcool_flow: bool,
+    /// Whether the first commit of the epoch with a user transaction was
+    /// recorded.
+    user_transaction_committed: bool,
     transaction_scheduler: AsyncTransactionScheduler,
     /// Marks commits fully executed in the P-COOL handler object state;
     /// `None` unless this node keeps the handler object state. Held only
@@ -214,6 +218,7 @@ impl<C> ConsensusHandler<C> {
                 NonZeroUsize::new(randomize_cache_capacity_in_tests(PROCESSED_CACHE_CAP)).unwrap(),
             ),
             pcool_flow,
+            user_transaction_committed: false,
             transaction_scheduler,
             _execution_watcher: execution_watcher,
             backpressure_subscriber,
@@ -272,6 +277,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         consensus_output: impl ConsensusOutputAPI,
         block_transactions: ConsensusOutputTransactions,
     ) -> Result<(), RuntimeShutdown> {
+        self.record_epoch_start_commit_stages(&consensus_output, &block_transactions);
         let epoch_store = self.epoch_store.clone();
         // Only the P-COOL flow switches a validator to executing synced
         // checkpoints within an epoch.
@@ -324,6 +330,40 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                 }
                 result
             }
+        }
+    }
+
+    /// Records the first commit of the epoch, and the first with a user
+    /// transaction, at the time this node committed them. Called before the
+    /// commit can wait or be skipped.
+    fn record_epoch_start_commit_stages(
+        &mut self,
+        consensus_output: &impl ConsensusOutputAPI,
+        block_transactions: &ConsensusOutputTransactions,
+    ) {
+        let Some(committed_at) = consensus_output.committed_at() else {
+            return;
+        };
+        let epoch = self.epoch_store.epoch();
+        if consensus_output.commit_sub_dag_index() == 1 {
+            self.epoch_store
+                .metrics
+                .record_epoch_change_stage(epoch, "first_commit", committed_at);
+        }
+        if !self.user_transaction_committed
+            && block_transactions
+                .iter()
+                .flat_map(|(_, transactions)| transactions)
+                .any(|(transaction, _)| {
+                    transaction.is_user_certificate() || transaction.kind.is_user_transaction()
+                })
+        {
+            self.user_transaction_committed = true;
+            self.epoch_store.metrics.record_epoch_change_stage(
+                epoch,
+                "first_user_commit",
+                committed_at,
+            );
         }
     }
 
@@ -1215,6 +1255,8 @@ pub struct ConsensusCommitInfo {
     pub round: u64,
     pub timestamp: u64,
     pub consensus_commit_digest: ConsensusCommitDigest,
+    /// When this node committed the sub-dag, if it did so in this process.
+    pub committed_at: Option<Instant>,
 
     skip_consensus_commit_prologue_in_test: bool,
 }
@@ -1226,6 +1268,7 @@ impl ConsensusCommitInfo {
             round: consensus_output.leader_round(),
             timestamp: consensus_output.commit_timestamp_ms(),
             consensus_commit_digest: consensus_output.consensus_digest(),
+            committed_at: consensus_output.committed_at(),
 
             skip_consensus_commit_prologue_in_test: false,
         }
@@ -1242,6 +1285,7 @@ impl ConsensusCommitInfo {
             round: commit_round,
             timestamp: commit_timestamp,
             consensus_commit_digest: ConsensusCommitDigest::default(),
+            committed_at: None,
             skip_consensus_commit_prologue_in_test,
         }
     }

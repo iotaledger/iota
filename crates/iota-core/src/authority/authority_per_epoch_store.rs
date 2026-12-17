@@ -976,6 +976,9 @@ pub struct AuthorityPerEpochStore {
     /// because it's a metric that doesn't have to be available for each
     /// epoch, and it's only used during the last few seconds of an epoch.
     epoch_close_time: RwLock<Option<Instant>>,
+    /// When this process first reached each stage of closing the epoch, for
+    /// the epoch change stage metric.
+    epoch_close_stages: Mutex<Vec<(&'static str, std::time::Instant)>>,
     pub(crate) metrics: Arc<EpochMetrics>,
     epoch_start_configuration: Arc<EpochStartConfiguration>,
 
@@ -1659,6 +1662,7 @@ impl AuthorityPerEpochStore {
             version_assignment_mutex_table: MutexTable::new(MUTEX_TABLE_SIZE),
             epoch_open_time: current_time,
             epoch_close_time: Default::default(),
+            epoch_close_stages: Default::default(),
             metrics,
             epoch_start_configuration,
             execution_component,
@@ -6825,6 +6829,7 @@ impl AuthorityPerEpochStore {
             output,
             end_of_publish_transactions,
             commit_has_deferred_txns,
+            consensus_commit_info.committed_at,
         )?;
 
         Ok((
@@ -6843,6 +6848,7 @@ impl AuthorityPerEpochStore {
         output: &mut ConsensusCommitOutput,
         transactions: &[VerifiedSequencedConsensusTransaction],
         commit_has_deferred_txns: bool,
+        committed_at: Option<std::time::Instant>,
     ) -> IotaResult<(
         Option<RwLockWriteGuard<'_, ReconfigState>>,
         bool, // true if final round
@@ -6899,6 +6905,9 @@ impl AuthorityPerEpochStore {
                     let mut l = self.get_reconfig_state_write_lock_guard();
                     l.close_all_certs();
                     output.store_reconfig_state(l.clone());
+                    if let Some(committed_at) = committed_at {
+                        self.record_epoch_close_stage("end_of_publish_quorum", committed_at);
+                    }
                     // Holding this lock until end of
                     // process_consensus_transactions_and_commit_boundary() where we write batch to
                     // DB
@@ -7869,6 +7878,31 @@ impl AuthorityPerEpochStore {
             self.metrics
                 .epoch_pending_certs_processed_time_since_epoch_close_ms
                 .set(epoch_close_time.elapsed().as_millis() as i64);
+        }
+    }
+
+    /// Records that this process reached the stage `stage` of closing the
+    /// epoch at `at`, unless it reached it before.
+    pub(crate) fn record_epoch_close_stage(&self, stage: &'static str, at: std::time::Instant) {
+        let mut stages = self.epoch_close_stages.lock();
+        if !stages.iter().any(|(recorded, _)| *recorded == stage) {
+            stages.push((stage, at));
+        }
+    }
+
+    /// The stages of closing the epoch that this process reached, and when.
+    /// Empty unless this process committed the sub-dag that reached the
+    /// EndOfPublish quorum: after a restart that commit is replayed without
+    /// its commit time, and the later stages would time the restart.
+    pub fn epoch_close_stages(&self) -> Vec<(&'static str, std::time::Instant)> {
+        let stages = self.epoch_close_stages.lock();
+        if stages
+            .iter()
+            .any(|(stage, _)| *stage == "end_of_publish_quorum")
+        {
+            stages.clone()
+        } else {
+            Vec::new()
         }
     }
 
