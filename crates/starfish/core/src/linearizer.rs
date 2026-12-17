@@ -1274,57 +1274,35 @@ mod tests {
         let all_authorities: Vec<AuthorityIndex> = (0..num_authorities as u8)
             .map(AuthorityIndex::new_for_test)
             .collect();
-        let leader_author = AuthorityIndex::new_for_test(1);
-        let orphan_author = AuthorityIndex::new_for_test(2);
 
-        let mut dag_builder = DagBuilder::new(context);
-        dag_builder
-            .layers(1..=4)
-            .build()
-            .persist_layers(dag_state.clone());
-        let round_4 = dag_builder.block_headers(4..=4);
-        let orphan_ref = round_4
+        // The round-5 leader B5 acknowledges every round-4 block but does not
+        // reference the orphan C4; the others reference every round-4 block.
+        let dag_builder = parse_dag(
+            "DAG {
+                Round 0 : { 4 },
+                Round 1 : { * },
+                Round 2 : { * },
+                Round 3 : { * },
+                Round 4 : { * },
+                Round 5 : {
+                    A -> [*],
+                    B -> ([-C4],[*]),
+                    C -> [*],
+                    D -> [*],
+                },
+                Round 6 : { * },
+                Round 7 : { * },
+            }",
+        )
+        .expect("Invalid dag");
+        dag_builder.persist_all_blocks(dag_state);
+        let leader = dag_builder.leader_block(5).unwrap();
+        let orphan_ref = dag_builder
+            .block_headers(4..=4)
             .iter()
-            .find(|b| b.author() == orphan_author)
+            .find(|b| b.author() == AuthorityIndex::new_for_test(2))
             .unwrap()
             .reference();
-        // The round-5 leader acknowledges every round-4 block but does not
-        // reference the orphan.
-        let mut ancestors = vec![
-            round_4
-                .iter()
-                .find(|b| b.author() == leader_author)
-                .unwrap()
-                .reference(),
-        ];
-        ancestors.extend(
-            round_4
-                .iter()
-                .filter(|b| b.author() != leader_author && b.author() != orphan_author)
-                .map(|b| b.reference()),
-        );
-        let leader = VerifiedBlockHeader::new_for_test(
-            TestBlockHeader::new(5, leader_author.value() as u8)
-                .set_ancestors(ancestors)
-                .set_acknowledgments(round_4.iter().map(|b| b.reference()).collect())
-                .build(),
-        );
-        dag_state
-            .write()
-            .accept_block_header(leader.clone(), DataSource::Test);
-        // The others build round 5 on every round-4 block, and round 6 on top.
-        dag_builder
-            .layers(5..=5)
-            .authorities(vec![leader_author])
-            .skip_block()
-            .build()
-            .persist_layers(dag_state.clone());
-        dag_builder.layers(6..=7).build().persist_layers(dag_state);
-        let second_leader = dag_builder
-            .block_headers(6..=6)
-            .into_iter()
-            .find(|b| b.author() == AuthorityIndex::new_for_test(0))
-            .unwrap();
 
         let first = linearizer.get_pending_sub_dags(vec![(
             leader,
@@ -1347,7 +1325,7 @@ mod tests {
         );
 
         let second = linearizer.get_pending_sub_dags(vec![(
-            second_leader,
+            dag_builder.leader_block(6).unwrap(),
             CommitMetastate::Standard,
             vec![],
         )]);
