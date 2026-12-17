@@ -512,33 +512,28 @@ pub(crate) struct SerializedTransactionsV2 {
 
 #[cfg(test)]
 mod tests {
-    use rand::{rng, seq::IteratorRandom};
-
     use super::*;
     use crate::TestBlockHeader;
+
     #[test]
     fn test_block_bundle_useful_authorities_set_bitmask_conversion() {
         let block = VerifiedBlock::new_for_test(TestBlockHeader::new(0u32, 0u8).build());
-        // Generate a random sample of AuthorityIndex values (from 0..=255).
-        let mut rng = rng();
-        let useful_authorities: BTreeSet<AuthorityIndex> = (0u8..=255)
-            .sample(&mut rng, 50) // pick 50 random distinct authorities
-            .into_iter()
-            .map(AuthorityIndex::from)
-            .collect();
+        // Different sets, each with an index in every 64-bit word of the bitmask.
+        let headers_authors =
+            BTreeSet::from([0, 63, 64, 127, 128, 255].map(AuthorityIndex::new_for_test));
+        let shards_authors = BTreeSet::from([1, 65, 130, 200].map(AuthorityIndex::new_for_test));
 
         let block_bundle = BlockBundle {
             verified_block: block,
             verified_headers: vec![],
             serialized_shards: vec![],
-            useful_headers_authors: useful_authorities.clone(),
-            useful_shards_authors: useful_authorities.clone(),
+            useful_headers_authors: headers_authors.clone(),
+            useful_shards_authors: shards_authors.clone(),
         };
         let serialized_bundle = SerializedBlockBundle::try_from(block_bundle).unwrap();
-        let serialized_bundle_parts =
-            SerializedBlockBundleParts::try_from(serialized_bundle).unwrap();
-        let converted_useful_authorities = serialized_bundle_parts.useful_headers_authors();
-        assert_eq!(useful_authorities, converted_useful_authorities);
+        let parts = SerializedBlockBundleParts::try_from(serialized_bundle).unwrap();
+        assert_eq!(parts.useful_headers_authors(), headers_authors);
+        assert_eq!(parts.useful_shards_authors(), shards_authors);
     }
 
     fn bundle_parts_for_test() -> SerializedBlockBundleParts {
