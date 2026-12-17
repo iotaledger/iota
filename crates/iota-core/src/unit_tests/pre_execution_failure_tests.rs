@@ -37,8 +37,9 @@ use iota_types::{
     object::{OBJECT_START_VERSION, Object},
     programmable_transaction_builder::ProgrammableTransactionBuilder,
     transaction::{
-        CallArg, CheckedInputObjects, TEST_ONLY_GAS_UNIT_FOR_PUBLISH,
-        TEST_ONLY_GAS_UNIT_FOR_TRANSFER, TransactionAPI, TransactionEnvelope,
+        CallArg, CheckedInputObjects, InputObjectKind, InputObjects, ObjectReadResult,
+        ObjectReadResultKind, TEST_ONLY_GAS_UNIT_FOR_PUBLISH, TEST_ONLY_GAS_UNIT_FOR_TRANSFER,
+        TransactionAPI, TransactionEnvelope,
     },
     utils::{to_sender_signed_transaction, to_sender_signed_transaction_with_optional_sponsor},
 };
@@ -1433,6 +1434,9 @@ enum FirstStepInputs {
     Authenticators,
     /// Those of the authenticators and of the transaction, as in execution.
     AuthenticatorsAndTransaction,
+    /// Those of the authenticators and an input that consensus cancelled
+    /// because randomness is unavailable.
+    AuthenticatorsAndCancelledInput,
 }
 
 /// A [`TestChain`] with a transfer from a sender authenticated by a Move
@@ -1622,12 +1626,26 @@ impl MoveAccountSponsorSetup {
             sender_authenticator_function_ref,
             sponsor_authenticator_function_ref,
         };
+        let cancelled_input_objects =
+            CheckedInputObjects::new_with_checked_transaction_inputs(InputObjects::new(vec![
+                ObjectReadResult::new(
+                    InputObjectKind::SharedMoveObject {
+                        id: ObjectId::RANDOMNESS_STATE,
+                        initial_shared_version: OBJECT_START_VERSION,
+                        mutable: false,
+                    },
+                    ObjectReadResultKind::CancelledTransactionObject(
+                        Version::RANDOMNESS_UNAVAILABLE,
+                    ),
+                ),
+            ]));
         let input_objects = authenticators
             .iter()
             .map(|resolved| &resolved.input_objects)
             .chain(match inputs {
                 FirstStepInputs::Authenticators => None,
                 FirstStepInputs::AuthenticatorsAndTransaction => Some(&tx_checked_input_objects),
+                FirstStepInputs::AuthenticatorsAndCancelledInput => Some(&cancelled_input_objects),
             })
             .collect::<Vec<_>>();
         let aggregated_input_objects =
@@ -2160,6 +2178,33 @@ async fn authenticators_do_not_depend_on_the_inputs_of_the_transaction_body() {
             result_as_in_execution.map_err(|error| error.kind().clone())
         );
     }
+}
+
+/// When the executor's first step is given a cancelled input, the Move
+/// authenticators do not run, also without the transaction body: the result
+/// is the cancellation, not reported as a failed authentication, and no gas
+/// is used.
+#[tokio::test]
+async fn authenticators_on_their_own_do_not_run_on_a_cancelled_input() {
+    let setup = MoveAccountSponsorSetup::new(
+        &MoveAccountSponsorInputs::random(),
+        TestAccount::Account(TestAuthenticator::PassesAfterLoop),
+        TestAccount::Account(TestAuthenticator::PassesAfterLoop),
+        SponsorSignature::Second,
+    )
+    .await;
+
+    let (units, gas_status, result) =
+        setup.authenticate_without_body(2, FirstStepInputs::AuthenticatorsAndCancelledInput);
+
+    assert_eq!(
+        result
+            .expect_err("a cancelled transaction must fail")
+            .kind(),
+        &ExecutionErrorKind::ExecutionCanceledDueToRandomnessUnavailable
+    );
+    assert_eq!(units, 0);
+    assert_eq!(gas_status.gas_used(), 0);
 }
 
 /// The effects of a transaction write its objects at one version above its
