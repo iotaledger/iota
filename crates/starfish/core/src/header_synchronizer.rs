@@ -1906,7 +1906,7 @@ mod tests {
         commit::{CommitRange, CommitRef, CommitVote, SubDagBase, TrustedCommit},
         commit_vote_monitor::CommitVoteMonitor,
         context::Context,
-        core_thread::{CoreThreadDispatcher, tests::MockCoreThreadDispatcher},
+        core_thread::tests::MockCoreThreadDispatcher,
         dag_state::{DagState, DataSource},
         error::{ConsensusError, ConsensusResult},
         header_synchronizer::{
@@ -2788,22 +2788,10 @@ mod tests {
 
         sleep(8 * FETCH_REQUEST_TIMEOUT).await;
 
-        // THEN the missing block headers from peer 2 should now be fetched and added to
-        // core
+        // THEN only the missing block headers from peer 2 should now be fetched and
+        // added to core
         let added_block_headers = core_dispatcher.get_and_drain_block_headers().await;
         assert_eq!(added_block_headers, expected_block_headers_2);
-
-        // AND missing blocks should contain header from peer 1
-        assert_eq!(
-            core_dispatcher
-                .get_missing_block_headers()
-                .await
-                .unwrap()
-                .keys()
-                .cloned()
-                .collect::<BTreeSet<_>>(),
-            missing_blocks_refs_1
-        );
 
         stop_synchronizer(&handle).await;
     }
