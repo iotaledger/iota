@@ -695,8 +695,7 @@ mod tests {
             context.clone(),
             LeaderSwapTable::default(),
         ));
-        let mut linearizer =
-            Linearizer::new(context.clone(), dag_state.clone(), leader_schedule.clone());
+        let mut linearizer = Linearizer::new(context.clone(), dag_state.clone(), leader_schedule);
         let wave_length = WAVE_LENGTH;
 
         let leader_round_wave_1 = 3;
@@ -709,22 +708,17 @@ mod tests {
         // Now retrieve all the blocks up to round leader_round_wave_1 - 1
         // And then only the leader of round leader_round_wave_1
         // Also store those to DagState
+        let first_leader = dag_builder
+            .leader_block(leader_round_wave_1)
+            .expect("Wave 1 leader round block should exist");
         let mut block_headers_wave_1 = dag_builder.block_headers(0..=leader_round_wave_1 - 1);
-        block_headers_wave_1.push(
-            dag_builder
-                .leader_block(leader_round_wave_1)
-                .expect("Leader block should have been found"),
-        );
+        block_headers_wave_1.push(first_leader.clone());
         dag_state
             .write()
             .accept_block_headers(block_headers_wave_1.clone(), DataSource::Test);
 
-        let first_leader = dag_builder
-            .leader_block(leader_round_wave_1)
-            .expect("Wave 1 leader round block should exist");
-        let mut last_commit_index = 1;
         let first_commit_data = TrustedCommit::new_for_test(
-            last_commit_index,
+            1,
             CommitDigest::MIN,
             0,
             first_leader.reference(),
@@ -741,16 +735,12 @@ mod tests {
         let mut block_headers_wave_2 =
             dag_builder.block_headers(leader_round_wave_1..=leader_round_wave_2 - 1);
         // Filter out leader block of round `leader_round_wave_1`
-        block_headers_wave_2.retain(|block| {
-            !(block.round() == leader_round_wave_1
-                && block.author() == leader_schedule.elect_leader(leader_round_wave_1))
-        });
+        block_headers_wave_2.retain(|block| block.reference() != first_leader.reference());
         // Add the leader block of round `leader_round_wave_2`
-        block_headers_wave_2.push(
-            dag_builder
-                .leader_block(leader_round_wave_2)
-                .expect("Leader block should have been found"),
-        );
+        let leader = dag_builder
+            .leader_block(leader_round_wave_2)
+            .expect("Leader block should exist");
+        block_headers_wave_2.push(leader.clone());
         // Write them in dag state
         dag_state
             .write()
@@ -761,28 +751,13 @@ mod tests {
             .map(|block| block.reference())
             .collect();
 
-        // Now get the latest leader which is the leader round of wave 2
-        let leader = dag_builder
-            .leader_block(leader_round_wave_2)
-            .expect("Leader block should exist");
-
-        last_commit_index += 1;
-        let expected_second_commit = TrustedCommit::new_for_test(
-            last_commit_index,
-            CommitDigest::MIN,
-            0,
-            leader.reference(),
-            block_refs_wave_2.clone(),
-            vec![],
-        );
-
         let commit = linearizer.get_pending_sub_dags(with_standard_metastate(vec![leader.clone()]));
         assert_eq!(commit.len(), 1);
 
         let subdag = &commit[0];
         tracing::info!("{subdag:?}");
         assert_eq!(subdag.leader, leader.reference());
-        assert_eq!(subdag.commit_ref.index, expected_second_commit.index());
+        assert_eq!(subdag.commit_ref.index, 2);
 
         let expected_ts = median_timestamp_by_stake(
             &context,
@@ -803,7 +778,7 @@ mod tests {
             .sort_by(|a, b| a.round.cmp(&b.round).then_with(|| a.author.cmp(&b.author)));
         assert_eq!(subdag.committed_header_refs, block_refs_wave_2);
         for block_ref in subdag.base.committed_header_refs.iter() {
-            assert!(block_ref.round <= expected_second_commit.leader().round);
+            assert!(block_ref.round <= leader.round());
         }
     }
 
