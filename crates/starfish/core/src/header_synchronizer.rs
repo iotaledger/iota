@@ -3463,7 +3463,7 @@ mod tests {
         assert_eq!(start.elapsed(), FETCH_REQUEST_TIMEOUT);
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn known_before_periodic_peer_fetch_larger_scenario() {
         use std::{
             collections::{BTreeMap, BTreeSet},
