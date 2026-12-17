@@ -1204,11 +1204,10 @@ pub(crate) mod tests {
         );
         boot_counters[index_2] += 1;
         authorities.insert(index_2, authority);
-        sleep(Duration::from_secs(5)).await;
 
         // We wait until we see at least one committed block authored from this
         // authority
-        let received_from_authority_1 = timeout(Duration::from_secs(10), async {
+        let received_from_authority_1 = timeout(Duration::from_secs(15), async {
             'outer: while let Some(result) = output_receivers[index_1].recv().await {
                 for block_ref in &result.base.committed_header_refs {
                     if block_ref.round > GENESIS_ROUND && block_ref.author == index_1 {
