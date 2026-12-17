@@ -3465,18 +3465,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn known_before_periodic_peer_fetch_larger_scenario() {
-        use std::{
-            collections::{BTreeMap, BTreeSet},
-            sync::Arc,
-        };
-
-        use parking_lot::RwLock;
-
-        use crate::{
-            block_header::{Round, TestBlockHeader},
-            context::Context,
-        };
-
         // 1) Setup a 10-node context, in-memory DAG, and inflight map
         let (ctx, _) = Context::new_for_test(10);
         let context = Arc::new(ctx);
