@@ -17,7 +17,6 @@ use crate::{
     block_header::{BlockHeaderAPI, BlockRef, GENESIS_ROUND, Round, Slot, VerifiedBlockHeader},
     commit::{CommitMetastate, DecidedLeader, Decision, LeaderStatus, WAVE_LENGTH},
     context::Context,
-    core::EPOCH_START_ROUNDS_TO_LOG,
     dag_state::DagState,
     leader_schedule::LeaderSchedule,
     stake_aggregator::{QuorumThreshold, StakeAggregator},
@@ -531,9 +530,6 @@ impl Committer {
                 .into_decided_leader()
                 .expect("is_resolved implies a DecidedLeader");
             self.update_metrics(&decided_leader, decision);
-            if decided_leader.slot().round <= EPOCH_START_ROUNDS_TO_LOG {
-                tracing::info!("Decided leader {decided_leader}, {decision:?}");
-            }
             decided_leaders.push(decided_leader);
         }
         if !decided_leaders.is_empty() {

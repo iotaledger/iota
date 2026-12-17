@@ -130,8 +130,8 @@ pub(crate) struct Core {
     proposal_rate_limiter: BlockRateLimiter,
 }
 
-/// Rounds up to this one are logged when the threshold clock reaches them,
-/// when their leader block is accepted and when their leader is decided.
+/// Rounds up to this one are logged when the threshold clock reaches them
+/// and when their leader block is accepted.
 pub(crate) const EPOCH_START_ROUNDS_TO_LOG: Round = 15;
 
 #[derive(Eq, PartialEq, Copy, Clone, Debug)]
