@@ -888,62 +888,17 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn commit_syncer_start_and_pause_scheduling() {
         // SETUP
-        let (context, _) = Context::new_for_test(4);
-        // Use smaller batches and fetch limits for testing.
-        let context = Context {
-            own_index: AuthorityIndex::new_for_test(3),
-            parameters: Parameters {
-                commit_sync_batch_size: 5,
-                commit_sync_batches_ahead: 5,
-                commit_sync_parallel_fetches: 5,
-                max_headers_per_commit_sync_fetch: 5,
-                ..context.parameters
-            },
-            ..context
-        };
-        let context = Arc::new(context);
-        let block_verifier = Arc::new(NoopBlockVerifier {});
-        let core_thread_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let network_client = Arc::new(FakeNetworkClient::default());
-        let store: Arc<dyn Store> = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let commit_consumer_monitor = Arc::new(CommitConsumerMonitor::new(0));
-
-        let transactions_synchronizer =
-            crate::transactions_synchronizer::TransactionsSynchronizer::start(
-                network_client.clone(),
-                context.clone(),
-                core_thread_dispatcher.clone(),
-                dag_state.clone(),
-                block_verifier.clone(),
-            );
-        let header_synchronizer = HeaderSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_thread_dispatcher.clone(),
-            commit_vote_monitor.clone(),
-            transactions_synchronizer,
-            block_verifier.clone(),
-            dag_state.clone(),
-            false,
-            None,
-            Arc::new(MisbehaviorStore::new(&context)),
-        );
-
-        let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
-        let mut commit_syncer = RegularCommitSyncer::new(
-            context,
-            core_thread_dispatcher,
-            commit_vote_monitor.clone(),
-            commit_consumer_monitor.clone(),
-            network_client,
-            block_verifier,
-            dag_state,
-            header_synchronizer,
-            misbehavior_store,
+        let (mut context, _) = Context::new_for_test(4);
+        // Use smaller batches for testing.
+        context.parameters.commit_sync_batch_size = 5;
+        context.parameters.commit_sync_batches_ahead = 5;
+        let mut commit_syncer = make_syncer(
+            Arc::new(context),
+            Arc::new(FakeNetworkClient::default()),
             None,
         );
+        let commit_vote_monitor = commit_syncer.inner.commit_vote_monitor.clone();
+        let commit_consumer_monitor = commit_syncer.inner.commit_consumer_monitor.clone();
 
         // Check initial state.
         assert!(commit_syncer.pending_fetches.is_empty());
