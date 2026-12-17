@@ -788,23 +788,9 @@ mod tests {
         let mut dag_builder = DagBuilder::new(context.clone());
         dag_builder.layers(1..=3).build();
 
-        let all_blocks = dag_builder
-            .block_headers
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-
-        let blocks_round_2 = all_blocks
-            .iter()
-            .filter(|block| block.round() == 2)
-            .cloned()
-            .collect::<Vec<_>>();
-
-        let blocks_round_1 = all_blocks
-            .iter()
-            .filter(|block| block.round() == 1)
-            .map(|block| block.reference())
-            .collect::<BTreeSet<_>>();
+        // One block per authority in each round, in authority order.
+        let blocks_round_1 = dag_builder.block_headers(1..=1);
+        let blocks_round_2 = dag_builder.block_headers(2..=2);
 
         let store = Arc::new(MemStore::new());
         let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
@@ -814,22 +800,18 @@ mod tests {
         let (_, missing_blocks) = block_manager
             .try_accept_block_headers(vec![blocks_round_2[0].clone()], DataSource::Test);
         // Blocks from round 1 are all missing, since the DAG is fully connected
-        assert_eq!(missing_blocks, blocks_round_1);
+        assert_eq!(
+            missing_blocks,
+            blocks_round_1
+                .iter()
+                .map(|block| block.reference())
+                .collect::<BTreeSet<_>>()
+        );
 
         let missing_blocks_with_authorities = block_manager.blocks_to_fetch();
 
-        let block_round_1_authority_0 = all_blocks
-            .iter()
-            .filter(|block| block.round() == 1 && block.author() == AuthorityIndex::new_for_test(0))
-            .map(|block| block.reference())
-            .next()
-            .unwrap();
-        let block_round_1_authority_1 = all_blocks
-            .iter()
-            .filter(|block| block.round() == 1 && block.author() == AuthorityIndex::new_for_test(1))
-            .map(|block| block.reference())
-            .next()
-            .unwrap();
+        let block_round_1_authority_0 = blocks_round_1[0].reference();
+        let block_round_1_authority_1 = blocks_round_1[1].reference();
         assert_eq!(
             missing_blocks_with_authorities[&block_round_1_authority_0],
             BTreeSet::from([AuthorityIndex::new_for_test(0)])
