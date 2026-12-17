@@ -327,7 +327,8 @@ pub(super) fn normalize(err: &IotaError) -> Weight {
 type ClientAndAccess = (Option<IpAddr>, ClientAccess);
 
 /// Records a single traffic tally. No-op if traffic control is disabled, or
-/// if an allow rule serves the client, since no policy counts such a client.
+/// if an allow rule serves the client, or if dry run serves a request that the
+/// node would refuse, since no policy counts such a client.
 fn record_tally(
     traffic_controller: Option<&Arc<TrafficController>>,
     (client, access): ClientAndAccess,
