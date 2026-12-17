@@ -1049,7 +1049,7 @@ mod tests {
         use super::make_syncer;
         use crate::{
             BlockRef, CommitIndex, Transaction,
-            block_header::{TestBlockHeader, TransactionsCommitment, VerifiedBlockHeader},
+            block_header::{TestBlockHeader, VerifiedBlockHeader},
             commit::{CommitAPI as _, CommitDigest, CommitRange, TrustedCommit},
             commit_syncer::{
                 Inner,
@@ -1206,29 +1206,16 @@ mod tests {
             let context = Arc::new(Context::new_for_test(4).0);
             let (commits, block_headers, _) = commit_response(&context, 2, 1);
             // Serve a transaction for a round no commit in the range commits to.
-            let serialized = Transaction::serialize(&[Transaction::new(vec![9u8; 16])]).unwrap();
-            let mut encoder = create_encoder(&context);
-            let commitment = TransactionsCommitment::compute_transactions_commitment(
-                &serialized,
+            let (_, entry) = payload_entry(
                 &context,
-                &mut encoder,
-            )
-            .unwrap();
-            let transactions = vec![
-                bcs::to_bytes(&SerializedTransactionsV2 {
-                    transaction_ref: TransactionRef {
-                        round: 3,
-                        author: AuthorityIndex::new_for_test(0),
-                        transactions_commitment: commitment,
-                    },
-                    serialized_transactions: serialized,
-                })
-                .unwrap()
-                .into(),
-            ];
+                &mut create_encoder(&context),
+                3,
+                0,
+                &[Transaction::new(vec![9u8; 16])],
+            );
 
             let (result, inner) =
-                run_fetch_once(commits, block_headers, transactions, context).await;
+                run_fetch_once(commits, block_headers, vec![entry], context).await;
 
             let err = result.unwrap_err();
             assert!(
