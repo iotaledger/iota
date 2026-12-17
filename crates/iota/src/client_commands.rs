@@ -2727,7 +2727,8 @@ impl Debug for IotaClientCommandResult {
                 let raw_object = raw_object_read.object()?;
                 Ok(serde_json::to_string_pretty(&raw_object)?)
             }
-            _ => Ok(serde_json::to_string_pretty(self)?),
+            // Events hold their JSON as text, which the pretty printer writes as is.
+            _ => Ok(serde_json::to_string_pretty(&serde_json::to_value(self)?)?),
         });
         write!(f, "{s}")
     }
