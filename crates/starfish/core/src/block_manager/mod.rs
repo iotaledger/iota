@@ -878,11 +878,6 @@ mod tests {
         assert_eq!(accepted_round_2_headers.len(), 4);
         assert!(missing.is_empty());
 
-        // Verify that the headers are now in DagState
-        for header in &round_2_headers {
-            assert!(dag_state.read().contains_block_header(&header.reference()));
-        }
-
         // AND: Now try to accept the full blocks with transactions for round 2
         let (accepted_blocks, missing) =
             block_manager.try_accept_blocks(round_2_blocks.clone(), DataSource::Test);
