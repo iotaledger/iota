@@ -23,11 +23,12 @@ use iota_types::{
     account_abstraction::authenticator_function::{
         AuthenticatorFunctionRef, MoveAuthenticatorsForExecution,
     },
+    attestation::GasOwnerPays,
     auth_context::AuthContextData,
     base_types::TxContext,
     committee::EpochId,
     digests::ChainIdentifier,
-    error::{ExecutionError, ExecutionErrorKind, IotaError, IotaResult},
+    error::{ExecutionError, IotaError, IotaResult},
     execution::{AuthenticateThenExecuteOutput, ExecutionResult, ExecutionTiming, TypeLayoutStore},
     gas::IotaGasStatus,
     inner_temporary_store::InnerTemporaryStore,
@@ -203,7 +204,7 @@ impl executor::Executor for Executor {
         // Authentication
         authenticators: MoveAuthenticatorsForExecution,
         authenticator_and_transaction_input_objects: CheckedInputObjects,
-        gas_owner_pays: Option<&dyn Fn(&ExecutionErrorKind) -> bool>,
+        gas_owner_pays: Option<&GasOwnerPays<'_>>,
         // Transaction
         transaction_kind: TransactionKind,
         transaction_signer: Address,

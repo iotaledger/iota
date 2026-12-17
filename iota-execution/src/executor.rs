@@ -13,11 +13,12 @@ use iota_types::{
     account_abstraction::authenticator_function::{
         AuthenticatorFunctionRef, MoveAuthenticatorsForExecution,
     },
+    attestation::GasOwnerPays,
     auth_context::AuthContextData,
     base_types::TxContext,
     committee::EpochId,
     digests::ChainIdentifier,
-    error::{ExecutionError, ExecutionErrorKind},
+    error::ExecutionError,
     execution::{AuthenticateThenExecuteOutput, ExecutionResult, ExecutionTiming, TypeLayoutStore},
     gas::IotaGasStatus,
     inner_temporary_store::InnerTemporaryStore,
@@ -119,9 +120,12 @@ pub trait Executor {
         // called for a cancellation at the consensus commit or an invariant
         // violation; a denied certificate is judged, since the deny list applies
         // after authentication. It gets the authentication error's kind, with a
-        // wrapping `MoveAuthentication` status removed. When not called, or
-        // `None`, a gas owner pays only if it authorized the transaction.
-        gas_owner_pays: Option<&dyn Fn(&ExecutionErrorKind) -> bool>,
+        // wrapping `MoveAuthentication` status removed, and returns `None` when
+        // the gas owner does not pay, otherwise the computation units of the
+        // judge's re-run, zero without one, which the gas owner also pays under
+        // `charge_gas_owner_for_judge_rerun`. When not called, or `None`, a gas
+        // owner pays only if it authorized the transaction.
+        gas_owner_pays: Option<&GasOwnerPays<'_>>,
         // Transaction
         transaction_kind: TransactionKind,
         transaction_signer: Address,

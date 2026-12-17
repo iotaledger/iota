@@ -344,6 +344,9 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             in testnet.
 //             Accept `ClaimAccount` transactions, with the bounds on a claim's
 //             cost, in testnet.
+// Version 44: When the judge's re-run of a failed Move authentication passes,
+//             the gas owner also pays for the re-run, and the checkpoint
+//             certifies its units, in devnet and testnet.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -978,6 +981,14 @@ struct FeatureFlags {
     // the execution workers when it has none.
     #[serde(skip_serializing_if = "is_false")]
     report_pending_transaction_dependency_error: bool,
+
+    // If true, when the Move authentication of an attested transaction fails
+    // at execution and the judge's re-run at the recorded versions passes, the
+    // gas owner pays for the re-run on top of execution's run, and the record
+    // certifies the re-run's units for a node executing from a checkpoint.
+    // Requires `refuted_attestation_charges_nobody`.
+    #[serde(skip_serializing_if = "is_false")]
+    charge_gas_owner_for_judge_rerun: bool,
 }
 
 fn is_true(b: &bool) -> bool {
@@ -2692,6 +2703,10 @@ impl ProtocolConfig {
     pub fn allow_claim_account_after_failed_claim(&self) -> bool {
         self.enable_claim_account_transaction() && self.concurrent_execution_workers().is_some()
     }
+
+    pub fn charge_gas_owner_for_judge_rerun(&self) -> bool {
+        self.feature_flags.charge_gas_owner_for_judge_rerun
+    }
 }
 
 #[cfg(not(msim))]
@@ -2730,26 +2745,7 @@ impl ProtocolConfig {
             warn!(
                 "overriding ProtocolConfig settings with custom settings; this may break non-local networks"
             );
-
-            // First, deserialize the top-level ProtocolConfig fields
-            let overrides: ProtocolConfigOptional =
-                serde_env::from_env_with_prefix("IOTA_PROTOCOL_CONFIG_OVERRIDE")
-                    .expect("failed to parse ProtocolConfig override env variables");
-            overrides.apply_to(&mut ret);
-
-            // Then, separately deserialize FeatureFlags fields
-            let feature_flag_overrides: FeatureFlagsOptional =
-                serde_env::from_env_with_prefix("IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE")
-                    .expect("failed to parse ProtocolConfig feature flags override env variables");
-
-            feature_flag_overrides.apply_to(&mut ret.feature_flags);
-
-            // An environment override can switch attestation off but cannot
-            // unset a parameter, so the parameters that require it go with
-            // the flag.
-            if !ret.feature_flags.enable_validator_attestation {
-                ret.unset_attestation_parameters();
-            }
+            ret.apply_env_overrides(&std::env::vars().collect::<Vec<_>>());
         }
 
         // Devnet runs the P-COOL flow from version 32, before the settings it
@@ -2867,6 +2863,19 @@ impl ProtocolConfig {
                 "attestation_freshness_window_commits requires enable_validator_attestation"
             );
         }
+        // Only a gas owner that the engine asks about can be charged for the
+        // re-run, and without `refuted_attestation_charges_nobody` it does not
+        // ask about one that authorized the transaction.
+        if ret.charge_gas_owner_for_judge_rerun() {
+            assert!(
+                ret.enable_validator_attestation(),
+                "charge_gas_owner_for_judge_rerun requires enable_validator_attestation"
+            );
+            assert!(
+                ret.refuted_attestation_charges_nobody(),
+                "charge_gas_owner_for_judge_rerun requires refuted_attestation_charges_nobody"
+            );
+        }
         // Without `report_pending_transaction_dependency_error`, a transaction
         // without shared inputs that waits too long for its dependency is
         // cancelled through its gas object, which carries the suggested gas
@@ -2882,11 +2891,50 @@ impl ProtocolConfig {
         ret
     }
 
-    /// Unsets the parameters [`Self::get_for_version`] accepts only with
-    /// `enable_validator_attestation`.
+    /// Applies the overrides among `vars`, environment variables as name and
+    /// value, under the `IOTA_PROTOCOL_CONFIG_OVERRIDE` and
+    /// `IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE` prefixes.
+    ///
+    /// # Panics
+    ///
+    /// If an override does not parse.
+    fn apply_env_overrides(&mut self, vars: &[(String, String)]) {
+        let vars = || {
+            vars.iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+        };
+
+        // First, deserialize the top-level ProtocolConfig fields
+        let overrides: ProtocolConfigOptional =
+            serde_env::from_iter_with_prefix(vars(), "IOTA_PROTOCOL_CONFIG_OVERRIDE")
+                .expect("failed to parse ProtocolConfig override env variables");
+        overrides.apply_to(self);
+
+        // Then, separately deserialize FeatureFlags fields
+        let feature_flag_overrides: FeatureFlagsOptional =
+            serde_env::from_iter_with_prefix(vars(), "IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE")
+                .expect("failed to parse ProtocolConfig feature flags override env variables");
+        feature_flag_overrides.apply_to(&mut self.feature_flags);
+
+        // An environment override can switch attestation off but cannot
+        // unset a parameter, so the parameters that require it go with
+        // the flag.
+        if !self.feature_flags.enable_validator_attestation {
+            self.unset_attestation_parameters();
+        }
+        // The re-run charge requires `refuted_attestation_charges_nobody`, so
+        // it goes with that flag as well.
+        if !self.feature_flags.refuted_attestation_charges_nobody {
+            self.feature_flags.charge_gas_owner_for_judge_rerun = false;
+        }
+    }
+
+    /// Unsets the parameters and flags [`Self::get_for_version`] accepts only
+    /// with `enable_validator_attestation`.
     fn unset_attestation_parameters(&mut self) {
         self.attestation_max_refuted_units_squared = None;
         self.attestation_freshness_window_commits = None;
+        self.feature_flags.charge_gas_owner_for_judge_rerun = false;
     }
 
     /// Get the value ProtocolConfig that are in effect during the given
@@ -4464,7 +4512,13 @@ impl ProtocolConfig {
                         cfg.feature_flags.enable_claim_account_transaction = true;
                     }
                 }
-                44 => {}
+                44 => {
+                    if chain != Chain::Mainnet {
+                        // When the judge's re-run passes, the gas owner pays
+                        // for it too.
+                        cfg.feature_flags.charge_gas_owner_for_judge_rerun = true;
+                    }
+                }
                 // Use this template when making changes:
                 //
                 //     // modify an existing constant.
@@ -4963,8 +5017,17 @@ impl ProtocolConfig {
         self.feature_flags.validate_identifier_inputs = val;
     }
 
+    /// Turning `refuted_attestation_charges_nobody` off also turns
+    /// `charge_gas_owner_for_judge_rerun` off, since it requires it.
     pub fn set_refuted_attestation_charges_nobody_for_testing(&mut self, val: bool) {
         self.feature_flags.refuted_attestation_charges_nobody = val;
+        if !val {
+            self.set_charge_gas_owner_for_judge_rerun_for_testing(false);
+        }
+    }
+
+    pub fn set_charge_gas_owner_for_judge_rerun_for_testing(&mut self, val: bool) {
+        self.feature_flags.charge_gas_owner_for_judge_rerun = val;
     }
 }
 
@@ -5117,6 +5180,24 @@ mod test {
                 );
             }
         }
+    }
+
+    /// An environment override that turns `refuted_attestation_charges_nobody`
+    /// off turns off the re-run charge that requires it too, so the overridden
+    /// config passes the checks of `get_for_version`.
+    #[test]
+    fn env_override_of_refuted_attestation_charges_nobody_turns_the_rerun_charge_off() {
+        let mut config = ProtocolConfig::get_for_max_version_UNSAFE();
+        assert!(config.charge_gas_owner_for_judge_rerun());
+
+        config.apply_env_overrides(&[(
+            "IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE_REFUTED_ATTESTATION_CHARGES_NOBODY"
+                .to_string(),
+            "false".to_string(),
+        )]);
+
+        assert!(!config.refuted_attestation_charges_nobody());
+        assert!(!config.charge_gas_owner_for_judge_rerun());
     }
 
     #[test]

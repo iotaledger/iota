@@ -35,6 +35,7 @@ mod checked {
             },
             builtin_authenticator_functions,
         },
+        attestation::GasOwnerPays,
         auth_context::{AuthContext, AuthContextData},
         balance::{BALANCE_CREATE_REWARDS_FUNCTION_NAME, BALANCE_DESTROY_REBATES_FUNCTION_NAME},
         base_types::TxContext,
@@ -49,6 +50,7 @@ mod checked {
         },
         execution_config_utils::to_binary_config,
         gas::{IotaGasStatus, IotaGasStatusAPI},
+        gas_model::units_types::Gas,
         inner_temporary_store::InnerTemporaryStore,
         iota_system_state::{ADVANCE_EPOCH_FUNCTION_NAME, AdvanceEpochParams},
         messages_checkpoint::CheckpointTimestamp,
@@ -347,7 +349,7 @@ mod checked {
         // Authentication
         authenticators: MoveAuthenticatorsForExecution,
         authenticator_and_transaction_input_objects: CheckedInputObjects,
-        gas_owner_pays: Option<&dyn Fn(&ExecutionErrorKind) -> bool>,
+        gas_owner_pays: Option<&GasOwnerPays<'_>>,
         // Transaction
         transaction_kind: TransactionKind,
         transaction_signer: Address,
@@ -532,39 +534,53 @@ mod checked {
         // first time here, so a transaction it did not authorize can reach
         // execution. Nobody pays when the gas owner does not.
         let authentication_execution_result = match authentication_execution_result {
-            Err(error)
-                if protocol_config.enable_pcool_flow()
-                    && !charge_gas_owner(
-                        protocol_config,
-                        &error,
-                        gas_owner_authorized,
-                        gas_owner_pays,
-                    ) =>
-            {
-                let (inner_temp_store, gas_status, effects, timings, execution_result) =
-                    execute_without_gas_charge_to_effects::<Mode>(
-                        temporary_store,
-                        gas_charger,
-                        shared_object_refs,
-                        transaction_dependencies,
-                        contains_deleted_input,
-                        cancelled_objects,
-                        failed_dependency,
-                        transaction_digest,
-                        epoch_id,
-                        protocol_config,
-                        certificate_deny_set,
-                        error,
-                    );
+            Err(error) if protocol_config.enable_pcool_flow() => {
+                let Some(rerun_computation_units) = charge_gas_owner(
+                    protocol_config,
+                    &error,
+                    gas_owner_authorized,
+                    gas_owner_pays,
+                ) else {
+                    let (inner_temp_store, gas_status, effects, timings, execution_result) =
+                        execute_without_gas_charge_to_effects::<Mode>(
+                            temporary_store,
+                            gas_charger,
+                            shared_object_refs,
+                            transaction_dependencies,
+                            contains_deleted_input,
+                            cancelled_objects,
+                            failed_dependency,
+                            transaction_digest,
+                            epoch_id,
+                            protocol_config,
+                            certificate_deny_set,
+                            error,
+                        );
 
-                return (
-                    inner_temp_store,
-                    gas_status,
-                    effects,
-                    timings,
-                    execution_result,
-                    authentication_error,
-                );
+                    return (
+                        inner_temp_store,
+                        gas_status,
+                        effects,
+                        timings,
+                        execution_result,
+                        authentication_error,
+                    );
+                };
+
+                // The gas owner pays, as for any failed transaction, and for the
+                // judge's re-run on top, outside `max_auth_gas`. A budget that
+                // does not cover the re-run runs out of gas.
+                let error = if rerun_computation_units > 0 {
+                    name_judge_rerun(error, rerun_computation_units)
+                } else {
+                    error
+                };
+                Err(
+                    match charge_judge_rerun(&mut gas_charger, rerun_computation_units) {
+                        Ok(()) => error,
+                        Err(out_of_gas) => name_authentication_error(out_of_gas, &error),
+                    },
+                )
             }
             // The gas owner pays, as for any failed transaction.
             result => result,
@@ -813,17 +829,50 @@ mod checked {
         }
     }
 
-    /// Whether the gas owner pays for a failed authentication. `gas_owner_pays`
-    /// decides under `enable_validator_attestation`, except for a cancellation
-    /// or an invariant violation, and for a gas owner that authorized the
+    /// Says in the source of the failed authentication's `error` that the gas
+    /// owner pays `rerun_computation_units` for the judge's re-run on top. The
+    /// status is that of `error`.
+    fn name_judge_rerun(error: ExecutionError, rerun_computation_units: u64) -> ExecutionError {
+        let message = format!(
+            "the gas owner pays {rerun_computation_units} computation units for the judge's \
+             re-run of the failed authentication"
+        );
+        let message = match error.source() {
+            Some(source) => format!("{source}; {message}"),
+            None => message,
+        };
+        with_status_of(&error, message)
+    }
+
+    /// Charges the gas owner `rerun_computation_units` gas units of computation
+    /// for the judge's re-run of the failed authentication, on top of the gas
+    /// used. When the gas left does not cover them, all of it is used and the
+    /// charge fails with `InsufficientGas`.
+    fn charge_judge_rerun(
+        gas_charger: &mut GasCharger,
+        rerun_computation_units: u64,
+    ) -> Result<(), ExecutionError> {
+        gas_charger
+            .move_gas_status_mut()
+            .deduct_gas(Gas::new(rerun_computation_units).to_unit())
+            .map_err(|_| ExecutionErrorKind::InsufficientGas.into())
+    }
+
+    /// Whether the gas owner pays for a failed authentication: `None` when it
+    /// does not, otherwise the computation units of the judge's re-run it pays
+    /// on top of execution's run. `gas_owner_pays` decides under
+    /// `enable_validator_attestation`, except for a cancellation or an
+    /// invariant violation, and for a gas owner that authorized the
     /// transaction only under `refuted_attestation_charges_nobody`. Otherwise
-    /// a gas owner pays only if it authorized the transaction.
+    /// a gas owner pays only if it authorized the transaction, and nothing on
+    /// top. The re-run's units are charged only under
+    /// `charge_gas_owner_for_judge_rerun`.
     fn charge_gas_owner(
         protocol_config: &ProtocolConfig,
         error: &ExecutionError,
         gas_owner_authorized: bool,
-        gas_owner_pays: Option<&dyn Fn(&ExecutionErrorKind) -> bool>,
-    ) -> bool {
+        gas_owner_pays: Option<&GasOwnerPays<'_>>,
+    ) -> Option<u64> {
         let kind = unwrap_move_authentication_error(error.kind());
 
         let asked = protocol_config.enable_validator_attestation()
@@ -831,8 +880,14 @@ mod checked {
             && !is_any_invariant_violation(kind)
             && (!gas_owner_authorized || protocol_config.refuted_attestation_charges_nobody());
         match gas_owner_pays {
-            Some(pays) if asked => pays(kind),
-            _ => gas_owner_authorized,
+            Some(pays) if asked => pays(kind).map(|rerun_computation_units| {
+                if protocol_config.charge_gas_owner_for_judge_rerun() {
+                    rerun_computation_units
+                } else {
+                    0
+                }
+            }),
+            _ => gas_owner_authorized.then_some(0),
         }
     }
 
@@ -1364,7 +1419,14 @@ mod checked {
         // We must charge object read here during transaction execution, because if this
         // fails we must still ensure an effect is committed and all objects
         // versions incremented
-        let result = gas_charger.charge_input_objects(temporary_store);
+        let result = gas_charger
+            .charge_input_objects(temporary_store)
+            .map_err(|error| match &pre_execution_result_opt {
+                Some(Err(authentication_error)) => {
+                    name_authentication_error(error, authentication_error)
+                }
+                _ => error,
+            });
         let result: ResultWithTimings<Mode::ExecutionResults, ExecutionError> =
             result.map_err(|e| (e, vec![])).and_then(
                 |()| -> ResultWithTimings<Mode::ExecutionResults, ExecutionError> {
@@ -1452,6 +1514,37 @@ mod checked {
         }
 
         (cost_summary, result, timings)
+    }
+
+    /// Says in the source of `out_of_gas`, a gas charge that ran out after the
+    /// Move authentication failed with `authentication_error` and that
+    /// replaces it in the effects, how the authentication failed. When the
+    /// two have the same status, the gas had already run out and the source
+    /// of `authentication_error` says why. The status is that of
+    /// `out_of_gas`.
+    fn name_authentication_error(
+        out_of_gas: ExecutionError,
+        authentication_error: &ExecutionError,
+    ) -> ExecutionError {
+        if out_of_gas.to_execution_status() != authentication_error.to_execution_status() {
+            return with_status_of(
+                &out_of_gas,
+                format!("the Move authentication failed first: {authentication_error}"),
+            );
+        }
+        match authentication_error.source() {
+            Some(source) => with_status_of(&out_of_gas, source.to_string()),
+            None => out_of_gas,
+        }
+    }
+
+    /// An error with the status of `error` and `source` as its source.
+    fn with_status_of(error: &ExecutionError, source: String) -> ExecutionError {
+        let replaced = ExecutionError::new_with_source(error.kind().clone(), source);
+        match error.command() {
+            Some(command) => replaced.with_command_index(command),
+            None => replaced,
+        }
     }
 
     /// When enabled by the protocol config, report a failure of the Move
