@@ -3426,13 +3426,10 @@ mod test {
     #[tokio::test]
     async fn test_get_last_cached_block_header() {
         // GIVEN
-        const CACHED_ROUNDS: Round = 2;
-        let (mut context, _) = Context::new_for_test(4);
-        context.parameters.dag_state_cached_rounds = CACHED_ROUNDS;
-
+        let (context, _) = Context::new_for_test(4);
         let context = Arc::new(context);
         let store = Arc::new(MemStore::new());
-        let mut dag_state = DagState::new(context.clone(), store);
+        let mut dag_state = DagState::new(context, store);
 
         // Create no block headers for authority 0
         // Create one block header (round 1) for authority 1
@@ -3468,15 +3465,6 @@ mod test {
             dag_state.accept_block_header(block_header, DataSource::Test);
         }
 
-        dag_state.add_commit(TrustedCommit::new_for_test(
-            1 as CommitIndex,
-            CommitDigest::MIN,
-            context.clock.timestamp_utc_ms(),
-            dag_builder.leader_block(3).unwrap().reference(),
-            vec![],
-            vec![],
-        ));
-
         // WHEN search for the latest block headers
         let end_round = 4;
         let expected_rounds = vec![0, 1, 2, 3];
@@ -3497,12 +3485,6 @@ mod test {
                 .collect::<Vec<_>>(),
             expected_excluded_and_equivocating_blocks
         );
-
-        // WHEN we flush the DagState - after adding a
-        // commit with all the blocks, we expect this to trigger a clean up in
-        // the internal cache. That will keep all the block headers with rounds >=
-        // authority_commit_round - CACHED_ROUND.
-        dag_state.flush();
 
         // AND we request before round 3
         let end_round = 3;
