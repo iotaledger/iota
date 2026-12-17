@@ -545,6 +545,19 @@ fn enable_transaction_dependencies(attestation: bool) -> impl Drop {
     })
 }
 
+/// Enables the P-COOL flow, with validator attestation as `attestation` says
+/// and the checkpoint summary version that attestation requires, until the
+/// returned guard is dropped.
+fn enable_pcool_flow(attestation: bool) -> impl Drop {
+    ProtocolConfig::apply_overrides_for_testing(move |_, mut config| {
+        config.set_enable_pcool_flow_for_testing(true);
+        config.set_enable_validator_attestation_for_testing(attestation);
+        config.set_checkpoint_summary_version_specific_data_for_testing(2);
+
+        config
+    })
+}
+
 /// Returns an overload config that allows `max_concurrent` attestation dry
 /// runs at once and `max_queued` submissions waiting for one, with a wait
 /// limit longer than any test waits.
@@ -712,6 +725,29 @@ fn commit_outputs(validator: &TestValidator, transactions: &[TransactionDigest])
     let cache_commit = validator.state.get_cache_commit();
     let batch = cache_commit.build_db_batch(epoch, 1, transactions);
     cache_commit.commit_transaction_outputs(epoch, batch, transactions);
+}
+
+/// Submits `transaction` to `validator` and waits until it reaches consensus
+/// through `submitted`, then records its drop with `error` and releases its
+/// soft locks, in that order, as processing the commit that sequenced it does.
+async fn submit_and_drop(
+    validator: &TestValidator,
+    submitted: &mut mpsc::Receiver<ConsensusTransaction>,
+    transaction: TransactionEnvelope,
+    error: IotaError,
+) {
+    let digest = *transaction.digest();
+    let (update, _) = validator.submit(transaction).await;
+    assert!(
+        matches!(update, TxStatusUpdate::Submitted),
+        "expected Submitted, got {update:?}"
+    );
+    assert_eq!(digest_of(submitted.recv().await.unwrap()), digest);
+
+    validator
+        .epoch_store
+        .insert_dropped_digests_for_testing(&[(digest, error)]);
+    validator.soft_locks.release_for_batch(&[digest]);
 }
 
 /// Whether the database of `validator` holds the object version that
@@ -1881,6 +1917,181 @@ async fn dependent_of_a_denied_dependency_gets_a_retriable_error() {
         let (dependency, result) = submit_dependent_of(denial).await;
         assert_eq!(assert_dependency_not_found(result, dependency), 0.0);
     }
+    assert!(submitted.try_recv().is_err());
+}
+
+/// Submits a transaction to a validator with attestation on or off, drops it
+/// as its commit does, and sends a copy of it. The copy is refused with the
+/// recorded error before it takes any soft lock, so the owner's next
+/// transaction on the same gas coin is admitted.
+async fn assert_copy_of_dropped_transaction_is_refused_before_soft_locks(attestation: bool) {
+    telemetry_subscribers::init_for_testing();
+    let _guard = enable_pcool_flow(attestation);
+
+    let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
+    let (ids, objects) = objects_owned_by(sender, 3);
+    let (validator, mut submitted) =
+        TestValidator::new(&objects, AuthorityOverloadConfig::default()).await;
+    let gas = ids[2];
+    let dropped = transfer(&validator.state, sender, &sender_key, ids[0], gas);
+    let next = transfer(&validator.state, sender, &sender_key, ids[1], gas);
+    let unavailable = UserInputError::InputObjectNotAvailableAtCommit {
+        object_id: ids[0],
+        version: Some(validator.state.get_object(&ids[0]).unwrap().version()),
+    };
+    submit_and_drop(
+        &validator,
+        &mut submitted,
+        dropped.clone(),
+        unavailable.clone().into(),
+    )
+    .await;
+
+    let (update, weight) = validator.submit(dropped).await;
+    assert!(
+        matches!(
+            &update,
+            TxStatusUpdate::Rejected {
+                error: IotaError::UserInput { error },
+            } if *error == unavailable
+        ),
+        "expected the recorded drop, got {update:?}"
+    );
+    assert_eq!(weight.value(), 0.0);
+    assert_eq!(validator.soft_locks.lock_count(), 0);
+
+    let (update, _) = validator.submit(next.clone()).await;
+    assert!(
+        matches!(update, TxStatusUpdate::Submitted),
+        "expected Submitted, got {update:?}"
+    );
+    assert_eq!(digest_of(submitted.recv().await.unwrap()), *next.digest());
+}
+
+/// [`assert_copy_of_dropped_transaction_is_refused_before_soft_locks()`]
+/// without validator attestation, where the soft locks are taken after the
+/// validation checks.
+#[tokio::test]
+async fn copy_of_dropped_transaction_is_refused_before_soft_locks() {
+    assert_copy_of_dropped_transaction_is_refused_before_soft_locks(false).await;
+}
+
+/// Like [`copy_of_dropped_transaction_is_refused_before_soft_locks()`], with
+/// validator attestation, where the soft locks are taken before the dry run.
+#[tokio::test]
+async fn copy_of_dropped_transaction_is_refused_before_soft_locks_with_attestation() {
+    assert_copy_of_dropped_transaction_is_refused_before_soft_locks(true).await;
+}
+
+/// A copy of a transaction that the deny rules or the coin deny list dropped
+/// is admitted and takes its soft locks again: both can change in the epoch,
+/// so the copy can still be kept.
+#[tokio::test]
+async fn copy_of_denied_transaction_is_admitted() {
+    telemetry_subscribers::init_for_testing();
+    let _guard = enable_pcool_flow(true);
+
+    let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
+    let (ids, objects) = objects_owned_by(sender, 6);
+    let (validator, mut submitted) =
+        TestValidator::new(&objects, AuthorityOverloadConfig::default()).await;
+    let coin_type = "0x2::iota::IOTA".to_string();
+    let denials = [
+        UserInputError::TransactionDenied {
+            error: "denied".to_string(),
+        },
+        UserInputError::AddressDeniedForCoin {
+            address: sender,
+            coin_type: coin_type.clone(),
+        },
+        UserInputError::CoinTypeGlobalPause { coin_type },
+    ];
+    let denied: Vec<_> = ids
+        .chunks(2)
+        .map(|inputs| transfer(&validator.state, sender, &sender_key, inputs[0], inputs[1]))
+        .collect();
+    for (transaction, denial) in denied.iter().zip(denials) {
+        submit_and_drop(
+            &validator,
+            &mut submitted,
+            transaction.clone(),
+            denial.into(),
+        )
+        .await;
+    }
+
+    for transaction in denied {
+        let digest = *transaction.digest();
+        let (update, _) = validator.submit(transaction).await;
+        assert!(
+            matches!(update, TxStatusUpdate::Submitted),
+            "expected Submitted, got {update:?}"
+        );
+        assert!(validator.soft_locks.check_in_flight(&digest));
+    }
+}
+
+/// Post-consensus validation records a dependent dropped in the same commit as
+/// its dependency with [`UserInputError::TransactionDependencyFailed`], even
+/// when the deny rules or the coin deny list dropped the dependency. A copy of
+/// the dependent then gets the answer of the dependency check: that error
+/// again when the dependency's drop is final, the retriable
+/// [`UserInputError::TransactionDependencyNotFound`] when it is a denial. No
+/// soft lock is left, and nothing reaches consensus.
+#[tokio::test]
+async fn copy_of_dependent_dropped_with_dependency_is_left_to_dependency_check() {
+    telemetry_subscribers::init_for_testing();
+    let _guard = enable_transaction_dependencies(true);
+
+    let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
+    let (ids, objects) = objects_owned_by(sender, 1);
+    let (validator, mut submitted) =
+        TestValidator::new(&objects, AuthorityOverloadConfig::default()).await;
+    let rgp = validator.state.reference_gas_price_for_testing().unwrap();
+    let gas = validator.state.get_object(&ids[0]).unwrap();
+    let submit_dependent_dropped_with = async |dependency_error: UserInputError| {
+        let dependency = TransactionDigest::random();
+        let mut builder = ProgrammableTransactionBuilder::new();
+        builder.transfer_iota(dbg_addr(2), Some(1));
+        let dependent = TestTransactionBuilder::new(sender, gas.object_ref(), rgp)
+            .programmable(builder.finish())
+            .with_transaction_dependency(dependency, validator.epoch_store.epoch())
+            .build_and_sign(&sender_key);
+        validator.epoch_store.insert_dropped_digests_for_testing(&[
+            (dependency, dependency_error.into()),
+            (
+                *dependent.digest(),
+                UserInputError::TransactionDependencyFailed { digest: dependency }.into(),
+            ),
+        ]);
+
+        (dependency, validator.submit(dependent).await)
+    };
+
+    let (dependency, (update, _)) =
+        submit_dependent_dropped_with(UserInputError::InputObjectNotAvailableAtCommit {
+            object_id: ids[0],
+            version: Some(gas.version()),
+        })
+        .await;
+    assert!(
+        matches!(
+            &update,
+            TxStatusUpdate::Rejected {
+                error: IotaError::UserInput {
+                    error: UserInputError::TransactionDependencyFailed { digest },
+                },
+            } if *digest == dependency
+        ),
+        "expected the dependency to have failed, got {update:?}"
+    );
+
+    let (dependency, result) = submit_dependent_dropped_with(UserInputError::TransactionDenied {
+        error: "denied".to_string(),
+    })
+    .await;
+    assert_eq!(assert_dependency_not_found(result, dependency), 0.0);
+    assert_eq!(validator.soft_locks.lock_count(), 0);
     assert!(submitted.try_recv().is_err());
 }
 
