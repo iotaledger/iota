@@ -2913,9 +2913,7 @@ mod tests {
 
         // Work phases need to be long enough to create pending subdags during Phase 3.
         // During Phase 3, the validator keeps creating commits (headers arrive via
-        // cordial dissemination), so there's no commit gap for syncers to act
-        // on. Phase 5 creates a commit gap larger than the threshold for fast
-        // sync to trigger on restart.
+        // cordial dissemination), so there's no commit gap for syncers to act on.
         let stable_work_duration = Duration::from_secs(10);
 
         let (committee, keypairs) = local_committee_and_keys(0, vec![1; NUM_AUTHORITIES]);
@@ -3084,42 +3082,23 @@ mod tests {
         // Record where the validator is now (with pending subdags)
         let last_processed_with_pending =
             consumer_monitors[test_validator_index].highest_handled_commit();
+        let last_commit_index = dag_state.read().last_commit_index();
 
         // Phase 4: Stop test validator (preserves pending subdags to disk)
         authorities.remove(test_validator_index).stop().await;
 
-        // Phase 5: Let other validators continue while the test validator is stopped
-        // (creates fast sync gap > threshold)
-        let start_time = Instant::now();
-        while start_time.elapsed() < stable_work_duration * 2 {
-            for (index, receiver) in output_receivers.iter_mut().enumerate() {
-                if index == test_validator_index {
-                    continue; // Skip stopped validator
-                }
-                while let Ok(committed_subdag) = receiver.try_recv() {
-                    let commit_index = committed_subdag.commit_ref.index;
-                    if commit_index > committed_index[index] {
-                        committed_index[index] = commit_index;
-                        consumer_monitors[index].set_highest_handled_commit(commit_index);
-                    }
-                }
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-
-        let max_other = consumer_monitors
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != test_validator_index)
-            .map(|(_, m)| m.highest_handled_commit())
-            .max()
-            .unwrap_or(0);
-
-        let gap = max_other.saturating_sub(last_processed_with_pending);
-        assert!(
-            gap > COMMIT_GAP_THRESHOLD,
-            "Gap {gap} should be greater than threshold {COMMIT_GAP_THRESHOLD}"
-        );
+        // Phase 5: Let the other validators continue while the test validator is stopped,
+        // until one is twice the fast sync threshold past its last commit. Its last handled
+        // commit trails that by the pending subdags, so counting from it would end at once.
+        run_until_commit_index(
+            &mut output_receivers,
+            &mut committed_index,
+            &consumer_monitors,
+            &[test_validator_index],
+            last_commit_index + 2 * COMMIT_GAP_THRESHOLD,
+            Duration::from_secs(60),
+        )
+        .await;
 
         // Phase 6: Restart test validator with full connectivity and fast commit
         // syncer enabled.
