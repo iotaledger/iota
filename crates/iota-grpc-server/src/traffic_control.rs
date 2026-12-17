@@ -158,7 +158,8 @@ where
 ///
 /// If nothing tallied the request, it is charged as one request when the last
 /// copy of the handle is dropped. A copy kept past the request delays that
-/// charge. Nothing is charged for a client that an allow rule serves.
+/// charge. Nothing is charged for a client that an allow rule serves, or for a
+/// request that dry run serves and the node would refuse.
 #[derive(Clone)]
 pub struct TallyHandle(Arc<TallyState>);
 

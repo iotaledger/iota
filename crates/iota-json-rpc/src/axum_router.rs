@@ -217,7 +217,8 @@ fn handle_traffic_req(
     }
 }
 
-/// Tallies the request, unless an allow rule serves its client.
+/// Tallies the request, unless an allow rule serves its client, or dry run
+/// serves a request that the node would refuse.
 fn handle_traffic_resp(
     traffic_controller: &TrafficController,
     client: Option<IpAddr>,
