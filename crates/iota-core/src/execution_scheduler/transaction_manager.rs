@@ -555,9 +555,12 @@ impl TransactionManager {
 
                     let digest = *tx.digest();
                     // skip already executed txes
+                    // A transaction that reaches the scheduler was not
+                    // executed before its own epoch, so the records of that
+                    // epoch and later ones are enough.
                     if self
                         .transaction_cache_read
-                        .try_is_tx_already_executed(&digest)
+                        .try_is_tx_already_executed_since_epoch(tx.epoch(), &digest)
                         .unwrap_or_else(|err| {
                             fatal!("Failed to check if tx {digest} is already executed: {err:?}")
                         })
@@ -763,8 +766,12 @@ impl TransactionManager {
                 continue;
             }
             // skip already executed txes
-            let is_tx_already_executed =
-                self.transaction_cache_read.is_tx_already_executed(&digest);
+            let is_tx_already_executed = self
+                .transaction_cache_read
+                .is_tx_already_executed_since_epoch(
+                    pending_transaction.transaction.epoch(),
+                    &digest,
+                );
             if is_tx_already_executed {
                 self.metrics
                     .transaction_manager_num_enqueued_certificates

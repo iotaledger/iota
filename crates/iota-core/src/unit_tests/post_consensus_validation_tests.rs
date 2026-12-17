@@ -17189,6 +17189,44 @@ async fn executed_claim_sequenced_again_in_the_next_epoch_is_dropped() {
     assert_eq!(s.latest_ref(&ObjectId::from(address)), account);
 }
 
+/// Validation drops the transfer, since its execution in the earlier epoch
+/// replaced the versions of the gas coin and object it names. The scheduler
+/// relies on this: its checks for executed transactions read only the records
+/// of the transaction's epoch and later ones.
+#[tokio::test]
+async fn executed_transfer_sequenced_again_in_next_epoch_is_dropped() {
+    let (sender, sender_key): (Address, AccountPrivateKey) = get_key_pair();
+    let obj_id = ObjectId::random();
+    let gas_id = ObjectId::random();
+    let mut s = setup_handler_object_state(
+        vec![
+            Object::with_id_owner_for_testing(obj_id, sender),
+            Object::with_id_owner_for_testing(gas_id, sender),
+        ],
+        true,
+    )
+    .await;
+    let transfer = s.build_transfer(&obj_id, &gas_id, sender, &sender_key, Address::random());
+    assert_eq!(
+        s.process_at_promptly(1, std::slice::from_ref(&transfer))
+            .await,
+        vec![*transfer.digest()]
+    );
+    let effects = s.execute(transfer.clone());
+    s.complete_commit(1, &[&effects]);
+    s.advance_epoch().await;
+
+    let scheduled = s
+        .process_at_promptly(1, std::slice::from_ref(&transfer))
+        .await;
+
+    assert!(scheduled.is_empty(), "{scheduled:?}");
+    assert_eq!(
+        s.saved_decision(1, transfer.digest()),
+        Some(PostConsensusDecision::Dropped)
+    );
+}
+
 /// A claim sequenced after this validator stopped accepting user transactions
 /// for the epoch is not validated: no decision, no lock. A claim of the
 /// address is kept in the next epoch.
