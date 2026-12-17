@@ -975,40 +975,32 @@ mod tests {
 
     #[tokio::test]
     async fn test_calculate_commit_timestamp() {
-        let timestamp_1 = 3_000;
-        let timestamp_2 = 3_000;
-        let timestamp_3 = 6_000;
         // GIVEN
         telemetry_subscribers::init_for_testing();
         let num_authorities = 4;
         let context = Arc::new(Context::new_for_test(num_authorities).0);
         let store = Arc::new(MemStore::new());
         let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let ancestors = vec![
-            VerifiedBlockHeader::new_for_test(
-                TestBlockHeader::new(4, 0).set_timestamp_ms(1_000).build(),
-            ),
-            VerifiedBlockHeader::new_for_test(
-                TestBlockHeader::new(4, 1).set_timestamp_ms(2_000).build(),
-            ),
-            VerifiedBlockHeader::new_for_test(
-                TestBlockHeader::new(4, 2).set_timestamp_ms(3_000).build(),
-            ),
-            VerifiedBlockHeader::new_for_test(
-                TestBlockHeader::new(4, 3).set_timestamp_ms(4_000).build(),
-            ),
-        ];
-        let leader_block = VerifiedBlockHeader::new_for_test(
-            TestBlockHeader::new(5, 0)
-                .set_timestamp_ms(5_000)
-                .set_ancestors(
-                    ancestors
-                        .iter()
-                        .map(|block| block.reference())
-                        .collect::<Vec<_>>(),
+        let ancestors: Vec<_> = [1_000, 2_000, 3_000, 4_000]
+            .into_iter()
+            .enumerate()
+            .map(|(author, timestamp_ms)| {
+                VerifiedBlockHeader::new_for_test(
+                    TestBlockHeader::new(4, author as u8)
+                        .set_timestamp_ms(timestamp_ms)
+                        .build(),
                 )
-                .build(),
-        );
+            })
+            .collect();
+        let leader_with_ancestors = |ancestors: &[VerifiedBlockHeader]| {
+            VerifiedBlockHeader::new_for_test(
+                TestBlockHeader::new(5, 0)
+                    .set_timestamp_ms(5_000)
+                    .set_ancestors(ancestors.iter().map(|block| block.reference()).collect())
+                    .build(),
+            )
+        };
+        let leader_block = leader_with_ancestors(&ancestors);
         {
             let mut dag_state_guard = dag_state.write();
             for block in &ancestors {
@@ -1025,27 +1017,16 @@ mod tests {
             &leader_block,
             last_commit_timestamp_ms,
         );
-        assert_eq!(timestamp, timestamp_1);
+        assert_eq!(timestamp, 3_000);
         // AND skip the block of authority 0 and round 4.
-        let leader_block = VerifiedBlockHeader::new_for_test(
-            TestBlockHeader::new(5, 0)
-                .set_timestamp_ms(5_000)
-                .set_ancestors(
-                    ancestors
-                        .iter()
-                        .skip(1)
-                        .map(|block| block.reference())
-                        .collect::<Vec<_>>(),
-                )
-                .build(),
-        );
+        let leader_block = leader_with_ancestors(&ancestors[1..]);
         let timestamp = Linearizer::calculate_commit_timestamp(
             &context,
             &dag_state_guard,
             &leader_block,
             last_commit_timestamp_ms,
         );
-        assert_eq!(timestamp, timestamp_2);
+        assert_eq!(timestamp, 3_000);
         // AND set the `last_commit_timestamp_ms` to 6_000
         let last_commit_timestamp_ms = 6_000;
         let timestamp = Linearizer::calculate_commit_timestamp(
@@ -1054,21 +1035,10 @@ mod tests {
             &leader_block,
             last_commit_timestamp_ms,
         );
-        assert_eq!(timestamp, timestamp_3);
+        assert_eq!(timestamp, 6_000);
         // AND there is only one ancestor block to commit
         let (context, _) = Context::new_for_test(1);
-        let leader_block = VerifiedBlockHeader::new_for_test(
-            TestBlockHeader::new(5, 0)
-                .set_timestamp_ms(5_000)
-                .set_ancestors(
-                    ancestors
-                        .iter()
-                        .take(1)
-                        .map(|block| block.reference())
-                        .collect::<Vec<_>>(),
-                )
-                .build(),
-        );
+        let leader_block = leader_with_ancestors(&ancestors[..1]);
         let last_commit_timestamp_ms = 0;
         let timestamp = Linearizer::calculate_commit_timestamp(
             &context,
