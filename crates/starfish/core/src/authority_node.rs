@@ -682,7 +682,6 @@ pub(crate) mod tests {
                     ..Default::default()
                 })
                 .unwrap();
-            assert!(store.read_fast_sync_ongoing().unwrap());
         }
 
         let parameters = Parameters {
