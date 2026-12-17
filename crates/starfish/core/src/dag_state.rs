@@ -3346,7 +3346,7 @@ mod test {
         let (context, _) = Context::new_for_test(4);
         let context = Arc::new(context);
         let store = Arc::new(MemStore::new());
-        let mut dag_state = DagState::new(context.clone(), store);
+        let mut dag_state = DagState::new(context, store);
 
         // Create no block headers for authority 0
         // Create one block header (round 10) for authority 1
@@ -3361,120 +3361,53 @@ mod test {
             }
         }
 
-        let cached_block_headers = dag_state.get_cached_block_headers_since_round(
-            context.committee.to_authority_index(0).unwrap(),
-            0,
-        );
-        assert!(cached_block_headers.is_empty());
+        for (author, start, expected) in [
+            (0, 0, vec![]),
+            (1, 10, vec![10]),
+            (2, 10, vec![10, 11]),
+            (2, 11, vec![11]),
+            (3, 10, vec![10, 11, 12]),
+            (3, 12, vec![12]),
+        ] {
+            let rounds: Vec<Round> = dag_state
+                .get_cached_block_headers_since_round(AuthorityIndex::new_for_test(author), start)
+                .iter()
+                .map(|h| h.round())
+                .collect();
+            assert_eq!(rounds, expected, "author {author}, since round {start}");
+        }
 
-        let cached_block_headers = dag_state.get_cached_block_headers_since_round(
-            context.committee.to_authority_index(1).unwrap(),
-            10,
-        );
-        assert_eq!(cached_block_headers.len(), 1);
-        assert_eq!(cached_block_headers[0].round(), 10);
-
-        let cached_block_headers = dag_state.get_cached_block_headers_since_round(
-            context.committee.to_authority_index(2).unwrap(),
-            10,
-        );
-        assert_eq!(cached_block_headers.len(), 2);
-        assert_eq!(cached_block_headers[0].round(), 10);
-        assert_eq!(cached_block_headers[1].round(), 11);
-
-        let cached_block_headers = dag_state.get_cached_block_headers_since_round(
-            context.committee.to_authority_index(2).unwrap(),
-            11,
-        );
-        assert_eq!(cached_block_headers.len(), 1);
-        assert_eq!(cached_block_headers[0].round(), 11);
-
-        let cached_block_headers = dag_state.get_cached_block_headers_since_round(
-            context.committee.to_authority_index(3).unwrap(),
-            10,
-        );
-        assert_eq!(cached_block_headers.len(), 3);
-        assert_eq!(cached_block_headers[0].round(), 10);
-        assert_eq!(cached_block_headers[1].round(), 11);
-        assert_eq!(cached_block_headers[2].round(), 12);
-
-        let cached_block_headers = dag_state.get_cached_block_headers_since_round(
-            context.committee.to_authority_index(3).unwrap(),
-            12,
-        );
-        assert_eq!(cached_block_headers.len(), 1);
-        assert_eq!(cached_block_headers[0].round(), 12);
-
-        // Test get_cached_block_headers_in_range()
-
-        // Start == end
-        let cached_block_headers = dag_state.get_cached_block_headers_in_range(
-            context.committee.to_authority_index(3).unwrap(),
-            10,
-            10,
-            1,
-        );
-        assert!(cached_block_headers.is_empty());
-
-        // Start > end
-        let cached_block_headers = dag_state.get_cached_block_headers_in_range(
-            context.committee.to_authority_index(3).unwrap(),
-            11,
-            10,
-            1,
-        );
-        assert!(cached_block_headers.is_empty());
-
-        // Empty result.
-        let cached_blocks = dag_state.get_cached_block_headers_in_range(
-            context.committee.to_authority_index(0).unwrap(),
-            9,
-            10,
-            1,
-        );
-        assert!(cached_blocks.is_empty());
-
-        // Single block, one round before the end.
-        let cached_block_headers = dag_state.get_cached_block_headers_in_range(
-            context.committee.to_authority_index(1).unwrap(),
-            9,
-            11,
-            1,
-        );
-        assert_eq!(cached_block_headers.len(), 1);
-        assert_eq!(cached_block_headers[0].round(), 10);
-
-        // Respect end round.
-        let cached_block_headers = dag_state.get_cached_block_headers_in_range(
-            context.committee.to_authority_index(2).unwrap(),
-            9,
-            12,
-            5,
-        );
-        assert_eq!(cached_block_headers.len(), 2);
-        assert_eq!(cached_block_headers[0].round(), 10);
-        assert_eq!(cached_block_headers[1].round(), 11);
-
-        // Respect start round.
-        let cached_block_headers = dag_state.get_cached_block_headers_in_range(
-            context.committee.to_authority_index(3).unwrap(),
-            11,
-            20,
-            5,
-        );
-        assert_eq!(cached_block_headers.len(), 2);
-        assert_eq!(cached_block_headers[0].round(), 11);
-        assert_eq!(cached_block_headers[1].round(), 12);
-
-        // Respect limit
-        let cached_block_headers = dag_state.get_cached_block_headers_in_range(
-            context.committee.to_authority_index(3).unwrap(),
-            10,
-            20,
-            1,
-        );
-        assert_eq!(cached_block_headers.len(), 1);
-        assert_eq!(cached_block_headers[0].round(), 10);
+        for (author, start, end, limit, expected) in [
+            // Start == end
+            (3, 10, 10, 1, vec![]),
+            // Start > end
+            (3, 11, 10, 1, vec![]),
+            // Empty result
+            (0, 9, 10, 1, vec![]),
+            // Single block, one round before the end
+            (1, 9, 11, 1, vec![10]),
+            // Respect end round
+            (2, 9, 12, 5, vec![10, 11]),
+            // Respect start round
+            (3, 11, 20, 5, vec![11, 12]),
+            // Respect limit
+            (3, 10, 20, 1, vec![10]),
+        ] {
+            let rounds: Vec<Round> = dag_state
+                .get_cached_block_headers_in_range(
+                    AuthorityIndex::new_for_test(author),
+                    start,
+                    end,
+                    limit,
+                )
+                .iter()
+                .map(|h| h.round())
+                .collect();
+            assert_eq!(
+                rounds, expected,
+                "author {author}, rounds [{start}, {end}), limit {limit}"
+            );
+        }
     }
 
     /// `get_cached_block_headers_in_range_one_per_round` returns one header
