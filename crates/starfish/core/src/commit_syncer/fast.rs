@@ -2625,6 +2625,23 @@ mod tests {
         let validator_a_index: usize = 0;
         let validator_b_index: usize = 1;
 
+        let base_parameters = Parameters {
+            dag_state_cached_rounds: 5,
+            commit_sync_parallel_fetches: 2,
+            commit_sync_batch_size: 10,
+            commit_sync_gap_threshold: COMMIT_GAP_THRESHOLD,
+            fast_commit_sync_batch_size: FAST_COMMIT_SYNC_BATCH_SIZE,
+            enable_fast_commit_syncer: true,
+            // The assertion below depends on B asking A first, so keep the
+            // peer order plain. Ordering peers by their commit votes is
+            // covered separately and is orthogonal to serving voting
+            // headers.
+            enable_commit_sync_peer_selection_by_commit_votes: false,
+            sync_last_known_own_block_timeout: Duration::from_millis(2_000),
+            enable_peer_responsiveness_ranking: false,
+            ..Default::default()
+        };
+
         // Start all authorities
         for (index, _) in committee.authorities() {
             let parameters = Parameters {
@@ -2633,19 +2650,7 @@ mod tests {
                 // lagging peers during catch-up; stabilizes the A/B convergence
                 // asserted below.
                 dag_state_cached_rounds: COMMIT_GAP_THRESHOLD / 2,
-                commit_sync_parallel_fetches: 2,
-                commit_sync_batch_size: 10,
-                commit_sync_gap_threshold: COMMIT_GAP_THRESHOLD,
-                fast_commit_sync_batch_size: FAST_COMMIT_SYNC_BATCH_SIZE,
-                enable_fast_commit_syncer: true,
-                // The assertion below depends on B asking A first, so keep the
-                // peer order plain. Ordering peers by their commit votes is
-                // covered separately and is orthogonal to serving voting
-                // headers.
-                enable_commit_sync_peer_selection_by_commit_votes: false,
-                sync_last_known_own_block_timeout: Duration::from_millis(2_000),
-                enable_peer_responsiveness_ranking: false,
-                ..Default::default()
+                ..base_parameters.clone()
             };
             let (authority, receiver, monitor) = make_authority_with_params(
                 index,
@@ -2714,17 +2719,9 @@ mod tests {
         // Phase 6: Restart validator A - it will fast sync and store voting blocks
         let parameters = Parameters {
             db_path: temp_dirs[validator_a_index].path().to_path_buf(),
-            dag_state_cached_rounds: 5,
             // One batch at a time, so A is still fast syncing when B asks it.
             commit_sync_parallel_fetches: 1,
-            commit_sync_batch_size: 10,
-            commit_sync_gap_threshold: COMMIT_GAP_THRESHOLD,
-            fast_commit_sync_batch_size: FAST_COMMIT_SYNC_BATCH_SIZE,
-            sync_last_known_own_block_timeout: Duration::from_millis(2_000),
-            enable_fast_commit_syncer: true,
-            enable_commit_sync_peer_selection_by_commit_votes: false,
-            enable_peer_responsiveness_ranking: false,
-            ..Default::default()
+            ..base_parameters.clone()
         };
         let (authority, receiver, monitor) = make_authority_with_params(
             committee.to_authority_index(validator_a_index).unwrap(),
@@ -2774,16 +2771,7 @@ mod tests {
         // B should be able to get voting block headers from A's voting storage
         let parameters = Parameters {
             db_path: temp_dirs[validator_b_index].path().to_path_buf(),
-            dag_state_cached_rounds: 5,
-            commit_sync_parallel_fetches: 2,
-            commit_sync_batch_size: 10,
-            commit_sync_gap_threshold: COMMIT_GAP_THRESHOLD,
-            fast_commit_sync_batch_size: FAST_COMMIT_SYNC_BATCH_SIZE,
-            sync_last_known_own_block_timeout: Duration::from_millis(2_000),
-            enable_fast_commit_syncer: true,
-            enable_commit_sync_peer_selection_by_commit_votes: false,
-            enable_peer_responsiveness_ranking: false,
-            ..Default::default()
+            ..base_parameters
         };
         let (authority, receiver, monitor) = make_authority_with_params(
             committee.to_authority_index(validator_b_index).unwrap(),
