@@ -853,32 +853,15 @@ mod tests {
         let mut dag_builder = DagBuilder::new(context);
         dag_builder.layers(1..=2).build();
 
-        let round_1_headers = dag_builder
-            .block_headers
-            .values()
-            .filter_map(|block_header| (block_header.round() == 1).then_some(block_header.clone()))
-            .collect::<Vec<_>>();
-
-        // Get full blocks with transactions for round 2
-        let round_2_blocks = dag_builder.blocks(2..=2);
-
-        let round_2_headers = round_2_blocks
-            .iter()
-            .map(|b| b.verified_block_header.clone())
-            .collect::<Vec<_>>();
-
         // WHEN: First, accept only the headers (without transactions) for round 1 and 2
-        let (accepted_round_1_headers, missing) =
-            block_manager.try_accept_block_headers(round_1_headers, DataSource::Test);
-        assert_eq!(accepted_round_1_headers.len(), 4);
-        assert!(missing.is_empty());
-
-        let (accepted_round_2_headers, missing) =
-            block_manager.try_accept_block_headers(round_2_headers.clone(), DataSource::Test);
-        assert_eq!(accepted_round_2_headers.len(), 4);
+        let headers = dag_builder.block_headers(1..=2);
+        let (accepted_headers, missing) =
+            block_manager.try_accept_block_headers(headers.clone(), DataSource::Test);
+        assert_eq!(accepted_headers, headers);
         assert!(missing.is_empty());
 
         // AND: Now try to accept the full blocks with transactions for round 2
+        let round_2_blocks = dag_builder.blocks(2..=2);
         let (accepted_blocks, missing) =
             block_manager.try_accept_blocks(round_2_blocks.clone(), DataSource::Test);
 
