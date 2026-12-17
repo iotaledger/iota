@@ -837,23 +837,8 @@ mod tests {
         );
     }
 
-    /// Test that verifies the scenario where:
-    /// 1. A header without transactions is added first and gets accepted
-    /// 2. Later the full block with transactions is added
-    /// 3. The bug: the full block gets stuck in suspended_blocks instead of being processed
-    ///
-    /// Expected behavior:
-    /// - When a full block arrives and its header is already accepted in DagState, the transactions
-    ///   should be extracted and added to DagState
-    /// - The full block should NOT remain in suspended_blocks
-    ///
-    /// Actual behavior (BUG):
-    /// - The header is filtered out in filter_out_already_processed_and_sort()
-    /// - block_headers_to_accept becomes empty
-    /// - In resolve_transactions(), block_refs_to_be_accepted is empty
-    /// - The full block gets added to suspended_blocks at line 186
-    /// - Transactions are never added to DagState
-    /// - The full block remains stuck in suspended_blocks forever
+    /// A full block whose header is already accepted has its transactions
+    /// written and is not suspended.
     #[tokio::test]
     async fn header_then_full_block_doesnt_leave_block_suspended() {
         // GIVEN
@@ -902,49 +887,17 @@ mod tests {
         let (accepted_blocks, missing) =
             block_manager.try_accept_blocks(round_2_blocks.clone(), DataSource::Test);
 
-        // THEN: The blocks should be accepted (headers already exist, just adding
-        // transactions) But the suspected bug is that these blocks get stuck in
-        // suspended_blocks
-        assert_eq!(
-            accepted_blocks.len(),
-            0,
-            "Expected headers to be returned as already processed"
-        );
+        // THEN no header is returned again, no full block is suspended and the
+        // transactions are written
+        assert!(accepted_blocks.is_empty());
         assert!(missing.is_empty());
-
-        // VERIFY: Check if the full blocks are stuck in suspended_blocks
-        let suspended_count = block_manager.suspended_full_blocks_count();
-
-        // Verify that transactions were actually added to DagState
-        let has_transactions_results = dag_state
-            .read()
-            .contains_transactions(round_2_blocks.iter().map(|b| b.transaction_ref()).collect());
-
-        let transactions_added_count = has_transactions_results.iter().filter(|&&x| x).count();
-
-        // Print diagnostic information
-        println!("Suspended full blocks count: {suspended_count}");
-        println!(
-            "Transactions added to DagState: {}/{}",
-            transactions_added_count,
-            round_2_blocks.len()
-        );
-
-        // Assert the bug: suspended_blocks should be empty but it's not
+        assert_eq!(block_manager.suspended_full_blocks_count(), 0);
         assert_eq!(
-            suspended_count, 0,
-            "BUG CONFIRMED: {suspended_count} full blocks are stuck in suspended_blocks! They should have been processed or dropped."
+            dag_state
+                .read()
+                .contains_transactions(round_2_blocks.iter().map(|b| b.transaction_ref()).collect()),
+            vec![true; 4]
         );
-
-        // Assert that transactions should have been added
-        for (block, has_transactions) in round_2_blocks.iter().zip(has_transactions_results.iter())
-        {
-            assert!(
-                *has_transactions,
-                "BUG CONFIRMED: Transactions should have been added to DagState for block {:?}",
-                block.reference()
-            );
-        }
     }
 
     /// Helpers for the GC-eviction integration tests below.
