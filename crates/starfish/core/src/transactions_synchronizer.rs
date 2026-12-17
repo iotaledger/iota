@@ -1250,18 +1250,12 @@ mod tests {
         fixture.stop().await;
     }
 
-    #[tokio::test]
-    async fn inflight_transactions_map_with_active_requests() {
-        telemetry_subscribers::init_for_testing();
-
+    #[test]
+    fn inflight_transactions_map_with_active_requests() {
         // GIVEN
         let map = Arc::new(InflightTransactionsMap::default());
         let sync_method = SyncMethod::Periodic;
-
-        let context = Context::new_for_test(10).0;
-        let max_transactions = context
-            .parameters
-            .max_transactions_per_transaction_sync_fetch;
+        let max_transactions = usize::MAX;
         let missing_transactions_refs = [
             (1, AuthorityIndex::new_for_test(0)),
             (10, AuthorityIndex::new_for_test(0)),
