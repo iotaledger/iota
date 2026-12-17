@@ -3342,7 +3342,7 @@ mod tests {
         )
         .unwrap();
 
-        // Send a bundle with too many headers
+        // Send a bundle with headers not below the round of its block
         let result = fixture
             .authority_service
             .handle_subscribed_block_bundle(
