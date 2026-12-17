@@ -1282,10 +1282,7 @@ mod tests {
                 assert_eq!(error.to_string(), expected);
             }
         }
-        assert_eq!(
-            controller.check(&Some(stranger), &None),
-            ClientAccess::Allowed
-        );
+        assert!(controller.check(&Some(stranger), &None).unwrap().allowed);
     }
 
     #[tokio::test]
