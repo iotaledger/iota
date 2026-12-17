@@ -3549,45 +3549,22 @@ mod tests {
         //    peers), peer 3, and from 'random' 1 and 4
         assert_eq!(results.len(), 4, "Expected 2 known + 2 random fetches");
 
-        // 7) First fetch from peer 3 (knowledge-based)
-        let (_guard3, fetched3, peer3, _) = &results[0];
-        assert_eq!(*peer3, AuthorityIndex::new_for_test(3));
-        let expected2 = all_verified_block_headers
-            [known_number_block_headers..2 * known_number_block_headers]
-            .iter()
-            .map(|vb| vb.serialized().clone())
-            .collect::<Vec<_>>();
-        assert_eq!(fetched3.serialized_headers, expected2);
-
-        // 8) Second fetch from peer 1 (additional random)
-        let (_guard1, fetched1, peer1, _) = &results[1];
-        assert_eq!(*peer1, AuthorityIndex::new_for_test(1));
-        let expected1 = all_verified_block_headers
-            [0..context.parameters.max_headers_per_header_sync_fetch]
-            .iter()
-            .map(|vb| vb.serialized().clone())
-            .collect::<Vec<_>>();
-        assert_eq!(fetched1.serialized_headers, expected1);
-
-        // 9) Third fetch from peer 4 (additional random)
-        let (_guard4, fetched4, peer4, _) = &results[2];
-        assert_eq!(*peer4, AuthorityIndex::new_for_test(4));
-        let expected4 =
-            all_verified_block_headers[context.parameters.max_headers_per_header_sync_fetch
-                ..2 * context.parameters.max_headers_per_header_sync_fetch]
+        // 7) Fetches in order: peer 3 (knowledge-based), peers 1 and 4 (additional random), then
+        //    peer 5 (fallback after peer 2 timeout)
+        let expected = [
+            (3, known..2 * known),
+            (1, 0..max),
+            (4, max..2 * max),
+            (5, 0..known),
+        ];
+        for ((_, fetched, peer, _), (expected_peer, headers)) in results.iter().zip(expected) {
+            assert_eq!(*peer, AuthorityIndex::new_for_test(expected_peer));
+            let expected_headers = all_verified_block_headers[headers]
                 .iter()
                 .map(|vb| vb.serialized().clone())
                 .collect::<Vec<_>>();
-        assert_eq!(fetched4.serialized_headers, expected4);
-
-        // 10) Fourth fetch from peer 5 (fallback after peer 2 timeout)
-        let (_guard5, fetched5, peer5, _) = &results[3];
-        assert_eq!(*peer5, AuthorityIndex::new_for_test(5));
-        let expected5 = all_verified_block_headers[0..known_number_block_headers]
-            .iter()
-            .map(|vb| vb.serialized().clone())
-            .collect::<Vec<_>>();
-        assert_eq!(fetched5.serialized_headers, expected5);
+            assert_eq!(fetched.serialized_headers, expected_headers);
+        }
     }
 
     #[tokio::test]
