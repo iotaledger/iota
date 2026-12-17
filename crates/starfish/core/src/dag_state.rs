@@ -1687,38 +1687,6 @@ impl DagState {
         block_headers
     }
 
-    // Retrieves the cached block header within the range [start_round, end_round)
-    // from a given authority. NOTE: end_round must be greater than
-    // GENESIS_ROUND.
-    #[cfg(test)]
-    pub(crate) fn get_last_cached_block_header_in_range(
-        &self,
-        authority: AuthorityIndex,
-        start_round: Round,
-        end_round: Round,
-    ) -> Option<VerifiedBlockHeader> {
-        if start_round >= end_round {
-            return None;
-        }
-
-        let block_ref = self.recent_headers_refs_by_authority[authority]
-            .range((
-                Included(BlockRef::new(
-                    start_round,
-                    authority,
-                    BlockHeaderDigest::MIN,
-                )),
-                Excluded(BlockRef::new(
-                    end_round,
-                    AuthorityIndex::MIN,
-                    BlockHeaderDigest::MIN,
-                )),
-            ))
-            .last()?;
-
-        self.recent_block_headers.get(block_ref).cloned()
-    }
-
     /// Returns the last block proposed per authority with `evicted round <
     /// round < end_round`. The method is guaranteed to return results only
     /// when the `end_round` is not earlier of the available cached data for
@@ -3530,36 +3498,6 @@ mod test {
             expected_excluded_and_equivocating_blocks
         );
 
-        // THEN
-        for (i, expected_round) in expected_rounds.iter().enumerate() {
-            let round = dag_state
-                .get_last_cached_block_header_in_range(
-                    context.committee.to_authority_index(i).unwrap(),
-                    0,
-                    end_round,
-                )
-                .map(|b| b.round())
-                .unwrap_or_default();
-            assert_eq!(round, *expected_round, "Authority {i}");
-        }
-
-        // WHEN starting from round 2
-        let start_round = 2;
-        let expected_rounds = [0, 0, 2, 3];
-
-        // THEN
-        for (i, expected_round) in expected_rounds.iter().enumerate() {
-            let round = dag_state
-                .get_last_cached_block_header_in_range(
-                    context.committee.to_authority_index(i).unwrap(),
-                    start_round,
-                    end_round,
-                )
-                .map(|b| b.round())
-                .unwrap_or_default();
-            assert_eq!(round, *expected_round, "Authority {i}");
-        }
-
         // WHEN we flush the DagState - after adding a
         // commit with all the blocks, we expect this to trigger a clean up in
         // the internal cache. That will keep all the block headers with rounds >=
@@ -3579,19 +3517,6 @@ mod test {
                 .collect::<Vec<_>>(),
             expected_rounds
         );
-
-        // THEN
-        for (i, expected_round) in expected_rounds.iter().enumerate() {
-            let round = dag_state
-                .get_last_cached_block_header_in_range(
-                    context.committee.to_authority_index(i).unwrap(),
-                    0,
-                    end_round,
-                )
-                .map(|b| b.round())
-                .unwrap_or_default();
-            assert_eq!(round, *expected_round, "Authority {i}");
-        }
     }
 
     #[tokio::test]
