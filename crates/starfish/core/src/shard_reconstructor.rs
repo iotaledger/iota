@@ -2390,7 +2390,7 @@ mod tests {
     /// peer sits at its budget: admission evicts the stale shard instead of
     /// dropping the new one.
     #[tokio::test]
-    async fn test_reconstruction_completes_while_peers_at_budget() {
+    async fn test_fresh_slot_queued_while_peers_at_budget() {
         telemetry_subscribers::init_for_testing();
         let (context, mut reconstructor) = new_reconstructor_with_budget(10, 1);
         let mut encoder = create_encoder(&context);
