@@ -4233,15 +4233,15 @@ mod tests {
             "Should receive {expected_number} missed blocks",
         );
 
-        // Check the correctness of the received blocks
-        for (i, bundle) in received_bundles.into_iter().enumerate() {
-            let serialized_block_and_headers =
-                SerializedBlockBundleParts::try_from(bundle).unwrap();
+        // Decodes a served bundle into its block, checked against its
+        // transactions commitment, and its serialized headers.
+        let mut decode_bundle = |bundle: SerializedBlockBundle| {
+            let parts = SerializedBlockBundleParts::try_from(bundle).unwrap();
             let SerializedHeaderAndTransactions {
                 serialized_block_header,
                 serialized_transactions,
             } = SerializedHeaderAndTransactions::try_from(SerializedBlock {
-                serialized_block: serialized_block_and_headers.serialized_block,
+                serialized_block: parts.serialized_block,
             })
             .unwrap();
 
@@ -4269,7 +4269,15 @@ mod tests {
                 Some(verified_block_header.digest()),
                 serialized_transactions,
             );
-            let verified_block = VerifiedBlock::new(verified_block_header, verified_transactions);
+            (
+                VerifiedBlock::new(verified_block_header, verified_transactions),
+                parts.serialized_headers,
+            )
+        };
+
+        // Check the correctness of the received blocks
+        for (i, bundle) in received_bundles.into_iter().enumerate() {
+            let (verified_block, _) = decode_bundle(bundle);
             assert_eq!(
                 verified_block.round(),
                 (i as u32) + last_received_round + 1,
@@ -4319,41 +4327,7 @@ mod tests {
 
         // Check blocks from the second batch
         for (i, bundle) in received_bundles.into_iter().enumerate() {
-            let serialized_block_bundle_parts =
-                SerializedBlockBundleParts::try_from(bundle).unwrap();
-            let SerializedHeaderAndTransactions {
-                serialized_block_header,
-                serialized_transactions,
-            } = SerializedHeaderAndTransactions::try_from(SerializedBlock {
-                serialized_block: serialized_block_bundle_parts.serialized_block,
-            })
-            .unwrap();
-
-            let signed_block_header: SignedBlockHeader = bcs::from_bytes(&serialized_block_header)
-                .map_err(ConsensusError::MalformedHeader)
-                .unwrap();
-            assert_eq!(
-                signed_block_header.transactions_commitment(),
-                TransactionsCommitment::compute_transactions_commitment(
-                    &serialized_transactions,
-                    &context,
-                    &mut encoder
-                )
-                .unwrap()
-            );
-
-            let verified_block_header =
-                VerifiedBlockHeader::new_verified(signed_block_header, serialized_block_header);
-            let transactions: Vec<Transaction> = bcs::from_bytes(&serialized_transactions)
-                .map_err(ConsensusError::MalformedTransactions)
-                .unwrap();
-            let verified_transactions = CommitmentVerifiedTransactions::new(
-                transactions,
-                verified_block_header.transaction_ref(),
-                Some(verified_block_header.digest()),
-                serialized_transactions,
-            );
-            let verified_block = VerifiedBlock::new(verified_block_header, verified_transactions);
+            let (verified_block, serialized_headers) = decode_bundle(bundle);
             assert_eq!(
                 verified_block.round(),
                 (i as u32) + first_batch_end_exclusive,
@@ -4366,7 +4340,7 @@ mod tests {
             );
 
             let mut authorities = vec![];
-            for serialized_header in serialized_block_bundle_parts.serialized_headers {
+            for serialized_header in serialized_headers {
                 let signed_header: SignedBlockHeader = bcs::from_bytes(&serialized_header)
                     .map_err(ConsensusError::MalformedHeader)
                     .unwrap();
