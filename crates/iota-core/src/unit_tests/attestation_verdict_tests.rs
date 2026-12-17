@@ -95,6 +95,18 @@ fn cancelling_config() -> impl Drop {
     })
 }
 
+/// [`attestation_config()`] with `random_beacon_dkg_timeout_round` at 0 and the
+/// protocol feature flag `allow_dkg_completion_after_timeout` on. The test
+/// authority's DKG does not complete, so every commit finds DKG timed out and
+/// cancels a transaction that uses `Random` instead of deferring it until
+/// randomness is available.
+fn dkg_timed_out_config() -> impl Drop {
+    attestation_config_with(None, |config| {
+        config.set_random_beacon_dkg_timeout_round_for_testing(0);
+        config.set_allow_dkg_completion_after_timeout_for_testing(true);
+    })
+}
+
 fn assert_move_authentication_error(effects: &TransactionEffects) {
     let ExecutionStatus::Failure { error, .. } = effects.status() else {
         panic!("expected an execution failure, got {:?}", effects.status());
@@ -563,6 +575,39 @@ async fn cancelled_attested_transaction_counts_for_its_attestor() {
             .metrics
             .cancelled_attested_transactions
             .with_label_values(&[hostnames[attestor].as_str(), "false"])
+            .get(),
+        1
+    );
+}
+
+/// With DKG timed out, a transaction that uses `Random` is cancelled at
+/// sequencing without any congestion. It is counted like a cancellation for
+/// congestion, as not charged since its gas owner is a Move account.
+#[tokio::test]
+async fn attested_transaction_cancelled_for_unavailable_randomness_counts_for_its_attestor() {
+    let _guard = dkg_timed_out_config();
+
+    let mut env = AbstractAccountTestEnv::new().await;
+    let tx = env.account_transaction_using_randomness();
+    let attestation = env.attest(&tx);
+    let effects = env.submit(tx, Some(attestation)).await;
+
+    assert!(
+        matches!(
+            effects.status(),
+            ExecutionStatus::Failure {
+                error: ExecutionError::ExecutionCanceledDueToRandomnessUnavailable,
+                ..
+            }
+        ),
+        "expected a cancellation for unavailable randomness, got {:?}",
+        effects.status()
+    );
+    assert_eq!(
+        env.authority
+            .metrics
+            .cancelled_attested_transactions
+            .with_label_values(&[attestor_hostname(&env).as_str(), "false"])
             .get(),
         1
     );

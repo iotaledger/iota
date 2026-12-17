@@ -545,6 +545,25 @@ impl AbstractAccountTestEnv {
         TransactionEnvelope::from_user_sig_data(tx_data, vec![authenticator])
     }
 
+    /// Like [`Self::account_transaction()`], with the randomness state as one
+    /// more input, taken immutably and used by no command, so the transaction
+    /// uses `Random`.
+    pub fn account_transaction_using_randomness(&mut self) -> TransactionEnvelope {
+        let mut pt = self.add_field_transaction();
+        let randomness_state = self.object(&ObjectId::RANDOMNESS_STATE);
+        let Owner::Shared(initial_shared_version) = randomness_state.owner else {
+            panic!("the randomness state must be a shared object");
+        };
+        pt.inputs.push(CallArg::Shared(SharedObjectReference::new(
+            ObjectId::RANDOMNESS_STATE,
+            initial_shared_version,
+            false,
+        )));
+        let owner_key = self.owner_key.clone();
+
+        self.sign_with_move_authenticator(pt, &owner_key)
+    }
+
     /// The body of an account transaction: it writes a fresh dynamic field, so
     /// it always succeeds.
     fn add_field_transaction(&mut self) -> ProgrammableTransaction {
