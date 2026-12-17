@@ -162,7 +162,7 @@ pub struct EpochMetrics {
     pub deny_rule_update_execution_failures: IntCounter,
 
     /// Milliseconds from the start of the last epoch change to each stage;
-    /// negative for the stages of closing the epoch before it.
+    /// negative for the EndOfPublish quorum before it.
     pub epoch_change_stage_ms: IntGaugeVec,
 
     /// Unix time in milliseconds at which the last epoch change started.
@@ -170,6 +170,9 @@ pub struct EpochMetrics {
 
     /// The epoch entered by the change being recorded, and when it started.
     epoch_change: Mutex<Option<(EpochId, Instant)>>,
+
+    /// The epoch whose EndOfPublish quorum this process committed, and when.
+    end_of_publish_quorum: Mutex<Option<(EpochId, Instant)>>,
 }
 
 impl EpochMetrics {
@@ -352,7 +355,7 @@ impl EpochMetrics {
             .unwrap(),
             epoch_change_stage_ms: register_int_gauge_vec_with_registry!(
                 "epoch_change_stage_ms",
-                "Milliseconds from the execution of the last checkpoint of the epoch to each stage of the epoch change, negative for the stages of closing the epoch before it",
+                "Milliseconds from the execution of the last checkpoint of the epoch to each stage of the epoch change, negative for the EndOfPublish quorum before it",
                 &["stage"],
                 registry;
                 MetricLevel::Warn,
@@ -366,20 +369,17 @@ impl EpochMetrics {
             )
             .unwrap(),
             epoch_change: Mutex::new(None),
+            end_of_publish_quorum: Mutex::new(None),
         };
         Arc::new(this)
     }
 
     /// Starts recording the stages of the change to `target_epoch`, measured
     /// from now, and clears the stages of the previous change. Call it once
-    /// the last checkpoint of the previous epoch has been executed, passing
-    /// the stages of closing that epoch that this process reached; they are
-    /// recorded with negative values.
-    pub fn begin_epoch_change(
-        &self,
-        target_epoch: EpochId,
-        epoch_close_stages: &[(&str, Instant)],
-    ) {
+    /// the last checkpoint of the previous epoch has been executed. The
+    /// EndOfPublish quorum of the previous epoch, if this process committed
+    /// it, is recorded with a negative value.
+    pub fn begin_epoch_change(&self, target_epoch: EpochId) {
         let start_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -390,9 +390,22 @@ impl EpochMetrics {
         self.epoch_change_start_timestamp_ms
             .set(start_unix_ms as i64);
         *epoch_change = Some((target_epoch, start));
-        for (stage, at) in epoch_close_stages {
-            self.set_epoch_change_stage(start, stage, *at);
+        if let Some((_, at)) = self
+            .end_of_publish_quorum
+            .lock()
+            .take()
+            .filter(|(epoch, _)| epoch + 1 == target_epoch)
+        {
+            self.epoch_change_stage_ms
+                .with_label_values(&["end_of_publish_quorum"])
+                .set(-(start.saturating_duration_since(at).as_millis() as i64));
         }
+    }
+
+    /// Records that this process committed the sub-dag that reached the
+    /// EndOfPublish quorum of `epoch` at `at`.
+    pub(crate) fn record_end_of_publish_quorum(&self, epoch: EpochId, at: Instant) {
+        *self.end_of_publish_quorum.lock() = Some((epoch, at));
     }
 
     /// Records that the change to `target_epoch` reached `stage` at `at`.
@@ -411,17 +424,9 @@ impl EpochMetrics {
         else {
             return;
         };
-        self.set_epoch_change_stage(*start, stage, at);
-    }
-
-    fn set_epoch_change_stage(&self, start: Instant, stage: &str, at: Instant) {
-        let ms = match at.checked_duration_since(start) {
-            Some(after) => after.as_millis() as i64,
-            None => -(start.duration_since(at).as_millis() as i64),
-        };
         self.epoch_change_stage_ms
             .with_label_values(&[stage])
-            .set(ms);
+            .set(at.saturating_duration_since(*start).as_millis() as i64);
     }
 
     /// Records that the change to `target_epoch` reached `stage` now.
@@ -446,7 +451,7 @@ mod tests {
                 .get()
         };
         metrics.record_epoch_change_stage_now(5, "no_change");
-        metrics.begin_epoch_change(4, &[]);
+        metrics.begin_epoch_change(4);
         metrics.record_epoch_change_stage(
             4,
             "previous_change",
@@ -454,13 +459,13 @@ mod tests {
         );
         assert!(stage("previous_change") >= 1);
 
-        let closed = Instant::now() - Duration::from_millis(20);
-        metrics.begin_epoch_change(5, &[("closed", closed)]);
+        metrics.record_end_of_publish_quorum(4, Instant::now() - Duration::from_millis(20));
+        metrics.begin_epoch_change(5);
         metrics.record_epoch_change_stage_now(4, "other_epoch");
         metrics.record_epoch_change_stage(5, "stage", Instant::now() + Duration::from_millis(30));
 
         assert!(stage("stage") >= 30);
-        assert!(stage("closed") <= -20);
+        assert!(stage("end_of_publish_quorum") <= -20);
         assert!(metrics.epoch_change_start_timestamp_ms.get() > 0);
         // Beginning a change clears the stages of the previous one.
         for ignored in ["no_change", "previous_change", "other_epoch"] {

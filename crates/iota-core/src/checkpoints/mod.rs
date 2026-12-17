@@ -2603,8 +2603,6 @@ impl CheckpointBuilder {
                     checkpoint_seq = sequence_number,
                     "creating last checkpoint of epoch {}", epoch
                 );
-                self.epoch_store
-                    .record_epoch_close_stage("last_checkpoint_created", std::time::Instant::now());
                 if let Some(stats) = self.store.get_epoch_stats(epoch, &summary) {
                     self.epoch_store
                         .report_epoch_metrics_at_last_checkpoint(stats);
