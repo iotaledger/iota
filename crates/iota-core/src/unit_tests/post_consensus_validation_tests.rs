@@ -14267,7 +14267,11 @@ async fn setup_claim_test(
 ) -> HandlerObjectStateSetup {
     setup_handler_object_state_with_config_guard(
         genesis_objects,
-        execution_worker_limit.then(execution_worker_limit_out_of_reach),
+        Some(if execution_worker_limit {
+            execution_worker_limit_out_of_reach()
+        } else {
+            without_execution_worker_limit()
+        }),
     )
     .await
 }
@@ -17790,6 +17794,8 @@ async fn plain_signed_sponsor_drop_is_saved_as_a_copy_when_the_sponsor_cannot_au
         config.set_enable_move_authentication_for_sponsor_for_testing(false);
         if execution_worker_limit {
             set_execution_worker_limit_out_of_reach(&mut config);
+        } else {
+            config.disable_max_concurrent_execution_workers_for_testing();
         }
         config
     });
@@ -17932,6 +17938,8 @@ async fn transaction_failing_two_checks_is_dropped_for_the_first_one_in_the_loop
         config.set_enable_transaction_dependencies_for_testing(true);
         if execution_worker_limit {
             set_execution_worker_limit_out_of_reach(&mut config);
+        } else {
+            config.disable_max_concurrent_execution_workers_for_testing();
         }
         config
     });
@@ -18080,6 +18088,8 @@ async fn attested_claims_and_plain_copies_get_the_decisions_of_unattested_ones(
         config.set_attestation_max_refuted_units_squared_for_testing(100);
         if execution_worker_limit {
             set_execution_worker_limit_out_of_reach(&mut config);
+        } else {
+            config.disable_max_concurrent_execution_workers_for_testing();
         }
         config
     });
@@ -18373,7 +18383,11 @@ async fn admission_never_rejects_what_the_commit_keeps(
 async fn claim_decisions_do_not_depend_on_the_number_of_readers(
     #[values(false, true)] execution_worker_limit: bool,
 ) {
-    let _guard = execution_worker_limit.then(execution_worker_limit_out_of_reach);
+    let _guard = if execution_worker_limit {
+        execution_worker_limit_out_of_reach()
+    } else {
+        without_execution_worker_limit()
+    };
     let keys = KeyHolder::every_scheme(73);
     let (claimed_here, claimed_before, unclaimed) = (&keys[0], &keys[1], &keys[2]);
     let account_id = ObjectId::random();
