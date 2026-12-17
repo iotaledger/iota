@@ -548,8 +548,20 @@ impl ClientAccessManager {
 /// Parses an access rule: an IP address, or a network in CIDR notation. The
 /// rule is made canonical, as [`RuleSet`] holds it. Rejects a network with
 /// host bits set, such as `203.0.113.7/16`, which can mean the network or the
-/// address.
+/// address. Rejects an IPv4 part with a leading zero, such as `010.0.0.0/8`,
+/// which some tools read as octal.
 pub(crate) fn parse_access_rule(rule: &str) -> Result<IpNet, String> {
+    let address = rule.split('/').next().unwrap_or(rule);
+    let ipv4_text = address.rsplit(':').next().unwrap_or(address);
+    if ipv4_text
+        .split('.')
+        .any(|part| part.len() > 1 && part.starts_with('0'))
+    {
+        return Err(format!(
+            "{rule} has a leading zero in an IPv4 part, which some tools read as octal: write \
+             the part with no leading zero"
+        ));
+    }
     let network = if rule.contains('/') {
         rule.parse::<IpNet>()
             .map_err(|_| "not a CIDR network: the address or the prefix length is not valid")?
@@ -1428,6 +1440,51 @@ mod tests {
     )]
     async fn a_rule_with_host_bits_stops_the_node() {
         manager(with_rules(&[], &["203.0.113.7/16"], DefaultAction::Limit));
+    }
+
+    /// Some tools read a leading zero in an IPv4 part as octal, so `010.0.0.0/8`
+    /// can mean another network than `10.0.0.0/8`. The node takes neither.
+    #[test]
+    fn a_leading_zero_in_an_ipv4_part_is_rejected() {
+        for rule in [
+            "010.0.0.0/8",
+            "010.0.0.1",
+            "10.00.0.1",
+            "10.0.0.01/32",
+            "::ffff:010.0.0.1",
+            "::ffff:010.0.0.0/104",
+        ] {
+            assert_eq!(
+                parse_access_rule(rule),
+                Err(format!(
+                    "{rule} has a leading zero in an IPv4 part, which some tools read as octal: \
+                     write the part with no leading zero"
+                )),
+                "{rule}"
+            );
+        }
+        for (rule, canonical) in [
+            ("10.0.0.0/8", "10.0.0.0/8"),
+            ("0.0.0.0/0", "0.0.0.0/0"),
+            ("10.0.0.1", "10.0.0.1/32"),
+            ("::ffff:10.0.0.1", "10.0.0.1/32"),
+        ] {
+            assert_eq!(
+                parse_access_rule(rule).map(|rule| rule.to_string()),
+                Ok(canonical.to_string()),
+                "{rule}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[should_panic(
+        expected = "Invalid traffic control config: access rule \"010.0.0.0/8\" in \
+                    access-rules.rules: 010.0.0.0/8 has a leading zero in an IPv4 part, which \
+                    some tools read as octal: write the part with no leading zero"
+    )]
+    async fn a_rule_with_a_leading_zero_stops_the_node() {
+        manager(with_rules(&[], &["010.0.0.0/8"], DefaultAction::Limit));
     }
 
     #[tokio::test]
