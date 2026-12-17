@@ -869,9 +869,9 @@ mod tests {
         assert!(missing.is_empty());
         assert_eq!(block_manager.suspended_full_blocks_count(), 0);
         assert_eq!(
-            dag_state
-                .read()
-                .contains_transactions(round_2_blocks.iter().map(|b| b.transaction_ref()).collect()),
+            dag_state.read().contains_transactions(
+                round_2_blocks.iter().map(|b| b.transaction_ref()).collect()
+            ),
             vec![true; 4]
         );
     }

@@ -500,7 +500,11 @@ pub(crate) mod tests {
         BlockRef::new(round, author.into(), BlockHeaderDigest::default())
     }
 
-    pub(crate) fn header(round: Round, author: u8, ancestors: Vec<BlockRef>) -> VerifiedBlockHeader {
+    pub(crate) fn header(
+        round: Round,
+        author: u8,
+        ancestors: Vec<BlockRef>,
+    ) -> VerifiedBlockHeader {
         let bh = TestBlockHeader::new(round, author)
             .set_ancestors(ancestors)
             .build();
