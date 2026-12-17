@@ -3565,15 +3565,6 @@ mod test {
                 dag_state.read().get_last_proposed_block_header(),
                 my_genesis_header
             );
-            let genesis_blocks = genesis_blocks(&context);
-            let my_genesis_block = genesis_blocks
-                .into_iter()
-                .find(|block| block.author() == context.own_index)
-                .unwrap();
-            assert_eq!(
-                dag_state.read().get_last_proposed_block_header(),
-                my_genesis_block.verified_block_header
-            );
         }
 
         // WHEN adding some block headers for authorities, only the last ones should be
