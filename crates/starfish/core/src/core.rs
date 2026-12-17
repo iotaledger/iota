@@ -3374,10 +3374,6 @@ mod test {
         telemetry_subscribers::init_for_testing();
 
         let (context, _key_pairs) = Context::new_for_test(4);
-        let context = context.with_parameters(Parameters {
-            sync_last_known_own_block_timeout: Duration::from_millis(2_000),
-            ..Default::default()
-        });
 
         let authority_index = AuthorityIndex::new_for_test(0);
         let core = CoreTestFixture::new(
