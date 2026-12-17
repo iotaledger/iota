@@ -6136,7 +6136,6 @@ mod tests {
 
         let served = header_refs(&messages.concat());
         assert!(messages.len() > 1);
-        assert_eq!(served.len(), block_refs.len());
         assert_eq!(served, block_refs);
     }
 
