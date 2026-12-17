@@ -23,6 +23,7 @@ use move_core_types::{
     language_storage::{ModuleId, TypeTag},
     resolver::{LinkageResolver, ModuleResolver},
     runtime_value::MoveValue,
+    vm_status::StatusCode,
 };
 use move_vm_config::{runtime::VMConfig, verifier::VerifierConfig};
 use move_vm_runtime::{move_vm::MoveVM, session::SerializedReturnValues};
@@ -615,6 +616,100 @@ fn test_depth() {
             )
             .depth;
         assert_eq!(computed_depth, expected_depth);
+    }
+}
+
+/// An adapter with the depth test modules published, in a VM with `config`.
+fn depth_tests_adapter(config: VMConfig) -> Adapter {
+    let mut adapter = Adapter::new(InMemoryStorage::new());
+    adapter.vm = Arc::new(MoveVM::new_with_config(vec![], config).unwrap());
+    adapter.publish_modules(get_depth_tests_modules());
+
+    adapter
+}
+
+/// The errors, if any, of building the layout and the annotated layout of
+/// `type_tag`.
+fn layout_errors(adapter: &Adapter, type_tag: &TypeTag) -> [Option<StatusCode>; 2] {
+    let session = adapter.vm.new_session(&adapter.store);
+
+    [
+        session
+            .get_type_layout(type_tag)
+            .err()
+            .map(|error| error.major_status()),
+        session
+            .get_fully_annotated_type_layout(type_tag)
+            .err()
+            .map(|error| error.major_status()),
+    ]
+}
+
+/// `Box127<u8>` has value depth 128, the deepest allowed.
+const DEEPEST_ALLOWED_TYPE: &str = "0x7::A::Box127<u8>";
+/// One level deeper than allowed, with `Box127<u8>` as the type of its field.
+const TOO_DEEP_TYPE: &str = "0x7::A::Box<0x7::A::Box127<u8>>";
+
+#[test]
+fn layout_depth_limit_with_type_layout_cache_v2() {
+    let adapter = depth_tests_adapter(VMConfig {
+        type_layout_cache_v2: true,
+        ..Default::default()
+    });
+    let deepest_allowed = TypeTag::from_str(DEEPEST_ALLOWED_TYPE).unwrap();
+    let too_deep = TypeTag::from_str(TOO_DEEP_TYPE).unwrap();
+    let depth_error = Some(StatusCode::VM_MAX_VALUE_DEPTH_REACHED);
+
+    assert_eq!(layout_errors(&adapter, &too_deep), [depth_error; 2]);
+    assert_eq!(layout_errors(&adapter, &deepest_allowed), [None; 2]);
+    assert_eq!(layout_errors(&adapter, &too_deep), [depth_error; 2]);
+}
+
+/// The same steps with `type_layout_cache_v2` off.
+#[test]
+fn layout_depth_limit_with_type_layout_cache_v2_off() {
+    let adapter = depth_tests_adapter(VMConfig {
+        type_layout_cache_v2: false,
+        ..Default::default()
+    });
+    let deepest_allowed = TypeTag::from_str(DEEPEST_ALLOWED_TYPE).unwrap();
+    let too_deep = TypeTag::from_str(TOO_DEEP_TYPE).unwrap();
+    let depth_error = Some(StatusCode::VM_MAX_VALUE_DEPTH_REACHED);
+
+    assert_eq!(layout_errors(&adapter, &too_deep), [depth_error; 2]);
+    assert_eq!(layout_errors(&adapter, &deepest_allowed), [None; 2]);
+    assert_eq!(layout_errors(&adapter, &too_deep), [None; 2]);
+}
+
+/// Each pair is a type with at most 9 nodes, the variants of `Choice` included,
+/// and a `Box7` of it, which has 7 more and is over the limit of 9 nodes
+/// whether or not variants are counted.
+const NODE_COUNT_TYPES: [(&str, &str); 2] = [
+    ("0x7::A::S", "0x7::A::Box7<0x7::A::S>"),
+    ("0x7::A::Choice", "0x7::A::Box7<0x7::A::Choice>"),
+];
+
+/// The node limit holds with and without `variant_nodes`.
+#[test]
+fn layout_node_limit_with_type_layout_cache_v2() {
+    let count_error = Some(StatusCode::TOO_MANY_TYPE_NODES);
+
+    for variant_nodes in [false, true] {
+        let adapter = depth_tests_adapter(VMConfig {
+            type_layout_cache_v2: true,
+            max_type_to_layout_nodes: Some(9),
+            variant_nodes,
+            ..Default::default()
+        });
+
+        for (within_limit, over_limit) in NODE_COUNT_TYPES {
+            let within_limit = TypeTag::from_str(within_limit).unwrap();
+            let over_limit = TypeTag::from_str(over_limit).unwrap();
+
+            assert_eq!(layout_errors(&adapter, &over_limit), [count_error; 2]);
+            assert_eq!(layout_errors(&adapter, &within_limit), [None; 2]);
+            assert_eq!(layout_errors(&adapter, &over_limit), [count_error; 2]);
+        }
     }
 }
 

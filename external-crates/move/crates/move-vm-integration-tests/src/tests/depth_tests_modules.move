@@ -4,6 +4,11 @@ module 0x7::A {
         f2: 0x7::C::S,
     }
 
+    public enum Choice has copy, drop {
+        First { a: u8, b: u8 },
+        Second { c: u8 },
+    }
+
       public struct Box<T> has copy, drop, store { x: T }
       public struct Box3<T> has copy, drop, store { x: Box<Box<T>> }
       public struct Box7<T> has copy, drop, store { x: Box3<Box3<T>> }
