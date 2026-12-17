@@ -546,8 +546,6 @@ impl ConsensusAuthority {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    #![allow(non_snake_case)]
-
     use std::{
         cmp::max,
         collections::{BTreeMap, BTreeSet, HashMap},
