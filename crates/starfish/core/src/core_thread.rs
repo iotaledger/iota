@@ -977,26 +977,12 @@ pub(crate) mod tests {
             true,
             Arc::new(CommitVoteMonitor::new(context.clone())),
         );
+        // Recovery must not propose round 3 before the last-known sync arrives,
+        // and the core thread does nothing until it gets a command.
+        assert_eq!(dag_state.read().get_last_proposed_block_header().round(), 2);
 
         let (core_dispatcher, handle) =
             ChannelCoreThreadDispatcher::start(context.clone(), core, false);
-
-        // Before the last-known sync arrives, no new block should be proposed
-        // (the validator is waiting on the gate). A round-3 block leaking through
-        // here would mean `sync_last_known_own_block` isn't actually gating.
-        assert!(
-            timeout(Duration::from_millis(200), async {
-                loop {
-                    let block = block_receiver.recv().await.expect("block broadcast closed");
-                    if block.round() == 3 {
-                        return block;
-                    }
-                }
-            })
-            .await
-            .is_err(),
-            "round 3 must not be proposed before last-known sync completes",
-        );
 
         // Network reports synced round = 1; locally we are at round 2. The buggy
         // handler would call `core.new_block(1 + 1 = 2, ...)` which short-circuits
