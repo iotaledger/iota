@@ -608,15 +608,13 @@ pub(crate) mod tests {
         transaction_ref::TransactionRef,
     };
 
-    // TODO: complete the Mock for thread dispatcher to be used from several tests
     #[derive(Default)]
     pub(crate) struct MockCoreThreadDispatcher {
         blocks: Mutex<Vec<VerifiedBlock>>,
         block_headers: Mutex<Vec<VerifiedBlockHeader>>,
         missing_block_headers: parking_lot::Mutex<BTreeMap<BlockRef, BTreeSet<AuthorityIndex>>>,
         last_known_proposed_round: Mutex<Vec<Round>>,
-        new_block_calls: Arc<Mutex<Vec<(Round, ReasonToCreateBlock, Instant)>>>,
-        quorum_subscribers_exists: Mutex<bool>,
+        new_block_calls: Mutex<Vec<(Round, ReasonToCreateBlock, Instant)>>,
         reinitialize_components_calls: Mutex<usize>,
         reinitialize_components_should_fail: Mutex<bool>,
         transactions: Mutex<BTreeMap<TransactionRef, CommitmentVerifiedTransactions>>,
@@ -841,8 +839,7 @@ pub(crate) mod tests {
             Ok(result)
         }
 
-        fn set_quorum_subscribers_exists(&self, exists: bool) -> Result<(), CoreError> {
-            *self.quorum_subscribers_exists.lock() = exists;
+        fn set_quorum_subscribers_exists(&self, _exists: bool) -> Result<(), CoreError> {
             Ok(())
         }
 
