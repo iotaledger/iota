@@ -2285,58 +2285,36 @@ mod test {
         .await;
         let mut encoder = create_encoder(&context);
 
-        // First send some transactions, since the block will be created once we recover
-        // core
+        // First send transactions totalling at least 1KB, since the block will be
+        // created once we recover core
         let mut total = 0;
-        let mut index = 0;
         let mut transactions = vec![];
-        loop {
-            let transaction =
-                bcs::to_bytes(&format!("Transaction {index}")).expect("Shouldn't fail");
-            transactions.push(Transaction::new(transaction.clone()));
+        while total < 1_000 {
+            let transaction = bcs::to_bytes(&format!("Transaction {}", transactions.len()))
+                .expect("Shouldn't fail");
             total += transaction.len();
-            index += 1;
             let _w = transaction_client
-                .submit_no_wait(vec![transaction], Priority::Normal)
+                .submit_no_wait(vec![transaction.clone()], Priority::Normal)
                 .await
                 .unwrap();
-
-            // Create total size of transactions up to 1KB
-            if total >= 1_000 {
-                break;
-            }
+            transactions.push(Transaction::new(transaction));
         }
 
         // Second set dummy acknowledgments in DagState. First `num_acks`
         // acknowledgments are from an eligible round; the rest are from the
         // clock round, thereby they will not be taken when creating a block.
-        let mut acknowledgments = vec![];
         let num_acks = 2 * context.committee.size();
-        let mut num_pending_acks = 0;
-        let mut rng = &mut rand::rng();
-        loop {
-            acknowledgments.push(BlockRef::new(
-                0,
-                AuthorityIndex::new_for_test(2),
-                BlockHeaderDigest::random(&mut rng),
-            ));
-            num_pending_acks += 1;
-            if num_pending_acks >= num_acks {
-                break;
-            }
-        }
-
-        loop {
-            acknowledgments.push(BlockRef::new(
-                1,
-                AuthorityIndex::new_for_test(3),
-                BlockHeaderDigest::random(&mut rng),
-            ));
-            num_pending_acks += 1;
-            if num_pending_acks >= 500 {
-                break;
-            }
-        }
+        let mut rng = rand::rng();
+        let acknowledgments: Vec<_> = (0..500)
+            .map(|i| {
+                let (round, author) = if i < num_acks { (0, 2) } else { (1, 3) };
+                BlockRef::new(
+                    round,
+                    AuthorityIndex::new_for_test(author),
+                    BlockHeaderDigest::random(&mut rng),
+                )
+            })
+            .collect();
 
         dag_state
             .write()
