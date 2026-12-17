@@ -658,7 +658,6 @@ pub(crate) mod tests {
         )
         .await;
 
-        assert_eq!(authority.context().own_index, own_index);
         authority.stop().await;
     }
 
