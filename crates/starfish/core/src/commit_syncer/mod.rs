@@ -1230,11 +1230,11 @@ pub(crate) mod tests {
     }
 
     /// Serializes a commit at `index` whose leader is in the committee.
-    fn serialized_commit(index: CommitIndex, previous_digest: CommitDigest) -> Bytes {
+    fn serialized_commit(index: CommitIndex) -> Bytes {
         let leader = BlockRef::new(1, AuthorityIndex::new_for_test(0), BlockHeaderDigest::MIN);
         Commit::new(
             index,
-            previous_digest,
+            CommitDigest::MIN,
             0,
             leader,
             vec![leader],
@@ -1266,12 +1266,9 @@ pub(crate) mod tests {
         let peer = AuthorityIndex::new_for_test(1);
         let serialized_commits = match expected_error {
             "MalformedCommit" => vec![Bytes::from_static(b"garbage")],
-            "UnexpectedStartCommit" => vec![serialized_commit(2, CommitDigest::MIN)],
-            "UnexpectedCommitSequence" => vec![
-                serialized_commit(1, CommitDigest::MIN),
-                serialized_commit(2, CommitDigest::MIN),
-            ],
-            "NotEnoughCommitVotes" => vec![serialized_commit(1, CommitDigest::MIN)],
+            "UnexpectedStartCommit" => vec![serialized_commit(2)],
+            "UnexpectedCommitSequence" => vec![serialized_commit(1), serialized_commit(2)],
+            "NotEnoughCommitVotes" => vec![serialized_commit(1)],
             _ => vec![],
         };
 
