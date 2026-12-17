@@ -112,7 +112,7 @@ pub struct ShardAccumulator {
     /// Number of collected data shards
     number_shards: usize,
     /// Arrival time of each collected shard, indexed like `collected_shards`.
-    arrival_ms: Vec<Option<BlockTimestampMs>>,
+    arrival_times_ms: Vec<Option<BlockTimestampMs>>,
 }
 
 impl ShardAccumulator {
@@ -131,14 +131,14 @@ impl ShardAccumulator {
         } = msg;
         let mut collected_shards = vec![None; total_length];
         collected_shards[shard_index] = Some(shard);
-        let mut arrivals = vec![None; total_length];
-        arrivals[shard_index] = Some(arrival_ms);
+        let mut arrival_times_ms = vec![None; total_length];
+        arrival_times_ms[shard_index] = Some(arrival_ms);
         Self {
             transaction_ref,
             block_digest,
             collected_shards,
             number_shards: 1,
-            arrival_ms: arrivals,
+            arrival_times_ms,
         }
     }
 
@@ -149,7 +149,7 @@ impl ShardAccumulator {
         } = msg;
         if self.collected_shards[shard_index].is_none() {
             self.collected_shards[shard_index] = Some(shard);
-            self.arrival_ms[shard_index] = Some(arrival_ms);
+            self.arrival_times_ms[shard_index] = Some(arrival_ms);
             self.number_shards += 1;
         }
     }
@@ -230,7 +230,7 @@ impl ShardAccumulator {
     /// Remove the shard collected at the given index, if any.
     fn remove_shard_at_index(&mut self, shard_index: usize) {
         if self.collected_shards[shard_index].take().is_some() {
-            self.arrival_ms[shard_index] = None;
+            self.arrival_times_ms[shard_index] = None;
             self.number_shards -= 1;
         }
     }
@@ -238,7 +238,7 @@ impl ShardAccumulator {
     /// Arrival time of each collected shard, keyed by the peer that relayed
     /// it.
     fn arrivals(&self, committee: &Committee) -> BTreeMap<AuthorityIndex, BlockTimestampMs> {
-        self.arrival_ms
+        self.arrival_times_ms
             .iter()
             .enumerate()
             .filter_map(|(index, arrival_ms)| {
@@ -255,7 +255,7 @@ struct ShardDeliveries {
     arrivals: BTreeMap<AuthorityIndex, BlockTimestampMs>,
     /// When the payload became complete.
     completed_at: Instant,
-    /// Peers asked for these shards that are charged if they send none.
+    /// Peers asked for these shards that are penalized if they send none.
     asked_peers: Vec<AuthorityIndex>,
     /// Local clock time when the payload became complete.
     completed_ms: BlockTimestampMs,
@@ -811,7 +811,7 @@ impl<C: CoreThreadDispatcher> ShardReconstructor<C> {
         let shard_msg = match msg {
             TransactionMessage::FullTransaction(tx_ref) => {
                 self.processed_transactions.insert(tx_ref);
-                // No peer is charged here for sending none: the local node's
+                // No peer is penalized here for sending none: the local node's
                 // acknowledgement of the full payload stops peers from sending
                 // their shards, which for this payload were not needed.
                 if let Some(accumulator) = self.shard_accumulators.get(&tx_ref) {
@@ -956,19 +956,24 @@ impl<C: CoreThreadDispatcher> ShardReconstructor<C> {
         )
         .await?;
         if let Some(arrivals) = enqueued_arrivals {
-            let asked_peers = self
-                .context
-                .peer_responsiveness
-                .shard_peers_selected_before(tx_ref.author, tx_ref.round);
-            self.shard_deliveries.insert(
-                tx_ref,
-                ShardDeliveries {
-                    arrivals,
-                    completed_at: Instant::now(),
-                    asked_peers,
-                    completed_ms: self.context.clock.timestamp_utc_ms(),
-                },
-            );
+            // A payload the DAG state already holds came another way, such as
+            // a fetch, and says nothing about how the peers deliver shards.
+            let payload_held = self.dag_state.read().contains_transactions(vec![tx_ref])[0];
+            if !payload_held {
+                let asked_peers = self
+                    .context
+                    .peer_responsiveness
+                    .shard_peers_asked_before(tx_ref.author, tx_ref.round);
+                self.shard_deliveries.insert(
+                    tx_ref,
+                    ShardDeliveries {
+                        arrivals,
+                        completed_at: Instant::now(),
+                        asked_peers,
+                        completed_ms: self.context.clock.timestamp_utc_ms(),
+                    },
+                );
+            }
         }
 
         Ok(())
@@ -1115,7 +1120,7 @@ impl<C: CoreThreadDispatcher> ShardReconstructor<C> {
             let Some(deliveries) = self.shard_deliveries.remove(&tx_ref) else {
                 continue;
             };
-            let silent_peers: Vec<AuthorityIndex> = deliveries
+            let missing_peers: Vec<AuthorityIndex> = deliveries
                 .asked_peers
                 .iter()
                 .filter(|peer| !deliveries.arrivals.contains_key(peer))
@@ -1125,7 +1130,7 @@ impl<C: CoreThreadDispatcher> ShardReconstructor<C> {
                 tx_ref.author,
                 timestamp_ms,
                 &deliveries.arrivals,
-                &silent_peers,
+                &missing_peers,
                 deliveries.completed_ms + SHARD_DELIVERY_WINDOW.as_millis() as BlockTimestampMs,
             );
         }
@@ -2794,40 +2799,38 @@ mod tests {
         })
     }
 
-    /// `peer`'s shard delivery latency for `author`.
-    fn shard_latency_ms(context: &Context, peer: u8, author: AuthorityIndex) -> Option<f64> {
+    /// `peer`'s shard delivery latency for `author` and whether its last shard
+    /// was missed.
+    fn shard_delivery(context: &Context, peer: u8, author: AuthorityIndex) -> (Option<f64>, bool) {
         context
             .peer_responsiveness
-            .shard_latency_ms(AuthorityIndex::new_for_test(peer), author)
+            .shard_delivery(AuthorityIndex::new_for_test(peer), author)
     }
 
-    /// Whether `latency_ms` comes from a shard that arrived, which in these
-    /// tests is well within the delivery window.
-    fn delivered(latency_ms: Option<f64>) -> bool {
-        latency_ms.is_some_and(|latency| latency < SHARD_DELIVERY_WINDOW.as_millis() as f64)
-    }
-
-    /// Whether `latency_ms` is a charge for sending no shard within the
-    /// delivery window.
-    fn charged(latency_ms: Option<f64>) -> bool {
-        latency_ms.is_some_and(|latency| latency >= SHARD_DELIVERY_WINDOW.as_millis() as f64)
+    /// Whether `peer`'s last shard of `author`'s blocks was recorded as
+    /// delivered.
+    fn delivered(context: &Context, peer: u8, author: AuthorityIndex) -> bool {
+        matches!(shard_delivery(context, peer, author), (Some(_), false))
     }
 
     /// Peers 2 to 4 complete the payload. Selected peer 5 then sends its shard
-    /// within the delivery window and is timed, or never sends one and is
-    /// charged. Peer 6 was not asked and stays unmeasured.
+    /// after `peer_5_delay`, or never, and is timed only within the delivery
+    /// window; otherwise its shard is missed. Peer 6 was not asked and stays
+    /// unmeasured.
     #[rstest]
-    #[case::late_shard_is_timed(true)]
-    #[case::selected_peer_sending_none_is_charged(false)]
+    #[case::shard_within_the_window_is_timed(Some(SHARD_DELIVERY_WINDOW / 2), true)]
+    #[case::shard_at_the_window_end_is_missed(Some(SHARD_DELIVERY_WINDOW), false)]
+    #[case::shard_never_sent_is_missed(None, false)]
     #[tokio::test(start_paused = true)]
-    async fn test_rebuilt_payload_times_late_shards_and_charges_silent_peers(
-        #[case] peer_5_sends: bool,
+    async fn test_reconstructed_payload_times_late_shards_and_penalizes_missed_ones(
+        #[case] peer_5_delay: Option<Duration>,
+        #[case] peer_5_timed: bool,
     ) {
         let (h, tx_ref, shards) = shard_delivery_harness();
         let batch = [2, 3, 4].map(|peer| relayed_shard(tx_ref, &shards, peer));
         h.tx.send(batch.to_vec()).await.unwrap();
-        tokio::time::sleep(SHARD_DELIVERY_WINDOW / 2).await;
-        if peer_5_sends {
+        if let Some(delay) = peer_5_delay {
+            tokio::time::sleep(delay).await;
             h.tx.send(vec![relayed_shard(tx_ref, &shards, 5)])
                 .await
                 .unwrap();
@@ -2837,24 +2840,20 @@ mod tests {
 
         let author = tx_ref.author;
         for peer in 2..=4 {
-            assert!(
-                delivered(shard_latency_ms(&h.context, peer, author)),
-                "peer {peer}"
-            );
+            assert!(delivered(&h.context, peer, author), "peer {peer}");
         }
-        let peer_5 = shard_latency_ms(&h.context, 5, author);
-        assert_eq!(
-            (delivered(peer_5), charged(peer_5)),
-            (peer_5_sends, !peer_5_sends)
-        );
-        assert_eq!(shard_latency_ms(&h.context, 6, author), None);
+        let (peer_5_latency, peer_5_missed) = shard_delivery(&h.context, 5, author);
+        assert!(peer_5_latency.is_some());
+        assert_eq!(peer_5_missed, !peer_5_timed);
+        assert_eq!(shard_delivery(&h.context, 6, author), (None, false));
         h.handle.stop().await.unwrap();
     }
 
     /// When the full payload arrives before enough shards, the shards that
-    /// came are timed and the selected peers that sent none are not charged.
+    /// came are timed and the selected peers that sent none are not
+    /// penalized.
     #[tokio::test(start_paused = true)]
-    async fn test_full_payload_first_charges_no_peer() {
+    async fn test_full_payload_first_penalizes_no_peer() {
         let (h, tx_ref, shards) = shard_delivery_harness();
         let mut batch = vec![
             relayed_shard(tx_ref, &shards, 2),
@@ -2867,13 +2866,10 @@ mod tests {
 
         let author = tx_ref.author;
         for peer in [2, 3] {
-            assert!(
-                delivered(shard_latency_ms(&h.context, peer, author)),
-                "peer {peer}"
-            );
+            assert!(delivered(&h.context, peer, author), "peer {peer}");
         }
         for peer in [4, 5] {
-            assert_eq!(shard_latency_ms(&h.context, peer, author), None);
+            assert_eq!(shard_delivery(&h.context, peer, author), (None, false));
         }
         h.handle.stop().await.unwrap();
     }
@@ -2888,7 +2884,7 @@ mod tests {
         let batch = [2, 3, 4].map(|peer| relayed_shard(tx_ref, &shards, peer));
         h.tx.send(batch.to_vec()).await.unwrap();
         tokio::time::sleep(3 * SHARD_DELIVERY_WINDOW).await;
-        assert_eq!(shard_latency_ms(&h.context, 2, author), None);
+        assert_eq!(shard_delivery(&h.context, 2, author), (None, false));
 
         h.dag_state
             .write()
@@ -2896,12 +2892,35 @@ mod tests {
         tokio::time::sleep(2 * SHARD_DELIVERY_WINDOW).await;
 
         for peer in 2..=4 {
-            assert!(
-                delivered(shard_latency_ms(&h.context, peer, author)),
+            assert!(delivered(&h.context, peer, author), "peer {peer}");
+        }
+        assert!(shard_delivery(&h.context, 5, author).1);
+        h.handle.stop().await.unwrap();
+    }
+
+    /// A payload the DAG state already holds when its shards complete it, as
+    /// after a fetch, records no shard delivery.
+    #[tokio::test(start_paused = true)]
+    async fn test_payload_held_before_reconstruction_records_no_delivery() {
+        let (h, tx_ref, shards) = shard_delivery_harness();
+        let transactions = vec![Transaction::new(vec![1; 16])];
+        let serialized = Transaction::serialize(&transactions).unwrap();
+        h.dag_state.write().add_transactions(
+            CommitmentVerifiedTransactions::new(transactions, tx_ref, None, serialized),
+            DataSource::TransactionSynchronizer,
+        );
+        let batch = [2, 3, 4].map(|peer| relayed_shard(tx_ref, &shards, peer));
+        h.tx.send(batch.to_vec()).await.unwrap();
+
+        tokio::time::sleep(3 * SHARD_DELIVERY_WINDOW).await;
+
+        for peer in 2..=5 {
+            assert_eq!(
+                shard_delivery(&h.context, peer, tx_ref.author),
+                (None, false),
                 "peer {peer}"
             );
         }
-        assert!(charged(shard_latency_ms(&h.context, 5, author)));
         h.handle.stop().await.unwrap();
     }
 }

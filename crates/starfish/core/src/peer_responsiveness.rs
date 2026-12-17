@@ -39,10 +39,11 @@
 //! a fetch succeeds again.
 //!
 //! Block-bundle streaming also tracks primary block-stream latency per peer,
-//! which orders the peers shard peer selection has not measured yet, and header
-//! delivery latency per (peer, author) pair, used for header peer selection.
-//! The shard reconstructor reports shard delivery per (peer, author) pair, used
-//! for shard peer selection.
+//! which shard peer selection requires of every peer it asks and uses to order
+//! the peers it has not measured yet, and header delivery latency per
+//! (peer, author) pair, used for header peer selection. The shard reconstructor
+//! reports shard delivery per (peer, author) pair, used for shard peer
+//! selection.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -153,14 +154,14 @@ const HEADER_SYNC_NEUTRAL_LATENCY_MS: f64 = 500.0;
 /// trust".
 const ALPHA_SUCCESS: f64 = 0.3;
 
-/// Time after a payload is complete during which its shards are still timed. A
-/// peer asked for a shard that sends none by then is recorded as delivering it
-/// at the end of this time.
+/// Time after a payload is complete during which its shards are still timed.
+/// After a reconstruction, a peer selected to push them that sends none by then
+/// is penalized as delivering its shard at the end of this time.
 pub(crate) const SHARD_DELIVERY_WINDOW: Duration = Duration::from_secs(1);
 
-/// Maximum number of local own-block rounds a peer picked at random stays
-/// selected to push an author's shards without a shard delivery being
-/// recorded for it.
+/// Maximum number of an author's rounds a peer picked at random stays selected
+/// to push that author's shards without a shard delivery or a missed shard
+/// being recorded for it.
 const MAX_SHARD_EXPLORATION_ROUNDS: Round = 40;
 
 /// First sample seeds the value; later ones are EWMA-blended with weight
@@ -209,33 +210,50 @@ pub(crate) struct PeerResponsiveness {
 /// The peers selected to push one author's shards.
 pub(crate) struct ShardPeerSelection {
     pub(crate) peers: Vec<AuthorityIndex>,
-    /// Latency the slowest selected peer is ranked by: its shard delivery
+    /// Latency the last-ranked selected peer is ranked by: its shard delivery
     /// latency, which can be negative, or its block-stream latency while it
     /// has none.
     pub(crate) required_latency_ms: f64,
 }
 
-/// Shard delivery state, kept under one lock with the selections it ranks.
-struct ShardTracks {
+/// Shard delivery of one peer for one author.
+#[derive(Clone, Copy, Default)]
+struct ShardStat {
     /// Smoothed time from the author's block timestamp to the arrival of the
-    /// peer's shard of that block, measured on the local clock, indexed
-    /// `[peer][author]`. It includes the local clock's offset from the
-    /// author's, the same for every peer, so it is negative when the author's
-    /// clock runs ahead by more than the delay; only its order among the peers
-    /// of one author is used. `None` until a shard delivery is recorded.
-    latency_ms: Vec<Vec<Option<f64>>>,
+    /// peer's shard of that block, measured on the local clock, or the
+    /// penalty for a missed shard. It includes the local clock's offset from
+    /// the author's, the same for every peer, so it is negative when the
+    /// author's clock runs ahead by more than the delay; only its order among
+    /// the peers of one author is used. `None` until a shard delivery or a
+    /// missed shard is recorded.
+    latency_ms: Option<f64>,
+    /// Whether the last shard recorded for the peer was missed. Cleared by its
+    /// next delivered shard.
+    last_shard_missed: bool,
+}
+
+/// Shard delivery state, kept under one lock with the peers it ranks.
+struct ShardTracks {
+    /// Indexed `[peer][author]`.
+    stats: Vec<Vec<ShardStat>>,
     /// Peers asked to push each author's shards, indexed by author.
-    selections: Vec<ShardSelection>,
+    asked: Vec<AskedShardPeers>,
+    /// Local clock time when each peer's latest block bundle was dropped
+    /// without its shards being collected, indexed by peer.
+    bundle_dropped_ms: Vec<Option<BlockTimestampMs>>,
 }
 
 /// The peers asked to push one author's shards.
 #[derive(Clone, Default)]
-struct ShardSelection {
-    /// Each selected peer and the local own-block round when it was selected.
+struct AskedShardPeers {
+    /// Each asked peer and the author's highest known round when it was first
+    /// asked.
     peers: BTreeMap<AuthorityIndex, Round>,
-    /// A peer picked at random among the unselected ones and the local
-    /// own-block round when it was picked. It replaces the slowest selected
-    /// peer until a shard delivery is recorded for it.
+    /// A peer picked at random among the unselected ones and the author's
+    /// highest known round when it was picked. It is ranked in place of the
+    /// slowest selected peer until a shard delivery or a missed shard is
+    /// recorded for it, it ranks among the selected peers on its own, it stops
+    /// being a candidate, or [`MAX_SHARD_EXPLORATION_ROUNDS`] pass.
     explored: Option<(AuthorityIndex, Round)>,
 }
 
@@ -254,8 +272,9 @@ impl PeerResponsiveness {
             streaming_blocks: Mutex::new(vec![None; size]),
             streaming_headers: Mutex::new(vec![vec![None; size]; size]),
             shards: Mutex::new(ShardTracks {
-                latency_ms: vec![vec![None; size]; size],
-                selections: vec![ShardSelection::default(); size],
+                stats: vec![vec![ShardStat::default(); size]; size],
+                asked: vec![AskedShardPeers::default(); size],
+                bundle_dropped_ms: vec![None; size],
             }),
         })
     }
@@ -294,34 +313,34 @@ impl PeerResponsiveness {
     }
 
     /// Selects the peers to push `author`'s shards and remembers them with
-    /// `round`, the local own-block round, for the peers newly selected.
+    /// `author_round`, `author`'s highest known round, for the peers newly
+    /// selected.
     ///
-    /// Peers with a shard delivery recorded for `author` come first, fastest
-    /// first, then the others by block-stream latency. The selection is the
-    /// shortest prefix that provides enough shards and stake for reconstruction
-    /// even without any one of its peers, or only enough when no prefix does
-    /// that. A fraction of calls pick a random unselected peer that replaces
-    /// the slowest selected one until a shard delivery is recorded for it. The
-    /// local node and `author` are excluded. Returns `None`, and forgets the
-    /// selection, while the ranked peers together do not provide enough.
+    /// Peers whose last shard recorded for `author` was delivered come first,
+    /// fastest first, then peers with none recorded, by block-stream latency,
+    /// then peers whose last shard was missed. The selection is the shortest
+    /// prefix that provides enough shards and stake for reconstruction even
+    /// without any one of its peers, or only enough when no prefix does that.
+    /// A fraction of calls pick a random unselected peer that is ranked in
+    /// place of the slowest selected one, as described on
+    /// [`AskedShardPeers::explored`]. The local node, `author` and peers
+    /// without a block-stream latency are excluded. Returns `None`, and forgets
+    /// the asked peers, while the ranked peers together do not provide enough.
     pub(crate) fn select_shard_peers<R: RngExt>(
         &self,
         committee: &Committee,
         own_index: AuthorityIndex,
         author: AuthorityIndex,
-        round: Round,
+        author_round: Round,
         rng: &mut R,
     ) -> Option<ShardPeerSelection> {
         let block_latencies = self.streaming_blocks.lock().clone();
         let mut shards = self.shards.lock();
-        let ShardTracks {
-            latency_ms,
-            selections,
-        } = &mut *shards;
-        let selection = selections.get_mut(author.value())?;
+        let ShardTracks { stats, asked, .. } = &mut *shards;
+        let asked = asked.get_mut(author.value())?;
 
-        // Ranked by (group, latency): measured for `author` first.
-        let mut candidates: Vec<(AuthorityIndex, (u8, f64))> = latency_ms
+        // Ranked by (group, latency): delivered, then not measured, then missed.
+        let mut candidates: Vec<(AuthorityIndex, (u8, f64))> = stats
             .iter()
             .zip(&block_latencies)
             .enumerate()
@@ -333,7 +352,9 @@ impl PeerResponsiveness {
                 // Shards arrive on the peer's block stream, so a peer without
                 // one is not asked.
                 let block_latency = (*block_latency)?;
-                let rank = match row.get(author.value()).copied().flatten() {
+                let stat = row.get(author.value())?;
+                let rank = match stat.latency_ms {
+                    Some(latency) if stat.last_shard_missed => (2, latency),
                     Some(latency) => (0, latency),
                     None => (1, block_latency),
                 };
@@ -353,28 +374,25 @@ impl PeerResponsiveness {
         };
         let Some(mut peer_count) = Self::shard_peer_count(committee, &ranked_peers(&candidates))
         else {
-            *selection = ShardSelection::default();
+            *asked = AskedShardPeers::default();
             return None;
         };
 
         // A pending explored peer is dropped once it ranks among the selected
         // peers on its own, stops being a candidate, or was picked
-        // `MAX_SHARD_EXPLORATION_ROUNDS` rounds ago.
+        // `MAX_SHARD_EXPLORATION_ROUNDS` of the author's rounds ago.
         let unselected = &candidates[peer_count..];
-        if selection
-            .explored
-            .is_some_and(|(explored, explored_round)| {
-                !unselected.iter().any(|(peer, _)| *peer == explored)
-                    || round >= explored_round.saturating_add(MAX_SHARD_EXPLORATION_ROUNDS)
-            })
-        {
-            selection.explored = None;
+        if asked.explored.is_some_and(|(explored, explored_round)| {
+            !unselected.iter().any(|(peer, _)| *peer == explored)
+                || author_round >= explored_round.saturating_add(MAX_SHARD_EXPLORATION_ROUNDS)
+        }) {
+            asked.explored = None;
         }
-        if selection.explored.is_none() && !unselected.is_empty() && self.should_explore(rng) {
+        if asked.explored.is_none() && !unselected.is_empty() && self.should_explore(rng) {
             let (explored, _) = unselected[rng.random_range(0..unselected.len())];
-            selection.explored = Some((explored, round));
+            asked.explored = Some((explored, author_round));
         }
-        if let Some((explored, _)) = selection.explored {
+        if let Some((explored, _)) = asked.explored {
             if let Some(position) = candidates.iter().position(|(peer, _)| *peer == explored) {
                 let candidate = candidates.remove(position);
                 candidates.insert(peer_count - 1, candidate);
@@ -385,9 +403,9 @@ impl PeerResponsiveness {
         }
 
         let peers = ranked_peers(&candidates[..peer_count]);
-        selection.peers.retain(|peer, _| peers.contains(peer));
+        asked.peers.retain(|peer, _| peers.contains(peer));
         for peer in &peers {
-            selection.peers.entry(*peer).or_insert(round);
+            asked.peers.entry(*peer).or_insert(author_round);
         }
 
         Some(ShardPeerSelection {
@@ -831,30 +849,30 @@ impl PeerResponsiveness {
         Some(peer_count)
     }
 
-    /// Forgets the peers selected to push `author`'s shards.
+    /// Forgets the peers asked to push `author`'s shards.
     pub(crate) fn clear_shard_peers(&self, author: AuthorityIndex) {
-        if let Some(selection) = self.shards.lock().selections.get_mut(author.value()) {
-            *selection = ShardSelection::default();
+        if let Some(asked) = self.shards.lock().asked.get_mut(author.value()) {
+            *asked = AskedShardPeers::default();
         }
     }
 
-    /// Returns the peers selected to push `author`'s shards at a local
-    /// own-block round below `round`, in time to push the shard of `author`'s
-    /// block at `round`.
-    pub(crate) fn shard_peers_selected_before(
+    /// Returns the peers asked to push `author`'s shards while `author`'s
+    /// highest known round was below `round`, so before its block at `round`
+    /// was known locally.
+    pub(crate) fn shard_peers_asked_before(
         &self,
         author: AuthorityIndex,
         round: Round,
     ) -> Vec<AuthorityIndex> {
         self.shards
             .lock()
-            .selections
+            .asked
             .get(author.value())
-            .map(|selection| {
-                selection
+            .map(|asked| {
+                asked
                     .peers
                     .iter()
-                    .filter(|(_, selected_round)| **selected_round < round)
+                    .filter(|(_, asked_round)| **asked_round < round)
                     .map(|(peer, _)| *peer)
                     .collect()
             })
@@ -863,60 +881,92 @@ impl PeerResponsiveness {
 
     /// Records the shards of one of `author`'s blocks, stamped `timestamp_ms`,
     /// that arrived by `window_end_ms`, [`SHARD_DELIVERY_WINDOW`] after its
-    /// payload was complete. Each `silent_peers` peer, asked for a shard that
-    /// sent none, is charged as delivering it at `window_end_ms`; the charge
-    /// replaces a lower latency instead of being blended into it. Samples are
-    /// local times minus `timestamp_ms` and are negative when the author's
-    /// clock runs ahead of the local one.
+    /// payload was complete. Each of `missing_peers`, asked for a shard that
+    /// sent none, is penalized as delivering it at `window_end_ms`; the penalty
+    /// replaces a lower latency instead of being blended into it. A missing
+    /// peer whose block bundle was dropped from [`SHARD_DELIVERY_WINDOW`]
+    /// before the payload was complete onwards is not penalized, as its shard
+    /// may have been dropped with it. Samples are local times minus
+    /// `timestamp_ms` and are negative when the author's clock runs ahead of
+    /// the local one by more than the delay.
     pub(crate) fn record_shard_deliveries(
         &self,
         author: AuthorityIndex,
         timestamp_ms: BlockTimestampMs,
         arrivals: &BTreeMap<AuthorityIndex, BlockTimestampMs>,
-        silent_peers: &[AuthorityIndex],
+        missing_peers: &[AuthorityIndex],
         window_end_ms: BlockTimestampMs,
     ) {
+        let window_ms = SHARD_DELIVERY_WINDOW.as_millis() as BlockTimestampMs;
         let mut shards = self.shards.lock();
+        let ShardTracks {
+            stats,
+            asked,
+            bundle_dropped_ms,
+        } = &mut *shards;
         // Not floored: an author clock running ahead of the local one would
         // otherwise make every peer tie at the floor.
         let since_timestamp = |time_ms: BlockTimestampMs| time_ms as f64 - timestamp_ms as f64;
         for (peer, arrival_ms) in arrivals {
-            if let Some(latency) = shards
-                .latency_ms
+            if let Some(stat) = stats
                 .get_mut(peer.value())
                 .and_then(|row| row.get_mut(author.value()))
             {
                 let sample = since_timestamp(*arrival_ms);
-                *latency = Some(blend_latency_ms(*latency, sample, ALPHA_SUCCESS));
+                stat.latency_ms = Some(blend_latency_ms(stat.latency_ms, sample, ALPHA_SUCCESS));
+                stat.last_shard_missed = false;
             }
         }
-        let charge = since_timestamp(window_end_ms);
-        for peer in silent_peers {
-            if let Some(latency) = shards
-                .latency_ms
+        let penalty = since_timestamp(window_end_ms);
+        for peer in missing_peers {
+            let bundle_dropped = bundle_dropped_ms
+                .get(peer.value())
+                .copied()
+                .flatten()
+                .is_some_and(|dropped_ms| {
+                    dropped_ms.saturating_add(2 * window_ms) >= window_end_ms
+                });
+            if bundle_dropped {
+                continue;
+            }
+            if let Some(stat) = stats
                 .get_mut(peer.value())
                 .and_then(|row| row.get_mut(author.value()))
             {
-                *latency = Some(latency.map_or(charge, |latency| latency.max(charge)));
+                stat.latency_ms = Some(
+                    stat.latency_ms
+                        .map_or(penalty, |latency| latency.max(penalty)),
+                );
+                stat.last_shard_missed = true;
             }
         }
-        if let Some(selection) = shards.selections.get_mut(author.value()) {
-            if selection.explored.is_some_and(|(explored, _)| {
-                arrivals.contains_key(&explored) || silent_peers.contains(&explored)
+        if let Some(asked) = asked.get_mut(author.value()) {
+            if asked.explored.is_some_and(|(explored, _)| {
+                arrivals.contains_key(&explored) || missing_peers.contains(&explored)
             }) {
-                selection.explored = None;
+                asked.explored = None;
             }
         }
     }
 
-    /// Returns `peer`'s shard delivery latency for `author`.
+    /// Records that a block bundle from `peer` was dropped at `now_ms` without
+    /// its shards being collected.
+    pub(crate) fn record_dropped_bundle(&self, peer: AuthorityIndex, now_ms: BlockTimestampMs) {
+        if let Some(dropped_ms) = self.shards.lock().bundle_dropped_ms.get_mut(peer.value()) {
+            *dropped_ms = Some(now_ms);
+        }
+    }
+
+    /// Returns `peer`'s shard delivery latency for `author` and whether its
+    /// last shard was missed.
     #[cfg(test)]
-    pub(crate) fn shard_latency_ms(
+    pub(crate) fn shard_delivery(
         &self,
         peer: AuthorityIndex,
         author: AuthorityIndex,
-    ) -> Option<f64> {
-        self.shards.lock().latency_ms[peer.value()][author.value()]
+    ) -> (Option<f64>, bool) {
+        let stat = self.shards.lock().stats[peer.value()][author.value()];
+        (stat.latency_ms, stat.last_shard_missed)
     }
 }
 
@@ -1557,7 +1607,7 @@ mod tests {
     }
 
     #[test]
-    fn shard_peers_without_a_spare_candidate_meet_both_thresholds() {
+    fn shard_peers_fall_back_to_the_minimum_set_with_too_few_candidates() {
         let (committee, _) = starfish_config::local_committee_and_keys(0, vec![1; 4]);
         let pr = PeerResponsiveness::new(&committee, test_metrics());
         pr.record_streaming_block_delivery(idx(1), 10, 0);
@@ -1570,10 +1620,10 @@ mod tests {
     }
 
     /// A peer that set its block timestamps to look fastest delivers one shard
-    /// fast, then sends none. The charge replaces its latency, so it ranks
-    /// behind every peer that delivered.
+    /// fast, then misses one: the penalty replaces its latency and it ranks
+    /// behind a peer not measured yet, until its next delivered shard.
     #[test]
-    fn silent_shard_peer_ranks_behind_peers_that_delivered() {
+    fn missed_shard_peer_ranks_behind_unmeasured_peers() {
         let (committee, _) = starfish_config::local_committee_and_keys(0, vec![1; 7]);
         let pr = PeerResponsiveness::new(&committee, test_metrics());
         let author = idx(6);
@@ -1583,26 +1633,25 @@ mod tests {
         }
         let selection = select_shard_peers_seeded(&pr, &committee, author, 1).unwrap();
         assert_eq!(selection.peers, [1, 2, 3, 4].map(idx));
-        let delivered_by_others = [(idx(2), 80), (idx(3), 90), (idx(4), 100)];
-        let mut first_block = BTreeMap::from(delivered_by_others);
-        first_block.insert(idx(1), 50);
-        pr.record_shard_deliveries(author, 0, &first_block, &[], 1_100);
+        let delivered_by_others = BTreeMap::from([(idx(2), 80), (idx(3), 90), (idx(4), 100)]);
+        let mut all_delivered = delivered_by_others.clone();
+        all_delivered.insert(idx(1), 50);
+        pr.record_shard_deliveries(author, 0, &all_delivered, &[], 1_100);
 
-        pr.record_shard_deliveries(
-            author,
-            0,
-            &BTreeMap::from(delivered_by_others),
-            &[idx(1)],
-            1_100,
-        );
+        pr.record_shard_deliveries(author, 0, &delivered_by_others, &[idx(1)], 1_100);
 
-        assert_eq!(pr.shard_latency_ms(idx(1), author), Some(1_100.0));
+        assert_eq!(pr.shard_delivery(idx(1), author), (Some(1_100.0), true));
         let selection = select_shard_peers_seeded(&pr, &committee, author, 2).unwrap();
+        assert_eq!(selection.peers, [2, 3, 4, 5].map(idx));
+
+        pr.record_shard_deliveries(author, 0, &all_delivered, &[], 1_100);
+
+        let selection = select_shard_peers_seeded(&pr, &committee, author, 3).unwrap();
         assert_eq!(selection.peers, [2, 3, 4, 1].map(idx));
     }
 
     #[test]
-    fn shard_peers_selected_before_a_round_exclude_later_selections() {
+    fn shard_peers_asked_before_a_round_exclude_later_ones() {
         let (committee, _) = starfish_config::local_committee_and_keys(0, vec![1; 7]);
         let pr = PeerResponsiveness::new(&committee, test_metrics());
         let author = idx(6);
@@ -1615,12 +1664,9 @@ mod tests {
         let selection = select_shard_peers_seeded(&pr, &committee, author, 12).unwrap();
 
         assert_eq!(selection.peers, [5, 1, 2, 3].map(idx));
+        assert_eq!(pr.shard_peers_asked_before(author, 12), [1, 2, 3].map(idx));
         assert_eq!(
-            pr.shard_peers_selected_before(author, 12),
-            [1, 2, 3].map(idx)
-        );
-        assert_eq!(
-            pr.shard_peers_selected_before(author, 13),
+            pr.shard_peers_asked_before(author, 13),
             [1, 2, 3, 5].map(idx)
         );
     }
@@ -1669,39 +1715,66 @@ mod tests {
         )
     }
 
-    #[test]
-    fn explored_shard_peer_replaces_the_slowest_until_it_is_recorded() {
-        let (committee, _) = starfish_config::local_committee_and_keys(0, vec![1; 7]);
-        let pr = PeerResponsiveness::new(&committee, test_metrics());
-        let author = idx(6);
+    /// Selects shard peers for author 6 among peers 1 to 5 until peer 5, the
+    /// only unselected candidate, is explored. Returns the author round it was
+    /// picked at.
+    fn explore_peer_5(pr: &PeerResponsiveness, committee: &Committee, rng: &mut StdRng) -> Round {
         for peer in 1..=5u8 {
             pr.record_streaming_block_delivery(idx(peer), peer as u64 * 10, 0);
         }
-        let mut rng = StdRng::seed_from_u64(0);
-
-        // Peer 5 is the only unselected candidate, so exploring picks it.
-        let explored_round = (1..1_000)
+        (1..1_000)
             .find(|round| {
                 let selection = pr
-                    .select_shard_peers(&committee, idx(0), author, *round, &mut rng)
+                    .select_shard_peers(committee, idx(0), idx(6), *round, rng)
                     .unwrap();
                 selection.peers.contains(&idx(5))
             })
-            .unwrap();
+            .unwrap()
+    }
+
+    /// The explored peer is ranked in place of the slowest selected peer for
+    /// `MAX_SHARD_EXPLORATION_ROUNDS - 1` more rounds, and its pick is dropped
+    /// at the cap.
+    #[test]
+    fn explored_shard_peer_is_kept_until_the_round_cap() {
+        let (committee, _) = starfish_config::local_committee_and_keys(0, vec![1; 7]);
+        let pr = PeerResponsiveness::new(&committee, test_metrics());
+        let author = idx(6);
+        let mut rng = StdRng::seed_from_u64(0);
+        let explored_round = explore_peer_5(&pr, &committee, &mut rng);
+
         for round in explored_round + 1..explored_round + MAX_SHARD_EXPLORATION_ROUNDS {
             let selection = pr
                 .select_shard_peers(&committee, idx(0), author, round, &mut rng)
                 .unwrap();
             assert_eq!(selection.peers, [1, 2, 3, 5].map(idx));
         }
+        pr.select_shard_peers(
+            &committee,
+            idx(0),
+            author,
+            explored_round + MAX_SHARD_EXPLORATION_ROUNDS,
+            &mut rng,
+        )
+        .unwrap();
+
+        assert_ne!(
+            pr.shards.lock().asked[author.value()].explored,
+            Some((idx(5), explored_round))
+        );
+    }
+
+    #[test]
+    fn explored_shard_peer_is_dropped_once_recorded() {
+        let (committee, _) = starfish_config::local_committee_and_keys(0, vec![1; 7]);
+        let pr = PeerResponsiveness::new(&committee, test_metrics());
+        let author = idx(6);
+        let mut rng = StdRng::seed_from_u64(0);
+        explore_peer_5(&pr, &committee, &mut rng);
 
         pr.record_shard_deliveries(author, 0, &BTreeMap::new(), &[idx(5)], 1_000);
 
-        assert!(
-            pr.shards.lock().selections[author.value()]
-                .explored
-                .is_none()
-        );
+        assert!(pr.shards.lock().asked[author.value()].explored.is_none());
     }
 
     #[test]
@@ -1718,5 +1791,44 @@ mod tests {
 
         let selection = select_shard_peers_seeded(&pr, &committee, author, 1).unwrap();
         assert_eq!(selection.peers, [2, 3, 4, 5].map(idx));
+    }
+
+    /// Candidates in latency order have stakes 100, 1, 1, 1, 100: peers 1 to 3
+    /// meet both thresholds, but without peer 1 only all five do.
+    #[test]
+    fn shard_peers_survive_losing_their_highest_stake_peer() {
+        let (committee, _) =
+            starfish_config::local_committee_and_keys(0, vec![1, 100, 1, 1, 1, 100, 1]);
+        let pr = PeerResponsiveness::new(&committee, test_metrics());
+        for peer in 1..=5u8 {
+            pr.record_streaming_block_delivery(idx(peer), peer as u64 * 10, 0);
+        }
+
+        let selection = select_shard_peers_seeded(&pr, &committee, idx(6), 1).unwrap();
+
+        assert_eq!(selection.peers, [1, 2, 3, 4, 5].map(idx));
+    }
+
+    /// A missing peer is not penalized when its block bundle was dropped from a
+    /// delivery window before the payload was complete onwards.
+    #[test]
+    fn missing_peer_whose_bundle_was_dropped_is_not_penalized() {
+        let pr = responsiveness(7);
+        let author = idx(6);
+        // The payload was complete at 2_100, so the window ended at 3_100.
+        pr.record_dropped_bundle(idx(1), 1_100);
+        pr.record_dropped_bundle(idx(2), 1_099);
+
+        pr.record_shard_deliveries(
+            author,
+            0,
+            &BTreeMap::new(),
+            &[idx(1), idx(2), idx(3)],
+            3_100,
+        );
+
+        assert_eq!(pr.shard_delivery(idx(1), author), (None, false));
+        assert_eq!(pr.shard_delivery(idx(2), author), (Some(3_100.0), true));
+        assert_eq!(pr.shard_delivery(idx(3), author), (Some(3_100.0), true));
     }
 }

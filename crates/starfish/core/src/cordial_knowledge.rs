@@ -768,9 +768,8 @@ impl CordialKnowledge {
         missing_author.selected_peers.insert(peer);
     }
 
-    /// Refresh which authors each peer is asked to push shards of: only the
-    /// fastest peers that together provide enough shards and stake for
-    /// reconstruction even without any one of them, or every peer when
+    /// Refresh which authors each peer is asked to push shards of: the peers
+    /// `PeerResponsiveness::select_shard_peers` selects, or every peer when
     /// selection is disabled.
     fn append_useful_shards_from_peer_msgs(
         &mut self,
@@ -801,11 +800,14 @@ impl CordialKnowledge {
                 continue;
             }
 
+            let author_round = self.cordial_knowledge[author_index]
+                .last_key_value()
+                .map_or(round, |(highest_round, _)| (*highest_round).max(round));
             let Some(selection) = self.context.peer_responsiveness.select_shard_peers(
                 &self.context.committee,
                 own_index,
                 author,
-                latest_own_block_round,
+                author_round,
                 &mut self.rng,
             ) else {
                 continue;
@@ -2936,5 +2938,45 @@ mod tests {
                 vec![(leader_round - 1, ordinary_b)]
             );
         }
+    }
+
+    /// Peers are asked for an author's shards as of the author's highest
+    /// known round, which is ahead of the local own-block round here, so they
+    /// are held only to the author's blocks above it.
+    #[tokio::test]
+    async fn test_shard_peers_are_asked_as_of_the_author_highest_known_round() {
+        let (mut cordial_knowledge, _connection_knowledges) =
+            cordial_knowledge_for_test(7, |parameters| {
+                parameters.enable_shard_peer_selection = true
+            });
+        let author = AuthorityIndex::new_for_test(6);
+        cordial_knowledge.latest_own_block_round = 10;
+        for peer in 1..=5u8 {
+            cordial_knowledge
+                .context
+                .peer_responsiveness
+                .record_streaming_block_delivery(
+                    AuthorityIndex::new_for_test(peer),
+                    peer as u64 * 10,
+                    0,
+                );
+        }
+        cordial_knowledge.handle_useful_shards_from(BTreeMap::from([(author, 10)]));
+        cordial_knowledge.cordial_knowledge[author.value()].insert(15, AHashMap::new());
+
+        refresh_requests(&mut cordial_knowledge);
+
+        let peer_responsiveness = &cordial_knowledge.context.peer_responsiveness;
+        assert!(
+            peer_responsiveness
+                .shard_peers_asked_before(author, 15)
+                .is_empty()
+        );
+        assert_eq!(
+            peer_responsiveness
+                .shard_peers_asked_before(author, 16)
+                .len(),
+            4
+        );
     }
 }

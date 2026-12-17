@@ -1527,6 +1527,9 @@ impl<C: CoreThreadDispatcher> NetworkService for AuthorityService<C> {
         // already verified, while a shard's proof is checked only against the
         // commitment carried inside the shard itself.
         let verified_shards = if primary_block_far_future {
+            self.context
+                .peer_responsiveness
+                .record_dropped_bundle(peer, now);
             Vec::new()
         } else {
             let serialized_shards =
@@ -1550,9 +1553,15 @@ impl<C: CoreThreadDispatcher> NetworkService for AuthorityService<C> {
             (dag_state.last_commit_index(), solid_commit_lag)
         };
         if self.exceeds_commit_lag_threshold(block_ref, last_commit_index) {
+            self.context
+                .peer_responsiveness
+                .record_dropped_bundle(peer, now);
             return Ok(BlockBundleOutcome::RejectedCommitLag);
         }
         if self.exceeds_solid_commit_lag_threshold(block_ref, solid_commit_lag) {
+            self.context
+                .peer_responsiveness
+                .record_dropped_bundle(peer, now);
             return Ok(BlockBundleOutcome::RejectedSolidCommitLag);
         }
 
@@ -2677,6 +2686,20 @@ mod tests {
                 .commit_vote_monitor
                 .has_voted_for_commit(peer, 7),
             "commit votes of a dropped far-future block are still observed"
+        );
+        let author = context.committee.to_authority_index(1).unwrap();
+        let now = context.clock.timestamp_utc_ms();
+        context.peer_responsiveness.record_shard_deliveries(
+            author,
+            now,
+            &Default::default(),
+            &[peer],
+            now + 1_000,
+        );
+        assert_eq!(
+            context.peer_responsiveness.shard_delivery(peer, author),
+            (None, false),
+            "a shard missing around the drop may have been in the dropped bundle"
         );
 
         let error = fixture
