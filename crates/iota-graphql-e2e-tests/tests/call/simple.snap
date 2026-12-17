@@ -146,7 +146,7 @@ Headers: {
     "content-type": "application/graphql-response+json",
     "vary": "origin, access-control-request-method, access-control-request-headers",
     "x-iota-rpc-version": "1.39.0-testing-no-sha",
-    "x-iota-sdk-graphql-client-version-min": "1.0.0",
+    "x-iota-sdk-graphql-client-version-min": "1.2.0",
 }
 Service version: 1.39.0-testing-no-sha
 Response: {
