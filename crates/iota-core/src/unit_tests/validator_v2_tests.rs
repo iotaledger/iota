@@ -532,6 +532,19 @@ fn enable_attestation() -> impl Drop {
     })
 }
 
+/// Like [`enable_attestation()`], with `max_auth_gas` as the gas that the Move
+/// authenticators of a transaction share.
+fn enable_attestation_with_max_auth_gas(max_auth_gas: u64) -> impl Drop {
+    ProtocolConfig::apply_overrides_for_testing(move |_, mut config| {
+        config.set_enable_pcool_flow_for_testing(true);
+        config.set_enable_validator_attestation_for_testing(true);
+        config.set_checkpoint_summary_version_specific_data_for_testing(2);
+        config.set_max_auth_gas_for_testing(max_auth_gas);
+
+        config
+    })
+}
+
 /// Enables the P-COOL flow and transaction dependencies, with validator
 /// attestation as `attestation` says, until the returned guard is dropped.
 fn enable_transaction_dependencies(attestation: bool) -> impl Drop {
@@ -1180,14 +1193,7 @@ async fn move_account_transaction_over_max_auth_gas_is_refused_before_its_locks_
     telemetry_subscribers::init_for_testing();
     // Ten gas units at the reference gas price, far below what the ed25519
     // verification of the account's authenticator costs.
-    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-        config.set_enable_pcool_flow_for_testing(true);
-        config.set_enable_validator_attestation_for_testing(true);
-        config.set_checkpoint_summary_version_specific_data_for_testing(2);
-        config.set_max_auth_gas_for_testing(10_000);
-
-        config
-    });
+    let _guard = enable_attestation_with_max_auth_gas(10_000);
 
     let mut env = AbstractAccountTestEnv::new().await;
     let transaction = env.account_transaction();
@@ -1491,6 +1497,48 @@ fn move_account_resubmission_locked_after_both_checks_is_refused_before_its_body
         matches!(error, IotaError::RecentlyResubmitted { .. }),
         "expected a duplicate, got {error:?}"
     );
+}
+
+/// A Move account transaction whose authenticator needs more gas than
+/// `max_auth_gas`, and whose gas coin another transaction locks after its two
+/// checks for conflicts, is refused for its authentication and not for the
+/// lock: its authenticators run before its locks are taken. Not under the
+/// simulator, as
+/// [`lock_taken_after_both_checks_refuses_transaction_before_dry_run()`].
+#[cfg(not(msim))]
+#[test]
+fn move_account_transaction_over_max_auth_gas_is_refused_before_a_lock_taken_after_both_checks() {
+    runtime_with_one_blocking_thread().block_on(async {
+        telemetry_subscribers::init_for_testing();
+        // Ten gas units at the reference gas price, far below what the ed25519
+        // verification of the account's authenticator costs.
+        let _guard = enable_attestation_with_max_auth_gas(10_000);
+
+        let mut env = AbstractAccountTestEnv::new().await;
+        let tx = env.account_transaction();
+        let (validator, mut submitted) = TestValidator::from_state(env.authority.clone());
+
+        let (update, weight) =
+            submit_locked_after_both_checks(&validator, tx, TransactionDigest::new([9; 32])).await;
+        assert!(
+            matches!(
+                update,
+                TxStatusUpdate::Rejected {
+                    error: IotaError::MoveAuthenticatorExecutionFailure { .. }
+                }
+            ),
+            "expected a failed Move authentication, got {update:?}"
+        );
+        assert_eq!(
+            weight.value(),
+            1.0,
+            "a failed Move authentication weighs one"
+        );
+        assert_eq!(validator.state.metrics.attestation_dry_runs_total.get(), 0);
+        // The other transaction's lock; the refused one took none.
+        assert_eq!(validator.soft_locks.lock_count(), 1);
+        assert!(submitted.try_recv().is_err());
+    });
 }
 
 /// Two transactions that pay with the same coin and arrive together get one
