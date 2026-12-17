@@ -4287,22 +4287,17 @@ mod test {
         let num_rounds: u32 = 200;
         let mut dag_builder = DagBuilder::new(context.clone());
         dag_builder.layers(1..=num_rounds).build();
-        let mut subdag_bases = vec![];
-        let mut commits = vec![];
-        for (subdag, commit) in dag_builder.get_sub_dag_and_commits(1..=num_rounds) {
-            subdag_bases.push(subdag.base);
-            commits.push(commit);
-        }
+        let subdags_and_commits = dag_builder.get_sub_dag_and_commits(1..=num_rounds);
 
         // Simulate fast sync: add transactions and commits but no headers,
         // leaving recent_headers_refs_by_authority empty.
         for verified_transactions in dag_builder.transactions(1..=num_rounds) {
             dag_state.add_transactions(verified_transactions, DataSource::FastCommitSyncer);
         }
-        for commit in &commits {
+        for (_, commit) in &subdags_and_commits {
             dag_state.add_commit(commit.clone());
         }
-        dag_state.update_last_solid_subdag_base(subdag_bases.last().unwrap().clone());
+        dag_state.update_last_solid_subdag_base(subdags_and_commits.last().unwrap().0.base.clone());
         // Set the fast sync flag. It is persisted on flush so
         // fast_sync_ongoing() returns true when eviction runs.
         dag_state.set_fast_sync_ongoing_flag(true);
