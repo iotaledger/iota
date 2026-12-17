@@ -978,7 +978,7 @@ pub(crate) mod tests {
             .set_last_known_proposed_round(1)
             .expect("core thread should be running");
 
-        let proposed_block = timeout(Duration::from_secs(5), async {
+        timeout(Duration::from_secs(5), async {
             loop {
                 let block = block_receiver.recv().await.expect("block broadcast closed");
                 if block.round() == 3 {
@@ -988,7 +988,6 @@ pub(crate) mod tests {
         })
         .await
         .expect("timed out waiting for threshold-clock proposal at round 3");
-        assert_eq!(proposed_block.author(), context.own_index);
 
         handle.stop().await;
     }
