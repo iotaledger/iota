@@ -1345,6 +1345,33 @@ mod tests {
         assert!(lock_one().is_none());
     }
 
+    /// A request locks at most `max_transactions` refs, lowest first, and the
+    /// peer's next request takes the refs after them.
+    #[test]
+    fn lock_transactions_locks_at_most_max_transactions() {
+        let map = Arc::new(InflightTransactionsMap::default());
+        let peer = AuthorityIndex::new_for_test(0);
+        let refs: Vec<_> = (1..=5)
+            .map(|round| TransactionRef {
+                round,
+                author: AuthorityIndex::new_for_test(1),
+                transactions_commitment: TransactionsCommitment::MIN,
+            })
+            .collect();
+        let lock = || {
+            map.lock_transactions(refs.iter().copied().collect(), peer, 2, SyncMethod::Live)
+                .expect("the peer has a free request slot")
+        };
+
+        let first = lock();
+        assert_eq!(first.transactions_refs, BTreeSet::from([refs[0], refs[1]]));
+        assert_eq!(map.inner.lock().fetching_peers.len(), 2);
+
+        let second = lock();
+        assert_eq!(second.transactions_refs, BTreeSet::from([refs[2], refs[3]]));
+        assert_eq!(map.inner.lock().fetching_peers.len(), 4);
+    }
+
     /// A committed payload with no known acknowledger is fetched from any peer
     /// that holds it.
     #[tokio::test]
