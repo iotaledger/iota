@@ -1054,7 +1054,7 @@ mod tests {
             commit_syncer::{
                 Inner,
                 regular::{RegularCommitSyncer, RegularSyncOutput},
-                tests::{FakeNetworkClient, assert_unprovable_faults},
+                tests::{FakeNetworkClient, assert_unprovable_faults, payload_entry},
             },
             context::Context,
             encoder::create_encoder,
@@ -1078,19 +1078,13 @@ mod tests {
             let mut block_headers = Vec::new();
             let mut transactions = Vec::new();
             for round in 1..=num_commits {
-                let serialized =
-                    Transaction::serialize(&[Transaction::new(vec![round as u8; 16])]).unwrap();
-                let commitment = TransactionsCommitment::compute_transactions_commitment(
-                    &serialized,
+                let (transaction_ref, entry) = payload_entry(
                     context,
                     &mut encoder,
-                )
-                .unwrap();
-                let transaction_ref = TransactionRef {
                     round,
-                    author: AuthorityIndex::new_for_test(0),
-                    transactions_commitment: commitment,
-                };
+                    0,
+                    &[Transaction::new(vec![round as u8; 16])],
+                );
                 let headers: Vec<_> = (0..headers_per_commit)
                     .map(|i| {
                         VerifiedBlockHeader::new_for_test(
@@ -1110,14 +1104,7 @@ mod tests {
                     vec![transaction_ref],
                 ));
                 block_headers.extend(headers.iter().map(|header| header.serialized().clone()));
-                transactions.push(
-                    bcs::to_bytes(&SerializedTransactionsV2 {
-                        transaction_ref,
-                        serialized_transactions: serialized,
-                    })
-                    .unwrap()
-                    .into(),
-                );
+                transactions.push(entry);
             }
 
             let last_commit = commits.last().unwrap().reference();
