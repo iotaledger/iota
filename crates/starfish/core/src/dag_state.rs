@@ -3482,8 +3482,7 @@ mod test {
     /// headers, so equivocations don't crowd out later rounds.
     #[tokio::test]
     async fn test_get_cached_block_headers_one_per_round() {
-        let (mut context, _) = Context::new_for_test(4);
-        context.parameters.dag_state_cached_rounds = 10;
+        let (context, _) = Context::new_for_test(4);
         let context = Arc::new(context);
         let store = Arc::new(MemStore::new());
         let mut dag_state = DagState::new(context.clone(), store);
