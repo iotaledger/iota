@@ -101,7 +101,8 @@ impl TrafficController {
     /// # Panics
     ///
     /// If an access rule is neither an IP address nor a CIDR network, if it
-    /// has host bits set, if `access-rules.rules` holds the same network twice
+    /// has host bits set or an IPv4 part with a leading zero, if
+    /// `access-rules.rules` holds the same network twice
     /// or a rule after a rule that holds all of its addresses, if a blocklist
     /// TTL exceeds the maximum, if `ipv6-prefix-len` is out of range, or if a
     /// `freq-threshold` policy has a `burst-secs` of 0.
@@ -159,8 +160,9 @@ impl TrafficController {
     /// # Errors
     ///
     /// [`IotaError::InvalidAdminRequest`] if `network` is neither an IP
-    /// address nor a CIDR network, if it has host bits set, or if the rules
-    /// hold the same network with the other action. A rejected rule changes
+    /// address nor a CIDR network, if it has host bits set or an IPv4 part with
+    /// a leading zero, or if the rules hold the same network with the other
+    /// action. A rejected rule changes
     /// nothing.
     pub fn add_access_rule(
         &self,
@@ -180,7 +182,8 @@ impl TrafficController {
     /// # Errors
     ///
     /// [`IotaError::InvalidAdminRequest`] if `network` is neither an IP
-    /// address nor a CIDR network, or if it has host bits set.
+    /// address nor a CIDR network, or if it has host bits set or an IPv4 part
+    /// with a leading zero.
     pub fn remove_access_rule(
         &self,
         action: AccessRuleAction,
@@ -1200,6 +1203,38 @@ mod tests {
             "Invalid admin request: \"10.0.0.7/24\": 10.0.0.7/24 has host bits set: write \
              10.0.0.0/24 for the network, or 10.0.0.7 for the address"
         );
+        assert_eq!(
+            controller.check(&Some(stranger), &None),
+            ClientAccess::Allowed
+        );
+    }
+
+    /// A rule with a leading zero in an IPv4 part is rejected, to add and to
+    /// remove, and the rejected request changes no rule.
+    #[tokio::test]
+    async fn the_admin_api_rejects_an_access_rule_with_a_leading_zero() {
+        let controller = denying_by_default();
+        let stranger = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+        controller
+            .add_access_rule(AccessRuleAction::Allow, "10.0.0.0/8")
+            .unwrap();
+        for rule in ["010.0.0.0/8", "010.0.0.1"] {
+            let expected = format!(
+                "Invalid admin request: \"{rule}\": {rule} has a leading zero in an IPv4 \
+                 part, which some tools read as octal: write the part with no leading zero"
+            );
+            for error in [
+                controller
+                    .add_access_rule(AccessRuleAction::Deny, rule)
+                    .unwrap_err(),
+                controller
+                    .remove_access_rule(AccessRuleAction::Allow, rule)
+                    .unwrap_err(),
+            ] {
+                assert!(matches!(error, IotaError::InvalidAdminRequest(_)));
+                assert_eq!(error.to_string(), expected);
+            }
+        }
         assert_eq!(
             controller.check(&Some(stranger), &None),
             ClientAccess::Allowed
