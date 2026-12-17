@@ -1019,9 +1019,10 @@ pub(crate) mod tests {
         // Stop authority 0.
         let index = committee.to_authority_index(0).unwrap();
         authorities.remove(index.value()).stop().await;
-        sleep(Duration::from_secs(10)).await;
 
-        // Restart authority 0 and let it run.
+        // Restart authority 0 and let it run until it commits a leader above its
+        // last block. A quorum needs every authority of a committee this small, so
+        // that commit needs new blocks of authority 0.
         let (authority, receiver, _) = make_authority(
             index,
             &temp_dirs[index.value()],
@@ -1031,10 +1032,28 @@ pub(crate) mod tests {
             protocol_config.clone(),
         )
         .await;
+        let last_own_round = authority
+            .dag_state_for_test()
+            .read()
+            .get_last_proposed_block_header()
+            .reference()
+            .round;
         boot_counters[index] += 1;
         output_receivers[index] = receiver;
         authorities.insert(index.value(), authority);
-        sleep(Duration::from_secs(10)).await;
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let committed_subdag = output_receivers[index]
+                    .recv()
+                    .await
+                    .expect("a running authority keeps its output open");
+                if committed_subdag.leader.round > last_own_round {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the restarted authority committed no leader above its last block");
 
         // Stop all authorities and exit.
         for authority in authorities {
