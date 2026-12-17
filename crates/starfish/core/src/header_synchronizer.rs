@@ -2765,10 +2765,9 @@ mod tests {
             .stub_missing_block_headers(missing_blocks_refs_2.clone())
             .await;
 
-        // AND stub the request responses for authority 1 & 2. They will be picked as
-        // peers that know block_refs. Make the first authority timeout, so the
-        // second will be called. "We" are authority = 0, so we are skipped
-        // anyway.
+        // AND stub the request responses for authorities 1 & 2, which are known to
+        // hold the refs and are asked at the same time. Authority 1 answers after
+        // the request timeout. "We" are authority = 0, so we are skipped anyway.
         network_client
             .stub_fetch_headers_response(
                 expected_block_headers_1.clone(),
@@ -2781,17 +2780,6 @@ mod tests {
                 expected_block_headers_2.clone(),
                 AuthorityIndex::new_for_test(2),
                 None,
-            )
-            .await;
-        // Stub all headers to the third peer that will be chosen (quasi)-randomly as an
-        // additional peer.
-        let mut all_expected_headers = expected_block_headers_1.clone();
-        all_expected_headers.extend(expected_block_headers_2.clone());
-        network_client
-            .stub_fetch_headers_response(
-                all_expected_headers.clone(),
-                AuthorityIndex::new_for_test(3),
-                Some(FETCH_REQUEST_TIMEOUT * 2),
             )
             .await;
 
