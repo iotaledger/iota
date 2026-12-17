@@ -624,11 +624,7 @@ mod tests {
             .build();
 
         // Take only the blocks of round 2 and try to accept them
-        let round_2_block_headers = dag_builder
-            .block_headers
-            .into_values()
-            .filter_map(|block_header| (block_header.round() == 2).then_some(block_header))
-            .collect::<Vec<VerifiedBlockHeader>>();
+        let round_2_block_headers = dag_builder.block_headers(2..=2);
 
         // WHEN
         let (accepted_blocks, missing) =
