@@ -2006,7 +2006,6 @@ mod test {
 
     use futures::{StreamExt, stream::FuturesUnordered};
     use iota_metrics::monitored_mpsc::{self, unbounded_channel};
-    use iota_protocol_config::ProtocolConfig;
     use rstest::rstest;
     use serial_test::serial;
     use starfish_config::{AuthorityIndex, Parameters};
@@ -2250,12 +2249,6 @@ mod test {
     #[tokio::test]
     async fn test_core_propose_after_genesis() {
         telemetry_subscribers::init_for_testing();
-        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-            config.set_consensus_max_transaction_size_bytes_for_testing(2_000);
-            config.set_consensus_max_transactions_in_block_bytes_for_testing(2_000);
-            config
-        });
-
         let (context, mut key_pairs) = Context::new_for_test(4);
         let context = Arc::new(context);
         let store = Arc::new(MemStore::new());
