@@ -1400,93 +1400,40 @@ mod tests {
         let tx = h.tx.clone();
 
         let mut encoder = create_encoder(context);
-        let info_len = context.committee.info_length();
-        let parity_len = context.committee.parity_length();
 
         // Authority that never sends bundles
         let blocked_authority: u8 = 1;
 
-        // === Create initial round 0 ===
-        let mut headers_prev = Vec::new();
-        let mut shards_prev = Vec::new();
-        for auth in 0..committee_size as u8 {
-            let txs = Transaction::random_transactions(3, 32);
-            let serialized = Transaction::serialize(&txs).unwrap();
-            let commitment = TransactionsCommitment::compute_transactions_commitment(
-                &serialized,
-                context,
-                &mut encoder,
-            )
-            .unwrap();
-
-            let header = VerifiedBlockHeader::new_for_test(
-                TestBlockHeader::new(0, auth)
-                    .set_commitment(commitment)
-                    .build(),
-            );
-
-            let shards = encoder
-                .encode_serialized_data(&serialized, info_len, parity_len)
-                .unwrap();
-
-            headers_prev.push(header);
-            shards_prev.push(shards);
-        }
-
-        // === Simulate rounds 1..=10 ===
+        // === Simulate rounds 1..=10; round 1 bundles carry no shards ===
+        let (mut headers_prev, mut shards_prev) = (Vec::new(), Vec::new());
         for round in 1..=10 {
-            let mut headers_cur = Vec::new();
-            let mut shards_cur = Vec::new();
-
             // Generate data for all authorities in current round
-            for auth in 0..committee_size as u8 {
-                let txs = Transaction::random_transactions(3, 32);
-                let serialized = Transaction::serialize(&txs).unwrap();
-                let commitment = TransactionsCommitment::compute_transactions_commitment(
-                    &serialized,
-                    context,
-                    &mut encoder,
-                )
-                .unwrap();
-
-                let header = VerifiedBlockHeader::new_for_test(
-                    TestBlockHeader::new(round, auth)
-                        .set_commitment(commitment)
-                        .build(),
-                );
-
-                let shards = encoder
-                    .encode_serialized_data(&serialized, info_len, parity_len)
-                    .unwrap();
-
-                headers_cur.push(header);
-                shards_cur.push(shards);
-            }
+            let (headers_cur, shards_cur): (Vec<_>, Vec<_>) = (0..committee_size as u8)
+                .map(|auth| {
+                    let (commitment, shards) =
+                        encode_payload_for_slot(context, &mut encoder, (round * 4) as u8 + auth);
+                    let header = VerifiedBlockHeader::new_for_test(
+                        TestBlockHeader::new(round, auth)
+                            .set_commitment(commitment)
+                            .build(),
+                    );
+                    (header, shards)
+                })
+                .unzip();
 
             // Send bundles from all but the missing authority
-            for auth in 0..committee_size as u8 {
-                if auth == blocked_authority {
-                    continue;
-                }
-
-                let mut msgs = prepare_bundle_messages(
+            for auth in (0..committee_size as u8).filter(|auth| *auth != blocked_authority) {
+                let msgs = prepare_bundle_messages(
                     auth,
                     headers_cur[auth as usize].clone(),
                     &headers_prev,
                     &shards_prev,
                 );
-
-                if round == 1 {
-                    // Exclude shards from round 0 for the first round to simulate
-                    msgs.retain(|msg| !matches!(msg, TransactionMessage::Shard(_)));
-                }
-
                 tx.send(msgs).await.unwrap();
             }
 
             // Advance: current round becomes next round's "previous"
-            headers_prev = headers_cur;
-            shards_prev = shards_cur;
+            (headers_prev, shards_prev) = (headers_cur, shards_cur);
         }
 
         // WHEN: let the reconstructor work
