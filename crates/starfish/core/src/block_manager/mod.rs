@@ -1230,9 +1230,8 @@ mod tests {
     }
 
     /// A second header for an (author, round) slot is dropped for capped
-    /// sources — whether the first copy is accepted, suspended, or earlier in
-    /// the same batch — while an exact duplicate passes through to the regular
-    /// dedup.
+    /// sources, whether the first copy is suspended or earlier in the same
+    /// batch, while an exact duplicate passes through to the regular dedup.
     #[tokio::test]
     async fn slot_cap_drops_second_header_for_slot() {
         use gc_eviction_helpers::*;
