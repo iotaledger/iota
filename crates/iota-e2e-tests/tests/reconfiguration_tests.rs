@@ -2067,17 +2067,17 @@ async fn epochs_close_with_an_ipv6_primary_address() {
         .into_iter()
         .next()
         .unwrap();
-    let address = ipv6_validator.with(|node| node.get_config().iota_address());
+    let validator_address = ipv6_validator.with(|node| node.get_config().iota_address());
     let gas = test_cluster
         .wallet
-        .get_one_gas_object_owned_by_address(address)
+        .get_one_gas_object_owned_by_address(validator_address)
         .await
         .unwrap()
         .unwrap();
     let rgp = test_cluster.get_reference_gas_price().await;
     let ipv6_address = "/ip6/::1/udp/8081";
     let tx = ipv6_validator.with(|node| {
-        TestTransactionBuilder::new(address, gas, rgp)
+        TestTransactionBuilder::new(validator_address, gas, rgp)
             .move_call(
                 ObjectId::SYSTEM,
                 Identifier::IOTA_SYSTEM_MODULE.as_str(),
@@ -2126,7 +2126,7 @@ async fn epochs_close_with_an_ipv6_primary_address() {
                     .unwrap()
                     .into_iota_system_state_summary()
                     .iter_committee_members()
-                    .find(|validator| validator.iota_address == address)
+                    .find(|validator| validator.iota_address == validator_address)
                     .unwrap()
                     .primary_address
                     .clone()
