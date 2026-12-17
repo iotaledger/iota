@@ -3753,7 +3753,7 @@ mod test {
         assert_eq!(payload_commits, [10, 12]);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn test_core_signals() {
         telemetry_subscribers::init_for_testing();
         let default_params = Parameters::default();
@@ -3762,76 +3762,17 @@ mod test {
         // create the cores and their signals for all the authorities
         let mut cores = create_cores(context, vec![1, 1, 1, 1]).await;
 
-        // Now iterate over a few rounds and ensure the corresponding signals are
-        // created while network advances
         let mut rounds_needing_timeout = BTreeSet::new();
         let mut last_round_blocks = Vec::new();
         for round in 1..=10 {
-            let mut this_round_blocks = Vec::new();
-
-            // Wait for min block delay to allow blocks to be proposed.
-            sleep(default_params.min_block_delay).await;
-
-            for core_fixture in &mut cores {
-                // add the blocks from last round
-                // this will trigger a block creation for the round and a signal should be
-                // emitted
-                core_fixture
-                    .core
-                    .add_blocks(last_round_blocks.clone(), DataSource::Test)
-                    .unwrap();
-                // Stand in for the leader timeout where the ordinary path did not
-                // propose, e.g. the round after a schedule rotation moves the
-                // leader the previous round's votes were pinned to.
-                if core_fixture.core.last_proposed_round() < round {
-                    rounds_needing_timeout.insert(round);
-                    core_fixture
-                        .core
-                        .new_block(round, ReasonToCreateBlock::SoftTimeout)
-                        .unwrap();
-                }
-
-                // A "new round" signal should be received given that all the blocks of previous
-                // round have been processed
-                let new_round = receive(
-                    Duration::from_secs(1),
-                    core_fixture.signal_receivers.new_round_receiver(),
-                )
-                .await;
-                assert_eq!(new_round, round);
-
-                // Check that a new block has been proposed.
-                let verified_block = tokio::time::timeout(
-                    Duration::from_secs(1),
-                    core_fixture.block_receiver.recv(),
-                )
-                .await
-                .unwrap()
-                .unwrap();
-                assert_eq!(verified_block.round(), round);
-                assert_eq!(verified_block.author(), core_fixture.core.context.own_index);
-
-                // ensure that produced block is referring to the blocks of last_round
-                assert_eq!(
-                    verified_block.ancestors().len(),
-                    core_fixture.core.context.committee.size()
-                );
-                for ancestor in verified_block.ancestors() {
-                    if verified_block.round() > 1 {
-                        // don't bother with round 1 block which just contains the genesis blocks.
-                        assert!(
-                            last_round_blocks
-                                .iter()
-                                .any(|block_header| block_header.reference() == *ancestor),
-                            "Reference from previous round should be added"
-                        );
-                    }
-                }
-
-                this_round_blocks.push(verified_block);
-            }
-
-            last_round_blocks = this_round_blocks;
+            last_round_blocks = gossip_one_round(
+                &mut cores,
+                round,
+                &last_round_blocks,
+                default_params.min_block_delay,
+                &mut rounds_needing_timeout,
+            )
+            .await;
         }
         // The ordinary path proposes every round; this run does not cross a
         // schedule rotation.
