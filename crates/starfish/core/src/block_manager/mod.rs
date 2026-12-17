@@ -714,7 +714,6 @@ mod tests {
             block_manager.try_accept_block_headers(all_block_headers.clone(), DataSource::Test);
 
         // THEN
-        assert_eq!(accepted_block_headers.len(), 8);
         assert_eq!(accepted_block_headers, all_block_headers);
         assert!(missing.is_empty());
         assert!(block_manager.is_empty());
