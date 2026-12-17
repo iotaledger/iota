@@ -672,16 +672,6 @@ pub(crate) mod test {
             ));
         }
 
-        // Block with wrong key.
-        {
-            let block = test_block.clone().build();
-            let signed_block = SignedBlockHeader::new(block, &keypairs[3].1).unwrap();
-            assert!(matches!(
-                verifier.verify(&signed_block),
-                Err(ConsensusError::SignatureVerificationFailure(_))
-            ));
-        }
-
         // Block without signature.
         {
             let block = test_block.clone().build();

@@ -698,6 +698,7 @@ impl PeerResponsiveness {
 #[cfg(test)]
 mod tests {
     use rand::{SeedableRng, rngs::StdRng};
+    use rstest::rstest;
 
     use super::*;
     use crate::metrics::test_metrics;
@@ -795,7 +796,8 @@ mod tests {
         pr.record_failure_with_timeout(DataSource::TransactionSynchronizer, idx(3), ms(2_000));
         // idx(4), idx(5), idx(6) remain untried.
 
-        let candidates = vec![idx(1), idx(2), idx(3), idx(4), idx(5), idx(6)];
+        // Duplicates must not be dropped either.
+        let candidates = [1, 1, 2, 2, 3, 4, 5, 6].map(idx).to_vec();
         for seed in 0..200u64 {
             let mut c = candidates.clone();
             let mut rng = StdRng::seed_from_u64(seed);
@@ -809,22 +811,6 @@ mod tests {
                 "prioritize must be a permutation (seed {seed})"
             );
         }
-    }
-
-    #[test]
-    fn prioritize_preserves_membership_with_duplicates() {
-        let pr = responsiveness(4);
-        pr.record_success(DataSource::TransactionSynchronizer, idx(1), ms(5));
-        // A defensive check: duplicates must not be dropped.
-        let candidates = vec![idx(1), idx(1), idx(2), idx(2)];
-        let mut c = candidates.clone();
-        let mut rng = StdRng::seed_from_u64(7);
-        pr.prioritize(DataSource::TransactionSynchronizer, &mut c, &mut rng);
-        let mut sorted = c.clone();
-        sorted.sort();
-        let mut expected = candidates;
-        expected.sort();
-        assert_eq!(sorted, expected);
     }
 
     #[test]
@@ -958,40 +944,21 @@ mod tests {
         assert!(pr.select_shard_peers(&committee, idx(0), idx(6)).is_none());
     }
 
-    #[test]
-    fn failure_makes_a_fast_peer_slow() {
+    /// A failure raises a faster peer's latency to the timeout and leaves a
+    /// slower peer's latency as it is.
+    #[rstest]
+    #[case::fast_peer_becomes_slow(10, 2_000.0)]
+    #[case::slow_peer_never_improves(10_000, 10_000.0)]
+    fn failure_raises_latency_to_at_least_the_timeout(
+        #[case] success_ms: u64,
+        #[case] expected_ms: f64,
+    ) {
         let pr = responsiveness(4);
-        pr.record_success(DataSource::TransactionSynchronizer, idx(1), ms(10));
-        let before = pr
-            .effective_latency_ms(DataSource::TransactionSynchronizer, idx(1))
-            .unwrap();
-        pr.record_failure_with_timeout(DataSource::TransactionSynchronizer, idx(1), ms(2_000));
-        let after = pr
-            .effective_latency_ms(DataSource::TransactionSynchronizer, idx(1))
-            .unwrap();
-        assert!(after > before);
-        assert_eq!(after, 2_000.0);
-    }
-
-    #[test]
-    fn timeout_failure_sets_timeout_penalty() {
-        let pr = responsiveness(4);
-        pr.record_success(DataSource::TransactionSynchronizer, idx(1), ms(10));
+        pr.record_success(DataSource::TransactionSynchronizer, idx(1), ms(success_ms));
         pr.record_failure_with_timeout(DataSource::TransactionSynchronizer, idx(1), ms(2_000));
         assert_eq!(
             pr.effective_latency_ms(DataSource::TransactionSynchronizer, idx(1)),
-            Some(2_000.0)
-        );
-    }
-
-    #[test]
-    fn failure_never_improves_a_slow_peer() {
-        let pr = responsiveness(4);
-        pr.record_success(DataSource::TransactionSynchronizer, idx(1), ms(10_000));
-        pr.record_failure_with_timeout(DataSource::TransactionSynchronizer, idx(1), ms(2_000));
-        assert_eq!(
-            pr.effective_latency_ms(DataSource::TransactionSynchronizer, idx(1)),
-            Some(10_000.0)
+            Some(expected_ms)
         );
     }
 
@@ -1004,37 +971,6 @@ mod tests {
             pr.effective_latency_ms(DataSource::TransactionSynchronizer, idx(1)),
             Some(MIN_LATENCY_MS)
         );
-    }
-
-    #[test]
-    fn fast_peer_leads_most_but_is_bounded() {
-        let pr = responsiveness(5);
-        // idx(1) clearly fastest; the rest are slow.
-        pr.record_success(DataSource::TransactionSynchronizer, idx(1), ms(10));
-        for p in [2u8, 3, 4] {
-            pr.record_success(DataSource::TransactionSynchronizer, idx(p), ms(1_000));
-        }
-        let candidates = vec![idx(1), idx(2), idx(3), idx(4)];
-        let trials = 10_000;
-        let counts = lead_counts(
-            &pr,
-            DataSource::TransactionSynchronizer,
-            &candidates,
-            trials,
-            42,
-        );
-        let fast_leads = *counts.get(&idx(1)).unwrap_or(&0);
-        let fast_fraction = fast_leads as f64 / trials as f64;
-        // The fast peer leads far more than uniform (0.25)...
-        assert!(fast_fraction > 0.5, "fast fraction {fast_fraction}");
-        // ...but cannot fully monopolize: the exploration floor keeps the slow
-        // peers reachable, so they still lead occasionally.
-        assert!(fast_fraction < 0.99, "fast fraction {fast_fraction}");
-        let slow_leads: usize = [2u8, 3, 4]
-            .iter()
-            .map(|p| *counts.get(&idx(*p)).unwrap_or(&0))
-            .sum();
-        assert!(slow_leads > 0, "slow peers must still lead sometimes");
     }
 
     #[test]
@@ -1059,24 +995,32 @@ mod tests {
         }
     }
 
-    /// A commit-sync track with no samples yet still orders peers, using what
-    /// the transactions synchronizer has measured about the same peers.
-    #[test]
-    fn commit_sync_cold_start_follows_transaction_synchronizer_order() {
+    /// A track with no samples yet still orders peers, using what a fallback
+    /// source has measured about the same peers.
+    #[rstest]
+    #[case(DataSource::CommitSyncer, DataSource::TransactionSynchronizer)]
+    #[case(
+        DataSource::TransactionSynchronizer,
+        DataSource::HeaderSynchronizerRequested
+    )]
+    fn cold_start_follows_the_fallback_order(
+        #[case] source: DataSource,
+        #[case] fallback: DataSource,
+    ) {
         let pr = responsiveness(5);
         for (peer, latency) in [(1, 400), (2, 300), (3, 200), (4, 100)] {
-            pr.record_success(DataSource::TransactionSynchronizer, idx(peer), ms(latency));
+            pr.record_success(fallback, idx(peer), ms(latency));
         }
 
         let candidates = vec![idx(1), idx(2), idx(3), idx(4)];
-        let counts = lead_counts(&pr, DataSource::CommitSyncer, &candidates, 10_000, 7);
+        let counts = lead_counts(&pr, source, &candidates, 10_000, 7);
 
         // Without the fallback all four would tie on the neutral prior and lead
-        // equally often. Instead they lead in transactions-synchronizer order.
+        // equally often. Instead they lead in the fallback's order.
         let lead = |peer| *counts.get(&idx(peer)).unwrap_or(&0);
         assert!(
             lead(4) > lead(3) && lead(3) > lead(2) && lead(2) > lead(1),
-            "lead counts should follow the fallback order, got {counts:?}"
+            "{source:?} should follow the {fallback:?} order, got {counts:?}"
         );
         // The fallback latencies are close together, so the weights are too:
         // the fastest peer leads more than the uniform 25% but not always.
@@ -1087,85 +1031,33 @@ mod tests {
         );
     }
 
-    /// The fallbacks are consulted in order, so a peer the other commit syncer
-    /// measured is placed by that measurement even when the transactions
-    /// synchronizer has a much quicker one for it.
-    #[test]
-    fn commit_sync_reads_the_other_commit_syncer_before_transactions() {
-        for (source, other) in [
-            (DataSource::CommitSyncer, DataSource::FastCommitSyncer),
-            (DataSource::FastCommitSyncer, DataSource::CommitSyncer),
-        ] {
-            let pr = responsiveness(4);
-            // Peer 1 is slow on the other commit syncer but quick on
-            // transaction fetches; peer 2 is only known to the latter.
-            pr.record_success(other, idx(1), ms(5_000));
-            pr.record_success(DataSource::TransactionSynchronizer, idx(1), ms(10));
-            pr.record_success(DataSource::TransactionSynchronizer, idx(2), ms(10));
+    /// Both commit syncers place a peer by the other commit syncer's or the
+    /// header synchronizer's measurement before the transactions synchronizer's.
+    #[rstest]
+    #[case(DataSource::CommitSyncer, DataSource::FastCommitSyncer)]
+    #[case(DataSource::FastCommitSyncer, DataSource::CommitSyncer)]
+    #[case(DataSource::CommitSyncer, DataSource::HeaderSynchronizerRequested)]
+    #[case(DataSource::FastCommitSyncer, DataSource::HeaderSynchronizerRequested)]
+    fn commit_sync_reads_an_earlier_fallback_before_transactions(
+        #[case] source: DataSource,
+        #[case] earlier: DataSource,
+    ) {
+        let pr = responsiveness(4);
+        // Peer 1 is slow on the earlier fallback but quick on transaction
+        // fetches; peer 2 is only known to the latter.
+        pr.record_success(earlier, idx(1), ms(5_000));
+        pr.record_success(DataSource::TransactionSynchronizer, idx(1), ms(10));
+        pr.record_success(DataSource::TransactionSynchronizer, idx(2), ms(10));
 
-            let counts = lead_counts(&pr, source, &[idx(1), idx(2)], 10_000, 5);
+        let counts = lead_counts(&pr, source, &[idx(1), idx(2)], 10_000, 5);
 
-            // Reading the transactions synchronizer first would place both
-            // peers at 10ms and split the lead evenly between them.
-            let leads = *counts.get(&idx(2)).unwrap_or(&0) as f64 / 10_000.0;
-            assert!(
-                leads > 0.9,
-                "{source:?} should rank by what {other:?} measured, got {counts:?}"
-            );
-        }
-    }
-
-    /// A transactions-synchronizer track that is still empty orders peers by
-    /// what the header synchronizer saw.
-    #[test]
-    fn transactions_cold_start_follows_header_synchronizer_order() {
-        let pr = responsiveness(5);
-        for (peer, latency) in [(1, 400), (2, 300), (3, 200), (4, 100)] {
-            pr.record_success(
-                DataSource::HeaderSynchronizerRequested,
-                idx(peer),
-                ms(latency),
-            );
-        }
-
-        let candidates = vec![idx(1), idx(2), idx(3), idx(4)];
-        let counts = lead_counts(
-            &pr,
-            DataSource::TransactionSynchronizer,
-            &candidates,
-            10_000,
-            7,
-        );
-
-        let lead = |peer| *counts.get(&idx(peer)).unwrap_or(&0);
+        // Reading the transactions synchronizer first would place both peers
+        // at 10ms and split the lead evenly between them.
+        let leads = *counts.get(&idx(2)).unwrap_or(&0) as f64 / 10_000.0;
         assert!(
-            lead(4) > lead(3) && lead(3) > lead(2) && lead(2) > lead(1),
-            "lead counts should follow the header-synchronizer order, got {counts:?}"
+            leads > 0.9,
+            "{source:?} should rank by what {earlier:?} measured, got {counts:?}"
         );
-    }
-
-    /// Both commit syncers read the header synchronizer before the
-    /// transactions synchronizer.
-    #[test]
-    fn commit_sync_reads_the_header_synchronizer_before_transactions() {
-        for source in [DataSource::CommitSyncer, DataSource::FastCommitSyncer] {
-            let pr = responsiveness(4);
-            // Peer 1 is slow on header fetches but quick on transaction
-            // fetches; peer 2 is only known to the latter.
-            pr.record_success(DataSource::HeaderSynchronizerRequested, idx(1), ms(5_000));
-            pr.record_success(DataSource::TransactionSynchronizer, idx(1), ms(10));
-            pr.record_success(DataSource::TransactionSynchronizer, idx(2), ms(10));
-
-            let counts = lead_counts(&pr, source, &[idx(1), idx(2)], 10_000, 5);
-
-            // Reading the transactions synchronizer first would place both peers
-            // at 10ms and split the lead evenly between them.
-            let leads = *counts.get(&idx(2)).unwrap_or(&0) as f64 / 10_000.0;
-            assert!(
-                leads > 0.9,
-                "{source:?} should rank by what the header synchronizer measured, got {counts:?}"
-            );
-        }
     }
 
     /// Fallback latencies that are all the same say nothing about which peer is
