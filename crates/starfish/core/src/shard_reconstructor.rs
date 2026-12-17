@@ -2318,17 +2318,9 @@ mod tests {
 
         // Reconstruction dequeue: info_length shards reach the validity
         // threshold and the accumulator moves to the workers' queue.
-        let block_ref =
-            VerifiedBlockHeader::new_for_test(TestBlockHeader::new(5, 1).build()).reference();
-        let (commitment, shards) = encode_payload_for_slot(&context, &mut encoder, 1);
-        for (i, shard) in shards.iter().enumerate().take(info_length) {
+        for i in 0..info_length {
             reconstructor
-                .handle_transaction_message(TransactionMessage::Shard(ShardMessage {
-                    transaction_ref: TransactionRef::new(block_ref, commitment),
-                    block_digest: Some(block_ref.digest),
-                    shard: shard.clone(),
-                    shard_index: i,
-                }))
+                .handle_transaction_message(shard_for_slot(&context, &mut encoder, 5, 1, 1, i))
                 .await
                 .unwrap();
         }
