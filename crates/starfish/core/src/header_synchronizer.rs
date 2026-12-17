@@ -1899,16 +1899,14 @@ mod tests {
         CommitDigest, CommitIndex,
         authority_service::COMMIT_LAG_MULTIPLIER,
         block_header::{
-            BlockHeaderAPI, BlockHeaderDigest, BlockRef, CommitmentVerifiedTransactions,
-            GENESIS_ROUND, Round, TestBlockHeader, VerifiedBlock, VerifiedBlockHeader,
-            VerifiedOwnShard,
+            BlockHeaderAPI, BlockHeaderDigest, BlockRef, GENESIS_ROUND, Round, TestBlockHeader,
+            VerifiedBlockHeader,
         },
         block_verifier::NoopBlockVerifier,
         commit::{CommitRange, CommitRef, CommitVote, SubDagBase, TrustedCommit},
         commit_vote_monitor::CommitVoteMonitor,
         context::Context,
-        core::ReasonToCreateBlock,
-        core_thread::{CoreError, CoreThreadDispatcher, tests::MockCoreThreadDispatcher},
+        core_thread::{CoreThreadDispatcher, tests::MockCoreThreadDispatcher},
         dag_state::{DagState, DataSource},
         error::{ConsensusError, ConsensusResult},
         header_synchronizer::{
@@ -3246,116 +3244,6 @@ mod tests {
 
         stop_synchronizer(&handle).await;
     }
-    #[derive(Default)]
-    struct SyncMockDispatcher {
-        missing_block_headers: Mutex<BTreeMap<BlockRef, BTreeSet<AuthorityIndex>>>,
-        added_blocks: Mutex<Vec<VerifiedBlock>>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreThreadDispatcher for SyncMockDispatcher {
-        async fn add_blocks(
-            &self,
-            blocks: Vec<VerifiedBlock>,
-            _source: DataSource,
-        ) -> Result<
-            (
-                BTreeSet<BlockRef>,
-                BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>>,
-            ),
-            CoreError,
-        > {
-            let mut guard = self.added_blocks.lock().await;
-            guard.extend(blocks.clone());
-            Ok((
-                blocks.iter().map(|b| b.reference()).collect(),
-                BTreeMap::new(),
-            ))
-        }
-        async fn add_block_headers(
-            &self,
-            _blocks: Vec<VerifiedBlockHeader>,
-            _source: DataSource,
-        ) -> Result<
-            (
-                BTreeSet<BlockRef>,
-                BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>>,
-            ),
-            CoreError,
-        > {
-            unimplemented!("Unimplemented")
-        }
-
-        async fn add_transactions(
-            &self,
-            _transactions: Vec<CommitmentVerifiedTransactions>,
-            _source: DataSource,
-        ) -> Result<(), CoreError> {
-            unimplemented!("Unimplemented")
-        }
-
-        async fn add_shards(&self, _shards: Vec<VerifiedOwnShard>) -> Result<(), CoreError> {
-            unimplemented!("Unimplemented")
-        }
-
-        async fn get_missing_transaction_data(
-            &self,
-        ) -> Result<BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>>, CoreError> {
-            unimplemented!("Unimplemented")
-        }
-
-        // Stub out the remaining CoreThreadDispatcher methods with defaults:
-        async fn add_commit_sync_headers_and_transactions(
-            &self,
-            _block_headers: Vec<VerifiedBlockHeader>,
-            _transactions: Vec<CommitmentVerifiedTransactions>,
-        ) -> Result<
-            (
-                BTreeSet<BlockRef>,
-                BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>>,
-            ),
-            CoreError,
-        > {
-            // No additional certified-commit logic in tests
-            Ok((BTreeSet::new(), BTreeMap::new()))
-        }
-
-        async fn add_subdags_from_fast_sync(
-            &self,
-            _output: crate::commit_syncer::fast::FastSyncOutput,
-        ) -> Result<(), CoreError> {
-            unimplemented!()
-        }
-
-        async fn reinitialize_components(
-            &self,
-            _block_headers: Vec<crate::block_header::VerifiedBlockHeader>,
-        ) -> Result<(), CoreError> {
-            unimplemented!()
-        }
-
-        async fn new_block(
-            &self,
-            _round: Round,
-            _reason: ReasonToCreateBlock,
-        ) -> Result<BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>>, CoreError> {
-            Ok(BTreeMap::new())
-        }
-
-        async fn get_missing_block_headers(
-            &self,
-        ) -> Result<BTreeMap<BlockRef, BTreeSet<AuthorityIndex>>, CoreError> {
-            Ok(self.missing_block_headers.lock().await.clone())
-        }
-
-        fn set_quorum_subscribers_exists(&self, _exists: bool) -> Result<(), CoreError> {
-            Ok(())
-        }
-
-        fn set_last_known_proposed_round(&self, _round: Round) -> Result<(), CoreError> {
-            Ok(())
-        }
-    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn known_before_random_peer_fetch() {
@@ -3401,7 +3289,7 @@ mod tests {
             let results = HeaderSynchronizer::<
                 MockNetworkClient,
                 NoopBlockVerifier,
-                SyncMockDispatcher,
+                MockCoreThreadDispatcher,
             >::fetch_block_headers_from_authorities_periodic(
                 context.clone(),
                 inflight.clone(),
@@ -3493,7 +3381,7 @@ mod tests {
             let results = HeaderSynchronizer::<
                 MockNetworkClient,
                 NoopBlockVerifier,
-                SyncMockDispatcher,
+                MockCoreThreadDispatcher,
             >::fetch_block_headers_from_authorities_periodic(
                 context.clone(),
                 inflight.clone(),
@@ -3546,7 +3434,7 @@ mod tests {
             let (response, ..) = HeaderSynchronizer::<
                 MockNetworkClient,
                 NoopBlockVerifier,
-                SyncMockDispatcher,
+                MockCoreThreadDispatcher,
             >::fetch_block_headers_request(
                 context.clone(),
                 network_client.clone(),
@@ -3598,7 +3486,7 @@ mod tests {
 
         let fetch = |inflight: Arc<InflightBlockHeadersMap>,
                      network_client: Arc<MockNetworkClient>| {
-            HeaderSynchronizer::<MockNetworkClient, NoopBlockVerifier, SyncMockDispatcher>
+            HeaderSynchronizer::<MockNetworkClient, NoopBlockVerifier, MockCoreThreadDispatcher>
                 ::fetch_block_headers_from_authorities_periodic(
                     context.clone(),
                     inflight,
@@ -3773,7 +3661,7 @@ mod tests {
         let results = HeaderSynchronizer::<
             MockNetworkClient,
             NoopBlockVerifier,
-            SyncMockDispatcher,
+            MockCoreThreadDispatcher,
         >::fetch_block_headers_from_authorities_periodic(
             context.clone(),
             inflight.clone(),
