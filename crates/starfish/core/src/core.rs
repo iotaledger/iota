@@ -4441,7 +4441,6 @@ mod test {
         let min_block_delay = context.parameters.min_block_delay;
         let mut cores = create_cores(context, vec![1, 1, 1, 1]).await;
 
-        let mut rounds_needing_timeout = BTreeSet::new();
         let mut last_round_blocks = Vec::new();
         for round in 1..=2 {
             last_round_blocks = gossip_one_round(
@@ -4449,7 +4448,7 @@ mod test {
                 round,
                 &last_round_blocks,
                 min_block_delay,
-                &mut rounds_needing_timeout,
+                &mut BTreeSet::new(),
             )
             .await;
         }
