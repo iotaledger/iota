@@ -3314,7 +3314,8 @@ dependencies = [
 [[package]]
 name = "iota-sdk-crypto"
 version = "1.1.0"
-source = "git+https://github.com/iotaledger/iota-rust-sdk.git?rev=1bc62f7d39b737c4adc101682d450cab6c5e3c7c#1bc62f7d39b737c4adc101682d450cab6c5e3c7c"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "24929fd2ea9dda6671a3613c4daa71cc5d2e2b322cb4bef700b5fec3645ec2e1"
 dependencies = [
  "base64ct",
  "bech32 0.12.0",
@@ -3329,8 +3330,9 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk-grpc-client"
-version = "1.1.0"
-source = "git+https://github.com/iotaledger/iota-rust-sdk.git?rev=1bc62f7d39b737c4adc101682d450cab6c5e3c7c#1bc62f7d39b737c4adc101682d450cab6c5e3c7c"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e2338611b97451aa5675bece21a1653107f98befd312773a403c4a9af812c04"
 dependencies = [
  "async-stream",
  "base64 0.23.1",
@@ -3352,8 +3354,9 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk-grpc-types"
-version = "1.1.0"
-source = "git+https://github.com/iotaledger/iota-rust-sdk.git?rev=1bc62f7d39b737c4adc101682d450cab6c5e3c7c#1bc62f7d39b737c4adc101682d450cab6c5e3c7c"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ecc6bad90d0e5373174a0cfea1762c56c3e118ac5bc2243d9383051c1fad550"
 dependencies = [
  "bcs 0.2.1",
  "iota-sdk-types",
@@ -3368,8 +3371,9 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk-move-types"
-version = "1.1.0"
-source = "git+https://github.com/iotaledger/iota-rust-sdk.git?rev=1bc62f7d39b737c4adc101682d450cab6c5e3c7c#1bc62f7d39b737c4adc101682d450cab6c5e3c7c"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45d59a3d2917d5aaae812538073b46f2654ad597fc01ba103899f80a99948f90"
 dependencies = [
  "bcs 0.2.1",
  "iota-sdk-crypto",
@@ -3382,25 +3386,29 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk-transaction-builder"
-version = "1.1.0"
-source = "git+https://github.com/iotaledger/iota-rust-sdk.git?rev=1bc62f7d39b737c4adc101682d450cab6c5e3c7c#1bc62f7d39b737c4adc101682d450cab6c5e3c7c"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22620660a845f2a903c3ce89052653a3afeacb60925b27f72e8351b2b83a7061"
 dependencies = [
  "bcs 0.2.1",
  "derive_more 2.1.1",
  "iota-sdk-crypto",
  "iota-sdk-move-types",
  "iota-sdk-types",
+ "js-sys",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
+ "tracing",
  "variadics_please",
 ]
 
 [[package]]
 name = "iota-sdk-types"
-version = "1.1.0"
-source = "git+https://github.com/iotaledger/iota-rust-sdk.git?rev=1bc62f7d39b737c4adc101682d450cab6c5e3c7c#1bc62f7d39b737c4adc101682d450cab6c5e3c7c"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b1d9b8162f33dff4133afb1adf632d5978ec5faed6bd5276d4c8d6f5859ee9d"
 dependencies = [
  "base64ct",
  "bcs 0.2.1",
