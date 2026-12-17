@@ -590,10 +590,8 @@ mod tests {
     use starfish_config::AuthorityIndex;
 
     use crate::{
-        Round,
         block_header::{
             BlockHeaderAPI, BlockRef, CommitmentVerifiedTransactions, Transaction, VerifiedBlock,
-            VerifiedBlockHeader,
         },
         block_manager::{BlockManager, drop_far_future, merge_accepted_round_ascending},
         context::Context,
@@ -1062,32 +1060,15 @@ mod tests {
         let h_round_5 = header(5, 0, vec![]);
         let h_round_8 = header(8, 1, vec![]);
         let h_round_3 = header(3, 2, vec![]);
-        let h_round_5_dup = h_round_5.clone();
 
         // Regular-path output is already round-ascending per `process_block_headers`.
-        let regular = vec![h_round_3, h_round_5];
+        let regular = vec![h_round_3.clone(), h_round_5.clone()];
         // GC-unsuspended is in stack-walk order — not sorted, and may overlap.
-        let gc = vec![h_round_8, h_round_5_dup];
+        let gc = vec![h_round_8.clone(), h_round_5.clone()];
 
         let merged = merge_accepted_round_ascending(regular, gc);
 
-        let rounds: Vec<Round> = merged
-            .iter()
-            .map(|h: &VerifiedBlockHeader| h.round())
-            .collect();
-        assert_eq!(rounds, vec![3, 5, 8]);
-
-        // No duplicates by reference.
-        let mut refs: Vec<BlockRef> = merged
-            .iter()
-            .map(|h: &VerifiedBlockHeader| h.reference())
-            .collect();
-        let dedup_len = {
-            refs.sort();
-            refs.dedup();
-            refs.len()
-        };
-        assert_eq!(dedup_len, 3);
+        assert_eq!(merged, vec![h_round_3, h_round_5, h_round_8]);
     }
 
     /// A header suspended at an earlier (lower) gc_floor must not be promoted
