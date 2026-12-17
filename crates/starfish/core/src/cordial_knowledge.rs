@@ -770,7 +770,8 @@ impl CordialKnowledge {
 
     /// Refresh which authors each peer is asked to push shards of: only the
     /// fastest peers that together provide enough shards and stake for
-    /// reconstruction, or every peer when selection is disabled.
+    /// reconstruction even without any one of them, or every peer when
+    /// selection is disabled.
     fn append_useful_shards_from_peer_msgs(
         &mut self,
         vec_connection_knowledge_msgs_batch: &mut [Vec<ConnectionKnowledgeMessage>],
@@ -787,6 +788,7 @@ impl CordialKnowledge {
                 continue;
             };
             if round.saturating_add(MAX_ROUND_GAP_FOR_USEFUL_PARTS) < latest_own_block_round {
+                self.context.peer_responsiveness.clear_shard_peers(author);
                 continue;
             }
 
@@ -803,6 +805,8 @@ impl CordialKnowledge {
                 &self.context.committee,
                 own_index,
                 author,
+                latest_own_block_round,
+                &mut self.rng,
             ) else {
                 continue;
             };
