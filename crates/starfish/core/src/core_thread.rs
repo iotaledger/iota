@@ -600,7 +600,7 @@ pub(crate) mod tests {
         commit_observer::CommitObserver,
         commit_vote_monitor::CommitVoteMonitor,
         context::Context,
-        core::{Core, CoreSignals},
+        core::{Core, CoreSignals, create_cores},
         dag_state::DagState,
         leader_schedule::LeaderSchedule,
         storage::{Store, WriteBatch, mem_store::MemStore},
@@ -852,49 +852,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_core_thread() {
         telemetry_subscribers::init_for_testing();
-        let (context, mut key_pairs) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-        let block_manager = BlockManager::new(context.clone(), dag_state.clone());
-        let (_transaction_client, tx_receiver, priority_tx_receiver) =
-            TransactionClient::new(context.clone());
-        let transaction_consumer =
-            TransactionConsumer::new(tx_receiver, priority_tx_receiver, context.clone());
-        let (signals, signal_receivers) = CoreSignals::new(context.clone());
-        let _block_receiver = signal_receivers.block_broadcast_receiver();
-        let (sender, _receiver) = unbounded_channel("consensus_output");
-        let leader_schedule = Arc::new(LeaderSchedule::from_store(
-            context.clone(),
-            dag_state.clone(),
-        ));
-        let commit_observer = CommitObserver::new(
-            context.clone(),
-            CommitConsumer::new(sender.clone(), 0),
-            dag_state.clone(),
-            store,
-            leader_schedule.clone(),
-        )
-        .await;
-        let leader_schedule = Arc::new(LeaderSchedule::from_store(
-            context.clone(),
-            dag_state.clone(),
-        ));
-        let core = Core::new(
-            context.clone(),
-            leader_schedule,
-            transaction_consumer,
-            block_manager,
-            true,
-            commit_observer,
-            signals,
-            key_pairs.remove(context.own_index.value()).1,
-            dag_state.clone(),
-            false,
-            Arc::new(CommitVoteMonitor::new(context.clone())),
-        );
-
-        let (core_dispatcher, handle) = ChannelCoreThreadDispatcher::start(context, core, false);
+        let (context, _) = Context::new_for_test(4);
+        // Keeps the block and commit receivers alive while the core thread runs.
+        let fixture = create_cores(context.clone(), vec![1; 4]).await.remove(0);
+        let (core_dispatcher, handle) =
+            ChannelCoreThreadDispatcher::start(Arc::new(context), fixture.core, false);
 
         // Now create some clones of the dispatcher
         let dispatcher_1 = core_dispatcher.clone();
