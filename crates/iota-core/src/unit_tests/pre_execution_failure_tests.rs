@@ -1424,6 +1424,17 @@ impl MoveAccountSponsorInputs {
     }
 }
 
+/// The input objects the executor's first step is given when it runs the Move
+/// authenticators of a transfer without its body.
+#[derive(Clone, Copy)]
+enum FirstStepInputs {
+    /// Those of the authenticators alone, as in admission and in the judge's
+    /// re-run.
+    Authenticators,
+    /// Those of the authenticators and of the transaction, as in execution.
+    AuthenticatorsAndTransaction,
+}
+
 /// A [`TestChain`] with a transfer from a sender authenticated by a Move
 /// authenticator, sponsored by a Move account that pays the gas.
 struct MoveAccountSponsorSetup {
@@ -1544,6 +1555,23 @@ impl MoveAccountSponsorSetup {
     /// on the gas status of admission, so they must pass within
     /// `max_auth_gas`.
     fn authenticators_gas_units(&self, count: usize) -> u64 {
+        let (gas_units, _, result) =
+            self.authenticate_without_body(count, FirstStepInputs::Authenticators);
+
+        result.expect("the authenticators must pass within max_auth_gas");
+        gas_units
+    }
+
+    /// Runs the first `count` of the transfer's Move authenticators without
+    /// its body, with the executor's first step given `inputs`, in the order
+    /// of execution, the gas owner's first, on the gas status of admission.
+    /// Returns the whole gas units they use, the gas status they were metered
+    /// on and their result.
+    fn authenticate_without_body(
+        &self,
+        count: usize,
+        inputs: FirstStepInputs,
+    ) -> (u64, IotaGasStatus, Result<(), ExecutionError>) {
         let authority = &self.chain.authority;
         let epoch_store = authority.epoch_store_for_testing();
         let transaction = epoch_store
@@ -1552,8 +1580,8 @@ impl MoveAccountSponsorSetup {
         let ValidationOutputs {
             move_authenticators,
             gas_status,
+            tx_checked_input_objects,
             per_authenticator_checked_inputs,
-            ..
         } = authority
             .run_validation_checks(
                 &transaction,
@@ -1597,6 +1625,10 @@ impl MoveAccountSponsorSetup {
         let input_objects = authenticators
             .iter()
             .map(|resolved| &resolved.input_objects)
+            .chain(match inputs {
+                FirstStepInputs::Authenticators => None,
+                FirstStepInputs::AuthenticatorsAndTransaction => Some(&tx_checked_input_objects),
+            })
             .collect::<Vec<_>>();
         let aggregated_input_objects =
             iota_transaction_checks::aggregate_authenticator_input_objects(&input_objects).unwrap();
@@ -1630,8 +1662,9 @@ impl MoveAccountSponsorSetup {
             )
             .into_authentication_result();
 
-        result.expect("the authenticators must pass within max_auth_gas");
-        u64::from(gas_left) - u64::from(gas_status.move_gas_status().remaining_gas())
+        let gas_units =
+            u64::from(gas_left) - u64::from(gas_status.move_gas_status().remaining_gas());
+        (gas_units, gas_status, result)
     }
 
     /// Runs the admission checks on the sponsored transfer, which run its
@@ -2099,6 +2132,35 @@ async fn transfer_with_receiving_reference(sender: TestAuthenticator) -> MoveAcc
 
 /// A version above that of every object a [`TestChain`] holds.
 const RECEIVING_VERSION: Version = Version::from_u64(1_000_000);
+
+/// The Move authenticators use the same gas and give the same result whether
+/// the executor's first step is given their inputs alone, as in admission and
+/// in the judge's re-run, or the transaction's inputs too, as in execution:
+/// only the transaction body reads the transaction's inputs and its receiving
+/// references.
+#[tokio::test]
+async fn authenticators_do_not_depend_on_the_inputs_of_the_transaction_body() {
+    for (sender, passes) in [
+        (TestAuthenticator::PassesAfterLoop, true),
+        (TestAuthenticator::Fails, false),
+    ] {
+        let setup = transfer_with_receiving_reference(sender).await;
+
+        let (units, gas_status, result) =
+            setup.authenticate_without_body(2, FirstStepInputs::Authenticators);
+        let (units_as_in_execution, gas_status_as_in_execution, result_as_in_execution) =
+            setup.authenticate_without_body(2, FirstStepInputs::AuthenticatorsAndTransaction);
+
+        assert_eq!(result.is_ok(), passes, "{result:?}");
+        assert!(units > 0, "the authenticators must use gas");
+        assert_eq!(units, units_as_in_execution);
+        assert_eq!(gas_status.gas_used(), gas_status_as_in_execution.gas_used());
+        assert_eq!(
+            result.map_err(|error| error.kind().clone()),
+            result_as_in_execution.map_err(|error| error.kind().clone())
+        );
+    }
+}
 
 /// The effects of a transaction write its objects at one version above its
 /// inputs and its receiving references. The transaction body alone reads the
