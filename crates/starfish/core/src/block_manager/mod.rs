@@ -707,11 +707,7 @@ mod tests {
         let mut dag_builder = DagBuilder::new(context);
         dag_builder.layers(1..=2).build();
 
-        let all_block_headers = dag_builder
-            .block_headers
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
+        let all_block_headers = dag_builder.all_block_headers();
 
         // WHEN
         let (accepted_block_headers, missing) =
@@ -719,14 +715,7 @@ mod tests {
 
         // THEN
         assert_eq!(accepted_block_headers.len(), 8);
-        assert_eq!(
-            accepted_block_headers,
-            all_block_headers
-                .iter()
-                .filter(|block_header| block_header.round() > 0)
-                .cloned()
-                .collect::<Vec<VerifiedBlockHeader>>()
-        );
+        assert_eq!(accepted_block_headers, all_block_headers);
         assert!(missing.is_empty());
         assert!(block_manager.is_empty());
 
