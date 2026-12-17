@@ -591,7 +591,7 @@ mod tests {
 
     use crate::{
         block_header::{
-            BlockHeaderAPI, BlockRef, CommitmentVerifiedTransactions, Transaction, VerifiedBlock,
+            BlockHeaderAPI, CommitmentVerifiedTransactions, Transaction, VerifiedBlock,
         },
         block_manager::{BlockManager, drop_far_future, merge_accepted_round_ascending},
         context::Context,
@@ -879,28 +879,12 @@ mod tests {
     /// Helpers for the GC-eviction integration tests below.
     mod gc_eviction_helpers {
         use super::*;
+        pub(super) use crate::block_manager::block_suspender::tests::{block_ref, header};
         use crate::{
             Round,
-            block_header::{
-                BlockHeaderDigest, BlockTimestampMs, TestBlockHeader, VerifiedBlockHeader,
-            },
+            block_header::BlockTimestampMs,
             commit::{CommitDigest, TrustedCommit},
         };
-
-        pub(super) fn header(
-            round: Round,
-            author: u8,
-            ancestors: Vec<BlockRef>,
-        ) -> VerifiedBlockHeader {
-            let bh = TestBlockHeader::new(round, author)
-                .set_ancestors(ancestors)
-                .build();
-            VerifiedBlockHeader::new_for_test(bh)
-        }
-
-        pub(super) fn block_ref(round: Round, author: u8) -> BlockRef {
-            BlockRef::new(round, author.into(), BlockHeaderDigest::default())
-        }
 
         /// Plant a `last_commit` in DagState whose leader round is
         /// `commit_leader_round`, so `gc_round_for_last_commit()` returns
