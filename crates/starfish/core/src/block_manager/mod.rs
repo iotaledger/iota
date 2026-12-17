@@ -1267,11 +1267,7 @@ mod tests {
         // is dropped by the cap even though nothing is accepted yet.
         let missing_ancestor = block_ref(30, 0);
         let first = header(50, 1, vec![missing_ancestor]);
-        let equivocation = {
-            let mut ancestors = vec![missing_ancestor];
-            ancestors.push(block_ref(30, 2));
-            header(50, 1, ancestors)
-        };
+        let equivocation = header(50, 1, vec![missing_ancestor, block_ref(30, 2)]);
         assert_ne!(first.reference(), equivocation.reference());
 
         let (accepted, _) = block_manager
