@@ -62,6 +62,7 @@ mod checked {
         adapter::new_move_vm,
         execution_mode::{self, ExecutionMode},
         gas_charger::GasCharger,
+        move_authentication::name_authentication_error,
         programmable_transactions,
         temporary_store::TemporaryStore,
         type_layout_resolver::TypeLayoutResolver,
@@ -467,37 +468,6 @@ mod checked {
         }
 
         (cost_summary, result, timings)
-    }
-
-    /// Says in the source of `out_of_gas`, a gas charge that ran out after the
-    /// Move authentication failed with `authentication_error` and that
-    /// replaces it in the effects, how the authentication failed. When the
-    /// two have the same status, the gas had already run out and the source
-    /// of `authentication_error` says why. The status is that of
-    /// `out_of_gas`.
-    pub(crate) fn name_authentication_error(
-        out_of_gas: ExecutionError,
-        authentication_error: &ExecutionError,
-    ) -> ExecutionError {
-        if out_of_gas.to_execution_status() != authentication_error.to_execution_status() {
-            return with_status_of(
-                &out_of_gas,
-                format!("the Move authentication failed first: {authentication_error}"),
-            );
-        }
-        match authentication_error.source() {
-            Some(source) => with_status_of(&out_of_gas, source.to_string()),
-            None => out_of_gas,
-        }
-    }
-
-    /// An error with the status of `error` and `source` as its source.
-    pub(crate) fn with_status_of(error: &ExecutionError, source: String) -> ExecutionError {
-        let replaced = ExecutionError::new_with_source(error.kind().clone(), source);
-        match error.command() {
-            Some(command) => replaced.with_command_index(command),
-            None => replaced,
-        }
     }
 
     /// Elaborate errors in logs if they are unexpected or their status is

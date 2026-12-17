@@ -56,8 +56,8 @@ mod checked {
 
     use crate::{
         execution_engine::{
-            elaborate_error_logs, execute_transaction_to_effects_inner, name_authentication_error,
-            resolve_sponsor, run_inputs_checks, with_status_of,
+            elaborate_error_logs, execute_transaction_to_effects_inner, resolve_sponsor,
+            run_inputs_checks,
         },
         execution_mode::{self, ExecutionMode},
         gas_charger::GasCharger,
@@ -746,6 +746,37 @@ mod checked {
         match error.command() {
             Some(command) => out_of_max_auth_gas.with_command_index(command),
             None => out_of_max_auth_gas,
+        }
+    }
+
+    /// Says in the source of `out_of_gas`, a gas charge that ran out after the
+    /// Move authentication failed with `authentication_error` and that
+    /// replaces it in the effects, how the authentication failed. When the
+    /// two have the same status, the gas had already run out and the source
+    /// of `authentication_error` says why. The status is that of
+    /// `out_of_gas`.
+    pub(crate) fn name_authentication_error(
+        out_of_gas: ExecutionError,
+        authentication_error: &ExecutionError,
+    ) -> ExecutionError {
+        if out_of_gas.to_execution_status() != authentication_error.to_execution_status() {
+            return with_status_of(
+                &out_of_gas,
+                format!("the Move authentication failed first: {authentication_error}"),
+            );
+        }
+        match authentication_error.source() {
+            Some(source) => with_status_of(&out_of_gas, source.to_string()),
+            None => out_of_gas,
+        }
+    }
+
+    /// An error with the status of `error` and `source` as its source.
+    fn with_status_of(error: &ExecutionError, source: String) -> ExecutionError {
+        let replaced = ExecutionError::new_with_source(error.kind().clone(), source);
+        match error.command() {
+            Some(command) => replaced.with_command_index(command),
+            None => replaced,
         }
     }
 
