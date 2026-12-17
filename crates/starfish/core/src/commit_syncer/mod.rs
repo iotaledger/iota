@@ -964,7 +964,7 @@ pub(crate) mod tests {
         block_header::{BlockHeaderDigest, TestBlockHeader},
         block_verifier::NoopBlockVerifier,
         commit::{CommitV1, CommitV2},
-        network::{BlockBundleStream, FetchedCommitsAndTransactions},
+        network::{BlockBundleStream, FetchedCommitsAndTransactions, SerializedTransactionsV2},
         transaction_ref::TransactionRef,
     };
 
@@ -1141,6 +1141,34 @@ pub(crate) mod tests {
             inner.misbehavior_store.in_memory_faulty_blocks_provable(),
             vec![0; 4]
         );
+    }
+
+    /// The ref of one block payload and the response entry carrying it.
+    pub(crate) fn payload_entry(
+        context: &Arc<Context>,
+        encoder: &mut Box<dyn ShardEncoder + Send + Sync>,
+        round: u32,
+        author: u8,
+        transactions: &[Transaction],
+    ) -> (TransactionRef, Bytes) {
+        let serialized = Transaction::serialize(transactions).unwrap();
+        let transaction_ref = TransactionRef {
+            round,
+            author: AuthorityIndex::new_for_test(author),
+            transactions_commitment: TransactionsCommitment::compute_transactions_commitment(
+                &serialized,
+                context,
+                encoder,
+            )
+            .unwrap(),
+        };
+        let entry = bcs::to_bytes(&SerializedTransactionsV2 {
+            transaction_ref,
+            serialized_transactions: serialized,
+        })
+        .unwrap()
+        .into();
+        (transaction_ref, entry)
     }
 
     /// Builds a single-commit byte stream from `commit` and runs it through

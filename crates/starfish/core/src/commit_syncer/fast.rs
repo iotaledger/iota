@@ -1193,13 +1193,13 @@ mod tests {
             commit_syncer::{
                 CommitSyncType, Inner,
                 fast::{FastCommitSyncer, FastSyncOutput},
-                tests::{FakeNetworkClient, assert_unprovable_faults},
+                tests::{FakeNetworkClient, assert_unprovable_faults, payload_entry},
             },
             commit_vote_monitor::CommitVoteMonitor,
             context::Context,
             core_thread::{CoreThreadDispatcher, tests::MockCoreThreadDispatcher},
             dag_state::DagState,
-            encoder::{ShardEncoder, create_encoder},
+            encoder::create_encoder,
             error::{ConsensusError, ConsensusResult},
             header_synchronizer::HeaderSynchronizer,
             misbehavior_store::MisbehaviorStore,
@@ -1325,34 +1325,6 @@ mod tests {
                 .collect();
             let entries = sent.into_iter().map(|p| entries[p].clone()).collect();
             chained_response(listings, entries)
-        }
-
-        /// The ref of one block payload and the response entry carrying it.
-        fn payload_entry(
-            context: &Arc<Context>,
-            encoder: &mut Box<dyn ShardEncoder + Send + Sync>,
-            round: u32,
-            author: u8,
-            transactions: &[Transaction],
-        ) -> (TransactionRef, Bytes) {
-            let serialized = Transaction::serialize(transactions).unwrap();
-            let transaction_ref = TransactionRef {
-                round,
-                author: AuthorityIndex::new_for_test(author),
-                transactions_commitment: TransactionsCommitment::compute_transactions_commitment(
-                    &serialized,
-                    context,
-                    encoder,
-                )
-                .unwrap(),
-            };
-            let entry = bcs::to_bytes(&SerializedTransactionsV2 {
-                transaction_ref,
-                serialized_transactions: serialized,
-            })
-            .unwrap()
-            .into();
-            (transaction_ref, entry)
         }
 
         /// A response of one chained commit per element of `listings`, each
