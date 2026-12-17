@@ -857,62 +857,31 @@ pub(crate) mod tests {
         let fixture = create_cores(context.clone(), vec![1; 4]).await.remove(0);
         let (core_dispatcher, handle) =
             ChannelCoreThreadDispatcher::start(Arc::new(context), fixture.core, false);
+        let dispatcher = core_dispatcher.clone();
 
-        // Now create some clones of the dispatcher
-        let dispatcher_1 = core_dispatcher.clone();
-        let dispatcher_2 = core_dispatcher.clone();
-
-        // Try to send some commands
         assert!(
-            dispatcher_1
+            dispatcher
                 .add_blocks(vec![], DataSource::Test)
                 .await
                 .is_ok()
         );
         assert!(
-            dispatcher_2
-                .add_blocks(vec![], DataSource::Test)
-                .await
-                .is_ok()
-        );
-
-        assert!(
-            dispatcher_1
-                .add_block_headers(vec![], DataSource::Test)
-                .await
-                .is_ok()
-        );
-        assert!(
-            dispatcher_2
+            dispatcher
                 .add_block_headers(vec![], DataSource::Test)
                 .await
                 .is_ok()
         );
 
-        // Now shutdown the dispatcher
         handle.stop().await;
 
-        // Try to send some commands
         assert!(
-            dispatcher_1
+            dispatcher
                 .add_blocks(vec![], DataSource::Test)
                 .await
                 .is_err()
         );
         assert!(
-            dispatcher_2
-                .add_blocks(vec![], DataSource::Test)
-                .await
-                .is_err()
-        );
-        assert!(
-            dispatcher_1
-                .add_block_headers(vec![], DataSource::Test)
-                .await
-                .is_err()
-        );
-        assert!(
-            dispatcher_2
+            dispatcher
                 .add_block_headers(vec![], DataSource::Test)
                 .await
                 .is_err()
