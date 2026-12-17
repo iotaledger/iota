@@ -2407,8 +2407,8 @@ mod tests {
             .into()
         }
 
-        #[tokio::test]
-        async fn consumes_committed_refs_for_wellformed_entries() {
+        #[test]
+        fn consumes_committed_refs_for_wellformed_entries() {
             let (tx_a, tx_b) = (plain_ref(1), plain_ref(2));
             let mut committed: BTreeSet<TransactionRef> = [tx_a, tx_b].into_iter().collect();
 
@@ -2466,8 +2466,8 @@ mod tests {
 
         /// Every entry of the first commit must come before any other entry;
         /// the other commits' entries may come in any order.
-        #[tokio::test]
-        async fn errors_on_another_commit_entry_before_the_first_commit_is_complete() {
+        #[test]
+        fn errors_on_another_commit_entry_before_the_first_commit_is_complete() {
             let (tx_a, tx_b, tx_c, tx_d) = (plain_ref(1), plain_ref(2), plain_ref(3), plain_ref(4));
             let peer = AuthorityIndex::new_for_test(1);
             let process = |entries: Vec<TransactionRef>| {
