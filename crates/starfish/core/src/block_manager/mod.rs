@@ -676,12 +676,7 @@ mod tests {
 
         // Take the blocks from round 4 down to 2, one at a time. Each is
         // suspended and returns all its ancestors as missing.
-        for (_, block_header) in dag_builder
-            .block_headers
-            .into_iter()
-            .rev()
-            .take_while(|(_, block_header)| block_header.round() >= 2)
-        {
+        for block_header in dag_builder.block_headers(2..=4).into_iter().rev() {
             // WHEN
             let (accepted_blocks, missing) = block_manager
                 .try_accept_block_headers(vec![block_header.clone()], DataSource::Test);
