@@ -344,6 +344,8 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             in testnet.
 //             Accept `ClaimAccount` transactions, with the bounds on a claim's
 //             cost, in testnet.
+// Version 44: Limit the input objects that post-consensus validation reads
+//             per commit on devnet and testnet.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -1906,6 +1908,17 @@ pub struct ProtocolConfig {
     /// version.
     pcool_deterministic_validation_horizon_distance: Option<u64>,
 
+    /// Limit on the input objects declared by the user transactions whose
+    /// inputs post-consensus validation checks at one consensus commit. The
+    /// inputs that validation reads ahead of its checks are counted against
+    /// the same limit separately, so a commit reads at most twice this number
+    /// of input objects. A transaction whose declared inputs do not fit in
+    /// what is left of the limit is dropped at that commit and can be kept
+    /// when sequenced again, so the limit must be at least what one
+    /// transaction can declare. Unset means no limit. Set on Devnet and
+    /// Testnet from protocol version 44.
+    pcool_max_input_objects_validated_per_commit: Option<u64>,
+
     /// Scorer version. When set to `None`, MisbehaviorReports are not sent nor
     /// considered valid. When set to `Some(version)`, scores are included in
     /// the MisbehaviorReports messages, where `version` determines the scoring
@@ -3430,6 +3443,7 @@ impl ProtocolConfig {
             max_concurrent_execution_workers: None,
 
             pcool_deterministic_validation_horizon_distance: None,
+            pcool_max_input_objects_validated_per_commit: None,
 
             scorer_version: None,
             consensus_absent_rounds_min_gap: None,
@@ -4464,7 +4478,13 @@ impl ProtocolConfig {
                         cfg.feature_flags.enable_claim_account_transaction = true;
                     }
                 }
-                44 => {}
+                44 => {
+                    if chain != Chain::Mainnet {
+                        // Limit the input objects that post-consensus validation
+                        // reads per commit, where the P-COOL flow is on.
+                        cfg.pcool_max_input_objects_validated_per_commit = Some(8_192);
+                    }
+                }
                 // Use this template when making changes:
                 //
                 //     // modify an existing constant.
@@ -5530,6 +5550,35 @@ mod test {
                          rewards do not follow the scores"
                     );
                 }
+            }
+        }
+    }
+
+    /// A transaction that declares more input objects than a commit's limit
+    /// could not be kept at any commit. Its data declares at most
+    /// `max_input_objects` inputs and `max_gas_payment_objects` gas coins.
+    /// Each of the two Move authenticators it can carry, the sender's and the
+    /// sponsor's, declares fewer than `max_function_parameters` inputs and
+    /// `max_type_arguments` packages of its type arguments.
+    #[test]
+    fn input_objects_validated_per_commit_fit_any_one_transaction() {
+        for chain in [Chain::Unknown, Chain::Mainnet, Chain::Testnet] {
+            for version in MIN_PROTOCOL_VERSION..=MAX_PROTOCOL_VERSION {
+                let config = ProtocolConfig::get_for_version(ProtocolVersion::new(version), chain);
+                let Some(limit) = config.pcool_max_input_objects_validated_per_commit_as_option()
+                else {
+                    continue;
+                };
+                let per_authenticator =
+                    config.max_function_parameters() + u64::from(config.max_type_arguments());
+                let one_transaction = config.max_input_objects()
+                    + u64::from(config.max_gas_payment_objects())
+                    + 2 * per_authenticator;
+                assert!(
+                    limit >= one_transaction,
+                    "version {version} on {chain:?} validates at most {limit} input objects per \
+                     commit while one transaction can declare {one_transaction}"
+                );
             }
         }
     }
