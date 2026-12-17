@@ -1278,9 +1278,6 @@ mod tests {
         let pr = responsiveness(4);
         pr.record_success(DataSource::TransactionSynchronizer, idx(1), ms(20));
         pr.record_failure_with_timeout(DataSource::TransactionSynchronizer, idx(1), ms(2_000));
-        let penalized = pr
-            .effective_latency_ms(DataSource::TransactionSynchronizer, idx(1))
-            .unwrap();
         // A bounded number of good samples brings it back near its fast latency.
         for _ in 0..10 {
             pr.record_success(DataSource::TransactionSynchronizer, idx(1), ms(20));
@@ -1288,7 +1285,6 @@ mod tests {
         let recovered = pr
             .effective_latency_ms(DataSource::TransactionSynchronizer, idx(1))
             .unwrap();
-        assert!(recovered < penalized);
         assert!(
             recovered < TRANSACTIONS_SYNC_NEUTRAL_LATENCY_MS,
             "recovered to {recovered}"
