@@ -30,7 +30,7 @@ colored.workspace = true
 fastcrypto.workspace = true
 futures.workspace = true
 http.workspace = true
-iota-sdk-ledger = { git = "https://github.com/iotaledger/iota-rust-sdk.git", rev = "1bc62f7d39b737c4adc101682d450cab6c5e3c7c", features = ["hid", "speculos"], default-features = false }
+iota-sdk-ledger = { version = "1.1.0", features = ["hid", "speculos"], default-features = false }
 json_to_table.workspace = true
 miette = { version = "7", features = ["fancy"] }
 rand.workspace = true
