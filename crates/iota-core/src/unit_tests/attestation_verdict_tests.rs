@@ -574,15 +574,20 @@ async fn cancelled_attested_transaction_counts_for_its_attestor() {
         env.authority
             .metrics
             .cancelled_attested_transactions
-            .with_label_values(&[hostnames[attestor].as_str(), "false"])
+            .with_label_values(&[
+                hostnames[attestor].as_str(),
+                "false",
+                "shared_object_congestion",
+            ])
             .get(),
         1
     );
 }
 
 /// With DKG timed out, a transaction that uses `Random` is cancelled at
-/// sequencing without any congestion. It is counted like a cancellation for
-/// congestion, as not charged since its gas owner is a Move account.
+/// sequencing without any congestion. It is counted under its attestor's
+/// hostname and `randomness_unavailable`, as not charged since its gas owner is
+/// a Move account.
 #[tokio::test]
 async fn attested_transaction_cancelled_for_unavailable_randomness_counts_for_its_attestor() {
     let _guard = dkg_timed_out_config();
@@ -607,7 +612,11 @@ async fn attested_transaction_cancelled_for_unavailable_randomness_counts_for_it
         env.authority
             .metrics
             .cancelled_attested_transactions
-            .with_label_values(&[attestor_hostname(&env).as_str(), "false"])
+            .with_label_values(&[
+                attestor_hostname(&env).as_str(),
+                "false",
+                "randomness_unavailable",
+            ])
             .get(),
         1
     );

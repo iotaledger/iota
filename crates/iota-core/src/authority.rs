@@ -427,10 +427,11 @@ pub struct AuthorityMetrics {
     /// Attested transactions dropped by post-consensus validation because
     /// their attestor is cut off for the rest of the epoch.
     pub(crate) consensus_handler_validation_attestor_cut_off_transactions: IntCounter,
-    /// Attested transactions that were cancelled for congestion, for
-    /// unavailable randomness or for a pending transaction dependency, by
-    /// attestor's hostname and by whether the gas owner was charged. A
-    /// transaction this validator executes from a checkpoint is not counted.
+    /// Attested transactions that were cancelled at sequencing, by attestor's
+    /// hostname, by whether the gas owner was charged, and by `reason`: the
+    /// value that [`cancellation_metric_label()`] returns for their execution
+    /// status. A transaction this validator executes from a checkpoint is not
+    /// counted.
     pub(crate) cancelled_attested_transactions: IntCounterVec,
     /// Number of verdicts on the attestations of the transactions this node
     /// executed, by attestor's hostname and by verdict: the verdict the node
@@ -1124,11 +1125,14 @@ impl AuthorityMetrics {
             ).unwrap(),
             cancelled_attested_transactions: register_int_counter_vec_with_registry!(
                 "cancelled_attested_transactions",
-                "Number of attested transactions cancelled for congestion, for unavailable \
-                 randomness or for a pending transaction dependency, by attestor's hostname and \
-                 by whether the gas owner was charged. A transaction this validator executes from \
-                 a checkpoint is not counted.",
-                &["authority", "charged"],
+                "Number of attested transactions cancelled at sequencing, by attestor's hostname, \
+                 by whether the gas owner was charged, and by reason, taken from the error in the \
+                 effects: shared_object_congestion, execution_worker_congestion, \
+                 transaction_dependency or randomness_unavailable. Without the protocol feature \
+                 flag report_pending_transaction_dependency_error, the effects report a \
+                 cancellation for a pending transaction dependency as congestion. A transaction \
+                 this validator executes from a checkpoint is not counted.",
+                &["authority", "charged", "reason"],
                 registry;
                 MetricLevel::Warn,
             ).unwrap(),
@@ -1231,6 +1235,46 @@ impl AuthorityMetrics {
         self.cancelled_attested_transactions.reset();
         self.attestation_verdicts_total.reset();
         self.attestation_refuted_units.reset();
+    }
+}
+
+/// Returns the value of the `reason` label under which
+/// [`AuthorityMetrics::cancelled_attested_transactions`] counts an attested
+/// transaction whose effects report `status`. Returns `None` when `status`
+/// reports no cancellation at sequencing: a success, any other error, or
+/// [`ExecutionErrorKind::CertificateDenied`], which comes from this node's own
+/// deny list.
+///
+/// The values are those of
+/// [`AuthorityMetrics::consensus_handler_cancelled_transactions`], taken from
+/// the error in `status`. For a transaction cancelled for a pending transaction
+/// dependency, that error reports congestion unless the protocol feature flag
+/// `report_pending_transaction_dependency_error` is on, so the value is
+/// `shared_object_congestion` or `execution_worker_congestion`, while the
+/// consensus handler counts the transaction as `transaction_dependency`.
+fn cancellation_metric_label(status: &ExecutionStatus) -> Option<&'static str> {
+    let ExecutionStatus::Failure { error, .. } = status else {
+        return None;
+    };
+
+    match error {
+        ExecutionErrorKind::ExecutionCanceledDueToSharedObjectCongestion { .. }
+        | ExecutionErrorKind::ExecutionCanceledDueToSharedObjectCongestionV2 { .. } => {
+            Some("shared_object_congestion")
+        }
+        ExecutionErrorKind::ExecutionCanceledDueToExecutionWorkerCongestion { .. } => {
+            Some("execution_worker_congestion")
+        }
+        ExecutionErrorKind::ExecutionCanceledDueToPendingTransactionDependency => {
+            Some("transaction_dependency")
+        }
+        ExecutionErrorKind::ExecutionCanceledDueToRandomnessUnavailable => {
+            Some("randomness_unavailable")
+        }
+        ExecutionErrorKind::CertificateDenied => None,
+        // `ExecutionErrorKind` is non-exhaustive, and `is_cancellation` lists no
+        // other kind.
+        _ => None,
     }
 }
 
@@ -2769,19 +2813,10 @@ impl AuthorityState {
         let _metrics_guard = self.metrics.commit_certificate_latency.start_timer();
 
         let tx_digest = transaction.digest();
-        if let (
-            Some(record),
-            ExecutionStatus::Failure {
-                error:
-                    ExecutionErrorKind::ExecutionCanceledDueToSharedObjectCongestion { .. }
-                    | ExecutionErrorKind::ExecutionCanceledDueToSharedObjectCongestionV2 { .. }
-                    | ExecutionErrorKind::ExecutionCanceledDueToExecutionWorkerCongestion { .. }
-                    | ExecutionErrorKind::ExecutionCanceledDueToRandomnessUnavailable
-                    | ExecutionErrorKind::ExecutionCanceledDueToPendingTransactionDependency,
-                ..
-            },
-        ) = (&attestation_record, effects.status())
-        {
+        if let (Some(record), Some(reason)) = (
+            &attestation_record,
+            cancellation_metric_label(effects.status()),
+        ) {
             // The attestor is an authority index, which does not name the same
             // validator across epochs.
             let hostname = epoch_store.hostname_by_authority_index(u32::from(record.attestor));
@@ -2789,7 +2824,7 @@ impl AuthorityState {
             if let Some(hostname) = hostname {
                 self.metrics
                     .cancelled_attested_transactions
-                    .with_label_values(&[hostname, &charged.to_string()])
+                    .with_label_values(&[hostname, &charged.to_string(), reason])
                     .inc();
             }
             debug!(
@@ -2797,8 +2832,8 @@ impl AuthorityState {
                 attestor = record.attestor,
                 ?hostname,
                 charged,
-                "attested transaction cancelled for congestion, unavailable randomness or a \
-                 pending transaction dependency"
+                reason,
+                "attested transaction cancelled at sequencing"
             );
         }
         let input_object_count = inner_temporary_store.input_objects.len();
