@@ -4285,7 +4285,7 @@ mod test {
         let mut dag_state = DagState::new(context.clone(), store);
 
         let num_rounds: u32 = 200;
-        let mut dag_builder = DagBuilder::new(context.clone());
+        let mut dag_builder = DagBuilder::new(context);
         dag_builder.layers(1..=num_rounds).build();
         let subdags_and_commits = dag_builder.get_sub_dag_and_commits(1..=num_rounds);
 

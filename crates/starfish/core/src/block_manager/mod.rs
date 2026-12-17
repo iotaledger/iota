@@ -611,7 +611,7 @@ mod tests {
         let mut block_manager = BlockManager::new(context.clone(), dag_state);
 
         // create a DAG
-        let mut dag_builder = DagBuilder::new(context.clone());
+        let mut dag_builder = DagBuilder::new(context);
         dag_builder
             .layers(1..=2) // 2 rounds
             .authorities(vec![
