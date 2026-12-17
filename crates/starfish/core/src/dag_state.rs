@@ -4309,25 +4309,20 @@ mod test {
 
         dag_state.flush();
 
-        let total_cached: usize = dag_state
-            .recent_transactions_by_authority
-            .iter()
-            .map(BTreeMap::len)
-            .sum();
-
-        let gc_depth = context.protocol_config.gc_depth();
-        // Transactions are expected to be bounded by the GC window, not by
-        // num_rounds.
-        // With gc_round = last_solid_leader_round - gc_depth * 2, the cached
-        // count is roughly authorities * 2 * gc_depth (plus a small margin for
-        // leader-round alignment).
-        let max_expected = num_authorities as usize * (2 * gc_depth as usize + 2);
-        assert!(
-            total_cached <= max_expected,
-            "Expected cached transactions ({total_cached}) to be <= ~{max_expected}; \
-             would be {} without eviction (authorities * rounds)",
-            num_authorities as usize * num_rounds as usize,
+        // Each authority's transactions are evicted at the solid GC round, and
+        // with one block per round its cache starts right above it.
+        let gc_round = dag_state.gc_round_for_last_solid_commit();
+        assert!(gc_round > GENESIS_ROUND);
+        assert_eq!(
+            dag_state.evicted_transaction_rounds,
+            vec![gc_round; num_authorities as usize]
         );
+        for transactions in &dag_state.recent_transactions_by_authority {
+            assert_eq!(
+                transactions.keys().next().map(|r| r.round),
+                Some(gc_round + 1)
+            );
+        }
     }
 
     #[tokio::test]
