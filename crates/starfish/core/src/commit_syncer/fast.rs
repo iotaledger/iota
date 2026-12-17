@@ -1277,10 +1277,7 @@ mod tests {
         ) -> (Vec<Bytes>, Vec<Bytes>, Vec<Bytes>) {
             commit_response(
                 context,
-                vec![
-                    vec![vec![Transaction::new(vec![1u8; 16])]],
-                    vec![vec![Transaction::new(vec![2u8; 16])]],
-                ],
+                vec![vec![block_payload(1)], vec![block_payload(2)]],
             )
         }
 
