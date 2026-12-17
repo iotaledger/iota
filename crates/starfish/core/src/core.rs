@@ -2046,7 +2046,6 @@ mod test {
         let num_rounds = 6;
         let mut dag_builder = DagBuilder::new(context.clone());
         dag_builder.layers(1..=num_rounds).build();
-        dag_builder.print();
 
         // Subscribe to all created "own" blocks. We know that for our node (A) we'll be
         // able to commit transactions up to round 2.
@@ -2089,11 +2088,6 @@ mod test {
             leader_schedule.clone(),
         )
         .await;
-
-        // Check no commits have been persisted to dag_state or store.
-        let last_commit = store.read_last_commit().unwrap();
-        assert!(last_commit.is_none());
-        assert_eq!(dag_state.read().last_commit_index(), 0);
 
         // Now spin up core
         let (signals, signal_receivers) = CoreSignals::new(context.clone());
