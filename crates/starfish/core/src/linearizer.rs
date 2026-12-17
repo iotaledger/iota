@@ -570,14 +570,14 @@ mod tests {
             .collect::<Vec<_>>();
 
         let commits = linearizer.get_pending_sub_dags(with_standard_metastate(leaders.clone()));
-        for (idx, subdag) in commits.into_iter().enumerate() {
+        for (idx, (subdag, leader)) in commits.into_iter().zip(&leaders).enumerate() {
             tracing::info!("{subdag:?}");
-            assert_eq!(subdag.leader, leaders[idx].reference());
+            assert_eq!(subdag.leader, leader.reference());
 
-            let block_refs = leaders[idx]
+            let block_refs = leader
                 .ancestors()
                 .iter()
-                .filter(|block_ref| block_ref.round == leaders[idx].round() - 1)
+                .filter(|block_ref| block_ref.round == leader.round() - 1)
                 .cloned()
                 .collect::<Vec<_>>();
             let blocks = dag_state
@@ -589,29 +589,22 @@ mod tests {
 
             assert_eq!(subdag.timestamp_ms, expected_ts);
 
-            if idx == 0 {
-                // First subdag includes the leader block only and no committed data
-                assert_eq!(subdag.headers.len(), 1);
-                assert_eq!(subdag.committed_transaction_refs.len(), 0);
-            } else if idx == 1 {
-                // Genesis blocks are included in the first commit
-                assert_eq!(subdag.headers.len(), num_authorities);
-                // Transactions from genesis are not committed
-                assert_eq!(subdag.committed_transaction_refs.len(), 0);
-            } else {
-                // Every subdag after will be missing the leader block from the previous
-                // committed subdag
-                assert_eq!(subdag.headers.len(), num_authorities);
-                // Every subdag after the first one will have all the committed transactions
-                // from 2 rounds before the leader round
-                assert_eq!(subdag.committed_transaction_refs.len(), num_authorities);
-            }
+            let (headers, transaction_refs) = match idx {
+                // Only the leader: genesis blocks are never committed.
+                0 => (1, 0),
+                // The leader and the round below it, less the previous leader.
+                1 => (num_authorities, 0),
+                // As above, plus the transactions of the round 2 below the leader.
+                _ => (num_authorities, num_authorities),
+            };
+            assert_eq!(subdag.headers.len(), headers);
+            assert_eq!(subdag.committed_transaction_refs.len(), transaction_refs);
             for block_ref in subdag.base.committed_header_refs.iter() {
-                assert!(block_ref.round <= leaders[idx].round());
+                assert!(block_ref.round <= leader.round());
             }
 
             for committed_transactions_ref in subdag.committed_transaction_refs.iter() {
-                assert!(committed_transactions_ref.round == leaders[idx].round() - 2);
+                assert!(committed_transactions_ref.round == leader.round() - 2);
             }
 
             assert_eq!(subdag.commit_ref.index, idx as CommitIndex + 1);
