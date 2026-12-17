@@ -363,8 +363,8 @@ pub(crate) enum ConsensusError {
         block_round: Round,
     },
 
-    #[error("Failed to fetch {num_requested} block headers from any peer")]
-    FailedToFetchBlockHeaders { num_requested: usize },
+    #[error("Failed to fetch {num_missing} block headers from any peer")]
+    FailedToFetchBlockHeaders { num_missing: usize },
 
     #[error("Voting block header {block_ref:?} for commit certification was not found in storage")]
     MissingVotingBlockHeaderInStorage { block_ref: BlockRef },

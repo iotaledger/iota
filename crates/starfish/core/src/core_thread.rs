@@ -793,7 +793,7 @@ pub(crate) mod tests {
             ),
             CoreError,
         > {
-            unimplemented!()
+            Ok((BTreeSet::new(), BTreeMap::new()))
         }
 
         async fn add_subdags_from_fast_sync(
