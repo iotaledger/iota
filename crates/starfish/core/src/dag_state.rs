@@ -2934,19 +2934,19 @@ mod test {
         ];
         let round_13_headers = [
             VerifiedBlockHeader::new_for_test(
-                TestBlockHeader::new(12, 1)
+                TestBlockHeader::new(13, 1)
                     .set_timestamp_ms(1300)
                     .set_ancestors(ancestors_for_round_13.clone())
                     .build(),
             ),
             VerifiedBlockHeader::new_for_test(
-                TestBlockHeader::new(12, 2)
+                TestBlockHeader::new(13, 2)
                     .set_timestamp_ms(1320)
                     .set_ancestors(ancestors_for_round_13.clone())
                     .build(),
             ),
             VerifiedBlockHeader::new_for_test(
-                TestBlockHeader::new(12, 3)
+                TestBlockHeader::new(13, 3)
                     .set_timestamp_ms(1330)
                     .set_ancestors(ancestors_for_round_13)
                     .build(),
