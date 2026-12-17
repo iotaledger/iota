@@ -1082,7 +1082,7 @@ mod tests {
         use starfish_config::AuthorityIndex;
 
         use crate::{
-            CommitConsumerMonitor, Transaction,
+            BlockRef, CommitConsumerMonitor, CommitIndex, Transaction,
             block_header::{TestBlockHeader, TransactionsCommitment, VerifiedBlockHeader},
             block_verifier::NoopBlockVerifier,
             commit::{CommitAPI as _, CommitDigest, CommitRange, TrustedCommit},
@@ -1450,7 +1450,46 @@ mod tests {
             context.parameters.max_headers_per_commit_sync_fetch = 1;
             context.parameters.max_transactions_per_commit_sync_fetch = 1;
             let context = Arc::new(context);
-            let (commits, block_headers, transactions) = commit_response(&context, 3, 1);
+            // The peer does not store the header of the second commit.
+            let (network_client, header_refs, transaction_refs) =
+                client_missing_a_header(&context, 3, 1, 1);
+            let mut syncer = make_syncer(context, network_client.clone());
+
+            let output = RegularCommitSyncer::fetch_once(
+                syncer.inner.clone(),
+                AuthorityIndex::new_for_test(1),
+                (1..=3).into(),
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap();
+
+            assert_output(&output, &[1], &header_refs[..1], &transaction_refs[..1]);
+            assert_eq!(network_client.requested_header_peers.lock().len(), 2);
+            assert_eq!(
+                *network_client.requested_transaction_refs.lock(),
+                vec![transaction_refs[0]]
+            );
+            assert_unprovable_faults(&syncer.inner, vec![0; 4]);
+
+            syncer.handle_fetch_result(3, output).await;
+            assert_eq!(
+                syncer.pending_fetches,
+                BTreeSet::from([CommitRange::new(2..=3)])
+            );
+        }
+
+        /// A network client serving `commit_response` for commit range
+        /// 1..=`num_commits`, except the header at `missing_header`, and the
+        /// header and transaction refs in commit order.
+        fn client_missing_a_header(
+            context: &Arc<Context>,
+            num_commits: u32,
+            headers_per_commit: u32,
+            missing_header: usize,
+        ) -> (Arc<FakeNetworkClient>, Vec<BlockRef>, Vec<TransactionRef>) {
+            let (commits, block_headers, transactions) =
+                commit_response(context, num_commits, headers_per_commit);
             let header_refs: Vec<_> = block_headers
                 .iter()
                 .map(|bytes| {
@@ -1467,21 +1506,93 @@ mod tests {
                         .transaction_ref
                 })
                 .collect();
-            // The peer does not store the header of the second commit.
+            let mut stored_block_headers: BTreeMap<_, _> =
+                header_refs.iter().copied().zip(block_headers).collect();
+            stored_block_headers.remove(&header_refs[missing_header]);
             let network_client = Arc::new(FakeNetworkClient {
                 commits: Some(commits),
-                stored_block_headers: [0, 2]
-                    .into_iter()
-                    .map(|i| (header_refs[i], block_headers[i].clone()))
-                    .collect(),
-                stored_transactions: transaction_refs
-                    .iter()
-                    .copied()
-                    .zip(transactions)
-                    .collect::<BTreeMap<_, _>>(),
+                stored_block_headers,
+                stored_transactions: transaction_refs.iter().copied().zip(transactions).collect(),
                 ..Default::default()
             });
-            let mut syncer = make_syncer(context, network_client.clone());
+            (network_client, header_refs, transaction_refs)
+        }
+
+        /// Asserts the output holds exactly these commits, headers and
+        /// transactions, in this order.
+        fn assert_output(
+            output: &RegularSyncOutput,
+            commit_indices: &[CommitIndex],
+            header_refs: &[BlockRef],
+            transaction_refs: &[TransactionRef],
+        ) {
+            assert_eq!(
+                output
+                    .commits
+                    .iter()
+                    .map(|commit| commit.index())
+                    .collect::<Vec<_>>(),
+                commit_indices
+            );
+            assert_eq!(
+                output
+                    .block_headers
+                    .iter()
+                    .map(|header| header.reference())
+                    .collect::<Vec<_>>(),
+                header_refs
+            );
+            assert_eq!(
+                output
+                    .transactions
+                    .iter()
+                    .map(|transaction| transaction.transaction_ref())
+                    .collect::<Vec<_>>(),
+                transaction_refs
+            );
+        }
+
+        /// After a short header answer that arrives before the kept commits
+        /// have their transactions, the fetch waits for every transaction
+        /// request that covers them, and sends no later one.
+        #[tokio::test(start_paused = true)]
+        async fn waits_for_the_transactions_of_the_kept_commits() {
+            let (mut context, _) = Context::new_for_test(4);
+            context.parameters.max_transactions_per_commit_sync_fetch = 1;
+            let context = Arc::new(context);
+            // The peer does not store the header of the third commit.
+            let (network_client, header_refs, transaction_refs) =
+                client_missing_a_header(&context, 4, 1, 2);
+            let syncer = make_syncer(context, network_client.clone());
+
+            let output = RegularCommitSyncer::fetch_once(
+                syncer.inner.clone(),
+                AuthorityIndex::new_for_test(1),
+                (1..=4).into(),
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap();
+
+            assert_output(&output, &[1, 2], &header_refs[..2], &transaction_refs[..2]);
+            assert_eq!(
+                *network_client.requested_transaction_refs.lock(),
+                transaction_refs[..2]
+            );
+            assert_unprovable_faults(&syncer.inner, vec![0; 4]);
+        }
+
+        /// A header of a dropped commit that came in an earlier full answer is
+        /// left out of the output.
+        #[tokio::test(start_paused = true)]
+        async fn drops_the_fetched_headers_of_commits_that_are_not_kept() {
+            let (mut context, _) = Context::new_for_test(4);
+            context.parameters.max_headers_per_commit_sync_fetch = 1;
+            let context = Arc::new(context);
+            // The peer does not store the second header of the second commit.
+            let (network_client, header_refs, transaction_refs) =
+                client_missing_a_header(&context, 3, 2, 3);
+            let syncer = make_syncer(context, network_client);
 
             let output = RegularCommitSyncer::fetch_once(
                 syncer.inner.clone(),
@@ -1492,42 +1603,8 @@ mod tests {
             .await
             .unwrap();
 
-            assert_eq!(
-                output
-                    .commits
-                    .iter()
-                    .map(|commit| commit.index())
-                    .collect::<Vec<_>>(),
-                vec![1]
-            );
-            assert_eq!(
-                output
-                    .block_headers
-                    .iter()
-                    .map(|header| header.reference())
-                    .collect::<Vec<_>>(),
-                vec![header_refs[0]]
-            );
-            assert_eq!(
-                output
-                    .transactions
-                    .iter()
-                    .map(|transaction| transaction.transaction_ref())
-                    .collect::<Vec<_>>(),
-                vec![transaction_refs[0]]
-            );
-            assert_eq!(network_client.requested_header_peers.lock().len(), 2);
-            assert_eq!(
-                *network_client.requested_transaction_refs.lock(),
-                vec![transaction_refs[0]]
-            );
+            assert_output(&output, &[1], &header_refs[..2], &transaction_refs[..1]);
             assert_unprovable_faults(&syncer.inner, vec![0; 4]);
-
-            syncer.handle_fetch_result(3, output).await;
-            assert_eq!(
-                syncer.pending_fetches,
-                BTreeSet::from([CommitRange::new(2..=3)])
-            );
         }
     }
 }
