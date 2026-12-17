@@ -1789,114 +1789,64 @@ mod tests {
     /// A peer gets one shard per (author, round) slot across all accumulators:
     /// its shard for a second commitment in the slot is dropped and charged as
     /// a bundle-part fault, whether that would create a new accumulator or
-    /// join one another peer created. The first commitment still reconstructs
-    /// from `info_length` distinct peers.
+    /// join one another peer created. The first commitment is still queued for
+    /// reconstruction from `info_length` distinct peers.
     #[tokio::test]
     async fn test_shard_admission_one_shard_per_peer_per_slot() {
         telemetry_subscribers::init_for_testing();
-
-        let h = TestHarness::new(10);
-        let context = h.context.clone();
-        let tx = h.tx.clone();
+        let (context, mut reconstructor) = new_reconstructor_with_budget(10, 100);
         let mut encoder = create_encoder(&context);
         let info_length = context.committee.info_length();
-
-        let block_ref =
-            VerifiedBlockHeader::new_for_test(TestBlockHeader::new(5, 1).build()).reference();
-        let (first_commitment, first_shards) = encode_payload_for_slot(&context, &mut encoder, 1);
-        let (second_commitment, second_shards) = encode_payload_for_slot(&context, &mut encoder, 2);
+        let peer_already_in_slot_drops = context
+            .metrics
+            .node_metrics
+            .shard_reconstructor_dropped_shards
+            .with_label_values(&["peer_already_in_slot"]);
 
         // Peer 0 contributes to the first commitment, creating its accumulator.
-        tx.send(vec![TransactionMessage::Shard(ShardMessage {
-            transaction_ref: TransactionRef::new(block_ref, first_commitment),
-            block_digest: Some(block_ref.digest),
-            shard: first_shards[0].clone(),
-            shard_index: 0,
-        })])
-        .await
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let first = shard_for_slot(&context, &mut encoder, 5, 1, 1, 0);
+        let first_ref = first.transaction_ref();
+        reconstructor
+            .handle_transaction_message(first)
+            .await
+            .unwrap();
 
         // Peer 0's shard for a second commitment in the same slot is dropped —
         // it would create a second accumulator.
-        tx.send(vec![TransactionMessage::Shard(ShardMessage {
-            transaction_ref: TransactionRef::new(block_ref, second_commitment),
-            block_digest: Some(block_ref.digest),
-            shard: second_shards[0].clone(),
-            shard_index: 0,
-        })])
-        .await
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(
-            context
-                .metrics
-                .node_metrics
-                .shard_reconstructor_dropped_shards
-                .with_label_values(&["peer_already_in_slot"])
-                .get(),
-            1,
-        );
+        reconstructor
+            .handle_transaction_message(shard_for_slot(&context, &mut encoder, 5, 1, 2, 0))
+            .await
+            .unwrap();
+        assert_eq!(peer_already_in_slot_drops.get(), 1);
 
         // Peer 1 creates the second commitment's accumulator, then peer 0 tries
         // to join it — also dropped, this time through the occupied arm.
-        tx.send(vec![TransactionMessage::Shard(ShardMessage {
-            transaction_ref: TransactionRef::new(block_ref, second_commitment),
-            block_digest: Some(block_ref.digest),
-            shard: second_shards[1].clone(),
-            shard_index: 1,
-        })])
-        .await
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        tx.send(vec![TransactionMessage::Shard(ShardMessage {
-            transaction_ref: TransactionRef::new(block_ref, second_commitment),
-            block_digest: Some(block_ref.digest),
-            shard: second_shards[0].clone(),
-            shard_index: 0,
-        })])
-        .await
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(
-            context
-                .metrics
-                .node_metrics
-                .shard_reconstructor_dropped_shards
-                .with_label_values(&["peer_already_in_slot"])
-                .get(),
-            2,
-        );
+        for peer in [1, 0] {
+            reconstructor
+                .handle_transaction_message(shard_for_slot(&context, &mut encoder, 5, 1, 2, peer))
+                .await
+                .unwrap();
+        }
+        assert_eq!(peer_already_in_slot_drops.get(), 2);
 
-        // The first commitment still reconstructs: peers 2..info_length+1 are
-        // free to contribute, so it reaches `info_length` shards.
-        let rest: Vec<_> = (2..=info_length)
-            .map(|i| {
-                TransactionMessage::Shard(ShardMessage {
-                    transaction_ref: TransactionRef::new(block_ref, first_commitment),
-                    block_digest: Some(block_ref.digest),
-                    shard: first_shards[i].clone(),
-                    shard_index: i,
-                })
-            })
-            .collect();
-        tx.send(rest).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(600)).await;
-
-        let fetched = h.core_dispatcher.get_and_drain_transactions().await;
+        // The first commitment is still queued for reconstruction: peers
+        // 2..info_length+1 are free to contribute, so it reaches `info_length`
+        // shards.
+        for peer in 2..=info_length {
+            reconstructor
+                .handle_transaction_message(shard_for_slot(&context, &mut encoder, 5, 1, 1, peer))
+                .await
+                .unwrap();
+        }
         assert_eq!(
-            fetched.len(),
-            1,
-            "the first commitment must still reconstruct from info_length distinct peers"
-        );
-        assert_eq!(
-            fetched[0].transaction_ref().transactions_commitment,
-            first_commitment
+            reconstructor.reconstruction_queue,
+            BTreeSet::from([first_ref]),
+            "the first commitment must still be queued from info_length distinct peers"
         );
 
         // Only peer 0 is charged, once per dropped shard; peer 1 relayed a
         // single shard into the slot and stays clean.
-        let counts = h.dag_state.read().misbehavior_store().snapshot_totals();
+        let counts = reconstructor.misbehavior_store.snapshot_totals();
         assert_eq!(
             counts[0].as_v2().invalid_bundle_parts,
             2,
@@ -1904,8 +1854,6 @@ mod tests {
         );
         assert_eq!(counts[0].as_v2().faulty_blocks_unprovable, 0);
         assert_eq!(counts[1].as_v2().invalid_bundle_parts, 0);
-
-        h.handle.stop().await.unwrap();
     }
 
     /// Two commitments in one slot, each backed by a disjoint set of
