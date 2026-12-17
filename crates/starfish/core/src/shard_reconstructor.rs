@@ -1939,38 +1939,34 @@ mod tests {
     #[tokio::test]
     async fn test_shard_admission_caps_accumulators_per_slot() {
         telemetry_subscribers::init_for_testing();
-
-        let h = TestHarness::new(10);
-        let context = h.context.clone();
-        let tx = h.tx.clone();
+        let (context, mut reconstructor) = new_reconstructor_with_budget(10, 100);
         let mut encoder = create_encoder(&context);
         let max_accumulators = context.committee.parity_length() + 1;
         assert!(max_accumulators < context.committee.size());
-
-        let block_ref =
-            VerifiedBlockHeader::new_for_test(TestBlockHeader::new(5, 1).build()).reference();
+        let slot_full_drops = context
+            .metrics
+            .node_metrics
+            .shard_reconstructor_dropped_shards
+            .with_label_values(&["slot_full"]);
 
         // Peer i creates accumulator i, one distinct commitment each, filling
         // the slot exactly to the cap.
         for peer in 0..max_accumulators {
-            let (commitment, shards) = encode_payload_for_slot(&context, &mut encoder, peer as u8);
-            tx.send(vec![TransactionMessage::Shard(ShardMessage {
-                transaction_ref: TransactionRef::new(block_ref, commitment),
-                block_digest: Some(block_ref.digest),
-                shard: shards[peer].clone(),
-                shard_index: peer,
-            })])
-            .await
-            .unwrap();
+            reconstructor
+                .handle_transaction_message(shard_for_slot(
+                    &context,
+                    &mut encoder,
+                    5,
+                    1,
+                    peer as u8,
+                    peer,
+                ))
+                .await
+                .unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(reconstructor.shard_accumulators.len(), max_accumulators);
         assert_eq!(
-            context
-                .metrics
-                .node_metrics
-                .shard_reconstructor_dropped_shards
-                .with_label_values(&["slot_full"])
-                .get(),
+            slot_full_drops.get(),
             0,
             "filling the slot exactly to the cap must admit every accumulator"
         );
@@ -1978,27 +1974,19 @@ mod tests {
         // One more distinct commitment, from a peer that has not contributed to
         // the slot yet, is refused.
         let next_peer = max_accumulators;
-        let (commitment, shards) = encode_payload_for_slot(&context, &mut encoder, next_peer as u8);
-        tx.send(vec![TransactionMessage::Shard(ShardMessage {
-            transaction_ref: TransactionRef::new(block_ref, commitment),
-            block_digest: Some(block_ref.digest),
-            shard: shards[next_peer].clone(),
-            shard_index: next_peer,
-        })])
-        .await
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(
-            context
-                .metrics
-                .node_metrics
-                .shard_reconstructor_dropped_shards
-                .with_label_values(&["slot_full"])
-                .get(),
-            1,
-        );
-
-        h.handle.stop().await.unwrap();
+        reconstructor
+            .handle_transaction_message(shard_for_slot(
+                &context,
+                &mut encoder,
+                5,
+                1,
+                next_peer as u8,
+                next_peer,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(reconstructor.shard_accumulators.len(), max_accumulators);
+        assert_eq!(slot_full_drops.get(), 1);
     }
 
     /// The full payload arriving directly releases a partially filled
