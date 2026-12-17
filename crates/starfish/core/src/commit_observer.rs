@@ -834,6 +834,7 @@ mod tests {
         while let Ok(subdag) = receiver.try_recv() {
             assert_eq!(subdag.base, commits[processed_subdag_index].base);
             assert_eq!(subdag.reputation_scores_desc, vec![]);
+            assert!(subdag.committed_at.is_some());
             processed_subdag_index = subdag.commit_ref.index as usize;
             if processed_subdag_index == leaders.len() {
                 break;
@@ -943,6 +944,7 @@ mod tests {
             );
             assert_eq!(subdag.timestamp_ms, expected_base.timestamp_ms);
             assert_eq!(subdag.reputation_scores_desc, vec![]);
+            assert!(subdag.committed_at.is_none());
             processed_subdag_index = subdag.commit_ref.index as usize;
             if processed_subdag_index == expected_last_sent_index {
                 break;
@@ -1058,10 +1060,10 @@ mod tests {
         // Re-create commit observer starting from index 0 to simulate full recovery.
         // Recovery should resend commits up to (but not including) the first commit
         // with missing transactions.
-        let observer = CommitObserver::new(
+        let mut observer = CommitObserver::new(
             context,
             CommitConsumer::new(sender, 0),
-            dag_state,
+            dag_state.clone(),
             mem_store,
             leader_schedule,
         )
@@ -1116,6 +1118,23 @@ mod tests {
 
         // Verify no additional subdags were sent
         verify_channel_empty(&mut receiver);
+
+        // Commits that were in storage at recovery and become solid later
+        // have no commit time either.
+        for transactions in builder.transactions(4..=num_rounds) {
+            dag_state
+                .write()
+                .add_transactions(transactions, DataSource::Test);
+        }
+        observer
+            .handle_committed_leaders(Vec::new(), CommittedSubDagSource::Consensus)
+            .unwrap();
+        let mut sent_after_transactions = 0;
+        while let Ok(subdag) = receiver.try_recv() {
+            assert!(subdag.committed_at.is_none());
+            sent_after_transactions += 1;
+        }
+        assert_eq!(sent_after_transactions, num_rounds - resent_count);
     }
 
     /// Recovery resend must pace itself on consumer progress: once the

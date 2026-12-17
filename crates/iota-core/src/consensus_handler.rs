@@ -151,8 +151,7 @@ pub struct ConsensusHandler<C> {
     /// on, the per-commit duplicate check keeps one copy of a user
     /// transaction per author.
     pcool_flow: bool,
-    /// Whether the first commit of the epoch with a user transaction was
-    /// recorded.
+    /// Whether a commit with a user transaction was seen in this epoch.
     user_transaction_committed: bool,
     transaction_scheduler: AsyncTransactionScheduler,
     /// Marks commits fully executed in the P-COOL handler object state;
@@ -341,11 +340,9 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         consensus_output: &impl ConsensusOutputAPI,
         block_transactions: &ConsensusOutputTransactions,
     ) {
-        let Some(committed_at) = consensus_output.committed_at() else {
-            return;
-        };
+        let committed_at = consensus_output.committed_at();
         let epoch = self.epoch_store.epoch();
-        if consensus_output.commit_sub_dag_index() == 1 {
+        if let (1, Some(committed_at)) = (consensus_output.commit_sub_dag_index(), committed_at) {
             self.epoch_store
                 .metrics
                 .record_epoch_change_stage(epoch, "first_commit", committed_at);
@@ -359,11 +356,13 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                 })
         {
             self.user_transaction_committed = true;
-            self.epoch_store.metrics.record_epoch_change_stage(
-                epoch,
-                "first_user_commit",
-                committed_at,
-            );
+            if let Some(committed_at) = committed_at {
+                self.epoch_store.metrics.record_epoch_change_stage(
+                    epoch,
+                    "first_user_commit",
+                    committed_at,
+                );
+            }
         }
     }
 
