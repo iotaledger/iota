@@ -1270,7 +1270,7 @@ mod tests {
             context.clone(),
             LeaderSwapTable::default(),
         ));
-        let mut linearizer = Linearizer::new(context.clone(), dag_state.clone(), leader_schedule);
+        let mut linearizer = Linearizer::new(context, dag_state.clone(), leader_schedule);
         let all_authorities: Vec<AuthorityIndex> = (0..num_authorities as u8)
             .map(AuthorityIndex::new_for_test)
             .collect();
