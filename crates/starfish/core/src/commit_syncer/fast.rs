@@ -2665,7 +2665,6 @@ mod tests {
             };
             let (authority, receiver, monitor) = make_authority_with_params(
                 index,
-                &temp_dirs[index.value()],
                 committee.clone(),
                 keypairs.clone(),
                 boot_counters[index],
@@ -2745,7 +2744,6 @@ mod tests {
         };
         let (authority, receiver, monitor) = make_authority_with_params(
             committee.to_authority_index(validator_a_index).unwrap(),
-            &temp_dirs[validator_a_index],
             committee.clone(),
             keypairs.clone(),
             boot_counters[validator_a_index],
@@ -2805,7 +2803,6 @@ mod tests {
         };
         let (authority, receiver, monitor) = make_authority_with_params(
             committee.to_authority_index(validator_b_index).unwrap(),
-            &temp_dirs[validator_b_index],
             committee.clone(),
             keypairs.clone(),
             boot_counters[validator_b_index],
@@ -2984,7 +2981,6 @@ mod tests {
             };
             let (authority, receiver, monitor) = make_authority_with_params(
                 index,
-                &temp_dirs[index.value()],
                 committee.clone(),
                 keypairs.clone(),
                 boot_counters[index],
@@ -3169,7 +3165,6 @@ mod tests {
         };
         let (authority, receiver, monitor) = make_authority_with_params(
             committee.to_authority_index(test_validator_index).unwrap(),
-            &temp_dirs[test_validator_index],
             committee.clone(),
             keypairs.clone(),
             boot_counters[test_validator_index],

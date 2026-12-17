@@ -1288,7 +1288,6 @@ pub(crate) mod tests {
     // Helper with custom parameters for fast commit syncer testing
     pub(crate) async fn make_authority_with_params(
         index: AuthorityIndex,
-        _db_dir: &TempDir,
         committee: Committee,
         keypairs: Vec<(NetworkKeyPair, ProtocolKeyPair)>,
         boot_counter: u64,
@@ -1407,7 +1406,6 @@ pub(crate) mod tests {
         ) {
             let started = make_authority_with_params(
                 self.committee.to_authority_index(index).unwrap(),
-                &self.temp_dirs[index],
                 self.committee.clone(),
                 self.keypairs.clone(),
                 self.boot_counters[index],
