@@ -717,20 +717,20 @@ mod tests {
     }
 
     /// Counts, over `trials` seeded calls, how often each candidate ends up
-    /// first. Deterministic for a fixed seed.
+    /// first, indexed by authority. Deterministic for a fixed seed.
     fn lead_counts(
         pr: &PeerResponsiveness,
         source: DataSource,
         candidates: &[AuthorityIndex],
         trials: usize,
         seed: u64,
-    ) -> std::collections::BTreeMap<AuthorityIndex, usize> {
+    ) -> Vec<usize> {
         let mut rng = StdRng::seed_from_u64(seed);
-        let mut counts = std::collections::BTreeMap::new();
+        let mut counts = vec![0; pr.committee_size];
         for _ in 0..trials {
             let mut c = candidates.to_vec();
             pr.prioritize(source, &mut c, &mut rng);
-            *counts.entry(c[0]).or_insert(0) += 1;
+            counts[c[0]] += 1;
         }
         counts
     }
@@ -986,7 +986,7 @@ mod tests {
             7,
         );
         for p in [1u8, 2, 3, 4] {
-            let fraction = *counts.get(&idx(p)).unwrap_or(&0) as f64 / 10_000.0;
+            let fraction = counts[idx(p)] as f64 / 10_000.0;
             // Each of 4 peers should lead ~25% of the time.
             assert!(
                 (fraction - 0.25).abs() < 0.05,
@@ -1017,7 +1017,7 @@ mod tests {
 
         // Without the fallback all four would tie on the neutral prior and lead
         // equally often. Instead they lead in the fallback's order.
-        let lead = |peer| *counts.get(&idx(peer)).unwrap_or(&0);
+        let lead = |peer| counts[idx(peer)];
         assert!(
             lead(4) > lead(3) && lead(3) > lead(2) && lead(2) > lead(1),
             "{source:?} should follow the {fallback:?} order, got {counts:?}"
@@ -1053,7 +1053,7 @@ mod tests {
 
         // Reading the transactions synchronizer first would place both peers
         // at 10ms and split the lead evenly between them.
-        let leads = *counts.get(&idx(2)).unwrap_or(&0) as f64 / 10_000.0;
+        let leads = counts[idx(2)] as f64 / 10_000.0;
         assert!(
             leads > 0.9,
             "{source:?} should rank by what {earlier:?} measured, got {counts:?}"
@@ -1074,7 +1074,7 @@ mod tests {
         let counts = lead_counts(&pr, DataSource::CommitSyncer, &candidates, 10_000, 7);
 
         for peer in [1u8, 2, 3, 4] {
-            let fraction = *counts.get(&idx(peer)).unwrap_or(&0) as f64 / 10_000.0;
+            let fraction = counts[idx(peer)] as f64 / 10_000.0;
             assert!(
                 (fraction - 0.25).abs() < 0.05,
                 "peer {peer} fraction {fraction}"
@@ -1100,7 +1100,7 @@ mod tests {
 
         // Placed at 20ms, 100ms, 200ms and the commit-sync prior of 4000ms, so
         // the peer neither source has seen trails all three.
-        let lead = |peer| *counts.get(&idx(peer)).unwrap_or(&0);
+        let lead = |peer| counts[idx(peer)];
         assert!(
             lead(2) > lead(1) && lead(1) > lead(3) && lead(3) > lead(4),
             "peers should lead in placed-latency order, got {counts:?}"
@@ -1130,21 +1130,15 @@ mod tests {
         // The four low-latency peers are only 4 of 49 candidates (uniform share
         // 8%); the weighted draw within the window puts one of them first far
         // more often, and a large slow tail cannot dilute the lead.
-        let low_leads: usize = low_latency
-            .iter()
-            .map(|p| *counts.get(p).unwrap_or(&0))
-            .sum();
+        let low_leads: usize = low_latency.iter().map(|&p| counts[p]).sum();
         assert!(
             low_leads as f64 / 10_000.0 > 0.6,
             "low-latency peers should lead most rounds: {low_leads}"
         );
         // The single fastest peer leads far more than any individual slow peer
         // (weight 1/150 against 1/1200 within the shared window).
-        let fastest = *counts.get(&idx(1)).unwrap_or(&0);
-        let worst_slow = (5..50)
-            .map(|p| *counts.get(&idx(p)).unwrap_or(&0))
-            .max()
-            .unwrap_or(0);
+        let fastest = counts[idx(1)];
+        let worst_slow = (5..50).map(|p| counts[idx(p)]).max().unwrap_or(0);
         assert!(
             fastest > 5 * worst_slow,
             "fastest peer {fastest} should dominate any slow peer {worst_slow}"
@@ -1167,9 +1161,9 @@ mod tests {
             10_000,
             11,
         );
-        let measured_leads = *counts.get(&idx(1)).unwrap_or(&0);
+        let measured_leads = counts[idx(1)];
         for p in [2u8, 3, 4, 5] {
-            let untried_leads = *counts.get(&idx(p)).unwrap_or(&0);
+            let untried_leads = counts[idx(p)];
             assert!(
                 measured_leads > untried_leads,
                 "measured-fast peer ({measured_leads}) should lead more often \
@@ -1196,7 +1190,7 @@ mod tests {
             10_000,
             5,
         );
-        let beyond = *counts.get(&idx(12)).unwrap_or(&0);
+        let beyond = counts[idx(12)];
         assert!(beyond > 0, "exploration must still put it first sometimes");
         assert!(
             (beyond as f64) / 10_000.0 < 0.02,
@@ -1220,7 +1214,7 @@ mod tests {
             10_000,
             3,
         );
-        let unknown_leads: usize = unknown.iter().map(|p| *counts.get(p).unwrap_or(&0)).sum();
+        let unknown_leads: usize = unknown.iter().map(|&p| counts[p]).sum();
         // Neutral-prior peers carry far more selection weight than known-slow
         // ones, so an unknown peer leads the large majority of rounds.
         assert!(
