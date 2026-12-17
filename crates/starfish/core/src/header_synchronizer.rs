@@ -3223,81 +3223,77 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn known_before_random_peer_fetch() {
-        {
-            // 1) Setup 10‐node context and in‐mem DAG
-            let (ctx, _) = Context::new_for_test(10);
-            let context = Arc::new(ctx);
-            let store = Arc::new(MemStore::new());
-            let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-            let inflight = InflightBlockHeadersMap::new();
+        // 1) Setup 10‐node context and in‐mem DAG
+        let (ctx, _) = Context::new_for_test(10);
+        let context = Arc::new(ctx);
+        let store = Arc::new(MemStore::new());
+        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
+        let inflight = InflightBlockHeadersMap::new();
 
-            // 2) One missing block header
-            let missing_vbh =
-                VerifiedBlockHeader::new_for_test(TestBlockHeader::new(100, 3).build());
-            let missing_ref = missing_vbh.reference();
-            let missing_blocks = BTreeMap::from([(
-                missing_ref,
-                BTreeSet::from([
-                    AuthorityIndex::new_for_test(2),
-                    AuthorityIndex::new_for_test(3),
-                    AuthorityIndex::new_for_test(5),
-                ]),
-            )]);
+        // 2) One missing block header
+        let missing_vbh = VerifiedBlockHeader::new_for_test(TestBlockHeader::new(100, 3).build());
+        let missing_ref = missing_vbh.reference();
+        let missing_blocks = BTreeMap::from([(
+            missing_ref,
+            BTreeSet::from([
+                AuthorityIndex::new_for_test(2),
+                AuthorityIndex::new_for_test(3),
+                AuthorityIndex::new_for_test(5),
+            ]),
+        )]);
 
-            // 3) Prepare mocks and stubs
-            let network_client = Arc::new(MockNetworkClient::default());
-            // Stub *all* authorities so none panic:
-            for i in 1..=9 {
-                let peer = AuthorityIndex::new_for_test(i);
-                let latency = if i == 1 {
-                    Some(Duration::from_millis(2))
-                } else if i == 3 {
-                    Some(Duration::from_millis(1))
-                } else {
-                    None
-                };
-                network_client
-                    .stub_fetch_headers_response(vec![missing_vbh.clone()], peer, latency)
-                    .await;
-            }
+        // 3) Prepare mocks and stubs for the peers that are asked
+        let network_client = Arc::new(MockNetworkClient::default());
+        for i in 1..=3 {
+            let peer = AuthorityIndex::new_for_test(i);
+            let latency = if i == 1 {
+                Some(Duration::from_millis(2))
+            } else if i == 3 {
+                Some(Duration::from_millis(1))
+            } else {
+                None
+            };
+            network_client
+                .stub_fetch_headers_response(vec![missing_vbh.clone()], peer, latency)
+                .await;
+        }
 
-            // 4) Invoke knowledge-based fetch and random fallback selection deterministically
-            let results = HeaderSynchronizer::<
-                MockNetworkClient,
-                NoopBlockVerifier,
-                MockCoreThreadDispatcher,
-            >::fetch_block_headers_from_authorities_periodic(
-                context.clone(),
-                inflight.clone(),
-                network_client.clone(),
-                missing_blocks,
-                dag_state.clone(),
-                Arc::new(MisbehaviorStore::new(&context)),
-            )
-            .await;
+        // 4) Invoke knowledge-based fetch and random fallback selection deterministically
+        let results = HeaderSynchronizer::<
+            MockNetworkClient,
+            NoopBlockVerifier,
+            MockCoreThreadDispatcher,
+        >::fetch_block_headers_from_authorities_periodic(
+            context.clone(),
+            inflight.clone(),
+            network_client.clone(),
+            missing_blocks,
+            dag_state.clone(),
+            Arc::new(MisbehaviorStore::new(&context)),
+        )
+        .await;
 
-            // 5) With MAX_PERIODIC_SYNC_PEERS=4 and MAX_PERIODIC_SYNC_RANDOM_PEERS=2:
-            // - 2 known peers are selected first: 2 and 3
-            // - 2 random peers chosen: 1 and 4, but only peer 1 gets a chunk (all refs fit in one
-            //   chunk), so peer 4 has nothing to request
-            assert_eq!(results.len(), 3);
+        // 5) With MAX_PERIODIC_SYNC_PEERS=4 and MAX_PERIODIC_SYNC_RANDOM_PEERS=2:
+        // - 2 known peers are selected first: 2 and 3
+        // - 2 random peers chosen: 1 and 4, but only peer 1 gets a chunk (all refs fit in one
+        //   chunk), so peer 4 has nothing to request
+        assert_eq!(results.len(), 3);
 
-            // 6) Results in order: peers 2 and 3 (known), then peer 1 (random)
-            let peers: Vec<_> = results.iter().map(|(_, _, peer, _)| *peer).collect();
-            assert_eq!(
-                peers,
-                vec![
-                    AuthorityIndex::new_for_test(2),
-                    AuthorityIndex::new_for_test(3),
-                    AuthorityIndex::new_for_test(1),
-                ]
-            );
+        // 6) Results in order: peers 2 and 3 (known), then peer 1 (random)
+        let peers: Vec<_> = results.iter().map(|(_, _, peer, _)| *peer).collect();
+        assert_eq!(
+            peers,
+            vec![
+                AuthorityIndex::new_for_test(2),
+                AuthorityIndex::new_for_test(3),
+                AuthorityIndex::new_for_test(1),
+            ]
+        );
 
-            // 7) Verify the returned bytes correspond to that block
-            for (_, fetched, _, _) in &results {
-                let expected = missing_vbh.serialized().clone();
-                assert_eq!(fetched.serialized_headers, vec![expected]);
-            }
+        // 7) Verify the returned bytes correspond to that block
+        for (_, fetched, _, _) in &results {
+            let expected = missing_vbh.serialized().clone();
+            assert_eq!(fetched.serialized_headers, vec![expected]);
         }
     }
 
