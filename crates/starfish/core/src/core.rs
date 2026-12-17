@@ -3405,7 +3405,6 @@ mod test {
 
         // Store all blocks up to round 6 which should be enough to decide up to leader
         // 4
-        dag_builder.print();
         let block_headers = dag_builder.block_headers(1..=6);
 
         for block_header in block_headers {
@@ -3429,18 +3428,6 @@ mod test {
             .unwrap()
             .expect("Last commit should be set");
         assert_eq!(last_commit.reference().index, 4);
-
-        println!("Case 1. Provide no certified commits. No commit should happen.");
-
-        let last_commit = store
-            .read_last_commit()
-            .unwrap()
-            .expect("Last commit should be set");
-        assert_eq!(last_commit.reference().index, 4);
-
-        println!(
-            "Case 2. Provide certified commits that before and after the last committed round and also there are additional blocks so can run the direct decide rule as well."
-        );
 
         // The commits of leader rounds 5-8 should be committed via the certified
         // commits.
