@@ -944,16 +944,17 @@ mod tests {
             .flatten()
             .collect::<Vec<_>>();
         linearizer.get_pending_sub_dags(with_standard_metastate(leaders));
-        // Check that before eviction acknowledgements for all rounds up to num_rounds-2
-        // are stored
-        for round in 1..=num_rounds - 2 {
-            let round_references: Vec<_> = dag_builder
+        let round_references = |round: Round| -> Vec<_> {
+            dag_builder
                 .block_headers(round..=round)
                 .into_iter()
                 .map(|bh| bh.transaction_ref())
-                .collect();
-
-            let ack_authors = linearizer.get_transaction_ack_authors(round_references);
+                .collect()
+        };
+        // Check that before eviction acknowledgements for all rounds up to num_rounds-2
+        // are stored
+        for round in 1..=num_rounds - 2 {
+            let ack_authors = linearizer.get_transaction_ack_authors(round_references(round));
             assert_eq!(ack_authors.len(), 4);
             assert!(ack_authors.values().all(|authors| !authors.is_empty()));
         }
@@ -962,12 +963,7 @@ mod tests {
         // Check that acknowledgements for the first num_rounds_to_evict rounds are
         // evicted and the rest are still stored
         for round in 1..=num_rounds - 2 {
-            let round_references: Vec<_> = dag_builder
-                .block_headers(round..=round)
-                .into_iter()
-                .map(|bh| bh.transaction_ref())
-                .collect();
-            let ack_authors = linearizer.get_transaction_ack_authors(round_references);
+            let ack_authors = linearizer.get_transaction_ack_authors(round_references(round));
             assert_eq!(ack_authors.len(), 4);
             if round <= num_rounds_to_evict {
                 assert!(ack_authors.values().all(BTreeSet::is_empty));
