@@ -3176,30 +3176,27 @@ mod test {
         let num_rounds: u32 = 10;
         let mut dag_builder = DagBuilder::new(context.clone());
         dag_builder.layers(1..=num_rounds).build();
-        let mut commits = vec![];
-        let mut subdag_bases = vec![];
-        for (subdag, commit) in dag_builder.get_sub_dag_and_commits(1..=num_rounds) {
-            subdag_bases.push(subdag.base);
-            commits.push(commit);
-        }
+        let mut commits: Vec<_> = dag_builder
+            .get_sub_dag_and_commits(1..=num_rounds)
+            .into_iter()
+            .map(|(_, commit)| commit)
+            .collect();
 
         // Add the block headers and transactions from the first 5 rounds and the first
         // 5 commits to the dag state; also add commit info after the second
         // commit.
         let later_commits = commits.split_off(5);
-        let _later_subdag_bases = subdag_bases.split_off(5);
         dag_state.accept_block_headers(dag_builder.block_headers(1..=5), DataSource::Test);
         for verified_transactions in dag_builder.transactions(1..=5).into_iter() {
             dag_state.add_transactions(verified_transactions, DataSource::Test);
         }
 
-        for commit in commits.clone() {
+        for commit in &commits {
             dag_state.add_commit(commit.clone());
             if commit.index() == 2 {
                 dag_state.add_commit_info(ReputationScores::new((1..=2).into(), vec![]));
             }
         }
-        dag_state.update_last_solid_subdag_base(subdag_bases.last().unwrap().clone());
 
         // Flush the dag state
         dag_state.flush();
