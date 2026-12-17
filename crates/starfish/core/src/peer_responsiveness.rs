@@ -245,9 +245,10 @@ impl PeerResponsiveness {
     }
 
     /// Returns the fastest measured peers that provide enough shards and stake
-    /// for reconstruction. The local node and `author` are excluded. Returns
-    /// `None` while too few peers have a measured latency to meet both
-    /// thresholds.
+    /// for reconstruction even without any one of them, or only enough shards
+    /// and stake when too few peers are measured for that. The local node and
+    /// `author` are excluded. Returns `None` while too few peers have a
+    /// measured latency to meet both thresholds.
     pub(crate) fn select_shard_peers(
         &self,
         committee: &Committee,
@@ -272,7 +273,8 @@ impl PeerResponsiveness {
                 .then_with(|| left_peer.cmp(right_peer))
         });
 
-        let count_position = committee.info_length().checked_sub(1)?;
+        let info_length = committee.info_length();
+        let count_position = info_length.checked_sub(1)?;
         candidates.get(count_position)?;
 
         let mut stake = 0;
@@ -280,7 +282,23 @@ impl PeerResponsiveness {
             stake += committee.stake(*peer);
             committee.reached_validity(stake)
         })?;
-        let peer_count = count_position.max(stake_position) + 1;
+        let minimum_peer_count = count_position.max(stake_position) + 1;
+
+        // The shortest prefix that meets both thresholds without its
+        // highest-stake peer, the one whose absence costs the most stake.
+        let mut stake = 0;
+        let mut highest_stake = 0;
+        let peer_count = candidates
+            .iter()
+            .position(|(peer, _)| {
+                let peer_stake = committee.stake(*peer);
+                stake += peer_stake;
+                highest_stake = highest_stake.max(peer_stake);
+                committee.reached_validity(stake - highest_stake)
+            })
+            .map(|position| position.max(info_length) + 1)
+            .filter(|peer_count| *peer_count <= candidates.len())
+            .unwrap_or(minimum_peer_count);
 
         Some(ShardPeerSelection {
             required_latency_ms: candidates[peer_count - 1].1,
@@ -914,8 +932,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(committee.info_length(), 12);
-        assert_eq!(selection.peers, (1..=12).map(idx).collect::<Vec<_>>());
-        assert_eq!(selection.required_latency_ms, 12.0);
+        assert_eq!(selection.peers, (1..=13).map(idx).collect::<Vec<_>>());
+        assert_eq!(selection.required_latency_ms, 13.0);
     }
 
     #[test]
@@ -930,8 +948,8 @@ mod tests {
         let selection = pr.select_shard_peers(&committee, idx(0), idx(6)).unwrap();
 
         assert_eq!(committee.info_length(), 3);
-        assert_eq!(selection.peers, [1, 2, 3, 4].map(idx));
-        assert_eq!(selection.required_latency_ms, 40.0);
+        assert_eq!(selection.peers, [1, 2, 3, 4, 5].map(idx));
+        assert_eq!(selection.required_latency_ms, 50.0);
     }
 
     #[test]
@@ -1332,5 +1350,18 @@ mod tests {
             weighted < uniform,
             "weighted {weighted} should beat uniform {uniform}"
         );
+    }
+
+    #[test]
+    fn shard_peers_without_a_spare_candidate_meet_both_thresholds() {
+        let (committee, _) = starfish_config::local_committee_and_keys(0, vec![1; 4]);
+        let pr = PeerResponsiveness::new(&committee, test_metrics());
+        pr.record_streaming_block_delivery(idx(1), 10, 0);
+        pr.record_streaming_block_delivery(idx(2), 20, 0);
+
+        let selection = pr.select_shard_peers(&committee, idx(0), idx(3)).unwrap();
+
+        assert_eq!(committee.info_length(), 2);
+        assert_eq!(selection.peers, [1, 2].map(idx));
     }
 }

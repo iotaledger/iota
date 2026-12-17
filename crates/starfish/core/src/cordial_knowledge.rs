@@ -1875,16 +1875,15 @@ mod tests {
 
         let batch = refresh_requests(&mut cordial_knowledge);
 
-        for msgs in &batch[1..=3] {
+        for msgs in &batch[1..=4] {
             assert_eq!(asked_shard_authors(msgs), Some(BTreeSet::from([author])));
         }
-        assert!(batch[4].is_empty());
         assert!(batch[5].is_empty());
         let metrics = &cordial_knowledge.context.metrics.node_metrics;
-        assert_eq!(metrics.cordial_knowledge_selected_shard_peers.get(), 3);
+        assert_eq!(metrics.cordial_knowledge_selected_shard_peers.get(), 4);
         assert_eq!(
             metrics.cordial_knowledge_shard_selection_latency_ms.get(),
-            30.0
+            40.0
         );
     }
 
@@ -1953,7 +1952,7 @@ mod tests {
         cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS + 1;
         let batch = refresh_requests(&mut cordial_knowledge);
 
-        for msgs in &batch[1..=3] {
+        for msgs in &batch[1..=4] {
             assert_eq!(asked_shard_authors(msgs), Some(BTreeSet::new()));
         }
         assert_eq!(
