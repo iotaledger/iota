@@ -3453,7 +3453,7 @@ mod test {
 
         let dag_builder = parse_dag(dag_str).expect("Invalid dag");
 
-        // Add equivocating block for round 2 authority 3
+        // Add equivocating block for round 2 authority 2
         let block_header = VerifiedBlockHeader::new_for_test(TestBlockHeader::new(2, 2).build());
 
         // Accept all block headers
