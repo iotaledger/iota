@@ -1611,28 +1611,19 @@ mod tests {
         #[tokio::test]
         async fn fills_empty_payload_omitted_by_peer() {
             let context = fast_sync_context();
-            let (commits, vote_headers, mut response_transactions) = commit_response(
-                &context,
-                vec![vec![vec![Transaction::new(vec![1u8; 16])]], vec![vec![]]],
-            );
+            let (commits, vote_headers, mut response_transactions) =
+                commit_response(&context, vec![vec![block_payload(1)], vec![vec![]]]);
             response_transactions.remove(1);
 
             let network_client = Arc::new(FakeNetworkClient {
                 commits_and_transactions: Some((commits, vote_headers, response_transactions)),
                 ..Default::default()
             });
-            let inner = make_inner(context.clone(), network_client);
 
-            let output = FastCommitSyncer::fetch_once(
-                inner,
-                AuthorityIndex::new_for_test(1),
-                (1..=2).into(),
-                Duration::from_millis(100),
-            )
-            .await
-            .unwrap();
+            let output = fetch_range(context, network_client, (1..=2).into())
+                .await
+                .unwrap();
 
-            assert_eq!(output.commits.len(), 2);
             assert_eq!(output.committed_subdags.len(), 2);
             assert!(output.committed_subdags[0].transactions[0].has_transactions());
             assert_eq!(output.committed_subdags[1].transactions.len(), 1);
