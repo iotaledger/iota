@@ -393,6 +393,7 @@ pub(crate) mod test {
         authority_set::AuthoritySet,
         block_header::{
             BlockHeaderDigest, BlockRef, StrongVote, TestBlockHeader, TestBlockHeaderVersion,
+            uleb128_len,
         },
         context::Context,
         transaction::{TransactionVerifier, ValidationError},
@@ -405,15 +406,6 @@ pub(crate) mod test {
     /// `Transaction` layout changes.
     #[tokio::test]
     async fn serialized_transactions_size_limit_bounds_maximal_valid_batch() {
-        fn uleb128_len(mut value: usize) -> usize {
-            let mut len = 1;
-            while value >= 0x80 {
-                value >>= 7;
-                len += 1;
-            }
-            len
-        }
-
         let (context, _) = Context::new_for_test(4);
         let context = Arc::new(context);
         let max_bytes = context.protocol_config.max_transactions_in_block_bytes() as usize;
