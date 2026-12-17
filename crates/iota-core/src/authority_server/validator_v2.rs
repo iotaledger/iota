@@ -173,6 +173,16 @@ fn is_denial(error: &IotaError) -> bool {
     )
 }
 
+/// Whether `error` says that the transaction's dependency failed.
+fn is_dependency_failure(error: &IotaError) -> bool {
+    matches!(
+        error,
+        IotaError::UserInput {
+            error: UserInputError::TransactionDependencyFailed { .. },
+        }
+    )
+}
+
 /// Whether admission checks the transaction's inputs against local state: that
 /// they load at the declared versions, pass the deny checks and get their soft
 /// locks.
@@ -509,16 +519,18 @@ impl ValidatorService {
         // later transactions that use the same objects. So the copy is refused
         // before it takes any lock.
         //
-        // A denial is the exception: the deny rules and the coin deny list can
+        // There are two exceptions. The deny rules and the coin deny list can
         // change within the epoch, so a copy of a denied transaction may pass
-        // later.
+        // later. And a dependent dropped in the same commit as its dependency
+        // is recorded as one whose dependency failed even when the dependency
+        // was denied, so the dependency check below decides on its copy.
         //
         // This comes before the overload checks: while this validator refuses
         // submissions for overload, a copy still gets its recorded error, which
         // is final, instead of an overload error, which the client would retry.
         if let Some(error) = epoch_store
             .recorded_dropped_transaction(&tx_digest)
-            .filter(|error| !is_denial(error))
+            .filter(|error| !is_denial(error) && !is_dependency_failure(error))
         {
             let weight = normalize(&error);
 

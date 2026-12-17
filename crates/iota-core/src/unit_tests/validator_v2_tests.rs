@@ -2031,6 +2031,70 @@ async fn copy_of_denied_transaction_is_admitted() {
     }
 }
 
+/// Post-consensus validation records a dependent dropped in the same commit as
+/// its dependency with [`UserInputError::TransactionDependencyFailed`], even
+/// when the deny rules or the coin deny list dropped the dependency. A copy of
+/// the dependent then gets the answer of the dependency check: that error
+/// again when the dependency's drop is final, the retriable
+/// [`UserInputError::TransactionDependencyNotFound`] when it is a denial. No
+/// soft lock is left, and nothing reaches consensus.
+#[tokio::test]
+async fn copy_of_dependent_dropped_with_dependency_is_left_to_dependency_check() {
+    telemetry_subscribers::init_for_testing();
+    let _guard = enable_transaction_dependencies(true);
+
+    let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
+    let (ids, objects) = objects_owned_by(sender, 1);
+    let (validator, mut submitted) =
+        TestValidator::new(&objects, AuthorityOverloadConfig::default()).await;
+    let rgp = validator.state.reference_gas_price_for_testing().unwrap();
+    let gas = validator.state.get_object(&ids[0]).unwrap();
+    let submit_dependent_dropped_with = async |dependency_error: UserInputError| {
+        let dependency = TransactionDigest::random();
+        let mut builder = ProgrammableTransactionBuilder::new();
+        builder.transfer_iota(dbg_addr(2), Some(1));
+        let dependent = TestTransactionBuilder::new(sender, gas.object_ref(), rgp)
+            .programmable(builder.finish())
+            .with_transaction_dependency(dependency, validator.epoch_store.epoch())
+            .build_and_sign(&sender_key);
+        validator.epoch_store.insert_dropped_digests_for_testing(&[
+            (dependency, dependency_error.into()),
+            (
+                *dependent.digest(),
+                UserInputError::TransactionDependencyFailed { digest: dependency }.into(),
+            ),
+        ]);
+
+        (dependency, validator.submit(dependent).await)
+    };
+
+    let (dependency, (update, _)) =
+        submit_dependent_dropped_with(UserInputError::InputObjectNotAvailableAtCommit {
+            object_id: ids[0],
+            version: Some(gas.version()),
+        })
+        .await;
+    assert!(
+        matches!(
+            &update,
+            TxStatusUpdate::Rejected {
+                error: IotaError::UserInput {
+                    error: UserInputError::TransactionDependencyFailed { digest },
+                },
+            } if *digest == dependency
+        ),
+        "expected the dependency to have failed, got {update:?}"
+    );
+
+    let (dependency, result) = submit_dependent_dropped_with(UserInputError::TransactionDenied {
+        error: "denied".to_string(),
+    })
+    .await;
+    assert_eq!(assert_dependency_not_found(result, dependency), 0.0);
+    assert_eq!(validator.soft_locks.lock_count(), 0);
+    assert!(submitted.try_recv().is_err());
+}
+
 /// A second claim of an address while the first is in flight on this
 /// validator conflicts on the address's claim lock, a reference that is no
 /// object, so it is rejected as a pending claim of the address rather than as
