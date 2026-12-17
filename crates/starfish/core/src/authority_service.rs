@@ -4967,7 +4967,6 @@ mod tests {
             parameters: Parameters {
                 max_transactions_per_transaction_sync_fetch: 20,
                 max_transactions_per_commit_sync_fetch: 10,
-                enable_fast_commit_syncer: true,
                 dag_state_cached_rounds: 5,
                 ..context.parameters
             },
