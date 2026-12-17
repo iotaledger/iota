@@ -838,7 +838,52 @@ mod tests {
         header_synchronizer::HeaderSynchronizer,
         misbehavior_store::MisbehaviorStore,
         storage::{Store, mem_store::MemStore},
+        transactions_synchronizer::TransactionsSynchronizer,
     };
+
+    fn make_syncer(
+        context: Arc<Context>,
+        network_client: Arc<FakeNetworkClient>,
+        fast_sync_active: Option<Arc<AtomicBool>>,
+    ) -> RegularCommitSyncer<FakeNetworkClient> {
+        let block_verifier = Arc::new(NoopBlockVerifier {});
+        let core_thread_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
+        let store: Arc<dyn Store> = Arc::new(MemStore::new());
+        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
+        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
+        let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
+        let transactions_synchronizer = TransactionsSynchronizer::start(
+            network_client.clone(),
+            context.clone(),
+            core_thread_dispatcher.clone(),
+            dag_state.clone(),
+            block_verifier.clone(),
+        );
+        let header_synchronizer = HeaderSynchronizer::start(
+            network_client.clone(),
+            context.clone(),
+            core_thread_dispatcher.clone(),
+            commit_vote_monitor.clone(),
+            transactions_synchronizer,
+            block_verifier.clone(),
+            dag_state.clone(),
+            false,
+            None,
+            misbehavior_store.clone(),
+        );
+        RegularCommitSyncer::new(
+            context,
+            core_thread_dispatcher,
+            commit_vote_monitor,
+            Arc::new(CommitConsumerMonitor::new(0)),
+            network_client,
+            block_verifier,
+            dag_state,
+            header_synchronizer,
+            misbehavior_store,
+            fast_sync_active,
+        )
+    }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn commit_syncer_start_and_pause_scheduling() {
@@ -990,46 +1035,9 @@ mod tests {
                 ..context
             };
             let context = Arc::new(context);
-            let block_verifier = Arc::new(NoopBlockVerifier {});
-            let core_thread_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-            let network_client = Arc::new(FakeNetworkClient::default());
-            let store: Arc<dyn Store> = Arc::new(MemStore::new());
-            let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-            let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-            let commit_consumer_monitor = Arc::new(CommitConsumerMonitor::new(0));
-
-            let transactions_synchronizer =
-                crate::transactions_synchronizer::TransactionsSynchronizer::start(
-                    network_client.clone(),
-                    context.clone(),
-                    core_thread_dispatcher.clone(),
-                    dag_state.clone(),
-                    block_verifier.clone(),
-                );
-            let header_synchronizer = HeaderSynchronizer::start(
-                network_client.clone(),
+            let mut commit_syncer = make_syncer(
                 context.clone(),
-                core_thread_dispatcher.clone(),
-                commit_vote_monitor.clone(),
-                transactions_synchronizer,
-                block_verifier.clone(),
-                dag_state.clone(),
-                false,
-                None,
-                Arc::new(MisbehaviorStore::new(&context)),
-            );
-
-            let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
-            let mut commit_syncer = RegularCommitSyncer::new(
-                context.clone(),
-                core_thread_dispatcher,
-                commit_vote_monitor.clone(),
-                commit_consumer_monitor,
-                network_client,
-                block_verifier,
-                dag_state,
-                header_synchronizer,
-                misbehavior_store,
+                Arc::new(FakeNetworkClient::default()),
                 fast_sync_active,
             );
 
@@ -1039,7 +1047,10 @@ mod tests {
                     .set_commit_votes(vec![CommitRef::new(10, CommitDigest::MIN)])
                     .build();
                 let block = VerifiedBlockHeader::new_for_test(test_block);
-                commit_vote_monitor.observe_block(&block);
+                commit_syncer
+                    .inner
+                    .commit_vote_monitor
+                    .observe_block(&block);
             }
 
             commit_syncer.try_schedule_once();
@@ -1078,75 +1089,24 @@ mod tests {
         };
 
         use bytes::Bytes;
-        use parking_lot::RwLock;
         use starfish_config::AuthorityIndex;
 
+        use super::make_syncer;
         use crate::{
-            BlockRef, CommitConsumerMonitor, CommitIndex, Transaction,
+            BlockRef, CommitIndex, Transaction,
             block_header::{TestBlockHeader, TransactionsCommitment, VerifiedBlockHeader},
-            block_verifier::NoopBlockVerifier,
             commit::{CommitAPI as _, CommitDigest, CommitRange, TrustedCommit},
             commit_syncer::{
                 Inner,
                 regular::{RegularCommitSyncer, RegularSyncOutput},
                 tests::{FakeNetworkClient, assert_unprovable_faults},
             },
-            commit_vote_monitor::CommitVoteMonitor,
             context::Context,
-            core_thread::tests::MockCoreThreadDispatcher,
-            dag_state::DagState,
             encoder::create_encoder,
             error::{ConsensusError, ConsensusResult},
-            header_synchronizer::HeaderSynchronizer,
-            misbehavior_store::MisbehaviorStore,
             network::SerializedTransactionsV2,
-            storage::{Store, mem_store::MemStore},
             transaction_ref::TransactionRef,
-            transactions_synchronizer::TransactionsSynchronizer,
         };
-
-        fn make_syncer(
-            context: Arc<Context>,
-            network_client: Arc<FakeNetworkClient>,
-        ) -> RegularCommitSyncer<FakeNetworkClient> {
-            let block_verifier = Arc::new(NoopBlockVerifier {});
-            let core_thread_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-            let store: Arc<dyn Store> = Arc::new(MemStore::new());
-            let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-            let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-            let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
-            let transactions_synchronizer = TransactionsSynchronizer::start(
-                network_client.clone(),
-                context.clone(),
-                core_thread_dispatcher.clone(),
-                dag_state.clone(),
-                block_verifier.clone(),
-            );
-            let header_synchronizer = HeaderSynchronizer::start(
-                network_client.clone(),
-                context.clone(),
-                core_thread_dispatcher.clone(),
-                commit_vote_monitor.clone(),
-                transactions_synchronizer,
-                block_verifier.clone(),
-                dag_state.clone(),
-                false,
-                None,
-                misbehavior_store.clone(),
-            );
-            RegularCommitSyncer::new(
-                context,
-                core_thread_dispatcher,
-                commit_vote_monitor,
-                Arc::new(CommitConsumerMonitor::new(0)),
-                network_client,
-                block_verifier,
-                dag_state,
-                header_synchronizer,
-                misbehavior_store,
-                None,
-            )
-        }
 
         /// A complete regular-sync response set for commit range
         /// 1..=`num_commits`: chained commits, each committing its leader
@@ -1248,7 +1208,7 @@ mod tests {
                 transactions: Some(transactions),
                 ..Default::default()
             });
-            let inner = make_syncer(context, network_client).inner;
+            let inner = make_syncer(context, network_client, None).inner;
             let result = RegularCommitSyncer::fetch_once(
                 inner.clone(),
                 AuthorityIndex::new_for_test(1),
@@ -1440,7 +1400,7 @@ mod tests {
             // The peer does not store the header of the second commit.
             let (network_client, header_refs, transaction_refs) =
                 client_missing_a_header(&context, 3, 1, 1);
-            let mut syncer = make_syncer(context, network_client.clone());
+            let mut syncer = make_syncer(context, network_client.clone(), None);
 
             let output = RegularCommitSyncer::fetch_once(
                 syncer.inner.clone(),
@@ -1550,7 +1510,7 @@ mod tests {
             // The peer does not store the header of the third commit.
             let (network_client, header_refs, transaction_refs) =
                 client_missing_a_header(&context, 4, 1, 2);
-            let syncer = make_syncer(context, network_client.clone());
+            let syncer = make_syncer(context, network_client.clone(), None);
 
             let output = RegularCommitSyncer::fetch_once(
                 syncer.inner.clone(),
@@ -1579,7 +1539,7 @@ mod tests {
             // The peer does not store the second header of the second commit.
             let (network_client, header_refs, transaction_refs) =
                 client_missing_a_header(&context, 3, 2, 3);
-            let syncer = make_syncer(context, network_client);
+            let syncer = make_syncer(context, network_client, None);
 
             let output = RegularCommitSyncer::fetch_once(
                 syncer.inner.clone(),
