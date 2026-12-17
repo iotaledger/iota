@@ -67,6 +67,9 @@ impl From<IotaEventID> for EventID {
 }
 
 /// The fields of a Move event as JSON text.
+///
+/// A [`Value`] tree of a large event takes several times the memory of its text, so the text is
+/// kept and written into the response as is.
 #[derive(Clone, Debug, Serialize)]
 #[serde(transparent)]
 pub struct ParsedJson(Box<RawValue>);
