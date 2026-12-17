@@ -3508,69 +3508,27 @@ mod tests {
             all_verified_block_headers.push(verified_block_header);
         }
 
-        // 3) Stub fetches for knowledge-based peers (2 and 3)
-        let known_peers = [2, 3].map(AuthorityIndex::new_for_test);
-        let known_vbhs_by_peer: Vec<(AuthorityIndex, Vec<VerifiedBlockHeader>)> = known_peers
-            .iter()
-            .map(|&peer| {
-                let verified_block_headers = all_verified_block_headers
-                    .iter()
-                    .filter(|verified_block_header| {
-                        missing_block_headers
-                            .get(&verified_block_header.reference())
-                            .unwrap()
-                            .contains(&peer)
-                    })
-                    .take(context.parameters.max_headers_per_header_sync_fetch)
-                    .cloned()
-                    .collect::<Vec<_>>();
-                (peer, verified_block_headers)
-            })
-            .collect();
-
-        for (peer, verified_block_headers) in known_vbhs_by_peer {
-            if peer == AuthorityIndex::new_for_test(2) {
-                // Simulate timeout for peer 2, then fall back to peer 5
-                network_client
-                    .stub_fetch_headers_response(
-                        verified_block_headers.clone(),
-                        peer,
-                        Some(2 * FETCH_REQUEST_TIMEOUT),
-                    )
-                    .await;
-                network_client
-                    .stub_fetch_headers_response(
-                        verified_block_headers.clone(),
-                        AuthorityIndex::new_for_test(5),
-                        None,
-                    )
-                    .await;
-            } else {
-                network_client
-                    .stub_fetch_headers_response(verified_block_headers.clone(), peer, None)
-                    .await;
-            }
+        // 3) Stub fetches for knowledge-based peers 2 and 3, each asked for the headers it holds.
+        //    Peer 2 times out, so its headers fall back to peer 5.
+        // 4) Stub responses for fetches from additional random peers 1 and 4, each asked for one
+        //    chunk of all missing headers.
+        let max = context.parameters.max_headers_per_header_sync_fetch;
+        let known = known_number_block_headers;
+        for (peer, headers, latency) in [
+            (2, 0..known, Some(2 * FETCH_REQUEST_TIMEOUT)),
+            (5, 0..known, None),
+            (3, known..2 * known, None),
+            (1, 0..max, None),
+            (4, max..2 * max, None),
+        ] {
+            network_client
+                .stub_fetch_headers_response(
+                    all_verified_block_headers[headers].to_vec(),
+                    AuthorityIndex::new_for_test(peer),
+                    latency,
+                )
+                .await;
         }
-
-        // 4) Stub responses for fetches from additional random peers (1 and 4 in tests)
-        network_client
-            .stub_fetch_headers_response(
-                all_verified_block_headers[0..context.parameters.max_headers_per_header_sync_fetch]
-                    .to_vec(),
-                AuthorityIndex::new_for_test(1),
-                None,
-            )
-            .await;
-
-        network_client
-            .stub_fetch_headers_response(
-                all_verified_block_headers[context.parameters.max_headers_per_header_sync_fetch
-                    ..2 * context.parameters.max_headers_per_header_sync_fetch]
-                    .to_vec(),
-                AuthorityIndex::new_for_test(4),
-                None,
-            )
-            .await;
 
         // 5) Execute the fetch logic
         let results = HeaderSynchronizer::<
