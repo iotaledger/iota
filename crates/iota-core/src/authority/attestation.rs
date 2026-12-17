@@ -76,8 +76,8 @@ impl AuthorityState {
     /// is returned without running the body. Signatures made with keys are
     /// verified before the dry run, so for them it is called before the dry
     /// run. A Move account has authorized the transaction once its
-    /// authenticators pass in the dry run, so for it it is called between the
-    /// authenticators and the body, and not at all when they fail.
+    /// authenticators pass in the dry run, so for such an account it is called
+    /// between the authenticators and the body, and not at all when they fail.
     pub(crate) fn attest_transaction(
         &self,
         transaction: &VerifiedTransaction,
@@ -280,10 +280,6 @@ impl AuthorityState {
             match authenticated.authentication_result() {
                 // Refuse to attest a transaction when its Move authentication
                 // did not succeed, with the error admission reports for it.
-                // Any other failure (out-of-gas or a Move abort in the
-                // transaction body) is the issuer's responsibility and is
-                // still attested, sequenced and charged as a failed
-                // transaction under the normal flow.
                 Err(error) => units_despite_failed_authentication.get().ok_or_else(|| {
                     self.authentication_failure(
                         tx,
@@ -291,7 +287,11 @@ impl AuthorityState {
                         move_authentication_failure(error),
                     )
                 })?,
-                // The account has authorized the transaction.
+                // The account has authorized the transaction. Any other
+                // failure (out-of-gas or a Move abort in the transaction
+                // body) is the issuer's responsibility and is still attested,
+                // sequenced and charged as a failed transaction under the
+                // normal flow.
                 Ok(()) => {
                     lock_owned_objects(&owned_objects)?;
                     self.metrics.attestation_dry_runs_total.inc();
