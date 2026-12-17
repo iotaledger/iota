@@ -373,7 +373,7 @@
           "refId": "A"
         },
         {
-          "expr": "sum by (host) (rate(traffic_control_num_dry_run_blocked_requests{host=~\"$host\"}[$__rate_interval])) + sum by (host) (rate(traffic_control_num_dry_run_deny_rule_requests{host=~\"$host\"}[$__rate_interval])) + sum by (host) (rate(traffic_control_num_dry_run_default_deny_requests{host=~\"$host\"}[$__rate_interval]))",
+          "expr": "sum by (host) (label_replace(rate(traffic_control_num_dry_run_blocked_requests{host=~\"$host\"}[$__rate_interval]), \"counter\", \"blocked\", \"\", \"\") or label_replace(rate(traffic_control_num_dry_run_deny_rule_requests{host=~\"$host\"}[$__rate_interval]), \"counter\", \"deny_rule\", \"\", \"\") or label_replace(rate(traffic_control_num_dry_run_default_deny_requests{host=~\"$host\"}[$__rate_interval]), \"counter\", \"default_deny\", \"\", \"\"))",
           "legendFormat": "blocked (dry run) - {{host}}",
           "refId": "B"
         }
