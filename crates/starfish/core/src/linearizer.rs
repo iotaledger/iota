@@ -844,19 +844,40 @@ mod tests {
             .flatten()
             .collect::<Vec<_>>();
 
-        for (idx, leader) in leaders.iter().enumerate() {
+        let authorities = |count: u8| {
+            (0..count)
+                .map(AuthorityIndex::new_for_test)
+                .collect::<BTreeSet<_>>()
+        };
+        // Per commit: the number of headers, the number of committed transaction
+        // refs, and the authorities that acknowledged each of those refs.
+        let expected = [
+            // Only the leader.
+            (1, 0, authorities(0)),
+            (3, 0, authorities(0)),
+            // The leader, the 3 round-3 blocks (round 3 has no leader block) and
+            // the 2 round-2 blocks they reference that are not committed yet;
+            // the transactions of 3 round-1 and 3 round-2 blocks, acknowledged
+            // by all but D.
+            (6, 6, authorities(3)),
+            // The transactions of the 3 round-3 blocks, acknowledged by everyone.
+            (6, 3, authorities(4)),
+        ];
+        for (idx, (leader, (headers, transaction_refs, ack_authors))) in
+            leaders.iter().zip(expected).enumerate()
+        {
             let subdags =
                 linearizer.get_pending_sub_dags(with_standard_metastate(vec![leader.clone()]));
             assert_eq!(subdags.len(), 1);
             let subdag = &subdags[0];
 
             tracing::info!("{subdag:?}");
-            assert_eq!(subdag.leader, leaders[idx].reference());
+            assert_eq!(subdag.leader, leader.reference());
 
-            let block_refs = leaders[idx]
+            let block_refs = leader
                 .ancestors()
                 .iter()
-                .filter(|block_ref| block_ref.round == leaders[idx].round() - 1)
+                .filter(|block_ref| block_ref.round == leader.round() - 1)
                 .cloned()
                 .collect::<Vec<_>>();
             let blocks = dag_state
@@ -869,66 +890,23 @@ mod tests {
 
             assert_eq!(subdag.timestamp_ms, expected_ts);
 
-            if idx == 0 {
-                // First subdag includes the leader block only
-                assert_eq!(subdag.headers.len(), 1);
-                // First subdag does not commit any transactions
-                assert_eq!(subdag.committed_transaction_refs.len(), 0);
-            } else if idx == 1 {
-                assert_eq!(subdag.headers.len(), 3);
-                // The second subdag does not commit any transactions either yet
-                assert_eq!(subdag.committed_transaction_refs.len(), 0);
-            } else if idx == 2 {
-                // We commit:
-                // * 1 block on round 4, the leader block
-                // * 3 blocks on round 3, as no commit happened on round 3 since the leader was
-                //   missing
-                // * 2 blocks on round 2, again as no commit happened on round 3, we commit the "sub
-                //   dag" of leader of round 3, which will be another 2 blocks
-                assert_eq!(subdag.headers.len(), 6);
-
-                // We commit transactions from:
-                // * 3 blocks on round 1, as no commit happened on round 3 since the leader was
-                //   missing
-                // * 3 blocks on round 2, committed without delay
-                assert_eq!(subdag.committed_transaction_refs.len(), 6);
-                // Check that transactions are acknowledged by all authorities except authority
-                // 3.
-                let ack_authors = linearizer
-                    .get_transaction_ack_authors(subdag.committed_transaction_refs.clone());
-                for (block_ref, authors) in ack_authors {
-                    assert_eq!(
-                        authors,
-                        (0..3).map(AuthorityIndex::new_for_test).collect(),
-                        "{block_ref}"
-                    );
-                }
-            } else {
-                // we expect to see all blocks of round >= 1
-                assert_eq!(subdag.headers.len(), 6);
-                assert!(
-                    subdag.headers.iter().all(|block| block.round() >= 1),
-                    "Found blocks that are of round < 1."
-                );
-
-                // The following subdag commits all data from round 3 (leader block was missing,
-                // so only 3 block refs)
-                assert_eq!(subdag.committed_transaction_refs.len(), 3);
-
-                // Check that transactions are acknowledged by all authorities.
-                let ack_authors = linearizer
-                    .get_transaction_ack_authors(subdag.committed_transaction_refs.clone());
-                for (block_ref, authors) in ack_authors {
-                    tracing::info!("{block_ref:?}");
-                    assert_eq!(authors, (0..=3).map(AuthorityIndex::new_for_test).collect());
-                }
+            assert_eq!(subdag.headers.len(), headers);
+            assert!(
+                subdag.headers.iter().all(|block| block.round() >= 1),
+                "Found blocks that are of round < 1."
+            );
+            assert_eq!(subdag.committed_transaction_refs.len(), transaction_refs);
+            for (block_ref, authors) in
+                linearizer.get_transaction_ack_authors(subdag.committed_transaction_refs.clone())
+            {
+                assert_eq!(authors, ack_authors, "{block_ref}");
             }
             for block_ref in subdag.base.committed_header_refs.iter() {
-                assert!(block_ref.round <= leaders[idx].round());
+                assert!(block_ref.round <= leader.round());
             }
 
             for committed_transactions_ref in subdag.committed_transaction_refs.iter() {
-                assert!(committed_transactions_ref.round < leaders[idx].round());
+                assert!(committed_transactions_ref.round < leader.round());
             }
             assert_eq!(subdag.commit_ref.index, idx as CommitIndex + 1);
         }
