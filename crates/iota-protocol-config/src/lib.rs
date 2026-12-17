@@ -2865,9 +2865,9 @@ impl ProtocolConfig {
                 "attestation_freshness_window_commits requires enable_validator_attestation"
             );
         }
-        // Only a gas owner that the engine asks about can be charged for the
-        // re-run, and without `refuted_attestation_charges_nobody` it does not
-        // ask about one that authorized the transaction.
+        // Only a gas owner whose payment the judge's answer decides can be
+        // charged for the re-run, and without `refuted_attestation_charges_nobody`
+        // the answer does not decide for one that authorized the transaction.
         if ret.charge_gas_owner_for_judge_rerun() {
             assert!(
                 ret.enable_validator_attestation(),

@@ -203,7 +203,7 @@ impl executor::Executor for Executor {
         // Authentication
         authenticators: MoveAuthenticatorsForExecution,
         authenticator_and_transaction_input_objects: CheckedInputObjects,
-        gas_owner_pays: Option<&GasOwnerPays<'_>>,
+        gas_owner_pays: Option<GasOwnerPays>,
         // Transaction
         transaction_kind: TransactionKind,
         transaction_signer: Address,
@@ -322,7 +322,7 @@ impl executor::AuthenticatedTransaction for AuthenticatedTransaction<'_> {
     fn execute_to_effects(
         self: Box<Self>,
         certificate_deny_set: &HashSet<TransactionDigest>,
-        gas_owner_pays: Option<&GasOwnerPays<'_>>,
+        gas_owner_pays: Option<GasOwnerPays>,
         trace_builder_opt: &mut Option<MoveTraceBuilder>,
     ) -> AuthenticateThenExecuteOutput<()> {
         AuthenticatedTransaction::execute_to_effects::<execution_mode::Normal>(
