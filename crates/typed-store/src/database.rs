@@ -210,6 +210,10 @@ pub struct Database {
 struct CloseTimer {
     db_name: String,
     start: Option<Instant>,
+    /// Background compactions running when the close started.
+    running_compactions: u64,
+    /// Background flushes running when the close started.
+    running_flushes: u64,
 }
 
 impl Drop for CloseTimer {
@@ -226,9 +230,11 @@ impl Drop for CloseTimer {
         if elapsed_ms > 100 {
             let thread = std::thread::current();
             info!(
-                "Closed RocksDB {} in {elapsed_ms} ms on thread {}",
+                "Closed RocksDB {} in {elapsed_ms} ms on thread {}, with {} compactions and {} flushes running at the start",
                 self.db_name,
-                thread.name().unwrap_or("unnamed")
+                thread.name().unwrap_or("unnamed"),
+                self.running_compactions,
+                self.running_flushes,
             );
         }
     }
@@ -240,8 +246,19 @@ pub struct DatabaseClose(Weak<()>);
 impl Drop for Database {
     fn drop(&mut self) {
         DBMetrics::get().decrement_num_active_dbs(&self.metric_conf.db_name);
-        if matches!(self.storage, Storage::Rocks(_)) {
+        if let Storage::Rocks(rocks) = &self.storage {
             self.close_timer.start = Some(Instant::now());
+            let running = |property: &rocksdb::properties::PropName| {
+                rocks
+                    .underlying
+                    .property_int_value(property)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0)
+            };
+            self.close_timer.running_compactions =
+                running(rocksdb::properties::NUM_RUNNING_COMPACTIONS);
+            self.close_timer.running_flushes = running(rocksdb::properties::NUM_RUNNING_FLUSHES);
         }
     }
 }
@@ -260,6 +277,8 @@ impl Database {
             close_timer: CloseTimer {
                 db_name: metric_conf.db_name.clone(),
                 start: None,
+                running_compactions: 0,
+                running_flushes: 0,
             },
             metric_conf,
             closed: Arc::new(()),
