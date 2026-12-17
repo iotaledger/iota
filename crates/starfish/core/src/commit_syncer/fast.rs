@@ -1406,7 +1406,7 @@ mod tests {
             )
         }
 
-        fn fast_sync_context() -> Arc<Context> {
+        pub(crate) fn fast_sync_context() -> Arc<Context> {
             Arc::new(Context::new_for_test(4).0)
         }
 
@@ -2091,7 +2091,7 @@ mod tests {
 
         use starfish_config::AuthorityIndex;
 
-        use super::fetch_once::{make_inner, two_commit_response};
+        use super::fetch_once::{fast_sync_context, make_inner, two_commit_response};
         use crate::{
             commit_syncer::{fast::FastCommitSyncer, fetch_loop, tests::FakeNetworkClient},
             context::Context,
@@ -2105,13 +2105,9 @@ mod tests {
         /// with the fetch timeout as rounds escalate.
         const FAILURE_PENALTY_MS: f64 = 2_000.0;
 
-        fn fast_sync_context(committee_size: usize) -> Arc<Context> {
-            Arc::new(Context::new_for_test(committee_size).0)
-        }
-
         #[tokio::test]
         async fn records_success_for_the_serving_peer() {
-            let context = fast_sync_context(4);
+            let context = fast_sync_context();
             let (commits, vote_headers, transactions) = two_commit_response(&context);
             let network_client = Arc::new(FakeNetworkClient {
                 commits_and_transactions: Some((commits, vote_headers, transactions)),
@@ -2140,7 +2136,7 @@ mod tests {
         /// is not held at an inflated latency.
         #[tokio::test(start_paused = true)]
         async fn records_fixed_penalty_for_the_failing_peer() {
-            let context = fast_sync_context(2);
+            let context = Arc::new(Context::new_for_test(2).0);
             let peer = AuthorityIndex::new_for_test(1);
             // No preset response, so the only peer always fails and the loop
             // retries forever.
@@ -2166,7 +2162,7 @@ mod tests {
         /// short prefix does not rank as if the whole range had been served.
         #[tokio::test(start_paused = true)]
         async fn records_success_scaled_by_the_delivered_shortfall() {
-            let context = fast_sync_context(4);
+            let context = fast_sync_context();
             let (commits, vote_headers, transactions) = two_commit_response(&context);
             let network_client = Arc::new(FakeNetworkClient {
                 commits_and_transactions: Some((commits, vote_headers, transactions)),
@@ -2193,7 +2189,7 @@ mod tests {
         /// that failed outright.
         #[tokio::test(start_paused = true)]
         async fn success_records_no_worse_than_the_failure_penalty() {
-            let context = fast_sync_context(4);
+            let context = fast_sync_context();
             let (commits, vote_headers, transactions) = two_commit_response(&context);
             let network_client = Arc::new(FakeNetworkClient {
                 commits_and_transactions: Some((commits, vote_headers, transactions)),
@@ -2220,7 +2216,7 @@ mod tests {
         /// which the plain committee order would never produce.
         #[tokio::test(start_paused = true)]
         async fn ranking_on_leads_with_the_best_ranked_peer() {
-            let mut context = fast_sync_context(4);
+            let mut context = fast_sync_context();
             Arc::get_mut(&mut context)
                 .unwrap()
                 .parameters
@@ -2265,7 +2261,7 @@ mod tests {
         /// compiled out.
         #[tokio::test(start_paused = true)]
         async fn ranking_off_preserves_committee_order() {
-            let mut context = fast_sync_context(4);
+            let mut context = fast_sync_context();
             let parameters = &mut Arc::get_mut(&mut context).unwrap().parameters;
             parameters.enable_peer_responsiveness_ranking = false;
             // Isolate the ordering under test from the commit-vote grouping.
