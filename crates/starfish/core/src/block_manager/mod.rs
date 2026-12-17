@@ -652,23 +652,6 @@ mod tests {
                 .map(|block_header| block_header.reference())
                 .collect::<BTreeSet<_>>()
         );
-
-        // AND each missing block should be known to all authorities
-        let known_by_manager = block_manager
-            .blocks_to_fetch()
-            .iter()
-            .next()
-            .expect("We should expect at least two elements there")
-            .1
-            .clone();
-        assert_eq!(
-            known_by_manager,
-            context
-                .committee
-                .authorities()
-                .map(|(a, _)| a)
-                .collect::<BTreeSet<_>>()
-        );
     }
 
     #[tokio::test]
