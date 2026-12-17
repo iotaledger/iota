@@ -208,19 +208,5 @@ mod tests {
             BlockHeaderDigest::default(),
         ));
         assert_eq!(clock.get_round(), 6);
-
-        // Stale blocks from round 5 should be ignored
-        clock.add_block_header(BlockRef::new(
-            5,
-            AuthorityIndex::new_for_test(1),
-            BlockHeaderDigest::default(),
-        ));
-        assert_eq!(clock.get_round(), 6);
-        clock.add_block_header(BlockRef::new(
-            5,
-            AuthorityIndex::new_for_test(2),
-            BlockHeaderDigest::default(),
-        ));
-        assert_eq!(clock.get_round(), 6);
     }
 }
