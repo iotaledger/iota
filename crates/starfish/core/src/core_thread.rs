@@ -595,7 +595,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::{
         CommitConsumer, VerifiedBlockHeader,
-        block_header::{BlockHeaderAPI, TestBlockHeader, VerifiedBlock, genesis_blocks},
+        block_header::{BlockHeaderAPI, VerifiedBlock},
         block_manager::BlockManager,
         commit_observer::CommitObserver,
         commit_vote_monitor::CommitVoteMonitor,
@@ -604,6 +604,7 @@ pub(crate) mod tests {
         dag_state::DagState,
         leader_schedule::LeaderSchedule,
         storage::{Store, WriteBatch, mem_store::MemStore},
+        test_dag_builder::DagBuilder,
         transaction::{TransactionClient, TransactionConsumer},
         transaction_ref::TransactionRef,
     };
@@ -908,28 +909,13 @@ pub(crate) mod tests {
 
         // Build blocks at rounds 1 and 2 for ALL authorities, including own_index.
         // Own_index having a block at round 2 is the precondition of the bug.
-        let mut last_round_blocks = genesis_blocks(&context);
-        let mut all_blocks = last_round_blocks.clone();
-        for round in 1..=2 {
-            let mut this_round_blocks = Vec::new();
-            for (index, _authority) in context.committee.authorities() {
-                let block = TestBlockHeader::new(round, index.value() as u8)
-                    .set_ancestors(last_round_blocks.iter().map(|b| b.reference()).collect())
-                    .build();
-                this_round_blocks.push(VerifiedBlock::new_for_test(block));
-            }
-            all_blocks.extend(this_round_blocks.clone());
-            last_round_blocks = this_round_blocks;
-        }
-        let (block_headers, block_transactions) = all_blocks
-            .into_iter()
-            .map(|b| (b.verified_block_header, b.verified_transactions))
-            .unzip();
+        let mut dag_builder = DagBuilder::new(context.clone());
+        dag_builder.layers(1..=2).build();
         store
             .write(
                 WriteBatch::default()
-                    .block_headers(block_headers)
-                    .transactions(block_transactions),
+                    .block_headers(dag_builder.block_headers(1..=2))
+                    .transactions(dag_builder.transactions(1..=2)),
             )
             .expect("Storage error");
 
