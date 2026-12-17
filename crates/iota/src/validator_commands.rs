@@ -674,9 +674,7 @@ pub fn write_transaction_response(
 
 impl Debug for IotaValidatorCommandResponse {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        // Events hold their JSON as text, which the pretty printer writes as is.
-        let string =
-            serde_json::to_value(self).and_then(|value| serde_json::to_string_pretty(&value));
+        let string = serde_json::to_string_pretty(self);
         let s = match string {
             Ok(s) => s,
             Err(err) => format!("{err}").red().to_string(),
