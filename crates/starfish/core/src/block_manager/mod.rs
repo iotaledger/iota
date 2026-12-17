@@ -674,8 +674,8 @@ mod tests {
             .equivocate(3) // Use 3 equivocations blocks per authority
             .build();
 
-        // Take the blocks from round 4 up to 2 (included). Only the first block of each
-        // round should return missing ancestors when try to accept
+        // Take the blocks from round 4 down to 2, one at a time. Each is
+        // suspended and returns all its ancestors as missing.
         for (_, block_header) in dag_builder
             .block_headers
             .into_iter()
