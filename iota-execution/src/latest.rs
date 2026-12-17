@@ -6,11 +6,12 @@ use std::{cell::RefCell, collections::HashSet, path::PathBuf, rc::Rc, sync::Arc}
 
 use iota_adapter_latest::{
     adapter::{new_move_vm, run_metered_move_bytecode_verifier},
-    execution_engine::{
-        authenticate_then_execute_transaction_to_effects, authenticate_transaction,
-        execute_genesis_state_update, execute_transaction_to_effects,
-    },
+    execution_engine::{execute_genesis_state_update, execute_transaction_to_effects},
     execution_mode,
+    move_authentication::{
+        AuthenticatedTransaction, authenticate_then_execute_transaction_to_effects,
+        authenticate_transaction, authenticate_transaction_v2,
+    },
     type_layout_resolver::TypeLayoutResolver,
 };
 use iota_move_natives_latest::all_natives;
@@ -236,6 +237,53 @@ impl executor::Executor for Executor {
         )
     }
 
+    fn authenticate_transaction_v2<'a>(
+        &'a self,
+        store: &'a dyn BackingStore,
+        // Configuration
+        protocol_config: &'a ProtocolConfig,
+        metrics: Arc<LimitsMetrics>,
+        enable_expensive_checks: bool,
+        // Chain
+        chain_identifier: ChainIdentifier,
+        // Epoch
+        epoch_id: &EpochId,
+        epoch_timestamp_ms: u64,
+        // Gas related
+        gas_data: GasPayment,
+        gas_status: IotaGasStatus,
+        // Authentication
+        authenticators: MoveAuthenticatorsForExecution,
+        authenticator_and_transaction_input_objects: CheckedInputObjects,
+        // Transaction
+        transaction_kind: TransactionKind,
+        transaction_signer: Address,
+        transaction_digest: TransactionDigest,
+        auth_context_data: AuthContextData,
+        // Tracing
+        trace_builder_opt: &mut Option<MoveTraceBuilder>,
+    ) -> Box<dyn executor::AuthenticatedTransaction + 'a> {
+        Box::new(authenticate_transaction_v2(
+            store,
+            protocol_config,
+            metrics,
+            enable_expensive_checks,
+            chain_identifier,
+            epoch_id,
+            epoch_timestamp_ms,
+            gas_data,
+            gas_status,
+            authenticators,
+            authenticator_and_transaction_input_objects,
+            transaction_kind,
+            transaction_signer,
+            transaction_digest,
+            auth_context_data,
+            trace_builder_opt,
+            &self.0,
+        ))
+    }
+
     fn authenticate_transaction(
         &self,
         store: &dyn BackingStore,
@@ -310,6 +358,26 @@ impl executor::Executor for Executor {
         store: Box<dyn TypeLayoutStore + 'store>,
     ) -> Box<dyn LayoutResolver + 'r> {
         Box::new(TypeLayoutResolver::new(&self.0, store))
+    }
+}
+
+impl executor::AuthenticatedTransaction for AuthenticatedTransaction<'_> {
+    fn authentication_result(&self) -> Result<(), &ExecutionError> {
+        AuthenticatedTransaction::authentication_result(self)
+    }
+
+    fn execute_to_effects(
+        self: Box<Self>,
+        certificate_deny_set: &HashSet<TransactionDigest>,
+        gas_owner_pays: Option<&GasOwnerPays<'_>>,
+        trace_builder_opt: &mut Option<MoveTraceBuilder>,
+    ) -> AuthenticateThenExecuteOutput<()> {
+        AuthenticatedTransaction::execute_to_effects::<execution_mode::Normal>(
+            *self,
+            certificate_deny_set,
+            gas_owner_pays,
+            trace_builder_opt,
+        )
     }
 }
 

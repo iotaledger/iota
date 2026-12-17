@@ -29,6 +29,25 @@ use iota_types::{
 };
 use move_trace_format::format::MoveTraceBuilder;
 
+/// A transaction whose Move authenticators have run, through
+/// [`Executor::authenticate_transaction_v2`], and whose body has not.
+pub trait AuthenticatedTransaction {
+    /// The result of the authenticators: the error of the first that failed,
+    /// of the failure to resolve them, or of the transaction's cancellation.
+    fn authentication_result(&self) -> Result<(), &ExecutionError>;
+
+    /// Runs the transaction body as
+    /// [`Executor::authenticate_then_execute_transaction_to_effects`] does
+    /// after the authenticators, with the same meaning for
+    /// `certificate_deny_set` and `gas_owner_pays`, and produces the effects.
+    fn execute_to_effects(
+        self: Box<Self>,
+        certificate_deny_set: &HashSet<TransactionDigest>,
+        gas_owner_pays: Option<&GasOwnerPays<'_>>,
+        trace_builder_opt: &mut Option<MoveTraceBuilder>,
+    ) -> AuthenticateThenExecuteOutput<()>;
+}
+
 /// Abstracts over access to the VM across versions of the execution layer.
 pub trait Executor {
     fn execute_transaction_to_effects(
@@ -135,6 +154,39 @@ pub trait Executor {
         // Tracing
         trace_builder_opt: &mut Option<MoveTraceBuilder>,
     ) -> AuthenticateThenExecuteOutput<()>;
+
+    /// Runs the Move authenticators as
+    /// [`Self::authenticate_then_execute_transaction_to_effects`] does before
+    /// the transaction body, and returns the transaction ready for its body.
+    fn authenticate_transaction_v2<'a>(
+        &'a self,
+        store: &'a dyn BackingStore,
+        // Configuration
+        protocol_config: &'a ProtocolConfig,
+        metrics: Arc<LimitsMetrics>,
+        enable_expensive_checks: bool,
+        // Chain
+        chain_identifier: ChainIdentifier,
+        // Epoch
+        epoch_id: &EpochId,
+        epoch_timestamp_ms: u64,
+        // Gas related
+        gas_data: GasPayment,
+        gas_status: IotaGasStatus,
+        // Authentication
+        // Fails the transaction before any authenticator runs when resolution
+        // failed.
+        authenticators: MoveAuthenticatorsForExecution,
+        authenticator_and_transaction_input_objects: CheckedInputObjects,
+        // Transaction
+        transaction_kind: TransactionKind,
+        transaction_signer: Address,
+        transaction_digest: TransactionDigest,
+        // BCS-serialized `Transaction` bytes for the auth context.
+        auth_context_data: AuthContextData,
+        // Tracing
+        trace_builder_opt: &mut Option<MoveTraceBuilder>,
+    ) -> Box<dyn AuthenticatedTransaction + 'a>;
 
     fn authenticate_transaction(
         &self,
