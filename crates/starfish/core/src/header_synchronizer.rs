@@ -3115,68 +3115,23 @@ mod tests {
         let context = &fixture.context;
         let network_client = &fixture.network_client;
         let our_index = AuthorityIndex::new_for_test(0);
-        // Create some test block headers
-        let mut expected_block_headers = (8..=10)
-            .map(|round| VerifiedBlockHeader::new_for_test(TestBlockHeader::new(round, 0).build()))
-            .collect::<Vec<_>>();
-
-        // Now set different latest block headers for the peers
-        // For peer 1 we give the block header of round 10 (highest)
-        let block_header_1 = expected_block_headers.pop().unwrap();
-        network_client
-            .stub_fetch_latest_block_headers_response(
-                vec![block_header_1.clone()],
-                AuthorityIndex::new_for_test(1),
-                vec![our_index],
-                Some(Duration::from_secs(10)),
-            )
-            .await;
-        network_client
-            .stub_fetch_latest_block_headers_response(
-                vec![block_header_1],
-                AuthorityIndex::new_for_test(1),
-                vec![our_index],
-                None,
-            )
-            .await;
-
-        // For peer 2 we give the block header of round 9
-        let block_header_2 = expected_block_headers.pop().unwrap();
-        network_client
-            .stub_fetch_latest_block_headers_response(
-                vec![block_header_2.clone()],
-                AuthorityIndex::new_for_test(2),
-                vec![our_index],
-                Some(Duration::from_secs(10)),
-            )
-            .await;
-        network_client
-            .stub_fetch_latest_block_headers_response(
-                vec![block_header_2],
-                AuthorityIndex::new_for_test(2),
-                vec![our_index],
-                None,
-            )
-            .await;
-
-        // For peer 3 we give a block header with the lowest round
-        let block_header_3 = expected_block_headers.pop().unwrap();
-        network_client
-            .stub_fetch_latest_block_headers_response(
-                vec![block_header_3.clone()],
-                AuthorityIndex::new_for_test(3),
-                vec![our_index],
-                Some(Duration::from_secs(10)),
-            )
-            .await;
-        network_client
-            .stub_fetch_latest_block_headers_response(
-                vec![block_header_3],
-                AuthorityIndex::new_for_test(3),
-                vec![our_index],
-                None,
-            )
-            .await;
+        // Peer 1 gives our block header of round 10 (highest), peers 2 and 3 lower
+        // ones. Each peer's first answer misses the timeout and the retry answers
+        // at once.
+        for (peer, round) in [(1, 10), (2, 9), (3, 8)] {
+            let block_header =
+                VerifiedBlockHeader::new_for_test(TestBlockHeader::new(round, 0).build());
+            for latency in [Some(Duration::from_secs(10)), None] {
+                network_client
+                    .stub_fetch_latest_block_headers_response(
+                        vec![block_header.clone()],
+                        AuthorityIndex::new_for_test(peer),
+                        vec![our_index],
+                        latency,
+                    )
+                    .await;
+            }
+        }
 
         // WHEN start the synchronizer and wait for a couple of seconds
         let handle = fixture.start(true);
