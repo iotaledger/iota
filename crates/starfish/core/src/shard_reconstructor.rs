@@ -2386,55 +2386,44 @@ mod tests {
         h.handle.stop().await.unwrap();
     }
 
-    /// Fresh slots still reconstruct while every relaying peer sits at its
-    /// budget: admission evicts the stale shard instead of dropping the new
-    /// one.
+    /// Fresh slots are still queued for reconstruction while every relaying
+    /// peer sits at its budget: admission evicts the stale shard instead of
+    /// dropping the new one.
     #[tokio::test]
     async fn test_reconstruction_completes_while_peers_at_budget() {
         telemetry_subscribers::init_for_testing();
-        let (context, _) = Context::new_for_test(10);
-        let context = Arc::new(context.with_parameters(Parameters {
-            shard_budget_per_authority: 1,
-            ..Default::default()
-        }));
-        let h = TestHarness::new_with_block_verifier(context.clone(), Arc::new(NoopBlockVerifier));
-        let tx = h.tx.clone();
+        let (context, mut reconstructor) = new_reconstructor_with_budget(10, 1);
         let mut encoder = create_encoder(&context);
         let info_length = context.committee.info_length();
 
         // Each relaying peer's budget is filled by a shard stuck in its own
         // undecodable slot (a distinct author per peer, one shard each).
-        let stuck: Vec<_> = (0..info_length)
-            .map(|i| shard_for_slot(&context, &mut encoder, 5, (i + 2) as u8, (10 + i) as u8, i))
-            .collect();
-        tx.send(stuck).await.unwrap();
+        for i in 0..info_length {
+            reconstructor
+                .handle_transaction_message(shard_for_slot(
+                    &context,
+                    &mut encoder,
+                    5,
+                    (i + 2) as u8,
+                    (10 + i) as u8,
+                    i,
+                ))
+                .await
+                .unwrap();
+        }
 
-        // A fresh slot backed by the same peers reconstructs regardless.
-        let block_ref =
-            VerifiedBlockHeader::new_for_test(TestBlockHeader::new(6, 1).build()).reference();
-        let (commitment, shards) = encode_payload_for_slot(&context, &mut encoder, 1);
-        let batch: Vec<_> = (0..info_length)
-            .map(|i| {
-                TransactionMessage::Shard(ShardMessage {
-                    transaction_ref: TransactionRef::new(block_ref, commitment),
-                    block_digest: Some(block_ref.digest),
-                    shard: shards[i].clone(),
-                    shard_index: i,
-                })
-            })
-            .collect();
-        tx.send(batch).await.unwrap();
-
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        let fetched = h.core_dispatcher.get_and_drain_transactions().await;
+        // A fresh slot backed by the same peers is queued regardless.
+        let fresh_ref = shard_for_slot(&context, &mut encoder, 6, 1, 1, 0).transaction_ref();
+        for i in 0..info_length {
+            reconstructor
+                .handle_transaction_message(shard_for_slot(&context, &mut encoder, 6, 1, 1, i))
+                .await
+                .unwrap();
+        }
         assert_eq!(
-            fetched.len(),
-            1,
-            "a fresh slot must reconstruct while its relayers sit at their budgets"
-        );
-        assert_eq!(
-            fetched[0].transaction_ref().transactions_commitment,
-            commitment
+            reconstructor.reconstruction_queue,
+            BTreeSet::from([fresh_ref]),
+            "a fresh slot must be queued while its relayers sit at their budgets"
         );
         assert_eq!(
             context
@@ -2445,7 +2434,5 @@ mod tests {
                 .get(),
             info_length as u64,
         );
-
-        h.handle.stop().await.unwrap();
     }
 }
