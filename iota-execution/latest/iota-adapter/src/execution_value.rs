@@ -2,10 +2,10 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use iota_sdk_move_types::iota_framework::{object::ID, transfer::Receiving};
+use iota_sdk_move_types::iota_framework::{coin::Coin, object::ID, transfer::Receiving};
 use iota_sdk_types::{Address, CommandArgumentError, ObjectId, Owner, Version};
 use iota_types::{
-    coin::Coin,
+    coin::CoinExt,
     error::{ExecutionError, ExecutionErrorKind},
     storage::{BackingPackageStore, ChildObjectResolver, StorageView},
 };
@@ -126,7 +126,7 @@ pub enum SizeBound {
 
 #[derive(Debug, Clone)]
 pub enum ObjectContents {
-    Coin(Coin),
+    Coin(Coin<()>),
     Raw(Vec<u8>),
 }
 
@@ -242,7 +242,7 @@ impl ObjectValue {
     /// # Safety
     /// We must have the Type is the coin type, but we are unable to check it at
     /// this spot
-    pub unsafe fn coin(type_: Type, coin: Coin) -> Self {
+    pub unsafe fn coin(type_: Type, coin: Coin<()>) -> Self {
         Self {
             type_,
             has_public_transfer: true,

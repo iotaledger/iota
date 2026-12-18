@@ -15,7 +15,7 @@ use iota_json_rpc_types::{
 };
 use iota_protocol_config::ProtocolConfig;
 use iota_sdk_move_types::{
-    iota_framework::{object::UID, timelock::TimeLock},
+    iota_framework::{balance::Balance, iota::IOTA, object::UID, timelock::TimeLock},
     move_stdlib::string,
 };
 use iota_sdk_types::{
@@ -781,9 +781,9 @@ async fn create_cluster_with_timelocked_iota(
         MoveStruct::new_from_execution(
             StructTag::new_timelocked_gas_balance(),
             OBJECT_START_VERSION,
-            bcs::to_bytes(&TimeLock::<iota_types::balance::Balance>::new(
+            bcs::to_bytes(&TimeLock::<Balance<IOTA>>::new(
                 UID::new(ObjectId::random()),
-                iota_types::balance::Balance::new(principal),
+                Balance::new(principal),
                 expiration_timestamp_ms,
                 label.map(|s| string::String::new(s.into_bytes())),
             ))
