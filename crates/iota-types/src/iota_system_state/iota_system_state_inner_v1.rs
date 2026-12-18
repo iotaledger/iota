@@ -11,14 +11,17 @@ use iota_sdk_move_types::{
         bag::Bag, balance::Balance, iota::IOTA, object::ID, system_admin_cap::IotaSystemAdminCap,
         table::Table, table_vec::TableVec, vec_map::VecMap, vec_set::VecSet,
     },
-    iota_system::{iota_system_state_inner::SystemParametersV1, validator_wrapper::Validator},
+    iota_system::{
+        iota_system_state_inner::SystemParametersV1, staking_pool::StakingPoolV1,
+        validator_wrapper::Validator,
+    },
 };
-use iota_sdk_types::{Address, ObjectId};
+use iota_sdk_types::Address;
 use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AdvanceEpochParams, IotaSystemStateTrait, PoolTokenExchangeRate, get_validators_from_table_vec,
+    AdvanceEpochParams, IotaSystemStateTrait, get_validators_from_table_vec,
     iota_system_state_summary::{
         IotaSystemStateSummary, IotaSystemStateSummaryV1, IotaValidatorSummary,
     },
@@ -393,7 +396,7 @@ impl ValidatorV1 {
             voting_power,
             operation_cap_id: operation_cap_id.bytes,
             gas_price,
-            staking_pool_id,
+            staking_pool_id: *staking_pool_id.object_id(),
             staking_pool_activation_epoch,
             staking_pool_deactivation_epoch,
             staking_pool_iota_balance,
@@ -411,22 +414,6 @@ impl ValidatorV1 {
             next_epoch_commission_rate,
         }
     }
-}
-
-/// Rust version of the Move iota_system::staking_pool::StakingPoolV1 type
-#[derive(Debug, Serialize, Deserialize, Clone, Eq, PartialEq)]
-pub struct StakingPoolV1 {
-    pub id: ObjectId,
-    pub activation_epoch: Option<u64>,
-    pub deactivation_epoch: Option<u64>,
-    pub iota_balance: u64,
-    pub rewards_pool: Balance<IOTA>,
-    pub pool_token_balance: u64,
-    pub exchange_rates: Table<u64, PoolTokenExchangeRate>,
-    pub pending_stake: u64,
-    pub pending_total_iota_withdraw: u64,
-    pub pending_pool_token_withdraw: u64,
-    pub extra_fields: Bag,
 }
 
 /// Rust version of the Move iota_system::validator_set::ValidatorSetV1 type

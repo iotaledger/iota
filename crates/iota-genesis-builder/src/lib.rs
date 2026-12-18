@@ -374,7 +374,10 @@ impl Builder {
             // should be None.
             assert!(
                 address_to_pool_id
-                    .insert(metadata.iota_address, onchain_validator.staking_pool.id)
+                    .insert(
+                        metadata.iota_address,
+                        *onchain_validator.staking_pool.id.object_id()
+                    )
                     .is_none()
             );
             assert_eq!(validator.info.iota_address(), metadata.iota_address);
