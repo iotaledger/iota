@@ -964,7 +964,7 @@ pub(crate) mod tests {
         block_header::{BlockHeaderDigest, TestBlockHeader},
         block_verifier::NoopBlockVerifier,
         commit::{CommitV1, CommitV2},
-        network::{BlockBundleStream, FetchedCommitsAndTransactions},
+        network::{BlockBundleStream, FetchedCommitsAndTransactions, SerializedTransactionsV2},
         transaction_ref::TransactionRef,
     };
 
@@ -1143,6 +1143,34 @@ pub(crate) mod tests {
         );
     }
 
+    /// The ref of one block payload and the response entry carrying it.
+    pub(crate) fn payload_entry(
+        context: &Arc<Context>,
+        encoder: &mut Box<dyn ShardEncoder + Send + Sync>,
+        round: u32,
+        author: u8,
+        transactions: &[Transaction],
+    ) -> (TransactionRef, Bytes) {
+        let serialized = Transaction::serialize(transactions).unwrap();
+        let transaction_ref = TransactionRef {
+            round,
+            author: AuthorityIndex::new_for_test(author),
+            transactions_commitment: TransactionsCommitment::compute_transactions_commitment(
+                &serialized,
+                context,
+                encoder,
+            )
+            .unwrap(),
+        };
+        let entry = bcs::to_bytes(&SerializedTransactionsV2 {
+            transaction_ref,
+            serialized_transactions: serialized,
+        })
+        .unwrap()
+        .into();
+        (transaction_ref, entry)
+    }
+
     /// Builds a single-commit byte stream from `commit` and runs it through
     /// `verify_commits`. The version check fires before the index check, so
     /// the default commit index of 0 is fine here. Also returns the unprovable
@@ -1230,11 +1258,11 @@ pub(crate) mod tests {
     }
 
     /// Serializes a commit at `index` whose leader is in the committee.
-    fn serialized_commit(index: CommitIndex, previous_digest: CommitDigest) -> Bytes {
+    fn serialized_commit(index: CommitIndex) -> Bytes {
         let leader = BlockRef::new(1, AuthorityIndex::new_for_test(0), BlockHeaderDigest::MIN);
         Commit::new(
             index,
-            previous_digest,
+            CommitDigest::MIN,
             0,
             leader,
             vec![leader],
@@ -1266,12 +1294,9 @@ pub(crate) mod tests {
         let peer = AuthorityIndex::new_for_test(1);
         let serialized_commits = match expected_error {
             "MalformedCommit" => vec![Bytes::from_static(b"garbage")],
-            "UnexpectedStartCommit" => vec![serialized_commit(2, CommitDigest::MIN)],
-            "UnexpectedCommitSequence" => vec![
-                serialized_commit(1, CommitDigest::MIN),
-                serialized_commit(2, CommitDigest::MIN),
-            ],
-            "NotEnoughCommitVotes" => vec![serialized_commit(1, CommitDigest::MIN)],
+            "UnexpectedStartCommit" => vec![serialized_commit(2)],
+            "UnexpectedCommitSequence" => vec![serialized_commit(1), serialized_commit(2)],
+            "NotEnoughCommitVotes" => vec![serialized_commit(1)],
             _ => vec![],
         };
 

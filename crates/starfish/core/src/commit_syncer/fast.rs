@@ -1193,13 +1193,13 @@ mod tests {
             commit_syncer::{
                 CommitSyncType, Inner,
                 fast::{FastCommitSyncer, FastSyncOutput},
-                tests::{FakeNetworkClient, assert_unprovable_faults},
+                tests::{FakeNetworkClient, assert_unprovable_faults, payload_entry},
             },
             commit_vote_monitor::CommitVoteMonitor,
             context::Context,
             core_thread::{CoreThreadDispatcher, tests::MockCoreThreadDispatcher},
             dag_state::DagState,
-            encoder::{ShardEncoder, create_encoder},
+            encoder::create_encoder,
             error::{ConsensusError, ConsensusResult},
             header_synchronizer::HeaderSynchronizer,
             misbehavior_store::MisbehaviorStore,
@@ -1277,10 +1277,7 @@ mod tests {
         ) -> (Vec<Bytes>, Vec<Bytes>, Vec<Bytes>) {
             commit_response(
                 context,
-                vec![
-                    vec![vec![Transaction::new(vec![1u8; 16])]],
-                    vec![vec![Transaction::new(vec![2u8; 16])]],
-                ],
+                vec![vec![block_payload(1)], vec![block_payload(2)]],
             )
         }
 
@@ -1328,34 +1325,6 @@ mod tests {
                 .collect();
             let entries = sent.into_iter().map(|p| entries[p].clone()).collect();
             chained_response(listings, entries)
-        }
-
-        /// The ref of one block payload and the response entry carrying it.
-        fn payload_entry(
-            context: &Arc<Context>,
-            encoder: &mut Box<dyn ShardEncoder + Send + Sync>,
-            round: u32,
-            author: u8,
-            transactions: &[Transaction],
-        ) -> (TransactionRef, Bytes) {
-            let serialized = Transaction::serialize(transactions).unwrap();
-            let transaction_ref = TransactionRef {
-                round,
-                author: AuthorityIndex::new_for_test(author),
-                transactions_commitment: TransactionsCommitment::compute_transactions_commitment(
-                    &serialized,
-                    context,
-                    encoder,
-                )
-                .unwrap(),
-            };
-            let entry = bcs::to_bytes(&SerializedTransactionsV2 {
-                transaction_ref,
-                serialized_transactions: serialized,
-            })
-            .unwrap()
-            .into();
-            (transaction_ref, entry)
         }
 
         /// A response of one chained commit per element of `listings`, each
@@ -1409,7 +1378,7 @@ mod tests {
             )
         }
 
-        fn fast_sync_context() -> Arc<Context> {
+        pub(crate) fn fast_sync_context() -> Arc<Context> {
             Arc::new(Context::new_for_test(4).0)
         }
 
@@ -1614,28 +1583,19 @@ mod tests {
         #[tokio::test]
         async fn fills_empty_payload_omitted_by_peer() {
             let context = fast_sync_context();
-            let (commits, vote_headers, mut response_transactions) = commit_response(
-                &context,
-                vec![vec![vec![Transaction::new(vec![1u8; 16])]], vec![vec![]]],
-            );
+            let (commits, vote_headers, mut response_transactions) =
+                commit_response(&context, vec![vec![block_payload(1)], vec![vec![]]]);
             response_transactions.remove(1);
 
             let network_client = Arc::new(FakeNetworkClient {
                 commits_and_transactions: Some((commits, vote_headers, response_transactions)),
                 ..Default::default()
             });
-            let inner = make_inner(context.clone(), network_client);
 
-            let output = FastCommitSyncer::fetch_once(
-                inner,
-                AuthorityIndex::new_for_test(1),
-                (1..=2).into(),
-                Duration::from_millis(100),
-            )
-            .await
-            .unwrap();
+            let output = fetch_range(context, network_client, (1..=2).into())
+                .await
+                .unwrap();
 
-            assert_eq!(output.commits.len(), 2);
             assert_eq!(output.committed_subdags.len(), 2);
             assert!(output.committed_subdags[0].transactions[0].has_transactions());
             assert_eq!(output.committed_subdags[1].transactions.len(), 1);
@@ -2103,7 +2063,7 @@ mod tests {
 
         use starfish_config::AuthorityIndex;
 
-        use super::fetch_once::{make_inner, two_commit_response};
+        use super::fetch_once::{fast_sync_context, make_inner, two_commit_response};
         use crate::{
             commit_syncer::{fast::FastCommitSyncer, fetch_loop, tests::FakeNetworkClient},
             context::Context,
@@ -2117,13 +2077,9 @@ mod tests {
         /// with the fetch timeout as rounds escalate.
         const FAILURE_PENALTY_MS: f64 = 2_000.0;
 
-        fn fast_sync_context(committee_size: usize) -> Arc<Context> {
-            Arc::new(Context::new_for_test(committee_size).0)
-        }
-
         #[tokio::test]
         async fn records_success_for_the_serving_peer() {
-            let context = fast_sync_context(4);
+            let context = fast_sync_context();
             let (commits, vote_headers, transactions) = two_commit_response(&context);
             let network_client = Arc::new(FakeNetworkClient {
                 commits_and_transactions: Some((commits, vote_headers, transactions)),
@@ -2152,7 +2108,7 @@ mod tests {
         /// is not held at an inflated latency.
         #[tokio::test(start_paused = true)]
         async fn records_fixed_penalty_for_the_failing_peer() {
-            let context = fast_sync_context(2);
+            let context = Arc::new(Context::new_for_test(2).0);
             let peer = AuthorityIndex::new_for_test(1);
             // No preset response, so the only peer always fails and the loop
             // retries forever.
@@ -2178,7 +2134,7 @@ mod tests {
         /// short prefix does not rank as if the whole range had been served.
         #[tokio::test(start_paused = true)]
         async fn records_success_scaled_by_the_delivered_shortfall() {
-            let context = fast_sync_context(4);
+            let context = fast_sync_context();
             let (commits, vote_headers, transactions) = two_commit_response(&context);
             let network_client = Arc::new(FakeNetworkClient {
                 commits_and_transactions: Some((commits, vote_headers, transactions)),
@@ -2205,7 +2161,7 @@ mod tests {
         /// that failed outright.
         #[tokio::test(start_paused = true)]
         async fn success_records_no_worse_than_the_failure_penalty() {
-            let context = fast_sync_context(4);
+            let context = fast_sync_context();
             let (commits, vote_headers, transactions) = two_commit_response(&context);
             let network_client = Arc::new(FakeNetworkClient {
                 commits_and_transactions: Some((commits, vote_headers, transactions)),
@@ -2232,7 +2188,7 @@ mod tests {
         /// which the plain committee order would never produce.
         #[tokio::test(start_paused = true)]
         async fn ranking_on_leads_with_the_best_ranked_peer() {
-            let mut context = fast_sync_context(4);
+            let mut context = fast_sync_context();
             Arc::get_mut(&mut context)
                 .unwrap()
                 .parameters
@@ -2277,7 +2233,7 @@ mod tests {
         /// compiled out.
         #[tokio::test(start_paused = true)]
         async fn ranking_off_preserves_committee_order() {
-            let mut context = fast_sync_context(4);
+            let mut context = fast_sync_context();
             let parameters = &mut Arc::get_mut(&mut context).unwrap().parameters;
             parameters.enable_peer_responsiveness_ranking = false;
             // Isolate the ordering under test from the commit-vote grouping.
@@ -2423,8 +2379,8 @@ mod tests {
             .into()
         }
 
-        #[tokio::test]
-        async fn consumes_committed_refs_for_wellformed_entries() {
+        #[test]
+        fn consumes_committed_refs_for_wellformed_entries() {
             let (tx_a, tx_b) = (plain_ref(1), plain_ref(2));
             let mut committed: BTreeSet<TransactionRef> = [tx_a, tx_b].into_iter().collect();
 
@@ -2482,8 +2438,8 @@ mod tests {
 
         /// Every entry of the first commit must come before any other entry;
         /// the other commits' entries may come in any order.
-        #[tokio::test]
-        async fn errors_on_another_commit_entry_before_the_first_commit_is_complete() {
+        #[test]
+        fn errors_on_another_commit_entry_before_the_first_commit_is_complete() {
             let (tx_a, tx_b, tx_c, tx_d) = (plain_ref(1), plain_ref(2), plain_ref(3), plain_ref(4));
             let peer = AuthorityIndex::new_for_test(1);
             let process = |entries: Vec<TransactionRef>| {
@@ -2641,6 +2597,23 @@ mod tests {
         let validator_a_index: usize = 0;
         let validator_b_index: usize = 1;
 
+        let base_parameters = Parameters {
+            dag_state_cached_rounds: 5,
+            commit_sync_parallel_fetches: 2,
+            commit_sync_batch_size: 10,
+            commit_sync_gap_threshold: COMMIT_GAP_THRESHOLD,
+            fast_commit_sync_batch_size: FAST_COMMIT_SYNC_BATCH_SIZE,
+            enable_fast_commit_syncer: true,
+            // The assertion below depends on B asking A first, so keep the
+            // peer order plain. Ordering peers by their commit votes is
+            // covered separately and is orthogonal to serving voting
+            // headers.
+            enable_commit_sync_peer_selection_by_commit_votes: false,
+            sync_last_known_own_block_timeout: Duration::from_millis(2_000),
+            enable_peer_responsiveness_ranking: false,
+            ..Default::default()
+        };
+
         // Start all authorities
         for (index, _) in committee.authorities() {
             let parameters = Parameters {
@@ -2649,23 +2622,10 @@ mod tests {
                 // lagging peers during catch-up; stabilizes the A/B convergence
                 // asserted below.
                 dag_state_cached_rounds: COMMIT_GAP_THRESHOLD / 2,
-                commit_sync_parallel_fetches: 2,
-                commit_sync_batch_size: 10,
-                commit_sync_gap_threshold: COMMIT_GAP_THRESHOLD,
-                fast_commit_sync_batch_size: FAST_COMMIT_SYNC_BATCH_SIZE,
-                enable_fast_commit_syncer: true,
-                // The assertion below depends on B asking A first, so keep the
-                // peer order plain. Ordering peers by their commit votes is
-                // covered separately and is orthogonal to serving voting
-                // headers.
-                enable_commit_sync_peer_selection_by_commit_votes: false,
-                sync_last_known_own_block_timeout: Duration::from_millis(2_000),
-                enable_peer_responsiveness_ranking: false,
-                ..Default::default()
+                ..base_parameters.clone()
             };
             let (authority, receiver, monitor) = make_authority_with_params(
                 index,
-                &temp_dirs[index.value()],
                 committee.clone(),
                 keypairs.clone(),
                 boot_counters[index],
@@ -2731,21 +2691,12 @@ mod tests {
         // Phase 6: Restart validator A - it will fast sync and store voting blocks
         let parameters = Parameters {
             db_path: temp_dirs[validator_a_index].path().to_path_buf(),
-            dag_state_cached_rounds: 5,
             // One batch at a time, so A is still fast syncing when B asks it.
             commit_sync_parallel_fetches: 1,
-            commit_sync_batch_size: 10,
-            commit_sync_gap_threshold: COMMIT_GAP_THRESHOLD,
-            fast_commit_sync_batch_size: FAST_COMMIT_SYNC_BATCH_SIZE,
-            sync_last_known_own_block_timeout: Duration::from_millis(2_000),
-            enable_fast_commit_syncer: true,
-            enable_commit_sync_peer_selection_by_commit_votes: false,
-            enable_peer_responsiveness_ranking: false,
-            ..Default::default()
+            ..base_parameters.clone()
         };
         let (authority, receiver, monitor) = make_authority_with_params(
             committee.to_authority_index(validator_a_index).unwrap(),
-            &temp_dirs[validator_a_index],
             committee.clone(),
             keypairs.clone(),
             boot_counters[validator_a_index],
@@ -2792,20 +2743,10 @@ mod tests {
         // B should be able to get voting block headers from A's voting storage
         let parameters = Parameters {
             db_path: temp_dirs[validator_b_index].path().to_path_buf(),
-            dag_state_cached_rounds: 5,
-            commit_sync_parallel_fetches: 2,
-            commit_sync_batch_size: 10,
-            commit_sync_gap_threshold: COMMIT_GAP_THRESHOLD,
-            fast_commit_sync_batch_size: FAST_COMMIT_SYNC_BATCH_SIZE,
-            sync_last_known_own_block_timeout: Duration::from_millis(2_000),
-            enable_fast_commit_syncer: true,
-            enable_commit_sync_peer_selection_by_commit_votes: false,
-            enable_peer_responsiveness_ranking: false,
-            ..Default::default()
+            ..base_parameters
         };
         let (authority, receiver, monitor) = make_authority_with_params(
             committee.to_authority_index(validator_b_index).unwrap(),
-            &temp_dirs[validator_b_index],
             committee.clone(),
             keypairs.clone(),
             boot_counters[validator_b_index],
@@ -2944,9 +2885,7 @@ mod tests {
 
         // Work phases need to be long enough to create pending subdags during Phase 3.
         // During Phase 3, the validator keeps creating commits (headers arrive via
-        // cordial dissemination), so there's no commit gap for syncers to act
-        // on. Phase 5 creates a commit gap larger than the threshold for fast
-        // sync to trigger on restart.
+        // cordial dissemination), so there's no commit gap for syncers to act on.
         let stable_work_duration = Duration::from_secs(10);
 
         let (committee, keypairs) = local_committee_and_keys(0, vec![1; NUM_AUTHORITIES]);
@@ -2984,7 +2923,6 @@ mod tests {
             };
             let (authority, receiver, monitor) = make_authority_with_params(
                 index,
-                &temp_dirs[index.value()],
                 committee.clone(),
                 keypairs.clone(),
                 boot_counters[index],
@@ -3116,42 +3054,23 @@ mod tests {
         // Record where the validator is now (with pending subdags)
         let last_processed_with_pending =
             consumer_monitors[test_validator_index].highest_handled_commit();
+        let last_commit_index = dag_state.read().last_commit_index();
 
         // Phase 4: Stop test validator (preserves pending subdags to disk)
         authorities.remove(test_validator_index).stop().await;
 
-        // Phase 5: Let other validators continue while the test validator is stopped
-        // (creates fast sync gap > threshold)
-        let start_time = Instant::now();
-        while start_time.elapsed() < stable_work_duration * 2 {
-            for (index, receiver) in output_receivers.iter_mut().enumerate() {
-                if index == test_validator_index {
-                    continue; // Skip stopped validator
-                }
-                while let Ok(committed_subdag) = receiver.try_recv() {
-                    let commit_index = committed_subdag.commit_ref.index;
-                    if commit_index > committed_index[index] {
-                        committed_index[index] = commit_index;
-                        consumer_monitors[index].set_highest_handled_commit(commit_index);
-                    }
-                }
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-
-        let max_other = consumer_monitors
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != test_validator_index)
-            .map(|(_, m)| m.highest_handled_commit())
-            .max()
-            .unwrap_or(0);
-
-        let gap = max_other.saturating_sub(last_processed_with_pending);
-        assert!(
-            gap > COMMIT_GAP_THRESHOLD,
-            "Gap {gap} should be greater than threshold {COMMIT_GAP_THRESHOLD}"
-        );
+        // Phase 5: Let the other validators continue while the test validator is stopped,
+        // until one is twice the fast sync threshold past its last commit. Its last handled
+        // commit trails that by the pending subdags, so counting from it would end at once.
+        run_until_commit_index(
+            &mut output_receivers,
+            &mut committed_index,
+            &consumer_monitors,
+            &[test_validator_index],
+            last_commit_index + 2 * COMMIT_GAP_THRESHOLD,
+            Duration::from_secs(60),
+        )
+        .await;
 
         // Phase 6: Restart test validator with full connectivity and fast commit
         // syncer enabled.
@@ -3169,7 +3088,6 @@ mod tests {
         };
         let (authority, receiver, monitor) = make_authority_with_params(
             committee.to_authority_index(test_validator_index).unwrap(),
-            &temp_dirs[test_validator_index],
             committee.clone(),
             keypairs.clone(),
             boot_counters[test_validator_index],

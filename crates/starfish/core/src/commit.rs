@@ -1091,7 +1091,7 @@ mod tests {
     use starfish_config::AuthorityIndex;
 
     use crate::{
-        BlockHeaderAPI, BlockTimestampMs, CommitDigest, VerifiedBlockHeader,
+        BlockHeaderAPI, BlockTimestampMs, CommitDigest,
         block_header::{BlockRef, TestBlockHeader, VerifiedBlock},
         commit::{
             Commit, CommitRange, CommitV3, TrustedCommit, WAVE_LENGTH,
@@ -1100,6 +1100,7 @@ mod tests {
         context::Context,
         encoder::create_encoder,
         storage::{Store, WriteBatch, mem_store::MemStore},
+        test_dag_builder::DagBuilder,
         transaction_ref::{TransactionRef, convert_block_refs_to_transaction_refs},
     };
 
@@ -1247,92 +1248,48 @@ mod tests {
     #[tokio::test]
     async fn test_new_pending_subdag_from_commit() {
         let context = Arc::new(Context::new_for_test(4).0);
-        let store = Arc::new(MemStore::new());
-        // Populate fully connected test blocks for round 0 ~ 3, authorities 0 ~ 3.
-        let first_wave_rounds: u32 = WAVE_LENGTH;
-        let num_authorities: u8 = 4;
-
-        let mut blocks = Vec::new();
-        let (first_round_references, first_round_headers): (Vec<_>, Vec<_>) = context
-            .committee
-            .authorities()
-            .map(|index| {
-                let author_idx = index.0.value() as u8;
-                let block = TestBlockHeader::new(0, author_idx).build();
-                VerifiedBlockHeader::new_for_test(block)
-            })
-            .map(|block| (block.reference(), block))
-            .unzip();
+        let store = MemStore::new();
+        let mut dag_builder = DagBuilder::new(context);
+        dag_builder.layers(1..=WAVE_LENGTH).build();
+        let leader = dag_builder.leader_block(WAVE_LENGTH).unwrap();
+        let mut headers = dag_builder.block_headers(1..=WAVE_LENGTH - 1);
+        headers.push(leader.clone());
         store
-            .write(WriteBatch::default().block_headers(first_round_headers))
+            .write(WriteBatch::default().block_headers(headers.clone()))
             .unwrap();
-        blocks.append(&mut first_round_references.clone());
 
-        let mut ancestors = first_round_references.clone();
-        let mut leader = None;
-        for round in 1..=first_wave_rounds {
-            let mut new_ancestors = vec![];
-            for author in 0..num_authorities {
-                let base_ts = round as BlockTimestampMs * 1000;
-                let block = VerifiedBlockHeader::new_for_test(
-                    TestBlockHeader::new(round, author)
-                        .set_timestamp_ms(base_ts + (author as u32 + round) as u64)
-                        .set_ancestors(ancestors.clone())
-                        .set_acknowledgments(ancestors.clone())
-                        .build(),
-                );
-                store
-                    .write(WriteBatch::default().block_headers(vec![block.clone()]))
-                    .unwrap();
-                new_ancestors.push(block.reference());
-                blocks.push(block.reference());
-
-                // only write one block for the final round, which is the leader
-                // of the committed subdag.
-                if round == first_wave_rounds {
-                    leader = Some(block);
-                    break;
-                }
-            }
-            ancestors = new_ancestors;
-        }
-
-        let leader_block = leader.unwrap();
-        let leader_ref = leader_block.reference();
-        let commit_index = 1;
-
-        // Convert BlockRefs to TransactionRefs.
-        let committed_transactions =
-            convert_block_refs_to_transaction_refs(store.as_ref(), &first_round_references);
-
+        let header_refs: Vec<_> = headers.iter().map(|h| h.reference()).collect();
+        let committed_transactions: Vec<_> = dag_builder
+            .block_headers(1..=1)
+            .iter()
+            .map(|h| h.transaction_ref())
+            .collect();
         let commit = TrustedCommit::new_for_test(
-            commit_index,
+            1,
             CommitDigest::MIN,
-            leader_block.timestamp_ms(),
-            leader_ref,
-            blocks.clone(),
+            leader.timestamp_ms(),
+            leader.reference(),
+            header_refs.clone(),
             committed_transactions.clone(),
         );
+        let scores = vec![(AuthorityIndex::new_for_test(0), 1)];
 
         let pending_subdag =
-            load_pending_subdag_from_store(store.as_ref(), commit.clone(), vec![]).unwrap();
-        assert_eq!(pending_subdag.leader, leader_ref);
-        assert_eq!(pending_subdag.timestamp_ms, leader_block.timestamp_ms());
-        assert_eq!(
-            pending_subdag.headers.len(),
-            (num_authorities as u32 * WAVE_LENGTH) as usize + 1
-        );
+            load_pending_subdag_from_store(&store, commit.clone(), scores.clone()).unwrap();
+        assert_eq!(pending_subdag.leader, leader.reference());
+        assert_eq!(pending_subdag.headers, headers);
+        assert_eq!(pending_subdag.committed_header_refs, header_refs);
+        assert_eq!(pending_subdag.timestamp_ms, leader.timestamp_ms());
         assert_eq!(pending_subdag.commit_ref, commit.reference());
         assert_eq!(
             pending_subdag.committed_transaction_refs,
             committed_transactions
         );
-        assert_eq!(pending_subdag.reputation_scores_desc, vec![]);
+        assert_eq!(pending_subdag.reputation_scores_desc, scores);
     }
 
-    #[tokio::test]
-    async fn test_commit_range() {
-        telemetry_subscribers::init_for_testing();
+    #[test]
+    fn test_commit_range() {
         let range1 = CommitRange::new(1..=5);
         let range2 = CommitRange::new(2..=6);
         let range3 = CommitRange::new(5..=10);

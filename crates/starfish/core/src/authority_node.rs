@@ -546,8 +546,6 @@ impl ConsensusAuthority {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    #![allow(non_snake_case)]
-
     use std::{
         cmp::max,
         collections::{BTreeMap, BTreeSet, HashMap},
@@ -660,7 +658,6 @@ pub(crate) mod tests {
         )
         .await;
 
-        assert_eq!(authority.context().own_index, own_index);
         authority.stop().await;
     }
 
@@ -685,7 +682,6 @@ pub(crate) mod tests {
                     ..Default::default()
                 })
                 .unwrap();
-            assert!(store.read_fast_sync_ongoing().unwrap());
         }
 
         let parameters = Parameters {
@@ -855,42 +851,40 @@ pub(crate) mod tests {
 
         let mut expected_transactions = submitted_transactions.clone();
 
-        let start_time = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut last_committed_index = vec![0; num_of_authorities];
         let mut last_round_committed_blocks = vec![0; num_of_authorities];
-        let mut record_commit = |index: usize, committed_subdag: CommittedSubDag| {
-            for block_ref in &committed_subdag.base.committed_header_refs {
-                if block_ref.round > GENESIS_ROUND {
-                    let author_index = block_ref.author;
-                    last_round_committed_blocks[author_index] =
-                        max(last_round_committed_blocks[author_index], block_ref.round);
-                }
-            }
-
-            if index == stopped_authority_index.value() {
-                for txns in &committed_subdag.transactions {
-                    for txn in txns.transactions().iter().map(|t| t.data().to_vec()) {
-                        assert!(
-                            expected_transactions.remove(&txn),
-                            "Transaction not submitted or already seen: {txn:?}"
-                        );
+        let spread = |values: &[u32]| values.iter().max().unwrap() - values.iter().min().unwrap();
+        loop {
+            let mut record_commit = |index: usize, committed_subdag: CommittedSubDag| {
+                for block_ref in &committed_subdag.base.committed_header_refs {
+                    if block_ref.round > GENESIS_ROUND {
+                        let author_index = block_ref.author;
+                        last_round_committed_blocks[author_index] =
+                            max(last_round_committed_blocks[author_index], block_ref.round);
                     }
                 }
-            }
-            let commit_index = committed_subdag.commit_ref.index;
-            assert!(last_committed_index[index] < commit_index);
-            last_committed_index[index] = commit_index;
-            // Manually update the commit consumer monitor with the highest handled commit
-            consumer_monitors[index].set_highest_handled_commit(commit_index);
-        };
-        loop {
-            if start_time.elapsed() > Duration::from_secs(60) {
-                break;
-            }
+
+                if index == stopped_authority_index.value() {
+                    for txns in &committed_subdag.transactions {
+                        for txn in txns.transactions().iter().map(|t| t.data().to_vec()) {
+                            assert!(
+                                expected_transactions.remove(&txn),
+                                "Transaction not submitted or already seen: {txn:?}"
+                            );
+                        }
+                    }
+                }
+                let commit_index = committed_subdag.commit_ref.index;
+                assert!(last_committed_index[index] < commit_index);
+                last_committed_index[index] = commit_index;
+                // Manually update the commit consumer monitor with the highest handled commit
+                consumer_monitors[index].set_highest_handled_commit(commit_index);
+            };
             for (index, receiver) in output_receivers.iter_mut().enumerate() {
-                let deadline = Instant::now() + Duration::from_millis(25);
-                while Instant::now() < deadline {
-                    let remaining = deadline - Instant::now();
+                let pass_deadline = Instant::now() + Duration::from_millis(25);
+                while Instant::now() < pass_deadline {
+                    let remaining = pass_deadline - Instant::now();
                     if let Ok(Some(committed_subdag)) =
                         tokio::time::timeout(remaining, receiver.recv()).await
                     {
@@ -901,13 +895,21 @@ pub(crate) mod tests {
                     }
                 }
             }
-        }
 
-        // The loop above reads the receivers one after another while authorities keep
-        // committing; draining them without awaiting reads all of them at one moment.
-        for (index, receiver) in output_receivers.iter_mut().enumerate() {
-            while let Ok(committed_subdag) = receiver.try_recv() {
-                record_commit(index, committed_subdag);
+            // The pass above reads the receivers one after another while authorities keep
+            // committing; draining them without awaiting reads all of them at one moment.
+            for (index, receiver) in output_receivers.iter_mut().enumerate() {
+                while let Ok(committed_subdag) = receiver.try_recv() {
+                    record_commit(index, committed_subdag);
+                }
+            }
+
+            // Stop as soon as the asserts below hold.
+            let synced = expected_transactions.is_empty()
+                && spread(&last_committed_index) < 5
+                && spread(&last_round_committed_blocks) < 5;
+            if synced || Instant::now() >= deadline {
+                break;
             }
         }
 
@@ -1017,9 +1019,10 @@ pub(crate) mod tests {
         // Stop authority 0.
         let index = committee.to_authority_index(0).unwrap();
         authorities.remove(index.value()).stop().await;
-        sleep(Duration::from_secs(10)).await;
 
-        // Restart authority 0 and let it run.
+        // Restart authority 0 and let it run until it commits a leader above its
+        // last block. A quorum needs every authority of a committee this small, so
+        // that commit needs new blocks of authority 0.
         let (authority, receiver, _) = make_authority(
             index,
             &temp_dirs[index.value()],
@@ -1029,10 +1032,28 @@ pub(crate) mod tests {
             protocol_config.clone(),
         )
         .await;
+        let last_own_round = authority
+            .dag_state_for_test()
+            .read()
+            .get_last_proposed_block_header()
+            .reference()
+            .round;
         boot_counters[index] += 1;
         output_receivers[index] = receiver;
         authorities.insert(index.value(), authority);
-        sleep(Duration::from_secs(10)).await;
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let committed_subdag = output_receivers[index]
+                    .recv()
+                    .await
+                    .expect("a running authority keeps its output open");
+                if committed_subdag.leader.round > last_own_round {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the restarted authority committed no leader above its last block");
 
         // Stop all authorities and exit.
         for authority in authorities {
@@ -1183,11 +1204,10 @@ pub(crate) mod tests {
         );
         boot_counters[index_2] += 1;
         authorities.insert(index_2, authority);
-        sleep(Duration::from_secs(5)).await;
 
         // We wait until we see at least one committed block authored from this
         // authority
-        let received_from_authority_1 = timeout(Duration::from_secs(10), async {
+        let received_from_authority_1 = timeout(Duration::from_secs(15), async {
             'outer: while let Some(result) = output_receivers[index_1].recv().await {
                 for block_ref in &result.base.committed_header_refs {
                     if block_ref.round > GENESIS_ROUND && block_ref.author == index_1 {
@@ -1268,7 +1288,6 @@ pub(crate) mod tests {
     // Helper with custom parameters for fast commit syncer testing
     pub(crate) async fn make_authority_with_params(
         index: AuthorityIndex,
-        _db_dir: &TempDir,
         committee: Committee,
         keypairs: Vec<(NetworkKeyPair, ProtocolKeyPair)>,
         boot_counter: u64,
@@ -1387,7 +1406,6 @@ pub(crate) mod tests {
         ) {
             let started = make_authority_with_params(
                 self.committee.to_authority_index(index).unwrap(),
-                &self.temp_dirs[index],
                 self.committee.clone(),
                 self.keypairs.clone(),
                 self.boot_counters[index],

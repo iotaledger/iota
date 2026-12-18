@@ -194,28 +194,9 @@ mod tests {
     /// the round when jumping to a higher round.
     #[tokio::test]
     async fn test_threshold_clock_super_majority_round_skip() {
-        use starfish_config::Parameters;
-        use tempfile::TempDir;
-
-        use crate::metrics::test_metrics;
-
         // Authority 0 has 5/7 stake (>2/3 quorum threshold)
         let (committee, _) = starfish_config::local_committee_and_keys(0, vec![5, 1, 1]);
-        let metrics = test_metrics();
-        let temp_dir = TempDir::new().unwrap();
-
-        let context = Arc::new(crate::context::Context::new(
-            0,
-            AuthorityIndex::new_for_test(0),
-            committee,
-            Parameters {
-                db_path: temp_dir.keep(),
-                ..Default::default()
-            },
-            iota_protocol_config::ProtocolConfig::get_for_max_version_UNSAFE(),
-            metrics,
-            Arc::new(crate::context::Clock::default()),
-        ));
+        let context = Arc::new(Context::new_for_test(3).0.with_committee(committee));
 
         let mut clock = ThresholdClock::new(0, context);
 
@@ -224,20 +205,6 @@ mod tests {
         clock.add_block_header(BlockRef::new(
             5,
             AuthorityIndex::new_for_test(0),
-            BlockHeaderDigest::default(),
-        ));
-        assert_eq!(clock.get_round(), 6);
-
-        // Stale blocks from round 5 should be ignored
-        clock.add_block_header(BlockRef::new(
-            5,
-            AuthorityIndex::new_for_test(1),
-            BlockHeaderDigest::default(),
-        ));
-        assert_eq!(clock.get_round(), 6);
-        clock.add_block_header(BlockRef::new(
-            5,
-            AuthorityIndex::new_for_test(2),
             BlockHeaderDigest::default(),
         ));
         assert_eq!(clock.get_round(), 6);

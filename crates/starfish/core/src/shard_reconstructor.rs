@@ -1400,93 +1400,40 @@ mod tests {
         let tx = h.tx.clone();
 
         let mut encoder = create_encoder(context);
-        let info_len = context.committee.info_length();
-        let parity_len = context.committee.parity_length();
 
         // Authority that never sends bundles
         let blocked_authority: u8 = 1;
 
-        // === Create initial round 0 ===
-        let mut headers_prev = Vec::new();
-        let mut shards_prev = Vec::new();
-        for auth in 0..committee_size as u8 {
-            let txs = Transaction::random_transactions(3, 32);
-            let serialized = Transaction::serialize(&txs).unwrap();
-            let commitment = TransactionsCommitment::compute_transactions_commitment(
-                &serialized,
-                context,
-                &mut encoder,
-            )
-            .unwrap();
-
-            let header = VerifiedBlockHeader::new_for_test(
-                TestBlockHeader::new(0, auth)
-                    .set_commitment(commitment)
-                    .build(),
-            );
-
-            let shards = encoder
-                .encode_serialized_data(&serialized, info_len, parity_len)
-                .unwrap();
-
-            headers_prev.push(header);
-            shards_prev.push(shards);
-        }
-
-        // === Simulate rounds 1..=10 ===
+        // === Simulate rounds 1..=10; round 1 bundles carry no shards ===
+        let (mut headers_prev, mut shards_prev) = (Vec::new(), Vec::new());
         for round in 1..=10 {
-            let mut headers_cur = Vec::new();
-            let mut shards_cur = Vec::new();
-
             // Generate data for all authorities in current round
-            for auth in 0..committee_size as u8 {
-                let txs = Transaction::random_transactions(3, 32);
-                let serialized = Transaction::serialize(&txs).unwrap();
-                let commitment = TransactionsCommitment::compute_transactions_commitment(
-                    &serialized,
-                    context,
-                    &mut encoder,
-                )
-                .unwrap();
-
-                let header = VerifiedBlockHeader::new_for_test(
-                    TestBlockHeader::new(round, auth)
-                        .set_commitment(commitment)
-                        .build(),
-                );
-
-                let shards = encoder
-                    .encode_serialized_data(&serialized, info_len, parity_len)
-                    .unwrap();
-
-                headers_cur.push(header);
-                shards_cur.push(shards);
-            }
+            let (headers_cur, shards_cur): (Vec<_>, Vec<_>) = (0..committee_size as u8)
+                .map(|auth| {
+                    let (commitment, shards) =
+                        encode_payload_for_slot(context, &mut encoder, (round * 4) as u8 + auth);
+                    let header = VerifiedBlockHeader::new_for_test(
+                        TestBlockHeader::new(round, auth)
+                            .set_commitment(commitment)
+                            .build(),
+                    );
+                    (header, shards)
+                })
+                .unzip();
 
             // Send bundles from all but the missing authority
-            for auth in 0..committee_size as u8 {
-                if auth == blocked_authority {
-                    continue;
-                }
-
-                let mut msgs = prepare_bundle_messages(
+            for auth in (0..committee_size as u8).filter(|auth| *auth != blocked_authority) {
+                let msgs = prepare_bundle_messages(
                     auth,
                     headers_cur[auth as usize].clone(),
                     &headers_prev,
                     &shards_prev,
                 );
-
-                if round == 1 {
-                    // Exclude shards from round 0 for the first round to simulate
-                    msgs.retain(|msg| !matches!(msg, TransactionMessage::Shard(_)));
-                }
-
                 tx.send(msgs).await.unwrap();
             }
 
             // Advance: current round becomes next round's "previous"
-            headers_prev = headers_cur;
-            shards_prev = shards_cur;
+            (headers_prev, shards_prev) = (headers_cur, shards_cur);
         }
 
         // WHEN: let the reconstructor work
@@ -1842,114 +1789,64 @@ mod tests {
     /// A peer gets one shard per (author, round) slot across all accumulators:
     /// its shard for a second commitment in the slot is dropped and charged as
     /// a bundle-part fault, whether that would create a new accumulator or
-    /// join one another peer created. The first commitment still reconstructs
-    /// from `info_length` distinct peers.
+    /// join one another peer created. The first commitment is still queued for
+    /// reconstruction from `info_length` distinct peers.
     #[tokio::test]
     async fn test_shard_admission_one_shard_per_peer_per_slot() {
         telemetry_subscribers::init_for_testing();
-
-        let h = TestHarness::new(10);
-        let context = h.context.clone();
-        let tx = h.tx.clone();
+        let (context, mut reconstructor) = new_reconstructor_with_budget(10, 100);
         let mut encoder = create_encoder(&context);
         let info_length = context.committee.info_length();
-
-        let block_ref =
-            VerifiedBlockHeader::new_for_test(TestBlockHeader::new(5, 1).build()).reference();
-        let (first_commitment, first_shards) = encode_payload_for_slot(&context, &mut encoder, 1);
-        let (second_commitment, second_shards) = encode_payload_for_slot(&context, &mut encoder, 2);
+        let peer_already_in_slot_drops = context
+            .metrics
+            .node_metrics
+            .shard_reconstructor_dropped_shards
+            .with_label_values(&["peer_already_in_slot"]);
 
         // Peer 0 contributes to the first commitment, creating its accumulator.
-        tx.send(vec![TransactionMessage::Shard(ShardMessage {
-            transaction_ref: TransactionRef::new(block_ref, first_commitment),
-            block_digest: Some(block_ref.digest),
-            shard: first_shards[0].clone(),
-            shard_index: 0,
-        })])
-        .await
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let first = shard_for_slot(&context, &mut encoder, 5, 1, 1, 0);
+        let first_ref = first.transaction_ref();
+        reconstructor
+            .handle_transaction_message(first)
+            .await
+            .unwrap();
 
         // Peer 0's shard for a second commitment in the same slot is dropped —
         // it would create a second accumulator.
-        tx.send(vec![TransactionMessage::Shard(ShardMessage {
-            transaction_ref: TransactionRef::new(block_ref, second_commitment),
-            block_digest: Some(block_ref.digest),
-            shard: second_shards[0].clone(),
-            shard_index: 0,
-        })])
-        .await
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(
-            context
-                .metrics
-                .node_metrics
-                .shard_reconstructor_dropped_shards
-                .with_label_values(&["peer_already_in_slot"])
-                .get(),
-            1,
-        );
+        reconstructor
+            .handle_transaction_message(shard_for_slot(&context, &mut encoder, 5, 1, 2, 0))
+            .await
+            .unwrap();
+        assert_eq!(peer_already_in_slot_drops.get(), 1);
 
         // Peer 1 creates the second commitment's accumulator, then peer 0 tries
         // to join it — also dropped, this time through the occupied arm.
-        tx.send(vec![TransactionMessage::Shard(ShardMessage {
-            transaction_ref: TransactionRef::new(block_ref, second_commitment),
-            block_digest: Some(block_ref.digest),
-            shard: second_shards[1].clone(),
-            shard_index: 1,
-        })])
-        .await
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        tx.send(vec![TransactionMessage::Shard(ShardMessage {
-            transaction_ref: TransactionRef::new(block_ref, second_commitment),
-            block_digest: Some(block_ref.digest),
-            shard: second_shards[0].clone(),
-            shard_index: 0,
-        })])
-        .await
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(
-            context
-                .metrics
-                .node_metrics
-                .shard_reconstructor_dropped_shards
-                .with_label_values(&["peer_already_in_slot"])
-                .get(),
-            2,
-        );
+        for peer in [1, 0] {
+            reconstructor
+                .handle_transaction_message(shard_for_slot(&context, &mut encoder, 5, 1, 2, peer))
+                .await
+                .unwrap();
+        }
+        assert_eq!(peer_already_in_slot_drops.get(), 2);
 
-        // The first commitment still reconstructs: peers 2..info_length+1 are
-        // free to contribute, so it reaches `info_length` shards.
-        let rest: Vec<_> = (2..=info_length)
-            .map(|i| {
-                TransactionMessage::Shard(ShardMessage {
-                    transaction_ref: TransactionRef::new(block_ref, first_commitment),
-                    block_digest: Some(block_ref.digest),
-                    shard: first_shards[i].clone(),
-                    shard_index: i,
-                })
-            })
-            .collect();
-        tx.send(rest).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(600)).await;
-
-        let fetched = h.core_dispatcher.get_and_drain_transactions().await;
+        // The first commitment is still queued for reconstruction: peers
+        // 2..info_length+1 are free to contribute, so it reaches `info_length`
+        // shards.
+        for peer in 2..=info_length {
+            reconstructor
+                .handle_transaction_message(shard_for_slot(&context, &mut encoder, 5, 1, 1, peer))
+                .await
+                .unwrap();
+        }
         assert_eq!(
-            fetched.len(),
-            1,
-            "the first commitment must still reconstruct from info_length distinct peers"
-        );
-        assert_eq!(
-            fetched[0].transaction_ref().transactions_commitment,
-            first_commitment
+            reconstructor.reconstruction_queue,
+            BTreeSet::from([first_ref]),
+            "the first commitment must still be queued from info_length distinct peers"
         );
 
         // Only peer 0 is charged, once per dropped shard; peer 1 relayed a
         // single shard into the slot and stays clean.
-        let counts = h.dag_state.read().misbehavior_store().snapshot_totals();
+        let counts = reconstructor.misbehavior_store.snapshot_totals();
         assert_eq!(
             counts[0].as_v2().invalid_bundle_parts,
             2,
@@ -1957,8 +1854,6 @@ mod tests {
         );
         assert_eq!(counts[0].as_v2().faulty_blocks_unprovable, 0);
         assert_eq!(counts[1].as_v2().invalid_bundle_parts, 0);
-
-        h.handle.stop().await.unwrap();
     }
 
     /// Two commitments in one slot, each backed by a disjoint set of
@@ -2044,38 +1939,34 @@ mod tests {
     #[tokio::test]
     async fn test_shard_admission_caps_accumulators_per_slot() {
         telemetry_subscribers::init_for_testing();
-
-        let h = TestHarness::new(10);
-        let context = h.context.clone();
-        let tx = h.tx.clone();
+        let (context, mut reconstructor) = new_reconstructor_with_budget(10, 100);
         let mut encoder = create_encoder(&context);
         let max_accumulators = context.committee.parity_length() + 1;
         assert!(max_accumulators < context.committee.size());
-
-        let block_ref =
-            VerifiedBlockHeader::new_for_test(TestBlockHeader::new(5, 1).build()).reference();
+        let slot_full_drops = context
+            .metrics
+            .node_metrics
+            .shard_reconstructor_dropped_shards
+            .with_label_values(&["slot_full"]);
 
         // Peer i creates accumulator i, one distinct commitment each, filling
         // the slot exactly to the cap.
         for peer in 0..max_accumulators {
-            let (commitment, shards) = encode_payload_for_slot(&context, &mut encoder, peer as u8);
-            tx.send(vec![TransactionMessage::Shard(ShardMessage {
-                transaction_ref: TransactionRef::new(block_ref, commitment),
-                block_digest: Some(block_ref.digest),
-                shard: shards[peer].clone(),
-                shard_index: peer,
-            })])
-            .await
-            .unwrap();
+            reconstructor
+                .handle_transaction_message(shard_for_slot(
+                    &context,
+                    &mut encoder,
+                    5,
+                    1,
+                    peer as u8,
+                    peer,
+                ))
+                .await
+                .unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(reconstructor.shard_accumulators.len(), max_accumulators);
         assert_eq!(
-            context
-                .metrics
-                .node_metrics
-                .shard_reconstructor_dropped_shards
-                .with_label_values(&["slot_full"])
-                .get(),
+            slot_full_drops.get(),
             0,
             "filling the slot exactly to the cap must admit every accumulator"
         );
@@ -2083,27 +1974,19 @@ mod tests {
         // One more distinct commitment, from a peer that has not contributed to
         // the slot yet, is refused.
         let next_peer = max_accumulators;
-        let (commitment, shards) = encode_payload_for_slot(&context, &mut encoder, next_peer as u8);
-        tx.send(vec![TransactionMessage::Shard(ShardMessage {
-            transaction_ref: TransactionRef::new(block_ref, commitment),
-            block_digest: Some(block_ref.digest),
-            shard: shards[next_peer].clone(),
-            shard_index: next_peer,
-        })])
-        .await
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(
-            context
-                .metrics
-                .node_metrics
-                .shard_reconstructor_dropped_shards
-                .with_label_values(&["slot_full"])
-                .get(),
-            1,
-        );
-
-        h.handle.stop().await.unwrap();
+        reconstructor
+            .handle_transaction_message(shard_for_slot(
+                &context,
+                &mut encoder,
+                5,
+                1,
+                next_peer as u8,
+                next_peer,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(reconstructor.shard_accumulators.len(), max_accumulators);
+        assert_eq!(slot_full_drops.get(), 1);
     }
 
     /// The full payload arriving directly releases a partially filled
@@ -2318,17 +2201,9 @@ mod tests {
 
         // Reconstruction dequeue: info_length shards reach the validity
         // threshold and the accumulator moves to the workers' queue.
-        let block_ref =
-            VerifiedBlockHeader::new_for_test(TestBlockHeader::new(5, 1).build()).reference();
-        let (commitment, shards) = encode_payload_for_slot(&context, &mut encoder, 1);
-        for (i, shard) in shards.iter().enumerate().take(info_length) {
+        for i in 0..info_length {
             reconstructor
-                .handle_transaction_message(TransactionMessage::Shard(ShardMessage {
-                    transaction_ref: TransactionRef::new(block_ref, commitment),
-                    block_digest: Some(block_ref.digest),
-                    shard: shard.clone(),
-                    shard_index: i,
-                }))
+                .handle_transaction_message(shard_for_slot(&context, &mut encoder, 5, 1, 1, i))
                 .await
                 .unwrap();
         }
@@ -2511,55 +2386,44 @@ mod tests {
         h.handle.stop().await.unwrap();
     }
 
-    /// Fresh slots still reconstruct while every relaying peer sits at its
-    /// budget: admission evicts the stale shard instead of dropping the new
-    /// one.
+    /// Fresh slots are still queued for reconstruction while every relaying
+    /// peer sits at its budget: admission evicts the stale shard instead of
+    /// dropping the new one.
     #[tokio::test]
-    async fn test_reconstruction_completes_while_peers_at_budget() {
+    async fn test_fresh_slot_queued_while_peers_at_budget() {
         telemetry_subscribers::init_for_testing();
-        let (context, _) = Context::new_for_test(10);
-        let context = Arc::new(context.with_parameters(Parameters {
-            shard_budget_per_authority: 1,
-            ..Default::default()
-        }));
-        let h = TestHarness::new_with_block_verifier(context.clone(), Arc::new(NoopBlockVerifier));
-        let tx = h.tx.clone();
+        let (context, mut reconstructor) = new_reconstructor_with_budget(10, 1);
         let mut encoder = create_encoder(&context);
         let info_length = context.committee.info_length();
 
         // Each relaying peer's budget is filled by a shard stuck in its own
         // undecodable slot (a distinct author per peer, one shard each).
-        let stuck: Vec<_> = (0..info_length)
-            .map(|i| shard_for_slot(&context, &mut encoder, 5, (i + 2) as u8, (10 + i) as u8, i))
-            .collect();
-        tx.send(stuck).await.unwrap();
+        for i in 0..info_length {
+            reconstructor
+                .handle_transaction_message(shard_for_slot(
+                    &context,
+                    &mut encoder,
+                    5,
+                    (i + 2) as u8,
+                    (10 + i) as u8,
+                    i,
+                ))
+                .await
+                .unwrap();
+        }
 
-        // A fresh slot backed by the same peers reconstructs regardless.
-        let block_ref =
-            VerifiedBlockHeader::new_for_test(TestBlockHeader::new(6, 1).build()).reference();
-        let (commitment, shards) = encode_payload_for_slot(&context, &mut encoder, 1);
-        let batch: Vec<_> = (0..info_length)
-            .map(|i| {
-                TransactionMessage::Shard(ShardMessage {
-                    transaction_ref: TransactionRef::new(block_ref, commitment),
-                    block_digest: Some(block_ref.digest),
-                    shard: shards[i].clone(),
-                    shard_index: i,
-                })
-            })
-            .collect();
-        tx.send(batch).await.unwrap();
-
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        let fetched = h.core_dispatcher.get_and_drain_transactions().await;
+        // A fresh slot backed by the same peers is queued regardless.
+        let fresh_ref = shard_for_slot(&context, &mut encoder, 6, 1, 1, 0).transaction_ref();
+        for i in 0..info_length {
+            reconstructor
+                .handle_transaction_message(shard_for_slot(&context, &mut encoder, 6, 1, 1, i))
+                .await
+                .unwrap();
+        }
         assert_eq!(
-            fetched.len(),
-            1,
-            "a fresh slot must reconstruct while its relayers sit at their budgets"
-        );
-        assert_eq!(
-            fetched[0].transaction_ref().transactions_commitment,
-            commitment
+            reconstructor.reconstruction_queue,
+            BTreeSet::from([fresh_ref]),
+            "a fresh slot must be queued while its relayers sit at their budgets"
         );
         assert_eq!(
             context
@@ -2570,7 +2434,5 @@ mod tests {
                 .get(),
             info_length as u64,
         );
-
-        h.handle.stop().await.unwrap();
     }
 }

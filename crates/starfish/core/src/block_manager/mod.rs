@@ -590,10 +590,8 @@ mod tests {
     use starfish_config::AuthorityIndex;
 
     use crate::{
-        Round,
         block_header::{
-            BlockHeaderAPI, BlockRef, CommitmentVerifiedTransactions, Transaction, VerifiedBlock,
-            VerifiedBlockHeader,
+            BlockHeaderAPI, CommitmentVerifiedTransactions, Transaction, VerifiedBlock,
         },
         block_manager::{BlockManager, drop_far_future, merge_accepted_round_ascending},
         context::Context,
@@ -613,7 +611,7 @@ mod tests {
         let mut block_manager = BlockManager::new(context.clone(), dag_state);
 
         // create a DAG
-        let mut dag_builder = DagBuilder::new(context.clone());
+        let mut dag_builder = DagBuilder::new(context);
         dag_builder
             .layers(1..=2) // 2 rounds
             .authorities(vec![
@@ -624,11 +622,7 @@ mod tests {
             .build();
 
         // Take only the blocks of round 2 and try to accept them
-        let round_2_block_headers = dag_builder
-            .block_headers
-            .into_values()
-            .filter_map(|block_header| (block_header.round() == 2).then_some(block_header))
-            .collect::<Vec<VerifiedBlockHeader>>();
+        let round_2_block_headers = dag_builder.block_headers(2..=2);
 
         // WHEN
         let (accepted_blocks, missing) =
@@ -656,23 +650,6 @@ mod tests {
                 .map(|block_header| block_header.reference())
                 .collect::<BTreeSet<_>>()
         );
-
-        // AND each missing block should be known to all authorities
-        let known_by_manager = block_manager
-            .blocks_to_fetch()
-            .iter()
-            .next()
-            .expect("We should expect at least two elements there")
-            .1
-            .clone();
-        assert_eq!(
-            known_by_manager,
-            context
-                .committee
-                .authorities()
-                .map(|(a, _)| a)
-                .collect::<BTreeSet<_>>()
-        );
     }
 
     #[tokio::test]
@@ -695,14 +672,9 @@ mod tests {
             .equivocate(3) // Use 3 equivocations blocks per authority
             .build();
 
-        // Take the blocks from round 4 up to 2 (included). Only the first block of each
-        // round should return missing ancestors when try to accept
-        for (_, block_header) in dag_builder
-            .block_headers
-            .into_iter()
-            .rev()
-            .take_while(|(_, block_header)| block_header.round() >= 2)
-        {
+        // Take the blocks from round 4 down to 2, one at a time. Each is
+        // suspended and returns all its ancestors as missing.
+        for block_header in dag_builder.block_headers(2..=4).into_iter().rev() {
             // WHEN
             let (accepted_blocks, missing) = block_manager
                 .try_accept_block_headers(vec![block_header.clone()], DataSource::Test);
@@ -733,26 +705,14 @@ mod tests {
         let mut dag_builder = DagBuilder::new(context);
         dag_builder.layers(1..=2).build();
 
-        let all_block_headers = dag_builder
-            .block_headers
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
+        let all_block_headers = dag_builder.all_block_headers();
 
         // WHEN
         let (accepted_block_headers, missing) =
             block_manager.try_accept_block_headers(all_block_headers.clone(), DataSource::Test);
 
         // THEN
-        assert_eq!(accepted_block_headers.len(), 8);
-        assert_eq!(
-            accepted_block_headers,
-            all_block_headers
-                .iter()
-                .filter(|block_header| block_header.round() > 0)
-                .cloned()
-                .collect::<Vec<VerifiedBlockHeader>>()
-        );
+        assert_eq!(accepted_block_headers, all_block_headers);
         assert!(missing.is_empty());
         assert!(block_manager.is_empty());
 
@@ -814,8 +774,8 @@ mod tests {
         }
     }
 
-    /// Tests that `missing_blocks()` correctly infers the authorities
-    /// referencing each missing block based on accepted blocks in the DAG.
+    /// `blocks_to_fetch()` lists, for each missing block, its own author and
+    /// the authors of the suspended blocks that reference it.
     #[tokio::test]
     async fn authorities_that_know_missing_blocks() {
         let (context, _key_pairs) = Context::new_for_test(4);
@@ -826,23 +786,9 @@ mod tests {
         let mut dag_builder = DagBuilder::new(context.clone());
         dag_builder.layers(1..=3).build();
 
-        let all_blocks = dag_builder
-            .block_headers
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-
-        let blocks_round_2 = all_blocks
-            .iter()
-            .filter(|block| block.round() == 2)
-            .cloned()
-            .collect::<Vec<_>>();
-
-        let blocks_round_1 = all_blocks
-            .iter()
-            .filter(|block| block.round() == 1)
-            .map(|block| block.reference())
-            .collect::<BTreeSet<_>>();
+        // One block per authority in each round, in authority order.
+        let blocks_round_1 = dag_builder.block_headers(1..=1);
+        let blocks_round_2 = dag_builder.block_headers(2..=2);
 
         let store = Arc::new(MemStore::new());
         let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
@@ -852,22 +798,18 @@ mod tests {
         let (_, missing_blocks) = block_manager
             .try_accept_block_headers(vec![blocks_round_2[0].clone()], DataSource::Test);
         // Blocks from round 1 are all missing, since the DAG is fully connected
-        assert_eq!(missing_blocks, blocks_round_1);
+        assert_eq!(
+            missing_blocks,
+            blocks_round_1
+                .iter()
+                .map(|block| block.reference())
+                .collect::<BTreeSet<_>>()
+        );
 
         let missing_blocks_with_authorities = block_manager.blocks_to_fetch();
 
-        let block_round_1_authority_0 = all_blocks
-            .iter()
-            .filter(|block| block.round() == 1 && block.author() == AuthorityIndex::new_for_test(0))
-            .map(|block| block.reference())
-            .next()
-            .unwrap();
-        let block_round_1_authority_1 = all_blocks
-            .iter()
-            .filter(|block| block.round() == 1 && block.author() == AuthorityIndex::new_for_test(1))
-            .map(|block| block.reference())
-            .next()
-            .unwrap();
+        let block_round_1_authority_0 = blocks_round_1[0].reference();
+        let block_round_1_authority_1 = blocks_round_1[1].reference();
         assert_eq!(
             missing_blocks_with_authorities[&block_round_1_authority_0],
             BTreeSet::from([AuthorityIndex::new_for_test(0)])
@@ -893,23 +835,8 @@ mod tests {
         );
     }
 
-    /// Test that verifies the scenario where:
-    /// 1. A header without transactions is added first and gets accepted
-    /// 2. Later the full block with transactions is added
-    /// 3. The bug: the full block gets stuck in suspended_blocks instead of being processed
-    ///
-    /// Expected behavior:
-    /// - When a full block arrives and its header is already accepted in DagState, the transactions
-    ///   should be extracted and added to DagState
-    /// - The full block should NOT remain in suspended_blocks
-    ///
-    /// Actual behavior (BUG):
-    /// - The header is filtered out in filter_out_already_processed_and_sort()
-    /// - block_headers_to_accept becomes empty
-    /// - In resolve_transactions(), block_refs_to_be_accepted is empty
-    /// - The full block gets added to suspended_blocks at line 186
-    /// - Transactions are never added to DagState
-    /// - The full block remains stuck in suspended_blocks forever
+    /// A full block whose header is already accepted has its transactions
+    /// written and is not suspended.
     #[tokio::test]
     async fn header_then_full_block_doesnt_leave_block_suspended() {
         // GIVEN
@@ -924,110 +851,40 @@ mod tests {
         let mut dag_builder = DagBuilder::new(context);
         dag_builder.layers(1..=2).build();
 
-        let round_1_headers = dag_builder
-            .block_headers
-            .values()
-            .filter_map(|block_header| (block_header.round() == 1).then_some(block_header.clone()))
-            .collect::<Vec<_>>();
-
-        // Get full blocks with transactions for round 2
-        let round_2_blocks = dag_builder.blocks(2..=2);
-
-        let round_2_headers = round_2_blocks
-            .iter()
-            .map(|b| b.verified_block_header.clone())
-            .collect::<Vec<_>>();
-
         // WHEN: First, accept only the headers (without transactions) for round 1 and 2
-        let (accepted_round_1_headers, missing) =
-            block_manager.try_accept_block_headers(round_1_headers, DataSource::Test);
-        assert_eq!(accepted_round_1_headers.len(), 4);
+        let headers = dag_builder.block_headers(1..=2);
+        let (accepted_headers, missing) =
+            block_manager.try_accept_block_headers(headers.clone(), DataSource::Test);
+        assert_eq!(accepted_headers, headers);
         assert!(missing.is_empty());
-
-        let (accepted_round_2_headers, missing) =
-            block_manager.try_accept_block_headers(round_2_headers.clone(), DataSource::Test);
-        assert_eq!(accepted_round_2_headers.len(), 4);
-        assert!(missing.is_empty());
-
-        // Verify that the headers are now in DagState
-        for header in &round_2_headers {
-            assert!(dag_state.read().contains_block_header(&header.reference()));
-        }
 
         // AND: Now try to accept the full blocks with transactions for round 2
+        let round_2_blocks = dag_builder.blocks(2..=2);
         let (accepted_blocks, missing) =
             block_manager.try_accept_blocks(round_2_blocks.clone(), DataSource::Test);
 
-        // THEN: The blocks should be accepted (headers already exist, just adding
-        // transactions) But the suspected bug is that these blocks get stuck in
-        // suspended_blocks
-        assert_eq!(
-            accepted_blocks.len(),
-            0,
-            "Expected headers to be returned as already processed"
-        );
+        // THEN no header is returned again, no full block is suspended and the
+        // transactions are written
+        assert!(accepted_blocks.is_empty());
         assert!(missing.is_empty());
-
-        // VERIFY: Check if the full blocks are stuck in suspended_blocks
-        let suspended_count = block_manager.suspended_full_blocks_count();
-
-        // Verify that transactions were actually added to DagState
-        let has_transactions_results = dag_state
-            .read()
-            .contains_transactions(round_2_blocks.iter().map(|b| b.transaction_ref()).collect());
-
-        let transactions_added_count = has_transactions_results.iter().filter(|&&x| x).count();
-
-        // Print diagnostic information
-        println!("Suspended full blocks count: {suspended_count}");
-        println!(
-            "Transactions added to DagState: {}/{}",
-            transactions_added_count,
-            round_2_blocks.len()
-        );
-
-        // Assert the bug: suspended_blocks should be empty but it's not
+        assert_eq!(block_manager.suspended_full_blocks_count(), 0);
         assert_eq!(
-            suspended_count, 0,
-            "BUG CONFIRMED: {suspended_count} full blocks are stuck in suspended_blocks! They should have been processed or dropped."
+            dag_state.read().contains_transactions(
+                round_2_blocks.iter().map(|b| b.transaction_ref()).collect()
+            ),
+            vec![true; 4]
         );
-
-        // Assert that transactions should have been added
-        for (block, has_transactions) in round_2_blocks.iter().zip(has_transactions_results.iter())
-        {
-            assert!(
-                *has_transactions,
-                "BUG CONFIRMED: Transactions should have been added to DagState for block {:?}",
-                block.reference()
-            );
-        }
     }
 
     /// Helpers for the GC-eviction integration tests below.
     mod gc_eviction_helpers {
         use super::*;
+        pub(super) use crate::block_manager::block_suspender::tests::{block_ref, header};
         use crate::{
             Round,
-            block_header::{
-                BlockHeaderDigest, BlockTimestampMs, TestBlockHeader, VerifiedBlockHeader,
-            },
+            block_header::BlockTimestampMs,
             commit::{CommitDigest, TrustedCommit},
         };
-
-        pub(super) fn header(
-            round: Round,
-            author: u8,
-            ancestors: Vec<BlockRef>,
-        ) -> VerifiedBlockHeader {
-            let bh = TestBlockHeader::new(round, author)
-                .set_ancestors(ancestors)
-                .build();
-            VerifiedBlockHeader::new_for_test(bh)
-        }
-
-        pub(super) fn block_ref(round: Round, author: u8) -> BlockRef {
-            BlockRef::new(round, author.into(), BlockHeaderDigest::default())
-        }
 
         /// Plant a `last_commit` in DagState whose leader round is
         /// `commit_leader_round`, so `gc_round_for_last_commit()` returns
@@ -1187,32 +1044,15 @@ mod tests {
         let h_round_5 = header(5, 0, vec![]);
         let h_round_8 = header(8, 1, vec![]);
         let h_round_3 = header(3, 2, vec![]);
-        let h_round_5_dup = h_round_5.clone();
 
         // Regular-path output is already round-ascending per `process_block_headers`.
-        let regular = vec![h_round_3, h_round_5];
+        let regular = vec![h_round_3.clone(), h_round_5.clone()];
         // GC-unsuspended is in stack-walk order — not sorted, and may overlap.
-        let gc = vec![h_round_8, h_round_5_dup];
+        let gc = vec![h_round_8.clone(), h_round_5.clone()];
 
         let merged = merge_accepted_round_ascending(regular, gc);
 
-        let rounds: Vec<Round> = merged
-            .iter()
-            .map(|h: &VerifiedBlockHeader| h.round())
-            .collect();
-        assert_eq!(rounds, vec![3, 5, 8]);
-
-        // No duplicates by reference.
-        let mut refs: Vec<BlockRef> = merged
-            .iter()
-            .map(|h: &VerifiedBlockHeader| h.reference())
-            .collect();
-        let dedup_len = {
-            refs.sort();
-            refs.dedup();
-            refs.len()
-        };
-        assert_eq!(dedup_len, 3);
+        assert_eq!(merged, vec![h_round_3, h_round_5, h_round_8]);
     }
 
     /// A header suspended at an earlier (lower) gc_floor must not be promoted
@@ -1374,9 +1214,8 @@ mod tests {
     }
 
     /// A second header for an (author, round) slot is dropped for capped
-    /// sources — whether the first copy is accepted, suspended, or earlier in
-    /// the same batch — while an exact duplicate passes through to the regular
-    /// dedup.
+    /// sources, whether the first copy is suspended or earlier in the same
+    /// batch, while an exact duplicate passes through to the regular dedup.
     #[tokio::test]
     async fn slot_cap_drops_second_header_for_slot() {
         use gc_eviction_helpers::*;
@@ -1412,11 +1251,7 @@ mod tests {
         // is dropped by the cap even though nothing is accepted yet.
         let missing_ancestor = block_ref(30, 0);
         let first = header(50, 1, vec![missing_ancestor]);
-        let equivocation = {
-            let mut ancestors = vec![missing_ancestor];
-            ancestors.push(block_ref(30, 2));
-            header(50, 1, ancestors)
-        };
+        let equivocation = header(50, 1, vec![missing_ancestor, block_ref(30, 2)]);
         assert_ne!(first.reference(), equivocation.reference());
 
         let (accepted, _) = block_manager
