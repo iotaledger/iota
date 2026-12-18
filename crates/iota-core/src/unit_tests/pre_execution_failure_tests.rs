@@ -2130,6 +2130,34 @@ async fn authenticators_on_their_own_run_in_the_order_of_execution() {
     );
 }
 
+/// The P-COOL flow alone, without validator attestation, is enough for
+/// admission to run the sponsor's authenticator first and report its failure
+/// when both fail.
+#[tokio::test]
+async fn authenticators_on_their_own_run_in_the_order_of_execution_without_attestation() {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_enable_validator_attestation_for_testing(false);
+        config
+    });
+    let setup = MoveAccountSponsorSetup::new(
+        &MoveAccountSponsorInputs::random(),
+        TestAccount::Account(TestAuthenticator::Fails),
+        TestAccount::Account(TestAuthenticator::FailsOther),
+        SponsorSignature::Second,
+    )
+    .await;
+    let epoch_store = setup.chain.authority.epoch_store_for_testing();
+    assert!(epoch_store.protocol_config().enable_pcool_flow());
+    assert!(!epoch_store.protocol_config().enable_validator_attestation());
+
+    let failure = setup.failed_admission().await;
+
+    assert!(
+        failure.contains("sub status 2"),
+        "the sponsor's failure must be reported: {failure}"
+    );
+}
+
 /// A transfer of two Move accounts, both of whose authenticators cost several
 /// gas units and the sender's as `sender` says, naming a receiving reference
 /// at [`RECEIVING_VERSION`].
