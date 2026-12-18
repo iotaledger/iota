@@ -78,22 +78,16 @@ async fn test_regulated_coin_v1_types() {
     let metadata_object = metadata_object.unwrap();
     let deny_cap_object = deny_cap_object.unwrap();
     let deny_cap: DenyCapV1<()> = deny_cap_object.to_rust().unwrap();
-    assert_eq!(deny_cap.id.id.bytes, deny_cap_object.id());
+    assert_eq!(*deny_cap.id(), deny_cap_object.id());
     assert!(deny_cap.allow_global_pause);
 
     let regulated_metadata_object = regulated_metadata_object.unwrap();
     let regulated_metadata: RegulatedCoinMetadata<()> =
         regulated_metadata_object.to_rust().unwrap();
+    assert_eq!(*regulated_metadata.id(), regulated_metadata_object.id());
+    assert_eq!(*regulated_metadata.deny_cap_object(), deny_cap_object.id());
     assert_eq!(
-        regulated_metadata.id.id.bytes,
-        regulated_metadata_object.id()
-    );
-    assert_eq!(
-        regulated_metadata.deny_cap_object.bytes,
-        deny_cap_object.id()
-    );
-    assert_eq!(
-        regulated_metadata.coin_metadata_object.bytes,
+        *regulated_metadata.coin_metadata_object(),
         metadata_object.id()
     );
 

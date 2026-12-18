@@ -3000,7 +3000,7 @@ pub async fn collect_packages_and_upgrade_caps(
         let cap = authority.get_object(&obj_ref.object_id).unwrap();
         let bcs = cap.data.as_opt_struct().unwrap().contents();
         let obj: UpgradeCap = bcs::from_bytes(bcs).unwrap();
-        let pkg = packages.get(&obj.package.bytes).unwrap();
+        let pkg = packages.get(obj.package()).unwrap();
         caps.insert(pkg.object_id, obj_ref);
     }
     caps

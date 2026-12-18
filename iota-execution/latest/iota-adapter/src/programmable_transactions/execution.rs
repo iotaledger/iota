@@ -728,12 +728,12 @@ mod checked {
 
         // Make sure the passed-in package ID matches the package ID in the
         // `upgrade_ticket`.
-        if current_package_id != upgrade_ticket.package.bytes {
+        if current_package_id != *upgrade_ticket.package() {
             return Err(ExecutionError::from_kind(
                 ExecutionErrorKind::PackageUpgradeError {
                     kind: PackageUpgradeError::PackageIdDoesNotMatch {
                         package_id: current_package_id,
-                        ticket_id: upgrade_ticket.package.bytes,
+                        ticket_id: *upgrade_ticket.package(),
                     },
                 },
             ));
@@ -754,7 +754,7 @@ mod checked {
 
         // Check that this package ID points to a package and get the package we're
         // upgrading.
-        let current_package = fetch_package(context, &upgrade_ticket.package.bytes)?;
+        let current_package = fetch_package(context, upgrade_ticket.package())?;
 
         let mut modules = deserialize_modules::<Mode>(context, &module_bytes)?;
         let runtime_id = current_package.move_package().original_package_id();
