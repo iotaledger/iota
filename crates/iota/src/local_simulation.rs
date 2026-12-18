@@ -43,7 +43,7 @@ use iota_vm_sdk::{
 };
 
 use crate::{
-    client_commands::{IotaClientCommandResult, estimate_gas_budget_from_gas_cost},
+    client_commands::{IotaClientCommandResult, estimate_gas_budget_from_gas_cost, grpc_client},
     displays::{DevInspectOutput, DryRunOutput},
 };
 
@@ -155,7 +155,7 @@ pub(crate) async fn estimate_local_gas_budget(
 }
 
 async fn connect(context: &WalletContext) -> Result<(GrpcStore, ChainContext)> {
-    let client = context.get_grpc_client().await.context(
+    let client = grpc_client(context).await.context(
         "local simulation needs a gRPC endpoint; set `grpc` for the active env in client.yaml",
     )?;
     let store = GrpcStore::new(client);

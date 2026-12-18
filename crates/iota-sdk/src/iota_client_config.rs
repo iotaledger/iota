@@ -130,6 +130,17 @@ impl IotaClientConfig {
         self.envs.retain(|e| e.alias != env.alias);
         self.add_env(env);
     }
+
+    /// Set the gRPC URL of every env that has none but whose RPC URL is the
+    /// default one of mainnet, devnet, testnet or localnet.
+    ///
+    /// Returns the aliases of the envs that were changed.
+    pub fn fill_missing_grpc_urls(&mut self) -> Vec<String> {
+        self.envs
+            .iter_mut()
+            .filter_map(|env| env.fill_missing_grpc_url().then(|| env.alias.clone()))
+            .collect()
+    }
 }
 
 /// IOTA environment configuration, containing the RPC URL, and optional
@@ -239,11 +250,41 @@ impl IotaEnv {
     ///
     /// Errors if the env has no `grpc` URL configured.
     pub fn create_grpc_client(&self) -> Result<iota_grpc_client::GrpcClient, anyhow::Error> {
-        let grpc_url = self
-            .grpc
-            .as_deref()
-            .ok_or_else(|| anyhow!("gRPC is not configured for environment [{}]", self.alias))?;
+        let grpc_url = self.grpc.as_deref().ok_or_else(|| {
+            anyhow!(
+                "gRPC is not configured for environment [{}]. Set the `grpc` URL of this \
+                 environment in the client config file",
+                self.alias,
+            )
+        })?;
         Ok(iota_grpc_client::GrpcClient::new(grpc_url)?)
+    }
+
+    /// The default gRPC URL of the known network (mainnet, devnet, testnet or
+    /// localnet) whose default RPC URL this env uses, if any.
+    pub fn default_grpc_url(&self) -> Option<&'static str> {
+        let rpc = self.rpc.trim_end_matches('/');
+        [
+            (IOTA_MAINNET_URL, IOTA_MAINNET_GRPC_URL),
+            (IOTA_DEVNET_URL, IOTA_DEVNET_GRPC_URL),
+            (IOTA_TESTNET_URL, IOTA_TESTNET_GRPC_URL),
+            (IOTA_LOCAL_NETWORK_URL, IOTA_LOCAL_NETWORK_GRPC_URL),
+        ]
+        .into_iter()
+        .find_map(|(known_rpc, known_grpc)| (rpc == known_rpc).then_some(known_grpc))
+    }
+
+    /// Set the gRPC URL to [`Self::default_grpc_url`] if none is set. Returns
+    /// whether the URL was set.
+    fn fill_missing_grpc_url(&mut self) -> bool {
+        if self.grpc.is_some() {
+            return false;
+        }
+        let Some(grpc) = self.default_grpc_url() else {
+            return false;
+        };
+        self.grpc = Some(grpc.to_owned());
+        true
     }
 
     /// Create the env with the default mainnet configuration.
@@ -341,5 +382,39 @@ impl Display for IotaClientConfig {
             write!(writer, "{env}")?;
         }
         write!(f, "{writer}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_missing_grpc_urls_for_known_networks() {
+        let mut devnet = IotaEnv::devnet();
+        devnet.set_grpc(None);
+        let mut testnet = IotaEnv::new("my-testnet", format!("{IOTA_TESTNET_URL}/"));
+        testnet.set_grpc(None);
+        let custom = IotaEnv::new("custom", "https://example.com");
+        let mainnet = IotaEnv::mainnet().with_grpc("https://my-grpc.example.com".to_owned());
+
+        let mut config = IotaClientConfig::new(iota_keys::keystore::InMemKeystore::default())
+            .with_envs([devnet, testnet, custom, mainnet]);
+
+        assert_eq!(config.fill_missing_grpc_urls(), ["devnet", "my-testnet"]);
+        assert_eq!(
+            config.get_env("devnet").unwrap().grpc().as_deref(),
+            Some(IOTA_DEVNET_GRPC_URL)
+        );
+        assert_eq!(
+            config.get_env("my-testnet").unwrap().grpc().as_deref(),
+            Some(IOTA_TESTNET_GRPC_URL)
+        );
+        assert_eq!(config.get_env("custom").unwrap().grpc(), &None);
+        assert_eq!(
+            config.get_env("mainnet").unwrap().grpc().as_deref(),
+            Some("https://my-grpc.example.com")
+        );
+        assert!(config.fill_missing_grpc_urls().is_empty());
     }
 }
