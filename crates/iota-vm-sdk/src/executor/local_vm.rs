@@ -144,7 +144,9 @@ impl LocalVm {
     /// # Errors
     ///
     /// Returns a [`VmSdkError`] on preparation or VM faults; a Move-level abort
-    /// is reported via [`ExecutionResult::status`], not as an error.
+    /// is reported via [`ExecutionResult::status`], not as an error. A lookup
+    /// that fails in the store returns [`VmSdkError::Store`], including one
+    /// the execution engine makes.
     pub fn execute(
         &mut self,
         tx: Transaction,
@@ -152,8 +154,8 @@ impl LocalVm {
     ) -> Result<ExecutionResult, VmSdkError> {
         let env = ExecutionEnv::new(self, &opts.debug)?;
         let prepared = {
-            let backend = StoreBackend::new(self.store.as_ref());
-            prepare_transaction(
+            let backend = StoreBackend::keeping_failed_lookup(self.store.as_ref());
+            let prepared = prepare_transaction(
                 &env,
                 &backend,
                 tx,
@@ -162,12 +164,16 @@ impl LocalVm {
                 &[],
                 &[],
                 opts.check_coin_deny_list,
-            )?
+            );
+
+            backend.return_failed_lookup_or(prepared)?
         };
         let mut trace_builder = env.trace_enabled().then(MoveTraceBuilder::new);
         let (sim, transaction) = {
-            let backend = StoreBackend::new(self.store.as_ref());
-            execute_prepared(&env, &backend, prepared, opts.mode, &mut trace_builder)?
+            let backend = StoreBackend::keeping_failed_lookup(self.store.as_ref());
+            let run = execute_prepared(&env, &backend, prepared, opts.mode, &mut trace_builder);
+
+            backend.return_failed_lookup_or(run)?
         };
         let artifacts = env.collect_artifacts(trace_builder.map(ExecutionTrace::from_builder))?;
         self.finish(
@@ -204,7 +210,9 @@ impl LocalVm {
     /// Returns [`VmSdkError::SignatureVerification`] for an invalid
     /// standard-scheme signature, or another [`VmSdkError`] on preparation/VM
     /// faults. A rejected `MoveAuthenticator` is reported via
-    /// [`ExecutionResult::signature_status`], not as an error.
+    /// [`ExecutionResult::signature_status`], not as an error. A lookup that
+    /// fails in the store returns [`VmSdkError::Store`], including one the
+    /// execution engine makes.
     pub fn execute_signed(
         &mut self,
         signed: SenderSignedTransaction,
@@ -235,8 +243,8 @@ impl LocalVm {
         )?;
 
         let prepared = {
-            let backend = StoreBackend::new(self.store.as_ref());
-            prepare_transaction(
+            let backend = StoreBackend::keeping_failed_lookup(self.store.as_ref());
+            let prepared = prepare_transaction(
                 &env,
                 &backend,
                 transaction,
@@ -245,19 +253,20 @@ impl LocalVm {
                 &tx_signatures,
                 &move_authenticators,
                 opts.check_coin_deny_list,
-            )?
+            );
+
+            backend.return_failed_lookup_or(prepared)?
         };
         let mut trace_builder = env.trace_enabled().then(MoveTraceBuilder::new);
         let (sim, executed, signature_status) = {
-            let backend = StoreBackend::new(self.store.as_ref());
-            if move_authenticators.is_empty() {
+            let backend = StoreBackend::keeping_failed_lookup(self.store.as_ref());
+            let run = if move_authenticators.is_empty() {
                 // Standard schemes were verified cryptographically above; the
                 // run's outcome cannot retroactively invalidate them.
-                let (sim, executed) =
-                    execute_prepared(&env, &backend, prepared, opts.mode, &mut trace_builder)?;
-                (sim, executed, SignatureStatus::Verified)
+                execute_prepared(&env, &backend, prepared, opts.mode, &mut trace_builder)
+                    .map(|(sim, executed)| (sim, executed, SignatureStatus::Verified))
             } else {
-                let (sim, authenticator_outcome, executed) = execute_with_move_authenticators(
+                execute_with_move_authenticators(
                     &env,
                     &backend,
                     prepared,
@@ -265,13 +274,17 @@ impl LocalVm {
                     auth_digests,
                     opts.check_coin_deny_list,
                     &mut trace_builder,
-                )?;
-                (
-                    sim,
-                    executed,
-                    SignatureStatus::from_authentication(authenticator_outcome),
                 )
-            }
+                .map(|(sim, authenticator_outcome, executed)| {
+                    (
+                        sim,
+                        executed,
+                        SignatureStatus::from_authentication(authenticator_outcome),
+                    )
+                })
+            };
+
+            backend.return_failed_lookup_or(run)?
         };
         let artifacts = env.collect_artifacts(trace_builder.map(ExecutionTrace::from_builder))?;
 
@@ -303,7 +316,9 @@ impl LocalVm {
     /// when the protocol version predates Move authentication, or another
     /// [`VmSdkError`] on a VM fault. An authenticator that rejects or exceeds
     /// `max_auth_gas` is reported via the returned
-    /// [`SignatureStatus::Failed`], not as an error.
+    /// [`SignatureStatus::Failed`], not as an error. A lookup that fails in the
+    /// store returns [`VmSdkError::Store`], including one the execution engine
+    /// makes.
     pub fn check_signing_authentication(
         &self,
         signed: SenderSignedTransaction,
@@ -351,14 +366,24 @@ impl LocalVm {
         )
         .map_err(|e| ValidationError::new("signing gas status", e))?;
 
-        let authenticator_outcome = authenticate_only(
-            &env,
-            &backend,
-            &transaction,
-            &to_run,
-            gas_status,
-            auth_context_data,
-        )?;
+        let authenticator_outcome = {
+            // The execution engine reports a failed lookup as a failed
+            // authenticator, so `authenticate_only()` gets a backend that keeps
+            // the error instead. `prepare_authenticators()` returns the error
+            // itself.
+            let engine_backend = StoreBackend::keeping_failed_lookup(self.store.as_ref());
+            let authenticator_outcome = authenticate_only(
+                &env,
+                &engine_backend,
+                &transaction,
+                &to_run,
+                gas_status,
+                auth_context_data,
+            );
+
+            engine_backend.return_failed_lookup_or(authenticator_outcome)?
+        };
+
         Ok(SignatureStatus::from_authentication(authenticator_outcome))
     }
 

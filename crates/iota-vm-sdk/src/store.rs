@@ -8,7 +8,7 @@
 //! `InMemoryStore` cache and resolve cache misses on demand, blocking on the
 //! node, so the trait stays synchronous everywhere.
 
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap};
 
 use iota_framework::BuiltInFramework;
 use iota_sdk_types::{ObjectId, Version};
@@ -23,7 +23,7 @@ use iota_types::{
     },
 };
 
-use crate::error::StoreError;
+use crate::error::{StoreError, VmSdkError};
 
 /// A synchronous object store the local VM reads from and (on
 /// [`ExecutionMode::Execute`](crate::ExecutionMode::Execute)) writes back to.
@@ -149,20 +149,102 @@ impl Store for InMemoryStore {
 /// [`BackingPackageStore`], [`ChildObjectResolver`]); this wrapper implements
 /// all three in terms of the four public [`Store`] methods, and `BackingStore`
 /// follows from its blanket impl.
+///
+/// A backend from [`Self::new()`] returns the error of a lookup that fails in
+/// the store. A backend from [`Self::keeping_failed_lookup()`] reads the object
+/// as absent instead, and keeps the error.
 pub(crate) struct StoreBackend<'a> {
     inner: &'a dyn Store,
+    on_failed_lookup: OnFailedLookup,
+}
+
+/// What a [`StoreBackend`] does with a lookup that fails in its store.
+enum OnFailedLookup {
+    /// The error is returned to the code that made the lookup.
+    Return,
+    /// The object reads as absent, and the first error is kept. Once an error
+    /// is kept, every object reads as absent without a lookup in the store.
+    ReadAsAbsent(RefCell<Option<StoreError>>),
 }
 
 impl<'a> StoreBackend<'a> {
+    /// Creates a backend that returns the error of a lookup that fails in
+    /// `inner`.
     pub(crate) fn new(inner: &'a dyn Store) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            on_failed_lookup: OnFailedLookup::Return,
+        }
+    }
+
+    /// Creates a backend that reads the object of a lookup that fails in
+    /// `inner` as absent, and keeps the first such error. The caller must pass
+    /// the result of the code that used the backend to
+    /// [`Self::return_failed_lookup_or()`], or the error is lost.
+    ///
+    /// Pass it to code from the node, such as the execution engine. That code
+    /// treats a failed lookup as a failure of the node's own database: for
+    /// example, [`check_coin_deny_list_v1_during_execution()`] panics on it, a
+    /// failed read of a dynamic field fails the transaction, and
+    /// [`check_coin_deny_list_v1()`] reads the coin as not denied. A store that
+    /// fetches objects from a node also fails a lookup when the fetch fails.
+    ///
+    /// [`check_coin_deny_list_v1_during_execution()`]: iota_types::deny_list_v1::check_coin_deny_list_v1_during_execution
+    /// [`check_coin_deny_list_v1()`]: iota_types::deny_list_v1::check_coin_deny_list_v1
+    pub(crate) fn keeping_failed_lookup(inner: &'a dyn Store) -> Self {
+        Self {
+            inner,
+            on_failed_lookup: OnFailedLookup::ReadAsAbsent(RefCell::new(None)),
+        }
+    }
+
+    /// Returns the first error this backend kept, as [`VmSdkError::Store`],
+    /// and `result` if it kept none. A kept error comes before `result`, since
+    /// the code that returned `result` read the object as absent. A backend
+    /// from [`Self::new()`] keeps no error.
+    pub(crate) fn return_failed_lookup_or<T>(
+        self,
+        result: Result<T, VmSdkError>,
+    ) -> Result<T, VmSdkError> {
+        match self.on_failed_lookup {
+            OnFailedLookup::ReadAsAbsent(kept_error) => match kept_error.into_inner() {
+                Some(error) => Err(error.into()),
+                None => result,
+            },
+            OnFailedLookup::Return => result,
+        }
+    }
+
+    /// Looks up an object in the store with `lookup`. A backend from
+    /// [`Self::keeping_failed_lookup()`] reads a failed lookup as absent and
+    /// keeps its error; once it keeps one, it returns [`None`] without running
+    /// `lookup`.
+    fn look_up(
+        &self,
+        lookup: impl FnOnce(&dyn Store) -> Result<Option<Object>, StoreError>,
+    ) -> Result<Option<Object>, StoreError> {
+        match &self.on_failed_lookup {
+            OnFailedLookup::Return => lookup(self.inner),
+            OnFailedLookup::ReadAsAbsent(kept_error) => {
+                // The kept error decides the result, so later lookups do not
+                // ask the store.
+                if kept_error.borrow().is_some() {
+                    return Ok(None);
+                }
+
+                Ok(lookup(self.inner).unwrap_or_else(|error| {
+                    *kept_error.borrow_mut() = Some(error);
+
+                    None
+                }))
+            }
+        }
     }
 }
 
 impl ObjectStore for StoreBackend<'_> {
     fn try_get_object(&self, object_id: &ObjectId) -> Result<Option<Object>, StorageError> {
-        self.inner
-            .get_object(object_id, None)
+        self.look_up(|store| store.get_object(object_id, None))
             .map_err(StorageError::custom)
     }
 
@@ -171,8 +253,7 @@ impl ObjectStore for StoreBackend<'_> {
         object_id: &ObjectId,
         version: VersionNumber,
     ) -> Result<Option<Object>, StorageError> {
-        self.inner
-            .get_object(object_id, Some(version))
+        self.look_up(|store| store.get_object(object_id, Some(version)))
             .map_err(StorageError::custom)
     }
 }
@@ -192,8 +273,7 @@ impl ChildObjectResolver for StoreBackend<'_> {
         child: &ObjectId,
         child_version_upper_bound: Version,
     ) -> IotaResult<Option<Object>> {
-        self.inner
-            .get_child_object(parent, child, child_version_upper_bound)
+        self.look_up(|store| store.get_child_object(parent, child, child_version_upper_bound))
             .map_err(|e| IotaError::Storage(e.to_string()))
     }
 
@@ -212,8 +292,7 @@ impl ChildObjectResolver for StoreBackend<'_> {
         // absent and the receive aborts like it does on-chain. The object must
         // also be address-owned by `owner`; anything else reads as absent too.
         Ok(self
-            .inner
-            .get_object(receiving_object_id, None)
+            .look_up(|store| store.get_object(receiving_object_id, None))
             .map_err(|e| IotaError::Storage(e.to_string()))?
             .filter(|obj| {
                 obj.version() == receive_object_at_version
@@ -224,13 +303,77 @@ impl ChildObjectResolver for StoreBackend<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use iota_sdk_types::{MoveStruct, ObjectId, Owner, TransactionDigest, Version};
     use iota_types::{
         object::{MoveStructExt, Object},
-        storage::ChildObjectResolver,
+        storage::{ChildObjectResolver, ObjectStore},
     };
 
     use super::{InMemoryStore, Store, StoreBackend};
+    use crate::error::{StoreError, VmSdkError};
+
+    /// The returned error is the first one, so it names the object of the
+    /// first failed lookup.
+    #[test]
+    fn lookups_after_failed_lookup_skip_store() {
+        /// A store whose every lookup fails, as when its node cannot be
+        /// reached, and that counts the lookups.
+        #[derive(Default)]
+        struct UnreachableNodeStore {
+            lookups: Cell<usize>,
+        }
+
+        impl Store for UnreachableNodeStore {
+            fn get_object(
+                &self,
+                id: &ObjectId,
+                _version: Option<Version>,
+            ) -> Result<Option<Object>, StoreError> {
+                self.lookups.set(self.lookups.get() + 1);
+
+                Err(StoreError::new(
+                    format!("fetch object {id}"),
+                    "node unreachable",
+                ))
+            }
+
+            fn get_child_object(
+                &self,
+                _parent: &ObjectId,
+                child: &ObjectId,
+                _version_upper_bound: Version,
+            ) -> Result<Option<Object>, StoreError> {
+                self.get_object(child, None)
+            }
+
+            fn insert(&mut self, _object: Object) {}
+
+            fn remove(&mut self, _id: &ObjectId) {}
+        }
+
+        let store = UnreachableNodeStore::default();
+        let backend = StoreBackend::keeping_failed_lookup(&store);
+        let first = ObjectId::random();
+
+        assert_eq!(backend.try_get_object(&first).unwrap(), None);
+        assert_eq!(
+            backend
+                .read_child_object(&ObjectId::random(), &ObjectId::random(), Version::from(1))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store.lookups.get(),
+            1,
+            "only the first lookup reaches the store"
+        );
+        let Err(VmSdkError::Store(error)) = backend.return_failed_lookup_or(Ok(())) else {
+            panic!("the backend must return the error it kept");
+        };
+        assert_eq!(error.context, format!("fetch object {first}"));
+    }
 
     #[test]
     fn get_child_object_requires_parent_ownership() {
